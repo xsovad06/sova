@@ -48,9 +48,20 @@ def serve(
         bool,
         typer.Option(
             "--read-only",
-            help="Register only the read tools (sova_status, sova_pending, sova_explain_issue).",
+            help=(
+                "Register only the read tools (sova_status, sova_pending, sova_explain_issue); "
+                "with --conversation, also sova_propose_action."
+            ),
         ),
     ] = False,
+    conversation: Annotated[
+        int | None,
+        typer.Option(
+            "--conversation",
+            min=1,
+            help="With --read-only, also register sova_propose_action bound to this feed conversation id.",
+        ),
+    ] = None,
 ) -> None:
     """Start the SOVA MCP server.
 
@@ -70,7 +81,10 @@ def serve(
             console.print(f"[red]Project directory not found: {project_dir}[/red]")
             raise typer.Exit(code=1)
 
-    server = create_server(project_dir=project_dir, read_only=read_only)
+    if conversation is not None and not read_only:
+        console.print("[red]--conversation needs --read-only[/red]")
+        raise typer.Exit(code=2)
+    server = create_server(project_dir=project_dir, read_only=read_only, conversation_id=conversation)
 
     console.print(f"[cyan]Starting SOVA MCP server (transport={transport.value})[/cyan]")
 

@@ -349,6 +349,33 @@ class TestToolRegistration:
         register_operator_tools(server, project_dir=project, transport=FakeServer().transport, read_only=True)
         assert {t.name for t in await server.list_tools()} == {"sova_status", "sova_pending", "sova_explain_issue"}
 
+    async def test_a_conversation_binding_adds_only_the_proposal_tool(self, project: Path) -> None:
+        server = MCPServer(name="t")
+        register_operator_tools(
+            server, project_dir=project, transport=FakeServer().transport, read_only=True, conversation_id=7
+        )
+        tools = {t.name: t for t in await server.list_tools()}
+
+        assert set(tools) == {"sova_status", "sova_pending", "sova_explain_issue", "sova_propose_action"}
+        # The conversation and the project are bound by the server, never arguments the model could change.
+        assert set(tools["sova_propose_action"].input_schema["properties"]) == {"kind", "params", "reason"}
+        assert tools["sova_propose_action"].annotations.destructive_hint is False
+
+    @pytest.mark.parametrize(("read_only", "conversation_id"), [(False, 7), (True, 0), (True, -3)])
+    def test_a_conversation_binding_needs_the_read_only_registration(
+        self, project: Path, read_only: bool, conversation_id: int
+    ) -> None:
+        with pytest.raises(ValueError, match="conversation binding"):
+            register_operator_tools(
+                MCPServer(name="t"), project_dir=project, read_only=read_only, conversation_id=conversation_id
+            )
+
+    def test_the_proposal_tool_describes_every_registry_kind(self) -> None:
+        from sova.dashboard.services.conversation_actions import KINDS
+
+        missing = [kind for kind in KINDS if f"{kind} {{" not in operator._PROPOSE_DESCRIPTION]
+        assert missing == []
+
     async def test_start_run_does_not_expose_overrides(self, project: Path) -> None:
         tools = {t.name: t for t in await _tool_server(project).list_tools()}
         assert set(tools["sova_start_run"].input_schema["properties"]) == {"issue", "role", "project_dir"}
@@ -653,6 +680,101 @@ class TestMutatingTools:
         with pytest.raises(ToolError, match=match):
             await server.call_tool(tool, args)
         assert fake.requests == []
+
+
+class TestProposeTool:
+    def _server(self, project: Path, fake: FakeServer) -> MCPServer:
+        server = MCPServer(name="t")
+        register_operator_tools(
+            server, project_dir=project, transport=fake.transport, read_only=True, conversation_id=7
+        )
+        return server
+
+    async def test_posts_to_its_own_conversation_and_returns_what_the_card_shows(self, project: Path) -> None:
+        stored = {
+            "proposal": {
+                "id": 3,
+                "status": "pending",
+                "preview": {"summary": "Clean up after #42", "lines": ["Remove worktree w"], "blocked": ""},
+            }
+        }
+        fake = FakeServer({("POST", "/api/conversations/7/proposals"): (200, stored)})
+        args = {"kind": "cleanup_after_run", "params": {"issue": 42}, "reason": " merged then failed "}
+
+        result = (await self._server(project, fake).call_tool("sova_propose_action", args)).structured_content
+
+        sent = fake.sent("POST", "/api/conversations/7/proposals")
+        assert len(sent) == 1
+        assert json.loads(sent[0].content) == {
+            "kind": "cleanup_after_run",
+            "params": {"issue": 42},
+            "reason": "merged then failed",
+        }
+        assert result["proposal_id"] == 3
+        assert result["summary"] == "Clean up after #42"
+        assert result["lines"] == ["Remove worktree w"]
+        assert "cannot confirm" in result["note"]
+
+    async def test_a_refused_proposal_returns_the_servers_reason(self, project: Path) -> None:
+        refusal = (422, {"detail": "Unknown action kind 'rm'; known kinds: cleanup_after_run"})
+        fake = FakeServer({("POST", "/api/conversations/7/proposals"): refusal})
+        server = self._server(project, fake)
+
+        with pytest.raises(ToolError, match="Unknown action kind 'rm'"):
+            await server.call_tool("sova_propose_action", {"kind": "rm", "params": {}, "reason": "x"})
+
+    async def test_an_empty_reason_is_refused_before_sending(self, project: Path) -> None:
+        fake = FakeServer()
+        server = self._server(project, fake)
+        with pytest.raises(ToolError, match="reason is required"):
+            await server.call_tool("sova_propose_action", {"kind": "stop_run", "params": {"run_id": 1}, "reason": "  "})
+        assert fake.sent("POST", "/api/conversations/7/proposals") == []
+
+    async def test_a_blocked_preview_is_reported_to_the_agent(self, project: Path) -> None:
+        blocked = "PR #12 is still open for #42; close or merge it first"
+        stored = {
+            "proposal": {
+                "id": 4,
+                "status": "pending",
+                "preview": {"summary": "Reset #42", "lines": [], "blocked": blocked},
+            }
+        }
+        fake = FakeServer({("POST", "/api/conversations/7/proposals"): (200, stored)})
+        args = {"kind": "reset_stuck_issue", "params": {"issue": 42}, "reason": "Nothing runs it"}
+
+        result = (await self._server(project, fake).call_tool("sova_propose_action", args)).structured_content
+
+        assert result["blocked"] == blocked
+        assert "cannot run while blocked" in result["note"]
+
+    async def test_a_slow_server_ends_the_call_at_the_deadline_and_says_it_may_be_stored(
+        self, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def slow(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            await asyncio.sleep(5)
+            return {}
+
+        monkeypatch.setattr(operator, "READ_TOOL_DEADLINE_S", 0.01)
+        monkeypatch.setattr(operator, "_propose", slow)
+        server = self._server(project, FakeServer())
+
+        with pytest.raises(ToolError, match="may still have been stored"):
+            await server.call_tool("sova_propose_action", {"kind": "stop_run", "params": {"run_id": 1}, "reason": "x"})
+
+    def test_no_mcp_tool_can_reach_a_proposals_confirm_or_dismiss_route(self) -> None:
+        """The agent proposes and the user decides: no module of the MCP server names a route under a proposal (the
+        decision routes are ``/proposals/{id}/confirm`` and ``/dismiss``), so no tool, present or added by
+        registration, can confirm a proposal its own turn made. A Claude Code turn has no shell or network tool to reach
+        the routes another way (``--tools ""``); a Codex turn keeps its shell inside ``--sandbox read-only``, whose
+        network policy is the boundary there (``test_a_turns_tool_list_holds_no_mutating_tool_on_either_runtime``
+        asserts the sandbox mode)."""
+        mcp_dir = Path(operator.__file__).parent
+        offenders = [
+            path.name
+            for path in mcp_dir.rglob("*.py")
+            if "proposals/" in path.read_text(encoding="utf-8") or "/confirm" in path.read_text(encoding="utf-8")
+        ]
+        assert offenders == []
 
 
 class TestProjectDirValidation:

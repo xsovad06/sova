@@ -225,14 +225,19 @@ async def _spawn_agent_process(
 
 
 # The only tools a conversation turn (the feed panel's conversation tabs) may call: the read tools of
-# ``sova mcp serve --read-only``, which registers nothing else (sova.mcp.server.create_server(read_only=True)).
-CONVERSATION_MCP_TOOLS: tuple[str, ...] = ("sova_status", "sova_pending", "sova_explain_issue")
+# ``sova mcp serve --read-only --conversation <id>`` plus sova_propose_action, which stores a proposal for the user
+# to confirm and executes nothing; the server registers nothing else (sova.mcp.server.create_server(read_only=True)).
+CONVERSATION_MCP_TOOLS: tuple[str, ...] = ("sova_status", "sova_pending", "sova_explain_issue", "sova_propose_action")
 CONVERSATION_MCP_SERVER = "sova"
 
 
-def conversation_mcp_command(project_dir: Path) -> list[str]:
-    """The argv of the read-only SOVA MCP server a conversation turn gets, bound to *project_dir*."""
-    return [sys.executable, "-m", "sova", "mcp", "serve", "--project", str(project_dir), "--read-only"]
+def conversation_mcp_command(project_dir: Path, conversation_id: int) -> list[str]:
+    """The argv of the read-only SOVA MCP server a conversation turn gets, bound to *project_dir* and to the
+    conversation its proposals belong to (an argument the model cannot change)."""
+    return [
+        sys.executable, "-m", "sova", "mcp", "serve", "--project", str(project_dir), "--read-only",
+        "--conversation", str(conversation_id),
+    ]  # fmt: skip
 
 
 class ConversationTurnUnsupportedError(RuntimeError):
@@ -781,7 +786,8 @@ class ClaudeCodeRuntime(AgentRuntime):
         max_budget_usd: Decimal | None = None,
         resume_session: str | None = None,
     ) -> AgentProcess | FileAgentProcess:
-        # Read-only by allowlist: no built-in tool, only this MCP server, only its three read tools approved, no hook.
+        # Read-only by allowlist: no built-in tool, only this MCP server, only its read tools and the proposal tool
+        # approved, no hook.
         managed = await asyncio.to_thread(claude_managed_hook_files)
         if managed:
             raise ConversationTurnUnsupportedError(
