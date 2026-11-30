@@ -61,12 +61,12 @@ Model.json_col.isnot(None)
 
 ```python
 @pytest.fixture(autouse=True)
-async def setup_db():
-    os.environ["DATABASE_URL"] = "sqlite+aiosqlite://"
+async def setup_db(monkeypatch):
+    # Name the test database explicitly, so init_db() never falls back to a default file location.
+    monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite://")
     await init_db(run_migrations=False)
     yield
     await close_db()
-    os.environ.pop("DATABASE_URL", None)
 ```
 
 In-memory SQLite gives each test a fresh DB. Always `close_db()` in teardown.

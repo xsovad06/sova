@@ -120,7 +120,7 @@ from sova.dashboard.services.work_state import run_actions_payload
 from sova.dashboard.settings_meta import GROUPS as SETTING_GROUPS
 from sova.dashboard.settings_meta import SECTION_LABELS, SECTIONS, SUPERVISOR_SWITCH_GROUPS
 from sova.dashboard.settings_meta import get_meta as get_setting_meta
-from sova.db.session import close_db, get_session, init_db, init_db_for_project
+from sova.db.session import ProjectNotResolvedError, close_db, get_session, init_db, init_db_for_project
 from sova.utils.logging import get_logger
 from sova.utils.process import is_process_alive
 from sova.utils.version import get_code_staleness, record_startup_code_sha
@@ -755,6 +755,20 @@ def _import_error_handler(request: Request, exc: Exception) -> Response:
     return JSONResponse({"detail": detail}, status_code=503)
 
 
+def _project_not_resolved_handler(request: Request, exc: Exception) -> Response:
+    """A hub request for a ``/p/{slug}/`` no registered project answers is a 404 (the client named it), never a 500.
+
+    Anywhere else (a single-project server, or a hub route outside ``/p/``) every request has a project by
+    construction, so an unresolved one is a server bug: it is logged with its traceback and answered like any
+    unhandled failure, rather than hidden behind an "Unknown project" the client did nothing to cause.
+    """
+    if getattr(request.app.state, "multi_project", False) and request.url.path.startswith("/p/"):
+        log.info("dashboard.project_not_resolved", route=request.url.path)
+        return JSONResponse({"detail": "Unknown project"}, status_code=404)
+    log.error("dashboard.project_not_resolved_unexpected", method=request.method, route=request.url.path, exc_info=exc)
+    return JSONResponse({"detail": "Internal error"}, status_code=500)
+
+
 def _editor_unavailable_handler(_request: Request, exc: EditorUnavailableError) -> JSONResponse:
     """A persona editor that cannot be launched is the request's problem (400), with the file to edit by hand."""
     return JSONResponse({"detail": exc.user_message}, status_code=400)
@@ -1122,6 +1136,7 @@ def create_app(
     app.add_exception_handler(SharedDatabaseError, _shared_database_handler)
     app.add_exception_handler(ImportError, _import_error_handler)
     app.add_exception_handler(EditorUnavailableError, _editor_unavailable_handler)
+    app.add_exception_handler(ProjectNotResolvedError, _project_not_resolved_handler)
     app.add_exception_handler(Exception, _unhandled_exception_handler)
     # First call wins, so this is the checkout the process loaded its code from, for SOVAServer too.
     record_startup_code_sha()
@@ -1136,10 +1151,9 @@ def create_app(
         """
         checks: dict[str, str] = {}
         if is_multi:
+            # A hub with no registered project has no database to probe (none is opened without a project).
             projects = list_projects()
-            if not projects:
-                checks["db"] = await _check_db_health()
-            elif getattr(app.state, "csrf_fail_closed", False):
+            if getattr(app.state, "csrf_fail_closed", False) and projects:
                 # This probe is reachable without a token on a fail-closed bind, so it names no project:
                 # one aggregate result, never a `db_<slug>` key an unauthenticated client could enumerate.
                 results = [await _check_db_health(project_dir=Path(path_str)) for path_str in projects.values()]
@@ -1148,7 +1162,9 @@ def create_app(
                 for slug, path_str in projects.items():
                     checks[f"db_{slug}"] = await _check_db_health(project_dir=Path(path_str))
         else:
-            checks["db"] = await _check_db_health()
+            # Named, not the bound default: a probe answered before (or without) the lifespan's init_db() must not
+            # fail for lack of a bound database. Same URL either way, so the lifespan's engine is reused.
+            checks["db"] = await _check_db_health(project_dir=resolved)
         checks["disk"] = _check_disk_health(resolved)
         scheduler_status = _check_scheduler_health(resolved)
         if scheduler_status is not None:
@@ -1288,6 +1304,9 @@ def create_app(
     # feed module carry none of their own.
     templates.env.globals["feed_labels"] = feed_narration.labels
 
+    # Read by routes that pick a project from something other than the URL (telemetry's payload slug), and by
+    # _project_not_resolved_handler, which answers an unknown /p/{slug}/ with 404 only on a hub.
+    app.state.multi_project = is_multi
     if is_multi:
         _setup_multi_project(app, templates)
     else:
@@ -1319,7 +1338,7 @@ def _setup_single_project(
     _register_page_routes(app, templates)
     _register_api_routers(app, prefix="/api")
     _register_telemetry_router(app)
-    _register_a2a_routes(app)
+    _register_a2a_routes(app, prefix="")
 
 
 def _resolve_registrable_dir(raw: str) -> Path | None:
@@ -1403,12 +1422,12 @@ def _setup_multi_project(app: FastAPI, templates: Jinja2Templates) -> None:
 
     app.add_middleware(ProjectContextMiddleware)
 
-    # Fleet Manager API (global, not project-scoped)
-    app.include_router(
-        fleet_manager.router,
-        prefix="/api",
-        dependencies=[Depends(rate_limit_dependency("/api")), Depends(require_same_origin_csrf)],
-    )
+    # The global (not project-scoped) APIs: the Fleet Manager and the setup wizard routes that name their
+    # directory in the request body (setup.router, not setup.project_router, whose command sync acts on the
+    # request's own project). Every project-scoped router lives only under /p/{slug}/api.
+    global_deps = [Depends(rate_limit_dependency("/api")), Depends(require_same_origin_csrf)]
+    app.include_router(fleet_manager.router, prefix="/api", dependencies=global_deps)
+    app.include_router(setup.router, prefix="/api", dependencies=global_deps)
 
     # Home page (Fleet Manager command center)
     @app.get("/")
@@ -1609,13 +1628,10 @@ def _setup_multi_project(app: FastAPI, templates: Jinja2Templates) -> None:
     async def project_reliability(request: Request, slug: str) -> Response:
         return _with_csrf_cookie(request, _project_page(request, templates, slug, "reliability.html", "reliability"))
 
-    # Project-scoped API
+    # Project-scoped API. There is no unprefixed /api mount: with no project in the URL it would have to guess one.
     _register_api_routers(app, prefix="/p/{slug}/api")
-
-    # Also keep non-prefixed API for backward compat / fallback
-    _register_api_routers(app, prefix="/api")
     _register_telemetry_router(app)
-    _register_a2a_routes(app)
+    _register_a2a_routes(app, prefix="/p/{slug}")
 
 
 def _project_page(
@@ -1861,6 +1877,7 @@ def _register_api_routers(app: FastAPI, *, prefix: str) -> None:
     rate_limit_dep = Depends(rate_limit_dependency(prefix))
     guard_deps = [rate_limit_dep, Depends(require_same_origin_csrf)]
     app.include_router(auth.router, prefix=prefix, dependencies=guard_deps)
+    app.include_router(auth.connections_router, prefix=prefix, dependencies=guard_deps)
     app.include_router(overview.router, prefix=prefix, dependencies=guard_deps)
     app.include_router(runs.router, prefix=prefix, dependencies=guard_deps)
     app.include_router(costs.router, prefix=prefix, dependencies=guard_deps)
@@ -1872,6 +1889,7 @@ def _register_api_routers(app: FastAPI, *, prefix: str) -> None:
     app.include_router(queue.router, prefix=prefix, dependencies=guard_deps)
     app.include_router(settings.router, prefix=prefix, dependencies=guard_deps)
     app.include_router(setup.router, prefix=prefix, dependencies=guard_deps)
+    app.include_router(setup.project_router, prefix=prefix, dependencies=guard_deps)
     app.include_router(agents.router, prefix=prefix, dependencies=guard_deps)
     # agents.ws_router carries only the /ws/agents/status websocket route: the CSRF
     # dependency expects an HTTP Request, which FastAPI cannot supply to a websocket
@@ -1901,23 +1919,26 @@ def _register_telemetry_router(app: FastAPI) -> None:
     """Register telemetry ingest router under global /api prefix.
 
     Registered separately from _register_api_routers because the telemetry
-    endpoint is project-agnostic (project identity is in the payload body).
+    endpoint is not under a project URL: a multi-project server picks the
+    database from the payload's ``project_slug`` (``routers/telemetry.py``).
     """
     from sova.dashboard.routers import telemetry
 
     app.include_router(telemetry.router, prefix="/api")
 
 
-def _register_a2a_routes(app: FastAPI) -> None:
+def _register_a2a_routes(app: FastAPI, *, prefix: str) -> None:
     """Register A2A protocol endpoints: Agent Card discovery + task management.
 
     The /.well-known/agent.json endpoint is at the root (A2A spec).
-    Task management endpoints are under /a2a/.
+    Task management endpoints are under ``{prefix}/a2a``: ``/a2a`` on a single-project
+    server, ``/p/{slug}/a2a`` on a multi-project one, so every task read or
+    cancel resolves the project from the URL like the rest of the scoped API.
     Both are gated behind the a2a.enabled config flag.
     """
     from sova.dashboard.routers import a2a as a2a_router
 
-    app.include_router(a2a_router.router, prefix="/a2a")
+    app.include_router(a2a_router.router, prefix=prefix)
 
     @app.get("/.well-known/agent.json")
     async def well_known_agent_card(request: Request) -> Response:

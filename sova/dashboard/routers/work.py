@@ -8,6 +8,7 @@ from pathlib import Path as PathType
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Path, Query
+from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.config.context import get_project_dir
@@ -25,12 +26,12 @@ from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.api.work")
 
-router = APIRouter(tags=["work"])
+router = APIRouter(prefix="/work", tags=["work"])
 
 _IssueNumber = Annotated[int, Path(gt=0)]
 
 
-@router.get("/work/active")
+@router.get("/active")
 async def get_active() -> dict:
     """Get non-terminal task runs with step progress."""
     project_dir = get_project_dir()
@@ -40,7 +41,7 @@ async def get_active() -> dict:
         return {"tasks": items}
 
 
-@router.get("/work/active-grouped")
+@router.get("/active-grouped")
 async def get_active_grouped() -> dict:
     """Get non-terminal runs grouped by issue (latest run per issue + previous)."""
     project_dir = get_project_dir()
@@ -50,7 +51,7 @@ async def get_active_grouped() -> dict:
         return {"issues": groups}
 
 
-@router.get("/work/history")
+@router.get("/history")
 async def get_history(
     status: str | None = None,
     role: str | None = None,
@@ -101,7 +102,7 @@ async def get_history(
         )
 
 
-@router.get("/work/summary")
+@router.get("/summary")
 async def get_summary() -> dict:
     """Get aggregate counts for overview cards."""
     project_dir = get_project_dir()
@@ -111,7 +112,7 @@ async def get_summary() -> dict:
         return summary
 
 
-@router.get("/work/issue/{issue_number}")
+@router.get("/issue/{issue_number}")
 async def get_issue_runs(issue_number: str) -> dict:
     """Get all runs for a specific issue."""
     async with await get_session() as session:
@@ -121,7 +122,7 @@ async def get_issue_runs(issue_number: str) -> dict:
 
 
 @router.get(
-    "/work/board",
+    "/board",
     responses={
         500: {"description": "Internal error"},
         503: {"description": "Project configuration unavailable"},
@@ -146,7 +147,7 @@ async def get_board(milestone: str = "", owner: Literal["all", "mine"] = "all") 
 
 
 @router.get(
-    "/work/search",
+    "/search",
     responses={
         500: {"description": "Internal error"},
         503: {"description": "Project configuration unavailable"},
@@ -164,13 +165,13 @@ async def search_issues(q: Annotated[str, Query(max_length=200)] = "") -> dict:
         raise HTTPException(status_code=503, detail="Project configuration unavailable")
 
 
-@router.post("/work/hidden/{number}", responses={503: {"description": "Failed to save hidden issues"}})
+@router.post("/hidden/{number}", responses={503: {"description": "Failed to save hidden issues"}})
 async def hide_issue(number: _IssueNumber) -> dict:
     """Leave an issue out of Up next. Idempotent; changes no label, tracker state, queue entry or decision."""
     return await _set_hidden(number, hidden=True)
 
 
-@router.delete("/work/hidden/{number}", responses={503: {"description": "Failed to save hidden issues"}})
+@router.delete("/hidden/{number}", responses={503: {"description": "Failed to save hidden issues"}})
 async def unhide_issue(number: _IssueNumber) -> dict:
     """Let a hidden issue back into Up next. Idempotent: an issue that is not hidden is a success."""
     return await _set_hidden(number, hidden=False)
@@ -193,7 +194,7 @@ async def _set_hidden(number: int, *, hidden: bool) -> dict:
     return {"hidden": saved}
 
 
-@router.get("/work/actions")
+@router.get("/actions")
 async def get_actions() -> dict:
     """The dashboard actions still running and the recent results, for each card's status line.
 
@@ -202,7 +203,7 @@ async def get_actions() -> dict:
     return {"actions": action_registry.list_actions(get_project_dir())}
 
 
-@router.delete("/work/actions/{action_id}", responses={404: {"description": "No finished action with this id"}})
+@router.delete("/actions/{action_id}", responses={404: {"description": "No finished action with this id"}})
 async def dismiss_action(action_id: str) -> dict:
     """Dismiss a finished action's result (an error stays on its card until this)."""
     if not await action_registry.dismiss(get_project_dir(), action_id):
@@ -210,7 +211,7 @@ async def dismiss_action(action_id: str) -> dict:
     return {"dismissed": action_id}
 
 
-@router.get("/work/{run_id}", responses={404: {"description": "Run not found"}})
+@router.get("/{run_id}", responses={404: {"description": "Run not found"}})
 async def get_detail(run_id: int) -> dict:
     """Get a single run with step details and pipeline progress."""
     project_dir = get_project_dir()
@@ -226,7 +227,7 @@ async def get_detail(run_id: int) -> dict:
 _rebase_tasks: set[asyncio.Task[None]] = set()
 
 
-@router.post("/work/issue/{issue_number}/rebase", status_code=202)
+@router.post("/issue/{issue_number}/rebase", status_code=202)
 async def trigger_rebase(issue_number: _IssueNumber) -> dict:
     """Start an auto-rebase of the PR linked to an issue, in the background, and answer at once.
 
@@ -269,16 +270,24 @@ async def _run_rebase(issue_number: int, project_dir: PathType, action_id: str) 
     await action_registry.finish(project_dir, action_id, ok=outcome.ok, message=outcome.message, fix=outcome.fix)
 
 
-@router.post("/work/{run_id}/mark-failed", responses={404: {"description": "Run not found"}})
-async def mark_failed(run_id: int) -> dict:
-    """Mark a non-terminal run as failed and kill the agent process."""
+class MarkFailedRequest(BaseModel):
+    reason: str = "Manually abandoned"
+
+
+@router.post("/{run_id}/mark-failed", responses={404: {"description": "Run not found"}})
+async def mark_failed(run_id: int, req: MarkFailedRequest | None = None) -> dict:
+    """Mark a non-terminal run as failed and kill the agent process.
+
+    A run already terminal answers 200 with an ``error`` key (``run_detail.html`` reports it).
+    """
     from sova.dashboard.services import control_service, run_service
 
     await control_service.stop_agent(run_id=run_id)
 
+    reason = (req or MarkFailedRequest()).reason
     async with await get_session() as session:
         async with session.begin():
-            result = await run_service.mark_run_failed(session, run_id)
+            result = await run_service.mark_run_failed(session, run_id, reason)
         if result is None:
             raise HTTPException(status_code=404, detail="Run not found")
         return result

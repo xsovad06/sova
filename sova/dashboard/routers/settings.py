@@ -30,7 +30,7 @@ from sova.db.session import get_session
 from sova.llm.errors import ComponentMisconfiguredError
 from sova.utils.logging import get_logger
 
-router = APIRouter(tags=["settings"])
+router = APIRouter(prefix="/settings", tags=["settings"])
 log = get_logger(component="dashboard.settings.router")
 
 
@@ -76,7 +76,7 @@ def _load_cfg(project_dir: Path | None = None) -> ProjectConfig:
     return load_config(project_dir if project_dir is not None else _settings_project_dir())
 
 
-@router.get("/settings/config")
+@router.get("/config")
 async def get_config() -> dict:
     """Get the current project configuration (flat, for backward compat).
 
@@ -86,7 +86,7 @@ async def get_config() -> dict:
     return {"config": settings_service.get_config(_settings_project_dir())}
 
 
-@router.get("/settings/config/grouped")
+@router.get("/config/grouped")
 async def get_config_grouped() -> dict:
     """Get configuration organized into labeled groups with descriptions.
 
@@ -101,7 +101,7 @@ async def get_config_grouped() -> dict:
 
 
 @router.post(
-    "/settings/config/migrate-secret",
+    "/config/migrate-secret",
     responses={500: {"description": "Internal error"}},
     dependencies=[Depends(require_same_origin_csrf)],
 )
@@ -161,7 +161,7 @@ async def _check_component_availability(
 
 
 @router.post(
-    "/settings/llm/test-connection",
+    "/llm/test-connection",
     responses={
         400: {"description": "LLM provider is misconfigured (the detail says what to fix)"},
         422: {"description": "The project configuration failed validation"},
@@ -188,7 +188,7 @@ async def test_llm_connection() -> dict:
 
 
 @router.post(
-    "/settings/agent-runtime/test-connection",
+    "/agent-runtime/test-connection",
     responses={
         400: {"description": "Agent runtime is misconfigured (the detail says what to fix)"},
         422: {"description": "The project configuration failed validation"},
@@ -227,7 +227,7 @@ def _decimal_to_float(obj: object) -> object:
     return obj
 
 
-@router.get("/settings/llm/cost-projection")
+@router.get("/llm/cost-projection")
 async def llm_cost_projection() -> dict:
     """Return a lightweight monthly cost projection from recent usage.
 
@@ -257,7 +257,7 @@ async def llm_cost_projection() -> dict:
 
 
 @router.post(
-    "/settings/config",
+    "/config",
     responses={
         404: {"description": "No such setting"},
         409: {"description": "A SOVA_ environment variable sets this value"},
@@ -285,7 +285,7 @@ class ConfigResetRequest(BaseModel):
 
 
 @router.post(
-    "/settings/config/reset",
+    "/config/reset",
     responses={
         404: {"description": "No such setting and no stored value under that key"},
         409: {"description": "A SOVA_ environment variable sets this value, so there is nothing to reset here"},
@@ -308,7 +308,7 @@ async def reset_config(req: ConfigResetRequest) -> dict:
 
 
 @router.get(
-    "/settings/models/map",
+    "/models/map",
     responses={
         400: {"description": "The project config is missing or unparsable"},
         422: {"description": "The project configuration failed validation (the detail names the fields)"},
@@ -331,7 +331,7 @@ class StepModelRequest(BaseModel):
 
 
 @router.post(
-    "/settings/models/step",
+    "/models/step",
     responses={
         404: {"description": "Not a task type or an issue size"},
         409: {"description": "A SOVA_ environment variable sets llm.routing"},
@@ -356,7 +356,7 @@ class PinRequest(BaseModel):
 
 
 @router.post(
-    "/settings/models/pin",
+    "/models/pin",
     responses={
         409: {"description": "A setting changed since it was read; reload and retry"},
         422: {"description": "Nothing was pinned"},
@@ -381,7 +381,7 @@ async def pin_short_names(req: PinRequest) -> dict:
 
 
 @router.post(
-    "/settings/models/profile",
+    "/models/profile",
     responses={
         409: {"description": "The saved profile file exists but cannot be read, so it was not replaced"},
         422: {"description": "The project stores no model settings to save"},
@@ -410,7 +410,7 @@ def _raise_for_write_error(result: dict) -> None:
 
 
 @router.get(
-    "/settings/installation/status",
+    "/installation/status",
     responses={
         400: {"description": "The project config is missing or unparsable"},
         422: {"description": "The project configuration failed validation"},
@@ -466,7 +466,7 @@ async def installation_status() -> dict[str, object]:
 
 
 @router.get(
-    "/settings/installation/diff",
+    "/installation/diff",
     responses={
         400: {"description": "No active project, or the project config is missing or unparsable"},
         422: {"description": "The project configuration failed validation"},
@@ -490,21 +490,21 @@ async def installation_diff() -> dict[str, object]:
     }
 
 
-@router.get("/settings/invariants", responses={500: {"description": "Internal error"}})
+@router.get("/invariants", responses={500: {"description": "Internal error"}})
 async def list_invariants() -> dict:
     """List invariant scripts."""
     project_dir = _settings_project_dir()
     return {"invariants": settings_service.list_invariants(project_dir)}
 
 
-@router.get("/settings/detected-stack", responses={500: {"description": "Internal error"}})
+@router.get("/detected-stack", responses={500: {"description": "Internal error"}})
 async def get_detected_stack() -> dict:
     """Return the tech stack detected from the project's marker files."""
     project_dir = _settings_project_dir()
     return {"detected": settings_service.get_detected_persona(project_dir)}
 
 
-@router.get("/settings/persona", responses={500: {"description": "Internal error"}})
+@router.get("/persona", responses={500: {"description": "Internal error"}})
 async def get_operations_persona():
     """Get the operations persona content and metadata."""
     from sova.oversight.persona import get_persona_info
@@ -514,7 +514,7 @@ async def get_operations_persona():
 
 
 @router.post(
-    "/settings/persona/open",
+    "/persona/open",
     responses={400: {"description": "Cannot open editor"}, 500: {"description": "Internal error"}},
 )
 async def open_persona_in_editor():
@@ -532,7 +532,7 @@ async def open_persona_in_editor():
 
 
 @router.get(
-    "/settings/labels/audit",
+    "/labels/audit",
     responses={
         400: {"description": "GitHub adapter not configured, or the project config is unreadable"},
         422: {"description": "The project configuration failed validation"},
@@ -555,7 +555,7 @@ async def audit_labels() -> dict:
 
 
 @router.post(
-    "/settings/labels/create",
+    "/labels/create",
     responses={
         400: {"description": "GitHub adapter not configured, or the project config is unreadable"},
         422: {"description": "The project configuration failed validation"},

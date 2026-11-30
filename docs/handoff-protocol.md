@@ -213,6 +213,11 @@ The A2A layer is a facade. The internal handoff system (file + DB) remains the e
 | GET | `/a2a/tasks/{task_id}` | Get a single task's status and artifacts |
 | POST | `/a2a/tasks/{task_id}/cancel` | Cancel a running task |
 
+These paths are for a single-project server. A multi-project server serves every `/a2a/...` route under the
+project's prefix instead (`/p/{slug}/a2a/tasks`, and so on), so each read and cancel acts on that project's
+database, and a role card there ends its `url` with `/p/{slug}` (appended to `a2a.endpoint_base` too, when set); only
+`/.well-known/agent.json` stays at the root, as the A2A spec requires.
+
 ### Configuration
 
 ```toml

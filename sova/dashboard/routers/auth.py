@@ -13,7 +13,9 @@ from sova.dashboard.services import setup_service
 from sova.dashboard.services.agent_pool import get_default_project_dir
 from sova.utils.logging import get_logger
 
-router = APIRouter()
+router = APIRouter(prefix="/auth", tags=["auth"])
+# The Connections page's routes: a second stem, so a router of their own rather than an unprefixed one.
+connections_router = APIRouter(prefix="/connections", tags=["auth"])
 log = get_logger(component="dashboard.auth")
 
 
@@ -22,7 +24,7 @@ def _project_dir() -> Path:
     return resolve_project_dir(default_project_dir=get_default_project_dir())
 
 
-@router.get("/auth/status", responses={503: {"description": "Provider auth status unavailable"}})
+@router.get("/status", responses={503: {"description": "Provider auth status unavailable"}})
 async def auth_status() -> dict:
     project_dir = _project_dir()
     try:
@@ -32,7 +34,7 @@ async def auth_status() -> dict:
         raise HTTPException(status_code=503, detail="Failed to fetch provider auth status") from exc
 
 
-@router.get("/connections", responses={503: {"description": "Connection catalog unavailable"}})
+@connections_router.get("", responses={503: {"description": "Connection catalog unavailable"}})
 async def connections_catalog(request: Request) -> dict:
     """List every supported LLM provider and agent runtime with its readiness state."""
     project_dir = _project_dir()
@@ -54,8 +56,8 @@ class _RuntimeCandidateRequest(BaseModel):
     runtime: str
 
 
-@router.post(
-    "/connections/llm/validate",
+@connections_router.post(
+    "/llm/validate",
     dependencies=[Depends(require_same_origin_csrf)],
 )
 async def validate_llm_connection(req: _LLMCandidateRequest) -> dict:
@@ -71,8 +73,8 @@ async def validate_llm_connection(req: _LLMCandidateRequest) -> dict:
     return await setup_service.validate_llm_candidate(project_dir, req.provider, model=req.model, api_base=req.api_base)
 
 
-@router.post(
-    "/connections/llm/activate",
+@connections_router.post(
+    "/llm/activate",
     dependencies=[Depends(require_same_origin_csrf)],
 )
 async def activate_llm_connection(req: _LLMCandidateRequest) -> dict:
@@ -81,8 +83,8 @@ async def activate_llm_connection(req: _LLMCandidateRequest) -> dict:
     return await setup_service.activate_llm_candidate(project_dir, req.provider, model=req.model, api_base=req.api_base)
 
 
-@router.post(
-    "/connections/llm/test",
+@connections_router.post(
+    "/llm/test",
     dependencies=[Depends(require_same_origin_csrf)],
 )
 async def test_llm_connection(req: _LLMCandidateRequest) -> dict:
@@ -91,8 +93,8 @@ async def test_llm_connection(req: _LLMCandidateRequest) -> dict:
     return await setup_service.test_llm_candidate(project_dir, req.provider, model=req.model, api_base=req.api_base)
 
 
-@router.post(
-    "/connections/runtime/validate",
+@connections_router.post(
+    "/runtime/validate",
     dependencies=[Depends(require_same_origin_csrf)],
 )
 async def validate_runtime_connection(req: _RuntimeCandidateRequest) -> dict:
@@ -105,8 +107,8 @@ async def validate_runtime_connection(req: _RuntimeCandidateRequest) -> dict:
     return await setup_service.validate_runtime_candidate(project_dir, req.runtime)
 
 
-@router.post(
-    "/connections/runtime/activate",
+@connections_router.post(
+    "/runtime/activate",
     dependencies=[Depends(require_same_origin_csrf)],
 )
 async def activate_runtime_connection(req: _RuntimeCandidateRequest) -> dict:
@@ -128,15 +130,15 @@ def _known_flow(flow: str) -> str:
     return flow
 
 
-@router.get("/connections/reconnect/availability")
+@connections_router.get("/reconnect/availability")
 async def reconnect_availability(request: Request) -> dict:
     """Whether each reconnect flow (claude, gh, google) can start from this session, and why not."""
     flows = await setup_service.get_reconnect_flow_availability(_project_dir(), is_loopback_bind=_loopback(request))
     return {"flows": flows}
 
 
-@router.post(
-    "/connections/reconnect/{flow}/start",
+@connections_router.post(
+    "/reconnect/{flow}/start",
     dependencies=[Depends(require_same_origin_csrf)],
     responses=_UNKNOWN_FLOW_RESPONSES,
 )
@@ -147,13 +149,13 @@ async def start_flow_reconnect(flow: str, request: Request) -> dict:
     )
 
 
-@router.get("/connections/reconnect/{flow}/status", responses=_UNKNOWN_FLOW_RESPONSES)
+@connections_router.get("/reconnect/{flow}/status", responses=_UNKNOWN_FLOW_RESPONSES)
 async def flow_reconnect_status(flow: str) -> dict:
     return setup_service.get_reconnect_status(_project_dir(), _known_flow(flow))
 
 
-@router.post(
-    "/connections/reconnect/{flow}/cancel",
+@connections_router.post(
+    "/reconnect/{flow}/cancel",
     dependencies=[Depends(require_same_origin_csrf)],
     responses=_UNKNOWN_FLOW_RESPONSES,
 )
@@ -162,8 +164,8 @@ async def cancel_flow_reconnect(flow: str) -> dict:
 
 
 # The claude flow keeps its original URLs as aliases of the flow-keyed routes above.
-@router.post(
-    "/connections/reconnect/start",
+@connections_router.post(
+    "/reconnect/start",
     dependencies=[Depends(require_same_origin_csrf)],
 )
 async def start_reconnect(request: Request) -> dict:
@@ -171,13 +173,13 @@ async def start_reconnect(request: Request) -> dict:
     return await start_flow_reconnect("claude", request)
 
 
-@router.get("/connections/reconnect/status")
+@connections_router.get("/reconnect/status")
 async def reconnect_status() -> dict:
     return await flow_reconnect_status("claude")
 
 
-@router.post(
-    "/connections/reconnect/cancel",
+@connections_router.post(
+    "/reconnect/cancel",
     dependencies=[Depends(require_same_origin_csrf)],
 )
 async def cancel_reconnect() -> dict:

@@ -11,12 +11,12 @@ from sova.dashboard.services import models_service
 from sova.dashboard.services.agent_pool import get_default_project_dir
 from sova.utils.logging import get_logger
 
-router = APIRouter()
+router = APIRouter(prefix="/models")
 log = get_logger(component="dashboard.models")
 
 
 @router.get(
-    "/models/available",
+    "/available",
     responses={
         429: {"description": "Refresh rate limit exceeded"},
         503: {"description": "Model enumeration unavailable"},

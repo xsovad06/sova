@@ -245,6 +245,30 @@ class TestWorkAPI:
         assert data["status"] == "failed"
         mock_stop.assert_awaited_once_with(run_id=run_id)
 
+    async def test_old_runs_mark_failed_path_redirects_to_work_with_the_body(
+        self, client: AsyncClient, session: AsyncSession
+    ) -> None:
+        """The old ``/api/runs/{id}/mark-failed`` is a 308 (not 301, which may turn the POST into a GET)."""
+        from unittest.mock import AsyncMock, patch
+
+        run = TaskRun(issue_number="98", role="developer", status="running", started_at=datetime.now(timezone.utc))
+        session.add(run)
+        await session.commit()
+        run_id = run.id
+
+        moved = await client.post(f"/api/runs/{run_id}/mark-failed", json={"reason": "x"}, follow_redirects=False)
+        with patch("sova.dashboard.services.control_service.stop_agent", new_callable=AsyncMock):
+            followed = await client.post(
+                f"/api/runs/{run_id}/mark-failed", json={"reason": "abandoned by script"}, follow_redirects=True
+            )
+
+        assert moved.status_code == 308
+        assert moved.headers["location"] == f"/api/work/{run_id}/mark-failed"
+        assert followed.status_code == 200
+        assert followed.json()["status"] == "failed"
+        await session.refresh(run)
+        assert run.error_message == "abandoned by script"
+
     async def test_work_issue_rebase_endpoint(self, client: AsyncClient) -> None:
         """The rebase-trigger endpoint answers at once and runs attempt_auto_rebase in the background.
 

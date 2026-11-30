@@ -13,7 +13,7 @@ from sova.dashboard.services.agent_validation import suitability_blocked_detail
 from sova.dashboard.services.control_service import start_agent
 from sova.dashboard.services.queue_service import get_priority_queue, untriaged_issues
 
-router = APIRouter(tags=["queue"])
+router = APIRouter(prefix="/queue", tags=["queue"])
 
 
 class StartFromQueueRequest(BaseModel):
@@ -50,7 +50,7 @@ class BatchRequest(BaseModel):
         return cleaned
 
 
-@router.get("/queue")
+@router.get("")
 async def queue() -> dict:
     """Get the priority-sorted issue queue."""
     project_dir = get_project_dir()
@@ -58,7 +58,7 @@ async def queue() -> dict:
     return {"queue": items}
 
 
-@router.get("/queue/untriaged")
+@router.get("/untriaged")
 async def queue_untriaged() -> dict:
     """The queue's issues that still need triage, for the Work page's Triage all.
 
@@ -70,7 +70,7 @@ async def queue_untriaged() -> dict:
 
 
 @router.post(
-    "/queue/start/{issue}",
+    "/start/{issue}",
     responses={409: {"description": "Agent already running, budget exceeded, or issue not meant for an agent"}},
 )
 async def start_from_queue(req: StartFromQueueRequest, issue: str = Path(..., pattern=r"^\d+$")) -> dict:
@@ -83,7 +83,7 @@ async def start_from_queue(req: StartFromQueueRequest, issue: str = Path(..., pa
     return result
 
 
-@router.post("/queue/batch")
+@router.post("/batch")
 async def start_batch(req: BatchRequest) -> dict:
     """Start a batch action on selected issues."""
     project_dir = get_project_dir()
@@ -100,7 +100,7 @@ async def start_batch(req: BatchRequest) -> dict:
     return {"batch_id": batch_id, "status": "started", "count": len(req.issues)}
 
 
-@router.get("/queue/batch/active")
+@router.get("/batch/active")
 async def active_batch() -> dict:
     """Return the currently running batch for the current project, if any."""
     project_dir = get_project_dir()
@@ -110,7 +110,7 @@ async def active_batch() -> dict:
     return {"active": True, "batch": active}
 
 
-@router.get("/queue/batch/{batch_id}/status", responses={404: {"description": "Batch not found"}})
+@router.get("/batch/{batch_id}/status", responses={404: {"description": "Batch not found"}})
 async def batch_status(batch_id: str) -> dict:
     """Get progress of a batch operation."""
     status = batch_service.get_batch_status(batch_id)
@@ -119,7 +119,7 @@ async def batch_status(batch_id: str) -> dict:
     return status
 
 
-@router.post("/queue/batch/{batch_id}/cancel")
+@router.post("/batch/{batch_id}/cancel")
 async def cancel_batch(batch_id: str) -> dict:
     """Cancel a running batch operation."""
     cancelled = batch_service.cancel_batch(batch_id)

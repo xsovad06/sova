@@ -7,11 +7,11 @@ from fastapi import APIRouter, Query
 from sova.dashboard.services import reliability_service
 from sova.db.session import get_session
 
-router = APIRouter()
+router = APIRouter(prefix="/reliability")
 
 
 @router.get(
-    "/reliability/success-by-role",
+    "/success-by-role",
     response_model=None,
     responses={500: {"description": "Internal error"}},
 )
@@ -21,7 +21,7 @@ async def success_by_role(days: int = Query(default=30, ge=1, le=365)) -> list[d
 
 
 @router.get(
-    "/reliability/failure-taxonomy",
+    "/failure-taxonomy",
     response_model=None,
     responses={500: {"description": "Internal error"}},
 )
@@ -31,7 +31,7 @@ async def failure_taxonomy(days: int = Query(default=30, ge=1, le=365)) -> list[
 
 
 @router.get(
-    "/reliability/spend-by-outcome",
+    "/spend-by-outcome",
     response_model=None,
     responses={500: {"description": "Internal error"}},
 )
@@ -41,7 +41,7 @@ async def spend_by_outcome(days: int = Query(default=30, ge=1, le=365)) -> dict:
 
 
 @router.get(
-    "/reliability/usage-by-role-month",
+    "/usage-by-role-month",
     response_model=None,
     responses={500: {"description": "Internal error"}},
 )
@@ -51,7 +51,7 @@ async def usage_by_role(months: int = Query(default=6, ge=1, le=24)) -> list[dic
 
 
 @router.get(
-    "/reliability/usage-by-step",
+    "/usage-by-step",
     response_model=None,
     responses={500: {"description": "Internal error"}},
 )

@@ -53,13 +53,13 @@ from sova.llm.backends import TIER_NAMES
 from sova.utils.formatting import iso_utc
 from sova.utils.logging import get_logger
 
-router = APIRouter(tags=["agents"])
+router = APIRouter(prefix="/agents", tags=["agents"])
 # require_same_origin_csrf (applied to `router` at include_router() time in app.py)
 # expects an HTTP Request, not a WebSocket connection: FastAPI cannot satisfy that
 # dependency for a websocket route, so the one here lives on its own router that
 # app.py registers without the CSRF dependency. ws_agent_status checks the handshake
 # Origin itself with validate_websocket_origin before accepting.
-ws_router = APIRouter(tags=["agents"])
+ws_router = APIRouter(prefix="/ws/agents", tags=["agents"])
 log = get_logger(component="dashboard.agents")
 
 _STATUS_BROADCAST_INTERVAL = 2  # seconds
@@ -613,7 +613,7 @@ class DismissInterruptedRequest(BaseModel):
 
 
 @router.post(
-    "/agents/planner/create-issues",
+    "/planner/create-issues",
     responses={502: {"description": "Some issues could not be created on the tracker"}},
 )
 async def create_planner_issues(req: CreateIssuesRequest) -> dict:
@@ -636,13 +636,13 @@ async def create_planner_issues(req: CreateIssuesRequest) -> dict:
     }
 
 
-@router.get("/agents/issue/{issue_number}/complexity")
+@router.get("/issue/{issue_number}/complexity")
 async def get_issue_complexity(issue_number: str, role: str | None = None) -> dict:
     """Return complexity tier, suggested model and suitability warning for an issue (see the service)."""
     return await llm_suggestion_service.get_issue_complexity(issue_number, role)
 
 
-@router.get("/agents/work-items")
+@router.get("/work-items")
 async def get_work_items() -> dict:
     """Get unified work items with computed state and actions, from the last build.
 
@@ -664,7 +664,7 @@ async def get_work_items() -> dict:
 
 
 @router.get(
-    "/agents/next-tasks",
+    "/next-tasks",
     responses={
         500: {"description": "Failed to rank next tasks"},
         503: {"description": "Project configuration unavailable"},
@@ -687,13 +687,13 @@ async def get_next_tasks(limit: Annotated[int, Query(ge=1, le=50)] = 5) -> dict:
         raise HTTPException(status_code=503, detail="Project configuration unavailable")
 
 
-@router.get("/agents/active")
+@router.get("/active")
 async def get_active_agents() -> dict:
     """Get all running + recently completed agents (dashboard + external)."""
     return await control_service.get_unified_agents()
 
 
-@router.get("/agents/interrupted")
+@router.get("/interrupted")
 async def interrupted_runs() -> dict:
     """Get recently interrupted runs (from dashboard crash/restart)."""
     from sova.dashboard.services.agent_recovery import get_interrupted_runs_and_total
@@ -702,7 +702,7 @@ async def interrupted_runs() -> dict:
     return {"interrupted": runs, "total": total}
 
 
-@router.post("/agents/interrupted/dismiss")
+@router.post("/interrupted/dismiss")
 async def dismiss_interrupted(req: DismissInterruptedRequest) -> dict:
     """Mark the given interrupted runs as failed so they no longer show in the banner."""
     from sova.dashboard.services.agent_recovery import dismiss_interrupted_runs
@@ -713,13 +713,13 @@ async def dismiss_interrupted(req: DismissInterruptedRequest) -> dict:
     return {"dismissed": count}
 
 
-@router.get("/agents/pipeline")
+@router.get("/pipeline")
 async def get_pipeline() -> dict:
     """Get the developer pipeline step names."""
     return {"steps": control_service.DEVELOPER_PIPELINE}
 
 
-@router.get("/agents/{run_id}/output")
+@router.get("/{run_id}/output")
 async def get_agent_output(run_id: int, since: int = 0) -> dict:
     """Get output lines for a specific agent.
 
@@ -742,7 +742,7 @@ async def get_agent_output(run_id: int, since: int = 0) -> dict:
     return {"lines": lines, "times": [iso_utc(t) for t in times], "total": total, "seq": seq}
 
 
-@router.get("/agents/{run_id}/output/stream")
+@router.get("/{run_id}/output/stream")
 async def stream_agent_output(run_id: int, request: Request) -> StreamingResponse:
     """SSE endpoint: streams output lines for a specific agent run in real time.
 
@@ -802,7 +802,7 @@ async def _check_run_terminal(run_id: int) -> bool:
 
 
 @router.post(
-    "/agents/start",
+    "/start",
     responses={
         400: {"description": "Invalid request, or a model or internal LLM model override the run cannot honor"},
         409: {"description": "Agent already running for this issue, budget exceeded, or issue not meant for an agent"},
@@ -897,7 +897,7 @@ def _start_error_detail(result: dict) -> dict | str:
 
 
 @router.post(
-    "/agents/{run_id}/stop",
+    "/{run_id}/stop",
     responses={409: {"description": "The run is not one this dashboard can stop (started elsewhere, or ended)"}},
 )
 async def stop_agent(run_id: int) -> dict:
@@ -947,7 +947,7 @@ async def _unstoppable_reason(run_id: int) -> str:
 
 
 @router.post(
-    "/agents/{run_id}/resume-from-approval",
+    "/{run_id}/resume-from-approval",
     responses={
         404: {"description": "TaskRun not found"},
         409: {"description": "TaskRun not in awaiting_approval state"},
@@ -971,7 +971,7 @@ async def resume_from_approval(run_id: int) -> dict:
     return result
 
 
-@router.get("/agents/issue/{issue_number}/pr-status")
+@router.get("/issue/{issue_number}/pr-status")
 async def get_issue_pr_status(issue_number: str) -> dict:
     """Get PR status for an issue: approval state, CI, mergeability."""
     from sova.dashboard.services.agent_recovery import get_pr_status_for_issue
@@ -980,7 +980,7 @@ async def get_issue_pr_status(issue_number: str) -> dict:
 
 
 @router.post(
-    "/agents/command",
+    "/command",
     responses={
         400: {"description": "Unknown command, or an argument outside its allowlist"},
         409: {"description": "The command could not be started"},
@@ -1048,7 +1048,7 @@ def _handle_client_message(websocket: WebSocket, project_dir: Path | None, text:
         _ws_manager.set_work_visible(websocket, project_dir, message.get("visible") is True)
 
 
-@ws_router.websocket("/ws/agents/status")
+@ws_router.websocket("/status")
 async def ws_agent_status(websocket: WebSocket) -> None:
     """Push real-time agent status updates over WebSocket.
 

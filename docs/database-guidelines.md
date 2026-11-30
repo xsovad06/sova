@@ -315,10 +315,11 @@ actually ran.
 anything it exports every row of both tables to one JSON file, `<project>/.claude/memories-export-<UTC timestamp,
 microseconds>.json`, with the keys `memories` and `memory_edges`. `_run_migrations(engine, project_dir)` hands the
 migration the project's `.claude/` through the Alembic config (`MEMORIES_EXPORT_DIR_ATTRIBUTE` in
-`sova/db/session.py`, shared with the migration by name); `init_db()` called with no `project_dir` uses the ambient
-project context (`get_project_dir()`, `None` when no context is set) only when the database is that project's own
-`.claude/sova.db`, so the global database (`~/.config/sova/sova.db`) never exports into a project's working tree. A
-run with no project (the bare `alembic` CLI, or the global database) uses the SQLite file's own directory, and any
+`sova/db/session.py`, shared with the migration by name); `init_db()` called with no `project_dir` (allowed only
+with `SOVA_DATABASE_URL` set) uses the ambient project context (`get_project_dir()`, `None` when no context is set)
+only when that URL is the project's own `.claude/sova.db` file, so a database outside the project never exports into
+its working tree. A run with no project (the bare `alembic` CLI, or a database outside every project) uses the SQLite
+file's own directory, and any
 other database falls back to the stable `~/.config/sova`, never the current directory. The absolute path, the row counts and where the location came from
 (`project`, `database_file` or `fallback_state_dir`) are logged at WARNING as `db.memories_exported`. Each
 machine or installation runs the migration on its own database and writes its own file. On a database shared by
@@ -350,6 +351,17 @@ whose process runs the migration first receives the export, and it holds every p
 ## Multi-Project DB Support
 
 `init_db_for_project()` caches per-project engines in `_engines: dict[str, tuple]` keyed by URL. `get_session(project_dir=...)` routes to the correct engine. Each project gets its own `.claude/sova.db` file.
+
+### No project, no session
+
+`get_session()` resolves its database from, in order, the explicit `project_dir`, the ambient project context, the
+database an earlier `init_db(project_dir)` bound, and `SOVA_DATABASE_URL`. When none applies it raises
+`ProjectNotResolvedError` (`sova/db/session.py`), and so does `init_db()` called with neither a `project_dir` nor the
+URL: nothing opens the home-directory default (`~/.config/sova/sova.db`) any more, since it collected rows of every
+project that reached it unresolved. An existing file there is left alone and no longer read; `sova db status` and
+`sova db backup` still name that location. A dashboard request that resolves no project (an unknown `/p/{slug}/`)
+answers 404 through `create_app()`'s handler. Work that runs outside a request (a background task, a scheduler loop)
+passes `project_dir` explicitly.
 
 ### PostgreSQL: one database per project, never shared
 

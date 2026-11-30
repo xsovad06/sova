@@ -461,6 +461,7 @@ class TestA2ARouter:
             assert resp.status_code == 200
             data = resp.json()
             assert data["name"] == "sova-developer"
+            assert data["url"] == "http://test"
             assert len(data["skills"]) == 1
             assert data["skills"][0]["id"] == "developer"
 

@@ -21,7 +21,7 @@ from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.api.a2a")
 
-router = APIRouter(tags=["a2a"])
+router = APIRouter(prefix="/a2a", tags=["a2a"])
 
 
 def _get_a2a_config() -> ProjectConfig | None:
@@ -37,6 +37,20 @@ def _require_a2a_enabled() -> None:
     cfg = _get_a2a_config()
     if cfg is None or not cfg.a2a.enabled:
         raise HTTPException(status_code=404, detail="A2A protocol is disabled")
+
+
+def _card_endpoint_base(request: Request, cfg: ProjectConfig | None) -> str:
+    """The base URL a role card advertises: ``a2a.endpoint_base`` when set, else the request's own base.
+
+    A hub serves a project's A2A routes only under ``/p/{slug}``, so on a hub the slug prefix is appended to
+    either base (unless the configured one already ends with it): a card pointing at the root would send A2A
+    clients to ``/a2a/...``, which a hub does not route.
+    """
+    base = ((cfg.a2a.endpoint_base if cfg else "") or str(request.base_url)).rstrip("/")
+    slug = request.path_params.get("slug")
+    if slug and not base.endswith(f"/p/{slug}"):
+        base = f"{base}/p/{slug}"
+    return base
 
 
 def _parse_run_id(task_id: str) -> int | None:
@@ -158,9 +172,7 @@ async def cancel_a2a_task(
 async def role_agent_card(request: Request, role: str):
     """Return the A2A Agent Card for a specific SOVA role."""
     _require_a2a_enabled()
-    cfg = _get_a2a_config()
-    endpoint_base = (cfg.a2a.endpoint_base if cfg else "") or str(request.base_url).rstrip("/")
-    card = generate_role_card(role, endpoint_base=endpoint_base)
+    card = generate_role_card(role, endpoint_base=_card_endpoint_base(request, _get_a2a_config()))
     if card is None:
         raise HTTPException(status_code=404, detail=f"Unknown role: {role}")
     return card
