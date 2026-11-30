@@ -1006,17 +1006,15 @@ async def test_init_db_exports_old_memories_into_the_project_claude_dir(tmp_path
         await close_db()
 
 
-async def test_init_db_without_project_dir_exports_next_to_the_global_db(tmp_path: Path, monkeypatch) -> None:
-    """The bare ``init_db()`` uses the global database, so its export never lands in an ambient project."""
+async def test_init_db_on_a_database_outside_the_project_exports_next_to_it(tmp_path: Path, monkeypatch) -> None:
+    """A bare ``init_db()`` on a ``SOVA_DATABASE_URL`` outside the ambient project never exports into that project."""
     import asyncio
 
     from alembic import command
 
-    monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
-    home = tmp_path / "home"
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
-    db_path = home / ".config" / "sova" / "sova.db"
+    db_path = tmp_path / "shared" / "sova.db"
     db_path.parent.mkdir(parents=True)
+    monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
     project = tmp_path / "project"
     project.mkdir()
     await asyncio.to_thread(command.upgrade, _alembic_config_for(db_path), "043")
@@ -1042,15 +1040,22 @@ async def test_ambient_project_owning_matches_only_the_project_database(tmp_path
     assert _ambient_project_owning(_get_database_url(None)) is None
 
 
-async def test_init_db_ambient_project_owning_the_database_receives_the_export(tmp_path: Path, monkeypatch) -> None:
-    """A bare ``init_db()`` whose resolved database is the ambient project's own file exports under that project."""
+def _point_home_at(monkeypatch, home: Path) -> None:
+    """Send every way of finding a home directory to ``home``, so a default database would be created there."""
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+
+
+async def test_init_db_url_naming_the_project_database_exports_under_that_project(tmp_path: Path, monkeypatch) -> None:
+    """A bare ``init_db()`` whose ``SOVA_DATABASE_URL`` names the ambient project's own file exports under it."""
     import asyncio
 
     from alembic import command
 
     from sova.db import session as session_mod
 
-    monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
     home = tmp_path / "home"
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     project = tmp_path / "project"
@@ -1059,13 +1064,8 @@ async def test_init_db_ambient_project_owning_the_database_receives_the_export(t
     await asyncio.to_thread(command.upgrade, _alembic_config_for(db_path), "043")
     _seed_memories(db_path, edges=True)
     monkeypatch.setattr("sova.config.context.get_project_dir", lambda: project)
-    # The bare call resolves the ambient project's database, as the server does once its context is set.
-    original_url = session_mod._get_database_url
-    monkeypatch.setattr(
-        session_mod,
-        "_get_database_url",
-        lambda project_dir=None, **kw: original_url(project_dir if project_dir is not None else project, **kw),
-    )
+    # The bare call names the ambient project's own database file through the URL.
+    monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
     # The project's own file and the database file's directory coincide, so the file location alone
     # cannot show which branch chose it: record the project handed to the migration as well.
     handed: list[Path | None] = []
@@ -1087,26 +1087,56 @@ async def test_init_db_ambient_project_owning_the_database_receives_the_export(t
         await close_db()
 
 
-async def test_init_db_with_no_project_context_writes_nothing_under_the_cwd(tmp_path: Path, monkeypatch) -> None:
-    import asyncio
-
-    from alembic import command
+@pytest.mark.parametrize(
+    ("open_db", "advice"),
+    [
+        # init_db() ignores the request's project context, so its message does not offer it as a way out.
+        pytest.param(init_db, r"init_db\(\) needs project_dir or SOVA_DATABASE_URL", id="init_db"),
+        pytest.param(get_session, r"set the project context", id="get_session"),
+    ],
+)
+async def test_no_resolvable_project_raises_and_creates_no_database(
+    tmp_path: Path, monkeypatch, open_db, advice: str
+) -> None:
+    """No project_dir, context, bound database or URL: a named error, and no home-directory database is created."""
+    import sova.db.session as session_module
+    from sova.db.session import ProjectNotResolvedError
 
     monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
     home = tmp_path / "home"
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
-    db_path = home / ".config" / "sova" / "sova.db"
-    db_path.parent.mkdir(parents=True)
+    _point_home_at(monkeypatch, home)
+    monkeypatch.setattr(session_module, "_engine", None)
+    monkeypatch.setattr(session_module, "_session_factory", None)
+    monkeypatch.setattr("sova.config.context.get_project_dir", lambda: None)
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     monkeypatch.chdir(cwd)
-    await asyncio.to_thread(command.upgrade, _alembic_config_for(db_path), "043")
-    _seed_memories(db_path, edges=False)
 
-    await init_db()
+    with pytest.raises(ProjectNotResolvedError, match=advice):
+        await open_db()
+
+    assert not home.exists()
+    assert not (cwd / ".claude").exists()
+
+
+async def test_bare_get_session_opens_the_database_named_by_the_url(tmp_path: Path, monkeypatch) -> None:
+    """With ``SOVA_DATABASE_URL`` set and no project_dir, context or bound engine, a bare call still opens a session."""
+    import sova.db.session as session_module
+
+    home = tmp_path / "home"
+    _point_home_at(monkeypatch, home)
+    db_path = tmp_path / "named" / "sova.db"
+    db_path.parent.mkdir()
+    monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
+    monkeypatch.setattr(session_module, "_engine", None)
+    monkeypatch.setattr(session_module, "_session_factory", None)
+    monkeypatch.setattr("sova.config.context.get_project_dir", lambda: None)
+
     try:
-        assert not (cwd / ".claude").exists()
-        assert len(list(db_path.parent.glob("memories-export-*.json"))) == 1
+        async with await get_session() as session:
+            assert (await session.execute(select(1))).scalar_one() == 1
+        assert db_path.exists()
+        assert not home.exists()
     finally:
         await close_db()
 
@@ -3057,6 +3087,39 @@ def test_ensure_db_file_secured_before_open_secures_existing_file(tmp_path) -> N
     _ensure_db_file_secured_before_open(db_path)
 
     assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+
+def test_prepare_connect_args_sqlite_file_is_secured_and_waits_for_locks(tmp_path: Path) -> None:
+    import stat
+
+    from sova.db.session import _prepare_connect_args
+
+    db_path = tmp_path / "sova.db"
+
+    args = _prepare_connect_args(f"sqlite+aiosqlite:///{db_path}", db_path)
+
+    assert args == {"check_same_thread": False, "timeout": 30}
+    assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+
+def test_prepare_connect_args_in_memory_sqlite_creates_no_file(tmp_path: Path, monkeypatch) -> None:
+    from sova.db.session import _prepare_connect_args
+
+    monkeypatch.chdir(tmp_path)
+
+    args = _prepare_connect_args("sqlite+aiosqlite:///:memory:", None)
+
+    assert args == {"check_same_thread": False, "timeout": 30}
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_prepare_connect_args_postgresql_gets_none_and_touches_no_file(tmp_path: Path) -> None:
+    from sova.db.session import _prepare_connect_args
+
+    db_path = tmp_path / "sova.db"
+
+    assert _prepare_connect_args("postgresql+asyncpg://user@host/sova", db_path) == {}
+    assert not db_path.exists()
 
 
 async def test_init_db_secures_new_file_before_engine_opens(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
