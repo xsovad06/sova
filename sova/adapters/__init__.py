@@ -17,10 +17,11 @@ if TYPE_CHECKING:
 log = get_logger(component="adapters")
 
 
-def create_adapter(config: ProjectConfig) -> TaskAdapter:
+def create_adapter(config: ProjectConfig, *, require_configured_github_auth: bool = False) -> TaskAdapter:
     """Create a task adapter from project configuration.
 
-    The adapter type is determined by ``config.task_source.type``.
+    The adapter type is determined by ``config.task_source.type``. GitHub
+    verification can require the configured account's token on every request.
 
     Raises:
         ValueError: If the adapter type is unknown or required config is missing.
@@ -28,7 +29,7 @@ def create_adapter(config: ProjectConfig) -> TaskAdapter:
     adapter_type = config.task_source.type
 
     if adapter_type == "github":
-        return _github_adapter(config)
+        return _github_adapter(config, require_configured_auth=require_configured_github_auth)
 
     if adapter_type == "jira":
         from sova.adapters.jira import JiraAdapter
@@ -70,7 +71,7 @@ def create_adapter(config: ProjectConfig) -> TaskAdapter:
     raise ValueError(f"Unknown adapter type: {adapter_type!r}. Available: github, jira")
 
 
-def _github_adapter(config: ProjectConfig) -> TaskAdapter:
+def _github_adapter(config: ProjectConfig, *, require_configured_auth: bool = False) -> TaskAdapter:
     """The GitHub adapter for *config*: a GitHub project's task source, and a Jira project's PR forge.
 
     One construction path, so the identity and settings a Jira project's PR writes run under cannot drift
@@ -82,6 +83,7 @@ def _github_adapter(config: ProjectConfig) -> TaskAdapter:
         repo=config.github_repo,
         github_user=config.github_user,
         project_number=config.task_source.github_project_number,
+        require_configured_auth=require_configured_auth,
     )
 
 

@@ -15,8 +15,10 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from sova.adapters.base import TaskState
 from sova.config.loader import load_config
 from sova.core.state import TaskStatus
+from sova.dashboard.services.agent_context import jira_credential_error
 from sova.dashboard.services.agent_pool import AgentState
 from sova.dashboard.services.feed_service import FeedEventSeverity, emit_safe
 from sova.db.session import get_session
@@ -156,6 +158,17 @@ async def _load_suitability_check(run_id: int, project_dir: Path) -> str | None:
 PRIOR_STATE_KEY = "prior_state"
 
 
+async def _load_task_run_role(run_id: int, issue: str, project_dir: Path) -> str | None:
+    """Read the saved role for this issue, propagating database failures."""
+    from sova.db.models import TaskRun
+
+    async with await get_session(project_dir=project_dir) as session:
+        run = await session.get(TaskRun, run_id)
+        if run is not None and run.issue_number == (issue or None):
+            return run.role or None
+        return None
+
+
 async def _create_task_run(
     issue: str | None,
     role: str,
@@ -164,8 +177,9 @@ async def _create_task_run(
     pid: int | None = None,
     pr_number: int | None = None,
     assessment: dict | None = None,
+    start_error: str | None = None,
 ) -> int | None:
-    """Create a TaskRun record and return its ID; *assessment* seeds ``assessment_json`` when given."""
+    """Create a TaskRun, already failed if the launch ended before spawn."""
     try:
         from sova.db.models import TaskRun
 
@@ -174,8 +188,10 @@ async def _create_task_run(
                 task_run = TaskRun(
                     issue_number=issue or None,
                     role=role,
-                    status=TaskStatus.RUNNING.value,
+                    status=TaskStatus.FAILED.value if start_error is not None else TaskStatus.RUNNING.value,
                     current_step="agent",
+                    error_message=start_error,
+                    ended_at=datetime.now(timezone.utc) if start_error is not None else None,
                     pid=pid,
                     pr_number=pr_number,
                     assessment_json=assessment,
@@ -269,7 +285,9 @@ def _apply_file_handoff(task_run: object, file_handoff: dict | None, run_id: int
         log.info("task_run.file_handoff_persisted", run_id=run_id, source=file_handoff["source"])
 
 
-def _emit_finalize_event(run_id: int, *, status: str, exit_code: int, agent: AgentState, cost: Decimal) -> None:
+def _emit_finalize_event(
+    run_id: int, *, status: str, exit_code: int, agent: AgentState, cost: Decimal, outcome_error: str | None = None
+) -> None:
     """Emit a feed event for task run finalization."""
     issue = agent.issue
     label = f"#{issue}" if issue else "Agent"
@@ -280,7 +298,9 @@ def _emit_finalize_event(run_id: int, *, status: str, exit_code: int, agent: Age
         sev = FeedEventSeverity.warning
     else:
         sev = FeedEventSeverity.success
-    if exit_code == EXIT_OUTCOME_UNKNOWN:
+    if outcome_error is not None:
+        detail = outcome_error
+    elif exit_code == EXIT_OUTCOME_UNKNOWN:
         detail = "Outcome unknown (adopted run)"
     else:
         detail = f"Exit code: {exit_code}" if exit_code != 0 else None
@@ -370,7 +390,9 @@ async def _dequeue_pr_entry(session: object, run_id: int) -> None:
         log.warning("task_run.pr_dequeue_failed", run_id=run_id, exc_info=True)
 
 
-async def _finalize_task_run(run_id: int, *, exit_code: int, agent: AgentState) -> bool:
+async def _finalize_task_run(
+    run_id: int, *, exit_code: int, agent: AgentState, outcome_error: str | None = None
+) -> bool:
     """Update the TaskRun with final status and cost.
 
     Status is only updated if not already terminal (the WorkflowEngine may
@@ -428,7 +450,9 @@ async def _finalize_task_run(run_id: int, *, exit_code: int, agent: AgentState) 
                 task_run.termination_reason = termination_reason
                 task_run.ended_at = datetime.now(timezone.utc)
                 if exit_code != 0:
-                    message = _build_exit_failure_message(exit_code, agent.output_lines, task_run.current_step)
+                    message = outcome_error
+                    if message is None:
+                        message = _build_exit_failure_message(exit_code, agent.output_lines, task_run.current_step)
                     if termination_reason == "external_signal":
                         snapshot = _memory_snapshot_text()
                         if snapshot:
@@ -444,9 +468,13 @@ async def _finalize_task_run(run_id: int, *, exit_code: int, agent: AgentState) 
                 await _finalize_orphaned_steps(session, run_id)
 
         log.info("task_run.finalized", run_id=run_id, status=status, cost=float(cost))
-        _emit_finalize_event(run_id, status=status, exit_code=exit_code, agent=agent, cost=cost)
+        _emit_finalize_event(
+            run_id, status=status, exit_code=exit_code, agent=agent, cost=cost, outcome_error=outcome_error
+        )
 
-        if status in ("failed", "interrupted", "stopped"):
+        # A lost triage exit or an unverified update does not prove the run owns the current labels.
+        triage_unverified = agent.role == "triage" and (outcome_error is not None or exit_code == EXIT_OUTCOME_UNKNOWN)
+        if status in ("failed", "interrupted", "stopped") and not triage_unverified:
             from sova.dashboard.services.agent_recovery import rollback_issue_state
 
             try:
@@ -700,13 +728,10 @@ async def _check_address_summary(agent: AgentState) -> tuple[bool | None, bool]:
 
 
 class OutcomeValidation(NamedTuple):
-    """Result of validating a command run's outcome.
+    """Result of validating a run's expected remote outcome.
 
-    ``network_blocked`` means the verification itself could not reach GitHub,
-    so the run's real outcome is unknown rather than known-bad. Callers record
-    that as "interrupted" instead of "failed": every tier of these validators
-    needs the network, so an outage otherwise produces a confident accusation
-    that the agent did nothing.
+    ``network_blocked`` means the required remote evidence was unavailable.
+    Callers record the unverified outcome as "interrupted".
     """
 
     failure_reason: str | None
@@ -1310,12 +1335,55 @@ async def _check_pipeline_steps(
     return await _check_interrupted_step(run_id, session)
 
 
-async def _validate_pipeline_outcome(run_id: int, agent: AgentState) -> str | None:
-    """Validate that a pipeline-based role actually executed its workflow steps.
+_TRIAGE_STATE_LABELS = {
+    TaskState.TRIAGED: "agent:triaged",
+    TaskState.NEEDS_SPEC: "agent:needs-spec",
+    TaskState.HUMAN_ONLY: "agent:human-only",
+}
+_TRIAGE_OUTCOME_TIMEOUT_S = 15
 
-    Returns an error message if the pipeline was bypassed, None if OK or
-    not a pipeline role.
-    """
+
+async def _validate_triage_outcome(run_id: int, agent: AgentState) -> OutcomeValidation:
+    """Require a trusted CLI exit and the tracker state label a writing triage run should leave."""
+    from sova.adapters import close_adapter, create_adapter
+
+    if agent.runtime_name is not None:
+        return OutcomeValidation(
+            "Triage ran through a coding-agent wrapper. Its command exit could not be verified. Retry triage."
+        )
+    if not agent.issue:
+        return OutcomeValidation("Triage could not be verified because the run has no associated issue.")
+
+    try:
+        cfg = await asyncio.to_thread(load_config, agent.project_dir)
+        if cfg.triage.mode == "dry_run" or not cfg.triage.write_transition:
+            return _VALID
+        if error := jira_credential_error(cfg):
+            return OutcomeValidation(error, network_blocked=True)
+        async with asyncio.timeout(_TRIAGE_OUTCOME_TIMEOUT_S):
+            adapter = create_adapter(cfg, require_configured_github_auth=True)
+            try:
+                task = await adapter.get_task(agent.issue)
+            finally:
+                await close_adapter(adapter)
+    except Exception:  # noqa: BLE001 (an unreadable tracker cannot confirm a successful triage)
+        log.warning("validate_triage.tracker_read_failed", run_id=run_id, issue=agent.issue, exc_info=True)
+        return OutcomeValidation(
+            f"Could not verify triage on the tracker for {agent.issue}. Check tracker access before retrying.",
+            network_blocked=True,
+        )
+
+    label = _TRIAGE_STATE_LABELS.get(task.state)
+    if label is None or label not in task.labels:
+        return OutcomeValidation(
+            f"Triage did not leave the expected state label on the tracker for {task.id} "
+            f"(state: {task.state.value}). Check tracker write permissions and retry."
+        )
+    return _VALID
+
+
+async def _validate_pipeline_outcome(run_id: int, agent: AgentState) -> str | None:
+    """Return a failure reason for a bypassed workflow."""
     if not agent.role or agent.role not in _PIPELINE_ROLES:
         return None
 

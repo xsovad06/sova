@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -34,6 +35,22 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows", "no_launch_gh")
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def researched_launch_issue(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from sova.adapters.base import Task, TaskState
+    from sova.dashboard.services import agent_lifecycle
+
+    monkeypatch.setattr(
+        agent_lifecycle,
+        "fetch_launch_task",
+        AsyncMock(side_effect=lambda issue, _: Task(issue, "Issue", state=TaskState.RESEARCHED)),
+    )
+    monkeypatch.setattr(agent_lifecycle, "_transition_to_in_progress", AsyncMock())
+
+
+@pytest.mark.usefixtures("researched_launch_issue")
 class TestDuplicateAgentPrevention:
     async def test_start_agent_rejects_duplicate_issue(self) -> None:
         """Starting an agent for an issue that already has one running should fail."""
@@ -228,7 +245,8 @@ class TestDuplicateAgentPrevention:
         assert result["status"] == "started"
         mock_transition.assert_not_called()
 
-    async def test_start_agent_includes_run_id_in_prompt(self) -> None:
+    @pytest.mark.parametrize("role", ["developer", None], ids=["explicit", "dispatched"])
+    async def test_start_agent_includes_run_id_in_prompt(self, role: str | None) -> None:
         """Developer role uses spawn_direct with --run-id in cmd_parts."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -260,13 +278,15 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
             patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
         ):
-            result = await start_agent("99")
+            result = await start_agent("99", role=role)
 
         assert result["status"] == "started"
         assert mock_spawn_direct.call_args is not None, "spawn_direct() was never called"
         cmd_parts = mock_spawn_direct.call_args[0][0]
         assert "--run-id" in cmd_parts
         assert "7" in cmd_parts
+        assert cmd_parts[cmd_parts.index("--role") + 1] == "developer"
+        assert "--canonical-role" in cmd_parts
 
     async def test_start_agent_uses_runtime_for_non_pipeline_roles(self) -> None:
         """The custom role goes through runtime.spawn(), never spawn_direct()."""
@@ -771,7 +791,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
             patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
         ):
-            result = await start_agent("99")
+            result = await start_agent("99", role="developer")
 
         assert result["status"] == "started"
         assert pa.agents[7].stream_parser is None
@@ -1283,6 +1303,232 @@ class TestDuplicateAgentPrevention:
 
 
 @pytest.mark.usefixtures("stub_collision_cleanup")
+class TestTriageLaunchCredentials:
+    @pytest.mark.parametrize(
+        ("role", "saved_issue"),
+        [
+            pytest.param("triage", None, id="explicit"),
+            pytest.param("triage-alias", None, id="explicit-nickname"),
+            pytest.param(None, None, id="dispatched"),
+            pytest.param(None, "53014", id="resumed-canonical-role"),
+            pytest.param(None, "53015", id="resume-role-from-another-issue-ignored"),
+        ],
+    )
+    async def test_codex_triage_spawns_trusted_cli(
+        self,
+        role: str | None,
+        saved_issue: str | None,
+        tmp_path: Path,
+        seed_config: Callable[..., None],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sova.adapters.base import Task
+        from sova.dashboard.services import agent_lifecycle
+        from sova.ipc.codex_runtime import CodexRuntime
+        from tests.process_fakes import FakeAgentProcess
+
+        seed_config(
+            tmp_path,
+            agent={"runtime": "codex"},
+            task_source={"type": "jira", "jira_api_token": "jira-token"},
+            github_user="configured",
+            roles={"nicknames": {"triage-alias": "triage", "triage": "developer"}}
+            if role == "triage-alias" or saved_issue is not None
+            else {},
+        )
+        monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / '.claude' / 'sova.db'}")
+        resume_run_id = None
+        if saved_issue is not None:
+            from sova.dashboard.services.agent_db import _create_task_run
+
+            resume_run_id = await _create_task_run(
+                saved_issue,
+                "triage" if saved_issue == "53014" else "developer",
+                tmp_path,
+                start_error="Previous run failed",
+            )
+            assert resume_run_id is not None
+        pa = ProjectAgents(project_dir=tmp_path)
+        process = FakeAgentProcess()
+        spawn = AsyncMock(return_value=process)
+        resolve_gh = AsyncMock(return_value=None)
+        with (
+            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_runtime", return_value=CodexRuntime()),
+            patch.object(CodexRuntime, "spawn", AsyncMock(return_value=process)) as wrapper,
+            patch.object(agent_lifecycle, "spawn_direct", spawn),
+            patch.object(
+                agent_lifecycle, "fetch_launch_task", AsyncMock(return_value=Task("53014", "Backlog"))
+            ) as fetch_task,
+            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
+            patch.object(agent_lifecycle, "_start_resource_monitoring"),
+            patch("sova.utils.gh.resolve_gh_env", resolve_gh),
+        ):
+            try:
+                result = await agent_lifecycle.start_agent("53014", role=role, force=True, resume_run_id=resume_run_id)
+                assert result["status"] == "started"
+                run_id = result["run_id"]
+                cmd_parts = spawn.call_args.args[0]
+                assert cmd_parts[:5] == ["sova", "run", "53014", "--run-id", str(run_id)]
+                assert cmd_parts[cmd_parts.index("--role") + 1] == "triage"
+                assert "--canonical-role" in cmd_parts
+                if resume_run_id is not None:
+                    assert cmd_parts[cmd_parts.index("--resume") + 1] == str(resume_run_id)
+                if role is not None or saved_issue == "53014":
+                    fetch_task.assert_not_awaited()
+                else:
+                    fetch_task.assert_awaited_once_with("53014", tmp_path)
+                wrapper.assert_not_awaited()
+                resolve_gh.assert_not_awaited()
+                async with await get_session(project_dir=tmp_path) as session:
+                    run = await session.get(TaskRun, run_id)
+                    assert run.role == pa.agents[run_id].role == "triage"
+                    assert pa.agents[run_id].output_writer is not None
+            finally:
+                process.finish()
+                for agent in pa.agents.values():
+                    await asyncio.gather(agent.reader_task, agent.stderr_task)
+                await cancel_background_tasks()
+
+    async def test_resume_stops_when_saved_role_cannot_be_read(self, tmp_path: Path) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sqlalchemy.exc import OperationalError
+
+        from sova.dashboard.services import agent_db, agent_lifecycle
+
+        pa = ProjectAgents(project_dir=tmp_path)
+        with (
+            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_db, "get_session", AsyncMock(side_effect=OperationalError(None, None, OSError()))),
+            patch.object(agent_lifecycle, "fetch_launch_task", new_callable=AsyncMock) as fetch_task,
+            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock) as create_run,
+            patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock) as spawn,
+            patch.object(agent_lifecycle, "_project_runtime_async", new_callable=AsyncMock) as runtime,
+        ):
+            result = await agent_lifecycle.start_agent("53014", force=True, resume_run_id=27)
+
+        assert result["code"] == "resume_role_unavailable"
+        assert "run #27" in result["error"]
+        assert "database" in result["error"]
+        fetch_task.assert_not_awaited()
+        create_run.assert_not_awaited()
+        spawn.assert_not_awaited()
+        runtime.assert_not_awaited()
+
+    @pytest.mark.parametrize("role", ["triage", None], ids=["explicit", "dispatched"])
+    async def test_unreadable_jira_keychain_blocks_launch(
+        self, role: str | None, tmp_path: Path, seed_config: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock, patch
+
+        from sova.dashboard.services import agent_lifecycle
+        from sova.dashboard.services.work_service import get_work_detail, get_work_history
+        from sova.llm import keyring_store
+
+        seed_config(
+            tmp_path,
+            agent={"runtime": "codex"},
+            task_source={"type": "jira", "jira_api_token": keyring_store.SENTINEL},
+        )
+        get_password = Mock(side_effect=RuntimeError("macOS Keychain error (-50)"))
+        monkeypatch.setattr(keyring_store, "is_keyring_available", lambda: True)
+        monkeypatch.setattr(keyring_store, "keyring", SimpleNamespace(get_password=get_password))
+        monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / '.claude' / 'sova.db'}")
+        pa = ProjectAgents(project_dir=tmp_path)
+        with (
+            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(
+                agent_lifecycle, "spawn_direct", AsyncMock(side_effect=AssertionError("unauthorized spawn"))
+            ) as spawn,
+            patch.object(
+                agent_lifecycle, "_project_runtime_async", AsyncMock(side_effect=AssertionError("unauthorized spawn"))
+            ) as runtime,
+        ):
+            result = await agent_lifecycle.start_agent("53014", role=role, force=True)
+
+        assert "Jira API token" in result["error"]
+        assert "Keychain" in result["error"]
+        get_password.assert_called_with(
+            keyring_store.SERVICE_NAME,
+            keyring_store.scoped_secret_name(keyring_store.JIRA_TOKEN_KEY, tmp_path, keyring_store.JIRA_SCOPE),
+        )
+        spawn.assert_not_awaited()
+        runtime.assert_not_awaited()
+        assert not pa.agents
+        async with await get_session(project_dir=tmp_path) as session:
+            history = await get_work_history(session, status="failed")
+            detail = await get_work_detail(session, result["run_id"], tmp_path)
+        assert history["tasks"][0]["error_message"] == result["error"]
+        assert detail is not None
+        assert detail["run"]["status"] == "failed"
+        assert detail["run"]["error_message"] == result["error"]
+
+    @pytest.mark.parametrize(("tracker", "role"), [("jira", "reviewer"), ("github", None)])
+    async def test_launch_refuses_ambient_github_token(
+        self,
+        tracker: str,
+        role: str | None,
+        tmp_path: Path,
+        seed_config: Callable[..., None],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sova.dashboard.services import agent_lifecycle
+
+        seed_config(
+            tmp_path,
+            agent={"runtime": "codex"},
+            task_source={"type": tracker, "jira_api_token": "jira-token"},
+            github_user="configured",
+        )
+        monkeypatch.setenv("GH_TOKEN", "ambient-token")
+        monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / '.claude' / 'sova.db'}")
+        pa = ProjectAgents(project_dir=tmp_path)
+        with (
+            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "fetch_launch_task", new_callable=AsyncMock) as fetch_task,
+            patch.object(
+                agent_lifecycle, "spawn_direct", AsyncMock(side_effect=AssertionError("unauthorized spawn"))
+            ) as spawn,
+            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None) as resolve_gh,
+        ):
+            result = await agent_lifecycle.start_agent("53014", role=role, force=True)
+
+        assert "configured" in result["error"]
+        assert "gh auth login" in result["error"]
+        assert "ambient-token" not in result["error"]
+        resolve_gh.assert_awaited_with("configured")
+        fetch_task.assert_not_awaited()
+        spawn.assert_not_awaited()
+        async with await get_session(project_dir=tmp_path) as session:
+            run = await session.get(TaskRun, result["run_id"])
+            assert (run.role, run.status, run.error_message) == (role or "", "failed", result["error"])
+
+    async def test_roleless_launch_fails_before_spawn_when_tracker_read_fails(self, tmp_path: Path) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sova.dashboard.services import agent_lifecycle
+
+        pa = ProjectAgents(project_dir=tmp_path)
+        with (
+            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "fetch_launch_task", new_callable=AsyncMock, return_value=None),
+            patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock) as spawn,
+            patch.object(agent_lifecycle, "_project_runtime_async", new_callable=AsyncMock) as runtime,
+        ):
+            result = await agent_lifecycle.start_agent("53014", force=True)
+
+        assert result["code"] == "role_unresolved"
+        assert "pick an explicit role" in result["error"]
+        spawn.assert_not_awaited()
+        runtime.assert_not_awaited()
+
+
 class TestStartCommandWorktreeResolution:
     """start_command() should use an existing worktree as cwd when available."""
 
@@ -1639,6 +1885,11 @@ class TestStartCommandWorktreeResolution:
 
         with (
             patch(
+                "sova.dashboard.services.agent_context.runtime_stash_pathspecs",
+                new_callable=AsyncMock,
+                return_value=exclude_pathspecs(STASH_EXCLUDED_PATHS),
+            ) as stash_pathspecs,
+            patch(
                 "sova.dashboard.services.agent_context.find_worktree_by_branch",
                 new_callable=AsyncMock,
                 return_value=tmp_path,
@@ -1680,9 +1931,7 @@ class TestStartCommandWorktreeResolution:
             call("git", "stash", "pop", cwd=tmp_path, timeout=10),
         ]
         # The stash-pathspec probe runs on this request path too, so it gets the same 10 s budget.
-        from sova.dashboard.services import agent_context
-
-        agent_context.runtime_stash_pathspecs.assert_awaited_once_with(STASH_EXCLUDED_PATHS, tmp_path, timeout=10)
+        stash_pathspecs.assert_awaited_once_with(STASH_EXCLUDED_PATHS, tmp_path, timeout=10)
 
     async def test_resolve_issue_worktree_skips_pop_when_only_runtime_files_are_dirty(self, tmp_path: Path) -> None:
         """Runtime files make the checkout dirty but stay out of the stash, so nothing is popped (#1402)."""
@@ -1702,6 +1951,11 @@ class TestStartCommandWorktreeResolution:
             ]
         )
         with (
+            patch(
+                "sova.dashboard.services.agent_context.runtime_stash_pathspecs",
+                new_callable=AsyncMock,
+                return_value=exclude_pathspecs(STASH_EXCLUDED_PATHS),
+            ),
             patch(
                 "sova.dashboard.services.agent_context.find_worktree_by_branch",
                 new_callable=AsyncMock,
@@ -1761,6 +2015,11 @@ class TestStartCommandWorktreeResolution:
 
         mock_create = AsyncMock()
         with (
+            patch(
+                "sova.dashboard.services.agent_context.runtime_stash_pathspecs",
+                new_callable=AsyncMock,
+                return_value=exclude_pathspecs(STASH_EXCLUDED_PATHS),
+            ),
             patch(
                 "sova.dashboard.services.agent_context.find_worktree_by_branch",
                 new_callable=AsyncMock,

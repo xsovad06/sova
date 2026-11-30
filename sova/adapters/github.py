@@ -88,9 +88,12 @@ def _priority_lock(repo: str, task_id: str) -> asyncio.Lock:
 class GitHubAdapter(TaskAdapter):
     """Task adapter backed by GitHub Issues and the ``gh`` CLI."""
 
-    def __init__(self, repo: str, github_user: str = "", project_number: int = 0) -> None:
+    def __init__(
+        self, repo: str, github_user: str = "", project_number: int = 0, *, require_configured_auth: bool = False
+    ) -> None:
         super().__init__(repo=repo, github_user=github_user)
         self.project_number = project_number
+        self._require_configured_auth = require_configured_auth
         self._board_meta: _ProjectBoardMeta | None = None
         self._label_locks: dict[str, asyncio.Lock] = {}
 
@@ -118,6 +121,8 @@ class GitHubAdapter(TaskAdapter):
     async def _gh(self, *args: str, **kwargs: object) -> ShellResult:
         """Run a ``gh`` CLI command with per-project auth."""
         env = await resolve_gh_env(self.github_user)
+        if self._require_configured_auth and self.github_user and env is None:
+            raise AdapterError(f"Could not resolve the GitHub token for {self.github_user!r}")
         result = await run("gh", *args, env=env, **kwargs)
         self._track_rate_limit(result)
         return result

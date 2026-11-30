@@ -5,11 +5,13 @@ Separated from agent_lifecycle to isolate context/environment resolution logic.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from sova.commands.catalog import get_canonical_dir
 from sova.config.loader import load_config
@@ -24,7 +26,24 @@ from sova.utils.gh import choose_pr_issue, github_title_or_branch_issue
 from sova.utils.logging import get_logger
 from sova.utils.shell import run as run_shell
 
+if TYPE_CHECKING:
+    from sova.config.models import ProjectConfig
+
 log = get_logger(component="dashboard.control.context")
+
+
+class LaunchCredentialError(RuntimeError):
+    """A configured credential required by the run could not be resolved."""
+
+
+def jira_credential_error(config: ProjectConfig) -> str | None:
+    if config.task_source.type == "jira" and not config.task_source.jira_api_token.strip():
+        return (
+            "SOVA could not read the Jira API token. Save it in Settings or unlock the Keychain for "
+            "the account running the SOVA server. You can also set SOVA_TASK_JIRA_API_TOKEN for the server."
+        )
+    return None
+
 
 _CLAUDE_DIR = ".claude"
 
@@ -536,13 +555,36 @@ def with_check_worker_cap(env: dict[str, str] | None, project_dir: Path) -> dict
     return with_pytest_worker_cap(dict(env) if env is not None else dict(os.environ), project_dir=project_dir)
 
 
-async def _resolve_project_gh_env(project_dir: Path) -> dict[str, str] | None:
-    """Resolve GH_TOKEN env for the project's configured github_user."""
-    try:
-        from sova.utils.gh import resolve_gh_env
+async def _resolve_project_gh_env(
+    project_dir: Path, *, required: bool = False, config: ProjectConfig | None = None
+) -> dict[str, str] | None:
+    """Resolve the configured account's environment, refusing ambient auth for a required account."""
+    from sova.utils.gh import resolve_gh_env
 
-        cfg = load_config(project_dir)
-        return await resolve_gh_env(cfg.github_user)
-    except Exception:  # noqa: BLE001 (config load and gh env resolution fail in unrelated ways)
-        log.debug("gh_env.resolve_failed", exc_info=True)
+    try:
+        cfg = config if config is not None else await asyncio.to_thread(load_config, project_dir)
+    except Exception:  # noqa: BLE001 (optional command launches retain their inherited environment)
+        log.debug("gh_env.config_load_failed", exc_info=True)
+        if required:
+            raise LaunchCredentialError(
+                "SOVA could not load the GitHub account settings. Check the server log."
+            ) from None
         return None
+
+    github_user = cfg.github_user
+    if not github_user:
+        return None
+    try:
+        async with asyncio.timeout(15 if required else None):
+            env = await resolve_gh_env(github_user)
+        if env is not None:
+            return env
+    except Exception:  # noqa: BLE001 (optional auth is best-effort; required auth returns a launch error)
+        log.debug("gh_env.resolve_failed", exc_info=True)
+
+    if required:
+        raise LaunchCredentialError(
+            f"SOVA could not resolve the GitHub token for {github_user!r}. "
+            "Run gh auth login for that account as the user running the SOVA server, then retry."
+        )
+    return None

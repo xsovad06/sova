@@ -19,7 +19,7 @@ import typer
 from httpx import ASGITransport, AsyncClient
 
 from sova.adapters.base import Task, TaskState
-from sova.config.models import RolesConfig
+from sova.config.models import ProjectConfig, RolesConfig
 from sova.dashboard.services import agent_lifecycle, agent_validation
 from sova.dashboard.services.agent_validation import (
     RolePinUnavailable,
@@ -519,10 +519,9 @@ class TestOverrideRolePin:
                 await pin_override_role("7", None, Path("/tmp"))
 
     async def test_start_agent_refuses_a_roleless_override_when_the_state_is_unreadable(self) -> None:
-        p1, p2, p3, p4 = _tracker(["agent:human-only"], state=TaskState.HUMAN_ONLY)
         pa = ProjectAgents()
-        with p1, p2 as create_adapter, p3, p4, ExitStack() as stack:
-            create_adapter.return_value.get_state = AsyncMock(side_effect=RuntimeError("down"))
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(agent_lifecycle, "load_config", return_value=ProjectConfig()))
             mocks = [
                 stack.enter_context(patch_)
                 for patch_ in TestStartAgentSuitability()._patches(pa, AsyncMock(return_value=None))
@@ -536,13 +535,10 @@ class TestOverrideRolePin:
         mocks[6].assert_not_called()  # nothing spawned, so no command without --role
 
     async def test_start_agent_spawns_a_named_role_for_a_roleless_human_only_override(self) -> None:
-        p1, p2, p3, p4 = _tracker(["agent:human-only"], state=TaskState.HUMAN_ONLY)
         pa = ProjectAgents()
         with (
-            p1,
-            p2,
-            p3,
-            p4,
+            patch.object(agent_lifecycle, "load_config", return_value=ProjectConfig()),
+            patch.object(agent_validation, "load_config", return_value=ProjectConfig()),
             patch.object(agent_lifecycle, "_check_issue_conflict", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_check_issue_budget", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value={}),
@@ -555,12 +551,14 @@ class TestOverrideRolePin:
                 for patch_ in TestStartAgentSuitability()._patches(pa, AsyncMock(return_value=None))
             ]
             mocks[6].side_effect = RuntimeError("no spawn in tests")
+            mocks[7].return_value = Task("7", "Human-owned task", state=TaskState.HUMAN_ONLY)
             await start_agent(
                 "7", force=True, enforce_suitability=True, override_suitability=True, _skip_handoff_clear=True
             )
         cmd_parts = mocks[6].call_args.args[0]
         assert cmd_parts[cmd_parts.index("--role") + 1] == "developer"
         assert "--override-suitability" in cmd_parts
+        mocks[7].assert_awaited_once_with("7", pa.project_dir)
 
 
 class TestDeveloperStateCheck:
@@ -699,7 +697,7 @@ class TestStartAgentDeveloperState:
 
         assert result == _refused()
         check.assert_awaited_once()
-        assert check.await_args.kwargs["role"] == role, "the check resolves a role-less start through dispatch()"
+        assert check.await_args.kwargs["role"] == "developer"
         mocks["create"].assert_not_called()
         mocks["spawn"].assert_not_called()
         mocks["transition"].assert_not_called()

@@ -841,7 +841,7 @@ async def start_agent(req: StartAgentRequest) -> dict:
             # The board queues the issue on a full pool and says so; a failure on its card would contradict that.
             action.forget = result.get("code") == NO_FREE_SLOT
             raise HTTPException(status_code=409, detail=_start_error_detail(result))
-        action.message = f"Started the {role} agent"
+        action.message = f"Started the {result.get('role', role)} agent"
     return result
 
 

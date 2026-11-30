@@ -228,6 +228,9 @@ async def _derive_exit_code(
         return 0
     if status in TASK_RUN_TERMINAL:
         return 1
+    if role == "triage":
+        # An unrelated handoff cannot replace the triage CLI's lost exit code.
+        return EXIT_OUTCOME_UNKNOWN
     if issue:
         if await asyncio.to_thread(_find_completion_handoff, project_dir, issue, started_at) is not None:
             return 0

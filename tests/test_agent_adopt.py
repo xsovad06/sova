@@ -12,7 +12,7 @@ import pytest
 
 from sova.dashboard.services import agent_adopt
 from sova.dashboard.services.agent_pool import ProjectAgents
-from sova.ipc.control import FileAgentProcess
+from sova.ipc.control import EXIT_OUTCOME_UNKNOWN, FileAgentProcess
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -155,9 +155,13 @@ class TestDeriveExitCode:
         with self._patched(status):
             assert await agent_adopt._derive_exit_code(1, "5", None, tmp_path, tmp_path / "1.stdout") == 1
 
-    async def test_a_completion_handoff_exits_zero(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(("role", "expected"), [("developer", 0), ("triage", EXIT_OUTCOME_UNKNOWN)])
+    async def test_completion_handoff_is_role_specific(self, tmp_path: Path, role: str, expected: int) -> None:
         with self._patched("running", {"status": "x"}):
-            assert await agent_adopt._derive_exit_code(1, "5", None, tmp_path, tmp_path / "1.stdout") == 0
+            assert (
+                await agent_adopt._derive_exit_code(1, "5", None, tmp_path, tmp_path / "1.stdout", role=role)
+                == expected
+            )
 
     async def test_a_command_run_with_a_success_result_line_exits_zero(self, tmp_path: Path) -> None:
         """A command run is finalized only from the exit code: its row never leaves "running" on its own."""

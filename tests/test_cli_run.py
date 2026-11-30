@@ -98,6 +98,20 @@ class TestRunIssue:
         (task_run,) = asyncio.run(_task_runs(run_project))
         assert (task_run.issue_number, task_run.role) == ("42", "triage")
 
+    @pytest.mark.parametrize("role_args", [("triage", "--canonical-role"), ("triage-alias",)])
+    def test_tracker_selected_role_is_not_reinterpreted_as_a_nickname(
+        self, run_project: Path, role_args: tuple[str, ...]
+    ) -> None:
+        (run_project / "sova.toml").write_text(
+            '[roles.nicknames]\ntriage = "developer"\ntriage-alias = "triage"\n', encoding="utf-8"
+        )
+        run_id = asyncio.run(_seed_run(run_project, issue_number="42", status="running"))
+
+        result = _run("42", "--run-id", str(run_id), "--role", *role_args, project=run_project)
+
+        assert result.exit_code == 0, result.stderr
+        assert "Workflow completed (triage)" in result.stderr
+
     def test_a_role_that_refuses_the_issue_exits_1_with_its_reason(self, run_project: Path, fake_gh: FakeGh) -> None:
         fake_gh.respond_json("issue", "view", "43", payload=_issue(43, state="CLOSED"))
 
