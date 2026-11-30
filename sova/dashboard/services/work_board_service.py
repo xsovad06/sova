@@ -611,10 +611,11 @@ async def _done_today(project_dir: Path | None, now: datetime) -> list[dict] | N
 
     entries: list[tuple[datetime, dict]] = []
     task_source = getattr(cfg, "task_source", None)
+    is_jira = task_source is not None and task_source.type == "jira"
     for pr in merged:
-        issue_numbers = extract_all_linked_issues(pr) or [None]
+        issue_numbers = extract_all_linked_issues(pr, jira_keys=is_jira) or [None]
         jira_key = ""
-        if task_source is not None and task_source.type == "jira" and task_source.jira_project_key:
+        if is_jira and task_source.jira_project_key:
             jira_key = extract_jira_key(pr).upper()
             prefix = f"{task_source.jira_project_key.upper()}-"
             if not jira_key.startswith(prefix):

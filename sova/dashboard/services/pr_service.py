@@ -146,7 +146,7 @@ class ComputedPRState(StrEnum):
     AWAITING_BOT_REREVIEW = "awaiting_bot_rereview"
 
 
-def parse_linked_issue(body: str | None, branch: str = "") -> int | None:
+def parse_linked_issue(body: str | None, branch: str = "", *, jira_keys: bool) -> int | None:
     """Extract the issue number a PR body links to.
 
     GitHub syntax (Closes/Fixes/Resolves/Part of #N) is resolved by
@@ -155,37 +155,39 @@ def parse_linked_issue(body: str | None, branch: str = "") -> int | None:
     ``## Issue`` section is read before the rest of the body. JIRA syntax
     ([PROJ-42](https://...) or JIRA: https://.../browse/PROJ-42) ranks below a GitHub closing
     keyword and above a body whose only GitHub link is "Part of #N", which can name an epic.
+    With *jira_keys* False (a GitHub task source) JIRA syntax is ignored: its number is no GitHub issue.
     """
     if not body:
         return None
     primary = choose_pr_issue(body, branch).primary
     if primary is not None and parse_issue_links(body).closes:
         return int(primary)
-    if jira_key := _explicit_jira_link_key(mask_fenced_blocks(body)):
+    if jira_keys and (jira_key := _explicit_jira_link_key(mask_fenced_blocks(body))):
         return int(jira_key.rsplit("-", 1)[1])
     return int(primary) if primary is not None else None
 
 
-def _title_or_branch_linked_issue(raw: dict) -> int | None:
+def _title_or_branch_linked_issue(raw: dict, *, jira_keys: bool) -> int | None:
     """Fall back to the PR's own title or branch name for a linked issue number.
 
     Used only once closingIssuesReferences and body-keyword parsing have both
     come up empty, by both :func:`_extract_linked_issue` and
     :func:`_extract_all_linked_issues` so they can't disagree on a PR with no
     closing reference and no body keyword (e.g. a ``Part of #N`` PR whose
-    body phrasing a future change misses).
+    body phrasing a future change misses). With *jira_keys* False the ``PROJ-N`` markers are skipped,
+    so a GitHub-tracked PR on a ``feat/PROJ-77-...`` branch is not linked to GitHub issue 77.
     """
     title = raw.get("title") or ""
     m = _TITLE_ISSUE_RE.search(title)
     if m:
         return int(m.group(1))
-    if jira_key := extract_jira_key({"title": title}):
+    if jira_keys and (jira_key := extract_jira_key({"title": title})):
         return int(jira_key.rsplit("-", 1)[1])
     branch = raw.get("headRefName") or ""
     m = _BRANCH_ISSUE_RE.search(branch)
     if m:
         return int(m.group(1))
-    if jira_key := extract_jira_key({"headRefName": branch}):
+    if jira_keys and (jira_key := extract_jira_key({"headRefName": branch})):
         return int(jira_key.rsplit("-", 1)[1])
     return None
 
@@ -245,20 +247,20 @@ def _primary_closing_reference(refs: list[int], raw: dict) -> list[int]:
     return [int(n) for n in choice.candidates]
 
 
-def _extract_linked_issue(raw: dict) -> int | None:
+def _extract_linked_issue(raw: dict, *, jira_keys: bool) -> int | None:
     """Extract linked issue from closingIssuesReferences, PR body, title, or branch.
 
     Priority: closingIssuesReferences (accurate, excludes PR-to-PR refs; the ``## Issue``
     section and the branch name decide which entry is primary, and a branch issue can
     outrank a lone foreign entry, see :func:`_primary_closing_reference`)
     > body keywords (Closes/Fixes/Resolves/Part of #N, JIRA links)
-    > title (#N or [PROJ-N]) > branch (issue-N or PROJ-N).
+    > title (#N or [PROJ-N]) > branch (issue-N or PROJ-N). The Jira forms count only with *jira_keys*.
     """
-    issues = _extract_all_linked_issues(raw)
+    issues = _extract_all_linked_issues(raw, jira_keys=jira_keys)
     return issues[0] if issues else None
 
 
-def _extract_all_linked_issues(raw: dict) -> list[int]:
+def _extract_all_linked_issues(raw: dict, *, jira_keys: bool) -> list[int]:
     """Return all issue numbers linked to a PR from closingIssuesReferences, body,
     or (with the same fallback chain as :func:`_extract_linked_issue`) title/branch.
 
@@ -267,14 +269,18 @@ def _extract_all_linked_issues(raw: dict) -> list[int]:
     is not among those entries (the branch or the ``## Issue`` section overrode every stray closing
     phrase GitHub listed): it is returned alone, because work items and open-PR issue collection
     read this list and would otherwise give each stray issue a duplicate row.
+
+    *jira_keys* False (the project's task source is GitHub) drops the Jira-key fallbacks, which would
+    otherwise turn a ``PROJ-N`` from another tracker into GitHub issue N. It has no default, so a new
+    caller must decide from the task source rather than inherit Jira behavior.
     """
     refs = _closing_references(raw)
     if refs:
         return _primary_closing_reference(refs, raw)
-    single = parse_linked_issue(raw.get("body"), raw.get("headRefName") or "")
+    single = parse_linked_issue(raw.get("body"), raw.get("headRefName") or "", jira_keys=jira_keys)
     if single is not None:
         return [single]
-    fallback = _title_or_branch_linked_issue(raw)
+    fallback = _title_or_branch_linked_issue(raw, jira_keys=jira_keys)
     return [fallback] if fallback is not None else []
 
 
@@ -573,7 +579,11 @@ def _thread_resolution(raw: dict) -> tuple[int | None, int | None, bool | None]:
 
 
 def _enrich_pr(raw: dict, now: float) -> dict:
-    """Transform a raw gh pr list entry into a PR tracker dict."""
+    """Transform a raw gh pr list entry into a PR tracker dict.
+
+    ``raw["_jira_keys"]`` (default True) says whether a Jira key may stand in for the linked issue
+    number (see :func:`_extract_all_linked_issues`).
+    """
     ci_status = _summarize_ci(raw.get("statusCheckRollup"))
     review_decision = raw.get("reviewDecision") or ""
     is_draft = bool(raw.get("isDraft"))
@@ -599,7 +609,7 @@ def _enrich_pr(raw: dict, now: float) -> dict:
     labels = _extract_pr_labels(raw)
     pr_assignees = _extract_pr_assignees(raw)
     commit_count = _count_pr_commits(raw)
-    linked_issues = _extract_all_linked_issues(raw)
+    linked_issues = _extract_all_linked_issues(raw, jira_keys=raw.get("_jira_keys", True))
 
     return {
         "number": raw["number"],
@@ -743,7 +753,10 @@ async def _fetch_open_prs_with_state(
         review_data = {}
     trusted_login = cfg.github_user or await get_active_gh_user() or ""
     handoffs = read_all_handoff_files(project_dir)
+    # A GitHub task source never reads a PROJ-N key as its issue number: GitHub issue N is another task.
+    jira_keys = cfg.task_source.type == "jira"
     for pr in raw_prs:
+        pr["_jira_keys"] = jira_keys
         rd = review_data.get(pr["number"])
         if rd is None:
             pr["_thread_counts"] = None

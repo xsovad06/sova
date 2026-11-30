@@ -98,14 +98,14 @@ def test_pr_jira_key_normalizes_lowercase_link() -> None:
 def test_pr_jira_key_rejects_incidental_title_and_oversized_number() -> None:
     assert extract_jira_key({"title": "Allow TLS-13 cipher configuration"}) == ""
     assert extract_jira_key({"body": f"## Issue\nARVAC-{'9' * 4301}"}) == ""
-    assert parse_linked_issue(f"JIRA: https://jira.example.test/browse/ARVAC-{'9' * 4301}") is None
+    assert parse_linked_issue(f"JIRA: https://jira.example.test/browse/ARVAC-{'9' * 4301}", jira_keys=True) is None
 
 
 def test_bare_jira_key_in_issue_section_does_not_link_a_github_issue() -> None:
     body = "## Issue\nARVAC-42"
 
     assert extract_jira_key({"body": body}) == "ARVAC-42"
-    assert parse_linked_issue(body) is None
+    assert parse_linked_issue(body, jira_keys=True) is None
 
 
 def test_pr_jira_key_ignores_a_body_mention_without_a_link() -> None:
@@ -520,10 +520,10 @@ class TestParseLinkedIssue:
         ],
     )
     def test_parse_linked_issue(self, body: str | None, expected: int | None) -> None:
-        assert parse_linked_issue(body) == expected
+        assert parse_linked_issue(body, jira_keys=True) == expected
 
     def test_branch_breaks_a_tie_between_closing_keywords(self) -> None:
-        assert parse_linked_issue("Closes #12\nCloses #1354", "feat/issue-1354") == 1354
+        assert parse_linked_issue("Closes #12\nCloses #1354", "feat/issue-1354", jira_keys=True) == 1354
 
 
 def _linked_raw(body: str, title: str, branch: str) -> dict:
@@ -593,7 +593,24 @@ class TestExtractLinkedIssue:
         ],
     )
     def test_extract_linked_issue(self, raw: dict, expected: int | None) -> None:
-        assert _extract_linked_issue(raw) == expected
+        assert _extract_linked_issue(raw, jira_keys=True) == expected
+
+    def test_github_task_source_ignores_jira_keys(self) -> None:
+        # A GitHub-tracked project whose PRs carry another tracker's key (PROJ-77) must not get
+        # GitHub issue 77: the reviewer would fetch it and fail.
+        raw = {
+            "number": 10,
+            **_linked_raw(
+                "Task: PROJ-77\nJIRA: https://tracker.example.test/browse/PROJ-77",
+                "feat: [PROJ-77] Some change",
+                "feat/PROJ-77-some-change",
+            ),
+        }
+        assert _extract_all_linked_issues(raw, jira_keys=False) == []
+        assert _enrich_pr({**raw, "_jira_keys": False}, 0)["linked_issue"] is None
+        assert _extract_all_linked_issues(raw, jira_keys=True) == [77]
+        github = {"number": 11, **_linked_raw("Closes #42", "feat: [PROJ-77] x", "feat/PROJ-77-x")}
+        assert _extract_all_linked_issues(github, jira_keys=False) == [42]
 
 
 def _check(conclusion: str, status: str = "COMPLETED") -> dict[str, str]:
@@ -1472,7 +1489,7 @@ class TestExtractAllLinkedIssues:
         ],
     )
     def test_extract_all_linked_issues(self, raw: dict, expected: list[int]) -> None:
-        assert _extract_all_linked_issues(raw) == expected
+        assert _extract_all_linked_issues(raw, jira_keys=True) == expected
 
 
 class TestPrimaryClosingReference:
@@ -1580,14 +1597,14 @@ class TestPrimaryClosingReference:
     )
     def test_primary_closing_reference(self, body: str, branch: str, numbers: tuple[int, ...], expected: int) -> None:
         raw = self._raw(body=body, branch=branch, numbers=numbers)
-        assert _extract_linked_issue(raw) == expected
+        assert _extract_linked_issue(raw, jira_keys=True) == expected
 
     def test_entries_without_number_are_skipped(self) -> None:
         raw = {
             "closingIssuesReferences": [{"foo": "bar"}, {"number": 12}, {"number": 1354}],
             "body": "## Issue\n\nCloses #1354",
         }
-        assert _extract_linked_issue(raw) == 1354
+        assert _extract_linked_issue(raw, jira_keys=True) == 1354
 
     @pytest.fixture(autouse=True)
     def _fresh_tie_log(self) -> None:
@@ -1596,7 +1613,7 @@ class TestPrimaryClosingReference:
     def test_disagreement_is_logged(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #1354")
         with patch("sova.dashboard.services.pr_service.log") as mock_log:
-            _extract_linked_issue(raw)
+            _extract_linked_issue(raw, jira_keys=True)
         mock_log.warning.assert_called_once()
         assert mock_log.warning.call_args.args[0] == "pr_service.multiple_closing_references"
         assert mock_log.warning.call_args.kwargs["chosen"] == 1354
@@ -1606,8 +1623,8 @@ class TestPrimaryClosingReference:
     def test_single_override_logs_one_warning_and_drops_the_foreign_reference(self) -> None:
         raw = self._raw(body="## Issue\n\nPart of #1213", branch="feat/issue-1213", numbers=(42,))
         with patch("sova.dashboard.services.pr_service.log") as mock_log:
-            assert _extract_all_linked_issues(raw) == [1213]
-            assert _extract_all_linked_issues(raw) == [1213]
+            assert _extract_all_linked_issues(raw, jira_keys=True) == [1213]
+            assert _extract_all_linked_issues(raw, jira_keys=True) == [1213]
         mock_log.warning.assert_called_once()
         assert mock_log.warning.call_args.args[0] == "pr_service.closing_reference_overridden"
         assert mock_log.warning.call_args.kwargs["first_listed"] == 42
@@ -1618,29 +1635,29 @@ class TestPrimaryClosingReference:
         from sova.dashboard.services.work_item_service import _open_pr_issues
 
         raw = self._raw(body="## Issue\n\nPart of #1213", branch="feat/issue-1213", numbers=(42,))
-        linked = _extract_all_linked_issues(raw)
-        pr = {"linked_issue": _extract_linked_issue(raw), "linked_issues": linked}
+        linked = _extract_all_linked_issues(raw, jira_keys=True)
+        pr = {"linked_issue": _extract_linked_issue(raw, jira_keys=True), "linked_issues": linked}
         assert _open_pr_issues([pr]) == {1213}
 
     def test_multi_reference_override_of_every_reference_drops_them(self) -> None:
         from sova.dashboard.services.work_item_service import _open_pr_issues
 
         raw = self._raw(body="## Issue\n\nPart of #1213", branch="feat/issue-1213", numbers=(42, 43))
-        linked = _extract_all_linked_issues(raw)
+        linked = _extract_all_linked_issues(raw, jira_keys=True)
         assert linked == [1213]
-        pr = {"linked_issue": _extract_linked_issue(raw), "linked_issues": linked}
+        pr = {"linked_issue": _extract_linked_issue(raw, jira_keys=True), "linked_issues": linked}
         assert _open_pr_issues([pr]) == {1213}
 
     def test_multi_reference_keeps_the_others_when_the_primary_is_listed(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #1354", branch="feat/issue-1354", numbers=(42, 1354))
-        assert _extract_all_linked_issues(raw) == [1354, 42]
+        assert _extract_all_linked_issues(raw, jira_keys=True) == [1354, 42]
 
     def test_changed_decision_on_same_head_is_logged_again(self) -> None:
         stacked = self._raw(body="## Issue\n\nCloses #12", branch="feat/issue-5", numbers=(12,))
         edited = self._raw(body="## Issue\n\nPart of #5", branch="feat/issue-5", numbers=(12,))
         with patch("sova.dashboard.services.pr_service.log") as mock_log:
-            _extract_all_linked_issues(stacked)
-            _extract_all_linked_issues(edited)
+            _extract_all_linked_issues(stacked, jira_keys=True)
+            _extract_all_linked_issues(edited, jira_keys=True)
         mock_log.info.assert_called_once()
         mock_log.warning.assert_called_once()
         assert mock_log.warning.call_args.args[0] == "pr_service.closing_reference_overridden"
@@ -1648,8 +1665,8 @@ class TestPrimaryClosingReference:
     def test_single_stacked_reference_logs_a_branch_mismatch_at_info(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #12", branch="feat/issue-5", numbers=(12,))
         with patch("sova.dashboard.services.pr_service.log") as mock_log:
-            assert _extract_all_linked_issues(raw) == [12]
-            assert _extract_all_linked_issues(raw) == [12]
+            assert _extract_all_linked_issues(raw, jira_keys=True) == [12]
+            assert _extract_all_linked_issues(raw, jira_keys=True) == [12]
         mock_log.warning.assert_not_called()
         mock_log.info.assert_called_once()
         assert mock_log.info.call_args.args[0] == "pr_service.closing_reference_branch_mismatch"
@@ -1659,7 +1676,7 @@ class TestPrimaryClosingReference:
     def test_multi_reference_stacked_pr_logs_at_info_not_warning(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #12", branch="feat/issue-5", numbers=(12, 1354))
         with patch("sova.dashboard.services.pr_service.log") as mock_log:
-            assert _extract_linked_issue(raw) == 12
+            assert _extract_linked_issue(raw, jira_keys=True) == 12
         mock_log.warning.assert_not_called()
         mock_log.info.assert_called_once()
         assert mock_log.info.call_args.args[0] == "pr_service.multiple_closing_references"
@@ -1669,14 +1686,14 @@ class TestPrimaryClosingReference:
     def test_single_reference_without_disagreement_logs_nothing(self, branch: str) -> None:
         raw = self._raw(body="## Issue\n\nCloses #12", branch=branch, numbers=(12,))
         with patch("sova.dashboard.services.pr_service.log") as mock_log:
-            assert _extract_all_linked_issues(raw) == [12]
+            assert _extract_all_linked_issues(raw, jira_keys=True) == [12]
         mock_log.warning.assert_not_called()
         mock_log.info.assert_not_called()
 
     def test_untied_choice_is_logged(self) -> None:
         raw = self._raw()
         with patch("sova.dashboard.services.pr_service.log") as mock_log:
-            assert _extract_linked_issue(raw) == 12
+            assert _extract_linked_issue(raw, jira_keys=True) == 12
         mock_log.info.assert_called_once()
         assert mock_log.info.call_args.kwargs["signal"] == "none"
         mock_log.warning.assert_not_called()
@@ -1684,7 +1701,7 @@ class TestPrimaryClosingReference:
     def test_primary_listed_first_still_logs_the_extra_closing_reference(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #1340", branch="fix/issue-1340", numbers=(1340, 12))
         with patch("sova.dashboard.services.pr_service.log") as mock_log:
-            assert _extract_linked_issue(raw) == 1340
+            assert _extract_linked_issue(raw, jira_keys=True) == 1340
         mock_log.info.assert_called_once()
         assert mock_log.info.call_args.args[0] == "pr_service.multiple_closing_references"
         assert mock_log.info.call_args.kwargs["issues"] == [1340, 12]
@@ -1693,21 +1710,21 @@ class TestPrimaryClosingReference:
     def test_repeated_resolution_of_the_same_pr_head_logs_once(self) -> None:
         raw = {**self._raw(body="## Issue\n\nCloses #1354"), "headRefOid": "abc"}
         with patch("sova.dashboard.services.pr_service.log") as mock_log:
-            _extract_linked_issue(raw)
-            _extract_all_linked_issues(raw)
-            _extract_linked_issue(raw)
+            _extract_linked_issue(raw, jira_keys=True)
+            _extract_all_linked_issues(raw, jira_keys=True)
+            _extract_linked_issue(raw, jira_keys=True)
         mock_log.warning.assert_called_once()
 
     def test_new_head_sha_logs_again(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #1354")
         with patch("sova.dashboard.services.pr_service.log") as mock_log:
-            _extract_linked_issue({**raw, "headRefOid": "abc"})
-            _extract_linked_issue({**raw, "headRefOid": "def"})
+            _extract_linked_issue({**raw, "headRefOid": "abc"}, jira_keys=True)
+            _extract_linked_issue({**raw, "headRefOid": "def"}, jira_keys=True)
         assert mock_log.warning.call_count == 2
 
     def test_all_linked_issues_lists_primary_first(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #1354")
-        assert _extract_all_linked_issues(raw) == [1354, 12]
+        assert _extract_all_linked_issues(raw, jira_keys=True) == [1354, 12]
 
     def test_pr_1351_body_resolves_to_its_own_issue(self) -> None:
         """The incident: GitHub listed #12 (from review-guidance prose) before #1340."""
@@ -1717,8 +1734,8 @@ class TestPrimaryClosingReference:
             "## Issue\n\nCloses #1340\n"
         )
         raw = self._raw(body=body, branch="fix/issue-1340", numbers=(12, 1340))
-        assert _extract_linked_issue(raw) == 1340
-        assert _extract_all_linked_issues(raw) == [1340, 12]
+        assert _extract_linked_issue(raw, jira_keys=True) == 1340
+        assert _extract_all_linked_issues(raw, jira_keys=True) == [1340, 12]
 
     def test_both_extractors_agree_on_primary(self) -> None:
         for raw in (
@@ -1727,7 +1744,7 @@ class TestPrimaryClosingReference:
             self._raw(),
             self._raw(numbers=(5, 6, 7), branch="feat/issue-7"),
         ):
-            assert _extract_all_linked_issues(raw)[0] == _extract_linked_issue(raw)
+            assert _extract_all_linked_issues(raw, jira_keys=True)[0] == _extract_linked_issue(raw, jira_keys=True)
 
 
 _PLAIN_BOT_CR = {"state": "CHANGES_REQUESTED", "author": {"login": "bot[bot]"}}
@@ -1791,6 +1808,28 @@ class TestStaleBotReviewState:
 
 class TestListOpenPrsWithState:
     """Test list_open_prs_with_state exception paths and background tasks."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("source", "expected"), [("github", None), ("jira", 77)])
+    async def test_task_source_decides_whether_a_jira_key_links_the_issue(
+        self, monkeypatch, tmp_path, source: str, expected: int | None
+    ) -> None:
+        """A GitHub task source never turns a PROJ-77 branch into issue 77; a Jira source still does."""
+        from sova.config.models import ProjectConfig, TaskSourceConfig
+        from sova.dashboard.services import pr_service
+
+        for cache in ("_pr_cache", "_pr_cache_generation", "_pr_inflight", "_pr_fetch_failed_until"):
+            monkeypatch.setattr(pr_service, cache, {})
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
+        cfg = ProjectConfig(github_repo="owner/repo", github_user="me", task_source=TaskSourceConfig(type=source))
+        monkeypatch.setattr("sova.dashboard.services.pr_service.load_config", lambda _: cfg)
+        raw_prs = [{"number": 10, **_linked_raw("", "feat: [PROJ-77] Some change", "feat/PROJ-77-some-change")}]
+        monkeypatch.setattr("sova.git.pr.list_open_prs", AsyncMock(return_value=raw_prs))
+        monkeypatch.setattr("sova.git.pr.get_pr_review_data", AsyncMock(return_value={}))
+
+        result = await list_open_prs_with_state()
+
+        assert [pr["linked_issue"] for pr in result] == [expected]
 
     @pytest.mark.asyncio
     async def test_returns_empty_on_config_load_exception(self, monkeypatch, tmp_path) -> None:
