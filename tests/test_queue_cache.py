@@ -314,3 +314,29 @@ class TestInvalidateQueueCache:
             await queue_service.get_priority_queue(Path("/proj"))
 
         assert mock_adapter.list_tasks.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_unreadable_run_history_marks_every_item_runs_unknown():
+    """A failed history read is None, not {}: each item says the history is unknown, never "no runs" (#1425)."""
+    task = _make_task("1")
+    mock_adapter = AsyncMock()
+    mock_adapter.list_tasks = AsyncMock(return_value=[task])
+
+    with (
+        patch("sova.dashboard.services.queue_service.load_config", return_value=_github_cfg()),
+        patch("sova.adapters.create_adapter", return_value=mock_adapter),
+        patch(
+            "sova.dashboard.services.queue_service._get_last_runs_by_issue", new_callable=AsyncMock, return_value=None
+        ),
+    ):
+        unreadable = await queue_service.get_priority_queue(Path("/proj-unreadable"))
+    with (
+        patch("sova.dashboard.services.queue_service.load_config", return_value=_github_cfg()),
+        patch("sova.adapters.create_adapter", return_value=mock_adapter),
+        patch("sova.dashboard.services.queue_service._get_last_runs_by_issue", new_callable=AsyncMock, return_value={}),
+    ):
+        no_runs = await queue_service.get_priority_queue(Path("/proj-no-runs"))
+
+    assert [(item["last_run"], item["runs_unknown"]) for item in unreadable] == [(None, True)]
+    assert [(item["last_run"], item["runs_unknown"]) for item in no_runs] == [(None, False)]
