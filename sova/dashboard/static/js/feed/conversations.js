@@ -6,6 +6,12 @@
 //
 // State lives in this module behind functions. Each tab keeps its own scroll position and input draft, and a running
 // turn keeps running whatever tab is shown.
+//
+// A turn may propose an action (issue #1545): it arrives as a `proposal` socket message and in the conversation's
+// `proposals`, and shows as a confirm card under the answer that proposed it. The card says what confirming will do;
+// Confirm sends the fingerprint of the preview it shows, so a preview that changed meanwhile executes nothing and the
+// card shows the new one. A card sends at most one request at a time (`_deciding`), its buttons stay disabled across
+// re-renders while it does, and a decided card keeps its outcome.
 
 var _TAB_KEY_PREFIX = 'sova.feed.tab:';
 var _ACTIVITY = 'activity';
@@ -21,6 +27,8 @@ var _drafts = {};      // tab -> input text
 var _listSeq = 0;      // bumped by every list request and by every local change to the open set
 var _sending = false;  // a send request is pending: a second submit would start a duplicate turn
 var _convSeq = {};     // id -> sequence of the newest detail request, so an older response never overwrites it
+var _openDrafts = {};  // proposal id -> true while the user has its draft expanded, so a re-render keeps it open
+var _deciding = {};    // proposal id -> 'run' or 'dismiss' while that decision is in flight: one request per card at a time
 
 export function activeTab() { return _active; }
 
@@ -85,6 +93,111 @@ export function tabsHtml(openMetas, active, pastCount) {
   return parts.join('');
 }
 
+// A proposal's state badge: [label, colour token]; a pending one shows none (its buttons say it waits).
+var _PROPOSAL_STATES = {
+  executing: ['Running', 'yellow'],
+  executed: ['Done', 'green'],
+  failed: ['Failed', 'red'],
+  dismissed: ['Dismissed', 'gray']
+};
+var _TERMINAL = { executed: true, failed: true, dismissed: true };
+// While a decision is in flight the card shows what was asked: a dismiss never reads as running.
+var _IN_FLIGHT = { dismiss: ['dismissing', 'Dismissing...', 'gray'], run: ['executing', 'Running', 'yellow'] };
+var _MAX_COMMENT_TARGETS = 3;
+
+function _proposalNote(cls, text) {
+  return text ? '<div class="feed-proposal-note ' + cls + '">' + escapeHtml(text) + '</div>' : '';
+}
+
+function _openAttr(p) { return _openDrafts[p.id] ? ' open' : ''; }
+
+// Remembers which drafts the user expanded: a streamed text or tool event re-renders the conversation, and a draft
+// being read must not fold shut under the reader.
+function _onDraftToggle(e) {
+  var el = e && e.target;
+  var id = el && el.getAttribute && el.getAttribute('data-draft-id');
+  if (!id) return;
+  if (el.open) _openDrafts[id] = true;
+  else delete _openDrafts[id];
+}
+
+// A drafted issue's title, labels and body, folded so a long body does not push the buttons out of view. A comment
+// proposal shows the exact text it would post and the issue it goes to, since the agent wrote it.
+function _draftHtml(p) {
+  var params = p.params || {};
+  if (p.kind !== 'file_issue') return '';
+  if (params.comment_on) {
+    return '<details class="feed-proposal-draft" data-draft-id="' + escapeHtml(String(p.id)) + '"' + _openAttr(p) +
+      '><summary>Comment to post on #' + escapeHtml(String(params.comment_on)) +
+      '</summary><div class="feed-proposal-draft-body">' + escapeHtml(params.body || '') + '</div></details>';
+  }
+  var labels = (params.labels || []).map(function(l) { return badgeHtml(l, { color: 'lavender' }); }).join('');
+  return '<details class="feed-proposal-draft" data-draft-id="' + escapeHtml(String(p.id)) + '"' + _openAttr(p) +
+    '><summary>Draft issue</summary>' +
+    '<div class="feed-proposal-draft-title">' + escapeHtml(params.title || '') + '</div>' +
+    (labels ? '<div class="feed-proposal-draft-labels">' + labels + '</div>' : '') +
+    '<div class="feed-proposal-draft-body">' + escapeHtml(params.body || '') + '</div></details>';
+}
+
+function _resultHtml(p) {
+  var r = p.result || {};
+  if (p.status !== 'executed' || !r.url || !/^https:\/\//.test(String(r.url))) return '';
+  return '<a class="feed-proposal-link" href="' + escapeHtml(r.url) + '" target="_blank" rel="noopener">Open #' +
+    escapeHtml(String(r.number || '')) + '</a>';
+}
+
+function _proposalButtons(p, busy) {
+  var preview = p.preview || {};
+  var attrs = function(action, extra) {
+    var a = { 'data-conv-action': action, 'data-conv-id': String(p.conversation_id), 'data-proposal-id': String(p.id) };
+    return Object.assign(a, extra || {});
+  };
+  // A blocked card asks the server to check again: a preview still blocked is refused there and runs nothing, and one
+  // that cleared comes back as changed, for the user to confirm what it does now.
+  var buttons = [sovaBtn(preview.blocked ? 'Check again' : (p.label || 'Confirm'), {
+    variant: preview.blocked ? 'secondary' : 'primary', size: 'xs', disabled: busy, attrs: attrs('proposal-confirm')
+  })];
+  // A drafted issue can go to an overlapping open issue as a comment instead (no issue is created).
+  if (p.kind === 'file_issue' && !(p.params || {}).comment_on) {
+    var overlap = ((preview.facts || {}).overlap || []).slice(0, _MAX_COMMENT_TARGETS);
+    overlap.forEach(function(entry) {
+      buttons.push(sovaBtn('Add to #' + entry[0] + ' as a comment instead', {
+        variant: 'secondary', size: 'xs', disabled: busy, attrs: attrs('proposal-comment', { 'data-comment-on': String(entry[0]) })
+      }));
+    });
+  }
+  buttons.push(sovaBtn('Dismiss', { variant: 'ghost', size: 'xs', disabled: busy, attrs: attrs('proposal-dismiss') }));
+  return '<div class="feed-proposal-actions">' + buttons.join('') + '</div>';
+}
+
+// One proposal's confirm card. Pure, so a test can call it; every value it interpolates is escaped. *busy* is the
+// decision in flight: 'dismiss', or any other truthy value for a confirm or comment.
+export function proposalHtml(p, busy) {
+  var preview = p.preview || {};
+  var flight = busy && p.status === 'pending' ? _IN_FLIGHT[busy === 'dismiss' ? 'dismiss' : 'run'] : null;
+  var status = flight ? flight[0] : p.status;
+  var state = flight ? [flight[1], flight[2]] : _PROPOSAL_STATES[status];
+  var pending = status === 'pending';
+  var lines = (preview.lines || []).map(function(line) { return '<li>' + escapeHtml(line) + '</li>'; }).join('');
+  var decided = p.decided_by && _TERMINAL[p.status]
+    ? '<div class="feed-proposal-meta">' + escapeHtml((p.status === 'dismissed' ? 'Dismissed by ' : 'Confirmed by ') + p.decided_by) + '</div>'
+    : '';
+  return '<div class="feed-proposal is-' + escapeHtml(status) + '" data-proposal-card="' + escapeHtml(String(p.id)) + '">' +
+    '<div class="feed-proposal-head"><span class="feed-proposal-eyebrow">Proposed action</span>' +
+    (state ? badgeHtml(state[0], { color: state[1] }) : '') + '</div>' +
+    '<div class="feed-proposal-title">' + escapeHtml(preview.summary || p.kind) + '</div>' +
+    (p.reason ? '<div class="feed-proposal-reason">' + escapeHtml(p.reason) + '</div>' : '') +
+    (lines ? (pending ? '<div class="feed-proposal-label">Confirming will</div>' : '') + '<ul class="feed-proposal-lines">' + lines + '</ul>' : '') +
+    _draftHtml(p) +
+    (pending ? _proposalNote('is-notice', p.notice) : '') +
+    (pending && preview.blocked ? _proposalNote('is-blocked', 'Cannot run now: ' + preview.blocked) : '') +
+    (p.status === 'failed' ? _proposalNote('is-error', p.outcome || 'The action failed') : '') +
+    (p.status === 'executed' ? _proposalNote('is-warning', p.warning) : '') +
+    _resultHtml(p) + decided +
+    (pending ? _proposalButtons(p, busy) : '') +
+    '</div>';
+}
+
 function _messageHtml(m) {
   if (m.role === 'user') {
     return '<div class="feed-msg feed-msg-user"><div class="feed-msg-text">' + escapeHtml(m.content) + '</div></div>';
@@ -120,7 +233,42 @@ export function conversationHtml(conv) {
     var hint = meta.issue_number ? 'Ask anything about #' + meta.issue_number + '.' : 'Ask anything about this project.';
     return head + '<p class="feed-empty">' + escapeHtml(hint) + '</p>';
   }
-  return head + messages.map(_messageHtml).join('');
+  // Each card goes under the answer that proposed it; one whose answer is not loaded goes last.
+  var proposals = conv.proposals || [];
+  var ids = {};
+  messages.forEach(function(m) { ids[m.id] = true; });
+  function cards(filter) {
+    return proposals.filter(filter).map(function(p) { return proposalHtml(p, _deciding[p.id] || false); }).join('');
+  }
+  return head + messages.map(function(m) {
+    return _messageHtml(m) + cards(function(p) { return p.message_id === m.id; });
+  }).join('') + cards(function(p) { return !ids[p.message_id]; });
+}
+
+// Whether *incoming* may replace *stored*: a decided proposal is never put back to pending or running by an older copy.
+function _newer(stored, incoming) {
+  return !stored || !_TERMINAL[stored.status] || !!_TERMINAL[incoming.status];
+}
+
+// A fetched list, keeping each decided proposal this tab already holds over an older copy the fetch carried, and
+// keeping one the socket delivered after the fetch read the database (a proposal goes only with its conversation).
+function _mergeProposals(stored, incoming) {
+  var merged = incoming.map(function(p) {
+    var known = (stored || []).find(function(x) { return x.id === p.id; });
+    return _newer(known, p) ? p : known;
+  });
+  (stored || []).forEach(function(p) {
+    if (!incoming.some(function(x) { return x.id === p.id; })) merged.push(p);
+  });
+  return merged.sort(function(a, b) { return a.id - b.id; });
+}
+
+// One copy per proposal id.
+function _upsertProposal(conv, incoming) {
+  var list = conv.proposals || (conv.proposals = []);
+  var at = list.findIndex(function(p) { return p.id === incoming.id; });
+  if (at === -1) list.push(incoming);
+  else if (_newer(list[at], incoming)) list[at] = incoming;
 }
 
 function _pastHtml() {
@@ -202,8 +350,10 @@ function _loadConversation(id) {
   return fetch(apiUrl('/conversations/' + id)).then(_json).then(function(data) {
     if (!_convs[id] || seq !== _convSeq[id]) return;
     var messages = data.messages || [];
+    var proposals = data.proposals || [];
     delete data.messages;
-    _convs[id] = { meta: data, messages: messages };
+    delete data.proposals;
+    _convs[id] = { meta: data, messages: messages, proposals: _mergeProposals(_convs[id].proposals, proposals) };
     _render();
   }).catch(function(e) {
     if (seq !== _convSeq[id]) return;
@@ -241,7 +391,7 @@ function _loadList() {
     _openIds = open.map(function(meta) { return meta.id; });
     open.forEach(function(meta) {
       var known = _convs[meta.id];
-      _convs[meta.id] = { meta: meta, messages: known ? known.messages : null };
+      _convs[meta.id] = { meta: meta, messages: known ? known.messages : null, proposals: known ? known.proposals : [] };
     });
     _past = data.past || [];
     if (_active !== _ACTIVITY && _active !== _PAST && _openIds.indexOf(_active) === -1) _leaveVanishedTab(_active);
@@ -275,7 +425,7 @@ function _hasRunning(messages) {
 
 function _addOpen(meta, turn) {
   _listSeq++;
-  _convs[meta.id] = { meta: meta, messages: turn ? [turn.user_message, turn.assistant_message] : [] };
+  _convs[meta.id] = { meta: meta, messages: turn ? [turn.user_message, turn.assistant_message] : [], proposals: [] };
   if (turn) _convs[meta.id].meta.running = _hasRunning(_convs[meta.id].messages);
   if (_openIds.indexOf(meta.id) === -1) _openIds.push(meta.id);
   _past = _past.filter(function(p) { return p.id !== meta.id; });
@@ -332,6 +482,11 @@ function _applyEvent(msg) {
     _renderTabs();
     return;
   }
+  if (msg.event === 'proposal') {
+    if (msg.proposal) _upsertProposal(conv, msg.proposal);
+    if (String(_active) === String(id)) _renderBody();
+    return;
+  }
   if (msg.event === 'turn_finished') {
     delete _stopping[id];
     conv.meta.running = false;
@@ -351,6 +506,39 @@ function _onMessage(msg) {
   if (msg && msg.type === 'conversation') _applyEvent(msg);
 }
 
+// Confirm, comment instead or dismiss one card: one request at a time per card, its buttons disabled until it ends.
+function _decide(button, action) {
+  var cid = Number(button.getAttribute('data-conv-id'));
+  var pid = Number(button.getAttribute('data-proposal-id'));
+  var conv = _convs[cid];
+  var proposal = conv && (conv.proposals || []).find(function(p) { return p.id === pid; });
+  if (!proposal || proposal.status !== 'pending' || _deciding[pid]) return;
+  _deciding[pid] = action === 'proposal-dismiss' ? 'dismiss' : 'run';
+  button.disabled = true;
+  _renderBody();
+  var base = '/conversations/' + cid + '/proposals/' + pid;
+  var request = action === 'proposal-dismiss'
+    ? _post(base + '/dismiss')
+    : _post(base + '/confirm', Object.assign(
+        { fingerprint: (proposal.preview || {}).fingerprint || '' },
+        action === 'proposal-comment' ? { comment_on: Number(button.getAttribute('data-comment-on')) } : {}
+      ));
+  request.then(function(data) {
+    // Looked up now: a catch-up fetch that answered meanwhile replaced the conversation object the click saw.
+    var current = _convs[cid];
+    if (current && data && data.proposal) _upsertProposal(current, data.proposal);
+    if (data && data.outcome === 'changed') showToast('What this would do has changed; review the card again', 'warning');
+    else if (data && data.outcome === 'refused') showToast('It still cannot run: ' + ((data.proposal && data.proposal.notice) || 'blocked'), 'info');
+  }).catch(function(e) {
+    // The card may already be decided elsewhere (409) or gone (404): show why, then reload what the server holds.
+    _fail(e);
+    _loadConversation(cid);
+  }).then(function() {
+    delete _deciding[pid];
+    _renderBody();
+  });
+}
+
 function _onClick(e) {
   var ask = e.target.closest('[data-feed-ask]');
   if (ask) {
@@ -366,7 +554,9 @@ function _onClick(e) {
   if (!button) return;
   var action = button.getAttribute('data-conv-action');
   var id = button.getAttribute('data-conv-id');
-  if (action === 'show') {
+  if (action === 'proposal-confirm' || action === 'proposal-comment' || action === 'proposal-dismiss') {
+    _decide(button, action);
+  } else if (action === 'show') {
     var tab = button.getAttribute('data-conv-tab');
     _show(tab === _ACTIVITY || tab === _PAST ? tab : Number(tab));
   } else if (action === 'retry') {
@@ -407,6 +597,7 @@ export function init() {
   if (stored === _PAST) _active = _PAST;
   else if (stored && /^\d+$/.test(stored)) _active = Number(stored);
   panel.addEventListener('click', _onClick);
+  panel.addEventListener('toggle', _onDraftToggle, true);
   form.addEventListener('submit', function(e) { e.preventDefault(); _send(); });
   _render();
   subscribeSovaSocket({ onMessage: _onMessage, onOpen: _catchUp, onFallbackPoll: _catchUp, pollIntervalMs: 60000 });
