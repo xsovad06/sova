@@ -781,6 +781,21 @@ class TestDoneToday:
         assert entries[0]["url"] == "https://jira.example.test/browse/ARVAC-7"
         assert entries[0]["pr_author"] == "dsova"
 
+    async def test_github_board_does_not_read_a_jira_key_as_the_issue(self) -> None:
+        from sova.config.models import ProjectConfig, TaskSourceConfig
+
+        midnight = board._local_midnight(self.NOW)
+        pr = self._merged(3, midnight, body="JIRA: https://jira.example.test/browse/PROJ-77")
+        pr["headRefName"] = "feat/PROJ-77-some-change"
+        cfg = ProjectConfig(github_repo="owner/repo", task_source=TaskSourceConfig(type="github"))
+        with (
+            patch("sova.dashboard.services.work_board_service.load_config", return_value=cfg),
+            patch.object(board, "list_merged_prs_since", AsyncMock(return_value=[pr])),
+        ):
+            entries = await board._done_today(PROJECT, self.NOW)
+
+        assert [(entry["number"], entry["pr_number"]) for entry in entries] == [(None, 3)]
+
     async def test_every_merged_pr_is_listed_newest_first_with_its_own_entry(self) -> None:
         midnight = board._local_midnight(self.NOW)
         prs = [
