@@ -766,6 +766,9 @@ class Conversation(Base):
     messages: Mapped[list[ConversationMessage]] = relationship(
         back_populates="conversation", cascade=_CASCADE_ALL_DELETE_ORPHAN
     )
+    proposals: Mapped[list[ConversationProposal]] = relationship(
+        back_populates="conversation", cascade=_CASCADE_ALL_DELETE_ORPHAN
+    )
 
     __table_args__ = (Index("ix_conversations_project_status", "project_dir", "status"),)
 
@@ -796,4 +799,54 @@ class ConversationMessage(Base):
         Index("ix_conversation_messages_conversation_id", "conversation_id"),
         Index("ix_conversation_messages_status", "status"),
         Index("ix_conversation_messages_created_at", "created_at"),
+    )
+
+
+class ProposalStatus(StrEnum):
+    """Lifecycle of a proposed conversation action. Only ``pending`` may be confirmed or dismissed, and only a
+    compare-and-set from ``pending`` to ``executing`` starts a confirm, so a proposal executes at most once."""
+
+    PENDING = "pending"
+    EXECUTING = "executing"
+    EXECUTED = "executed"
+    FAILED = "failed"
+    DISMISSED = "dismissed"
+
+
+class ConversationProposal(Base):
+    """An action a conversation turn proposed (``sova_propose_action``) and the user's decision (issue #1545).
+
+    ``params`` are the registry's normalized params and ``preview`` the ``Preview.to_dict()`` the card shows; a
+    confirm whose recomputed preview differs stores the new one here and stays ``pending`` with ``notice`` saying
+    so. ``outcome`` is the server's reason for a failure, ``result`` and ``warning`` what an executed action did.
+    ``message_id`` is the answer of the turn that proposed it, so the card is shown under that answer.
+    """
+
+    __tablename__ = "conversation_proposals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    conversation_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    message_id: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    kind: Mapped[str] = mapped_column(String(50), nullable=False)
+    params: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    preview: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default=ProposalStatus.PENDING)
+    notice: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    outcome: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    result: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    warning: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    decided_by: Mapped[str] = mapped_column(String(100), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+
+    conversation: Mapped[Conversation] = relationship(back_populates="proposals")
+
+    __table_args__ = (
+        Index("ix_conversation_proposals_conversation_id", "conversation_id"),
+        Index("ix_conversation_proposals_status", "status"),
     )
