@@ -187,3 +187,223 @@ def test_a_second_submit_while_one_is_pending_sends_nothing_more(run: dict) -> N
 def test_a_failed_stop_gives_its_button_back(run: dict) -> None:
     assert run["stopDisabledWhilePending"]
     assert run["stopReenabled"]
+
+
+# Proposed actions (issue #1545): the confirm card's states, one request per click, and the server's answer applied.
+_PROPOSAL_HARNESS = r"""
+import { pathToFileURL } from 'node:url';
+
+const out = {};
+const sockets = [];
+const posts = [];
+const toasts = [];
+const elements = {};
+function el(id) {
+  return { id, hidden: false, innerHTML: '', value: '', placeholder: '', scrollTop: 0, scrollHeight: 0, clientHeight: 0,
+           disabled: false, listeners: {}, attrs: {}, addEventListener(t, fn) { this.listeners[t] = fn; }, focus() {},
+           setAttribute(k, v) { this.attrs[k] = v; } };
+}
+for (const id of ['feed-panel', 'feed-input-form', 'feed-tabs', 'feed-list', 'feed-conversation', 'feed-past', 'feed-input']) {
+  elements[id] = el(id);
+}
+const g = globalThis;
+g.window = { SOVA_PROJECT_SLUG: '' };
+g.document = { getElementById: (id) => elements[id] || null };
+g.apiUrl = (p) => '/api' + p;
+g.escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+g.sovaBtn = (label, opts) => '<button' + (opts.disabled ? ' disabled' : '') + Object.entries(opts.attrs || {}).map(([k, v]) => ' ' + k + '="' + v + '"').join('') + '>' + g.escapeHtml(label) + '</button>';
+g.badgeHtml = (label, opts) => '<span class="sova-badge ' + opts.color + '">' + g.escapeHtml(label) + '</span>';
+g.safeStorageGet = () => '7';
+g.safeStorageSet = () => {};
+g.showToast = (msg, kind) => toasts.push([msg, kind]);
+g.sovaConfirm = async () => true;
+g.subscribeSovaSocket = (opts) => { sockets.push(opts); return { unsubscribe() {} }; };
+
+const preview = { summary: 'Clean up after #42', lines: ['Remove worktree /w/42 (feat/issue-42)', 'Delete local branch feat/issue-42'],
+                  blocked: '', facts: {}, fingerprint: 'fp1' };
+const proposal = { id: 3, conversation_id: 7, message_id: 2, kind: 'cleanup_after_run', label: 'Clean up',
+                   params: { issue: '42' }, reason: 'Merged <b>then</b> failed', preview, status: 'pending', notice: '',
+                   outcome: '', result: {}, warning: '', decided_by: '' };
+const conversation = {
+  id: 7, title: 'Why?', issue_number: '42', status: 'open', running: false, total_cost_usd: '0',
+  messages: [
+    { id: 1, conversation_id: 7, role: 'user', content: 'Why?', tools: [], status: 'done', cost_usd: '0' },
+    { id: 2, conversation_id: 7, role: 'assistant', content: 'It merged, then failed.', tools: [], status: 'done', cost_usd: '0' },
+  ],
+  proposals: [proposal],
+};
+const reply = (body, status = 200) => ({ ok: status < 400, status, json: () => Promise.resolve(body) });
+let answer = null;
+g.fetch = (url, opts) => {
+  if (opts && opts.method === 'POST') {
+    posts.push([url, opts.body ? JSON.parse(opts.body) : null]);
+    return new Promise((resolve) => { answer = resolve; });
+  }
+  const body = url === '/api/conversations'
+    ? { open: [{ ...conversation, messages: undefined, proposals: undefined }], past: [], running: 0 }
+    : JSON.parse(JSON.stringify(conversation));
+  return Promise.resolve(reply(body));
+};
+const tick = () => new Promise((r) => setTimeout(r, 20));
+
+const m = await import(pathToFileURL(process.argv[2]).href);
+const pending = m.proposalHtml(proposal, false);
+out.pendingCard = pending.includes('Clean up after #42') && pending.includes('Confirming will')
+  && pending.includes('Remove worktree /w/42 (feat/issue-42)') && pending.includes('data-conv-action="proposal-confirm"')
+  && pending.includes('data-conv-action="proposal-dismiss"') && !pending.includes(' disabled');
+out.reasonEscaped = pending.includes('Merged &lt;b&gt;then&lt;/b&gt; failed') && !pending.includes('<b>then</b>');
+const blocked = m.proposalHtml({ ...proposal, preview: { ...preview, blocked: 'It has uncommitted changes' } }, false);
+// Blocked: the card says why, and its button asks the server to check again instead of being a dead end.
+out.blockedCard = blocked.includes('Cannot run now: It has uncommitted changes') && /<button data-conv-action="proposal-confirm"[^>]*>Check again</.test(blocked)
+  && !blocked.includes('>Clean up<');
+const busy = m.proposalHtml(proposal, 'run');
+out.busyCard = busy.includes('Running') && !busy.includes('proposal-confirm');
+// A dismiss in flight never reads as running.
+const dismissing = m.proposalHtml(proposal, 'dismiss');
+out.dismissingCard = dismissing.includes('Dismissing...') && !dismissing.includes('Running') && !dismissing.includes('<button');
+const failed = m.proposalHtml({ ...proposal, status: 'failed', outcome: 'Nothing was removed; skipped: dirty' }, false);
+out.failedCard = failed.includes('Failed') && failed.includes('Nothing was removed; skipped: dirty') && !failed.includes('<button');
+const done = m.proposalHtml({ ...proposal, status: 'executed', warning: 'Removed /w/42; failed: branch', decided_by: 'octo' }, false);
+out.doneCard = done.includes('Done') && done.includes('Removed /w/42; failed: branch') && done.includes('Confirmed by octo') && !done.includes('<button');
+const dismissed = m.proposalHtml({ ...proposal, status: 'dismissed', decided_by: 'octo' }, false);
+out.dismissedCard = dismissed.includes('Dismissed by octo') && !dismissed.includes('<button');
+const draft = { ...proposal, kind: 'file_issue', label: 'File',
+  params: { title: 'Fix <gc>', body: '## Objective\n<script>x</script>', labels: ['type: bug'], comment_on: null },
+  preview: { ...preview, summary: 'File issue: Fix <gc>', lines: ['Quality score 6/8 (filing needs 4)', 'Overlaps open issue #9: Worktree gc is slow'],
+             facts: { overlap: [[9, 'Worktree gc is slow']] } } };
+const draftCard = m.proposalHtml(draft, false);
+out.draftCard = draftCard.includes('Draft issue') && draftCard.includes('Fix &lt;gc&gt;') && draftCard.includes('&lt;script&gt;')
+  && !draftCard.includes('<script>') && draftCard.includes('Quality score 6/8 (filing needs 4)')
+  && draftCard.includes('Overlaps open issue #9') && draftCard.includes('Add to #9 as a comment instead')
+  && draftCard.includes('data-comment-on="9"');
+// A draft under the quality bar cannot be filed: the card says why and offers a re-check, never the File button.
+const lowDraft = m.proposalHtml({ ...draft, preview: { ...draft.preview, blocked: 'Quality score 2/8 (filing needs 4)' } }, false);
+out.lowDraftCard = lowDraft.includes('Cannot run now: Quality score 2/8 (filing needs 4)') && lowDraft.includes('>Check again<')
+  && !lowDraft.includes('>File<');
+// A draft the user expanded stays expanded across a re-render.
+out.draftKeyed = draftCard.includes('data-draft-id="3"') && !/<details[^>]* open/.test(draftCard);
+// A comment proposal shows the exact text it posts, escaped, and the issue it goes to; it offers no other target.
+const commentCard = m.proposalHtml({ ...draft, params: { ...draft.params, body: 'Same <i>root</i> cause', comment_on: 9 },
+  preview: { ...preview, summary: 'Comment on #9', facts: {} } }, false);
+out.commentCard = commentCard.includes('Comment to post on #9') && commentCard.includes('Same &lt;i&gt;root&lt;/i&gt; cause')
+  && !commentCard.includes('<i>root</i>') && !commentCard.includes('Draft issue') && !commentCard.includes('as a comment instead');
+
+m.init();
+sockets[0].onOpen();
+await tick();
+const view = elements['feed-conversation'].innerHTML;
+out.cardUnderItsAnswer = view.indexOf('It merged, then failed.') < view.indexOf('Clean up after #42');
+
+function click(action, extra) {
+  const attrs = { 'data-conv-action': action, 'data-conv-id': '7', 'data-proposal-id': '3', ...(extra || {}) };
+  const button = { disabled: false, getAttribute: (k) => attrs[k] };
+  elements['feed-panel'].listeners.click({ target: { closest: (sel) => sel === '[data-conv-action]' ? button : null }, preventDefault() {} });
+  return button;
+}
+// Two clicks while the first confirm is in flight send one request, with the fingerprint the card showed.
+const first = click('proposal-confirm');
+click('proposal-confirm');
+click('proposal-dismiss');
+out.oneRequest = posts.length === 1 && posts[0][0] === '/api/conversations/7/proposals/3/confirm'
+  && posts[0][1].fingerprint === 'fp1' && first.disabled === true;
+out.runningWhileInFlight = elements['feed-conversation'].innerHTML.includes('Running');
+// A catch-up fetch answers while the confirm is in flight and replaces the conversation object the click saw: the
+// confirm's answer must still land on the card shown.
+sockets[0].onMessage({ type: 'conversation', event: 'turn_finished', conversation_id: 7, message_id: 2 });
+await tick();
+// The server says the preview changed: the card shows the new one, still pending, and confirming sends its fingerprint.
+const changed = { ...proposal, notice: 'What this would do has changed; review the new preview',
+                  preview: { ...preview, lines: ['Skip /w/42: it has uncommitted changes'], blocked: 'Nothing of #42 can be removed', fingerprint: 'fp2' } };
+answer(reply({ outcome: 'changed', proposal: changed }));
+await tick();
+const after = elements['feed-conversation'].innerHTML;
+out.changedShown = after.includes('What this would do has changed') && after.includes('Skip /w/42: it has uncommitted changes')
+  && after.includes('Cannot run now: Nothing of #42 can be removed');
+out.changedToast = toasts.some(([msg, kind]) => kind === 'warning');
+// A comment-instead click sends the target; a 409 shows the server's reason and reloads the card.
+click('proposal-comment', { 'data-comment-on': '9' });
+out.commentSent = posts.length === 2 && posts[1][1].comment_on === 9 && posts[1][1].fingerprint === 'fp2';
+answer(reply({ detail: 'This action is already executed; nothing more was done' }, 409));
+await tick();
+out.conflictToast = toasts.some(([msg, kind]) => kind === 'error' && msg.includes('already executed'));
+// A socket message with a decided copy wins over the pending one, and an older pending copy never undoes it.
+sockets[0].onMessage({ type: 'conversation', event: 'proposal', conversation_id: 7, proposal: { ...proposal, status: 'executed', decided_by: 'octo' } });
+sockets[0].onMessage({ type: 'conversation', event: 'proposal', conversation_id: 7, proposal: { ...proposal } });
+out.decidedKept = elements['feed-conversation'].innerHTML.includes('Confirmed by octo');
+// A catch-up fetch that answers with an older pending copy does not undo the decided card either.
+sockets[0].onMessage({ type: 'conversation', event: 'turn_finished', conversation_id: 7, message_id: 2 });
+await tick();
+out.decidedKeptAfterFetch = elements['feed-conversation'].innerHTML.includes('Confirmed by octo');
+// A card the socket delivered after a catch-up fetch read the database stays when that fetch answers without it.
+sockets[0].onMessage({ type: 'conversation', event: 'proposal', conversation_id: 7,
+  proposal: { ...proposal, id: 4, preview: { ...preview, summary: 'Start a run on #43' } } });
+sockets[0].onMessage({ type: 'conversation', event: 'turn_finished', conversation_id: 7, message_id: 2 });
+await tick();
+out.lateCardKeptAfterFetch = elements['feed-conversation'].innerHTML.includes('Start a run on #43');
+console.log(JSON.stringify(out));
+"""  # noqa: E501 (embedded JavaScript, wrapped by its own style)
+
+
+@pytest.fixture(scope="module")
+def cards(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    if shutil.which("node") is None:
+        if os.environ.get("CI"):
+            pytest.fail("node is required in CI: it runs the conversation tab module tests")
+        pytest.skip("node is required to run the conversation tab module tests")
+    script: Path = tmp_path_factory.mktemp("feed_proposals") / "harness.mjs"
+    script.write_text(_PROPOSAL_HARNESS, encoding="utf-8")
+    proc = subprocess.run(["node", str(script), str(_MODULE)], capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+def test_a_pending_card_says_what_confirming_will_do_and_escapes_the_agents_text(cards: dict) -> None:
+    assert cards["pendingCard"]
+    assert cards["reasonEscaped"]
+    assert cards["cardUnderItsAnswer"]
+
+
+def test_a_blocked_card_says_why_and_offers_to_check_again(cards: dict) -> None:
+    assert cards["blockedCard"]
+
+
+def test_decided_cards_show_their_outcome_and_no_buttons(cards: dict) -> None:
+    assert cards["busyCard"]
+    assert cards["dismissingCard"]
+    assert cards["failedCard"]
+    assert cards["doneCard"]
+    assert cards["dismissedCard"]
+
+
+def test_a_drafted_issue_shows_the_draft_its_score_overlaps_and_the_comment_choice(cards: dict) -> None:
+    assert cards["draftCard"]
+    assert cards["lowDraftCard"]
+    assert cards["draftKeyed"]
+
+
+def test_a_comment_proposal_shows_the_text_it_posts_and_its_target(cards: dict) -> None:
+    assert cards["commentCard"]
+
+
+def test_a_confirm_is_sent_at_most_once_per_click(cards: dict) -> None:
+    assert cards["oneRequest"]
+    assert cards["runningWhileInFlight"]
+
+
+def test_a_changed_preview_replaces_the_card_and_confirming_sends_the_new_fingerprint(cards: dict) -> None:
+    assert cards["changedShown"]
+    assert cards["changedToast"]
+    assert cards["commentSent"]
+
+
+def test_a_refused_decision_shows_the_servers_reason(cards: dict) -> None:
+    assert cards["conflictToast"]
+
+
+def test_a_decided_card_is_never_put_back_to_pending(cards: dict) -> None:
+    assert cards["decidedKept"]
+    assert cards["decidedKeptAfterFetch"]
+
+
+def test_a_card_the_socket_delivered_survives_an_older_catch_up_fetch(cards: dict) -> None:
+    assert cards["lateCardKeptAfterFetch"]
