@@ -669,12 +669,14 @@ def _build_task_item(
     open_pr_numbers: Collection[int] | None = None,
     github_user: str = "",
     compare_assignees: bool = True,
+    linked_by_open_pr: bool = False,
 ) -> dict:
     """Build a work item from a queue task and its linked PR/handoff/agent.
 
     ``open_pr_numbers`` is the fetched open-PR list, or ``None`` when that fetch failed. A PR number
     carried over from the last run is dropped only when that list proves the PR is no longer open;
     that PR, or the one the queue already proved closed, is passed on as ``closed_pr_number``.
+    ``linked_by_open_pr`` says an open PR links the issue even when ``pr_data`` is another issue's PR.
     """
     issue_num = str(task["issue"])
     last_run = task.get("last_run")
@@ -689,6 +691,15 @@ def _build_task_item(
         max_address_cycles=max_address_cycles,
         closed_pr_number=closed_pr_number,
         github_user=github_user,
+        # "No PR exists" needs proof: the open-PR list was read and no PR links the issue (a PR's second linked
+        # issue too), and the run history was read and holds no run or handoff (an agent's own record of one).
+        label_unbacked=(
+            open_pr_numbers is not None
+            and not linked_by_open_pr
+            and last_run is None
+            and handoff is None
+            and not task.get("runs_unknown")
+        ),
     )
     last_run_status = last_run.get("status") if last_run else None
     state, primary, secondary, spec_handoff_actions = _resolve_spec_review_override(
@@ -704,6 +715,8 @@ def _build_task_item(
     reason_chain = _reason_chain_payload(resolution, facts)
     if state is WorkItemState.PR_MERGED_ISSUE_OPEN:
         reason_chain = [f"PR #{closed_pr_number} is no longer open, but the issue is still labeled in review"]
+    elif state is WorkItemState.IN_REVIEW_NO_PR:
+        reason_chain = ["The issue is labeled in review, but no PR exists and SOVA has not run on it"]
     matched_reason = reason_chain[-1] if reason_chain else ""
     primary, secondary = _drop_integrate_while_bot_rereview(primary, secondary, facts)
     _attach_merge_blockers(primary, secondary, resolution, facts)
@@ -999,6 +1012,7 @@ async def get_work_items(project_dir: Path | None = None) -> dict:
     verdicts_by_issue = await _fetch_sova_verdicts(prs_by_issue, unlinked_prs=unlinked_prs, project_dir=project_dir)
 
     linked_issue_numbers: set[str] = set()
+    issues_with_open_pr = _issues_linked_by_prs(prs)
 
     items: list[dict] = []
     for task in queue:
@@ -1019,6 +1033,7 @@ async def get_work_items(project_dir: Path | None = None) -> dict:
                 open_pr_numbers=open_pr_numbers,
                 github_user=owner_check_user,
                 compare_assignees=assignees_are_logins(cfg.task_source.type) if cfg else True,
+                linked_by_open_pr=issue_num in issues_with_open_pr,
             )
         )
 
@@ -1426,6 +1441,20 @@ def _index_prs_by_issue(prs: list[dict]) -> dict[str, dict]:
         if linked is not None:
             result[str(linked)] = pr
     return result
+
+
+def _issues_linked_by_prs(prs: list[dict]) -> set[str]:
+    """Every issue an open PR links, not only the one :func:`_index_prs_by_issue` keys it under.
+
+    Includes each PR's ``linked_issue`` too, so a PR dict without a ``linked_issues`` list still proves its
+    primary issue has a PR and that issue can never read as "no PR exists".
+    """
+    issues: set[str] = set()
+    for pr in prs:
+        if (linked := pr.get("linked_issue")) is not None:
+            issues.add(str(linked))
+        issues.update(str(n) for n in pr.get("linked_issues") or ())
+    return issues
 
 
 # Formatters ------------------------------------------------------------------

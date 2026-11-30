@@ -32,6 +32,7 @@ from sova.dashboard.services.work_item_service import (
     _index_handoffs,
     _index_prs_by_issue,
     _index_running_agents,
+    _issues_linked_by_prs,
     _jira_project_prs,
     _load_graph_or_none,
     _parse_issue_number,
@@ -427,6 +428,23 @@ class TestComputeWorkItemState:
     def test_label_with_known_closed_pr(self, task_state: str, expected: WorkItemState) -> None:
         assert _state(task_state=task_state, closed_pr_number=100) == expected
 
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [
+            ({}, WorkItemState.IN_REVIEW_NO_PR),
+            ({"closed_pr_number": 100}, WorkItemState.PR_MERGED_ISSUE_OPEN),
+        ],
+        ids=["no-pr", "closed-pr-wins"],
+    )
+    def test_label_in_review_without_a_run(self, kwargs: dict, expected: WorkItemState) -> None:
+        assert _state(task_state="in_review", label_unbacked=True, **kwargs) == expected
+
+    def test_open_pr_ignores_label_unbacked(self) -> None:
+        pr_data = {"number": 5, "state": "OPEN"}
+        assert _state(task_state="in_review", pr_data=pr_data, label_unbacked=True) == _state(
+            task_state="in_review", pr_data=pr_data
+        )
+
     def test_label_in_review_with_closed_pr_zero_is_still_closed(self) -> None:
         assert _state(task_state="in_review", closed_pr_number=0) == WorkItemState.PR_MERGED_ISSUE_OPEN
 
@@ -689,6 +707,14 @@ class TestIndexHelpers:
         idx = _index_handoffs(handoffs)
         assert "address-pr" not in idx
         assert "pr:243" in idx
+
+    def test_issues_linked_by_prs_covers_every_linked_issue_and_the_primary_key(self) -> None:
+        prs = [
+            {"number": 100, "linked_issue": 42, "linked_issues": [42, 43]},
+            {"number": 101, "linked_issue": 7},  # no linked_issues list: its primary issue still counts
+            {"number": 102, "linked_issue": None, "linked_issues": []},
+        ]
+        assert _issues_linked_by_prs(prs) == {"42", "43", "7"}
 
     def test_index_prs_by_issue(self) -> None:
         prs = [
@@ -1794,6 +1820,37 @@ class TestGetWorkItems:
         assert result["items"][0]["pr_number"] == 100
         # PR_APPROVED is superseded by PR_READY_TO_MERGE as the sole integrate-bound state (#991).
         assert result["items"][0]["state"] == "pr_ready_to_merge"
+
+    async def test_an_issue_an_open_pr_links_second_is_not_in_review_no_pr(
+        self, _mock_sources: tuple[AsyncMock, MagicMock, AsyncMock]
+    ) -> None:
+        """#1425: an open PR linking two in-review issues proves a PR exists for both, though it keys only one."""
+        mock_fetch, *_ = _mock_sources
+        queue = [
+            {"issue": str(n), "title": "t", "state": "in_review", "labels": [], "priority": 2, "last_run": None}
+            for n in (42, 43, 44)
+        ]
+        prs = [
+            {
+                "number": 100,
+                "linked_issue": 42,
+                "linked_issues": [42, 43],
+                "computed_state": "awaiting_review",
+                "state": "OPEN",
+                "title": "Fix both",
+                "mergeable": "MERGEABLE",
+                "ci_status": "passed",
+            }
+        ]
+        mock_fetch.return_value = (queue, prs, [], {"agents": [], "completed": []})
+        cfg = ProjectConfig(github_repo="o/r")  # a repo makes the open-PR list proof, not "unknown"
+        with patch("sova.dashboard.services.work_item_service.load_config", return_value=cfg):
+            result = await get_work_items()
+
+        states = {item["issue_number"]: item["state"] for item in result["items"] if item.get("issue_number")}
+        assert states["42"] != WorkItemState.IN_REVIEW_NO_PR
+        assert states["43"] != WorkItemState.IN_REVIEW_NO_PR
+        assert states["44"] == WorkItemState.IN_REVIEW_NO_PR  # no PR links it: the proof is complete
 
     async def test_jira_prs_use_full_project_key_and_link_to_the_correct_issue(
         self, _mock_sources: tuple[AsyncMock, MagicMock, AsyncMock]
