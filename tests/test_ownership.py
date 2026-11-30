@@ -145,8 +145,13 @@ class TestJiraOwnership:
 
 class TestGhLoginMismatch:
     async def test_refuses_a_write_naming_both_logins(self, tmp_path: Path) -> None:
+        from sova.adapters.base import Task
+
+        adapter = MagicMock()
+        adapter.get_task = AsyncMock(return_value=Task(id="7", title="t", assignees=[]))
         with (
             patch(_CONFIG, return_value=_config()),
+            patch("sova.adapters.create_adapter", return_value=adapter),
             patch("sova.utils.gh.get_acting_gh_login", AsyncMock(return_value="carol")),
         ):
             refusal = await check_write_ownership("7", tmp_path, pr_number=12)

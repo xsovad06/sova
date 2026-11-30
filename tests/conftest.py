@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -102,7 +103,16 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         _shared_path_snapshots[path] = _snapshot_tree(path)
 
 
-def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+# Under pytest-xdist each worker runs pytest_sessionfinish, but a worker's print and exitstatus never reach the
+# controller. A worker hands its session problems to the controller through workeroutput; the controller
+# collects them in pytest_testnodedown and reports them in its own pytest_sessionfinish (#1425).
+_WORKER_PROBLEMS_KEY = "sova_session_problems"
+_controller_problems: list[str] = []
+
+
+def _session_problems() -> list[str]:
+    """What this process saw wrong outside any test: a shared /tmp path written, or a real gh started."""
+    problems = []
     changed = []
     for root, before in _shared_path_snapshots.items():
         after = _snapshot_tree(root)
@@ -115,12 +125,31 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         reported = ", ".join(changed[:_MAX_REPORTED_CHANGES])
         if len(changed) > _MAX_REPORTED_CHANGES:
             reported += f", and {len(changed) - _MAX_REPORTED_CHANGES} more"
-        print(
+        problems.append(
             "Shared /tmp test-default path(s) changed during this session, meaning "
             "some test wrote through a literal default instead of tmp_path: " + reported
         )
-        if exitstatus == 0:
-            session.exitstatus = 1
+    if _STRAY_GH_ATTEMPTS:
+        # Refused after the last test finished, so no test's teardown reported them (#1425).
+        problems.append("A real gh process was started outside any test: " + "; ".join(_STRAY_GH_ATTEMPTS))
+    return problems
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    problems = _session_problems()
+    worker_output = getattr(session.config, "workeroutput", None)
+    if worker_output is not None:
+        worker_output[_WORKER_PROBLEMS_KEY] = problems  # the controller reports and fails the run
+        return
+    problems.extend(_controller_problems)
+    for problem in dict.fromkeys(problems):
+        print(problem)
+    if problems and exitstatus == 0:
+        session.exitstatus = 1
+
+
+def pytest_testnodedown(node: Any, error: object) -> None:
+    _controller_problems.extend(getattr(node, "workeroutput", {}).get(_WORKER_PROBLEMS_KEY, []))
 
 
 def configure_test_logging() -> None:
@@ -240,6 +269,398 @@ def _reset_project_scoped_backends() -> Iterator[None]:
     enable_project_scoped_providers(False)
     enable_project_scoped_runtimes(False)
     set_server_project_dir(None)
+
+
+# The real gh found on PATH when the session starts. A test may put a stub named gh first on a child's PATH;
+# only a gh that resolves here (or to nothing, as on a machine without gh) is the real one.
+_REAL_GH = shutil.which("gh")
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+# A shell's long options that take the next argument as their value; any other long option is a flag.
+_SHELL_LONG_WITH_VALUE = frozenset({"--rcfile", "--init-file"})
+_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
+# Shell words after which the next word is still a command name.
+_CONTROL_WORDS = frozenset({"if", "then", "else", "elif", "while", "until", "do", "!", "{", "time"})
+# Commands that run their operands as another command: the options of theirs that take a value, and how many
+# operands come before that command (timeout's duration). rtk is the token-compression proxy (`rtk gh ...`).
+_WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
+    "env": (frozenset({"-u", "--unset", "-C", "--chdir"}), 0),
+    "timeout": (frozenset({"-s", "--signal", "-k", "--kill-after"}), 1),
+    "nohup": (frozenset(), 0),
+    "command": (frozenset(), 0),
+    "exec": (frozenset({"-a"}), 0),
+    "nice": (frozenset({"-n", "--adjustment"}), 0),
+    "xargs": (frozenset({"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"}), 0),
+    "rtk": (frozenset(), 0),
+    "sudo": (frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U"}), 0),
+    "stdbuf": (frozenset({"-i", "-o", "-e"}), 0),
+    "caffeinate": (frozenset({"-t", "-w"}), 0),
+}
+# `command -v gh` and `command -V gh` only look gh up.
+_LOOKUP_ONLY = frozenset({"-v", "-V"})
+# How deep `sh -c "bash -c '...'"` nesting is followed.
+_MAX_SHELL_DEPTH = 4
+
+
+def _shell_script(argv: list[str]) -> str | None:
+    """The script a shell argv runs with ``-c`` (or a cluster holding c, such as ``-ec``); None for any other argv.
+
+    Each ``o`` or ``O`` in a short option cluster (``-o``, ``-euo``, ``+O``) takes the next argument as an option
+    name, and ``--rcfile``/``--init-file`` take a file, so none of those values reads as the script.
+    """
+    if not argv or os.path.basename(argv[0]) not in _SHELLS:
+        return None
+    has_c = False
+    rest = iter(argv[1:])
+    for arg in rest:
+        if arg == "--":
+            return next(rest, None) if has_c else None
+        if arg.startswith("--"):
+            if arg in _SHELL_LONG_WITH_VALUE:
+                next(rest, None)
+        elif arg.startswith(("-", "+")) and len(arg) > 1:
+            letters = arg[1:]
+            has_c = has_c or (arg[0] == "-" and "c" in letters)
+            for _ in range(letters.count("o") + letters.count("O")):
+                next(rest, None)  # the option's name
+        else:
+            return arg if has_c else None
+    return None
+
+
+def _command_start(words: list[str]) -> int | None:
+    """The index of the word a simple command runs; None when it runs none.
+
+    Skips ``VAR=value`` words, :data:`_CONTROL_WORDS` and each :data:`_WRAPPERS` command with its options and
+    leading operands, so ``env -i GH_TOKEN=x timeout 5 gh`` runs ``gh``. The argv and shell paths share it.
+    """
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word in _CONTROL_WORDS or _ASSIGNMENT.match(word):
+            i += 1
+            continue
+        name = os.path.basename(word)
+        if name not in _WRAPPERS:
+            return i
+        takes_value, operands = _WRAPPERS[name]
+        i += 1
+        while i < len(words) and words[i].startswith("-"):
+            option = words[i]
+            i += 1
+            if option == "--":
+                break
+            if name == "command" and option in _LOOKUP_ONLY:
+                return None
+            if option in takes_value:
+                i += 1
+        i += operands
+        if name == "rtk" and i < len(words) and words[i] == "proxy":
+            i += 1
+    return None
+
+
+class _ShellWords:
+    """Splits a shell script into its simple commands, each a list of words with quoting removed.
+
+    Enough of the POSIX shell grammar for the scripts tests hand to ``sh -c`` or ``shell=True``: single and
+    double quotes and backslashes decide what is literal text, ``;``, ``&``, ``|`` and newlines end a command,
+    ``#`` starts a comment, and ``$( )``, backticks and ``( )`` hold a nested command, the first two even inside
+    double quotes. A nested command is a command of its own, and its text is left out of the word around it.
+    """
+
+    def __init__(self) -> None:
+        self.commands: list[list[str]] = []
+        self.words: list[str] = []  # the words of the command being read
+        self.quote: str | None = None
+        self.word: list[str] | None = None  # the word being read; None between words
+        # Per open $( ), backtick or ( ): its closing character, and the quote, word and words to resume after it.
+        self.stack: list[tuple[str, str | None, list[str] | None, list[str]]] = []
+
+    def start_word(self) -> list[str]:
+        if self.word is None:
+            self.word = []
+        return self.word
+
+    def end_word(self) -> None:
+        if self.word is not None:
+            self.words.append("".join(self.word))
+        self.word = None
+
+    def end_command(self) -> None:
+        self.end_word()
+        if self.words:
+            self.commands.append(self.words)
+        self.words = []
+
+    def open_nested(self, closer: str) -> None:
+        self.stack.append((closer, self.quote, self.word, self.words))
+        self.quote, self.word, self.words = None, None, []
+
+    def close_nested(self) -> None:
+        self.end_command()
+        _, self.quote, self.word, self.words = self.stack.pop()
+
+    def read(self, script: str) -> list[list[str]]:
+        i = 0
+        while i < len(script):
+            i = self._step(script, i) + 1
+        while self.stack:  # an unterminated $( ) or backtick still names its command
+            self.close_nested()
+        self.end_command()
+        return self.commands
+
+    def _step(self, script: str, i: int) -> int:
+        """Read the character at *i*; returns the index of the last character consumed."""
+        c, nxt = script[i], script[i + 1 : i + 2]
+        closer = self.stack[-1][0] if self.stack else None
+        if self.quote == "'":
+            if c == "'":
+                self.quote = None
+            else:
+                self.start_word().append(c)
+        elif c == "\\" and (self.quote is None or nxt in '$`"\\\n'):
+            if nxt != "\n":  # a backslash-newline is a line continuation, removed
+                self.start_word().append(nxt)
+            return i + 1
+        elif c == "`" and closer == "`" and self.quote is None:
+            self.close_nested()
+        elif c == "`" or (c == "$" and nxt == "("):
+            self.start_word()
+            self.open_nested("`" if c == "`" else ")")
+            return i if c == "`" else i + 1
+        elif self.quote == '"':
+            if c == '"':
+                self.quote = None
+            else:
+                self.start_word().append(c)
+        else:
+            return self._step_unquoted(script, i, closer)
+        return i
+
+    def _step_unquoted(self, script: str, i: int, closer: str | None) -> int:
+        c = script[i]
+        if c == ")" and closer == ")":
+            self.close_nested()
+        elif c == "(":
+            self.end_word()
+            self.open_nested(")")
+        elif c in " \t<>" or (c == "&" and script[i - 1 : i] in ("<", ">")):  # >&2 is a redirection
+            self.end_word()
+        elif c in ";&|\n)":
+            self.end_command()
+        elif c == "#" and self.word is None:
+            end = script.find("\n", i)
+            return (len(script) if end < 0 else end) - 1
+        elif c in "'\"":
+            self.start_word()
+            self.quote = c
+        else:
+            self.start_word().append(c)
+        return i
+
+
+def _expand_env_split_string(words: list[str]) -> list[str]:
+    """Replace ``env -S 'gh pr view'`` (or ``--split-string``) with the words its value splits into."""
+    for i, word in enumerate(words[:-1]):
+        if os.path.basename(word) != "env":
+            continue
+        for j in range(i + 1, len(words) - 1):
+            if words[j] in ("-S", "--split-string"):
+                try:
+                    value = shlex.split(words[j + 1])
+                except ValueError:
+                    return words  # an unbalanced quote: leave it to the plain path
+                return [*words[:j], *value, *words[j + 2 :]]
+            if not words[j].startswith("-"):
+                break
+    return words
+
+
+def _command_names(words: list[str], depth: int = 0) -> Iterator[str]:
+    """The command *words* runs and, when that is a shell with ``-c``, every command its script runs."""
+    words = _expand_env_split_string(words)
+    start = _command_start(words)
+    if start is None:
+        return
+    yield words[start]
+    script = _shell_script(words[start:])
+    if script is not None and depth < _MAX_SHELL_DEPTH:
+        for command in _ShellWords().read(script):
+            yield from _command_names(command, depth + 1)
+
+
+def _is_real_gh(program: str, env: dict[str, str] | None) -> bool:
+    if os.path.basename(program) != "gh":
+        return False
+    path = (env if env is not None else os.environ).get("PATH")
+    resolved = program if "/" in program else shutil.which(program, path=path)
+    if resolved is None:
+        return True  # it would be the real gh on a machine that has one
+    # On a machine without gh, a gh that resolves can only be a test's stub.
+    return _REAL_GH is not None and os.path.realpath(resolved) == os.path.realpath(_REAL_GH)
+
+
+def _real_gh_command(args: object, *, shell: bool, env: dict[str, str] | None) -> str | None:
+    """The command line when Popen(*args*) would start the real ``gh``, directly or through a shell; else None."""
+    argv = [os.fsdecode(args)] if isinstance(args, (str, bytes, os.PathLike)) else [os.fsdecode(a) for a in args]
+    if not argv:
+        return None
+    if shell:  # argv[0] is the script; the rest are its $0 and arguments
+        names = [name for command in _ShellWords().read(argv[0]) for name in _command_names(command)]
+    else:
+        names = list(_command_names(argv))
+    if any(_is_real_gh(name, env) for name in names):
+        return " ".join(argv)
+    return None
+
+
+def _project_callers(limit: int = 4) -> str:
+    """The innermost sova/ and tests/ frames of the current stack, so a swallowed refusal still names its caller."""
+    import traceback
+
+    root = str(Path(__file__).resolve().parent.parent) + os.sep
+    frames = [
+        f"{frame.filename[len(root) :]}:{frame.lineno} {frame.name}"
+        for frame in traceback.extract_stack()
+        if frame.filename.startswith(root) and not frame.filename.endswith("conftest.py")
+    ]
+    return " < ".join(reversed(frames[-limit:])) or "unknown"
+
+
+class RealGhCallError(RuntimeError):
+    """A test's code tried to start the real gh CLI."""
+
+
+# Refused gh starts outside any test's _no_real_gh window: a background task or thread that outlived its test,
+# a session or module fixture, or a fixture set up before the guard. The next test to finish fails on them, and
+# pytest_sessionfinish on any left after the last one.
+_STRAY_GH_ATTEMPTS: list[str] = []
+# Where a refused start is recorded: the running test's list, or _STRAY_GH_ATTEMPTS between tests.
+_gh_attempts: list[str] = _STRAY_GH_ATTEMPTS
+_ORIGINAL_POPEN_INIT = subprocess.Popen.__init__
+_POPEN_SIGNATURE = inspect.signature(_ORIGINAL_POPEN_INIT)
+_ORIGINAL_OS_SYSTEM = os.system
+_ORIGINAL_POSIX_SPAWN = getattr(os, "posix_spawn", None)
+_ORIGINAL_POSIX_SPAWNP = getattr(os, "posix_spawnp", None)
+
+
+def _refuse_real_gh(command: str | None) -> None:
+    if command is not None:
+        _gh_attempts.append(f"{command} (from {_project_callers()})")
+        raise RealGhCallError(f"test started a real gh process: {command}")
+
+
+def _guarded_popen_init(self: subprocess.Popen, args: object, *a: Any, **kw: Any) -> None:
+    # Bound against Popen's own signature, so shell, env and executable count however they are passed.
+    try:
+        call = _POPEN_SIGNATURE.bind(self, args, *a, **kw).arguments
+    except TypeError:
+        call = {}  # Popen itself raises on these arguments below
+    env = call.get("env")
+    executable = call.get("executable")
+    if executable is not None and _is_real_gh(os.fsdecode(executable), env):
+        _refuse_real_gh(f"{os.fsdecode(executable)} (as {args!r})")
+    _refuse_real_gh(_real_gh_command(args, shell=bool(call.get("shell")), env=env))
+    _ORIGINAL_POPEN_INIT(self, args, *a, **kw)
+
+
+def _guarded_os_system(command: str | bytes) -> int:
+    _refuse_real_gh(_real_gh_command(command, shell=True, env=None))
+    return _ORIGINAL_OS_SYSTEM(command)
+
+
+def _guarded_posix_spawn(original: Callable[..., int]) -> Callable[..., int]:
+    @functools.wraps(original)
+    def spawn(
+        path: str | bytes | os.PathLike[str], argv: list[str], env: dict[str, str] | None, *a: Any, **kw: Any
+    ) -> int:
+        if _is_real_gh(os.fsdecode(path), env):
+            _refuse_real_gh(" ".join(os.fsdecode(arg) for arg in argv) or os.fsdecode(path))
+        _refuse_real_gh(_real_gh_command(argv, shell=False, env=env))
+        return original(path, argv, env, *a, **kw)
+
+    return spawn
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Refuse a real ``gh`` process for the whole session, not only inside each test's window (#1425).
+
+    Every subprocess helper (subprocess.run, asyncio.create_subprocess_exec, ...) ends in ``Popen``, so the
+    guard sits there; ``os.system`` and ``os.posix_spawn``/``os.posix_spawnp`` never reach ``Popen`` and are
+    guarded too. A test that patches its ``gh`` helper or ``subprocess`` never reaches any of them. Not covered:
+    ``os.exec*`` (it would replace the pytest process itself) and a name imported from ``os`` before this hook.
+    """
+    subprocess.Popen.__init__ = _guarded_popen_init  # type: ignore[method-assign]
+    os.system = _guarded_os_system
+    if _ORIGINAL_POSIX_SPAWN is not None:
+        os.posix_spawn = _guarded_posix_spawn(_ORIGINAL_POSIX_SPAWN)
+    if _ORIGINAL_POSIX_SPAWNP is not None:
+        os.posix_spawnp = _guarded_posix_spawn(_ORIGINAL_POSIX_SPAWNP)
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    subprocess.Popen.__init__ = _ORIGINAL_POPEN_INIT  # type: ignore[method-assign]
+    os.system = _ORIGINAL_OS_SYSTEM
+    if _ORIGINAL_POSIX_SPAWN is not None:
+        os.posix_spawn = _ORIGINAL_POSIX_SPAWN
+    if _ORIGINAL_POSIX_SPAWNP is not None:
+        os.posix_spawnp = _ORIGINAL_POSIX_SPAWNP
+
+
+@pytest.fixture(autouse=True)
+def _no_real_gh() -> Iterator[list[str]]:
+    """Fail any test whose code starts a real ``gh`` process, naming the command (#1425).
+
+    :func:`_guarded_popen_init` refuses the call with :class:`RealGhCallError` and records it here; the test
+    fails at teardown even when its code swallowed that error, and also on any start refused outside a test
+    since the previous one finished. Mock the ``gh`` helper the code under test calls instead. Yields the
+    command lines refused during this test.
+    """
+    global _gh_attempts
+    attempts: list[str] = []
+    _gh_attempts = attempts
+    yield attempts
+    _gh_attempts = _STRAY_GH_ATTEMPTS
+    stray = list(_STRAY_GH_ATTEMPTS)
+    _STRAY_GH_ATTEMPTS.clear()
+    failures = []
+    if attempts:
+        failures.append("test started a real gh process (mock the gh helper the code calls): " + "; ".join(attempts))
+    if stray:
+        failures.append(
+            "a real gh process was started outside any test before this one finished (a leaked task or thread, "
+            "or a fixture): " + "; ".join(stray)
+        )
+    if failures:
+        pytest.fail(" | ".join(failures), pytrace=False)
+
+
+@pytest.fixture
+def no_pr_head_gh(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer an agent start's PR head read (``agent_db._fetch_pr_fields``) as unreadable instead of running ``gh``.
+
+    A start tolerates it: the PR head baseline stays unrecorded.
+    """
+    monkeypatch.setattr("sova.dashboard.services.agent_db._fetch_pr_fields", AsyncMock(return_value=(None, False)))
+
+
+@pytest.fixture
+def no_launch_gh(no_pr_head_gh: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer an agent start's tracker reads (the launch issue and the PR head) as unreadable instead of running ``gh``.
+
+    A start tolerates both: the launch role stays unknown. A test that needs the issue patches
+    ``agent_validation._fetch_launch_task`` itself.
+    """
+    monkeypatch.setattr("sova.dashboard.services.agent_validation._fetch_launch_task", AsyncMock(return_value=None))
+
+
+@pytest.fixture
+def no_tracker_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub ``rollback_issue_state``, which recovery and a run downgrade call to rewrite the issue's state labels.
+
+    Reaching the real one from a test relabels live GitHub issues (#1425).
+    """
+    monkeypatch.setattr("sova.dashboard.services.agent_recovery.rollback_issue_state", AsyncMock(return_value=None))
 
 
 @pytest.fixture(autouse=True)
