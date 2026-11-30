@@ -234,7 +234,14 @@ def _pool(tmp_path: Path) -> MagicMock:
     return pa
 
 
+@pytest.fixture
+def launch_github_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("sova.dashboard.services.agent_lifecycle.load_config", lambda _: _config())
+    monkeypatch.setattr("sova.utils.gh.resolve_gh_env", AsyncMock(return_value={"GH_TOKEN": "test-token"}))
+
+
 class TestStartPathsRefuse:
+    @pytest.mark.usefixtures("launch_github_credentials")
     async def test_start_agent_refuses_another_logins_pr_before_any_run(self, tmp_path: Path) -> None:
         from sova.dashboard.services import agent_lifecycle
 
@@ -476,6 +483,7 @@ class TestReviewFollowUps:
         assert "assigned to bob" in refusal["error"]
         adapter.get_task.assert_awaited_once_with("7")
 
+    @pytest.mark.usefixtures("launch_github_credentials")
     async def test_roleless_start_routed_to_the_reviewer_checks_the_pr_author(self, tmp_path: Path) -> None:
         """An unassigned in-review issue still has a PR: dispatch() sends it to the reviewer, so its author decides."""
         from sova.adapters.base import Task, TaskState
@@ -511,9 +519,9 @@ class TestReviewFollowUps:
         assert mismatch.outcome is handoff_service.ActionOutcome.REFUSED
 
 
-@pytest.mark.usefixtures("reset_db_rows")
+@pytest.mark.usefixtures("reset_db_rows", "launch_github_credentials")
 async def test_auto_handoff_follow_up_start_reaches_the_ownership_check(tmp_path: Path) -> None:
-    """The real _start_follow_up() -> start_agent() path, patched only at the PR author lookup."""
+    """A follow-up with valid credentials still refuses to review another account's PR."""
     from sova.dashboard.services import agent_handoff, agent_lifecycle
     from sova.db.models import TaskRun
     from sova.db.session import get_session

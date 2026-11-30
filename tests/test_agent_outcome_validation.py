@@ -6,12 +6,14 @@ Split from tests/test_dashboard.py; see docs/testing-guidelines.md, "Test File L
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 
 from sova.db.models import TaskRun
 from sova.db.session import get_session
+from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -738,6 +740,162 @@ class TestValidateMergeCommand:
             assert (await _validate_merge_command(1, agent)).failure_reason is None
 
 
+class TestTriageOutcome:
+    @pytest.mark.usefixtures("no_tracker_rollback")
+    @pytest.mark.parametrize(
+        ("exit_code", "wrapped", "tracker_state", "labels", "expected_error"),
+        [
+            pytest.param(0, False, "triaged", ["agent:triaged"], None, id="researchable"),
+            pytest.param(0, False, "needs_spec", ["agent:needs-spec"], None, id="needs-spec-verdict"),
+            pytest.param(0, False, "human_only", ["agent:human-only"], None, id="human-only-verdict"),
+            pytest.param(0, False, "needs_spec", [], "tracker", id="jira-status-without-triage-label"),
+            pytest.param(0, False, "backlog", [], "tracker", id="tracker-write-not-visible"),
+            pytest.param(0, False, None, [], "verify", id="tracker-timeout"),
+            pytest.param(1, False, "triaged", ["agent:triaged"], "code 1", id="direct-exit-failed"),
+            pytest.param(EXIT_OUTCOME_UNKNOWN, False, "triaged", ["agent:triaged"], "Outcome unknown", id="lost-exit"),
+            pytest.param(0, True, "triaged", ["agent:triaged"], "wrapper", id="nested-exit-1-wrapper-exit-0"),
+        ],
+    )
+    async def test_finish_requires_cli_success_and_tracker_evidence(
+        self,
+        exit_code: int,
+        wrapped: bool,
+        tracker_state: str | None,
+        labels: list[str],
+        expected_error: str | None,
+        tmp_path: Path,
+    ) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock, Mock, patch
+
+        from sova.adapters.base import Task, TaskState
+        from sova.dashboard.services import agent_finalize, agent_output, agent_recovery
+        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.ipc.codex import CodexStreamParser
+        from sova.roles.dispatcher import role_for_state
+
+        async with await get_session(project_dir=tmp_path) as session, session.begin():
+            run = TaskRun(issue_number="53014", role="triage", status="running", current_step="agent")
+            session.add(run)
+            await session.flush()
+            run_id = run.id
+
+        async def stdout_lines() -> AsyncIterator[str]:
+            yield json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "command_execution",
+                        "command": f"sova run 53014 --run-id {run_id} --role triage",
+                        "exit_code": 1,
+                        "aggregated_output": "macOS Keychain returned -50 for the Jira API token",
+                    },
+                }
+            )
+            yield json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})
+
+        process = Mock(wait=AsyncMock(return_value=exit_code), termination_record=None)
+        agent = AgentState(run_id=run_id, issue="53014", role="triage", process=process, project_dir=tmp_path)
+        if wrapped:
+            process.stdout_lines = stdout_lines
+            agent.runtime_name = "codex"
+            agent.stream_parser = CodexStreamParser()
+            agent.reader_task = asyncio.create_task(agent_output._read_output(agent))
+        pa = ProjectAgents(project_dir=tmp_path, agents={run_id: agent})
+        adapter = Mock(close=AsyncMock())
+        if tracker_state is None:
+            adapter.get_task = AsyncMock(side_effect=TimeoutError("tracker timed out"))
+        else:
+            task = Task("RHCLOUD-53014", "Triage", state=TaskState(tracker_state), labels=labels)
+            adapter.get_task = AsyncMock(return_value=task)
+
+        with (
+            patch("sova.adapters.create_adapter", return_value=adapter),
+            patch.object(agent_finalize, "invalidate_work_item_caches"),
+            patch(
+                "sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock
+            ) as auto_handoff,
+            patch("sova.ipc.notifications.notify") as notify,
+        ):
+            await agent_finalize._wait_and_finalize(pa, agent)
+
+        async with await get_session(project_dir=tmp_path) as session:
+            run = await session.get(TaskRun, run_id)
+        assert run is not None
+        if exit_code == EXIT_OUTCOME_UNKNOWN or tracker_state is None:
+            assert run.status == pa.recently_completed[-1].status == "interrupted"
+            assert expected_error in run.error_message
+            agent_recovery.rollback_issue_state.assert_not_awaited()
+            auto_handoff.assert_not_awaited()
+            notify.assert_not_called()
+        elif expected_error:
+            assert run.status == pa.recently_completed[-1].status == "failed"
+            assert expected_error in run.error_message
+            assert "failed" in notify.call_args.kwargs["subtitle"]
+            auto_handoff.assert_not_awaited()
+        else:
+            assert run.status == pa.recently_completed[-1].status == "done"
+            assert run.error_message is None
+            assert "finished" in notify.call_args.kwargs["subtitle"]
+            adapter.get_task.assert_awaited_once_with("53014")
+            if tracker_state == "triaged":
+                assert role_for_state(task.state) == "researcher"
+        if wrapped:
+            assert agent.stream_failure is None
+            assert any("exit 1" in line for line in agent.output_lines)
+
+    @pytest.mark.parametrize(
+        ("triage", "needs_tracker"),
+        [
+            pytest.param({"mode": "dry_run"}, False, id="dry-run"),
+            pytest.param({"write_transition": False}, False, id="transition-disabled"),
+            pytest.param({}, True, id="transition-enabled"),
+        ],
+    )
+    async def test_missing_jira_token_only_blocks_verification_when_a_transition_is_expected(
+        self, triage: dict[str, object], needs_tracker: bool, tmp_path: Path
+    ) -> None:
+        from unittest.mock import patch
+
+        from sova.config.models import ProjectConfig, TaskSourceConfig, TriageConfig
+        from sova.dashboard.services import agent_db
+        from sova.dashboard.services.agent_pool import AgentState
+
+        cfg = ProjectConfig(task_source=TaskSourceConfig(type="jira"), triage=TriageConfig(**triage))
+        agent = AgentState(run_id=1, issue="53014", role="triage", process=None, project_dir=tmp_path)
+        with patch.object(agent_db, "load_config", return_value=cfg):
+            result = await agent_db._validate_triage_outcome(1, agent)
+
+        if needs_tracker:
+            assert result.failure_reason is not None
+            assert "Jira API token" in result.failure_reason
+            assert result.network_blocked
+        else:
+            assert result.failure_reason is None
+            assert not result.network_blocked
+
+    async def test_github_tracker_verification_refuses_ambient_auth(self, tmp_path: Path) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sova.adapters import github
+        from sova.config.models import ProjectConfig
+        from sova.dashboard.services import agent_db
+        from sova.dashboard.services.agent_pool import AgentState
+
+        cfg = ProjectConfig(github_user="configured", github_repo="owner/repo")
+        agent = AgentState(run_id=1, issue="53014", role="triage", process=None, project_dir=tmp_path)
+        with (
+            patch.object(agent_db, "load_config", return_value=cfg),
+            patch.object(github, "resolve_gh_env", AsyncMock(return_value=None)),
+            patch.object(github, "run", AsyncMock()) as gh,
+        ):
+            result = await agent_db._validate_triage_outcome(1, agent)
+
+        assert result.network_blocked
+        assert result.failure_reason is not None
+        gh.assert_not_awaited()
+
+
 class TestPipelineOutcomeValidation:
     """_validate_pipeline_outcome checks whether pipeline roles executed their workflows."""
 
@@ -745,7 +903,7 @@ class TestPipelineOutcomeValidation:
         "role",
         [
             pytest.param("command:address-pr", id="command-role"),
-            pytest.param("triage", id="non-pipeline-role"),
+            pytest.param("reviewer", id="non-pipeline-role"),
             pytest.param(None, id="none-role"),
         ],
     )
@@ -1396,6 +1554,22 @@ class TestAgentContextHelpers:
         ):
             result = await _resolve_project_gh_env(tmp_path)
         assert result is None
+
+    @pytest.mark.parametrize("required", [False, True], ids=["optional", "required"])
+    async def test_resolve_project_gh_env_handles_subprocess_error(self, required: bool, tmp_path: Path) -> None:
+        from subprocess import SubprocessError
+        from unittest.mock import AsyncMock, patch
+
+        from sova.config.models import ProjectConfig
+        from sova.dashboard.services.agent_context import LaunchCredentialError, _resolve_project_gh_env
+
+        cfg = ProjectConfig(github_user="testuser")
+        with patch("sova.utils.gh.resolve_gh_env", AsyncMock(side_effect=SubprocessError("auth failed"))):
+            if required:
+                with pytest.raises(LaunchCredentialError, match="testuser"):
+                    await _resolve_project_gh_env(tmp_path, required=True, config=cfg)
+            else:
+                assert await _resolve_project_gh_env(tmp_path, config=cfg) is None
 
     async def test_resolve_issue_from_pr_non_numeric(self, tmp_path: Path) -> None:
         """_resolve_issue_from_pr handles non-numeric pr_number gracefully."""

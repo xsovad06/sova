@@ -26,6 +26,7 @@ from sova.dashboard.services.agent_db import (
     _get_task_run_status,
     _validate_command_outcome,
     _validate_pipeline_outcome,
+    _validate_triage_outcome,
 )
 from sova.dashboard.services.agent_pool import (
     AgentState,
@@ -404,13 +405,10 @@ def _log_if_task_failed(task: asyncio.Task, run_id: int | None) -> None:
 async def _drain_stream_reader(agent: AgentState) -> None:
     """Wait for the output reader to finish consuming an exited process's output.
 
-    Only meaningful for runtimes with a per-process stream parser (Codex),
-    whose terminal failure arrives as a JSONL event rather than as an exit
-    code. The reader tails the output file on a poll interval, so that event
-    (the last line written before the process exits) is normally still unread
-    when ``process.wait()`` returns. Reading ``agent.stream_failure`` without
-    waiting would therefore observe ``None`` in the ordinary case and let a
-    stream-reported failure finalize as success.
+    Runtimes such as Codex can report terminal failures in the JSONL stream.
+    The reader polls an output file and may still have lines to consume when
+    ``process.wait()`` returns. Triage also drains output so an unsuccessful
+    CLI exit can include the captured diagnostic in its run record.
 
     The reader is never cancelled here: it terminates on its own once the
     process has exited and the output is drained, and cancelling it would
@@ -636,8 +634,10 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
     # event (turn.failed/error) through the JSONL stream rather than through
     # the exit code. The reader has to have consumed that event before it can
     # be read here, so drain it first; see _drain_stream_reader.
-    if agent.stream_parser is not None:
+    if agent.stream_parser is not None or agent.role == "triage":
         await _drain_stream_reader(agent)
+    if agent.role == "triage" and agent.stderr_task is not None:
+        await asyncio.wait({agent.stderr_task}, timeout=_STDERR_DRAIN_TIMEOUT_S)
 
     # Only act when the exit code alone would otherwise report success: a
     # nonzero exit code already finalizes as "failed" below, and re-acting
@@ -649,6 +649,15 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
             detail=agent.stream_failure,
         )
         exit_code = 1
+
+    # Triage has no inner workflow to set a terminal DB status. Verify the tracker
+    # before publishing any successful status, feed event or notification.
+    triage_error = None
+    if exit_code == 0 and agent.role == "triage":
+        triage_validation = await _validate_triage_outcome(run_id, agent)
+        triage_error = triage_validation.failure_reason
+        if triage_error is not None:
+            exit_code = EXIT_OUTCOME_UNKNOWN if triage_validation.network_blocked else 1
 
     outcome_unknown = exit_code == EXIT_OUTCOME_UNKNOWN
     status = "done" if exit_code == 0 else ("interrupted" if outcome_unknown else "failed")
@@ -706,14 +715,15 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
     # Finalize the DB record BEFORE removing from pa.agents so the
     # liveness sweep (which skips managed run_ids) cannot race us and
     # stamp the run "interrupted" in the window between pop and finalize.
-    status_changed = await _finalize_task_run(run_id, exit_code=exit_code, agent=agent)
+    finalize_kwargs = {"outcome_error": triage_error} if triage_error is not None else {}
+    status_changed = await _finalize_task_run(run_id, exit_code=exit_code, agent=agent, **finalize_kwargs)
 
     # Validate that command runs actually produced expected outcomes.
     # Downgrades "done" to "failed" if the command exited cleanly but
     # didn't actually perform its core work (e.g., address-pr without
     # pushing commits, review-pr without posting a review).
     outcome_downgraded = False
-    if exit_code == 0 and run_id:
+    if exit_code == 0 and run_id and agent.role != "triage":
         validation = await _validate_command_outcome(run_id, agent)
         failure_reason = validation.failure_reason
         # A validation that could not reach GitHub proves nothing about the

@@ -23,6 +23,21 @@ from tests.conftest import csrf_request_headers as _csrf_request_headers
 pytestmark = pytest.mark.usefixtures("reset_db_rows", "no_launch_gh")
 
 
+@pytest.fixture
+def researched_launch_issue(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from sova.adapters.base import Task, TaskState
+    from sova.dashboard.services import agent_lifecycle
+
+    monkeypatch.setattr(
+        agent_lifecycle,
+        "fetch_launch_task",
+        AsyncMock(side_effect=lambda issue, _: Task(issue, "Issue", state=TaskState.RESEARCHED)),
+    )
+    monkeypatch.setattr(agent_lifecycle, "_transition_to_in_progress", AsyncMock())
+
+
 # ---------------------------------------------------------------------------
 # Per-issue budget check
 # ---------------------------------------------------------------------------
@@ -111,6 +126,7 @@ class TestIssueBudgetCheck:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("researched_launch_issue")
 class TestBudgetOverride:
     """Budget override: structured 409 response, DB recording, workflow bypass."""
 
@@ -589,6 +605,7 @@ class TestNetworkConnectivityPreSpawnCheck:
             assert check_network_connectivity(tmp_path) == (None, None)
 
 
+@pytest.mark.usefixtures("researched_launch_issue")
 class TestMemoryPressureGate:
     """check_memory_pressure blocks, warns, or clears based on available memory."""
 
@@ -724,9 +741,9 @@ class TestMemoryPressureGate:
         assert block["available_gb"] == 0.5
         assert block["block_threshold_gb"] == 1.0
 
-    async def test_start_agent_blocked_by_memory_pressure(self) -> None:
+    async def test_start_agent_blocked_by_memory_pressure(self, tmp_path: Path) -> None:
         """start_agent returns error when memory is below block threshold."""
-        from unittest.mock import MagicMock, patch
+        from unittest.mock import patch
 
         from sova.dashboard.services import agent_lifecycle
 
@@ -738,9 +755,7 @@ class TestMemoryPressureGate:
         ):
             from sova.dashboard.services.agent_pool import ProjectAgents
 
-            pa = ProjectAgents()
-            pa.project_dir = MagicMock()
-            mock_gpa.return_value = pa
+            mock_gpa.return_value = ProjectAgents(project_dir=tmp_path)
 
             result = await agent_lifecycle.start_agent("42")
 

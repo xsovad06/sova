@@ -1006,22 +1006,8 @@ def _openai_extra_env(env: Mapping[str, str] | None = None) -> dict[str, str] | 
 #       its own LLM provider calls, so wrapping it in an AgentRuntime would
 #       add a redundant second agent process, a second bill, and reintroduce
 #       the 600s-timeout class of failure spawn_direct() exists to eliminate.
-#   reviewer -> also spawn_direct(), via a local extension of this set in
-#       agent_lifecycle.py (``_DIRECT_SPAWN_ROLES``), not by adding it here.
-#       The reviewer never needed interactive coding-agent tool-use (it only
-#       makes a model call over a diff plus GitHub/DB writes), so routing it
-#       through an AgentRuntime sandbox was a redundant wrapper, not a
-#       protection it depended on. It is kept out of ``_PIPELINE_ROLES``
-#       itself because this constant names the WorkflowEngine-driven
-#       step-pipeline roles, a shape ReviewerRole bypasses entirely (it has
-#       no WorkflowEngine and no step pipeline). Note that ``agent_db.py``
-#       and ``work_service.py`` do NOT read this constant: each defines its
-#       own independent local ``_PIPELINE_ROLES`` frozenset for its own
-#       purpose (``agent_db.py``'s gates ``_validate_pipeline_outcome()``,
-#       pipeline-bypass detection at run exit; ``work_service.py``'s gates
-#       step-count display), so adding "reviewer" here would not have
-#       affected either of them, and editing this set does not propagate
-#       to theirs.
+#   reviewer, triage -> also spawn_direct(), via the dashboard's
+#       _DIRECT_SPAWN_ROLES. The SOVA CLI owns their tracker operations.
 #   custom, command:* -> runtime.spawn(), via the configured AgentRuntime
 #       (Claude Code, Aider, or Codex). These are not pipeline-driven:
 #       custom-role runs and every dashboard-triggered slash command execute

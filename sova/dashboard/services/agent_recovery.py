@@ -263,6 +263,8 @@ async def _derive_finished_outcome(run: TaskRun, project_dir: Path | None) -> bo
     from sova.dashboard.services.agent_db import _COMMAND_ROLE_PREFIX
 
     root = project_dir or Path.cwd()
+    if run.role == "triage":
+        return None
     if not run.issue_number and run.pr_number:
         if await asyncio.to_thread(_find_pr_completion_handoff, root, run.pr_number, run.started_at):
             return True
@@ -470,8 +472,12 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
             cost_override = None
             error_msg = None
 
-            # Handoff check: if agent wrote a handoff after the run started, mark done.
-            hf = _find_completion_handoff(project_dir, run.issue_number, run.started_at)
+            # Triage never writes a completion handoff. Only its CLI and tracker can confirm success.
+            hf = (
+                None
+                if run.role == "triage"
+                else _find_completion_handoff(project_dir, run.issue_number, run.started_at)
+            )
             if hf is not None:
                 final_status = "done"
                 cost = hf.get("details", {}).get("cost_usd")
@@ -647,6 +653,9 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
 
         # Rollback issue states for interrupted runs (outside DB transaction)
         for rec in interrupted:
+            if rec["role"] == "triage":
+                # The CLI may have written valid triage labels before the server could collect its exit.
+                continue
             try:
                 await rollback_issue_state(rec["run_id"], project_dir)
             except Exception:  # noqa: BLE001 (rollback is best-effort cleanup; recovery continues either way)

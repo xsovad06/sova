@@ -475,6 +475,14 @@ If you see 401 Unauthorized errors, verify:
 3. Environment variable is set: `echo $SOVA_TASK_JIRA_API_TOKEN`
 4. Token has access to the target project (some Jira instances restrict API access per project)
 
+### Dashboard triage reports an unreadable token
+
+Save the Jira token in Settings or unlock the Keychain for the account running
+the SOVA server. For a server that cannot access a login Keychain, set
+`SOVA_TASK_JIRA_API_TOKEN` in the server environment and restart the server.
+After restoring access, start triage again from Work. The failed launch's
+details are available in Work history.
+
 ### "status.unmapped" warnings
 
 Add the reported status name to `jira_status_mapping` via `sova config set` or the dashboard settings page. See the warning log for the exact status name and issue key.

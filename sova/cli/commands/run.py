@@ -40,6 +40,7 @@ def run_issue(
     resume: Annotated[Optional[int], typer.Option("--resume", help="Resume from a previous run ID.")] = None,
     pr: Annotated[Optional[int], typer.Option("--pr", help="PR number (skips PR discovery).")] = None,
     run_id: Annotated[Optional[int], typer.Option("--run-id", help="Reuse an existing TaskRun.")] = None,
+    canonical_role: Annotated[bool, typer.Option("--canonical-role", hidden=True)] = False,
 ) -> None:
     """Run the agent workflow for a single issue or a project-scope role."""
     if not issue and not role:
@@ -57,6 +58,7 @@ def run_issue(
                 resume_run_id=resume,
                 pr_number=pr,
                 task_run_id=run_id,
+                role_is_canonical=canonical_role,
             )
         )
     except asyncio.CancelledError:
@@ -79,6 +81,7 @@ async def _run_workflow(
     resume_run_id: int | None = None,
     pr_number: int | None = None,
     task_run_id: int | None = None,
+    role_is_canonical: bool = False,
 ) -> None:
     from sova.adapters import create_adapter
     from sova.core.context import ADDRESS_CYCLE_KEY, ExecutionContext
@@ -172,7 +175,10 @@ async def _run_workflow(
     # counts this run when it splits the cores (sova.utils.agent_leases).
     lease = acquire_lease()
     try:
-        role, result = await dispatch(ctx, role_name=dispatch_role, config=config.roles)
+        # A tracker-selected dashboard role is already canonical. Applying nicknames here
+        # could run a different role from the one the dashboard checked and recorded.
+        roles = config.roles.model_copy(update={"nicknames": {}}) if role_is_canonical else config.roles
+        role, result = await dispatch(ctx, role_name=dispatch_role, config=roles)
         # Inside the try: a SIGTERM landing during this write takes the shielded shutdown path below,
         # which records the cost itself, instead of cancelling the write with nothing to replace it.
         # ctx.task_run_id, not task_run_id: dispatch() opens a TaskRun for a role outside WorkflowEngine

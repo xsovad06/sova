@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from sova.adapters.base import TaskState
+from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
 from sova.dashboard.services.work_item_service import _build_task_item, _safe_prs
@@ -563,6 +563,11 @@ class TestDeveloperStartPrNumber:
             patch.object(agent_lifecycle, "_developer_pr_number", new=pick),
             patch.object(agent_lifecycle, "_recover_last_pr_number", new=recover),
             patch.object(agent_lifecycle, "_get_project_agents", return_value=MagicMock(project_dir=tmp_path)),
+            patch.object(
+                agent_lifecycle,
+                "fetch_launch_task",
+                AsyncMock(return_value=Task("42", "Review", state=TaskState.IN_REVIEW)),
+            ),
             patch.object(agent_lifecycle, "check_memory_pressure", side_effect=RuntimeError("stop here")),
         ):
             for role in ("developer", None, "reviewer"):
@@ -596,6 +601,7 @@ class TestDeveloperStartPrNumber:
                 "sova.dashboard.services.agent_validation.load_config",
                 return_value=MagicMock(github_repo="o/r", github_user="u"),
             ),
+            patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value={"GH_TOKEN": "test-token"})),
             patch("sova.git.pr.get_pr_open_state", new=AsyncMock(return_value=PROpenState.NOT_OPEN)),
             patch.object(agent_lifecycle, "_recover_last_pr_number", new=recover),
             patch.object(agent_lifecycle, "_get_project_agents", return_value=agents),

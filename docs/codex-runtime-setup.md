@@ -232,6 +232,34 @@ and adds that the key is only checked when a request is sent, so doctor
 reports `(API key configured)`: a revoked key still surfaces on the first
 real `codex exec`, not here.
 
+## Dashboard triage and tracker credentials
+
+The dashboard runs both explicit triage and triage selected from an issue's
+backlog state as a trusted `sova run` subprocess. The SOVA server checks Jira
+token availability for Jira-backed runs. For GitHub-backed work and roles
+that operate on GitHub PRs, it resolves the token for the configured GitHub
+account before spawning. A Jira-only triage launch can proceed without that
+GitHub token.
+
+When the dashboard cannot read an issue to choose a role, it asks you to restore
+tracker access or select a role explicitly. When a resume needs the previous
+run's role and the database read fails, the dashboard asks you to retry after
+restoring database access. The dashboard passes its resolved role to the CLI
+so both use the same role even if the tracker or nickname settings change.
+
+If the server cannot read a required credential, Work and run detail show the
+failed launch and how to restore access. On macOS, the account running the
+SOVA server must be able to read its saved Jira token from Keychain. A
+successful `sova doctor` in a terminal checks that terminal's access.
+
+A writing triage run finishes after the CLI exits successfully and the tracker
+shows its triage state label. The normal `agent:triaged` label makes the issue
+available for research. If the tracker or its configured credential is
+unavailable when SOVA checks the result, the run is recorded as interrupted.
+Dry runs and configurations with the state transition disabled require a
+successful CLI exit. Developer steps that use Codex tools continue to run in
+the configured sandbox.
+
 ## Network Access for Dashboard Commands
 
 Pipeline role agents keep network access disabled in both Codex sandboxes. SOVA performs

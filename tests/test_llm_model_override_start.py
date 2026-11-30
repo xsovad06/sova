@@ -99,11 +99,11 @@ class TestRoleEligibility:
         assert error is not None
         assert role in error
 
-    def test_override_roles_are_the_direct_spawn_roles(self) -> None:
-        """An eligible role that did not direct-spawn would silently drop the env var,
-        so the eligible set is the direct-spawn set itself, not a second copy of it.
-        """
-        assert agent_lifecycle.LLM_MODEL_OVERRIDE_ROLES is agent_lifecycle._DIRECT_SPAWN_ROLES
+    def test_override_roles_use_direct_spawn_without_expanding_model_routing_to_triage(self) -> None:
+        eligible = agent_lifecycle.LLM_MODEL_OVERRIDE_ROLES
+        assert eligible == {"developer", "researcher", "planner", "reviewer"}
+        assert eligible <= agent_lifecycle._DIRECT_SPAWN_ROLES
+        assert agent_lifecycle.llm_model_override_role_error("triage") is not None
 
 
 class TestStartAgentService:
