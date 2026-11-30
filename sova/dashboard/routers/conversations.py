@@ -8,14 +8,18 @@ opened in. Turn progress is pushed as a ``conversation`` message on the shared s
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from sova.config.context import get_project_dir, resolve_project_dir
 from sova.config.loader import load_config
+from sova.dashboard.services import conversation_proposals as proposals
 from sova.dashboard.services import conversation_service as svc
+from sova.dashboard.services.conversation_actions import ProposalRejected
 from sova.utils.formatting import normalize_issue_key
 from sova.utils.logging import get_logger
 
@@ -44,6 +48,48 @@ class CreateRequest(BaseModel):
 
 class MessageRequest(BaseModel):
     text: str = Field(min_length=1, max_length=svc.MAX_MESSAGE_CHARS)
+
+
+MAX_PROPOSAL_PARAMS_CHARS = 65536
+
+
+class ProposeRequest(BaseModel):
+    """A proposal from a conversation turn's ``sova_propose_action``; the registry validates kind and params."""
+
+    kind: str = Field(max_length=100)
+    params: dict[str, Any] = Field(default_factory=dict)
+    reason: str = Field(max_length=4000)
+
+    @field_validator("params")
+    @classmethod
+    def bound_params(cls, v: dict[str, Any]) -> dict[str, Any]:
+        """Params are stored and replayed in every later turn's prompt, so their size is capped (GitHub's issue body
+        limit is 64 KB)."""
+        if len(json.dumps(v, default=str)) > MAX_PROPOSAL_PARAMS_CHARS:
+            raise ValueError(f"params may not exceed {MAX_PROPOSAL_PARAMS_CHARS} characters as JSON")
+        return v
+
+
+class ConfirmRequest(BaseModel):
+    """The fingerprint of the preview the card showed when the user clicked Confirm."""
+
+    fingerprint: str = Field(min_length=1, max_length=128)
+    # A drafted issue's "Add to #N as a comment instead": one of the overlapping open issues the card listed.
+    comment_on: int | None = Field(default=None, gt=0)
+
+
+_PROPOSAL_NOT_FOUND = "Proposal not found"
+_PROPOSAL_404 = {"description": "No such conversation or proposal in this project"}
+_PROPOSAL_409 = {
+    "description": "The proposal is no longer pending (decided, running, or another click won); nothing done"
+}
+_CONFIRM_DOCS: dict[int | str, dict] = {
+    404: _PROPOSAL_404,
+    422: {"description": "comment_on names an issue the card did not offer; nothing was done"},
+    409: _PROPOSAL_409,
+}
+# Dismiss takes no body, so it has no 422.
+_DISMISS_DOCS: dict[int | str, dict] = {404: _PROPOSAL_404, 409: _PROPOSAL_409}
 
 
 def _project() -> Path:
@@ -160,7 +206,104 @@ async def reopen_conversation(conversation_id: int) -> dict:
         raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL) from e
 
 
-@router.delete("/{conversation_id}")
+@router.delete(
+    "/{conversation_id}",
+    responses={409: {"description": "A confirmed action of this conversation still runs; delete after it ends"}},
+)
 async def delete_conversation(conversation_id: int) -> dict:
-    """Delete the conversation and its messages. Deleting one already gone answers ``deleted: false``."""
-    return {"deleted": await svc.delete_conversation(_project(), conversation_id)}
+    """Delete the conversation, its messages and its proposals. Deleting one already gone answers
+    ``deleted: false``; one whose confirmed action still runs is refused, so that action's outcome is kept."""
+    try:
+        return {"deleted": await svc.delete_conversation(_project(), conversation_id)}
+    except svc.ConversationBusyError as e:
+        raise HTTPException(status_code=409, detail=e.user_message) from e
+
+
+@router.post(
+    "/{conversation_id}/proposals",
+    responses={
+        404: _NOT_FOUND_DOC,
+        409: {"description": "No turn of this conversation runs, the turn's cap is reached, or the action waits"},
+        422: {"description": "The registry refused the kind, a parameter or the target; nothing is stored"},
+    },
+)
+async def propose(conversation_id: int, body: ProposeRequest) -> dict:
+    """Store an action a running turn proposes (``sova_propose_action``), pending the user's decision.
+
+    Executes nothing. Only a turn of this conversation that runs now may propose, so the proposal is tied to the
+    answer it came from; the card appears through a ``proposal`` message on the status socket.
+    """
+    project_dir = _project()
+    cfg = await asyncio.to_thread(load_config, project_dir)
+    try:
+        proposal, superseded = await proposals.create_proposal(
+            project_dir,
+            cfg.github_user,
+            conversation_id,
+            svc.running_answer_id(project_dir, conversation_id),
+            body.kind,
+            body.params,
+            body.reason,
+            still_running=lambda: svc.running_answer_id(project_dir, conversation_id),
+        )
+    except proposals.ConversationGoneError as e:
+        raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL) from e
+    except proposals.ProposalLimitError as e:
+        raise HTTPException(status_code=409, detail=e.user_message) from e
+    except ProposalRejected as e:
+        raise HTTPException(status_code=422, detail=e.user_message) from e
+    # A new draft dismisses the earlier ones it replaces: their cards update before the new one appears.
+    for old in superseded:
+        await _announce(project_dir, conversation_id, old)
+    await _announce(project_dir, conversation_id, proposal)
+    return {"proposal": proposal}
+
+
+async def _announce(project_dir: Path, conversation_id: int, proposal: dict) -> None:
+    """Push the proposal's current state to the project's sockets; the stored row stays the source of truth."""
+    try:
+        await _publisher(project_dir)({"event": "proposal", "conversation_id": conversation_id, "proposal": proposal})
+    except Exception:  # noqa: BLE001 (a dead socket must not fail the request; clients catch up from the row)
+        log.debug("conversation.proposal_publish_failed", exc_info=True)
+
+
+@router.post("/{conversation_id}/proposals/{proposal_id}/confirm", responses=_CONFIRM_DOCS)
+async def confirm_proposal(conversation_id: int, proposal_id: int, body: ConfirmRequest) -> dict:
+    """Run a proposed action the user confirmed, once, and only if what it would do still matches the card.
+
+    Answers ``{outcome, proposal}``: ``executed``, ``changed`` (the recomputed preview differs from the card's;
+    nothing ran and the proposal holds the new preview), ``refused`` (the preview is blocked now; nothing ran) or
+    ``failed`` (``proposal.outcome`` is the server's reason). The outcome is stored on the proposal, so the card and
+    the agent's next turn see it.
+    """
+    project_dir = _project()
+    cfg = await asyncio.to_thread(load_config, project_dir)
+    try:
+        outcome, proposal = await proposals.confirm_proposal(
+            project_dir, cfg.github_user, conversation_id, proposal_id, body.fingerprint, comment_on=body.comment_on
+        )
+    except (proposals.ConversationGoneError, proposals.ProposalNotFoundError) as e:
+        raise HTTPException(status_code=404, detail=_PROPOSAL_NOT_FOUND) from e
+    except proposals.CommentTargetError as e:
+        raise HTTPException(status_code=422, detail=e.user_message) from e
+    except proposals.ProposalDecidedError as e:
+        raise HTTPException(status_code=409, detail=e.user_message) from e
+    await _announce(project_dir, conversation_id, proposal)
+    return {"outcome": outcome, "proposal": proposal}
+
+
+@router.post("/{conversation_id}/proposals/{proposal_id}/dismiss", responses=_DISMISS_DOCS)
+async def dismiss_proposal(conversation_id: int, proposal_id: int) -> dict:
+    """Record that the user refused a proposed action; nothing is executed. Answers ``{proposal}``."""
+    project_dir = _project()
+    cfg = await asyncio.to_thread(load_config, project_dir)
+    try:
+        proposal = await proposals.dismiss_proposal(
+            project_dir, conversation_id, proposal_id, decided_by=cfg.github_user
+        )
+    except (proposals.ConversationGoneError, proposals.ProposalNotFoundError) as e:
+        raise HTTPException(status_code=404, detail=_PROPOSAL_NOT_FOUND) from e
+    except proposals.ProposalDecidedError as e:
+        raise HTTPException(status_code=409, detail=e.user_message) from e
+    await _announce(project_dir, conversation_id, proposal)
+    return {"proposal": proposal}
