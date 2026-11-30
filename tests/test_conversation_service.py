@@ -20,7 +20,7 @@ from sqlalchemy import func, select
 from sova.config.models import ProjectConfig
 from sova.dashboard.services import conversation_service as svc
 from sova.dashboard.services.cost_service import get_summary
-from sova.db.models import Conversation, ConversationMessage, FeedEventRecord, TaskRun
+from sova.db.models import Conversation, ConversationMessage, ConversationProposal, FeedEventRecord, TaskRun
 from sova.db.session import get_session
 from sova.ipc.runtime import (
     CONVERSATION_MCP_TOOLS,
@@ -369,9 +369,68 @@ class TestLimitsAndBinding:
         assert svc.running_turns(project) == 0
         assert await svc.delete_conversation(project, conv["id"]) is False
 
+    async def test_delete_removes_the_conversations_proposals(self, project: Path) -> None:
+        conv = await svc.create_conversation(project)
+        async with await get_session(project) as session:
+            session.add(ConversationProposal(conversation_id=conv["id"], kind="stop_run", params={"run_id": 1}))
+            await session.commit()
+
+        assert await svc.delete_conversation(project, conv["id"]) is True
+        async with await get_session(project) as session:
+            assert (await session.execute(select(func.count()).select_from(ConversationProposal))).scalar() == 0
+
+
+async def _spawned_conversation_argv(runtime_name: str, cwd: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The argv a conversation turn of *runtime_name* spawns, with the spawn itself stubbed out."""
+    from sova.ipc import codex_runtime
+    from sova.ipc import runtime as runtime_mod
+
+    captured: dict[str, Any] = {}
+
+    async def fake_spawn(args: list[str], *_a: Any, **_kw: Any) -> str:
+        captured["args"] = args
+        return "proc"
+
+    async def stdin_capable(_self: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(runtime_mod, "_spawn_agent_process", fake_spawn)
+    monkeypatch.setattr(runtime_mod, "claude_managed_hook_files", lambda *_a, **_kw: [])
+    monkeypatch.setattr(codex_runtime, "_spawn_agent_process", fake_spawn)
+    monkeypatch.setattr(codex_runtime, "codex_system_mcp_files", lambda *_a, **_kw: [])
+    monkeypatch.setattr(codex_runtime.CodexRuntime, "_resolve_stdin_capable", stdin_capable)
+    runtime = ClaudeCodeRuntime() if runtime_name == "claude-code" else codex_runtime.CodexRuntime()
+    await runtime.spawn_conversation_turn("q", cwd, mcp_command=conversation_mcp_command(cwd, 7))
+    return captured["args"]
+
+
+async def _served_tools(server_argv: list[str], monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """The tool names the MCP server started with *server_argv* (``-m sova mcp serve ...``) registers.
+
+    The real ``sova mcp serve`` command parses the options; only its blocking transport loop is not run."""
+    from typer.testing import CliRunner
+
+    from sova.cli.app import app as sova_cli
+    from sova.mcp import server as server_mod
+
+    built: list[Any] = []
+    real_create = server_mod.create_server
+
+    def create(**kwargs: Any) -> Any:
+        built.append(real_create(**kwargs))
+        return built[-1]
+
+    monkeypatch.setattr(server_mod, "create_server", create)
+    # The command hands the transport loop to asyncio.run(), which cannot nest in this test's loop: close it unrun.
+    monkeypatch.setattr(asyncio, "run", lambda coro, **_kw: coro.close())
+    assert server_argv[:2] == ["-m", "sova"]
+    result = CliRunner().invoke(sova_cli, server_argv[2:])
+    assert result.exit_code == 0, result.output
+    return {t.name for t in await built[0].list_tools()}
+
 
 class TestReadOnlyEnforcement:
-    async def test_claude_code_turn_argv_allows_only_the_three_read_tools(
+    async def test_claude_code_turn_argv_allows_only_the_conversation_tools(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from sova.ipc import runtime as runtime_mod
@@ -388,7 +447,7 @@ class TestReadOnlyEnforcement:
         await ClaudeCodeRuntime().spawn_conversation_turn(
             "the prompt",
             tmp_path,
-            mcp_command=conversation_mcp_command(tmp_path),
+            mcp_command=conversation_mcp_command(tmp_path, 7),
             model="claude-sonnet-5",
             resume_session="sess-1",
         )
@@ -402,7 +461,7 @@ class TestReadOnlyEnforcement:
         assert allowed == [f"mcp__sova__{tool}" for tool in CONVERSATION_MCP_TOOLS]
         config = json.loads(args[args.index("--mcp-config") + 1])
         assert list(config["mcpServers"]) == ["sova"]
-        assert config["mcpServers"]["sova"]["args"][-1] == "--read-only"
+        assert config["mcpServers"]["sova"]["args"][-3:] == ["--read-only", "--conversation", "7"]
         assert args[args.index("--resume") + 1] == "sess-1"
         assert "the prompt" not in args
         assert captured["stdin"] == "the prompt"
@@ -426,7 +485,7 @@ class TestReadOnlyEnforcement:
         monkeypatch.setattr(codex_runtime.CodexRuntime, "_resolve_stdin_capable", stdin_capable)
         runtime = codex_runtime.CodexRuntime()
         await runtime.spawn_conversation_turn(
-            "q", tmp_path, mcp_command=conversation_mcp_command(tmp_path), resume_session="ignored"
+            "q", tmp_path, mcp_command=conversation_mcp_command(tmp_path, 7), resume_session="ignored"
         )
         args = captured["args"]
 
@@ -447,17 +506,57 @@ class TestReadOnlyEnforcement:
         assert key == "mcp_servers"
         table = tomllib.loads(f"x = {value}")["x"]
         assert list(table) == ["sova"]
-        assert table["sova"]["command"] == conversation_mcp_command(tmp_path)[0]
-        assert table["sova"]["args"][-1] == "--read-only"
+        assert table["sova"]["command"] == conversation_mcp_command(tmp_path, 7)[0]
+        assert table["sova"]["args"][-3:] == ["--read-only", "--conversation", "7"]
 
-    async def test_the_read_only_mcp_registration_has_no_mutating_tool(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("runtime_name", ["claude-code", "codex"])
+    async def test_a_turns_tool_list_holds_no_mutating_tool_on_either_runtime(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_cli_provider_init: None, runtime_name: str
+    ) -> None:
+        """The tools a turn can call, from the argv each runtime really spawns: the MCP server its argv starts (run
+        through the real ``sova mcp serve`` option parsing), narrowed by Claude Code's allowlist."""
         from sova.mcp.server import create_server
 
-        read_only = {t.name for t in await create_server(project_dir=tmp_path, read_only=True).list_tools()}
+        args = await _spawned_conversation_argv(runtime_name, tmp_path, monkeypatch)
+        if runtime_name == "claude-code":
+            server_argv = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["sova"]["args"]
+            assert args[args.index("--tools") + 1] == "", "a built-in tool (shell, edit) would bypass the MCP list"
+            allowed = {t.removeprefix("mcp__sova__") for t in args[args.index("--allowedTools") + 1].split(",")}
+        else:
+            overrides = [args[i + 1] for i, a in enumerate(args) if a == "--config" and args[i + 1].startswith("mcp_")]
+            server_argv = tomllib.loads(f"x = {overrides[0].split('=', 1)[1]}")["x"]["sova"]["args"]
+            assert args[args.index("--sandbox") + 1] == "read-only"
+            allowed = None
+        served = await _served_tools(server_argv, monkeypatch)
+        callable_tools = served if allowed is None else served & allowed
         full = {t.name for t in await create_server(project_dir=tmp_path).list_tools()}
+        mutating = full - {"sova_status", "sova_pending", "sova_explain_issue"}
 
-        assert read_only == set(CONVERSATION_MCP_TOOLS)
-        assert set(CONVERSATION_MCP_TOOLS) < full
+        assert callable_tools == set(CONVERSATION_MCP_TOOLS)
+        assert callable_tools & mutating == set()
+        # The proposal tool is the only tool a turn has beyond the reads, and it is not in the full operator set.
+        assert callable_tools - {"sova_status", "sova_pending", "sova_explain_issue"} == {"sova_propose_action"}
+
+    def test_a_conversation_binding_without_read_only_is_refused(
+        self, tmp_path: Path, no_cli_provider_init: None
+    ) -> None:
+        from typer.testing import CliRunner
+
+        from sova.cli.app import app as sova_cli
+
+        result = CliRunner().invoke(sova_cli, ["mcp", "serve", "--project", str(tmp_path), "--conversation", "7"])
+
+        assert result.exit_code == 2
+        assert "--conversation needs --read-only" in result.output
+
+    async def test_a_turn_binds_its_own_conversation_into_the_mcp_server(
+        self, project: Path, use_runtime: Callable
+    ) -> None:
+        runtime = use_runtime(FakeRuntime(continues=False))
+        conv = await svc.create_conversation(project)
+        await _turn(project, conv["id"], "hi")
+
+        assert runtime.calls[0]["mcp_command"][-2:] == ["--conversation", str(conv["id"])]
 
     async def test_a_codex_project_layer_with_an_mcp_server_refuses_the_turn(self, tmp_path: Path) -> None:
         from sova.ipc.codex_runtime import (
@@ -474,7 +573,9 @@ class TestReadOnlyEnforcement:
         assert layer.resolve() in [p.resolve() for p in codex_project_config_files(tmp_path)]
         assert codex_system_mcp_files(codex_project_config_files(tmp_path)) == [str(layer.resolve())]
         with pytest.raises(ConversationTurnUnsupportedError, match="MCP servers"):
-            await CodexRuntime().spawn_conversation_turn("q", tmp_path, mcp_command=conversation_mcp_command(tmp_path))
+            await CodexRuntime().spawn_conversation_turn(
+                "q", tmp_path, mcp_command=conversation_mcp_command(tmp_path, 7)
+            )
 
     def test_the_codex_parser_marks_command_and_tool_lines_as_tool_kind(self) -> None:
         from sova.ipc.claude_stream import KIND_TOOL
@@ -678,7 +779,7 @@ class TestManagedPolicyGuards:
         monkeypatch.setattr(codex_runtime, "codex_system_mcp_files", lambda *_a, **_kw: ["/etc/codex/config.toml"])
         with pytest.raises(ConversationTurnUnsupportedError, match="MCP servers"):
             await codex_runtime.CodexRuntime().spawn_conversation_turn(
-                "q", tmp_path, mcp_command=conversation_mcp_command(tmp_path)
+                "q", tmp_path, mcp_command=conversation_mcp_command(tmp_path, 7)
             )
 
     async def test_an_unconfirmed_stdin_probe_is_not_kept_for_the_next_turn(
@@ -699,7 +800,7 @@ class TestManagedPolicyGuards:
         monkeypatch.setattr(codex_runtime, "_probe_codex_stdin_prompt_support", probe)
         monkeypatch.setattr(codex_runtime, "_spawn_agent_process", spawn)
         runtime = codex_runtime.CodexRuntime()
-        command = conversation_mcp_command(tmp_path)
+        command = conversation_mcp_command(tmp_path, 7)
 
         with pytest.raises(ConversationTurnUnsupportedError):
             await runtime.spawn_conversation_turn("q", tmp_path, mcp_command=command)

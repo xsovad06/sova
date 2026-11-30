@@ -886,6 +886,46 @@ class TestBackground:
         assert payload["attention"] == []
         assert [(b["kind"], b["text"]) for b in payload["background"]] == [("other", "2 other events.")]
 
+    async def test_each_confirmed_conversation_action_is_its_own_today_line(self, session: AsyncSession) -> None:
+        # Each record is what the confirm path emits for its kind: the issue comes from the params, never the kind.
+        for title, kind, params, outcome, at in (
+            (
+                "Done from a conversation: Clean up after #42",
+                "cleanup_after_run",
+                {"issue": "42"},
+                "executed",
+                NOW - timedelta(hours=3),
+            ),
+            ("Done from a conversation: Stop run #7", "stop_run", {"run_id": 7}, "executed", NOW - timedelta(hours=2)),
+            (
+                "Failed from a conversation: Start the developer agent on #43. Budget exceeded for #43",
+                "start_run",
+                {"issue": 43, "role": "developer"},
+                "failed",
+                NOW - timedelta(hours=1),
+            ),
+        ):
+            session.add(
+                FeedEventRecord(
+                    severity="error" if outcome == "failed" else "info",
+                    title=title,
+                    category="conversation",
+                    metadata_json={"kind": kind, "params": params, "confirmed_by": "octo", "outcome": outcome},
+                    created_at=at,
+                )
+            )
+        await session.commit()
+
+        payload = await build_activity(None, "UTC", now=NOW)
+
+        assert payload["background"] == []
+        lines = [entry for entry in payload["today"] if entry["key"].startswith("event:")]
+        assert [(e["text"], e["issue_number"], e["state"]) for e in lines] == [
+            ("Failed from a conversation: Start the developer agent on #43. Budget exceeded for #43", "43", "failed"),
+            ("Done from a conversation: Stop run #7", None, "finished"),
+            ("Done from a conversation: Clean up after #42", "42", "finished"),
+        ]
+
     async def test_events_that_narrate_a_run_and_yesterdays_events_are_not_background(
         self, session: AsyncSession
     ) -> None:

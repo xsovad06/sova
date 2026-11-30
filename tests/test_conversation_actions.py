@@ -27,6 +27,7 @@ from sova.dashboard.services.conversation_actions import (
     propose_action,
     validate_proposal,
 )
+from sova.dashboard.services.feed_service import FeedEventSeverity
 from sova.db.models import FailureRecord, StepExecution, TaskRun
 from sova.db.session import get_session
 from sova.git.board import BoardOutcome
@@ -534,7 +535,12 @@ class TestFileIssue:
         # The exception text (a response body, a URL) stays in the server log, never on the card or the agent.
         assert result.reason == "The tracker refused the change; see the server log"
         assert "422" not in result.reason
-        github_project.assert_not_called()
+        # One failed Activity line, with the fixed reason (never the tracker's response).
+        github_project.assert_called_once()
+        assert github_project.call_args.args[0] == (
+            "Failed from a conversation: File issue: t. The tracker refused the change; see the server log"
+        )
+        assert github_project.call_args.kwargs["metadata"]["outcome"] == "failed"
 
     async def test_jira_project_rejects_filing_at_propose_time(self, ctx: ActionContext) -> None:
         cfg = ProjectConfig()
@@ -559,7 +565,9 @@ class TestConfirm:
             proposal, preview = await propose_action("stop_run", {"run_id": 5}, "stuck", ctx)
             result = await confirm_action(proposal, preview.fingerprint, ctx)
         assert (result.status, result.reason) == ("failed", "Run 5 is not held by this server")
-        emit.assert_not_called()
+        emit.assert_called_once()
+        assert emit.call_args.args[0] == "Failed from a conversation: Stop run #5. Run 5 is not held by this server"
+        assert emit.call_args.kwargs["severity"] == FeedEventSeverity.error
 
     @pytest.mark.parametrize("stage", ["preview", "execute"])
     async def test_unexpected_exception_is_a_failed_result_not_a_raise(self, ctx: ActionContext, stage: str) -> None:
@@ -572,7 +580,9 @@ class TestConfirm:
         assert result.status == "failed"
         assert "disk gone" not in result.reason
         assert result.reason.endswith("see the server log")
-        emit.assert_not_called()
+        # Nothing ran when the preview crashed (no line); a crash while executing is one failed line.
+        assert emit.call_count == (1 if stage == "execute" else 0)
+        assert all("disk gone" not in str(call) for call in emit.call_args_list)
 
     @pytest.mark.parametrize("raw", [None, ["stopped"], {"status": "stopped"}])
     async def test_any_service_result_is_normalized_without_raising(self, ctx: ActionContext, raw: Any) -> None:
@@ -1217,4 +1227,5 @@ class TestRequestProject:
             result = await confirm_action(proposal, preview.fingerprint, ctx)
         assert (result.status, result.reason) == ("failed", "scoped to another project")
         stop.assert_not_awaited()
-        emit.assert_not_called()
+        emit.assert_called_once()
+        assert emit.call_args.kwargs["metadata"]["outcome"] == "failed"
