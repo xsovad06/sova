@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -11,6 +13,7 @@ import pytest
 from sova.adapters.base import TaskState
 from sova.config.models import IntegrationConfig
 from sova.git.merge import (
+    _MERGED_STRIP_LABELS,
     MergedIssues,
     MergeQueueStatus,
     OpenedPrIssues,
@@ -551,6 +554,17 @@ class TestHandlePostMergeStateWithAdapter:
         await handle_post_merge_state("PROJ-123", post_merge_state="on_qa", repo="owner/repo", adapter=adapter)
         adapter.transition_state.assert_awaited_once_with("PROJ-123", TaskState.ON_QA)
 
+    @pytest.mark.parametrize("post_merge_state", ["done", "on_qa"])
+    async def test_a_jira_ticket_gets_no_gh_label_call(self, post_merge_state: str) -> None:
+        """Jira callers use this, never handle_merged_pr_issues, so no gh label strip runs for them (#1425)."""
+        with patch("sova.git.merge.run", new_callable=AsyncMock) as mock_run:
+            moved = await handle_post_merge_state(
+                "PROJ-123", post_merge_state=post_merge_state, repo="owner/repo", adapter=AsyncMock()
+            )
+
+        assert moved is True
+        mock_run.assert_not_awaited()
+
 
 class TestHandlePostMergeStateQueuePrune:
     """A closed issue leaves supervisor.task_queue with the supervisor off; nothing else does."""
@@ -648,11 +662,14 @@ def _fake_gh(
     *,
     failing: tuple[str, ...] = (),
     not_json: tuple[str, ...] = (),
+    labels: dict[str, list[str]] | None = None,
+    delete_errors: dict[str, str] | None = None,
 ) -> tuple[_FakeRun, list[tuple[str, ...]]]:
     """A stand-in for sova.git.merge.run that answers the gh calls handle_merged_pr_issues makes.
 
-    *failing* names the calls that fail, as "pr view" or "issue close <n>". *not_json* names the view calls
-    ("pr view") that succeed but print something that is not JSON.
+    *failing* names the calls that fail, as "pr view", "issue close <n>" or "issue view <n>". *not_json* names
+    the view calls ("pr view") that succeed but print something that is not JSON. *labels* gives each issue's
+    labels (none when absent), and *delete_errors* the stderr of a label removal that fails, by label name.
     """
     calls: list[tuple[str, ...]] = []
 
@@ -665,9 +682,24 @@ def _fake_gh(
             return _shell_ok("not json")
         if args[1:3] == ("pr", "view"):
             return _shell_ok(json.dumps({"body": pr_body}))
+        if args[1:3] == ("issue", "view"):
+            names = (labels or {}).get(args[3], [])
+            return _shell_ok(json.dumps({"labels": [{"name": n} for n in names]}))
+        if args[1] == "api" and args[-1].split("/labels/")[-1] in (delete_errors or {}):
+            return _shell_fail(stderr=(delete_errors or {})[args[-1].split("/labels/")[-1]])
         return _shell_ok()
 
     return fake_run, calls
+
+
+def _removed_labels(calls: list[tuple[str, ...]]) -> list[tuple[str, str]]:
+    """(issue, label) for each label removal the fake saw, in call order."""
+    removed = []
+    for call in calls:
+        if call[1] == "api" and "DELETE" in call:
+            path = call[-1].split("/")
+            removed.append((path[-3], path[-1].replace("%3A", ":")))
+    return removed
 
 
 async def _handle(fake_run: _FakeRun, *, post_merge_state: str = "done") -> MergedIssues | None:
@@ -744,15 +776,178 @@ class TestHandleMergedPrIssues:
         assert outcome == MergedIssues(transitioned=["2"], failed=["1"])
 
     def test_describe_lists_every_outcome(self) -> None:
-        outcome = MergedIssues(transitioned=["1"], failed=["3"], part_of=["7"])
+        outcome = MergedIssues(
+            transitioned=["1", "2", "4"], failed=["3"], part_of=["7"], labels_left={"2": ("sova:block",), "4": None}
+        )
         assert outcome.describe("done") == [
             "issue #1 moved to done",
+            "issue #2 moved to done",
+            "issue #4 moved to done",
             "issue #3 not updated (see log)",
+            "issue #2 still labeled sova:block: remove by hand",
+            "issue #4 labels unreadable: workflow labels may remain, remove them by hand",
             "issue #7 left open (Part of): unchanged",
         ]
+        assert outcome.has_failures
+
+
+_CARRIED = ["agent:in-review", "agent:in-progress", "sova:revise", "sova:block", "agent:ready", "sova:approved"]
+_WORKFLOW = ["agent:in-review", "agent:in-progress", "sova:revise", "sova:block"]
+
+
+class TestMergedIssueLabelCleanup:
+    """A closing issue moved to done or on_qa loses its workflow labels (#1425); nothing else is touched."""
+
+    @pytest.mark.parametrize("post_merge_state", ["done", "on_qa"])
+    @pytest.mark.parametrize("via_adapter", [False, True], ids=["gh-fallback", "adapter"])
+    async def test_workflow_labels_are_removed(self, post_merge_state: str, via_adapter: bool) -> None:
+        fake_run, calls = _fake_gh("Closes #5", labels={"5": [*_CARRIED, "agent:on-qa"]})
+        with (
+            patch("sova.git.merge.run", new=fake_run),
+            patch("sova.git.merge.resolve_gh_env", new_callable=AsyncMock, return_value={}),
+        ):
+            outcome = await handle_merged_pr_issues(
+                884, post_merge_state=post_merge_state, repo="o/r", adapter=AsyncMock() if via_adapter else None
+            )
+
+        assert outcome == MergedIssues(transitioned=["5"])
+        assert not outcome.has_failures
+        assert _removed_labels(calls) == [("5", label) for label in _WORKFLOW]
+
+    async def test_only_carried_labels_are_removed(self) -> None:
+        """A repo that never created sova:block must not error on it."""
+        fake_run, calls = _fake_gh("Closes #5", labels={"5": ["agent:in-review", "agent:ready"]})
+        outcome = await _handle(fake_run)
+
+        assert outcome == MergedIssues(transitioned=["5"])
+        assert _removed_labels(calls) == [("5", "agent:in-review")]
+
+    async def test_an_issue_with_no_workflow_label_is_a_no_op(self) -> None:
+        fake_run, calls = _fake_gh("Closes #5", labels={"5": ["agent:on-hold"]})
+
+        assert await _handle(fake_run) == MergedIssues(transitioned=["5"])
+        assert _removed_labels(calls) == []
+
+    async def test_a_partial_removal_reports_the_labels_left(self) -> None:
+        fake_run, calls = _fake_gh(
+            "Closes #5",
+            labels={"5": ["agent:in-review", "sova:revise"]},
+            delete_errors={"sova%3Arevise": "HTTP 502: Bad Gateway"},
+        )
+        outcome = await _handle(fake_run)
+
+        assert outcome == MergedIssues(transitioned=["5"], labels_left={"5": ("sova:revise",)})
+        assert outcome.has_failures
+        assert ("gh", "issue", "close", "5", "--repo", "o/r") in calls
+
+    async def test_a_label_already_gone_counts_as_removed(self) -> None:
+        """Another path (or a person) removing the label first is not a failure."""
+        fake_run, _ = _fake_gh(
+            "Closes #5",
+            labels={"5": ["sova:revise"]},
+            delete_errors={"sova%3Arevise": "gh: Label does not exist (HTTP 404)"},
+        )
+
+        assert await _handle(fake_run) == MergedIssues(transitioned=["5"])
+
+    async def test_a_404_for_anything_but_the_label_is_a_label_left(self) -> None:
+        """GitHub also answers 404 for a missing issue or repo, or one the token cannot see: the label stays."""
+        fake_run, _ = _fake_gh(
+            "Closes #5", labels={"5": ["sova:revise"]}, delete_errors={"sova%3Arevise": "gh: Not Found (HTTP 404)"}
+        )
+        outcome = await _handle(fake_run)
+
+        assert outcome == MergedIssues(transitioned=["5"], labels_left={"5": ("sova:revise",)})
+        assert outcome.has_failures
+
+    async def test_unreadable_labels_are_a_failure(self) -> None:
+        fake_run, _ = _fake_gh("Closes #5", failing=("issue view 5",))
+
+        assert await _handle(fake_run) == MergedIssues(transitioned=["5"], labels_left={"5": None})
+
+    @pytest.mark.parametrize(
+        "view_stdout",
+        ["not json", json.dumps({"labels": None}), json.dumps({"labels": [{"color": "red"}]}), json.dumps([])],
+        ids=["not-json", "null-labels", "entry-without-name", "not-an-object"],
+    )
+    async def test_labels_that_cannot_be_parsed_are_a_failure(self, view_stdout: str) -> None:
+        """The read succeeded but its output is unusable: unreadable labels, never "none left"."""
+        fake_run, calls = _fake_gh("Closes #5", labels={"5": _WORKFLOW})
+
+        async def unparseable_view(*args: str, **kwargs: object) -> ShellResult:
+            if args[1:3] == ("issue", "view"):
+                calls.append(args)
+                return _shell_ok(view_stdout)
+            return await fake_run(*args, **kwargs)
+
+        outcome = await _handle(unparseable_view)
+
+        assert outcome == MergedIssues(transitioned=["5"], labels_left={"5": None})
+        assert _removed_labels(calls) == []
+
+    async def test_a_label_strip_error_reads_as_unreadable_and_spares_the_other_issues(self) -> None:
+        fake_run, calls = _fake_gh("Closes #5, closes #6", labels={"5": _WORKFLOW, "6": _WORKFLOW})
+        with patch(
+            "sova.git.merge._strip_workflow_labels",
+            new_callable=AsyncMock,
+            side_effect=[RuntimeError("boom"), ()],
+        ):
+            outcome = await _handle(fake_run)
+
+        assert outcome == MergedIssues(transitioned=["5", "6"], labels_left={"5": None})
+        assert ("gh", "issue", "close", "6", "--repo", "o/r") in calls
+
+    async def test_a_removal_that_raises_lists_that_label_and_tries_the_rest(self) -> None:
+        """One DELETE raising is that label left, never "labels unreadable" for labels that were read."""
+        fake_run, calls = _fake_gh("Closes #5", labels={"5": _WORKFLOW})
+
+        async def raising_run(*args: str, **kwargs: object) -> ShellResult:
+            if args[1] == "api" and args[-1].endswith("/sova%3Arevise"):
+                calls.append(args)
+                raise RuntimeError("boom")
+            return await fake_run(*args, **kwargs)
+
+        outcome = await _handle(raising_run)
+
+        assert outcome == MergedIssues(transitioned=["5"], labels_left={"5": ("sova:revise",)})
+        assert outcome.describe("done")[-1] == "issue #5 still labeled sova:revise: remove by hand"
+        assert _removed_labels(calls) == [("5", label) for label in _WORKFLOW]
+
+    async def test_an_issue_that_was_not_moved_keeps_its_labels(self) -> None:
+        fake_run, calls = _fake_gh("Closes #5", failing=("issue close 5",), labels={"5": _WORKFLOW})
+
+        assert await _handle(fake_run) == MergedIssues(failed=["5"])
+        assert not any(call[1:3] == ("issue", "view") for call in calls)
 
     def test_part_of_only_is_described_so_it_reads_as_deliberate(self) -> None:
         assert MergedIssues(part_of=["7"]).describe("done") == ["issue #7 left open (Part of): unchanged"]
+
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestMergedStripLabelsProse:
+    """The commands that run `sova linked-issues --apply` name exactly the labels it removes (#1425).
+
+    Checked in the canonical command and in both rendered copies an agent actually loads.
+    """
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            f"{source}/{name}"
+            for name in ("after-merge", "integrate-pr")
+            for source in ("sova/commands/data/commands", ".claude/commands", ".agents/skills")
+        ],
+    )
+    def test_command_names_the_labels_the_code_removes(self, command: str) -> None:
+        source, name = command.rsplit("/", 1)
+        path = f"{source}/sova-{name}/SKILL.md" if source == ".agents/skills" else f"{command}.md"
+        text = (_REPO_ROOT / path).read_text(encoding="utf-8")
+        clauses = [clause for clause in re.findall(r"\bloses\b([^.]*)", text) if "`agent:in-review`" in clause]
+
+        assert len(clauses) == 1, f"{command} should describe the post-merge label strip once"
+        assert tuple(re.findall(r"`((?:agent|sova):[\w-]+)`", clauses[0])) == _MERGED_STRIP_LABELS
 
 
 class TestMarkPrIssuesInReview:

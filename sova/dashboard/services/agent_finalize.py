@@ -136,6 +136,14 @@ async def _crash_recovery_cleanup(agent: AgentState) -> None:
             pr=agent.pr_number,
             actions=merged.describe(cfg.integration.post_merge_state) if merged is not None else None,
         )
+        if merged is not None and merged.has_failures:
+            # A failed move or a workflow label left on a closed issue must not pass as handled (#1425).
+            log.warning(
+                "finalize.crash_recovery_issues_need_attention",
+                pr=agent.pr_number,
+                failed=merged.failed,
+                labels_left=merged.labels_left,
+            )
         return
 
     issue_number = agent.issue or await _resolve_issue_from_pr(

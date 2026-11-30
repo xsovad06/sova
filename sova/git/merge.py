@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 from sova.adapters.base import TaskState
 from sova.config.models import IntegrationConfig
@@ -435,7 +436,7 @@ async def handle_post_merge_state(
     moved = await _move_to_post_merge_state(
         issue_number, post_merge_state=post_merge_state, repo=repo, github_user=github_user, adapter=adapter
     )
-    if moved and post_merge_state == TaskState.DONE.value and project_dir is not None:
+    if moved and _post_merge_target(post_merge_state) is TaskState.DONE and project_dir is not None:
         await _drop_from_task_queue(issue_number, project_dir)
     return moved
 
@@ -457,6 +458,24 @@ async def _drop_from_task_queue(issue_number: str | int, project_dir: Path) -> N
         log.warning("git.merge.queue_prune_failed", issue=issue_number, exc_info=True)
 
 
+# The post-merge states that finish an issue. Any other value leaves it open and in play, so it is not moved
+# and its labels stay.
+_POST_MERGE_TARGETS = frozenset({TaskState.DONE, TaskState.ON_QA})
+
+
+def _post_merge_target(post_merge_state: str) -> TaskState | None:
+    """The state *post_merge_state* moves a merged PR's issue to, or None for a value that moves nothing.
+
+    The single parse of ``integration.post_merge_state``: the move and the label strip both read it, so the
+    strip can never skip an issue the move finished, nor run on one it left alone.
+    """
+    try:
+        target = TaskState(post_merge_state)
+    except ValueError:
+        return None
+    return target if target in _POST_MERGE_TARGETS else None
+
+
 async def _move_to_post_merge_state(
     issue_number: str | int,
     *,
@@ -465,32 +484,23 @@ async def _move_to_post_merge_state(
     github_user: str,
     adapter: TaskAdapter | None,
 ) -> bool:
+    target_state = _post_merge_target(post_merge_state)
+    if target_state is None:
+        log.warning(
+            "git.merge.unknown_post_merge_state",
+            state=post_merge_state,
+            issue=issue_number,
+            msg="Unsupported post_merge_state value, skipping state transition",
+        )
+        return False
+
     if adapter is not None:
-        _VALID_POST_MERGE = {TaskState.DONE, TaskState.ON_QA}
-        try:
-            target_state = TaskState(post_merge_state)
-        except ValueError:
-            log.warning(
-                "git.merge.unknown_post_merge_state",
-                state=post_merge_state,
-                issue=issue_number,
-                msg="Invalid post_merge_state value, skipping adapter transition",
-            )
-            return False
-        if target_state not in _VALID_POST_MERGE:
-            log.warning(
-                "git.merge.unknown_post_merge_state",
-                state=post_merge_state,
-                issue=issue_number,
-                msg="Unsupported post_merge_state value, skipping adapter transition",
-            )
-            return False
         await adapter.transition_state(str(issue_number), target_state)
         return True
 
     env = await resolve_gh_env(github_user)
 
-    if post_merge_state == "done":
+    if target_state is TaskState.DONE:
         result = await run(
             "gh",
             "issue",
@@ -504,38 +514,45 @@ async def _move_to_post_merge_state(
             log.warning("git.merge.close_issue_failed", issue=issue_number, stderr=result.stderr[:200])
         return result.success
 
-    if post_merge_state == "on_qa":
-        result = await run(
-            "gh",
-            "issue",
-            "edit",
-            str(issue_number),
-            "--repo",
-            repo,
-            "--add-label",
-            "agent:on-qa",
-            env=env,
-        )
-        if not result.success:
-            log.warning("git.merge.on_qa_label_failed", issue=issue_number, stderr=result.stderr[:200])
-        return result.success
-
-    log.warning(
-        "git.merge.unknown_post_merge_state",
-        state=post_merge_state,
-        issue=issue_number,
-        msg="Unknown post_merge_state, skipping state transition",
+    result = await run(
+        "gh",
+        "issue",
+        "edit",
+        str(issue_number),
+        "--repo",
+        repo,
+        "--add-label",
+        "agent:on-qa",
+        env=env,
     )
-    return False
+    if not result.success:
+        log.warning("git.merge.on_qa_label_failed", issue=issue_number, stderr=result.stderr[:200])
+    return result.success
+
+
+# Workflow labels that no longer apply once a merged PR has finished an issue. Suitability and hold labels
+# (agent:ready, agent:on-hold, sova:approved) are a person's call and stay; agent:on-qa is the on_qa state itself.
+# This is the only list of them: a "Part of" issue is left alone (its old strip set went with "Part of" handling),
+# and TestMergedStripLabelsProse pins the commands' prose to this tuple.
+_MERGED_STRIP_LABELS = ("agent:in-review", "agent:in-progress", "sova:revise", "sova:block")
 
 
 @dataclass
 class MergedIssues:
-    """What :func:`handle_merged_pr_issues` did to each issue a merged PR body closes."""
+    """What :func:`handle_merged_pr_issues` did to each issue a merged PR body closes.
+
+    ``labels_left`` maps a moved issue whose workflow labels were not all removed to the labels still on it,
+    or to None when its labels could not be read. Either is a failure (:attr:`has_failures`).
+    """
 
     transitioned: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     part_of: list[str] = field(default_factory=list)
+    labels_left: dict[str, tuple[str, ...] | None] = field(default_factory=dict)
+
+    @property
+    def has_failures(self) -> bool:
+        return bool(self.failed or self.labels_left)
 
     def describe(self, post_merge_state: str) -> list[str]:
         # A "Part of" issue is a deliberate skip, not a failure: it is listed so the operator can tell
@@ -543,8 +560,64 @@ class MergedIssues:
         return (
             [f"issue #{n} moved to {post_merge_state}" for n in self.transitioned]
             + [f"issue #{n} not updated (see log)" for n in self.failed]
+            + [_describe_labels_left(n, left) for n, left in self.labels_left.items()]
             + [f"issue #{n} left open (Part of): unchanged" for n in self.part_of]
         )
+
+
+def _describe_labels_left(issue: str, left: tuple[str, ...] | None) -> str:
+    if left is None:
+        return f"issue #{issue} labels unreadable: workflow labels may remain, remove them by hand"
+    return f"issue #{issue} still labeled {', '.join(left)}: remove by hand"
+
+
+async def _strip_workflow_labels(issue: str, *, repo: str, env: dict[str, str] | None) -> tuple[str, ...] | None:
+    """Remove the :data:`_MERGED_STRIP_LABELS` the issue carries. Returns the ones left, or None if unreadable.
+
+    Only carried labels are removed, so a repository that never created one (``sova:block``) is no error, and a
+    label already gone by the time of the delete ("Label does not exist") counts as removed. A removal that fails
+    or raises leaves that label in the result and the rest are still tried, so a partial removal never reads as
+    unreadable labels.
+    """
+    view = await run("gh", "issue", "view", issue, "--repo", repo, "--json", "labels", env=env)
+    if not view.success:
+        log.warning("git.merge.labels_unreadable", issue=issue, stderr=view.stderr[:200])
+        return None
+    try:
+        carried = {label["name"] for label in json.loads(view.stdout).get("labels", [])}
+    except (json.JSONDecodeError, AttributeError, KeyError, TypeError):
+        log.warning("git.merge.labels_unparseable", issue=issue)
+        return None
+    left: list[str] = []
+    for label in _MERGED_STRIP_LABELS:
+        if label not in carried:
+            continue
+        if not await _remove_label(issue, label, repo=repo, env=env):
+            left.append(label)
+    return tuple(left)
+
+
+# GitHub's message when a label DELETE names a label the issue no longer carries. A bare 404 is not enough:
+# GitHub also answers 404 for a missing issue or repository, or one the token cannot see, and then the label
+# is still there.
+_LABEL_ALREADY_GONE = "label does not exist"
+
+
+async def _remove_label(issue: str, label: str, *, repo: str, env: dict[str, str] | None) -> bool:
+    """Remove *label* from *issue*; True when it is gone, including GitHub's "Label does not exist" answer."""
+    path = f"repos/{repo}/issues/{issue}/labels/{quote(label, safe='')}"
+    try:
+        result = await run("gh", "api", "--method", "DELETE", path, env=env)
+    except Exception:  # noqa: BLE001 (one label's error must not hide which other labels were removed)
+        log.warning("git.merge.label_remove_failed", issue=issue, label=label, exc_info=True)
+        return False
+    if result.success:
+        return True
+    # gh prints the error message on stderr and the response body on stdout; either may carry it.
+    if _LABEL_ALREADY_GONE in f"{result.stderr}\n{result.stdout}".lower():
+        return True
+    log.warning("git.merge.label_remove_failed", issue=issue, label=label, stderr=result.stderr[:200])
+    return False
 
 
 async def read_pr_body(pr_number: int, *, repo: str, env: dict[str, str] | None) -> str | None:
@@ -566,6 +639,21 @@ async def read_issue_links(pr_number: int, *, repo: str, env: dict[str, str] | N
     return None if body is None else parse_issue_links(body)
 
 
+async def _strip_moved_issue_labels(
+    issue: str, *, pr_number: int, repo: str, env: dict[str, str] | None
+) -> tuple[str, ...] | None:
+    """:func:`_strip_workflow_labels` for an issue already moved, where an error reads as unreadable labels.
+
+    A removal's own error is already a label left (:func:`_remove_label`), so what reaches this catch is the
+    label read. The issue is already moved, so that failure must not abort the other issues the PR closes.
+    """
+    try:
+        return await _strip_workflow_labels(issue, repo=repo, env=env)
+    except Exception:  # noqa: BLE001 (the issue is already moved; a label failure must not abort the rest)
+        log.warning("git.merge.label_strip_failed", issue=issue, pr=pr_number, exc_info=True)
+        return None
+
+
 async def handle_merged_pr_issues(
     pr_number: int,
     *,
@@ -582,6 +670,12 @@ async def handle_merged_pr_issues(
     bare ``#N`` are left untouched, with no comment and no label change. Which issue the caller
     associates with the PR plays no part (#1340). Returns None when the PR body cannot be read, so
     "could not tell" never reads as "nothing linked".
+
+    A closing issue moved to ``done`` or ``on_qa`` also loses the :data:`_MERGED_STRIP_LABELS` it carries,
+    whether the adapter or the ``gh`` fallback moved it. A removal that fails is listed in ``labels_left``;
+    the close itself stands (#1425). GitHub only: every caller (``sova linked-issues --apply``, the merge queue
+    monitor, crash recovery) checks ``task_source.type == "github"`` first, so a Jira ticket never reaches the
+    ``gh`` label calls.
     """
     env = await resolve_gh_env(github_user)
     links = await read_issue_links(pr_number, repo=repo, env=env)
@@ -602,12 +696,18 @@ async def handle_merged_pr_issues(
             log.warning("git.merge.post_merge_state_failed", issue=issue, pr=pr_number, exc_info=True)
             moved = False
         (outcome.transitioned if moved else outcome.failed).append(issue)
+        # Only a move to a finishing state reports moved (_post_merge_target), so a moved issue is finished.
+        if moved:
+            left = await _strip_moved_issue_labels(issue, pr_number=pr_number, repo=repo, env=env)
+            if left is None or left:
+                outcome.labels_left[issue] = left
     log.info(
         "git.merge.merged_pr_issues_handled",
         pr=pr_number,
         transitioned=outcome.transitioned,
         part_of_ignored=outcome.part_of,
         failed=outcome.failed,
+        labels_left=outcome.labels_left,
     )
     return outcome
 
