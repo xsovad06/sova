@@ -135,7 +135,6 @@ _BACKGROUND_NOUN = {
     "budget": "budget warning",
     "batch": "batch job finished",
     "planner": "planner warning",
-    "conversation": "confirmed conversation action",
 }
 OTHER_KIND = "other"
 
@@ -202,6 +201,11 @@ def conversation_action_done(summary: str, *, warning: str = "") -> str:
     if warning:
         return f"Partly done from a conversation: {summary}. {warning}"
     return f"Done from a conversation: {summary}"
+
+
+def conversation_action_failed(summary: str, reason: str) -> str:
+    """The Activity line for an action a user confirmed from a feed conversation that then failed, with the reason."""
+    return f"Failed from a conversation: {summary}. {reason}" if reason else f"Failed from a conversation: {summary}"
 
 
 # Month names are fixed English: ``strftime("%B")`` follows the server's locale and would mix languages in a line.

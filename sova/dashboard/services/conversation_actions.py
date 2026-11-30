@@ -62,6 +62,11 @@ _UNLOGGED_PARAMS = frozenset({"body"})
 class ProposalRejected(ValueError):
     """A proposal the registry refuses: unknown kind, invalid parameters, or a target that does not exist."""
 
+    @property
+    def user_message(self) -> str:
+        """The reason, worded by this module (never another exception's text), so a route may show it."""
+        return str(self)
+
 
 class ActionFailed(RuntimeError):
     """An action the service refused or that failed while executing; the message is the server's reason."""
@@ -123,13 +128,16 @@ class ConfirmResult:
     is blocked, nothing ran) or ``failed`` (the service refused or failed while executing; ``reason`` says why).
 
     ``warning`` is set on an ``executed`` result that only partly succeeded (an issue filed but not added to the
-    board); the card shows it, and the Activity line names it."""
+    board); the card shows it, and the Activity line names it. ``ran`` is False on a ``failed`` result that stopped
+    before the service was called (the preview could not be rebuilt), so the proposal may wait again; it is never
+    inferred from the preview."""
 
     status: Literal["executed", "changed", "refused", "failed"]
     preview: Preview
     reason: str = ""
     result: dict[str, Any] = field(default_factory=dict)
     warning: str = ""
+    ran: bool = True
 
 
 @dataclass(frozen=True)
@@ -858,7 +866,8 @@ async def confirm_action(proposal: Proposal, shown_fingerprint: str, ctx: Action
     """Recompute the preview and execute only when it still equals what the card showed and is not blocked.
 
     The caller must already have moved the stored proposal from pending to executing (one execution per confirm).
-    An executed action emits one Activity feed line; a changed, refused or failed one emits none.
+    An action that executed, or failed while executing, emits one Activity feed line; a changed or refused one (or
+    one whose preview could not be rebuilt) ran nothing, waits again, and emits none.
     """
     entry = KINDS[proposal.kind]
     try:
@@ -869,7 +878,7 @@ async def confirm_action(proposal: Proposal, shown_fingerprint: str, ctx: Action
     except Exception:  # noqa: BLE001 (an unreadable preview is a failed confirm and never an uncaught 500)
         log.warning("conversation_actions.preview_failed", kind=proposal.kind, exc_info=True)
         reason = "What this would do could not be checked; see the server log"
-        return ConfirmResult("failed", _as_preview(proposal, _Draft(reason, (), reason, {})), reason=reason)
+        return ConfirmResult("failed", _as_preview(proposal, _Draft(reason, (), reason, {})), reason=reason, ran=False)
     preview = _as_preview(proposal, draft)
     if preview.fingerprint != shown_fingerprint:
         log.info("conversation_actions.preview_changed", kind=proposal.kind, params=_loggable(proposal.params))
@@ -884,11 +893,14 @@ async def confirm_action(proposal: Proposal, shown_fingerprint: str, ctx: Action
         warning = str(result.pop(_WARNING_KEY, "") or "")
     except ActionFailed as exc:
         log.info("conversation_actions.failed", kind=proposal.kind, reason=str(exc))
+        _emit_failed(preview.summary, str(exc), proposal, ctx)
         return ConfirmResult("failed", preview, reason=str(exc))
     except Exception:  # noqa: BLE001 (the proposal must end failed with a reason instead of staying executing)
         # The exception text can carry paths, SQL or a response body, so the card gets a fixed reason.
         log.warning("conversation_actions.execute_crashed", kind=proposal.kind, exc_info=True)
-        return ConfirmResult("failed", preview, reason="The action failed unexpectedly; see the server log")
+        reason = "The action failed unexpectedly; see the server log"
+        _emit_failed(preview.summary, reason, proposal, ctx)
+        return ConfirmResult("failed", preview, reason=reason)
     log.info(
         "conversation_actions.executed",
         kind=proposal.kind,
@@ -901,6 +913,26 @@ async def confirm_action(proposal: Proposal, shown_fingerprint: str, ctx: Action
         severity=FeedEventSeverity.warning if warning else FeedEventSeverity.info,
         detail=proposal.reason,
         category="conversation",
-        metadata={"kind": proposal.kind, "params": _loggable(proposal.params), "confirmed_by": ctx.confirming_user},
+        metadata={
+            "kind": proposal.kind,
+            "params": _loggable(proposal.params),
+            "confirmed_by": ctx.confirming_user,
+            "outcome": "executed",
+        },
     )
     return ConfirmResult("executed", preview, warning=warning, result=result)
+
+
+def emit_confirm_failed(summary: str, reason: str, *, kind: str, params: dict[str, Any], confirmed_by: str) -> None:
+    """The Activity line of a confirmed action that ended failed, so a confirm never leaves the tab without a trace."""
+    emit_safe(
+        narrate.conversation_action_failed(summary, reason),
+        severity=FeedEventSeverity.error,
+        detail=reason,
+        category="conversation",
+        metadata={"kind": kind, "params": _loggable(params), "confirmed_by": confirmed_by, "outcome": "failed"},
+    )
+
+
+def _emit_failed(summary: str, reason: str, proposal: Proposal, ctx: ActionContext) -> None:
+    emit_confirm_failed(summary, reason, kind=proposal.kind, params=proposal.params, confirmed_by=ctx.confirming_user)

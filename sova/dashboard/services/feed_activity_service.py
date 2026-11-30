@@ -19,6 +19,9 @@ sentence from ``feed_narration``. No model is called.
   what that run did, never as where the group stands. An identity names the kind, the group and the run (or PR) it is
   about, so a new failure is a new line. A run row left "running" by a crash for longer than ``_STALE_RUN_AFTER`` is
   not in progress, so it neither reads as working nor hides what needs the user.
+- ``today`` also holds one line per action a user confirmed from a feed conversation today (feed category
+  ``conversation``, keyed ``event:<id>``), worded by the event itself, shown failed when the action failed, and
+  linked to its issue when it names one.
 - ``background``: today's events that are not about one issue, counted by kind.
 - ``labels``, ``background_summary`` and ``empty_today_text``: the section headings, the fold heading and the quiet-day
   line, so the client words nothing itself. A period's label and sentence come from ``feed_narration`` too.
@@ -93,6 +96,9 @@ PERIODS_TTL_SECONDS = 60.0
 # Events that narrate a run: the run itself says it, so they are not background and not attention. A batch job
 # (triage, harden) and the supervisor planner leave no run, so their events are background.
 _RUN_CATEGORIES = frozenset({"agent", "handoff"})
+# A confirmed conversation action is its own ``today`` line (one per action), so it is never counted as background.
+_CONVERSATION = "conversation"
+_NOT_BACKGROUND = _RUN_CATEGORIES | {_CONVERSATION}
 # A batch emits once when it starts and once when it ends; only the end is counted, so a batch is one thing.
 _BATCH = "batch"
 # A finished-run state that waits on the user does not appear in ``today``.
@@ -348,7 +354,7 @@ async def _background_counts(session: AsyncSession, since: datetime) -> dict[str
         select(FeedEventRecord.category, func.count())
         .where(
             FeedEventRecord.created_at >= since,
-            FeedEventRecord.category.notin_(_RUN_CATEGORIES),
+            FeedEventRecord.category.notin_(_NOT_BACKGROUND),
             or_(FeedEventRecord.category != "watchdog", action != _WATCHDOG_KILL),
             or_(FeedEventRecord.category != _BATCH, FeedEventRecord.metadata_json["total"].as_string().is_not(None)),
         )
@@ -428,6 +434,29 @@ def _entry(
         "number": _history_number(issue, pr_number),
         **extra,
     }
+
+
+async def _conversation_entries(session: AsyncSession, since: datetime) -> list[dict]:
+    """One ``today`` line per conversation action confirmed since ``since``, worded by its own feed event."""
+    rows = await session.execute(
+        select(FeedEventRecord.id, FeedEventRecord.title, FeedEventRecord.created_at, FeedEventRecord.metadata_json)
+        .where(FeedEventRecord.category == _CONVERSATION, FeedEventRecord.created_at >= since)
+        .order_by(FeedEventRecord.id.desc())
+        .limit(_TODAY_GROUP_LIMIT)
+    )
+    states = {
+        hs: {"value": hs.value, "label": history_state_label(hs), "color": history_state_color(hs)}
+        for hs in (HistoryState.FINISHED, HistoryState.FAILED)
+    }
+    entries = []
+    for event_id, title, created_at, metadata in rows:
+        failed = isinstance(metadata, dict) and metadata.get("outcome") == "failed"
+        state = states[HistoryState.FAILED if failed else HistoryState.FINISHED]
+        params = metadata.get("params") if isinstance(metadata, dict) else None
+        issue = params.get("issue") if isinstance(params, dict) else None
+        issue = str(issue) if isinstance(issue, (str, int)) and not isinstance(issue, bool) and issue else None
+        entries.append(_entry(f"{_EVENT_KEY}{event_id}", issue, None, title, state, iso_utc(as_utc(created_at))))
+    return entries
 
 
 def _running_entries(working: dict[str, tuple[TaskRun, dict]], now: datetime) -> list[dict]:
@@ -671,6 +700,7 @@ async def build_activity(project_dir: Path | None, tz_name: str | None, *, now: 
         running_items = await history_items(session, [run for run, _ in going])
         rounds = await round_counts(session, [g["key"] for g in history["groups"]])
         background_counts = await _background_counts(session, since)
+        conversation_entries = await _conversation_entries(session, since)
         # Attention is not a day's work: what still waits on the user from before midnight stays in view. It reads the
         # group keys whose newest run did not succeed, plus the groups of the kills and review budgets, and judges
         # only those: no run of a group that is fine is loaded.
@@ -697,7 +727,11 @@ async def build_activity(project_dir: Path | None, tz_name: str | None, *, now: 
     ]
     attention = _attention_items(needs, project_dir)
     needing = {item["key"] for item in attention}
-    today_entries = [*_running_entries(working, now_utc), *_group_entries(groups, working, rounds, needing)]
+    today_entries = [
+        *_running_entries(working, now_utc),
+        *_group_entries(groups, working, rounds, needing),
+        *conversation_entries,
+    ]
     today_entries.sort(key=lambda entry: entry["started_at"], reverse=True)
 
     # Titles may need a tracker round trip: resolved after the transaction closed, never inside it.
