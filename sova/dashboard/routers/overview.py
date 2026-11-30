@@ -13,11 +13,11 @@ from sova.dashboard.services.overview_stats_service import MergedPRs
 from sova.db.session import get_session
 from sova.utils.logging import get_logger
 
-router = APIRouter()
+router = APIRouter(prefix="/overview")
 log = get_logger(component="dashboard.overview")
 
 
-@router.get("/overview", response_model=None, responses={500: {"description": "Internal error"}})
+@router.get("", response_model=None, responses={500: {"description": "Internal error"}})
 async def overview() -> dict:
     async with await get_session() as session:
         runs = await run_service.get_run_summary(session)
@@ -29,7 +29,7 @@ async def overview() -> dict:
     }
 
 
-@router.get("/overview/stats", response_model=None, responses={500: {"description": "Internal error"}})
+@router.get("/stats", response_model=None, responses={500: {"description": "Internal error"}})
 async def overview_stats(
     tz: Annotated[str, Query(max_length=200, description="IANA zone for 'today'; an invalid one reads as UTC")] = "UTC",
 ) -> dict:

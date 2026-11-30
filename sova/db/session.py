@@ -30,6 +30,8 @@ _session_factory = None
 _engines: dict[str, tuple] = {}
 
 _DB_FILENAME = "sova.db"
+# A project's state directory, where its SQLite database lives.
+_PROJECT_STATE_DIR = ".claude"
 _log = get_logger(component="db.session")
 _init_locks: dict[str, asyncio.Lock] = {}
 
@@ -57,13 +59,24 @@ def _get_init_lock(url: str) -> asyncio.Lock:
 MEMORIES_EXPORT_DIR_ATTRIBUTE = "memories_export_dir"
 
 
+class ProjectNotResolvedError(RuntimeError):
+    """No project names the database to open.
+
+    Raised by ``init_db()`` and ``get_session()`` when there is no explicit ``project_dir``, no ambient
+    project context, no database an earlier ``init_db(project_dir)`` bound, and no ``SOVA_DATABASE_URL``.
+    Opening the home-directory default (``~/.config/sova/sova.db``) instead would silently mix rows of
+    unrelated projects into one file. A dashboard route turns this into a 404 for an unknown project.
+    """
+
+
 def _get_database_url(project_dir: Path | None = None, *, create_dirs: bool = True) -> str:
     """Resolve the database URL.
 
     Priority:
     1. SOVA_DATABASE_URL env var (for PostgreSQL team deployments)
     2. SQLite file in project's .claude directory
-    3. SQLite file in default location
+    3. SQLite file in default location, named here for read-only diagnostics only: ``init_db()`` and
+       ``get_session()`` refuse to open it (``ProjectNotResolvedError``)
 
     ``create_dirs=False`` skips the mkdir side effect, for a read-only caller
     (``sova db status``/``backup``) that must not create ``.claude/`` on a
@@ -78,7 +91,7 @@ def _get_database_url(project_dir: Path | None = None, *, create_dirs: bool = Tr
     if project_dir:
         if not isinstance(project_dir, Path):
             raise TypeError(f"project_dir must be a Path, got {type(project_dir).__name__}")
-        db_path = project_dir / ".claude" / _DB_FILENAME
+        db_path = project_dir / _PROJECT_STATE_DIR / _DB_FILENAME
     else:
         db_path = Path.home() / ".config" / "sova" / _DB_FILENAME
 
@@ -470,7 +483,7 @@ async def _run_migrations(engine, project_dir: Path | None = None) -> bool:
 
     alembic_cfg = Config(str(Path(__file__).parent / "alembic.ini"))
     if project_dir is not None:
-        alembic_cfg.attributes[MEMORIES_EXPORT_DIR_ATTRIBUTE] = project_dir / ".claude"
+        alembic_cfg.attributes[MEMORIES_EXPORT_DIR_ATTRIBUTE] = project_dir / _PROJECT_STATE_DIR
 
     async with engine.connect() as conn:
         table_names = await conn.run_sync(lambda c: inspect(c).get_table_names())
@@ -624,17 +637,33 @@ async def _migration_lock(url: str):
 def _ambient_project_owning(url: str) -> Path | None:
     """The ambient project context's directory when ``url`` is that project's own SQLite database, else None.
 
-    Migration 044 writes a file into the project's ``.claude/``; a bare ``init_db()`` (the server's) may only
-    send it there when the database belongs to that project. The global database
-    (``~/.config/sova/sova.db``) and a shared PostgreSQL one hold rows of every project, so they export next
+    Migration 044 writes a file into the project's ``.claude/``; a bare ``init_db()`` (one naming its database
+    through ``SOVA_DATABASE_URL``) may only send it there when the database belongs to that project. A
+    database outside the project and a shared PostgreSQL one hold rows of every project, so they export next
     to the database file or into the state directory instead, never into one project's working tree.
     """
     from sova.config.context import get_project_dir
 
     ambient = get_project_dir()
-    if ambient is None or not url.startswith("sqlite"):
+    db_path = _get_db_path_from_url(url)
+    if ambient is None or db_path is None:
         return None
-    return ambient if _get_database_url(ambient, create_dirs=False) == url else None
+    # The file itself, not _get_database_url(ambient): that returns SOVA_DATABASE_URL for every project.
+    return ambient if db_path == ambient / _PROJECT_STATE_DIR / _DB_FILENAME else None
+
+
+def _prepare_connect_args(url: str, db_path: Path | None) -> dict:
+    """Return the engine ``connect_args`` for ``url``, securing a SQLite file before its first open.
+
+    check_same_thread: aiosqlite runs in its own thread, not the caller's.
+    timeout: busy-wait up to 30 s when another connection holds the write lock. Without this, concurrent
+    access raises "database is locked" after 5 s (the sqlite3 default) and crashes the request.
+    """
+    if not url.startswith("sqlite"):
+        return {}
+    if db_path is not None:
+        _ensure_db_file_secured_before_open(db_path)
+    return {"check_same_thread": False, "timeout": 30}
 
 
 async def init_db(project_dir: Path | None = None, *, run_migrations: bool = True) -> None:
@@ -649,24 +678,22 @@ async def init_db(project_dir: Path | None = None, *, run_migrations: bool = Tru
     this function never calls ``init_db_for_project()``.
 
     Args:
-        project_dir: Project directory for DB path resolution.
+        project_dir: Project directory for DB path resolution. Required unless
+            ``SOVA_DATABASE_URL`` names the database.
         run_migrations: If True, run Alembic migrations. If False, use
             create_all (for tests with in-memory DBs).
+
+    Raises:
+        ProjectNotResolvedError: neither ``project_dir`` nor ``SOVA_DATABASE_URL`` names a database.
     """
     global _engine, _session_factory
 
+    if project_dir is None and not os.environ.get("SOVA_DATABASE_URL"):
+        # Not the get_session() message: init_db() ignores the request's project context.
+        raise ProjectNotResolvedError("init_db() needs project_dir or SOVA_DATABASE_URL to name a database")
     url = _get_database_url(project_dir)
-    connect_args: dict = {}
-
     db_path = _get_db_path_from_url(url)
-    if url.startswith("sqlite"):
-        # check_same_thread: aiosqlite runs in its own thread, not the caller's.
-        # timeout: busy-wait up to 30 s when another connection holds the write
-        # lock. Without this, concurrent access raises "database is locked" after
-        # 5 s (the sqlite3 default) and crashes the request.
-        connect_args = {"check_same_thread": False, "timeout": 30}
-        if db_path is not None:
-            _ensure_db_file_secured_before_open(db_path)
+    connect_args = _prepare_connect_args(url, db_path)
 
     async with _get_init_lock(url):
         previous_engine = _engine
@@ -723,14 +750,8 @@ async def init_db_for_project(project_dir: Path) -> None:
         if url in _engines:
             return
 
-        connect_args: dict = {}
         db_path = _get_db_path_from_url(url)
-        if url.startswith("sqlite"):
-            connect_args = {"check_same_thread": False, "timeout": 30}
-            if db_path is not None:
-                _ensure_db_file_secured_before_open(db_path)
-
-        engine = create_async_engine(url, connect_args=connect_args)
+        engine = create_async_engine(url, connect_args=_prepare_connect_args(url, db_path))
 
         is_sqlite_file = db_path is not None
 
@@ -748,7 +769,14 @@ async def init_db_for_project(project_dir: Path) -> None:
 
 
 async def get_session(project_dir: Path | None = None) -> AsyncSession:
-    """Get an async database session."""
+    """Get an async database session.
+
+    Resolution order: the explicit ``project_dir``, the ambient project context, the database an earlier
+    ``init_db()`` bound, then ``SOVA_DATABASE_URL``.
+
+    Raises:
+        ProjectNotResolvedError: none of those names a database.
+    """
     if project_dir is not None:
         url = _get_database_url(project_dir)
         if url in _engines:
@@ -765,6 +793,11 @@ async def get_session(project_dir: Path | None = None) -> AsyncSession:
         return await get_session(project_dir=ctx_dir)
 
     if _session_factory is None:
+        if not os.environ.get("SOVA_DATABASE_URL"):
+            raise ProjectNotResolvedError(
+                "No project resolved for this database session: pass project_dir, set the project context, "
+                "call init_db(project_dir) first, or set SOVA_DATABASE_URL"
+            )
         await init_db()
     assert _session_factory is not None
     return _session_factory()

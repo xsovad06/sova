@@ -18,10 +18,10 @@ from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.feed.router")
 
-router = APIRouter(tags=["feed"])
+router = APIRouter(prefix="/feed", tags=["feed"])
 
 
-@router.get("/feed/stream")
+@router.get("/stream")
 async def feed_stream(request: Request) -> StreamingResponse:
     """SSE endpoint: streams FeedEvents to the browser."""
     feed = get_feed_service()
@@ -52,7 +52,7 @@ async def feed_stream(request: Request) -> StreamingResponse:
     )
 
 
-@router.get("/feed/history")
+@router.get("/history")
 async def feed_history(
     feed: Annotated[FeedService, Depends(get_feed_service)],
     since_id: Annotated[int, Query(ge=0)] = 0,
@@ -95,7 +95,7 @@ async def feed_history(
     return result
 
 
-@router.get("/feed/activity")
+@router.get("/activity")
 async def feed_activity(tz: Annotated[str | None, Query()] = None) -> dict[str, Any]:
     """The feed as narration: today, what needs the user, background counts and past periods.
 
@@ -104,7 +104,7 @@ async def feed_activity(tz: Annotated[str | None, Query()] = None) -> dict[str, 
     return await feed_activity_service.build_activity(get_project_dir(), tz)
 
 
-@router.get("/feed/briefing")
+@router.get("/briefing")
 async def feed_briefing() -> dict[str, Any]:
     """Generate a morning briefing by aggregating awareness providers.
 

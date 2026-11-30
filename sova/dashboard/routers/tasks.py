@@ -13,13 +13,13 @@ from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.tasks")
 
-router = APIRouter(tags=["tasks"])
+router = APIRouter(prefix="/tasks", tags=["tasks"])
 
 _issues_cache: dict[str, tuple[float, list[dict]]] = {}
 _CACHE_TTL = 60
 
 
-@router.get("/tasks/issues", responses={503: {"description": "Task source unavailable"}})
+@router.get("/issues", responses={503: {"description": "Task source unavailable"}})
 async def list_issues() -> dict:
     """Get all open issues from the task source (cached 60s)."""
     project_dir = get_project_dir()

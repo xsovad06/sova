@@ -9,7 +9,7 @@ from pydantic import BaseModel
 
 from sova.dashboard.services import handoff_service
 
-router = APIRouter()
+router = APIRouter(prefix="/handoff")
 
 
 class ExecuteActionRequest(BaseModel):
@@ -21,7 +21,7 @@ class ClearHandoffRequest(BaseModel):
     issue: str | None = None
 
 
-@router.get("/handoff")
+@router.get("")
 async def get_handoff(issue: Annotated[str | None, Query()] = None) -> dict:
     """Get active handoff files, optionally filtered by issue.
 
@@ -44,7 +44,7 @@ _OUTCOME_STATUS = {
 
 
 @router.post(
-    "/handoff/execute",
+    "/execute",
     responses={
         404: {"description": "No active handoff or action not found"},
         409: {"description": "The start was refused; the handoff stays pending"},
@@ -60,7 +60,7 @@ async def execute_handoff_action(req: ExecuteActionRequest) -> dict:
     return result.payload
 
 
-@router.post("/handoff/clear")
+@router.post("/clear")
 async def clear_handoff(req: ClearHandoffRequest | None = None) -> dict:
     """Archive and clear handoff file(s).
 

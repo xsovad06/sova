@@ -15,10 +15,10 @@ from sova.supervisor.coderabbit_quota import (
     sync_from_github,
 )
 
-router = APIRouter()
+router = APIRouter(prefix="/quota")
 
 
-@router.get("/quota/coderabbit", responses={500: {"description": "Internal error"}})
+@router.get("/coderabbit", responses={500: {"description": "Internal error"}})
 async def coderabbit_quota() -> dict:
     """Answer from the stored count at once; a stale one starts a background sync instead of waiting for it.
 
@@ -67,7 +67,13 @@ async def coderabbit_quota() -> dict:
     }
 
 
-@router.post("/quota/coderabbit/sync", responses={500: {"description": "Internal error"}})
+@router.post(
+    "/coderabbit/sync",
+    responses={
+        500: {"description": "Internal error"},
+        503: {"description": "No github_repo configured"},
+    },
+)
 async def sync_coderabbit_quota() -> dict:
     project_dir = get_project_dir()
     cfg = load_config_or_http(lambda: load_config(project_dir), event="quota.coderabbit_sync.config_load_failed")
@@ -89,7 +95,7 @@ async def sync_coderabbit_quota() -> dict:
     return {"enabled": True, "synced": new_count}
 
 
-@router.get("/quota/pr-queue", responses={500: {"description": "Internal error"}})
+@router.get("/pr-queue", responses={500: {"description": "Internal error"}})
 async def pr_queue_status() -> dict:
     """Get the current PR creation queue status."""
     from sqlalchemy import func, select

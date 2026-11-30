@@ -23,7 +23,12 @@ from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.setup")
 
-router = APIRouter(tags=["setup"])
+# Routes that name their target directory in the request body: a multi-project hub also mounts these on its
+# global /api, since the setup wizard installs a project before any /p/{slug} exists for it.
+router = APIRouter(prefix="/setup", tags=["setup"])
+# Routes that act on the request's own project: mounted only with the project-scoped API (/api on a
+# single-project server, /p/{slug}/api on a hub), never on a hub's global /api, which has no project to act on.
+project_router = APIRouter(prefix="/setup", tags=["setup"])
 
 
 _OUTSIDE_ROOTS_DETAIL = "Path is outside the directories the setup wizard may use"
@@ -161,7 +166,7 @@ class JiraStatusesRequest(BaseModel):
 
 
 @router.post(
-    "/setup/browse",
+    "/browse",
     responses={
         403: {"description": "Path is outside the allowed setup roots"},
         404: {"description": "Directory not found"},
@@ -196,7 +201,7 @@ async def browse_directory(req: BrowseRequest) -> dict:
     return result
 
 
-@router.post("/setup/scan", responses={403: {"description": "Path is outside the allowed setup roots"}})
+@router.post("/scan", responses={403: {"description": "Path is outside the allowed setup roots"}})
 async def scan_project(req: ScanRequest) -> dict:
     """Scan a project to detect tech stack and suggest configuration."""
     roots = await asyncio.to_thread(_allowed_roots)
@@ -205,7 +210,7 @@ async def scan_project(req: ScanRequest) -> dict:
 
 
 @router.post(
-    "/setup/install",
+    "/install",
     responses={
         403: {"description": "Path is outside the allowed setup roots"},
         404: {"description": "Directory not found"},
@@ -234,7 +239,7 @@ async def install_project(req: InstallRequest) -> dict:
 
 
 @router.post(
-    "/setup/configure",
+    "/configure",
     responses={
         403: {"description": "Path is outside the allowed setup roots"},
         404: {"description": "Directory not found"},
@@ -336,7 +341,7 @@ class SyncCommandsRequest(BaseModel):
     guideline_filenames: list[str] | None = None
 
 
-@router.post("/setup/commands/sync")
+@project_router.post("/commands/sync", responses={400: {"description": "No active project"}})
 async def sync_commands(req: SyncCommandsRequest | None = None) -> dict[str, object]:
     """Sync canonical SOVA commands and guidelines into the active project.
 
@@ -454,7 +459,7 @@ class CreateMilestonesRequest(BaseModel):
 
 
 @router.post(
-    "/setup/milestones/create",
+    "/milestones/create",
     responses={
         403: {"description": "Path is outside the allowed setup roots"},
         404: {"description": "Project directory not found"},
@@ -471,7 +476,7 @@ async def create_milestones(req: CreateMilestonesRequest) -> dict:
 
 
 @router.post(
-    "/setup/jira/test",
+    "/jira/test",
     responses={
         400: {"description": "Invalid Jira credentials or configuration"},
         503: {"description": "Jira server unreachable"},
@@ -490,7 +495,7 @@ async def test_jira_connection(req: JiraTestRequest) -> dict:
 
 
 @router.post(
-    "/setup/jira/projects",
+    "/jira/projects",
     responses={
         400: {"description": "Invalid Jira credentials"},
         503: {"description": "Jira server unreachable"},
@@ -509,7 +514,7 @@ async def discover_jira_projects(req: JiraProjectsRequest) -> dict:
 
 
 @router.post(
-    "/setup/jira/statuses",
+    "/jira/statuses",
     responses={
         400: {"description": "Invalid Jira credentials or project key"},
         503: {"description": "Jira server unreachable"},

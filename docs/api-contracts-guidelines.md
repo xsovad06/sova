@@ -6,7 +6,29 @@ API contract patterns, request/response models, and integration conventions used
 
 ### Router Organization
 
-33 API routers in `sova/dashboard/routers/`, mounted under `/api` via `_register_api_routers()` in `sova/dashboard/app.py`:
+33 router modules in `sova/dashboard/routers/`. Every `APIRouter` declares its resource stem as `prefix=` (`/work`,
+`/settings`, ...; `test_every_router_declares_its_prefix` checks it), so a route's URL reads off its module. Two
+modules carry a second router for a second stem: `auth.connections_router` (`/connections`) and `agents.ws_router`
+(`/ws/agents`), and `setup` splits its `/setup` routes over two: `setup.router` (each route names its directory in the
+request body) and `setup.project_router` (`/setup/commands/sync`, which acts on the request's own project).
+Where they are mounted depends on the server mode (`sova/dashboard/app.py`):
+
+- **Single-project**: `_register_api_routers()` mounts the project-scoped routers under `/api`; telemetry is at
+  `/api/telemetry` and A2A at `/a2a`.
+- **Multi-project (hub)**: the project-scoped routers exist only under `/p/{slug}/api`, and A2A only under
+  `/p/{slug}/a2a`. There is no unprefixed `/api` copy, since with no project in the URL it would have to guess one.
+  The global routers stay under `/api`: `fleet_manager`, `setup.router` (the wizard installs into a directory named
+  in its body; `setup.project_router` is project-scoped, so a hub serves command sync only under `/p/{slug}/api`),
+  `telemetry` (it picks the project from the payload's `project_slug` and answers 404 for a slug that names
+  no registered project), and the `/api/projects` routes `app.py` declares itself.
+- A hub request whose `/p/{slug}/` names no registered project reaches `get_session()`'s `ProjectNotResolvedError`,
+  which `create_app()` turns into a 404 `{"detail": "Unknown project"}`, never the catch-all 500. Anywhere else the
+  same error is a server bug (every other request has a project by construction), so it is logged with its
+  traceback and answered 500.
+- A role card (`/a2a/{role}/agent.json`) names its project's A2A base as `url`: `a2a.endpoint_base` when set, else
+  the request's base, with `/p/{slug}` appended on a hub. A hub's root `/.well-known/agent.json` has no project and
+  serves the generic card, whose `url` is the server root; an A2A client of a hub discovers a project through its
+  role cards.
 
 | Router | Purpose |
 |--------|---------|
@@ -14,6 +36,7 @@ API contract patterns, request/response models, and integration conventions used
 | agents | Multi-agent start, stop, status, output streaming, work items, and ranked next tasks |
 | auth | LLM provider/agent runtime auth status and the Connections page |
 | briefing | Dashboard page backing the awareness briefing |
+| conversations | The feed panel's conversation tabs: open, send a turn, stop, read messages |
 | costs | Cost tracking from the database |
 | dependencies | DAG visualization, ranked ready tasks, and chain queries |
 | dependency_health | Outdated, deprecated, and vulnerable dependency tracking |
@@ -25,7 +48,6 @@ API contract patterns, request/response models, and integration conventions used
 | issues | Change one tracker issue (its priority) |
 | lifecycle | Issue lifecycle tracking and phase control |
 | mcp | HTTP+SSE endpoint for agent self-inspection tools |
-| memory | Agent memory entries from the database |
 | models | Read-only LLM/runtime model enumeration |
 | oversight | Status, runs, findings, run-now trigger, and finding actions |
 | overview | Aggregated dashboard data; `/overview/stats?tz=` gives the Work header's 7-day success, merged-PR and spend figures; `merged` is `{status: "unavailable" or "unsupported", count: null, ...}` (every figure null) when GitHub could not be asked or the project has no repo |
@@ -35,7 +57,7 @@ API contract patterns, request/response models, and integration conventions used
 | reliability | Success rate, failure taxonomy, spend by outcome, and per-role monthly and per-step usage averages. A per-role row carries `paused_by_sova` and `stopped_by_user` (the former `incomplete` key is gone); `success_rate` is `done / (done + failures)` and null when no run counts toward it, and `insufficient_data` keys on those rated runs |
 | resources | Resource monitoring data for agent runs |
 | roles | CRUD for workflow definitions and role introspection |
-| runs | Task run history from the database |
+| runs | Task run history from the database. `POST /runs/{run_id}/mark-failed` is a 308 to `/work/{run_id}/mark-failed` under the same prefix (308, not the 301 #1211 named, since a client may resend a 301'd POST as a GET and drop the body). The Work route answers a run already terminal with 200 and an `error` key, where the old route answered 409 |
 | settings | Config (grouped with default, stored and environment flags), reset to default, invariants, detected stack, installation status |
 | setup | Project onboarding, scanning, and installation |
 | spec | Read, approve, revise, skip, reject specs |
@@ -43,6 +65,18 @@ API contract patterns, request/response models, and integration conventions used
 | tasks | Open issues from the task source |
 | telemetry | Receives run summaries from remote SOVA instances |
 | work | Unified active tasks, run history, the Work board, and hidden issues |
+
+### Version Policy
+
+The dashboard API is unversioned: there is no `/v1` segment, and the dashboard's own pages are its only supported
+client (plus the machine endpoints: telemetry, A2A and MCP). A change keeps old clients working where that is cheap
+and announces itself where it is not:
+
+- Adding a route, an optional request field or a response key needs nothing.
+- Moving a route leaves a redirect at the old path for a release (308 for a non-GET, so the method survives), as
+  `/runs/{run_id}/mark-failed` does; removing one or renaming a response key updates every caller in the same PR.
+- A versioned prefix becomes worth adding when a client outside this repository depends on a route's shape and
+  cannot move with it. That client then gets `/api/v1`, and the unversioned routes stay the dashboard's own.
 
 ### Response Format
 

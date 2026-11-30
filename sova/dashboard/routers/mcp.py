@@ -17,7 +17,7 @@ from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.mcp")
 
-router = APIRouter(tags=["mcp"])
+router = APIRouter(prefix="/mcp", tags=["mcp"])
 
 # Server-owned context a tool resolves for itself (from the authenticated request),
 # never from the client's JSON-RPC arguments. A caller passing its own project_dir
@@ -115,7 +115,7 @@ def _validate_mcp_auth(
         raise HTTPException(status_code=401, detail="Invalid or expired token") from e
 
 
-@router.post("/mcp")
+@router.post("")
 async def mcp_endpoint(
     request: Request,
     token_run_id: Annotated[int, Depends(_validate_mcp_auth)],

@@ -8,6 +8,7 @@ import time
 from collections import defaultdict, deque
 from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -15,6 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from sova.config.registry import get_project_path, list_projects
 from sova.db.session import get_session
 from sova.utils.logging import get_logger
 
@@ -117,6 +119,24 @@ def _check_rate_limit(machine_id: str) -> None:
             del _rate_windows[k]
 
 
+def _ingest_project_dir(request: Request, project_slug: str) -> Path | None:
+    """The project whose database receives the event, or None for a single-project server's own database.
+
+    A multi-project server has no project in the URL, so the payload's slug picks one registered project.
+    An unknown slug, or one whose directory is gone, is a 404: defaulting it to some project would mix one
+    project's telemetry into another's database, and opening a missing directory would create ``.claude/``.
+    ``get_project_path()`` answers None for both (it checks ``is_dir()``); the log says which applied.
+    """
+    if not getattr(request.app.state, "multi_project", False):
+        return None
+    project_dir = get_project_path(project_slug)
+    if project_dir is None:
+        reason = "directory_missing" if project_slug.lower() in list_projects() else "unregistered"
+        log.warning("telemetry.unknown_project", project_slug=project_slug, reason=reason)
+        raise HTTPException(status_code=404, detail="Unknown project")
+    return project_dir
+
+
 @router.post(
     "/ingest",
     status_code=201,
@@ -131,15 +151,18 @@ def _check_rate_limit(machine_id: str) -> None:
         200: {"description": "Duplicate event (already ingested)"},
         401: {"description": "Missing or invalid authorization header"},
         403: {"description": "Invalid telemetry token"},
+        404: {"description": "Multi-project server: project_slug names no registered project"},
         429: {"description": "Rate limit exceeded"},
         503: {"description": "Telemetry ingestion not configured (no token set)"},
     },
 )
 async def ingest_telemetry(
+    request: Request,
     body: Annotated[TelemetryIngestRequest, Depends(_parse_ingest_body)],
 ) -> JSONResponse:
     """Ingest a single telemetry event from a remote SOVA instance."""
     _check_rate_limit(body.machine_id)
+    project_dir = _ingest_project_dir(request, body.project_slug)
 
     from sqlalchemy.exc import IntegrityError
 
@@ -162,7 +185,7 @@ async def ingest_telemetry(
         run_at=body.run_at,
     )
 
-    async with await get_session() as session:
+    async with await get_session(project_dir) as session:
         try:
             async with session.begin():
                 session.add(event)

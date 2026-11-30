@@ -720,16 +720,40 @@ class TestRouterLevelCsrfCoverage:
         _register_api_routers(app, prefix="/api")
         assert self._unguarded_mutating_routes(app) == ["/api/mcp"]
 
-    def test_full_app_guards_fleet_manager_and_project_admin_routes(self) -> None:
-        """fleet_manager.router and the ad-hoc /api/projects/* routes are not
-        registered via _register_api_routers, so they need their own check."""
+    def test_full_app_guards_every_global_api_route(self) -> None:
+        """A multi-project server's global /api routes (the Fleet Manager, the setup wizard and the ad-hoc
+        /api/projects/*) are not registered via _register_api_routers, so they need their own check."""
         app = create_app(multi_project=True)
-        unguarded = [
-            path
-            for path in self._unguarded_mutating_routes(app)
-            if path.startswith("/api/projects/") or path.startswith("/api/fleet")
-        ]
-        assert unguarded == []
+        unguarded = [path for path in self._unguarded_mutating_routes(app) if path.startswith("/api/")]
+        assert unguarded == ["/api/telemetry/ingest"]
+
+
+def test_every_router_declares_its_prefix() -> None:
+    """Each router names its resource stem (#1211), so a route's URL reads off the module that defines it."""
+    import importlib
+    import pkgutil
+
+    from fastapi import APIRouter
+
+    import sova.dashboard.routers as routers_pkg
+
+    routers: dict[int, tuple[str, str]] = {}
+    modules: set[str] = set()
+    for module_info in pkgutil.iter_modules(routers_pkg.__path__):
+        module = importlib.import_module(f"{routers_pkg.__name__}.{module_info.name}")
+        for name, value in vars(module).items():
+            if not isinstance(value, APIRouter):
+                continue
+            # Keyed by identity: a module that re-imports another's router does not count it twice.
+            routers.setdefault(id(value), (f"{module_info.name}.{name}", value.prefix))
+            # A module is credited only when one of its own handlers is on the router, so an importer that sorts
+            # before the defining module is never counted in its place.
+            if any(getattr(route.endpoint, "__module__", None) == module.__name__ for route in value.routes):
+                modules.add(module_info.name)
+
+    # Router modules, the quantity docs/api-contracts-guidelines.md states (a module may define several routers).
+    assert len(modules) == 33
+    assert [name for name, prefix in routers.values() if not prefix] == []
 
 
 # ---------------------------------------------------------------------------
@@ -838,10 +862,6 @@ class TestMultiProject:
         data = resp.json()
         assert "alpha" in data["projects"]
         assert "beta" in data["projects"]
-
-    async def test_fallback_api_still_works(self, multi_client: AsyncClient) -> None:
-        resp = await multi_client.get("/api/overview")
-        assert resp.status_code == 200
 
     async def test_startup_skips_project_with_unloadable_config(self, tmp_path) -> None:
         """One registered project with a broken config must not abort startup for the rest.

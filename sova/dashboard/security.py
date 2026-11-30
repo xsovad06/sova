@@ -279,13 +279,17 @@ def is_fail_closed_exempt(path: str) -> bool:
 
     The per-project MCP endpoint (`/p/<slug>/api/mcp`) is exempt like the top-level one, and so are
     the A2A cancel route (`/a2a/tasks/<id>/cancel`, which needs a run-scoped bearer token) and the
-    per-role agent cards (`/a2a/<role>/agent.json`). Pages, the CSRF-guarded routers, the A2A task
-    reads and the scheduler's activity routes stay refused.
+    per-role agent cards (`/a2a/<role>/agent.json`), each also under a hub's `/p/<slug>` prefix. There an
+    unregistered slug gets the same 404 as a project with A2A disabled, so the exemption reveals only the
+    projects that publish A2A, which is what publishing a card means.
+    Pages, the CSRF-guarded routers, the A2A task reads and the scheduler's activity routes stay refused.
     """
     if path in _FAIL_CLOSED_EXEMPT_PATHS:
         return True
     parts = path.split("/")
-    if len(parts) == 5 and parts[1] == "p" and bool(parts[2]) and parts[3:] == ["api", "mcp"]:
+    if len(parts) > 3 and parts[1] == "p" and bool(parts[2]):
+        parts = ["", *parts[3:]]  # judge a hub's /p/<slug>/... path by its unprefixed form
+    if parts == ["", "api", "mcp"]:
         return True
     if len(parts) == 5 and parts[:3] == ["", "a2a", "tasks"] and bool(parts[3]) and parts[4] == "cancel":
         return True

@@ -9,11 +9,11 @@ from fastapi import APIRouter, HTTPException, Query
 from sova.dashboard.services import resource_service
 from sova.db.session import get_session
 
-router = APIRouter()
+router = APIRouter(prefix="/resources")
 
 
 @router.get(
-    "/resources/{run_id}/summary",
+    "/{run_id}/summary",
     responses={404: {"description": "Run not found"}, 500: {"description": "Internal error"}},
 )
 async def resource_summary(run_id: int) -> dict:
@@ -25,7 +25,7 @@ async def resource_summary(run_id: int) -> dict:
 
 
 @router.get(
-    "/resources/{run_id}/samples",
+    "/{run_id}/samples",
     responses={404: {"description": "Run not found"}, 500: {"description": "Internal error"}},
 )
 async def resource_samples(run_id: int, limit: int = Query(default=500, ge=1, le=2000)) -> dict:
@@ -36,7 +36,7 @@ async def resource_samples(run_id: int, limit: int = Query(default=500, ge=1, le
     return result
 
 
-@router.get("/resources/live/{run_id}", responses={500: {"description": "Internal error"}})
+@router.get("/live/{run_id}", responses={500: {"description": "Internal error"}})
 async def live_metrics(run_id: int) -> dict:
     result = resource_service.get_live_metrics(run_id)
     if result is None:
@@ -44,22 +44,22 @@ async def live_metrics(run_id: int) -> dict:
     return result
 
 
-@router.get("/resources/system", responses={500: {"description": "Internal error"}})
+@router.get("/system", responses={500: {"description": "Internal error"}})
 async def system_info() -> dict:
     return resource_service.get_system_info()
 
 
-@router.get("/resources/system/metrics", responses={500: {"description": "Internal error"}})
+@router.get("/system/metrics", responses={500: {"description": "Internal error"}})
 async def system_metrics() -> dict:
     return await asyncio.to_thread(resource_service.get_system_metrics)
 
 
-@router.get("/resources/system/history", response_model=None, responses={500: {"description": "Internal error"}})
+@router.get("/system/history", response_model=None, responses={500: {"description": "Internal error"}})
 async def system_metrics_history() -> list[dict]:
     return resource_service.get_system_metrics_history()
 
 
-@router.get("/resources/cross-project", responses={500: {"description": "Internal error"}})
+@router.get("/cross-project", responses={500: {"description": "Internal error"}})
 async def cross_project_metrics() -> dict:
     from sova.config.context import get_project_dir
 
@@ -67,7 +67,7 @@ async def cross_project_metrics() -> dict:
     return await asyncio.to_thread(resource_service.get_cross_project_metrics, project_dir)
 
 
-@router.get("/resources/capacity", response_model=None, responses={500: {"description": "Internal error"}})
+@router.get("/capacity", response_model=None, responses={500: {"description": "Internal error"}})
 async def capacity_recommendation() -> dict:
     from sova.config.context import get_project_dir
 
@@ -76,7 +76,7 @@ async def capacity_recommendation() -> dict:
         return await resource_service.get_capacity_recommendation(session, project_dir)
 
 
-@router.get("/resources/energy/total", response_model=None, responses={500: {"description": "Internal error"}})
+@router.get("/energy/total", response_model=None, responses={500: {"description": "Internal error"}})
 async def total_energy() -> dict:
     from sova.config.context import get_project_dir
 

@@ -469,6 +469,11 @@ class TestBuildHeaderStats:
         assert payload["spend"]["unfinished_share"] is None
 
 
+def _recent_run(status: str, *, cost: str) -> TaskRun:
+    """A run inside the endpoint's window: the route reads the real clock, not the fixed ``NOW``."""
+    return _run(status, cost=cost, at=datetime.now(timezone.utc) - timedelta(days=1))
+
+
 class TestOverviewStatsAPI:
     async def test_endpoint_returns_payload_and_echoes_zone(self, client: AsyncClient) -> None:
         with patch(
@@ -485,7 +490,7 @@ class TestOverviewStatsAPI:
 
     async def test_unexpected_gh_error_still_returns_spend_and_success(self, client: AsyncClient) -> None:
         overview_stats_service.reset_merged_cache()
-        await _seed(_run("done", cost="2"))
+        await _seed(_recent_run("done", cost="2"))
         with (
             patch.object(overview_stats_service, "load_config", return_value=_cfg()),
             patch.object(overview_stats_service, "list_merged_prs_since", AsyncMock(side_effect=RuntimeError("boom"))),
@@ -501,7 +506,7 @@ class TestOverviewStatsAPI:
 
     async def test_malformed_gh_payload_still_returns_spend_and_success(self, client: AsyncClient) -> None:
         overview_stats_service.reset_merged_cache()
-        await _seed(_run("done", cost="2"))
+        await _seed(_recent_run("done", cost="2"))
         bad = [{**_pr(1, 1), "author": "x"}]
         for payload in (None, bad):
             with (
@@ -517,7 +522,7 @@ class TestOverviewStatsAPI:
             assert body["merged"]["status"] == ("unavailable" if payload is None else "ok")
 
     async def test_failing_merged_task_reads_as_unavailable(self, client: AsyncClient) -> None:
-        await _seed(_run("done", cost="2"))
+        await _seed(_recent_run("done", cost="2"))
         with patch(
             "sova.dashboard.routers.overview.overview_stats_service.fetch_merged_prs",
             AsyncMock(side_effect=AttributeError("surprise")),
