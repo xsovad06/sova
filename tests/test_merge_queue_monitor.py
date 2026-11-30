@@ -992,13 +992,17 @@ class TestTransitionIssueState:
 
     @pytest.mark.asyncio
     async def test_jira_calls_handle_post_merge_state_for_the_entry_ticket(self, project_dir: Path) -> None:
-        """A Jira PR body carries no GitHub closing keyword, so the entry's ticket is the one moved."""
+        """A Jira PR body carries no GitHub closing keyword, so the entry's ticket is the one moved.
+
+        handle_merged_pr_issues (and its gh label strip, #1425) is GitHub only.
+        """
         monitor = _make_monitor(project_dir)
 
         with (
             patch("sova.dashboard.services.merge_queue_monitor.load_config") as mock_cfg,
             patch("sova.adapters.create_adapter") as mock_adapter_factory,
             patch("sova.git.merge.handle_post_merge_state", new_callable=AsyncMock) as mock_handle,
+            patch("sova.git.merge.handle_merged_pr_issues", new_callable=AsyncMock) as mock_merged,
         ):
             cfg = MagicMock()
             cfg.task_source.type = "jira"
@@ -1008,6 +1012,7 @@ class TestTransitionIssueState:
 
             await monitor._transition_issue_state(42, "PROJ-10", "owner/repo", "user1")
 
+        mock_merged.assert_not_awaited()
         mock_handle.assert_called_once_with(
             "PROJ-10",
             post_merge_state=monitor.integration_config.post_merge_state,
@@ -1078,6 +1083,22 @@ class TestTransitionIssueState:
         assert handle.await_args.args == (42,)
         single.assert_not_awaited()
         assert actions == ["issue #10 moved to done"]
+
+    @pytest.mark.asyncio
+    async def test_github_reports_a_workflow_label_left_on_a_closed_issue(self, project_dir: Path) -> None:
+        """The feed event names the label the strip could not remove (#1425)."""
+        from sova.git.merge import MergedIssues
+
+        monitor = _make_monitor(project_dir)
+        merged = MergedIssues(transitioned=["10"], labels_left={"10": ("agent:in-review",)})
+        with (
+            patch("sova.dashboard.services.merge_queue_monitor.load_config", return_value=self._cfg("github")),
+            patch("sova.adapters.create_adapter", return_value=MagicMock()),
+            patch("sova.git.merge.handle_merged_pr_issues", new_callable=AsyncMock, return_value=merged),
+        ):
+            actions = await monitor._transition_issue_state(42, "10", "owner/repo", "user1")
+
+        assert actions == ["issue #10 moved to done", "issue #10 still labeled agent:in-review: remove by hand"]
 
     @pytest.mark.asyncio
     async def test_github_unreadable_body_is_reported(self, project_dir: Path) -> None:

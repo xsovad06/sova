@@ -410,6 +410,44 @@ class TestCrashRecoveryCleanup:
         handled = [c for c in mock_log.info.call_args_list if c.args == ("finalize.crash_recovery_issues_handled",)]
         assert [c.kwargs["actions"] for c in handled] == [["issue #42 left open (Part of): unchanged"]]
 
+    async def test_github_warns_when_a_workflow_label_is_left_on_a_closed_issue(self) -> None:
+        """A failed label removal is more than the info line: crash recovery logs it as needing attention (#1425)."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from sova.git.merge import MergedIssues
+
+        agent = self._make_agent()
+        merged = MergedIssues(transitioned=["42"], labels_left={"42": ("agent:in-review",)})
+
+        with (
+            patch("sova.dashboard.services.agent_finalize.load_config") as mock_load_config,
+            patch("sova.adapters.create_adapter"),
+            patch("sova.dashboard.services.agent_finalize.get_pr_branch", new_callable=AsyncMock, return_value=""),
+            patch(
+                "sova.dashboard.services.agent_finalize.handle_merged_pr_issues",
+                new_callable=AsyncMock,
+                return_value=merged,
+            ),
+            patch("sova.dashboard.services.agent_finalize.log") as mock_log,
+        ):
+            mock_cfg = MagicMock()
+            mock_cfg.github_repo = "owner/repo"
+            mock_cfg.github_user = "testuser"
+            mock_cfg.integration.post_merge_state = "done"
+            mock_cfg.task_source.type = "github"
+            mock_load_config.return_value = mock_cfg
+
+            from sova.dashboard.services.agent_lifecycle import _crash_recovery_cleanup
+
+            await _crash_recovery_cleanup(agent)
+
+        mock_log.warning.assert_any_call(
+            "finalize.crash_recovery_issues_need_attention",
+            pr=100,
+            failed=[],
+            labels_left={"42": ("agent:in-review",)},
+        )
+
     async def test_continues_when_branch_deletion_fails(self) -> None:
         """State transition still runs even when branch deletion returns False."""
         from unittest.mock import AsyncMock, MagicMock, patch
