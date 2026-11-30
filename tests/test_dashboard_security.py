@@ -410,12 +410,20 @@ def _proxied_headers(login: str | None = _LOGIN, **extra: str) -> dict[str, str]
 
 
 def _stub_work_items_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the status socket's producer from rebuilding the work items, which lists issues through `gh`."""
+    """Keep the status socket's producer off `gh` and the database.
+
+    The producer lists issues through `gh` and reads the shared in-memory database from TestClient's portal loop.
+    A connection opened there outlives the loop, and its worker thread then fails inside whichever later test
+    triggers its garbage collection (a PytestUnhandledThreadExceptionWarning), so these tests need none of it.
+    """
     from unittest.mock import AsyncMock
 
     from sova.dashboard.routers import agents as agents_router
 
     monkeypatch.setattr(agents_router, "_refresh_work_items_snapshot", AsyncMock())
+    monkeypatch.setattr(agents_router, "_build_activity_message", AsyncMock(return_value={"type": "activity"}))
+    monkeypatch.setattr(agents_router, "_build_handoff_message", AsyncMock(return_value={"type": "handoff"}))
+    monkeypatch.setattr("sova.dashboard.services.agent_status.get_all_agent_statuses", AsyncMock(return_value=[]))
 
 
 @pytest.fixture
