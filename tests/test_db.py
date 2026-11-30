@@ -680,6 +680,96 @@ async def test_migration_043_creates_and_drops_pr_retros(tmp_path: Path) -> None
     assert columns() == set()
 
 
+async def test_migration_046_creates_and_drops_conversation_proposals(tmp_path: Path) -> None:
+    import asyncio
+    import sqlite3
+
+    from alembic import command
+
+    mod = _import_migration("046")
+    assert (mod.revision, mod.down_revision) == ("046", "045")
+
+    db_path = tmp_path / "proposals.db"
+    cfg = _alembic_config_for(db_path)
+
+    def columns() -> set[str]:
+        raw = sqlite3.connect(str(db_path))
+        try:
+            return {row[1] for row in raw.execute("PRAGMA table_info(conversation_proposals)")}
+        finally:
+            raw.close()
+
+    await asyncio.to_thread(command.upgrade, cfg, "head")
+    assert {
+        "conversation_id",
+        "message_id",
+        "kind",
+        "params",
+        "reason",
+        "preview",
+        "status",
+        "notice",
+        "outcome",
+        "result",
+        "warning",
+        "decided_by",
+        "created_at",
+        "decided_at",
+    } <= columns()
+    # A conversation's delete takes its proposals with it, and listing one conversation's proposals is indexed.
+    raw = sqlite3.connect(str(db_path))
+    try:
+        fks = raw.execute("PRAGMA foreign_key_list(conversation_proposals)")
+        keys = [(row[2], row[3], row[4], row[6]) for row in fks]
+        indexed = {
+            name: [col[2] for col in raw.execute(f"PRAGMA index_info({name})")]
+            for _seq, name, *_rest in raw.execute("PRAGMA index_list(conversation_proposals)")
+        }
+    finally:
+        raw.close()
+    assert keys == [("conversations", "conversation_id", "id", "CASCADE")]
+    assert ["conversation_id"] in indexed.values()
+
+    await asyncio.to_thread(command.downgrade, cfg, "045")
+    assert columns() == set()
+    assert "conversations" in _table_names(db_path)
+
+
+async def test_migration_046_recreates_an_index_an_interrupted_upgrade_left_missing(tmp_path: Path) -> None:
+    import asyncio
+    import sqlite3
+
+    from alembic import command
+
+    db_path = tmp_path / "proposals_partial.db"
+    cfg = _alembic_config_for(db_path)
+
+    def index_names() -> set[str]:
+        raw = sqlite3.connect(str(db_path))
+        try:
+            return {row[1] for row in raw.execute("PRAGMA index_list(conversation_proposals)")}
+        finally:
+            raw.close()
+
+    await asyncio.to_thread(command.upgrade, cfg, "045")
+    await asyncio.to_thread(command.upgrade, cfg, "046")
+    both = {"ix_conversation_proposals_conversation_id", "ix_conversation_proposals_status"}
+    assert both <= index_names()
+    # An upgrade interrupted after the table, before its indexes (SQLite DDL autocommits): the retry finishes it.
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.execute("DROP INDEX ix_conversation_proposals_status")
+        raw.execute("DELETE FROM alembic_version")
+        raw.execute("INSERT INTO alembic_version VALUES ('045')")
+        raw.commit()
+    finally:
+        raw.close()
+
+    await asyncio.to_thread(command.upgrade, cfg, "046")
+
+    assert both <= index_names()
+
+
 def _alembic_config_for(db_path: Path, **attributes: object):
     from alembic.config import Config
 
