@@ -77,13 +77,24 @@ lint-tree: ## Whole-tree invariant scans (every tracked file, not just a diff); 
 	bash invariants/no-double-dash.sh --all .
 	bash invariants/file-encoding.sh --all .
 
-lint-js: ## Syntax-check dashboard JS (static/*.js as scripts, static/js/**/*.js as ES modules); needs node
+# A classic script is one a template loads with a plain <script src="/static/...">: the templates decide, so there is no
+# list to keep here. That is static/js/core/ (templates/_core_scripts.html), the corner widgets and the role editor;
+# their top-level names are globals. Every other file under static/js/ is an ES module, loaded by import().
+# A classic script is compiled with vm.Script, as a browser parses it: `node --check file.js` detects module syntax and
+# would accept an `export`, and CommonJS mode would accept a top-level `return`.
+NODE_CHECK_SCRIPT := node -e "new (require('vm').Script)(require('fs').readFileSync(process.argv[1], 'utf8'), { filename: process.argv[1] })"
+lint-js: ## Syntax-check dashboard JS (classic scripts as scripts, the rest of static/js/ as ES modules); needs node
 	@command -v node >/dev/null || { echo "lint-js: node is required"; exit 1; }
-	@for f in $$(find sova/dashboard/static -maxdepth 1 -name '*.js' ! -name '*.min.js' | sort); do \
-		node --check "$$f" || { echo "lint-js: syntax error in $$f"; exit 1; }; \
-	done
-	@for f in $$(find sova/dashboard/static/js -name '*.js' | sort); do \
-		node --input-type=module --check < "$$f" || { echo "lint-js: syntax error in $$f"; exit 1; }; \
+	@classic=$$( { find sova/dashboard/static -maxdepth 1 -name '*.js' ! -name '*.min.js'; \
+		grep -rhoE '<script src="/static/[^"]+\.js"' sova/dashboard/templates 2>/dev/null \
+			| sed -E 's#^<script src="/static/#sova/dashboard/static/#; s#"$$##' | grep -v '\.min\.js$$'; } | sort -u ); \
+	for f in $$classic; do \
+		[ -f "$$f" ] || { echo "lint-js: $$f is loaded by a template but does not exist"; exit 1; }; \
+		$(NODE_CHECK_SCRIPT) "$$f" || { echo "lint-js: syntax error in $$f (classic script)"; exit 1; }; \
+	done; \
+	for f in $$(find sova/dashboard/static/js -name '*.js' | sort); do \
+		case " $$(echo $$classic) " in *" $$f "*) continue ;; esac; \
+		node --input-type=module --check < "$$f" || { echo "lint-js: syntax error in $$f (ES module)"; exit 1; }; \
 	done
 
 # ── Formatting ────────────────────────────────────────────────

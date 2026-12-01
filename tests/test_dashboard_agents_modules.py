@@ -25,7 +25,7 @@ from sova.dashboard.services import pr_service, work_state
 from sova.dashboard.services.work_state import WorkItemState, state_color, state_label
 from sova.supervisor.dependency_graph import DependencyGraph
 from tests.conftest import AGENTS_PAGE_JS_DIR, DASHBOARD_DIR, WORK_PAGE_JS_DIR
-from tests.core_js import NODE_CORE_JS_READER, core_js, core_js_source, is_core_js
+from tests.core_js import CORE_JS_DIR, NODE_CORE_JS_READER, core_js, core_js_paths, core_js_source, is_core_js
 
 _STATIC = DASHBOARD_DIR / "static"
 _TEMPLATES = DASHBOARD_DIR / "templates"
@@ -82,12 +82,22 @@ def _all_page_sources() -> dict[str, str]:
     return sources
 
 
+_CLASSIC_SCRIPT_TAG = re.compile(r'<script src="/static/([^"]+\.js)"')
+
+
 def _scripts() -> list[Path]:
-    return sorted(p for p in _STATIC.glob("*.js") if not p.name.endswith(".min.js"))
+    """The classic scripts, decided as `make lint-js` decides them: a top-level static/*.js, or a file a template
+    loads with a plain `<script src="/static/...">`. Minified vendored files are not checked."""
+    found = set(_STATIC.glob("*.js"))
+    for template in _TEMPLATES.glob("*.html"):
+        found |= {_STATIC / rel for rel in _CLASSIC_SCRIPT_TAG.findall(template.read_text(encoding="utf-8"))}
+    return sorted(p for p in found if not p.name.endswith(".min.js"))
 
 
 def _modules() -> list[Path]:
-    return sorted((_STATIC / "js").rglob("*.js"))
+    """Every other file under static/js/: an ES module, loaded by import()."""
+    classic = set(_scripts())
+    return sorted(p for p in (_STATIC / "js").rglob("*.js") if p not in classic)
 
 
 def _require_node(reason: str) -> None:
@@ -109,14 +119,22 @@ def _node_check(path: Path, *, module: bool) -> subprocess.CompletedProcess[str]
             timeout=30,
             check=False,
         )
-    return subprocess.run(["node", "--check", str(path)], capture_output=True, text=True, timeout=30, check=False)
+    # As a browser parses a classic script (lint-js's NODE_CHECK_SCRIPT): `node --check` would accept an `export`.
+    return subprocess.run(
+        ["node", "-e", _COMPILE_AS_SCRIPT, str(path)], capture_output=True, text=True, timeout=30, check=False
+    )
+
+
+_COMPILE_AS_SCRIPT = (
+    "new (require('vm').Script)(require('fs').readFileSync(process.argv[1], 'utf8'), { filename: process.argv[1] })"
+)
 
 
 class TestDashboardScriptsParse:
     """The same check `make lint-js` runs, so a broken module fails the pytest run CI executes too."""
 
-    @pytest.mark.parametrize("path", _scripts(), ids=lambda p: p.name)
-    def test_static_script_parses(self, path: Path) -> None:
+    @pytest.mark.parametrize("path", _scripts(), ids=lambda p: p.relative_to(_STATIC).as_posix())
+    def test_classic_script_parses(self, path: Path) -> None:
         proc = _node_check(path, module=False)
         assert proc.returncode == 0, proc.stderr
 
@@ -129,6 +147,7 @@ class TestDashboardScriptsParse:
         makefile = (DASHBOARD_DIR.parents[1] / "Makefile").read_text(encoding="utf-8")
         assert re.search(r"^lint:.*\blint-js\b", makefile, re.MULTILINE)
         assert "node --input-type=module --check" in makefile
+        assert f'NODE_CHECK_SCRIPT := node -e "{_COMPILE_AS_SCRIPT}"' in makefile
 
     def test_ci_static_checks_job_runs_the_js_check(self) -> None:
         """Without this step a JS syntax error would pass CI whenever the pytest legs skip the node tests."""
@@ -136,16 +155,40 @@ class TestDashboardScriptsParse:
         job = ci[ci.index("  lint-static:") : ci.index("\n  python-lint:")]
         assert "run: make lint-js" in job
 
-    @pytest.mark.parametrize("broken", ["app.js", "js/pages/agents/broken.js"])
-    def test_make_lint_js_fails_on_a_syntax_error(self, tmp_path: Path, broken: str) -> None:
-        """The target itself, run against a throwaway tree, exits non-zero for a bad script or module."""
+    @pytest.mark.parametrize(
+        ("rel", "content", "message"),
+        [
+            pytest.param("static/ok.js", "function (\n", "syntax error", id="top-level-script"),
+            pytest.param("static/js/core/ok.js", "function (\n", "syntax error", id="classic-script"),
+            pytest.param("static/js/core/ok.js", "export var ok = 1;\n", "syntax error", id="export-in-classic"),
+            pytest.param("static/js/pages/agents/ok.js", "function (\n", "syntax error", id="module"),
+            pytest.param(
+                "templates/_core_scripts.html",
+                '<script src="/static/js/core/ok.js"></script>\n<script src="/static/js/core/gone.js"></script>\n',
+                "does not exist",
+                id="missing-classic-script",
+            ),
+        ],
+    )
+    def test_make_lint_js_fails_on_a_syntax_error(self, tmp_path: Path, rel: str, content: str, message: str) -> None:
+        """The target itself, run against a throwaway tree, exits non-zero for a bad script or module.
+
+        The clean tree also proves the split: its module uses `export`, which a script check would reject, and the
+        template-loaded file is checked as a script, so `export` in it fails."""
         _require_node("node is required to run make lint-js")
         if shutil.which("make") is None:
             pytest.skip("make is required to run make lint-js")
-        static = tmp_path / "sova" / "dashboard" / "static"
+        dashboard = tmp_path / "sova" / "dashboard"
+        static = dashboard / "static"
         (static / "js" / "pages" / "agents").mkdir(parents=True)
+        (static / "js" / "core").mkdir(parents=True)
+        (dashboard / "templates").mkdir(parents=True)
         (static / "ok.js").write_text("var ok = 1;\n", encoding="utf-8")
+        (static / "js" / "core" / "ok.js").write_text("var core = 1;\n", encoding="utf-8")
         (static / "js" / "pages" / "agents" / "ok.js").write_text("export var ok = 1;\n", encoding="utf-8")
+        (dashboard / "templates" / "_core_scripts.html").write_text(
+            '<script src="/static/js/core/ok.js"></script>\n', encoding="utf-8"
+        )
         shutil.copy(DASHBOARD_DIR.parents[1] / "Makefile", tmp_path / "Makefile")
 
         clean = subprocess.run(
@@ -153,12 +196,57 @@ class TestDashboardScriptsParse:
         )
         assert clean.returncode == 0, clean.stdout + clean.stderr
 
-        (static / broken).write_text("function (\n", encoding="utf-8")
+        (dashboard / rel).write_text(content, encoding="utf-8")
         failed = subprocess.run(
             ["make", "lint-js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False
         )
         assert failed.returncode != 0
-        assert "syntax error" in failed.stdout + failed.stderr
+        assert message in failed.stdout + failed.stderr
+
+
+class TestStaticJsLayout:
+    """#1277: static/js/{core,components,pages} holds every dashboard script; core/ is the shared classic layer."""
+
+    def test_no_script_sits_at_the_top_of_static(self) -> None:
+        assert sorted(p.name for p in _STATIC.glob("*.js")) == ["d3.min.js"]
+
+    def test_the_classic_scripts_are_the_core_and_the_listed_widgets(self) -> None:
+        """A new classic script is a deliberate choice: its top-level names become globals on every page loading it."""
+        classic = {p.relative_to(_STATIC / "js").as_posix() for p in _scripts()}
+        assert classic == {f"core/{p.name}" for p in CORE_JS_DIR.glob("*.js")} | {
+            "components/reconnect-flow.js",
+            "components/resource-widget.js",
+            "components/provider-status-widget.js",
+            "pages/role_editor/role-editor.js",
+        }
+
+    def test_every_core_file_is_in_the_load_list_once(self) -> None:
+        listed = core_js_paths()
+        assert len(listed) == len(set(listed))
+        assert set(listed) == set(CORE_JS_DIR.glob("*.js"))
+        assert listed[-1].name == "init.js", "init.js starts the page and runs after every other core file"
+
+    @pytest.mark.parametrize("path", sorted(CORE_JS_DIR.glob("*.js")), ids=lambda p: p.name)
+    def test_each_core_file_opens_with_what_it_exports(self, path: Path) -> None:
+        source = path.read_text(encoding="utf-8")
+        assert source.startswith("/* ")
+        assert "Exports:" in source[: source.index("*/")]
+
+    def test_no_two_core_files_define_the_same_name(self) -> None:
+        """A classic script that declares a name another one has declared silently replaces it."""
+        owners: dict[str, list[str]] = {}
+        for path in core_js_paths():
+            for match in re.finditer(r"^(?:async )?function (\w+)|^var (\w+)", path.read_text(encoding="utf-8"), re.M):
+                owners.setdefault(match.group(1) or match.group(2), []).append(path.name)
+        assert {name: files for name, files in owners.items() if len(files) > 1} == {}
+
+    def test_the_load_list_comes_before_any_page_script(self) -> None:
+        """Page modules and inline scripts call the core globals, so base.html loads the core ahead of all of them."""
+        base = (_TEMPLATES / "base.html").read_text(encoding="utf-8")
+        core = base.index(_CORE_INCLUDE)
+        assert core < base.index('<script type="module">')
+        assert core < base.index("{% block scripts %}")
+        assert core < base.index("/static/js/components/reconnect-flow.js")
 
 
 # Imports every page module, runs each init() against a stub DOM, then drives the delegated

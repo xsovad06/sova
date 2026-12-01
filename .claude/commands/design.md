@@ -16,7 +16,7 @@ Read these files before making any UI decisions:
 - `sova/dashboard/templates/_head.html`: shared Tailwind config (centralized)
 - `sova/dashboard/templates/_icons.html`: icon macro (Heroicons v2 outline)
 - `sova/dashboard/templates/_components.html`: Jinja2 component macros (stat_card, card_header)
-- `sova/dashboard/static/app.js`: SOVA_COLORS, toast system, browser notifications, shared utilities
+- `sova/dashboard/static/js/core/`: the shared classic scripts in load order (`templates/_core_scripts.html`): SOVA_COLORS (`colors.js`), toasts and browser notifications (`notifications.js`), the modal (`modal.js`), the component helpers (`components.js`), shared utilities
 - `docs/design-system.md`: full design system reference
 
 Optionally view the living style guide at `/style-guide` in the running dashboard.
