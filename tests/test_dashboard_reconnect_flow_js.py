@@ -1,4 +1,4 @@
-"""static/reconnect-flow.js: the shared driver for the claude, gh and google logins (issue #1121).
+"""static/js/components/reconnect-flow.js: the shared driver for the claude, gh and google logins (issue #1121).
 
 Runs the real helper in a node `vm` sandbox with a scripted fetch and a manual timer queue.
 """
@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pytest
 
-_HELPER_JS = Path(__file__).resolve().parent.parent / "sova" / "dashboard" / "static" / "reconnect-flow.js"
+_STATIC = Path(__file__).resolve().parent.parent / "sova" / "dashboard" / "static"
+_HELPER_JS = _STATIC / "js" / "components" / "reconnect-flow.js"
 
 _HARNESS = r"""
 const fs = require('fs');
@@ -251,7 +252,7 @@ vm.runInContext(source + '\nthis.loadHealthChecks = loadHealthChecks;', sandbox)
 })();
 """
 
-_WIDGETS_JS = _HELPER_JS.parent / "js" / "pages" / "settings" / "widgets.js"
+_WIDGETS_JS = _STATIC / "js" / "pages" / "settings" / "widgets.js"
 
 
 def _run_sign_in(tmp_path: Path, scenario: dict) -> dict:

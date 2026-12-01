@@ -24,7 +24,7 @@ from tests.conftest import DASHBOARD_DIR
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 _STATIC = DASHBOARD_DIR / "static"
-_WIDGET_JS_PATH = _STATIC / "provider-status-widget.js"
+_WIDGET_JS_PATH = _STATIC / "js" / "components" / "provider-status-widget.js"
 _WIDGET_JS = _WIDGET_JS_PATH.read_text(encoding="utf-8")
 _APP_JS = (_STATIC / "app.js").read_text(encoding="utf-8")
 _STYLE_CSS = (_STATIC / "style.css").read_text(encoding="utf-8")
