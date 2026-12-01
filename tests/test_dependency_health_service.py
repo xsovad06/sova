@@ -389,14 +389,49 @@ class TestGetSnapshot:
         # Packages sorted by urgency descending
         assert result.packages[0].name == "b"
 
-    async def test_health_percent_excludes_up_to_date_but_vulnerable(self, tmp_path: Path) -> None:
-        (tmp_path / "requirements.txt").write_text("a==1.0.0\n")
-        # up-to-date lag category but flagged vulnerable -> must not count as healthy.
-        packages = [svc.PackageHealth("a", "pypi", "1.0.0", "1.0.0", "up_to_date", False, True, None, None, 40)]
+    @pytest.mark.parametrize(
+        ("lag", "deprecated", "vulnerable", "stale", "healthy"),
+        [
+            pytest.param("up_to_date", False, False, False, True, id="clean"),
+            pytest.param("up_to_date", False, False, True, True, id="stale-only-is-healthy"),
+            pytest.param("unknown", False, False, False, True, id="unknown-lag-is-healthy"),
+            pytest.param("unknown", False, False, True, False, id="unknown-lag-stale-unchanged"),
+            pytest.param("up_to_date", False, True, False, False, id="up-to-date-but-vulnerable"),
+            pytest.param("up_to_date", False, True, True, False, id="stale-and-vulnerable"),
+            pytest.param("up_to_date", True, False, True, False, id="stale-and-deprecated"),
+            pytest.param("patch", False, False, True, False, id="stale-and-behind"),
+        ],
+    )
+    def test_health_percent_ignores_staleness_only(
+        self, lag: str, deprecated: bool, vulnerable: bool, stale: bool, healthy: bool
+    ) -> None:
+        published = _days_ago_iso(800 if stale else 10)
+        urgency = svc._compute_urgency(lag, deprecated, vulnerable, stale)
+        package = svc.PackageHealth("a", "pypi", "1.0", "1.0", lag, deprecated, vulnerable, published, None, urgency)
+        result = svc._build_snapshot({"pypi": {}}, [package])
+        assert result.stale == (1 if stale else 0)
+        assert result.health_percent == (100.0 if healthy else 0.0)
+
+    async def test_get_snapshot_health_percent_with_mixed_packages(self, tmp_path: Path) -> None:
+        (tmp_path / "requirements.txt").write_text("a==1.0.0\nb==1.0.0\nc==1.0.0\nd==1.0.0\n")
+        old, recent = _days_ago_iso(800), _days_ago_iso(10)
+
+        def _pkg(name: str, lag: str, vulnerable: bool, published: str) -> svc.PackageHealth:
+            urgency = svc._compute_urgency(lag, False, vulnerable, svc._is_stale(published))
+            latest = "1.0.0" if lag == "up_to_date" else "1.0.1"
+            return svc.PackageHealth(name, "pypi", "1.0.0", latest, lag, False, vulnerable, published, None, urgency)
+
+        packages = [
+            _pkg("stale-current", "up_to_date", False, old),
+            _pkg("current-vulnerable", "up_to_date", True, recent),
+            _pkg("clean", "up_to_date", False, recent),
+            _pkg("stale-behind", "patch", False, old),
+        ]
         with patch.object(svc, "_fetch_all_packages", new=AsyncMock(return_value=(packages, 0))):
             result = await svc.get_snapshot(tmp_path, enabled=True, cache_ttl_minutes=30, registry_timeout_seconds=10)
-        assert result.up_to_date == 1
-        assert result.health_percent == 0.0
+        assert result.total == 4
+        assert result.stale == 2
+        assert result.health_percent == 50.0
 
 
 class TestCappedFanOut:

@@ -2,9 +2,10 @@
 
 Scans a target project's package manifests (npm, Python), queries the
 relevant registries for the latest version/deprecation/publish data, and
-scores each package's urgency (0-100) from version lag, deprecation, and
-staleness. Results are cached in-memory per project with a configurable TTL
-since registry calls are slow and this data changes infrequently.
+scores each package's urgency (0-100) from version lag, deprecation,
+vulnerability (OSV.dev) and staleness. Results are cached in-memory per
+project with a configurable TTL since registry calls are slow and this data
+changes infrequently.
 """
 
 from __future__ import annotations
@@ -621,10 +622,22 @@ def _build_snapshot(
     deprecated = sum(1 for p in packages if p.deprecated)
     vulnerable = sum(1 for p in packages if p.vulnerable)
     stale = sum(1 for p in packages if _is_stale(p.last_published))
-    # `urgency == 0` means no finding at all (current, not deprecated/vulnerable/stale),
-    # not just "on the latest version": an up-to-date-but-vulnerable package must not
-    # count as healthy.
-    healthy = sum(1 for p in packages if p.urgency == 0)
+    # Healthy means no lag, deprecation or vulnerability finding, not just "on the latest
+    # version": an up-to-date-but-vulnerable package must not count as healthy. Staleness
+    # is left out only for a package known to be on its latest release: current but quiet
+    # for a year is a maintenance-risk signal (its own card and urgency points) that no
+    # update can clear. Any other lag category, `unknown` included, keeps the stale penalty.
+    healthy = sum(
+        1
+        for p in packages
+        if _compute_urgency(
+            p.lag_category,
+            p.deprecated,
+            p.vulnerable,
+            p.lag_category != "up_to_date" and _is_stale(p.last_published),
+        )
+        == 0
+    )
     health_percent = round((healthy / total) * 100, 1) if total else 100.0
     return DependencyHealthSnapshot(
         enabled=enabled,
