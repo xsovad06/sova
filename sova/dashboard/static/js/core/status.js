@@ -1,7 +1,8 @@
-/* Run status colours and badges, step labels, and the ticking elapsed timers.
+/* Run status colours and badges, the step label table, and the ticking elapsed timers.
 
-   Exports: STATUS_COLORS, STATUS_BADGE_CLASSES, statusBadge, statusColor, statusDot, renderStatusBadge,
-   sovaOutputFinished, liveElapsed, runActivityHtml, advanceRunStatus, tickElapsedTimers, startElapsedTicker
+   Exports: STATUS_COLORS, STATUS_BADGE_CLASSES, statusBadge, statusColor, statusDot, renderStatusBadge, STEP_LABELS,
+   stepShortLabel, stepRunningLabel, sovaOutputFinished, liveElapsed, runActivityHtml, advanceRunStatus,
+   tickElapsedTimers, startElapsedTicker
    Read by other code: _STATUS_TERMINAL (output.js, run_detail.html, agents/live-status.js) */
 
 var _WAITING_COLOR = { dot: 'bg-accent-peach', text: 'text-accent-peach', bg: 'bg-accent-peach/20' };
@@ -40,39 +41,56 @@ function sovaOutputFinished(status) {
 }
 var _STUCK_THRESHOLD_S = 300;
 
-var _STEP_LABELS = {
-  sync: 'Syncing',
-  assess: 'Assessing',
-  create_worktree: 'Creating worktree',
-  capture_baseline: 'Capturing baseline',
-  develop: 'Developing',
-  simplify: 'Simplifying',
-  self_review: 'Self-reviewing',
-  commit: 'Committing',
-  validate: 'Validating',
-  push: 'Pushing',
-  create_pr: 'Creating PR',
-  refresh_pr_body: 'Refreshing PR body',
-  monitor_ci: 'CI checks',
-  confidence_score: 'Scoring confidence',
-  extract_memory: 'Extracting memory',
-  rebase: 'Rebasing',
-  address_review: 'Addressing review',
-  resolve_external_reviews: 'Resolving reviews',
-  resolve_review_threads: 'Resolving threads',
-  address_external_findings: 'Addressing findings',
-  address_sonarcloud_findings: 'SonarCloud findings',
-  ensure_worktree: 'Ensuring worktree',
-  fetch_task: 'Fetching task',
-  research: 'Researching',
-  spec: 'Writing spec',
-  scan_project: 'Scanning project',
-  generate_tasks: 'Generating tasks',
-  validate_tasks: 'Validating tasks',
-  wait_for_external_reviews: 'Reviews',
-  handoff_to_reviewer: 'Handoff',
-  handoff_to_user: 'Handoff',
+// One entry per pipeline step, the only step label table: `short` names the step's segment of the step pipeline bar
+// and its row on the run page, `running` the step in a run's status badge ("Running: Developing").
+var STEP_LABELS = {
+  sync:                        { short: 'Sync',        running: 'Syncing' },
+  assess:                      { short: 'Assess',      running: 'Assessing' },
+  create_worktree:             { short: 'Worktree',    running: 'Creating worktree' },
+  capture_baseline:            { short: 'Baseline',    running: 'Capturing baseline' },
+  develop:                     { short: 'Develop',     running: 'Developing' },
+  simplify:                    { short: 'Simplify',    running: 'Simplifying' },
+  self_review:                 { short: 'Review',      running: 'Self-reviewing' },
+  commit:                      { short: 'Commit',      running: 'Committing' },
+  validate:                    { short: 'Validate',    running: 'Validating' },
+  push:                        { short: 'Push',        running: 'Pushing' },
+  create_pr:                   { short: 'PR',          running: 'Creating PR' },
+  wait_for_external_reviews:   { short: 'Ext Reviews', running: 'Reviews' },
+  address_external_findings:   { short: 'Address Ext', running: 'Addressing findings' },
+  monitor_ci:                  { short: 'CI',          running: 'CI checks' },
+  address_sonarcloud_findings: { short: 'Sonar',       running: 'SonarCloud findings' },
+  confidence_score:            { short: 'Confidence',  running: 'Scoring confidence' },
+  extract_memory:              { short: 'Memory',      running: 'Extracting memory' },
+  handoff_to_reviewer:         { short: 'Handoff',     running: 'Handoff' },
+  rebase:                      { short: 'Rebase',      running: 'Rebasing' },
+  address_review:              { short: 'Address',     running: 'Addressing review' },
+  resolve_external_reviews:    { short: 'Resolve',     running: 'Resolving reviews' },
+  resolve_review_threads:      { short: 'Threads',     running: 'Resolving threads' },
+  refresh_pr_body:             { short: 'PR Body',     running: 'Refreshing PR body' },
+  handoff_to_user:             { short: 'Handoff',     running: 'Handoff' },
+  fetch_task:                  { short: 'Fetch',       running: 'Fetching task' },
+  research:                    { short: 'Research',    running: 'Researching' },
+  spec:                        { short: 'Spec',        running: 'Writing spec' },
+  ensure_worktree:             { short: 'Worktree',    running: 'Ensuring worktree' },
+  rearrange_commits:           { short: 'Rearrange' },
+  scan_project:                { short: 'Scan',        running: 'Scanning project' },
+  generate_tasks:              { short: 'Generate',    running: 'Generating tasks' },
+  validate_tasks:              { short: 'Validate',    running: 'Validating tasks' },
 };
+
+// A step's short label; a step not in STEP_LABELS shows its name.
+function stepShortLabel(step) {
+  return (Object.prototype.hasOwnProperty.call(STEP_LABELS, step) && STEP_LABELS[step].short) || step;
+}
+
+// A step's status badge label; a step with no running form shows its name with spaces and a capital first letter.
+function stepRunningLabel(step) {
+  if (Object.prototype.hasOwnProperty.call(STEP_LABELS, step) && STEP_LABELS[step].running) {
+    return STEP_LABELS[step].running;
+  }
+  var raw = step.replace(/_/g, ' ');
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
 
 var _WAITING_STEPS = {
   monitor_ci: 1,
@@ -121,8 +139,7 @@ function _computeBadgeLabel(status, currentStep, role, pipelineVariant, elapsedS
     if (!_isStepLessRunning(status, currentStep, role)) return 'Starting...';
     return formatRole(role, pipelineVariant);
   }
-  var rawLabel = currentStep.replace(/_/g, ' ');
-  var stepLabel = _STEP_LABELS[currentStep] || (rawLabel.charAt(0).toUpperCase() + rawLabel.slice(1));
+  var stepLabel = stepRunningLabel(currentStep);
   var prefix = _WAITING_STEPS[currentStep] ? 'Waiting: ' : 'Running: ';
   return prefix + stepLabel;
 }

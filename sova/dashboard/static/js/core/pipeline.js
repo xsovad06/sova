@@ -1,6 +1,6 @@
 /* The step pipeline bar.
 
-   Exports: renderStepPipeline, initInteractivePipeline, PIPELINE_STEPS, STEP_LABELS, STEP_STATUS_COLORS */
+   Exports: renderStepPipeline, initInteractivePipeline, PIPELINE_STEPS, STEP_STATUS_COLORS */
 
 var PIPELINE_STEPS = [
   'sync', 'assess', 'create_worktree', 'capture_baseline', 'develop', 'simplify',
@@ -8,16 +8,6 @@ var PIPELINE_STEPS = [
   'wait_for_external_reviews', 'address_external_findings',
   'monitor_ci', 'address_sonarcloud_findings', 'confidence_score', 'extract_memory', 'handoff_to_reviewer'
 ];
-
-var STEP_LABELS = {
-  sync: 'Sync', assess: 'Assess', create_worktree: 'Worktree',
-  capture_baseline: 'Baseline', develop: 'Develop', simplify: 'Simplify', self_review: 'Review',
-  commit: 'Commit', validate: 'Validate', push: 'Push', create_pr: 'PR',
-  wait_for_external_reviews: 'Ext Reviews', address_external_findings: 'Address Ext',
-  monitor_ci: 'CI', address_sonarcloud_findings: 'Sonar', confidence_score: 'Confidence', extract_memory: 'Memory', handoff_to_reviewer: 'Handoff',
-  rebase: 'Rebase', address_review: 'Address', resolve_external_reviews: 'Resolve', resolve_review_threads: 'Threads', refresh_pr_body: 'PR Body',
-  handoff_to_user: 'Handoff', fetch_task: 'Fetch', research: 'Research', spec: 'Spec'
-};
 
 var STEP_STATUS_COLORS = {
   done:        { bg: 'var(--ctp-green)',    text: 'text-accent-green' },
@@ -55,16 +45,12 @@ function renderStepPipeline(currentStep, role, compact, pipelineVariant, opts) {
   }
 
   var steps = PIPELINE_STEPS;
-  var labels = STEP_LABELS;
   if (pipelineVariant === 'address_review') {
     steps = ['ensure_worktree', 'rebase', 'address_review', 'rearrange_commits', 'validate', 'push', 'resolve_review_threads', 'refresh_pr_body', 'monitor_ci', 'address_sonarcloud_findings', 'resolve_external_reviews', 'extract_memory', 'handoff_to_reviewer'];
-    labels = {ensure_worktree: 'Worktree', rebase: 'Rebase', address_review: 'Address', rearrange_commits: 'Rearrange', validate: 'Validate', push: 'Push', resolve_review_threads: 'Threads', refresh_pr_body: 'PR Body', monitor_ci: 'CI', address_sonarcloud_findings: 'Sonar', resolve_external_reviews: 'Resolve', extract_memory: 'Memory', handoff_to_reviewer: 'Handoff'};
   } else if (pipelineVariant === 'researcher') {
     steps = ['fetch_task', 'research', 'spec', 'extract_memory'];
-    labels = {fetch_task: 'Fetch', research: 'Research', spec: 'Spec', extract_memory: 'Memory'};
   } else if (pipelineVariant === 'planner') {
     steps = ['scan_project', 'generate_tasks', 'validate_tasks', 'extract_memory'];
-    labels = {scan_project: 'Scan', generate_tasks: 'Generate', validate_tasks: 'Validate', extract_memory: 'Memory'};
   }
 
   // Build lookup from step execution data
@@ -79,7 +65,7 @@ function renderStepPipeline(currentStep, role, compact, pipelineVariant, opts) {
     if (i === 0) rounded = ' rounded-l';
     if (i === steps.length - 1) rounded = ' rounded-r';
 
-    var stepLabel = labels[step] || step;
+    var stepLabel = stepShortLabel(step);
     var exec = stepMap[step];
     var bg, cls = '', tooltip = stepLabel;
 
@@ -124,7 +110,7 @@ function renderStepPipeline(currentStep, role, compact, pipelineVariant, opts) {
 
   var stepLabelHtml = '';
   if (!compact && !interactive && idx >= 0) {
-    stepLabelHtml = '<div class="text-xs text-gray-400 mt-1">' + escapeHtml(labels[currentStep] || currentStep) + ' (' + (idx + 1) + '/' + steps.length + ')</div>';
+    stepLabelHtml = '<div class="text-xs text-gray-400 mt-1">' + escapeHtml(stepShortLabel(currentStep)) + ' (' + (idx + 1) + '/' + steps.length + ')</div>';
   } else if (!compact && !interactive) {
     stepLabelHtml = '<div class="text-xs text-gray-500 mt-1">Initializing...</div>';
   }
