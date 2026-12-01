@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
-from sova.adapters.base import TaskState
+from sova.adapters.base import IN_REVIEW_FROM, TaskState
 from sova.config.models import IntegrationConfig
 from sova.utils.gh import IssueLinks, parse_issue_links, resolve_gh_env
 from sova.utils.logging import get_logger
@@ -712,11 +712,6 @@ async def handle_merged_pr_issues(
     return outcome
 
 
-# States an opened PR moves forward to IN_REVIEW. HUMAN_ONLY and NEEDS_SPEC are a person's call and ON_QA and
-# DONE are past review; transition_state() replaces every state label, so moving those would erase that call.
-_IN_REVIEW_FROM = frozenset({TaskState.BACKLOG, TaskState.TRIAGED, TaskState.RESEARCHED, TaskState.IN_PROGRESS})
-
-
 @dataclass
 class OpenedPrIssues:
     """What :func:`mark_pr_issues_in_review` did to each issue an open PR body links."""
@@ -741,7 +736,7 @@ async def mark_pr_issues_in_review(
     """Move each issue an open PR closes or is part of to IN_REVIEW, as the pipeline's create_pr step does.
 
     An interactive ``/pr`` has no create_pr step, so without this the issue keeps reading as BACKLOG and a
-    developer run on it fails its state gate. Only an issue in ``_IN_REVIEW_FROM`` moves. Returns None when
+    developer run on it fails its state gate. Only an issue in ``IN_REVIEW_FROM`` moves. Returns None when
     the PR body cannot be read.
     """
     env = await resolve_gh_env(github_user)
@@ -754,7 +749,7 @@ async def mark_pr_issues_in_review(
             state = await adapter.get_state(issue)
             if state is TaskState.IN_REVIEW:
                 outcome.already.append(issue)
-            elif state in _IN_REVIEW_FROM:
+            elif state in IN_REVIEW_FROM:
                 await adapter.transition_state(issue, TaskState.IN_REVIEW)
                 outcome.moved.append(issue)
             else:

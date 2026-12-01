@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from sova.adapters.base import Task, TaskState
+from sova.adapters.base import IN_REVIEW_FROM, Task, TaskState
 from sova.core.context import ExecutionContext
 from sova.core.schema_validation import ValidationError, validate_step_output
 from sova.core.schemas import get_review_schema
@@ -96,6 +96,7 @@ from sova.roles._review_comments import (
 from sova.roles._review_format import _SEVERITY_HIGH
 from sova.roles.base import AgentRole, RoleResult, TaskAssessment
 from sova.utils.files import read_text_or_none
+from sova.utils.gh import parse_issue_links
 from sova.utils.logging import get_logger
 from sova.utils.shell import run as run_shell
 
@@ -358,17 +359,58 @@ class ReviewerRole(AgentRole):
         if ctx.has_issue:
             task = await ctx.adapter.get_task(ctx.issue_number)
             if not self.validate_preconditions(task, force=ctx.force):
-                return RoleResult(
-                    success=False,
-                    summary=f"Issue #{ctx.issue_number} not in valid state for review",
-                    error=f"Precondition failed: issue is in {task.state}, "
-                    f"expected one of {', '.join(self.allowed_input_states)}",
-                )
+                if not await self._advance_to_review(ctx, task):
+                    return RoleResult(
+                        success=False,
+                        summary=f"Issue #{ctx.issue_number} not in valid state for review",
+                        error=f"Precondition failed: issue is in {task.state}, "
+                        f"expected one of {', '.join(self.allowed_input_states)}",
+                    )
+                task.state = TaskState.IN_REVIEW
             return task
         if ctx.pr_number:
             return await self._task_from_pr(ctx)
         msg = "Issue-less review requires a PR number"
         return RoleResult(success=False, summary=msg, error=msg)
+
+    async def _advance_to_review(self, ctx: ExecutionContext, task: Task) -> bool:
+        """Move an issue that has an open PR but reads as not yet in review to IN_REVIEW.
+
+        A PR opened outside the pipeline (an interactive ``/pr``, a hand-opened PR) leaves its issue in
+        BACKLOG, TRIAGED, RESEARCHED or IN_PROGRESS, and a review of that PR is the next step, so the reviewer
+        moves the issue instead of failing its own state gate. Only a state in ``IN_REVIEW_FROM`` moves:
+        HUMAN_ONLY and NEEDS_SPEC are a person's call, ON_QA and DONE are past review. The PR must be open
+        and its body must close or be part of this issue (``parse_issue_links()``, as
+        ``mark_pr_issues_in_review()`` reads it), so a mistyped ``--pr`` cannot relabel an unrelated issue.
+        Any failed lookup leaves the gate to refuse the run. Returns True once the issue is IN_REVIEW.
+        """
+        if task.state not in IN_REVIEW_FROM:
+            return False
+        try:
+            error_msg, _ = await self._discover_pr(ctx)
+            if error_msg:
+                log.info("reviewer.pr_not_found", issue=ctx.issue_number, error=error_msg)
+                return False
+            _, body, pr_state = await get_pr_title_body_state(
+                ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user
+            )
+            if pr_state != "OPEN":
+                log.info("reviewer.pr_not_open", issue=ctx.issue_number, pr=ctx.pr_number, pr_state=pr_state)
+                return False
+            links = parse_issue_links(body or "")
+        except Exception:  # noqa: BLE001 (any gh or parse failure leaves the state gate to refuse)
+            log.warning("reviewer.pr_state_fetch_failed", issue=ctx.issue_number, pr=ctx.pr_number, exc_info=True)
+            return False
+        if ctx.issue_number not in (*links.closes, *links.part_of):
+            log.info("reviewer.pr_does_not_link_issue", issue=ctx.issue_number, pr=ctx.pr_number)
+            return False
+        try:
+            await ctx.adapter.transition_state(ctx.issue_number, TaskState.IN_REVIEW)
+        except Exception:  # noqa: BLE001 (any adapter failure leaves the state gate to refuse the run)
+            log.warning("reviewer.move_to_review_failed", issue=ctx.issue_number, pr=ctx.pr_number, exc_info=True)
+            return False
+        log.info("reviewer.moved_to_review", issue=ctx.issue_number, pr=ctx.pr_number, from_state=str(task.state))
+        return True
 
     async def _task_from_pr(self, ctx: ExecutionContext) -> Task | RoleResult:
         """Build the review task from the PR title and body when the run has no issue.
