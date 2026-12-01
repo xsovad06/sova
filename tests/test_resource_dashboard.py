@@ -20,6 +20,7 @@ from structlog.testing import capture_logs
 
 from sova.db.models import ResourceSampleRecord, ResourceSummaryRecord, TaskRun
 from sova.db.session import get_session
+from tests.core_js import core_js_bundle
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -1571,8 +1572,8 @@ class TestCpuRenderingInTheClient:
             if os.environ.get("CI"):
                 pytest.fail(f"node is required in CI: {name} is evaluated with node")
             pytest.skip("node is not installed")
-        # Pass the path, not the source: app.js is larger than Linux's 128 KiB per-argument limit (E2BIG).
-        app_js = str(TestCpuRenderingInTheClient._STATIC / "app.js")
+        # Pass the path, not the source: the core is larger than Linux's 128 KiB per-argument limit (E2BIG).
+        app_js = str(core_js_bundle())
         script = (
             "const src = require('fs').readFileSync(process.argv[1], 'utf8');\n"
             "const name = process.argv[3];\n"

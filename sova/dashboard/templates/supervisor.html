@@ -25,7 +25,7 @@
 </div>
 <p id="supervisor-off-note-phone" class="hidden md:hidden text-sm text-accent-yellow mb-4">The supervisor is off, so the switches below act only once it is on.</p>
 
-<!-- What the supervisor may do: its 13 switches, saved one by one (settingSwitch in app.js) -->
+<!-- What the supervisor may do: its 13 switches, saved one by one (settingSwitch in core/setting-controls.js) -->
 {# The groups come from settings_meta.SUPERVISOR_SWITCH_GROUPS, shared with the Settings Overview. #}
 {% set supervisor_switch_columns = [supervisor_switch_groups[:1], supervisor_switch_groups[1:]] %}
 <div id="supervisor-switches" class="bg-surface-card rounded-lg border border-gray-700/50 p-4 mb-4">
@@ -391,7 +391,7 @@ function _updateHideDoneBtn() {
   if (btn) btn.textContent = _hideDone ? 'Show Done' : 'Hide Done';
 }
 
-// Supervisor on/off and its switches (settingSwitch in app.js). Saving supervisor.enabled starts or stops the daemon
+// Supervisor on/off and its switches (settingSwitch in core/setting-controls.js). Saving supervisor.enabled starts or stops the daemon
 // itself (_reload_daemon_config), so the page only refreshes its status, then polls briefly until a started daemon
 // reports running.
 let _confirmPoll = null;

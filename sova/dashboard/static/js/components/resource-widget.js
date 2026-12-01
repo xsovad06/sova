@@ -21,7 +21,7 @@
     var widget = document.getElementById('resource-widget');
     if (!widget) return;
 
-    // Uses global initWidgetToggle(toggleId, panelId, storageKey) from app.js
+    // Uses global initWidgetToggle(toggleId, panelId, storageKey) from core/storage.js
     initWidgetToggle('resource-widget-toggle', 'resource-widget-panel', STORAGE_KEY);
 
     seedHistory().then(function () {
@@ -324,7 +324,7 @@
     content.innerHTML = html;
   }
 
-  // Uses global formatBytes(bytes, compact) from app.js
+  // Uses global formatBytes(bytes, compact) from core/format.js
   function fmtBytes(bytes) {
     return formatBytes(bytes, false);
   }

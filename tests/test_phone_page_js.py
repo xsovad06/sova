@@ -1,9 +1,9 @@
 """Behavior of the phone Home page's modules (static/js/pages/phone/, #1454, #1565), run under node.
 
-The tests run the shipped app.js and the shipped page modules against a small fake DOM and a routed fake fetch
-(tests/fixtures/phone_page_harness.mjs). A scenario drives the page the way a tap does: through the real click
-dispatcher (agents/actions.js), with the buttons found in the markup each section renders. Home reuses the Work
-page's header (work/header.js) and issue search (work/search.js), which run here too.
+The tests run the shipped core scripts (static/js/core/) and the shipped page modules against a small fake DOM and a
+routed fake fetch (tests/fixtures/phone_page_harness.mjs). A scenario drives the page the way a tap does: through
+the real click dispatcher (agents/actions.js), with the buttons found in the markup each section renders. Home
+reuses the Work page's header (work/header.js) and issue search (work/search.js), which run here too.
 """
 
 from __future__ import annotations
@@ -16,8 +16,9 @@ from pathlib import Path
 
 import pytest
 
+from tests.core_js import core_js_bundle
+
 _DASHBOARD = Path(__file__).parent.parent / "sova" / "dashboard"
-_APP_JS = _DASHBOARD / "static" / "app.js"
 _PAGES = _DASHBOARD / "static" / "js" / "pages"
 _HARNESS = Path(__file__).parent / "fixtures" / "phone_page_harness.mjs"
 
@@ -29,7 +30,7 @@ def _run(script: str, routes: dict, **extra: object) -> dict:
         pytest.skip("node is required to run the phone page modules")
     scenario = {"script": script, "routes": routes, **extra}
     proc = subprocess.run(
-        ["node", str(_HARNESS), str(_APP_JS), str(_PAGES), json.dumps(scenario)],
+        ["node", str(_HARNESS), str(core_js_bundle()), str(_PAGES), json.dumps(scenario)],
         capture_output=True,
         text=True,
         timeout=30,

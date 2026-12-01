@@ -1,7 +1,7 @@
-"""Behavior of app.js's shared socket hub, stale markers and step-less run badge (issue #1459).
+"""Behavior of the shared socket hub (core/socket.js), stale markers and step-less run badge (issue #1459).
 
-Runs the real `static/app.js` under node in a `vm` sandbox with a fake WebSocket, a manual clock and a stubbed DOM,
-so the shipped functions are exercised rather than a copy of their logic.
+Runs the real core scripts (`static/js/core/`) under node in a `vm` sandbox with a fake WebSocket, a manual clock
+and a stubbed DOM, so the shipped functions are exercised rather than a copy of their logic.
 """
 
 from __future__ import annotations
@@ -9,13 +9,12 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-from pathlib import Path
 
 import pytest
 
-APP_JS = Path(__file__).parent.parent / "sova" / "dashboard" / "static" / "app.js"
+from tests.core_js import core_js_bundle
 
-pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is required to run app.js")
+pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is required to run the core scripts")
 
 _HARNESS = r"""
 const fs = require('fs');
@@ -86,7 +85,7 @@ function element(id) {
   }
   return elements[id];
 }
-// The sidebar elements are exposed only after load, so app.js does not start its sidebar subscription.
+// The sidebar elements are exposed only after load, so the core does not start its sidebar subscription.
 const sidebarIds = new Set([
   'activity-dot', 'checkpoint-banner', 'handoff-unknown-banner', 'handoff-unreadable-banner',
   'topbar-activity-dot', 'needs-you-chip', 'needs-you-count',
@@ -99,7 +98,7 @@ const doc = new Proxy(docBase, {
     if (p === 'hidden') return tab.hidden;
     if (p === 'addEventListener') return (type, fn) => listeners.push([type, fn]);
     if (p === 'getElementById') {
-      // No activity dot: app.js must not start the sidebar subscription on load.
+      // No activity dot: the core must not start the sidebar subscription on load.
       return (id) => {
         if (id.endsWith('-stale')) return element(id);
         if (sidebarIds.has(id)) return exposeSidebar ? element(id) : null;
@@ -135,7 +134,7 @@ ctx.document = doc;
 ctx.window = ctx;
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(appJsPath, 'utf8'), ctx);
-// Drop any timer app.js itself started at load, so a scenario counts only its own.
+// Drop any timer the core itself started at load, so a scenario counts only its own.
 clock.timers.clear();
 
 function recorder() {
@@ -474,7 +473,7 @@ Promise.resolve(scenarios[scenarioName]()).then((out) => process.stdout.write(JS
 
 def _run(name: str) -> dict:
     result = subprocess.run(
-        ["node", "-e", _HARNESS, str(APP_JS), name],
+        ["node", "-e", _HARNESS, str(core_js_bundle()), name],
         capture_output=True,
         text=True,
         timeout=30,

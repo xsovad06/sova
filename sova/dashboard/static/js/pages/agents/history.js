@@ -13,7 +13,7 @@ var _RANGES = ['today', '7d', '30d', 'all', 'custom'];
 var _DEFAULT_RANGE = '7d';
 
 var _VIEWS = ['issue', 'runs'];
-// The chosen view is remembered per browser (app.js's storage helpers survive disabled storage).
+// The chosen view is remembered per browser (core/storage.js's storage helpers survive disabled storage).
 var _VIEW_KEY = 'sova.history.view';
 var _state = {
   tab: 'history', view: 'issue', range: _DEFAULT_RANGE, from: '', to: '', action: '', status: '', number: '', page: 0,

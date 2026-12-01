@@ -1,11 +1,10 @@
-"""The Work page (#1470) and the action state behind its buttons (#1146).
-
-Covers the page route and the /agents redirect, the board columns coming from GET /api/work/board with no
-state-to-column table in the page, the fields the cards and drawer read, the board refreshing only from the
-shared socket, Start falling back to the queue when no slot is free, the server's list of running actions
-(rebase in the background, the Stop answer for a run the dashboard did not start), and the app.js helper
-that shows an action's running state and result on its card. The page modules run under node against stubs:
-there is no browser in the test suite, so the look of the page was checked by hand against the mockup.
+"""The Work page (#1470) and the action state behind its buttons (#1146). Covers the page route and the /agents
+redirect, the board columns coming from GET /api/work/board with no state-to-column table in the page, the fields
+the cards and drawer read, the board refreshing only from the shared socket, Start falling back to the queue when no
+slot is free, the server's list of running actions (rebase in the background, the Stop answer for a run the
+dashboard did not start), and the core helper (core/action-state.js) that shows an action's running state and result
+on its card. The page modules run under node against stubs: there is no browser in the test suite, so the look of
+the page was checked by hand against the mockup.
 """
 
 from __future__ import annotations
@@ -30,6 +29,7 @@ from sova.dashboard.services import action_registry, work_board_service
 from sova.dashboard.services.work_state import WorkItemState, WorkStage, stage_color, stage_label
 from sova.supervisor.dependency_graph import DependencyGraph
 from tests.conftest import DASHBOARD_DIR, csrf_request_headers
+from tests.core_js import NODE_CORE_JS_READER
 
 _STATIC = DASHBOARD_DIR / "static"
 _WORK_JS = _STATIC / "js" / "pages" / "work"
@@ -118,7 +118,7 @@ class TestPage:
         agents_dir = _STATIC / "js" / "pages" / "agents"
         assert not (agents_dir / "work-items.js").exists()
         assert not (agents_dir / "kanban.js").exists()
-        sources = [*_TEMPLATES.glob("*.html"), *(_STATIC / "js").rglob("*.js"), _STATIC / "app.js"]
+        sources = [*_TEMPLATES.glob("*.html"), *(_STATIC / "js").rglob("*.js")]
         for path in sources:
             text = path.read_text(encoding="utf-8")
             assert "work-items.js" not in text, path.name
@@ -507,7 +507,8 @@ class TestNoPolling:
 
 # Node harness ------------------------------------------------------------------
 
-_HARNESS = r"""
+_HARNESS = (
+    r"""
 import { pathToFileURL } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -557,7 +558,7 @@ globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
 globalThis.sessionStorage = globalThis.localStorage;
 globalThis.addEventListener = () => {};
 
-const appSrc = fs.readFileSync(path.join(staticDir, 'app.js'), 'utf8');
+const appSrc = readCoreJs(fs, path, staticDir);
 const names = [...appSrc.matchAll(/^(?:async )?function (\w+)|^(?:var|let|const) (\w+)/gm)].map(m => m[1] || m[2]);
 for (const n of names) if (!(n in globalThis)) globalThis[n] = () => '';
 function real(name, prefix = 'function ') {
@@ -1453,12 +1454,12 @@ if (scenario === 'start-no-slot') {
   // Every other element (icons, header tiles) is absent, which the modules handle.
   const shown = ['work-board', 'work-board-error', 'work-board-status', 'work-board-stale'];
   document.getElementById = (id) => shown.includes(id) ? el(id) : null;
-  // The real age marker from app.js (section 6b), so what the user reads is what is asserted. Its 5 s refresh
+  // The real age marker from core/socket.js, so what the user reads is what is asserted. Its 5 s refresh
   // tick is not needed here, and a real interval would keep Node alive.
   real('formatElapsed');
   globalThis.setInterval = () => 0;
   const markStart = appSrc.indexOf('var _refreshMarks = {};');
-  const markEnd = appSrc.indexOf('/* ====', markStart);
+  const markEnd = appSrc.indexOf('\n}\n', appSrc.indexOf('function _renderRefreshMark(', markStart)) + 2;
   new Function(appSrc.slice(markStart, markEnd) + '; globalThis.markRefresh = markRefresh;')();
   let graph = null;
   const good = {
@@ -1577,14 +1578,13 @@ if (scenario === 'start-no-slot') {
   out.missingMarkerHost = host.innerHTML;
   out.delays = [...new Set(delays.filter((ms) => ms !== 0))].sort((a, b) => a - b);  // 0 is this harness's own tick()
 } else if (scenario === 'action-state') {
-  // The real #1146 helper from app.js, section 6c.
-  const start = appSrc.indexOf('var ACTION_SUCCESS_SHOW_MS');
-  const end = appSrc.indexOf('/* ============================================================\n   7. SIDEBAR');
+  // The real #1146 helper, core/action-state.js.
+  const actionState = fs.readFileSync(path.join(staticDir, 'js', 'core', 'action-state.js'), 'utf8');
   const exportsList = [
     'runTrackedAction', 'actionStateFor', 'actionIsRunning', 'actionStatusHtml', 'setServerActions', 'actionKey',
     'dismissActionState',
   ];
-  new Function(appSrc.slice(start, end) + exportsList.map(n => 'globalThis.' + n + ' = ' + n + ';').join(''))();
+  new Function(actionState + exportsList.map(n => 'globalThis.' + n + ' = ' + n + ';').join(''))();
   let release;
   const pending = runTrackedAction('issue:5', 'Rebasing', () => new Promise((resolve) => { release = resolve; }));
   out.runningState = actionStateFor('issue:5').status;
@@ -1793,6 +1793,8 @@ if (scenario === 'start-no-slot') {
 }
 process.stdout.write(JSON.stringify(out));
 """
+    + NODE_CORE_JS_READER
+)
 
 
 def _run_node(tmp_path: Path, scenario: str, env: dict[str, str] | None = None) -> dict:
@@ -2229,7 +2231,9 @@ class TestBoardRefreshUnderNode:
         assert out["staleError"] == "boom. Showing the last board loaded."
 
     def test_a_failed_refresh_shows_the_age_of_the_board_and_only_then(self, tmp_path: Path) -> None:
-        """Criterion 13 of #1459: the real marker from app.js shows the age after a failure, never on a fresh board."""
+        """Criterion 13 of #1459: the real marker (core/socket.js) shows the age after a failure, never on a fresh
+        board.
+        """
         out = _run_node(tmp_path, "board-refresh")
 
         assert out["staleMarkerHiddenAfterLoad"] is True, "a freshly rendered board shows no age marker"

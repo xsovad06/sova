@@ -93,7 +93,7 @@ _STATE_LABELS: dict[WorkItemState, str] = {
 }
 
 # Color tokens, not CSS: the client resolves a token to Tailwind badge classes
-# (app.js stateBadgeClasses) or to a hex for canvas/SVG use (stateHex via SOVA_COLORS),
+# (core/colors.js stateBadgeClasses) or to a hex for canvas/SVG use (stateHex via SOVA_COLORS),
 # so the state-to-color decision is made once, here, and the palette stays in the theme.
 _STATE_COLORS: dict[WorkItemState, str] = {
     WorkItemState.BACKLOG: "gray",

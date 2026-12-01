@@ -63,7 +63,7 @@
   </div>
 </div>
 
-<!-- Propose Issue Modal: opened and closed through sovaModalOpen() (app.js) -->
+<!-- Propose Issue Modal: opened and closed through sovaModalOpen() (core/modal.js) -->
 <div id="propose-modal" class="sova-modal-backdrop" hidden>
   <div class="sova-modal-dialog sova-modal-dialog-lg">
     <div class="sova-modal-header">
@@ -375,7 +375,7 @@ async function submitProposal() {
   }
 }
 
-// The shared modal (app.js) owns Escape, the backdrop, the Tab trap and focus return; every close resets the
+// The shared modal (core/modal.js) owns Escape, the backdrop, the Tab trap and focus return; every close resets the
 // submit button.
 function closeProposalModal() {
   sovaModalClose(document.getElementById('propose-modal'), 'cancel');

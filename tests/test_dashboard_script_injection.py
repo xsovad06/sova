@@ -28,9 +28,10 @@ from urllib.parse import quote
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from tests.core_js import core_js
+
 _DASHBOARD = Path(__file__).resolve().parents[1] / "sova" / "dashboard"
 _HEAD = _DASHBOARD / "templates" / "_head.html"
-_APP_JS = _DASHBOARD / "static" / "app.js"
 _SPEC = _DASHBOARD / "templates" / "spec.html"
 
 _PAYLOAD = "<img src=x onerror=alert(1)>"
@@ -80,8 +81,8 @@ def _head_script() -> str:
 
 
 def _escape_html_source() -> str:
-    """escapeHtml() from app.js: _head.html's renderers call it, and base.html loads app.js after the head."""
-    source = _APP_JS.read_text(encoding="utf-8")
+    """escapeHtml() from core/format.js: _head.html's renderers call it, and base.html loads the core after the head."""
+    source = core_js("format.js")
     start = source.index("function escapeHtml(")
     return source[start : source.index("\n}\n", start) + 2]
 
@@ -393,7 +394,8 @@ class TestScriptBlockJinjaLiterals:
 # ---------------------------------------------------------------------------
 
 _INNERHTML_ASSIGN_RE = re.compile(r"\.innerHTML\s*\+?=")
-# The component builders (app.js) escape every text argument themselves, so a call to one is as safe as esc().
+# The component builders (core/components.js) escape every text argument themselves, so a call to one is as safe as
+# esc().
 # sovaBtn() is handled apart: it escapes its label but inserts `opts.iconHtml` as markup (_sova_btn_icon_values).
 _ESCAPE_CALL_RE = re.compile(r"^(?:esc|escapeHtml|escapeJsStr|emptyStateHtml|badgeHtml|statCardHtml)\(")
 _SOVA_BTN_CALL = "sovaBtn("

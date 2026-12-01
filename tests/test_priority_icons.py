@@ -11,6 +11,7 @@ from httpx import ASGITransport, AsyncClient
 from sova.adapters.priority import Priority
 from sova.dashboard.app import priorities_json, priority_icon
 from tests.conftest import agents_page_source
+from tests.core_js import core_js
 
 # Derived from the registry, so a new Priority level fails these tests until its icon ships.
 _ICON_NAMES = [p.icon for p in Priority]
@@ -120,7 +121,7 @@ class TestPriorityIconGlobal:
 
     @pytest.mark.parametrize("template", ["supervisor.html", "agents.html", "queue.html"])
     def test_template_uses_shared_priorityIconUrl(self, template: str) -> None:
-        """Verify templates call priorityIconUrl (defined in app.js) without redefining it."""
+        """Verify templates call priorityIconUrl (defined in core/priority.js) without redefining it."""
         content = _template_source(template)
         assert "priorityIconUrl(" in content
 
@@ -134,10 +135,9 @@ class TestPriorityIconGlobal:
         assert "priorityDisplayName(" in content
         assert "function priorityIconUrl" not in content
 
-    def test_shared_helper_in_app_js(self) -> None:
-        """priorityIconUrl is defined in app.js and sourced from window.SOVA_PRIORITIES."""
-        app_js = Path(__file__).parent.parent / "sova" / "dashboard" / "static" / "app.js"
-        content = app_js.read_text()
+    def test_shared_helper_in_the_core(self) -> None:
+        """priorityIconUrl is defined in core/priority.js and sourced from window.SOVA_PRIORITIES."""
+        content = core_js("priority.js")
         assert "function priorityIconUrl(" in content
         assert "SOVA_PRIORITIES" in content
 

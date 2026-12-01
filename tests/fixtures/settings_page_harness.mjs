@@ -1,10 +1,11 @@
-// Node harness for tests/test_settings_page_js.py: loads the shipped app.js and the Settings page modules
-// against a small fake DOM and runs one scenario script. Arguments: app.js, rows.js, state.js, scenario JSON.
+// Node harness for tests/test_settings_page_js.py: loads the shipped core scripts and the Settings page modules
+// against a small fake DOM and runs one scenario script. Arguments: the core bundle (tests/core_js.py
+// core_js_bundle(), static/js/core/ concatenated in load order), rows.js, state.js, scenario JSON.
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { pathToFileURL } from 'node:url';
 
-const [appJsPath, rowsPath, statePath, scenarioJson] = process.argv.slice(2);
+const [coreJsPath, rowsPath, statePath, scenarioJson] = process.argv.slice(2);
 const scenario = JSON.parse(scenarioJson);
 
 function absorb() {
@@ -105,7 +106,7 @@ globalThis.fetch = (input, init) => {
     const queue = scenario.models || [];
     return reply(queue.length > 1 ? queue.shift() : (queue[0] || { status: 500, body: '{}' }));
   }
-  return new Promise(() => {});  // anything else (app.js polling, a widget) never answers
+  return new Promise(() => {});  // anything else (the core's polling, a widget) never answers
 };
 globalThis.document = new Proxy(absorb(), {
   get(t, p) {
@@ -123,7 +124,7 @@ Object.assign(globalThis, {
 });
 globalThis.setTimeout = () => 0;
 globalThis.setInterval = () => 0;
-vm.runInThisContext(fs.readFileSync(appJsPath, 'utf8'));
+vm.runInThisContext(fs.readFileSync(coreJsPath, 'utf8'));
 const toasts = [];
 globalThis.showToast = (message, type) => { toasts.push({ message, type }); return { isConnected: true }; };
 
@@ -142,7 +143,7 @@ function snap(e) {
   return { renders: e.renders, parts: Object.fromEntries(Object.entries(e.parts).map(([k, p]) => [k, { html: p.innerHTML, text: p.textContent, cls: p.className, hidden: p.hidden, renders: p.renders }])) };
 }
 
-// app.js's own startup polls are not the page's doing.
+// The core's own startup polls are not the page's doing.
 await settle();
 fetches.length = 0;
 const fn = new Function('rows', 'state', 'el', 'fire', 'settle', 'snap', 'FakeEl', 'return (async () => {' + scenario.script + '})();');

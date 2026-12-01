@@ -25,15 +25,18 @@ from sova.dashboard.services import pr_service, work_state
 from sova.dashboard.services.work_state import WorkItemState, state_color, state_label
 from sova.supervisor.dependency_graph import DependencyGraph
 from tests.conftest import AGENTS_PAGE_JS_DIR, DASHBOARD_DIR, WORK_PAGE_JS_DIR
+from tests.core_js import NODE_CORE_JS_READER, core_js_source, is_core_js
 
 _STATIC = DASHBOARD_DIR / "static"
 _TEMPLATES = DASHBOARD_DIR / "templates"
-_APP_JS = (_STATIC / "app.js").read_text(encoding="utf-8")
+_CORE_JS = core_js_source()
+_CORE_INCLUDE = '{% include "_core_scripts.html" %}'
 
-# The shared output helpers end at this comment in app.js, so code added after them never leaks into the sources below.
+# The shared output helpers end at this comment in core/output.js, so code added after them never leaks into the
+# sources below.
 _OUTPUT_HELPERS_END = "// end of the agent output helpers"
-# The shared output stream helper's source (app.js), from the function itself to the end marker.
-_OUTPUT_STREAM_JS = _APP_JS[_APP_JS.index("function sovaOutputStream(") : _APP_JS.index(_OUTPUT_HELPERS_END)]
+# The shared output stream helper's source (core/output.js), from the function itself to the end marker.
+_OUTPUT_STREAM_JS = _CORE_JS[_CORE_JS.index("function sovaOutputStream(") : _CORE_JS.index(_OUTPUT_HELPERS_END)]
 
 
 def _js_function(source: str, header: str) -> str:
@@ -43,7 +46,7 @@ def _js_function(source: str, header: str) -> str:
     return source[start : source.index("\n" + " " * indent + "}\n", start) + 2 + indent]
 
 
-_APP_JS_HELPER_CALL = re.compile(r"\b(?:escapeHtml|timeAgo|esc|statusBadge|setText|renderSectionError)\(")
+_CORE_HELPER_CALL = re.compile(r"\b(?:escapeHtml|timeAgo|esc|statusBadge|setText|renderSectionError)\(")
 _PAGES_JS = _STATIC / "js" / "pages"
 _WORK_TEMPLATE = _TEMPLATES / "work.html"
 # The Work page's modules after actions.js, in the template's init order: (label in its init list, path under
@@ -161,7 +164,8 @@ class TestDashboardScriptsParse:
 # Imports every page module, runs each init() against a stub DOM, then drives the delegated
 # click dispatcher. Catches what the syntax check cannot: a circular import read before it is
 # initialised, an init() that dereferences something missing, a handler name that never registered.
-_SMOKE_HARNESS = r"""
+_SMOKE_HARNESS = (
+    r"""
 import { pathToFileURL } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -211,8 +215,8 @@ globalThis.document = {
   },
 };
 
-// app.js globals: parse its top-level names with the real escapeHtml, everything else a no-op.
-const appSrc = fs.readFileSync(path.join(staticDir, 'app.js'), 'utf8');
+// Core globals: parse their top-level names with the real escapeHtml, everything else a no-op.
+const appSrc = readCoreJs(fs, path, staticDir);
 const names = [...appSrc.matchAll(/^(?:async )?function (\w+)|^(?:var|let|const) (\w+)/gm)].map(m => m[1] || m[2]);
 for (const n of names) if (!(n in globalThis)) globalThis[n] = () => '';
 const start = appSrc.indexOf('function escapeHtml(');
@@ -265,6 +269,8 @@ try {
 if (errors.length !== 1) failures.push(`expected one console.error for bad data-args, got ${errors.length}`);
 process.stdout.write(JSON.stringify({ failures, polls: globalThis.__polls, bodyClick: clickListeners.length }));
 """
+    + NODE_CORE_JS_READER
+)
 
 
 class TestAgentsModulesRunUnderNode:
@@ -291,7 +297,8 @@ class TestAgentsModulesRunUnderNode:
 
 # Drives the log viewer through hide, show and reconnect with a fake EventSource, to prove that a line
 # the agent writes while the backfill is in flight is shown exactly once and in order.
-_LOG_HARNESS_PRELUDE = r"""
+_LOG_HARNESS_PRELUDE = (
+    r"""
 import { pathToFileURL } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -375,7 +382,7 @@ globalThis.sessionStorage = globalThis.localStorage;
 globalThis.addEventListener = () => {};
 globalThis.fetch = () => Promise.reject(new Error('offline'));
 
-const appSrc = fs.readFileSync(path.join(staticDir, 'app.js'), 'utf8');
+const appSrc = readCoreJs(fs, path, staticDir);
 const names = [...appSrc.matchAll(/^(?:async )?function (\w+)|^(?:var|let|const) (\w+)/gm)].map(m => m[1] || m[2]);
 for (const n of names) if (!(n in globalThis)) globalThis[n] = () => '';
 const start = appSrc.indexOf('function escapeHtml(');
@@ -391,7 +398,7 @@ globalThis._STATUS_TERMINAL = new Function('return ' + /^var _STATUS_TERMINAL = 
 // A renamed marker must fail loudly here, not slice the wrong range and surface as a confusing ReferenceError.
 const mustFind = (marker, from = 0) => {
   const i = appSrc.indexOf(marker, from);
-  if (i < 0) throw new Error('app.js marker not found: ' + marker);
+  if (i < 0) throw new Error('core marker not found: ' + marker);
   return i;
 };
 const finishedStart = mustFind('function sovaOutputFinished(');
@@ -429,6 +436,8 @@ async function openRunLive() {
 }
 const out = {};
 """
+    + NODE_CORE_JS_READER
+)
 
 _LOG_RESUME_SCENARIO = r"""
 let release;
@@ -2223,7 +2232,7 @@ class TestPollingUsesVisibilityAwarePoll:
     ) -> None:
         """A line written between the subscription and the snapshot is in both; only that one is dropped."""
         _require_node("node is required to run the log overlap helper")
-        fn = _js_function(_APP_JS, "function _outputOverlap(snapshot, held, connectedSeq, snapshotSeq)")
+        fn = _js_function(_CORE_JS, "function _outputOverlap(snapshot, held, connectedSeq, snapshotSeq)")
         args = ", ".join(
             json.dumps(v)
             for v in (snapshot, [{"text": text, "time": None} for text in held], connected_seq, snapshot_seq)
@@ -2279,18 +2288,18 @@ class TestStateDisplayHasOneSource:
 
     @staticmethod
     def _canvas_hex(tokens: list[str]) -> list[str]:
-        """stateHex() for each token, with SOVA_COLORS built by app.js's own initColors() from style.css values."""
+        """stateHex() for each token, with SOVA_COLORS built by the core's own initColors() from style.css values."""
         _require_node("node is required to run stateHex")
         css = (_STATIC / "style.css").read_text(encoding="utf-8")
         variables = dict(re.findall(r"(--ctp-[\w-]+):\s*(#[0-9a-fA-F]{6})", css))
-        init = _APP_JS[
-            _APP_JS.index("function initColors(") : _APP_JS.index("\n}\n", _APP_JS.index("function initColors("))
+        init = _CORE_JS[
+            _CORE_JS.index("function initColors(") : _CORE_JS.index("\n}\n", _CORE_JS.index("function initColors("))
         ]
-        hex_keys = _APP_JS[
-            _APP_JS.index("var _STATE_HEX_KEYS") : _APP_JS.index("\n}\n", _APP_JS.index("function stateHex("))
+        hex_keys = _CORE_JS[
+            _CORE_JS.index("var _STATE_HEX_KEYS") : _CORE_JS.index("\n}\n", _CORE_JS.index("function stateHex("))
         ]
-        colors = _APP_JS[
-            _APP_JS.index("var _SOVA_COLOR_FALLBACK") : _APP_JS.index("\n}\n", _APP_JS.index("function sovaColor("))
+        colors = _CORE_JS[
+            _CORE_JS.index("var _SOVA_COLOR_FALLBACK") : _CORE_JS.index("\n}\n", _CORE_JS.index("function sovaColor("))
         ]
         script = (
             f"globalThis.window = globalThis; const vars = {json.dumps(variables)};"
@@ -2398,7 +2407,7 @@ class TestStateDisplayHasOneSource:
         assert not [entry for entry in logs if entry["event"] == "work_state.unregistered_state"]
 
     def test_every_emitted_token_is_a_client_badge_class(self) -> None:
-        match = re.search(r"var STATE_BADGE_CLASSES = \{(.*?)\n\};", _APP_JS, re.DOTALL)
+        match = re.search(r"var STATE_BADGE_CLASSES = \{(.*?)\n\};", _CORE_JS, re.DOTALL)
         assert match
         client_tokens = set(re.findall(r"^\s*'([\w-]+)':", match.group(1), re.MULTILINE))
         emitted = set(work_state._STATE_COLORS.values())
@@ -2408,10 +2417,10 @@ class TestStateDisplayHasOneSource:
         assert emitted <= client_tokens, sorted(emitted - client_tokens)
 
     def test_every_token_resolves_to_a_hex_key(self) -> None:
-        match = re.search(r"var _STATE_HEX_KEYS = \{(.*?)\n\};", _APP_JS, re.DOTALL)
+        match = re.search(r"var _STATE_HEX_KEYS = \{(.*?)\n\};", _CORE_JS, re.DOTALL)
         assert match
         hex_tokens = set(re.findall(r"'([\w-]+)':", match.group(1)))
-        badge = re.search(r"var STATE_BADGE_CLASSES = \{(.*?)\n\};", _APP_JS, re.DOTALL)
+        badge = re.search(r"var STATE_BADGE_CLASSES = \{(.*?)\n\};", _CORE_JS, re.DOTALL)
         assert badge
         assert set(re.findall(r"^\s*'([\w-]+)':", badge.group(1), re.MULTILINE)) <= hex_tokens
 
@@ -2420,7 +2429,7 @@ class TestStateDisplayHasOneSource:
 
     def test_client_keeps_no_state_color_tables(self) -> None:
         for name in ("PR_STATE_COLORS", "ISSUE_STATE_COLORS", "prStateBadgeColor", "issueStateColor"):
-            assert name not in _APP_JS
+            assert name not in _CORE_JS
         supervisor = (_TEMPLATES / "supervisor.html").read_text(encoding="utf-8")
         assert "function stateColor(" not in supervisor
         assert "function prStateColor(" not in supervisor
@@ -2547,18 +2556,18 @@ class TestSharedHelpersHaveOneDefinition:
             *_COMPONENT_HELPERS,
         ],
     )
-    def test_defined_once_in_app_js_and_nowhere_else(self, name: str) -> None:
-        assert len(re.findall(rf"^function {name}\(", _APP_JS, re.MULTILINE)) == 1
+    def test_defined_once_in_the_core_and_nowhere_else(self, name: str) -> None:
+        assert len(re.findall(rf"^function {name}\(", _CORE_JS, re.MULTILINE)) == 1
         for path in [*_TEMPLATES.glob("*.html"), *_STATIC.glob("*.js"), *(_STATIC / "js").rglob("*.js")]:
-            if path.name == "app.js":
+            if is_core_js(path):
                 continue
             source = path.read_text(encoding="utf-8")
             assert not re.search(rf"function {name}\(", source), f"{path.name} redefines {name}"
 
-    def test_esc_alias_is_declared_once_in_app_js(self) -> None:
-        assert len(re.findall(r"^var esc = escapeHtml;$", _APP_JS, re.MULTILINE)) == 1
+    def test_esc_alias_is_declared_once_in_the_core(self) -> None:
+        assert len(re.findall(r"^var esc = escapeHtml;$", _CORE_JS, re.MULTILINE)) == 1
         for path in [*_TEMPLATES.glob("*.html"), *_STATIC.glob("*.js"), *(_STATIC / "js").rglob("*.js")]:
-            if path.name == "app.js":
+            if is_core_js(path):
                 continue
             source = path.read_text(encoding="utf-8")
             assert not re.search(r"\b(?:const|let|var)\s+esc\b", source), f"{path.name} redeclares esc"
@@ -2577,21 +2586,21 @@ class TestSharedHelpersHaveOneDefinition:
             *_COMPONENT_HELPERS,
         ],
     )
-    def test_no_script_redeclares_an_app_js_global_lexically(self, name: str) -> None:
-        """app.js is a classic script, so its top-level names are globals. A `const`/`let`/`class` of the same
+    def test_no_script_redeclares_a_core_global_lexically(self, name: str) -> None:
+        """The core files are classic scripts, so their top-level names are globals. A `const`/`let`/`class` of the same
         name in another classic script or inline template script is a redeclaration SyntaxError that stops that
         whole script, and `node --check` looks at one file at a time so it never sees the clash."""
         pattern = re.compile(rf"(?:^|[;{{}}\s])(?:const|let|class)\s+{name}\b")
         for path in [*_TEMPLATES.glob("*.html"), *_STATIC.glob("*.js"), *(_STATIC / "js").rglob("*.js")]:
-            if path.name == "app.js":
+            if is_core_js(path):
                 continue
             assert not pattern.search(path.read_text(encoding="utf-8")), f"{path.name} redeclares {name}"
 
     def test_time_ago_reads_a_future_timestamp_as_just_now(self) -> None:
         """Clock skew between server and browser: queue.html's former private copy showed nothing here."""
         _require_node("node is required to run the dashboard helper")
-        start = _APP_JS.index("function timeAgo(")
-        fn = _APP_JS[start : _APP_JS.index("\n}\n", start) + 2]
+        start = _CORE_JS.index("function timeAgo(")
+        fn = _CORE_JS[start : _CORE_JS.index("\n}\n", start) + 2]
         script = (
             fn + "\nconst future = new Date(Date.now() + 60000).toISOString();"
             "\nconsole.log(JSON.stringify([timeAgo(future), timeAgo(future, '-'), timeAgo(null, '-'), timeAgo('x')]));"
@@ -2602,14 +2611,14 @@ class TestSharedHelpersHaveOneDefinition:
 
     def test_status_badge_returns_escaped_html_with_a_neutral_fallback(self) -> None:
         _require_node("node is required to run the dashboard helper")
-        start = _APP_JS.index("var STATUS_BADGE_CLASSES")
-        end = _APP_JS.index("function setText(")
+        start = _CORE_JS.index("var STATUS_BADGE_CLASSES")
+        end = _CORE_JS.index("\n}\n", _CORE_JS.index("function statusBadge(", start)) + 3
         script = (
-            _APP_JS[
-                _APP_JS.index("function escapeHtml(") : _APP_JS.index("\n}\n", _APP_JS.index("function escapeHtml("))
+            _CORE_JS[
+                _CORE_JS.index("function escapeHtml(") : _CORE_JS.index("\n}\n", _CORE_JS.index("function escapeHtml("))
                 + 2
             ]
-            + _APP_JS[start:end]
+            + _CORE_JS[start:end]
             + "\nconsole.log(JSON.stringify([statusBadge('done'), statusBadge('<b>'), statusBadge('x', {x: 'c1'}),"
             " statusBadge('constructor')]));"
         )
@@ -2629,17 +2638,17 @@ class TestSharedHelpersHaveOneDefinition:
     def test_head_partial_no_longer_defines_escape_html(self) -> None:
         assert "function escapeHtml" not in (_TEMPLATES / "_head.html").read_text(encoding="utf-8")
 
-    def test_every_page_with_the_head_partial_loads_app_js(self) -> None:
+    def test_every_page_with_the_head_partial_loads_the_core(self) -> None:
         for path in _TEMPLATES.glob("*.html"):
             source = path.read_text(encoding="utf-8")
             if '{% include "_head.html" %}' in source:
-                assert "/static/app.js" in source, path.name
+                assert _CORE_INCLUDE in source, path.name
 
     @pytest.mark.parametrize(
         "path", sorted(p for p in _TEMPLATES.glob("*.html") if not p.name.startswith("_")), ids=lambda p: p.name
     )
-    def test_no_inline_script_uses_an_app_js_helper_before_app_js_runs(self, path: Path) -> None:
-        """escapeHtml and friends live in app.js, which loads last: an inline script ahead of it would
+    def test_no_inline_script_uses_a_core_helper_before_the_core_runs(self, path: Path) -> None:
+        """escapeHtml and friends live in the core scripts, which load last: an inline script ahead of them would
         call an undefined function (a page extending base.html is safe only inside its scripts block).
         Partials are skipped: `_head.html` only references escapeHtml inside a function body that runs
         after every script has loaded."""
@@ -2648,17 +2657,15 @@ class TestSharedHelpersHaveOneDefinition:
             marker = source.find("{% block scripts %}")
             early = source if marker == -1 else source[:marker]
         else:
-            app = source.find("/static/app.js")
+            app = source.find(_CORE_INCLUDE)
             early = source if app == -1 else source[:app]
         for script in re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", early, re.DOTALL):
-            assert not _APP_JS_HELPER_CALL.search(script), (
-                f"{path.name}: inline script calls an app.js helper too early"
-            )
+            assert not _CORE_HELPER_CALL.search(script), f"{path.name}: inline script calls a core helper too early"
 
     def test_escape_html_escapes_quotes_and_tolerates_non_strings(self) -> None:
         _require_node("node is required to run the dashboard helper")
-        start = _APP_JS.index("function escapeHtml(")
-        fn = _APP_JS[start : _APP_JS.index("\n}\n", start) + 2]
+        start = _CORE_JS.index("function escapeHtml(")
+        fn = _CORE_JS[start : _CORE_JS.index("\n}\n", start) + 2]
         script = fn + '\nconsole.log(JSON.stringify([escapeHtml(`<a href="x">\'`), escapeHtml(0), escapeHtml(null)]));'
         proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
         assert proc.returncode == 0, proc.stderr
@@ -2720,12 +2727,12 @@ class TestSupervisorGraphLegend:
         badges_start = src.index("const DRAWER_MODE_BADGES")
         badges = src[badges_start : src.index("};\n", badges_start) + 3]
         esc = "const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n"
-        # The drawer badges go through app.js's badge component, so the real one is evaluated with them.
-        badge_start = _APP_JS.index("var STATE_BADGE_CLASSES = {")
-        badge_src = _APP_JS[badge_start : _APP_JS.index("\n};\n", badge_start) + 4]
+        # The drawer badges go through the core badge component, so the real one is evaluated with them.
+        badge_start = _CORE_JS.index("var STATE_BADGE_CLASSES = {")
+        badge_src = _CORE_JS[badge_start : _CORE_JS.index("\n};\n", badge_start) + 4]
         for fn in ("stateBadgeClasses", "escapeHtml", "_attrsHtml", "_extraClass", "badgeHtml"):
-            fn_start = _APP_JS.index(f"function {fn}(")
-            badge_src += _APP_JS[fn_start : _APP_JS.index("\n}\n", fn_start) + 2] + "\n"
+            fn_start = _CORE_JS.index(f"function {fn}(")
+            badge_src += _CORE_JS[fn_start : _CORE_JS.index("\n}\n", fn_start) + 2] + "\n"
         script = esc + badge_src + const + badges + "\n".join(parts) + f"\nconsole.log(JSON.stringify({expression}));"
         proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
         assert proc.returncode == 0, proc.stderr
@@ -2884,7 +2891,7 @@ class TestAgentsModuleResponsibilities:
             assert name not in viewer, name
         assert "function viewLogs(" in viewer
         for shared in ("EventSource", "fetchAPI(", "setTimeout(", "function formatLogLine("):
-            assert shared not in viewer, f"{shared} belongs to the shared output helper in app.js"
+            assert shared not in viewer, f"{shared} belongs to the shared output helper in core/output.js"
         assert "sovaOutputStream(" in viewer
         assert "sovaOutputRenderer(" in viewer
 
@@ -2934,9 +2941,9 @@ class TestAgentsModuleResponsibilities:
         """A paused run or one awaiting approval can still write, so it streams; the rest are read from line 0."""
         _require_node("node is required to run the finished-run helper")
         assert "_TERMINAL" not in _module_source("log-viewer").replace("_STATUS_TERMINAL", "")
-        terminal = re.search(r"^var _STATUS_TERMINAL = .*;$", _APP_JS, re.MULTILINE)
+        terminal = re.search(r"^var _STATUS_TERMINAL = .*;$", _CORE_JS, re.MULTILINE)
         assert terminal
-        fn = _js_function(_APP_JS, "function sovaOutputFinished(status)")
+        fn = _js_function(_CORE_JS, "function sovaOutputFinished(status)")
         proc = subprocess.run(
             ["node", "-e", f"{terminal.group(0)}\n{fn}\nconsole.log(sovaOutputFinished({json.dumps(status)}));"],
             capture_output=True,
@@ -2987,8 +2994,8 @@ class TestAgentsModuleResponsibilities:
 
     def test_poll_helper_runs_at_once_and_on_every_tab_return(self) -> None:
         _require_node("node is required to run the poll helper")
-        start = _APP_JS.index("function visibilityAwarePoll(")
-        fn = _APP_JS[start : _APP_JS.index("\n}\n", start) + 2]
+        start = _CORE_JS.index("function visibilityAwarePoll(")
+        fn = _CORE_JS[start : _CORE_JS.index("\n}\n", start) + 2]
         script = f"""
 let listener; let calls = 0;
 globalThis.document = {{ hidden: false, addEventListener: (t, f) => {{ listener = f; }} }};
@@ -3645,8 +3652,8 @@ class TestLogViewerResumeAfterHiddenTab:
 class TestRenderIfChanged:
     def _run(self, body: str) -> object:
         _require_node("node is required to run renderIfChanged")
-        start = _APP_JS.index("function renderIfChanged(")
-        fn = _APP_JS[start : _APP_JS.index("\n}\n", start) + 2]
+        start = _CORE_JS.index("function renderIfChanged(")
+        fn = _CORE_JS[start : _CORE_JS.index("\n}\n", start) + 2]
         script = f"{fn}\nconst c = {{ innerHTML: '' }};\nlet hooks = 0;\n{body}"
         proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
         assert proc.returncode == 0, proc.stderr
@@ -3679,8 +3686,8 @@ console.log(JSON.stringify([renderIfChanged(other, '<a>', 'k'), other.innerHTML]
 class TestInitInteractivePipelineIsIdempotent:
     def test_rewiring_the_same_container_leaves_one_click_handler(self) -> None:
         _require_node("node is required to run initInteractivePipeline")
-        start = _APP_JS.index("function initInteractivePipeline(")
-        fn = _APP_JS[start : _APP_JS.index("\n}\n", start) + 2]
+        start = _CORE_JS.index("function initInteractivePipeline(")
+        fn = _CORE_JS[start : _CORE_JS.index("\n}\n", start) + 2]
         script = f"""
 const handlers = new Set();
 const seg = {{ classList: {{ add() {{}}, remove() {{}} }}, getAttribute: () => 'develop' }};
@@ -3715,9 +3722,11 @@ class TestLiveRunDetailAndQueueRendering:
         start = source.index(f"function {name}(")
         return source[start : source.index("\n}\n", start) + 2]
 
-    def test_the_elapsed_ticker_lives_in_app_js_and_runs_once_at_one_second(self) -> None:
-        assert "visibilityAwarePoll(tickElapsedTimers, 1000);" in _APP_JS
-        assert "tickElapsedTimers" not in _module_source("live-status").replace("`tickElapsedTimers()` in app.js", "")
+    def test_the_elapsed_ticker_lives_in_the_core_and_runs_once_at_one_second(self) -> None:
+        assert "visibilityAwarePoll(tickElapsedTimers, 1000);" in _CORE_JS
+        assert "tickElapsedTimers" not in _module_source("live-status").replace(
+            "`tickElapsedTimers()` in core/status.js", ""
+        )
         assert "setInterval(" not in self._RUN_DETAIL
 
     def test_patching_never_rebuilds_the_step_list_that_owns_the_output_stream(self) -> None:
@@ -4082,7 +4091,7 @@ console.log(JSON.stringify({{ fetches, rendered }}));
         assert json.loads(proc.stdout) == {"fetches": 2, "rendered": ["patch:running", "full:done"]}
 
     def _terminal_decl(self) -> str:
-        match = re.search(r"^var _STATUS_TERMINAL = .*;$", _APP_JS, re.MULTILINE)
+        match = re.search(r"^var _STATUS_TERMINAL = .*;$", _CORE_JS, re.MULTILINE)
         assert match is not None
         return match.group(0)
 
@@ -4091,10 +4100,10 @@ console.log(JSON.stringify({{ fetches, rendered }}));
         return ("async " if f"async function {name}(" in source else "") + body
 
     def test_the_dashboard_terminal_table_matches_the_server_terminal_list(self) -> None:
-        """One table decides liveness: a status the server pushes as live must not be terminal in app.js."""
+        """One table decides liveness: a status the server pushes as live must not be terminal in core/status.js."""
         from sova.core.state import TASK_RUN_TERMINAL
 
-        match = re.search(r"^var _STATUS_TERMINAL = \{(.*)\};$", _APP_JS, re.MULTILINE)
+        match = re.search(r"^var _STATUS_TERMINAL = \{(.*)\};$", _CORE_JS, re.MULTILINE)
         assert match is not None
         listed = {item.split(":")[0].strip() for item in match.group(1).split(",") if item.strip()}
         assert listed == set(TASK_RUN_TERMINAL)
@@ -4112,9 +4121,9 @@ console.log(JSON.stringify({{ fetches, rendered }}));
         assert "staleAfterMs" not in start
         # The hub's watchdog is the one liveness check: 20s of silence, tested every 5s (20 to 25s), the same
         # bound the run page had with its own staleAfterMs.
-        assert "var _SOCKET_WATCHDOG_MS = 20000;" in _APP_JS
-        assert "var _SOCKET_WATCHDOG_TICK_MS = 5000;" in _APP_JS
-        assert "}, _SOCKET_WATCHDOG_TICK_MS);" in _APP_JS
+        assert "var _SOCKET_WATCHDOG_MS = 20000;" in _CORE_JS
+        assert "var _SOCKET_WATCHDOG_TICK_MS = 5000;" in _CORE_JS
+        assert "}, _SOCKET_WATCHDOG_TICK_MS);" in _CORE_JS
 
     # A stub page for the run_detail script: every element is a permissive stub, so the real render, patch and
     # refresh functions run end to end and only the spies below record what they did.
@@ -4449,7 +4458,7 @@ console.log(JSON.stringify({{ changed, unchanged, header: header.innerHTML, repl
         body = self._function(self._RUN_DETAIL, "_showOutput")
         assert "replaceWith(_outputPane)" in body, "a redraw would lose the open folds and the scroll position"
         assert "_outputPaneRun === run.id" in body
-        assert "if (el && el === pane) return;" in _js_function(_APP_JS, "function sovaOutputRenderer()")
+        assert "if (el && el === pane) return;" in _js_function(_CORE_JS, "function sovaOutputRenderer()")
 
     def test_showing_the_output_twice_moves_the_readers_pane_back_instead_of_a_fresh_one(self) -> None:
         show = self._function(self._RUN_DETAIL, "_showOutput")
@@ -4505,8 +4514,8 @@ console.log(JSON.stringify({{ keptOriginal, ensures,
         _require_node("node is required to run the elapsed ticker")
         parts = []
         for name in ("liveElapsed", "tickElapsedTimers", "startElapsedTicker"):
-            start = _APP_JS.index(f"function {name}(")
-            parts.append(_APP_JS[start : _APP_JS.index("\n}\n", start) + 2])
+            start = _CORE_JS.index(f"function {name}(")
+            parts.append(_CORE_JS[start : _CORE_JS.index("\n}\n", start) + 2])
         script = f"""
 let polls = [];
 const visibilityAwarePoll = (fn, ms) => polls.push([fn.name, ms]);
@@ -4534,8 +4543,8 @@ console.log(JSON.stringify({{ none, afterNull, polls, html: html.includes('sova-
         _require_node("node is required to run the run activity helper")
         parts = []
         for name in ("liveElapsed", "tickElapsedTimers", "startElapsedTicker", "runActivityHtml", "advanceRunStatus"):
-            start = _APP_JS.index(f"function {name}(")
-            parts.append(_APP_JS[start : _APP_JS.index("\n}\n", start) + 2])
+            start = _CORE_JS.index(f"function {name}(")
+            parts.append(_CORE_JS[start : _CORE_JS.index("\n}\n", start) + 2])
         script = f"""
 const visibilityAwarePoll = () => {{}};
 const formatElapsed = (s) => s + 's';
@@ -4573,7 +4582,7 @@ console.log(JSON.stringify({{ busy: text(busy), quiet: text(quiet), fresh: text(
         _require_node("node is required to run the queue label dropdown")
         populate = self._function(self._QUEUE, "populateFilterDropdowns")
         filt = self._function(self._QUEUE, "filterLabelDropdown")
-        render = self._function(_APP_JS, "renderIfChanged")
+        render = self._function(_CORE_JS, "renderIfChanged")
         script = f"""
 let writes = 0;
 const container = {{ _html: '',
@@ -4644,10 +4653,10 @@ class TestRefreshPaths:
         assert "onFallbackPoll: " in source
         assert "onOpen: " in source
         assert "visibilityAwarePoll(" not in source
-        sidebar = re.search(r"function _initSidebarSocket\(\) \{(.*?)\n\}", _APP_JS, re.DOTALL)
+        sidebar = re.search(r"function _initSidebarSocket\(\) \{(.*?)\n\}", _CORE_JS, re.DOTALL)
         assert sidebar is not None
         assert "onFallbackPoll: _catchUpSidebar" in sidebar.group(1)
-        start_fn = _APP_JS.split("function startSidebarPolling")[1].split("function _initSidebarSocket")[0]
+        start_fn = _CORE_JS.split("function startSidebarPolling")[1].split("function _initSidebarSocket")[0]
         assert "/agents/active" not in start_fn
 
 
@@ -4675,9 +4684,9 @@ class TestLaunchModalBadgeAndTooltip:
         _require_node("node is required to run the launch modal helpers")
         src = _module_source("launch-modal")
         table = src[src.index("var _COMPLEXITY_COLORS = {") : src.index("var _CONFIRM_TIERS")]
-        re_start = _APP_JS.index("var _COLOR_CLASS_RE = ")
-        color_re = _APP_JS[re_start : _APP_JS.index(";\n", re_start) + 2]
-        set_colors = _js_function(_APP_JS, "function setColorClasses(")
+        re_start = _CORE_JS.index("var _COLOR_CLASS_RE = ")
+        color_re = _CORE_JS[re_start : _CORE_JS.index(";\n", re_start) + 2]
+        set_colors = _js_function(_CORE_JS, "function setColorClasses(")
         script = (
             color_re + set_colors + table + "var names = ['sova-badge', 'bg-gray-600/30', 'text-gray-300'];"
             "var el = {textContent: '', classList: {"

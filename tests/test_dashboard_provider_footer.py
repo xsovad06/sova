@@ -22,11 +22,11 @@ from httpx import ASGITransport, AsyncClient
 from sova.dashboard.services import setup_service
 from tests.conftest import DASHBOARD_DIR
 from tests.conftest import csrf_request_headers as _csrf_request_headers
+from tests.core_js import core_js
 
 _STATIC = DASHBOARD_DIR / "static"
 _WIDGET_JS_PATH = _STATIC / "js" / "components" / "provider-status-widget.js"
 _WIDGET_JS = _WIDGET_JS_PATH.read_text(encoding="utf-8")
-_APP_JS = (_STATIC / "app.js").read_text(encoding="utf-8")
 _STYLE_CSS = (_STATIC / "style.css").read_text(encoding="utf-8")
 
 
@@ -291,13 +291,14 @@ class TestFooterStyles:
         assert re.search(r"left:\s*calc\(var\(--sidebar-width\)", rule)
         assert "left: 100%" not in rule
 
-    def test_app_js_feeds_each_hovered_sidebar_element_its_tooltip_position(self) -> None:
-        body = _APP_JS[_APP_JS.index("function initSidebarTooltips()") : _APP_JS.index("function toggleSidebar()")]
+    def test_the_core_feeds_each_hovered_sidebar_element_its_tooltip_position(self) -> None:
+        sidebar = core_js("sidebar.js")
+        body = sidebar[sidebar.index("function initSidebarTooltips()") : sidebar.index("function toggleSidebar()")]
         assert "addEventListener('mouseover'" in body
         assert "addEventListener('focusin'" in body  # the tooltip also shows on keyboard focus
         assert "getBoundingClientRect()" in body
         assert "setProperty('--sidebar-tip-y'" in body
-        assert re.search(r"^initSidebarTooltips\(\);$", _APP_JS, re.MULTILINE)
+        assert re.search(r"^initSidebarTooltips\(\);$", core_js("init.js"), re.MULTILINE)
 
     def test_footer_toggle_fills_the_row(self) -> None:
         toggle = _block_after(_STYLE_CSS, ".auth-widget-toggle")

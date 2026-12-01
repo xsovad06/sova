@@ -5,7 +5,7 @@ import { refreshHistoryAfterRun } from './history.js';
 // Agent status for the parts of the Work page outside the board: the log viewer's tabs and the planner
 // results (loadAgents), terminal-state browser notifications, the interrupted-runs, memory-pressure and
 // API-health banners, and the run history. WebSocket with a polling fallback, via the shared
-// SovaStatusChannel helper (app.js). The board subscribes to the same socket itself (work/board.js).
+// SovaStatusChannel helper (core/socket.js). The board subscribes to the same socket itself (work/board.js).
 var _statusChannel = null;
 var _wsLastRunIds = null;
 var _agentsRefreshTimer = null;

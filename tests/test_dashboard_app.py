@@ -284,7 +284,7 @@ class TestDashboardHealth:
         assert "function loadEnergy()" in body
         assert "function loadDailyChart()" in body
         assert "function loadCostTable(" in body
-        # renderSectionError() is the shared helper from app.js, so the page must call it from the
+        # renderSectionError() is the shared helper from core/format.js, so the page must call it from the
         # sections that fail, not merely mention it. Its single definition and its load order before this
         # inline script are guarded by TestSharedHelpersHaveOneDefinition in test_dashboard_agents_modules.py.
         assert "function renderSectionError(" not in body
@@ -302,7 +302,7 @@ class TestDashboardHealth:
         "asset",
         [
             pytest.param("/static/style.css", id="css"),
-            pytest.param("/static/app.js", id="js"),
+            pytest.param("/static/js/core/api.js", id="js"),
         ],
     )
     async def test_static_asset_returns_200(self, client: AsyncClient, asset: str) -> None:
@@ -311,13 +311,13 @@ class TestDashboardHealth:
 
     @pytest.mark.parametrize(
         "asset",
-        ["/static/style.css", "/static/app.js", "/static/js/pages/work/board.js"],
+        ["/static/style.css", "/static/js/core/api.js", "/static/js/pages/work/board.js"],
     )
     async def test_static_assets_revalidate_on_every_use(self, client: AsyncClient, asset: str) -> None:
         """A cached asset must never outlive a deploy: `max-age` let a fresh page pair with pre-deploy JS.
 
-        The page GET issues the CSRF cookie, but the `fetch()` patch that echoes it lives in app.js.
-        With `max-age=3600` a browser reused the old app.js (no patch) for up to an hour after a
+        The page GET issues the CSRF cookie, but the `fetch()` patch that echoes it lives in js/core/api.js.
+        With `max-age=3600` a browser reused the old script (no patch) for up to an hour after a
         restart, so every mutating call failed with "Missing or invalid CSRF token".
         """
         resp = await client.get(asset)
@@ -327,9 +327,9 @@ class TestDashboardHealth:
 
     async def test_static_asset_revalidation_is_a_cheap_304(self, client: AsyncClient) -> None:
         """`no-cache` costs one conditional request per asset, answered without a body when unchanged."""
-        first = await client.get("/static/app.js")
+        first = await client.get("/static/js/core/api.js")
         etag = first.headers["etag"]
-        resp = await client.get("/static/app.js", headers={"if-none-match": etag})
+        resp = await client.get("/static/js/core/api.js", headers={"if-none-match": etag})
         assert resp.status_code == 304
         assert resp.content == b""
         assert resp.headers.get("cache-control") == "no-cache"
@@ -340,7 +340,7 @@ class TestDashboardHealth:
         assert "max-age" not in resp.headers.get("cache-control", "")
 
     async def test_status_badge_has_step_label_mapping(self, client: AsyncClient) -> None:
-        resp = await client.get("/static/app.js")
+        resp = await client.get("/static/js/core/status.js")
         js = resp.text
         assert "_STEP_LABELS" in js
         assert "_WAITING_STEPS" in js
@@ -350,7 +350,7 @@ class TestDashboardHealth:
             assert step in js, f"waiting step {step} missing from _WAITING_STEPS"
 
     async def test_status_badge_five_state_colors(self, client: AsyncClient) -> None:
-        resp = await client.get("/static/app.js")
+        resp = await client.get("/static/js/core/status.js")
         js = resp.text
         assert "done:" in js
         # Done uses blue (accent) not green
@@ -368,20 +368,20 @@ class TestDashboardHealth:
         assert "_WAITING_COLOR" in ci_section
 
     async def test_awaiting_approval_is_terminal_with_color(self, client: AsyncClient) -> None:
-        resp = await client.get("/static/app.js")
+        resp = await client.get("/static/js/core/status.js")
         js = resp.text
         # awaiting_approval must be in _STATUS_TERMINAL
-        terminal_idx = js.index("_STATUS_TERMINAL")
+        terminal_idx = js.index("var _STATUS_TERMINAL")
         terminal_section = js[terminal_idx : terminal_idx + 200]
         assert "awaiting_approval" in terminal_section
         # awaiting_approval must have a color mapping in STATUS_COLORS
-        colors_idx = js.index("STATUS_COLORS")
+        colors_idx = js.index("var STATUS_COLORS")
         colors_section = js[colors_idx : js.index("};", colors_idx)]
         assert "awaiting_approval" in colors_section
 
     async def test_badge_label_terminal_states_capitalized(self, client: AsyncClient) -> None:
         """Verify _computeBadgeLabel logic: terminal states produce capitalized labels."""
-        resp = await client.get("/static/app.js")
+        resp = await client.get("/static/js/core/status.js")
         js = resp.text
         # Extract terminal statuses from _STATUS_TERMINAL
         import re
@@ -395,7 +395,7 @@ class TestDashboardHealth:
 
     async def test_badge_label_waiting_steps_use_waiting_prefix(self, client: AsyncClient) -> None:
         """Verify waiting steps are in _WAITING_STEPS and use peach color."""
-        resp = await client.get("/static/app.js")
+        resp = await client.get("/static/js/core/status.js")
         js = resp.text
         import re
 
@@ -410,7 +410,7 @@ class TestDashboardHealth:
 
     async def test_badge_label_running_steps_use_running_prefix(self, client: AsyncClient) -> None:
         """Verify non-waiting, non-terminal steps produce 'Running: {label}' badges."""
-        resp = await client.get("/static/app.js")
+        resp = await client.get("/static/js/core/status.js")
         js = resp.text
         assert "'Running: '" in js or '"Running: "' in js
         # Verify non-waiting steps like 'develop' have explicit labels
@@ -424,14 +424,14 @@ class TestDashboardHealth:
 
     async def test_badge_fallback_label_capitalizes_first_letter(self, client: AsyncClient) -> None:
         """Verify unmapped steps get capitalized fallback labels."""
-        resp = await client.get("/static/app.js")
+        resp = await client.get("/static/js/core/status.js")
         js = resp.text
         # The fallback path should capitalize: rawLabel.charAt(0).toUpperCase()
         assert "charAt(0).toUpperCase()" in js
 
     async def test_badge_non_terminal_states_use_green_not_blue(self, client: AsyncClient) -> None:
         """Verify transitional states (researched, pr_created) use green, not blue."""
-        resp = await client.get("/static/app.js")
+        resp = await client.get("/static/js/core/status.js")
         js = resp.text
         import re
 

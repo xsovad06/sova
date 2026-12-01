@@ -707,8 +707,8 @@ def run_actions_json() -> Markup:
     """Jinja global: JSON payload for `window.SOVA_RUN_ACTIONS` (see base.html).
 
     The run action table (`work_state.RUN_ACTIONS`): one name, running form and colour per kind of run, so
-    `formatRole()` and `roleColor()` in app.js read it instead of keeping their own copy. `<` is escaped so a
-    label can never close the surrounding script element.
+    `formatRole()` and `roleColor()` (js/core/run-actions.js) read it instead of keeping their own copy. `<` is
+    escaped so a label can never close the surrounding script element.
     """
     return Markup(json.dumps(run_actions_payload()).replace("<", "\\u003c"))
 
@@ -1222,7 +1222,7 @@ def create_app(
 
         `no-cache` still caches, but checks the ETag first (a bodiless 304 when unchanged).
         A `max-age` window let a page served after a restart run the JS cached from
-        before it: the page carried a fresh CSRF cookie while the stale app.js lacked
+        before it: the page carried a fresh CSRF cookie while the stale script lacked
         the code that echoes it, so every mutating call was rejected. On a loopback
         dashboard one conditional request per asset is cheaper than that failure.
         """

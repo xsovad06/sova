@@ -3,9 +3,9 @@
    data-ctx="overview". Saving or resetting a setting re-renders only the elements bound to that key, never the
    page or its widgets.
 
-   Switches and the two steppers are app.js's shared controls (settingSwitch, settingStepper, mounted with
+   Switches and the two steppers are core/setting-controls.js's shared controls (settingSwitch, settingStepper, mounted with
    mountSettingControls), which save themselves and keep every control of the same key in step. Every other
-   control saves through app.js's saveSetting(). */
+   control saves through core/setting-controls.js's saveSetting(). */
 
 import {
   view, setting, allSettings, recordSaved, recordReset, sameValue, tokens, isKeyringAvailable, dropLeftover,

@@ -250,7 +250,7 @@ input[type="date"] { color-scheme: dark; }
 .sova-toast-success { border-left-color: var(--ctp-green); }
 
 /* ============================================================
-   3b. MODAL DIALOGS (sovaModalOpen / sovaConfirm in app.js)
+   3b. MODAL DIALOGS (sovaModalOpen / sovaConfirm in core/modal.js)
    ============================================================ */
 
 /* A closed modal is display:none (the `hidden` attribute), so its dialog takes no focus and has no layout;
@@ -684,7 +684,7 @@ main.sidebar-main {
 /* The nav link list scrolls when the viewport is shorter than it, so the collapse button and the
    provider footer (both shrink-0) stay pinned at the bottom instead of being pushed off screen.
    Its overflow would clip the collapsed links' hover tooltips, which is why those are position:
-   fixed (see "Sidebar tooltips" in section 9a and initSidebarTooltips() in app.js). */
+   fixed (see "Sidebar tooltips" in section 9a and initSidebarTooltips() in core/sidebar.js). */
 .sidebar-nav-scroll {
   min-height: 0;
   overflow-y: auto;
@@ -922,7 +922,7 @@ body[data-sidebar-collapsed="true"] .sidebar-divider {
   cursor: not-allowed;
 }
 
-/* Setting controls (settingSwitch / settingStepper in app.js): dimmed while a save is in flight */
+/* Setting controls (settingSwitch / settingStepper in core/setting-controls.js): dimmed while a save is in flight */
 .sova-setting-pending {
   opacity: 0.5;
   cursor: progress;
@@ -1412,7 +1412,7 @@ body[data-side-panel="more"] .feed-scrim {
 }
 .feed-chat-body[hidden] { display: none; }
 
-/* The SOVA owl (owl_avatar() macro, owlAvatarHtml() in app.js). The circle is only a backdrop: the image is about
+/* The SOVA owl (owl_avatar() macro, owlAvatarHtml() in core/components.js). The circle is only a backdrop: the image is about
    90% of it with object-fit: contain, and nothing clips it (no overflow, no radius on the image), so the ears stick
    out past the circle. Never crop the owl into a circle. */
 .sova-owl {
@@ -1876,7 +1876,7 @@ body.feed-resizing { -webkit-user-select: none; user-select: none; cursor: col-r
 /* Sidebar tooltips: only visible when collapsed. They are position: fixed rather than absolute at
    left: 100%, because the scrolling nav list (.sidebar-nav-scroll) would clip an absolute one. The
    vertical centre is the hovered element's own, written to --sidebar-tip-y by initSidebarTooltips()
-   in app.js; the horizontal origin is the collapsed sidebar's right edge. */
+   in core/sidebar.js; the horizontal origin is the collapsed sidebar's right edge. */
 .sidebar [data-tooltip]::after {
   display: none;
 }
@@ -2139,7 +2139,7 @@ body[data-sidebar-collapsed="true"] .sidebar [data-tooltip]::after {
 .sova-priority-picker-option[aria-selected="true"] { color: var(--ctp-text); background: rgb(var(--ctp-blue-rgb) / 0.12); }
 .sova-priority-picker-check { display: inline-flex; margin-left: auto; color: var(--ctp-blue); }
 
-/* Agent output rows (sovaOutputRenderer in app.js): one row per line, an optional time column, a coloured rail per
+/* Agent output rows (sovaOutputRenderer in core/output.js): one row per line, an optional time column, a coloured rail per
    kind, tool and log-level chips, markdown prose, quiet-gap dividers, replayed-log labels and folded blocks. */
 .out-row { display: flex; gap: 0.75rem; padding: 1px 0; }
 .out-time { display: none; flex: none; width: 4.5rem; color: var(--ctp-overlay0); font-variant-numeric: tabular-nums; }

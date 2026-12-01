@@ -208,7 +208,7 @@ function fileDiffSectionHtml(file) {
   '</div>';
 }
 
-// The shared modal (sovaModalOpen in app.js) owns Escape, the backdrop, the Tab trap and focus return. Every close
+// The shared modal (sovaModalOpen in core/modal.js) owns Escape, the backdrop, the Tab trap and focus return. Every close
 // bumps requestId, so a diff still loading when the modal closes is dropped.
 const review = { requestId: 0 };
 

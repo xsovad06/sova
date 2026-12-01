@@ -14,7 +14,7 @@ How the ratchet works:
 - `ALLOWLIST` exempts a (pattern, file) pair outright, with a reason. Only a file that emits the component
   markup belongs there; a file that merely has legacy markup, or that mixes a color table with other code,
   does not. `EXEMPT_BLOCKS` exempts one delimited block of a file (the `SOVA_COLORS` fallback table in
-  `app.js`) so a hex literal anywhere else in that file still counts.
+  `js/core/colors.js`) so a hex literal anywhere else in that file still counts.
 - Only first-party `.html` templates and `.js` files are scanned. Minified or vendored files (`*.min.js`,
   `d3.min.js`) and the minified Tailwind bundle are skipped; `style.css` is a stylesheet and is not scanned.
 
@@ -83,7 +83,9 @@ PATTERNS: dict[str, re.Pattern[str]] = {
 
 # (pattern, path relative to DASHBOARD_DIR) -> why the file is exempt.
 ALLOWLIST: dict[tuple[str, str], str] = {
-    ("raw_stat_card", "static/app.js"): "statCardHtml() is the JS twin of the stat_card() macro and emits the classes",
+    ("raw_stat_card", "static/js/core/components.js"): (
+        "statCardHtml() is the JS twin of the stat_card() macro and emits the classes"
+    ),
     ("raw_stat_card", "templates/_components.html"): "the stat_card() macro is where the classes are written",
 }
 
@@ -92,7 +94,7 @@ ALLOWLIST: dict[tuple[str, str], str] = {
 EXEMPT_BLOCKS: dict[tuple[str, str], tuple[str, str, str]] = {
     (
         "hex_color",
-        "static/app.js",
+        "static/js/core/colors.js",
     ): (
         "var _SOVA_COLOR_FALLBACK = {",
         "};",
@@ -275,7 +277,7 @@ class TestAllowlist:
         assert len(reason.strip()) >= 12
 
     def test_the_color_files_are_not_blanket_exempt_from_hex(self) -> None:
-        assert ("hex_color", "static/app.js") not in ALLOWLIST
+        assert ("hex_color", "static/js/core/colors.js") not in ALLOWLIST
         assert ("hex_color", "templates/supervisor.html") not in ALLOWLIST
 
 
@@ -283,7 +285,7 @@ class TestScanner:
     def test_scan_covers_templates_and_scripts_but_not_vendored_or_minified_files(self) -> None:
         rels = {p.relative_to(DASHBOARD_DIR).as_posix() for p in scanned_files()}
         assert "templates/supervisor.html" in rels
-        assert "static/app.js" in rels
+        assert "static/js/core/colors.js" in rels
         assert not any(r.endswith(".min.js") or r.endswith(".css") for r in rels)
 
     def test_a_missing_scan_root_fails_instead_of_scanning_nothing(

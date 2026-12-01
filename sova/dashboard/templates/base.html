@@ -94,7 +94,7 @@
       {{ nav_link(item.id, item.href, item.label, item.icon) }}
       {% endfor %}
 
-      <!-- More: collapsed group, open on a child page (server-rendered) or by the remembered preference (app.js) -->
+      <!-- More: collapsed group, open on a child page (server-rendered) or by the remembered preference (core/sidebar.js) -->
       <button type="button" id="sidebar-more-toggle"
               aria-label="More"
               aria-expanded="{{ 'true' if more_active else 'false' }}"
@@ -408,7 +408,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  {% include "_core_scripts.html" %}
   <script src="/static/js/components/reconnect-flow.js"></script>
   <script src="/static/js/components/resource-widget.js"></script>
   <script src="/static/js/components/provider-status-widget.js"></script>

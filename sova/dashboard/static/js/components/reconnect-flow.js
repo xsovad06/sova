@@ -7,7 +7,7 @@
    createReconnectFlow({flow, onState, onCompleted, successMessage}) returns {start, cancel, adopt, stop}.
    onState receives {phase, text, code}: phase is idle | running | completed | failed | timeout | cancelled;
    text is the status line; code is the one-time code a flow such as gh shows, empty until it appears.
-   Uses globals from app.js: apiUrl, fetchAPI, csrfHeaders, getErrorDetail, showToast. */
+   Uses globals from the core scripts (static/js/core/): apiUrl, fetchAPI, csrfHeaders, getErrorDetail, showToast. */
 
 var RECONNECT_FLOW_POLL_MS = 2000;
 // Consecutive failed status polls tolerated before the helper stops retrying and leaves the error on screen.

@@ -91,7 +91,7 @@ class TestRealAppLimits:
 
     def test_static_files_are_exempt(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         client = _client(_real_app(tmp_path, monkeypatch))
-        statuses = {client.get("/static/app.js").status_code for _ in range(_LIMIT + 2)}
+        statuses = {client.get("/static/js/core/api.js").status_code for _ in range(_LIMIT + 2)}
         assert statuses == {200}
 
     def test_zero_disables_limiting(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -168,7 +168,7 @@ class TestRateLimitKey:
         "path",
         [
             "/ws/agents/status",
-            "/static/app.js",
+            "/static/js/core/api.js",
         ],
     )
     def test_exempt_paths_have_no_key(self, path: str) -> None:

@@ -11,7 +11,7 @@
 // success, merged and spend figures come from GET /overview/stats and the CodeRabbit quota from its own
 // endpoint, both read when the socket (re)opens and when an agent finishes, so this module adds no polling of
 // its own: the quota endpoint refreshes a stale count in the background. The limit and the two switches save
-// through settingStepper() and settingSwitch() (app.js), the same path as every other page control.
+// through settingStepper() and settingSwitch() (core/setting-controls.js), the same path as every other page control.
 
 var _limitControl = null;
 var _supervisorOn = null;
@@ -313,7 +313,7 @@ async function _loadCodeRabbit() {
 }
 
 // Triage all: the issues GET /queue/untriaged lists (the queue's backlog, from the cached tracker list only),
-// triaged as one batch (POST /queue/batch, action `triage`) that reports its progress in the global batch bar (app.js
+// triaged as one batch (POST /queue/batch, action `triage`) that reports its progress in the global batch bar (core/batch.js
 // startGlobalBatch). The count is read with the side figures and again when a batch ends. Until a read succeeds the
 // count is '--' and the button stays disabled: a failed read is not an empty backlog, whether the request failed or
 // the server could not read the tracker (`untriaged` is null). A later failed read keeps the last good list.

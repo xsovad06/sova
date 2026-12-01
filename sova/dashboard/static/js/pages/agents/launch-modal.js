@@ -325,7 +325,7 @@ function _setSuitabilityWarning(suitability) {
   el.classList.remove('hidden');
 }
 
-// Opens on the shared modal (sovaModalOpen in app.js), which owns Escape, the backdrop, the Tab trap and focus
+// Opens on the shared modal (sovaModalOpen in core/modal.js), which owns Escape, the backdrop, the Tab trap and focus
 // return. Launch is focused, as a primary confirm's button is; a launch carrying a suitability warning opens on
 // Cancel instead, like a warning confirm, so an Enter carried over from the trigger never starts it.
 function _showModalChrome(cautious) {
