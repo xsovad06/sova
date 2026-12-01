@@ -6,6 +6,7 @@ object that is threaded through every step of the workflow.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -197,6 +198,20 @@ class ExecutionContext:
     override_suitability: bool = False
     budget_override: bool = False
     task_run_id: int | None = None
+    # The StepExecution of the step attempt running now, set by WorkflowEngine around step.execute(); None outside
+    # the engine. A Codex spawn records its session id on it (sova.ipc.codex_recovery, issue #1395).
+    step_exec_id: int | None = None
+    # Codex sessions of this step attempt that delivered a terminal result, so the step's own CostRecord covers
+    # them; reset with the other runtime fields before every attempt. A session missing here (killed before its
+    # terminal event) stays unrecorded on the StepExecution for recovery to read from its rollout file.
+    codex_sessions_billed: set[str] = field(default_factory=set)
+    # Codex sessions this step attempt recorded on its StepExecution, reset with codex_sessions_billed. One not
+    # billed when the attempt ends is reconciled from its rollout file by the engine right away.
+    codex_sessions_started: set[str] = field(default_factory=set)
+    # The in-flight record_codex_session() writes of this attempt's spawns, reset with codex_sessions_billed. The
+    # engine (or the SIGTERM handler) waits for them before recording the step's spend, since a step timeout can
+    # cancel the dispatch that started them before it could wait itself.
+    codex_session_writes: list[asyncio.Task[bool]] = field(default_factory=list)
     plan_result: PlanResult | None = None
 
     # State validation (set by roles that restrict input states)

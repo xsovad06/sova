@@ -29,6 +29,12 @@ from sova.core.state import TaskStatus
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.db.models import FAILURE_ANNOUNCED_KEY, CostRecord, FailureRecord, StepExecution, TaskRun
 from sova.db.session import get_session, redact_database_url
+from sova.ipc.codex_recovery import (
+    lock_codex_sessions,
+    mark_recorded,
+    reconcile_codex_spawns_safely,
+    settle_session_writes,
+)
 from sova.ipc.notifications import NotificationKind, notify
 from sova.llm.client import running_role, start_call_counter
 from sova.llm.errors import is_billing_failure, is_configuration_failure
@@ -125,6 +131,8 @@ class WorkflowEngine:
         self._task_run_id: int | None = None
         self._output_writer: OutputWriter | None = None
         self._run_started_at: float = 0.0
+        # Strong references to the reconciles _reconcile_when_written() starts: the loop holds a task only weakly.
+        self._late_reconciles: set[asyncio.Future[int | None]] = set()
 
     async def run(self) -> WorkflowResult:
         """Execute all steps in order, respecting gates and retries.
@@ -579,13 +587,23 @@ class WorkflowEngine:
             return "continue"
 
         start = time.monotonic()
-        step_result = await self._run_step_with_timeout(step)
+        self._ctx.step_exec_id = step_exec_id
+        try:
+            step_result = await self._run_step_with_timeout(step)
+        finally:
+            self._ctx.step_exec_id = None
+        # A spawn's session entry must be on the step before the step records its spend: a billed one is flagged
+        # recorded then, an unbilled one is what the reconcile below reads. Waited for here, not in the dispatch,
+        # because a step timeout cancels the dispatch before it could wait (issue #1395).
+        await settle_session_writes(self._ctx.codex_session_writes)
+        self._reconcile_when_written(self._ctx.codex_session_writes)
         elapsed_ms = int((time.monotonic() - start) * 1000)
 
         record.duration_ms = elapsed_ms
         record.result = step_result
 
-        await self._persist_step_result(step_exec_id, step_result, elapsed_ms, step.name)
+        persisted = await self._persist_step_result(step_exec_id, step_result, elapsed_ms, step.name)
+        await self._reconcile_unbilled_codex_spawns(persisted=persisted)
 
         if not step_result.success:
             if step_result.runaway_triggered:
@@ -593,6 +611,46 @@ class WorkflowEngine:
             return self._handle_step_failure_result(step_result)
 
         return await self._validate_step_gate(step, step_exec_id, record)
+
+    async def _reconcile_unbilled_codex_spawns(self, *, persisted: bool = True) -> None:
+        """Record, from its rollout file, the spend of a Codex spawn this attempt started but never billed.
+
+        A spawn the step timeout or a cancelled retry stopped before its terminal event is dead once the attempt
+        is over, so it is reconciled now; otherwise a run that goes on to finish never would (issue #1395). When
+        the step's own transaction failed (*persisted* False) the in-memory billed set cannot be trusted, so every
+        started spawn is reconciled: the locked read skips one whose flag did commit. Bounded and logged, never
+        raising.
+        """
+        if self._task_run_id is None:
+            return
+        if persisted and not (self._ctx.codex_sessions_started - self._ctx.codex_sessions_billed):
+            return
+        if not persisted and not (self._ctx.codex_sessions_started or self._ctx.codex_sessions_billed):
+            return
+        await reconcile_codex_spawns_safely(self._ctx.project_dir, self._task_run_id)
+
+    def _reconcile_when_written(self, writes: list[asyncio.Task[bool]]) -> None:
+        """Reconcile once each session write that outlived ``settle_session_writes()`` lands.
+
+        Such a write may commit after the step-completion reconcile has read the step, and a later attempt's
+        gate would skip a spawn that is not its own, so without this the entry would wait for a resume or a
+        dead-run sweep (issue #1395). A write that already finished is covered by the reconcile that follows.
+        """
+        if self._task_run_id is None:
+            return
+        task_run_id, project_dir = self._task_run_id, self._ctx.project_dir
+        for write in writes:
+            if write.done():
+                continue
+
+            def _on_written(done: asyncio.Task[bool]) -> None:
+                if done.cancelled():
+                    return
+                task = asyncio.ensure_future(reconcile_codex_spawns_safely(project_dir, task_run_id))
+                self._late_reconciles.add(task)
+                task.add_done_callback(self._late_reconciles.discard)
+
+            write.add_done_callback(_on_written)
 
     async def _prepare_step_execution(self, step: BaseStep, record: StepRecord, attempt: int) -> int | None:
         """Create StepExecution record. Returns None on failure (caller should continue retry loop)."""
@@ -635,6 +693,9 @@ class WorkflowEngine:
         self._ctx.cost_source = None
         self._ctx.step_model_selection_reason = None
         self._ctx.routed_spend = {}
+        self._ctx.codex_sessions_billed = set()
+        self._ctx.codex_sessions_started = set()
+        self._ctx.codex_session_writes = []
         self._ctx.partial_work_blocked = ""
         try:
             async with asyncio.timeout(timeout_seconds):
@@ -725,12 +786,14 @@ class WorkflowEngine:
 
     async def _persist_step_result(
         self, step_exec_id: int, result: StepResult, elapsed_ms: int, step_name: str
-    ) -> None:
-        """Update StepExecution record with result (non-fatal on failure)."""
+    ) -> bool:
+        """Update StepExecution record with result (non-fatal on failure). False when the update failed."""
         try:
             await self._update_step_execution(step_exec_id, result, elapsed_ms)
         except Exception as exc:  # noqa: BLE001 (non-fatal: DB bookkeeping failure must not fail a completed step)
             log.warning("workflow.step_exec.update_failed", step=step_name, error=str(exc), exc_info=True)
+            return False
+        return True
 
     def _handle_step_failure_result(self, step_result: StepResult) -> str:
         """Classify step failure and determine retry strategy."""
@@ -1233,7 +1296,12 @@ class WorkflowEngine:
 
     async def _update_step_execution(self, step_exec_id: int, result: StepResult, elapsed_ms: int) -> None:
         """Update a StepExecution after step completion."""
+        codex_spawned = bool(self._ctx.codex_sessions_started or self._ctx.codex_sessions_billed)
         async with await get_session(self._ctx.project_dir) as session, session.begin():
+            if codex_spawned:
+                # A session write of this attempt that outlived settle_session_writes() may still land: the lock
+                # makes it wait, and the codex_sessions read below see it, instead of one overwriting the other.
+                await lock_codex_sessions(session, StepExecution.id == step_exec_id)
             record = await session.get(StepExecution, step_exec_id)
             if record:
                 record.status = "done" if result.success else "failed"
@@ -1242,6 +1310,10 @@ class WorkflowEngine:
                 record.output_summary = result.summary
                 record.error_message = result.error if not result.success else None
                 record.ended_at = datetime.now(timezone.utc)
+                if codex_spawned:
+                    # The records written below cover every Codex spawn of this attempt that reached a terminal
+                    # result, so recovery must never write a second one from its rollout file (issue #1395).
+                    record.codex_sessions = mark_recorded(record.codex_sessions, self._ctx.codex_sessions_billed)
 
                 total_usage = result.usage or TokenUsage()
                 provider_usage = total_usage
