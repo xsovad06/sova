@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from sova.adapters.base import AdapterError, TaskAdapter, TaskState
 from sova.config.context import get_project_dir
@@ -77,6 +77,27 @@ async def _restore_state(issue_number: str, state: TaskState) -> None:
 
 class ApproveRequest(BaseModel):
     answers: dict[str, str] = {}
+    # How many Open Questions the page showed: a spec edited since then fails the approval instead of
+    # writing answers to the wrong questions. Required with answers, since they are matched by position.
+    question_count: int | None = None
+
+    @model_validator(mode="after")
+    def _answers_need_question_count(self) -> ApproveRequest:
+        if self.answers and self.question_count is None:
+            raise ValueError("question_count is required with answers: send how many questions the page showed")
+        return self
+
+
+_ANSWER_WRITE_ERRORS: dict[spec_service.AnswerWrite, tuple[int, str]] = {
+    spec_service.AnswerWrite.NO_SPEC: (404, "No spec file found for this issue"),
+    spec_service.AnswerWrite.NO_QUESTIONS: (409, "The spec has no Open Questions to answer: reload the page"),
+    spec_service.AnswerWrite.COUNT_CHANGED: (
+        409,
+        "The spec's questions changed since the page loaded: reload it and answer again",
+    ),
+    spec_service.AnswerWrite.READ_FAILED: (503, "Failed to read the spec file"),
+    spec_service.AnswerWrite.WRITE_FAILED: (503, "Failed to write the answers into the spec file"),
+}
 
 
 # Read endpoints -----------------------------------------------------------
@@ -111,13 +132,30 @@ async def get_spec(issue_number: str) -> dict:
 # Action endpoints ---------------------------------------------------------
 
 
-@router.post("/{issue_number}/approve", responses={404: {"description": "Spec not found or not in draft state"}})
+@router.post(
+    "/{issue_number}/approve",
+    responses={
+        404: {"description": "Spec not found or not in draft state"},
+        409: {"description": "The answers no longer fit the spec's questions, or the developer could not start"},
+        503: {"description": "The answers could not be written into the spec file"},
+    },
+)
 async def approve_spec(issue_number: str, req: ApproveRequest | None = None) -> dict:
-    """Approve a spec and resume pipeline (spawns developer agent)."""
-    # Write answers into spec before approving
-    answers = req.answers if req else {}
-    if answers:
-        spec_service.write_answers(issue_number, answers)
+    """Approve a spec and resume pipeline (spawns developer agent).
+
+    Answers are written before the spec is marked approved: an answer that cannot be written fails the request
+    and leaves the spec a draft, so the user can retry from the same page.
+    """
+    if req and (req.answers or req.question_count is not None):
+        # A page that showed no questions sends no answers but still its count: a question added since is a conflict.
+        written = spec_service.write_answers(issue_number, req.answers, question_count=req.question_count)
+        page_showed_no_questions = not req.answers and req.question_count == 0
+        if written is spec_service.AnswerWrite.NO_QUESTIONS and page_showed_no_questions:
+            written = spec_service.AnswerWrite.WRITTEN
+        if written is not spec_service.AnswerWrite.WRITTEN:
+            status_code, detail = _ANSWER_WRITE_ERRORS[written]
+            log.warning("spec.approve.answers_not_written", issue=issue_number, result=str(written))
+            raise HTTPException(status_code=status_code, detail=detail)
 
     result = spec_service.approve_spec(issue_number)
     if "error" in result:

@@ -288,6 +288,44 @@ class TestSpecRouterErrors:
             resp = await client.post("/api/spec/42/approve")
         assert resp.status_code == 409
 
+    @pytest.mark.parametrize(
+        ("written", "expected"),
+        [("no_questions", 200), ("count_changed", 409)],
+    )
+    async def test_an_approval_from_a_page_with_no_questions_is_checked_against_the_spec(
+        self, client: AsyncClient, written: str, expected: int
+    ) -> None:
+        """A page that showed no questions sends no answers but its count: a question added since is a conflict."""
+        from sova.dashboard.services import control_service as cs
+        from sova.dashboard.services.spec_service import AnswerWrite
+
+        with (
+            patch("sova.dashboard.routers.spec.spec_service.write_answers", return_value=AnswerWrite(written)) as write,
+            patch("sova.dashboard.routers.spec.spec_service.approve_spec", return_value={"status": "approved"}),
+            patch.object(cs, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None),
+            patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock),
+            patch.object(cs, "start_agent", new_callable=AsyncMock, return_value={"status": "started"}),
+        ):
+            resp = await client.post("/api/spec/42/approve", json={"answers": {}, "question_count": 0})
+
+        assert resp.status_code == expected
+        write.assert_called_once_with("42", {}, question_count=0)
+
+    async def test_an_approval_without_a_count_or_answers_writes_nothing(self, client: AsyncClient) -> None:
+        from sova.dashboard.services import control_service as cs
+
+        with (
+            patch("sova.dashboard.routers.spec.spec_service.write_answers") as write,
+            patch("sova.dashboard.routers.spec.spec_service.approve_spec", return_value={"status": "approved"}),
+            patch.object(cs, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None),
+            patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock),
+            patch.object(cs, "start_agent", new_callable=AsyncMock, return_value={"status": "started"}),
+        ):
+            resp = await client.post("/api/spec/42/approve", json={})
+
+        assert resp.status_code == 200
+        write.assert_not_called()
+
     async def test_a_failed_tracker_transition_is_a_502_and_starts_no_agent(self, client: AsyncClient) -> None:
         from sova.dashboard.services import control_service as cs
 

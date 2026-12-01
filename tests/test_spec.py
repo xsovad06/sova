@@ -1321,11 +1321,13 @@ class TestSpecService:
             "# Spec\n\n**Status**: draft\n\n## Open Questions\n\n- Should we use X or Y?\n- What about Z?\n"
         )
 
-        write_answers("42", {"0": "Use X", "1": "Z is fine"}, project_dir=tmp_path)
+        result = write_answers("42", {"0": "Use X", "1": "Z is fine"}, project_dir=tmp_path)
 
-        text = spec.read_text()
-        assert "Q: Should we use X or Y? A: Use X" in text
-        assert "Q: What about Z? A: Z is fine" in text
+        assert result == "written"
+        assert spec.read_text() == (
+            "# Spec\n\n**Status**: draft\n\n## Open Questions\n\n"
+            "1. Q: Should we use X or Y?\n   A: Use X\n2. Q: What about Z?\n   A: Z is fine\n"
+        )
 
     def test_write_answers_round_trip(self, tmp_path: Path) -> None:
         """Answers written by write_answers are recovered by _extract_open_questions."""
@@ -1352,8 +1354,9 @@ class TestSpecService:
         from sova.dashboard.services.spec_service import write_answers
 
         with capture_logs() as logs:
-            write_answers("99", {"0": "answer"}, project_dir=tmp_path)
+            result = write_answers("99", {"0": "answer"}, project_dir=tmp_path)
 
+        assert result == "no_spec"
         assert list(tmp_path.rglob("*")) == []
         assert [e for e in logs if e["log_level"] == "warning"] == []
 
@@ -1370,17 +1373,391 @@ class TestSpecService:
         # File unchanged (early return on empty answers)
         assert spec.read_text() == original
 
-    def test_write_answers_no_questions(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "original",
+        [
+            "# Spec\n\n**Status**: draft\n",
+            "# Spec\n\n**Status**: draft\n\n## Open Questions\n\n",
+            "# Spec\n\n**Status**: draft\n\n## Open Questions\n\nNone.\n",
+        ],
+        ids=["no-section", "empty-section", "none"],
+    )
+    def test_write_answers_no_questions(self, tmp_path: Path, original: str) -> None:
         from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
         spec = specs_dir / "42-test.md"
-        original = "# Spec\n\n**Status**: draft\n"
         spec.write_text(original)
 
-        write_answers("42", {"0": "answer"}, project_dir=tmp_path)
+        result = write_answers("42", {"0": "answer"}, project_dir=tmp_path)
+
+        assert result == "no_questions"
         assert spec.read_text() == original
+
+    @pytest.mark.parametrize(
+        ("answers", "question_count"),
+        [
+            ({"0": "a"}, 3),
+            ({"0": "a"}, 1),
+            ({"2": "a"}, None),
+            ({"-1": "a"}, None),
+            ({"first": "a"}, None),
+        ],
+        ids=["page-saw-more", "page-saw-fewer", "position-past-end", "negative-position", "non-numeric-position"],
+    )
+    def test_write_answers_refuses_answers_that_no_longer_fit(
+        self, tmp_path: Path, answers: dict[str, str], question_count: int | None
+    ) -> None:
+        from sova.dashboard.services.spec_service import write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        original = "# Spec\n\n## Open Questions\n\n- Q1?\n- Q2?\n"
+        spec.write_text(original)
+
+        result = write_answers("42", answers, project_dir=tmp_path, question_count=question_count)
+
+        assert result == "count_changed"
+        assert spec.read_text() == original
+
+    def test_answer_updates_normalizes_answers_and_blanks_blank_ones(self) -> None:
+        from sova.dashboard.services.spec_service import _answer_updates
+
+        updates = _answer_updates({"0": "Use X  \r\nbecause Y\n", "1": "   \n", "2": ""}, 3)
+
+        assert updates == {0: "Use X\nbecause Y", 1: "", 2: ""}
+
+    @pytest.mark.parametrize("key", ["3", "-1", "first", ""])
+    def test_answer_updates_returns_none_for_a_position_outside_the_questions(self, key: str) -> None:
+        from sova.dashboard.services.spec_service import _answer_updates
+
+        assert _answer_updates({"0": "fits", key: "does not"}, 3) is None
+
+    @pytest.mark.parametrize(
+        ("submitted", "stored"),
+        [
+            ("Use X\nbecause Y", "Use X\nbecause Y"),
+            ("Do both:\n1. first step\n2. second step", "Do both:\n1. first step\n2. second step"),
+            ("Options:\n- one\n- two\n  - nested", "Options:\n- one\n- two\n  - nested"),
+            ("Para one\n\n\nPara two", "Para one\n\n\nPara two"),
+            ("Line one  \r\nLine two\t\r\n", "Line one\nLine two"),
+            ("\n  \nstarts empty", "starts empty"),
+            ("A: starts with the marker\nA: twice", "A: starts with the marker\nA: twice"),
+            ("## Not a heading\n# Nor this", "## Not a heading\n# Nor this"),
+            ("  leading spaces kept", "  leading spaces kept"),
+        ],
+        ids=[
+            "newlines",
+            "numbered-list",
+            "bullets",
+            "blank-lines",
+            "crlf-and-trailing-whitespace",
+            "leading-blank-lines-dropped",
+            "starts-with-marker",
+            "heading-lines",
+            "leading-spaces",
+        ],
+    )
+    def test_multi_line_answer_round_trips(self, tmp_path: Path, submitted: str, stored: str) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        spec.write_text("# Spec\n\n## Open Questions\n\n1. First?\n2. Second?\n3. Third?\n\n## Design Decisions\n\nD\n")
+
+        result = write_answers("42", {"1": submitted}, project_dir=tmp_path, question_count=3)
+
+        text = spec.read_text()
+        assert result == "written"
+        questions = _extract_open_questions(text)
+        assert [q["text"] for q in questions] == ["First?", "Second?", "Third?"]
+        assert [q["answer"] for q in questions] == ["", stored, ""]
+        assert text.endswith("\n## Design Decisions\n\nD\n")
+
+    def test_an_unclosed_fence_in_an_answer_does_not_swallow_later_sections(self, tmp_path: Path) -> None:
+        from sova.core.spec_utils import _extract_section
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        spec.write_text("# Spec\n\n## Open Questions\n\n1. First?\n\n## Design Decisions\n\nD\n")
+
+        write_answers("42", {"0": "Run:\n```bash\nmake check"}, project_dir=tmp_path)
+
+        text = spec.read_text()
+        assert _extract_section(text, "Design Decisions") == "D"
+        assert _extract_open_questions(text)[0]["answer"] == "Run:\n```bash\nmake check\n```"
+
+    @pytest.mark.parametrize(
+        "answer",
+        ["```bash\nmake check\n```", "~~~\nmake check\n~~~\nthen push", "  ```bash\nmake check\n```"],
+        ids=["backtick-fence", "tilde-fence-then-text", "indented-fence"],
+    )
+    def test_an_answer_starting_with_a_fence_round_trips_and_keeps_later_sections(
+        self, tmp_path: Path, answer: str
+    ) -> None:
+        from sova.core.spec_utils import _extract_section
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        spec.write_text("# Spec\n\n## Open Questions\n\n1. First?\n2. Second?\n\n## Design Decisions\n\nD\n")
+
+        result = write_answers("42", {"0": answer}, project_dir=tmp_path, question_count=2)
+
+        text = spec.read_text()
+        assert result == "written"
+        assert _extract_section(text, "Design Decisions") == "D"
+        questions = _extract_open_questions(text)
+        assert [q["text"] for q in questions] == ["First?", "Second?"]
+        assert [q["answer"] for q in questions] == [answer, ""]
+        assert write_answers("42", {"0": answer}, project_dir=tmp_path, question_count=2) == "written"
+        assert spec.read_text() == text
+
+    def test_reanswering_a_multi_line_answer_replaces_it(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        spec.write_text("# Spec\n\n## Open Questions\n\n- First?\n- Second?\n")
+        write_answers("42", {"0": "Old:\n1. a\n2. b\n\n- c"}, project_dir=tmp_path)
+
+        write_answers("42", {"0": "New"}, project_dir=tmp_path)
+
+        text = spec.read_text()
+        assert text == "# Spec\n\n## Open Questions\n\n1. Q: First?\n   A: New\n2. Second?\n"
+        assert [q["answer"] for q in _extract_open_questions(text)] == ["New", ""]
+
+    def test_an_answered_question_containing_the_marker_keeps_its_text(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        spec.write_text("# Spec\n\n## Open Questions\n\n- Plan A: or plan B?\n")
+
+        write_answers("42", {"0": "Plan B"}, project_dir=tmp_path)
+
+        questions = _extract_open_questions(spec.read_text())
+        assert [(q["text"], q["answer"]) for q in questions] == [("Plan A: or plan B?", "Plan B")]
+
+    def test_answering_touches_only_the_open_questions_section(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        before = "# Spec\n\n**Status**: draft\n\n## Problem\n\nShould we cache?\n  trailing  \n\n## Open Questions\n\n"
+        after = "\n\n\n## Design Decisions\n\n1. Should we cache? Yes, see below.\n"
+        spec.write_text(before + "1. Should we cache?" + after)
+
+        write_answers("42", {"0": "No"}, project_dir=tmp_path)
+
+        assert spec.read_text() == before + "1. Q: Should we cache?\n   A: No" + after
+
+    def test_a_question_with_sub_points_keeps_them_when_answered(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        spec.write_text(
+            "# Spec\n\n## Open Questions\n\n1. **Storage**: which backend?\n   - SQLite\n\n   - Postgres\n2. Next?\n"
+        )
+        assert [q["text"] for q in _extract_open_questions(spec.read_text())] == [
+            "**Storage**: which backend?\n- SQLite\n\n- Postgres",
+            "Next?",
+        ]
+
+        write_answers("42", {"0": "SQLite\n- simpler"}, project_dir=tmp_path)
+
+        assert spec.read_text() == (
+            "# Spec\n\n## Open Questions\n\n1. Q: **Storage**: which backend?\n   - SQLite\n\n   - Postgres\n\n"
+            "   A: SQLite\n   - simpler\n2. Next?\n"
+        )
+        questions = _extract_open_questions(spec.read_text())
+        assert [q["answer"] for q in questions] == ["SQLite\n- simpler", ""]
+
+    def test_an_unanswered_question_with_lettered_options_has_no_answer(self) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions
+
+        text = "# Spec\n\n## Open Questions\n\n1. Which approach?\n   A: Do X\n   B: Do Y\n2. Next?\n"
+
+        assert [(q["text"], q["answer"]) for q in _extract_open_questions(text)] == [
+            ("Which approach?\nA: Do X\nB: Do Y", ""),
+            ("Next?", ""),
+        ]
+
+    def test_answering_a_question_with_lettered_options_keeps_them_in_the_question(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        spec.write_text("# Spec\n\n## Open Questions\n\n1. Which approach?\n   A: Do X\n   B: Do Y\n2. Next?\n")
+
+        write_answers("42", {"0": "Do X, then Y"}, project_dir=tmp_path, question_count=2)
+        first = spec.read_text()
+        write_answers("42", {"0": "Only X\nA: later"}, project_dir=tmp_path, question_count=2)
+
+        assert first == (
+            "# Spec\n\n## Open Questions\n\n1. Q: Which approach?\n   A\\: Do X\n   B: Do Y\n\n"
+            "   A: Do X, then Y\n2. Next?\n"
+        )
+        assert [(q["text"], q["answer"]) for q in _extract_open_questions(first)][0] == (
+            "Which approach?\nA: Do X\nB: Do Y",
+            "Do X, then Y",
+        )
+        assert [(q["text"], q["answer"]) for q in _extract_open_questions(spec.read_text())] == [
+            ("Which approach?\nA: Do X\nB: Do Y", "Only X\nA: later"),
+            ("Next?", ""),
+        ]
+
+    def test_a_blank_answer_clears_an_existing_one(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        spec.write_text("# Spec\n\n## Open Questions\n\n1. Q: First?\n   A: Yes\n2. Q: Second?\n   A: No\n")
+
+        result = write_answers("42", {"0": "  \n", "1": "No"}, project_dir=tmp_path, question_count=2)
+
+        assert result == "written"
+        assert spec.read_text() == "# Spec\n\n## Open Questions\n\n1. First?\n2. Q: Second?\n   A: No\n"
+        assert [(q["text"], q["answer"]) for q in _extract_open_questions(spec.read_text())] == [
+            ("First?", ""),
+            ("Second?", "No"),
+        ]
+
+    def test_answers_that_change_nothing_leave_the_file_untouched(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        original = "# Spec\n\n## Open Questions\n\n- Q: First?\n  A: Yes\n- Second?\n"
+        spec.write_text(original)
+
+        result = write_answers("42", {"0": "Yes", "1": ""}, project_dir=tmp_path, question_count=2)
+
+        assert result == "written"
+        assert spec.read_text() == original
+
+    def test_sub_points_are_reindented_to_the_new_marker_width(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        questions = "".join(f"- Q{n}?\n" for n in range(1, 10)) + "- Q10?\n  - option\n    - detail\n\tA: tabbed\n"
+        spec.write_text("# Spec\n\n## Open Questions\n\n" + questions)
+
+        write_answers("42", {"9": "Yes"}, project_dir=tmp_path, question_count=10)
+
+        text = spec.read_text()
+        assert text.endswith("10. Q: Q10?\n    - option\n      - detail\n      A\\: tabbed\n\n    A: Yes\n")
+        assert _extract_open_questions(text)[9] == {
+            "id": 9,
+            "text": "Q10?\n- option\n- detail\nA: tabbed",
+            "answer": "Yes",
+        }
+
+    def test_notes_in_the_section_survive_a_rewrite(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        spec.write_text(
+            "# Spec\n\n## Open Questions\n\n"
+            "(answer these first)\n"
+            "   note detail\n"
+            "- First?\n"
+            "-\n"
+            "(another note)\n"
+            "- Second?\n"
+        )
+
+        write_answers("42", {"1": "Yes"}, project_dir=tmp_path, question_count=2)
+
+        text = spec.read_text()
+        assert text == (
+            "# Spec\n\n## Open Questions\n\n"
+            "(answer these first)\n"
+            "   note detail\n\n"
+            "1. First?\n\n"
+            "-\n\n"
+            "(another note)\n\n"
+            "2. Q: Second?\n   A: Yes\n"
+        )
+        assert [(q["text"], q["answer"]) for q in _extract_open_questions(text)] == [
+            ("First?", ""),
+            ("Second?", "Yes"),
+        ]
+
+    def test_a_crlf_spec_keeps_its_line_endings(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        before = b"# Spec\r\n\r\n**Status**: draft\r\n\r\n## Open Questions\r\n\r\n"
+        after = b"\r\n\r\n## Design Decisions\r\n\r\nD\r\n"
+        spec.write_bytes(before + b"- First?\r\n- Second?" + after)
+
+        result = write_answers("42", {"0": "Yes\nbecause"}, project_dir=tmp_path, question_count=2)
+
+        assert result == "written"
+        assert spec.read_bytes() == before + b"1. Q: First?\r\n   A: Yes\r\n   because\r\n2. Second?" + after
+        assert [q["answer"] for q in _extract_open_questions(spec.read_text())] == ["Yes\nbecause", ""]
+
+    def test_an_answer_under_a_two_digit_marker_is_indented_to_its_width(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        spec.write_text("# Spec\n\n## Open Questions\n\n" + "".join(f"- Q{n}?\n" for n in range(1, 11)))
+
+        write_answers("42", {"9": "Yes:\n- because\n  - nested"}, project_dir=tmp_path)
+
+        text = spec.read_text()
+        assert text.endswith("10. Q: Q10?\n    A: Yes:\n    - because\n      - nested\n")
+        assert _extract_open_questions(text)[9]["answer"] == "Yes:\n- because\n  - nested"
+
+    def test_mixed_legacy_and_new_items_parse_and_reserialize_in_the_new_format(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        spec.write_text(
+            "# Spec\n\n## Open Questions\n\n"
+            "1. Q: Legacy? A: old answer\n"
+            "2. Q: New?\n   A: line one\n   - bullet\n"
+            "3. Unanswered?\n"
+        )
+        assert [(q["text"], q["answer"]) for q in _extract_open_questions(spec.read_text())] == [
+            ("Legacy?", "old answer"),
+            ("New?", "line one\n- bullet"),
+            ("Unanswered?", ""),
+        ]
+
+        write_answers("42", {"2": "now answered"}, project_dir=tmp_path)
+
+        assert spec.read_text() == (
+            "# Spec\n\n## Open Questions\n\n"
+            "1. Q: Legacy?\n   A: old answer\n"
+            "2. Q: New?\n   A: line one\n   - bullet\n"
+            "3. Q: Unanswered?\n   A: now answered\n"
+        )
 
     def test_extract_open_questions_skips_paren_lines(self) -> None:
         from sova.dashboard.services.spec_service import _extract_open_questions
@@ -1465,12 +1842,7 @@ class TestSpecService:
         write_answers("42", {"0": "New answer"}, project_dir=tmp_path)
 
         text = spec.read_text()
-        # Should have exactly one Q/A entry with the new answer
-        assert "Q: Use X or Y? A: New answer" in text
-        assert "Old answer" not in text
-        # Verify no corruption (no duplicate Q: or A: prefixes)
-        assert "Q: Q:" not in text
-        assert "A: New answer A:" not in text
+        assert text == "# Spec\n\n**Status**: draft\n\n## Open Questions\n\n1. Q: Use X or Y?\n   A: New answer\n"
 
         # Verify round-trip parsing still works
         questions = _extract_open_questions(text)
@@ -1539,9 +1911,10 @@ class TestSpecService:
         original = "# Spec\n\n**Status**: draft\n\n## Open Questions\n\n- Q1?\n"
         spec.write_text(original)
 
-        with capture_logs() as logs, patch.object(Path, "read_text", side_effect=OSError("disk error")):
-            write_answers("42", {"0": "answer"}, project_dir=tmp_path)
+        with capture_logs() as logs, patch.object(Path, "open", side_effect=OSError("disk error")):
+            result = write_answers("42", {"0": "answer"}, project_dir=tmp_path)
 
+        assert result == "read_failed"
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["spec.write_answers.read_failed"]
         assert spec.read_text() == original
 
@@ -1554,11 +1927,114 @@ class TestSpecService:
         original = "# Spec\n\n**Status**: draft\n\n## Open Questions\n\n- Should we use X?\n"
         spec.write_text(original)
 
-        with capture_logs() as logs, patch.object(Path, "write_text", side_effect=OSError("read-only fs")):
-            write_answers("42", {"0": "Use X"}, project_dir=tmp_path)
+        with capture_logs() as logs, patch("sova.utils.files.os.replace", side_effect=OSError("read-only fs")):
+            result = write_answers("42", {"0": "Use X"}, project_dir=tmp_path)
 
+        assert result == "write_failed"
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["spec.write_answers.write_failed"]
         assert spec.read_text() == original
+        assert [p.name for p in specs_dir.iterdir()] == ["42-test.md"]
+
+    def test_write_answers_keeps_unanswered_items_and_structure_byte_identical(self, tmp_path: Path) -> None:
+        """Answering one question never renumbers, strips or rewraps the other lines of the section."""
+        from sova.dashboard.services.spec_service import write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        untouched = (
+            "2FA or SSO?\n"
+            "**Storage**: which?\n"
+            "1.5x faster?\n"
+            "\n"
+            "### Group\n"
+            "| a | b |\n"
+            "| - | - |\n"
+            "\n"
+            "```yaml\n"
+            "A: 1\n"
+            "\n"
+            "- not a question\n"
+            "```\n"
+        )
+        spec.write_text(f"# Spec\n\n## Open Questions\n\n1. Which DB?\n\n{untouched}\n## Next\n\ntext\n")
+
+        result = write_answers("42", {"0": "SQLite"}, project_dir=tmp_path, question_count=4)
+
+        assert result == "written"
+        text = spec.read_text()
+        assert text.startswith("# Spec\n\n## Open Questions\n\n1. Q: Which DB?\n   A: SQLite\n")
+        for block in ("2FA or SSO?\n**Storage**: which?\n1.5x faster?\n", "### Group\n| a | b |\n| - | - |\n"):
+            assert block in text
+        assert "```yaml\nA: 1\n\n- not a question\n```\n" in text
+        assert text.endswith("\n## Next\n\ntext\n")
+
+    def test_write_answers_keeps_a_parenthesis_or_bracket_marker_question(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        spec.write_text("# Spec\n\n## Open Questions\n\n1) Which?\n2) Other?\n")
+
+        write_answers("42", {"1": "Yes"}, project_dir=tmp_path, question_count=2)
+
+        assert spec.read_text() == "# Spec\n\n## Open Questions\n\n1. Which?\n2. Q: Other?\n   A: Yes\n"
+        assert [(q["text"], q["answer"]) for q in _extract_open_questions(spec.read_text())] == [
+            ("Which?", ""),
+            ("Other?", "Yes"),
+        ]
+
+    def test_a_bare_question_can_be_answered(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        spec.write_text("# Spec\n\n## Open Questions\n\n2FA or SSO?\n")
+
+        write_answers("42", {"0": "SSO"}, project_dir=tmp_path, question_count=1)
+
+        assert [(q["text"], q["answer"]) for q in _extract_open_questions(spec.read_text())] == [("2FA or SSO?", "SSO")]
+
+    def test_a_fenced_answer_marker_in_a_question_is_neither_escaped_nor_an_answer(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.spec_service import _extract_open_questions, write_answers
+
+        specs_dir = tmp_path / ".claude" / "specs"
+        specs_dir.mkdir(parents=True)
+        spec = specs_dir / "42-test.md"
+        fenced = "   Example:\n   ```yaml\n   A: 1\n   ```\n   A: option two\n"
+        spec.write_text(f"# Spec\n\n## Open Questions\n\n1. Which?\n{fenced}2. Other?\n")
+
+        write_answers("42", {"1": "Yes"}, project_dir=tmp_path, question_count=2)
+
+        text = spec.read_text()
+        assert "   A: 1\n" in text
+        assert "A\\: 1" not in text
+        assert "   A\\: option two\n" in text
+        assert [(q["text"], q["answer"]) for q in _extract_open_questions(text)] == [
+            ("Which?\nExample:\n```yaml\nA: 1\n```\nA: option two", ""),
+            ("Other?", "Yes"),
+        ]
+
+    def test_a_fenced_answer_marker_does_not_end_a_legacy_question(self) -> None:
+        from sova.core.spec_utils import parse_open_questions
+
+        text = "## Open Questions\n\n1. Q: Which?\n   ```yaml\n   A: 1\n   ```\n   A: two\n"
+
+        (question,) = parse_open_questions(text)
+
+        assert question.answer == "two"
+        assert "A: 1" in question.text
+
+    def test_many_blank_lines_before_the_answer_parse(self) -> None:
+        from sova.core.spec_utils import parse_open_questions
+
+        text = "## Open Questions\n\n1. Q: Which?\n   - a\n" + "   \n" * 20000 + "   A: yes\n"
+
+        (question,) = parse_open_questions(text)
+
+        assert question.answer == "yes"
 
 
 # ---------------------------------------------------------------------------
@@ -1726,15 +2202,81 @@ class TestSpecRouter:
 
         with (
             patch.object(spec_service, "approve_spec", return_value={"status": "approved"}),
-            patch.object(spec_service, "write_answers") as mock_write,
+            patch.object(spec_service, "write_answers", return_value=spec_service.AnswerWrite.WRITTEN) as mock_write,
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock, return_value=True),
             patch.object(control_service, "start_agent", new_callable=AsyncMock, return_value={"pid": 1}),
             patch.object(handoff_service, "clear_handoff"),
         ):
-            req = ApproveRequest(answers={"0": "Use X"})
+            req = ApproveRequest(answers={"0": "Use X"}, question_count=2)
             await approve_spec("42", req=req)
 
-        mock_write.assert_called_once_with("42", {"0": "Use X"})
+        mock_write.assert_called_once_with("42", {"0": "Use X"}, question_count=2)
+
+    @pytest.mark.parametrize(
+        ("spec_text", "question_count", "status_code"),
+        [
+            (None, 1, 404),
+            ("# Spec\n\n**Status**: draft\n\n## Open Questions\n\n- Q1?\n- Q2?\n", 1, 409),
+            ("# Spec\n\n**Status**: draft\n", 1, 409),
+        ],
+        ids=["spec-missing", "question-count-changed", "no-questions"],
+    )
+    async def test_approve_refuses_when_an_answer_is_not_written(
+        self, _spec_dir: Path, spec_text: str | None, question_count: int, status_code: int
+    ) -> None:
+        from fastapi import HTTPException
+
+        from sova.dashboard.routers.spec import ApproveRequest, approve_spec
+        from sova.dashboard.services import control_service
+
+        spec = _spec_dir / "42-test.md"
+        if spec_text is not None:
+            spec.write_text(spec_text)
+
+        with (
+            patch("sova.core.spec_utils.get_project_dir", return_value=_spec_dir.parent.parent),
+            patch.object(control_service, "start_agent", new_callable=AsyncMock) as start,
+        ):
+            with pytest.raises(HTTPException) as excinfo:
+                await approve_spec("42", req=ApproveRequest(answers={"0": "Use X"}, question_count=question_count))
+
+        assert excinfo.value.status_code == status_code
+        start.assert_not_called()
+        if spec_text is not None:
+            assert spec.read_text() == spec_text
+
+    def test_answers_without_a_question_count_are_refused(self) -> None:
+        from pydantic import ValidationError
+
+        from sova.dashboard.routers.spec import ApproveRequest
+
+        with pytest.raises(ValidationError, match="question_count is required"):
+            ApproveRequest(answers={"0": "Use X"})
+        assert ApproveRequest().question_count is None
+        assert ApproveRequest(answers={"0": "Use X"}, question_count=1).question_count == 1
+
+    async def test_approve_refuses_when_the_spec_write_fails(self, _spec_dir: Path) -> None:
+        from fastapi import HTTPException
+
+        from sova.dashboard.routers.spec import ApproveRequest, approve_spec
+        from sova.dashboard.services import control_service
+
+        spec = _spec_dir / "42-test.md"
+        original = "# Spec\n\n**Status**: draft\n\n## Open Questions\n\n- Q1?\n"
+        spec.write_text(original)
+
+        with (
+            patch("sova.core.spec_utils.get_project_dir", return_value=_spec_dir.parent.parent),
+            patch("sova.utils.files.os.replace", side_effect=OSError("disk full")),
+            patch.object(control_service, "start_agent", new_callable=AsyncMock) as start,
+        ):
+            with pytest.raises(HTTPException) as excinfo:
+                await approve_spec("42", req=ApproveRequest(answers={"0": "Use X"}, question_count=1))
+
+        assert excinfo.value.status_code == 503
+        assert excinfo.value.detail == "Failed to write the answers into the spec file"
+        assert spec.read_text() == original
+        start.assert_not_called()
 
     async def test_revise_clears_handoff_after_spawn(self) -> None:
         from sova.dashboard.routers.spec import revise_spec
