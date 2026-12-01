@@ -25,7 +25,7 @@ from sova.dashboard.services import pr_service, work_state
 from sova.dashboard.services.work_state import WorkItemState, state_color, state_label
 from sova.supervisor.dependency_graph import DependencyGraph
 from tests.conftest import AGENTS_PAGE_JS_DIR, DASHBOARD_DIR, WORK_PAGE_JS_DIR
-from tests.core_js import NODE_CORE_JS_READER, core_js_source, is_core_js
+from tests.core_js import NODE_CORE_JS_READER, core_js, core_js_source, is_core_js
 
 _STATIC = DASHBOARD_DIR / "static"
 _TEMPLATES = DASHBOARD_DIR / "templates"
@@ -2670,6 +2670,46 @@ class TestSharedHelpersHaveOneDefinition:
         proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout.strip() == '["&lt;a href=&quot;x&quot;&gt;&#39;","0",""]'
+
+
+class TestOneStepLabelTable:
+    """#1277: the status badge, the step pipeline bar and the run page read one table of step labels."""
+
+    def test_only_one_step_label_table_exists(self) -> None:
+        pages = [p for p in [*_TEMPLATES.glob("*.html"), *(_STATIC / "js").rglob("*.js")] if not is_core_js(p)]
+        sources = [_CORE_JS, *(p.read_text(encoding="utf-8") for p in pages)]
+        tables = [name for src in sources for name in re.findall(r"\b(?:var|const|let)\s+(\w*STEP_LABELS\w*)\s*=", src)]
+        assert tables == ["STEP_LABELS"]
+        assert "labels = {" not in core_js("pipeline.js"), "the pipeline bar keeps no per-variant label map"
+
+    def test_short_and_running_labels_fall_back_to_the_step_name(self) -> None:
+        _require_node("node is required to run the step label helpers")
+        start = _CORE_JS.index("var STEP_LABELS = {")
+        table = _CORE_JS[start : _CORE_JS.index("\n};\n", start) + 4]
+        helpers = _js_function(_CORE_JS, "function stepShortLabel(") + _js_function(
+            _CORE_JS, "function stepRunningLabel("
+        )
+        steps = ["develop", "rearrange_commits", "address_review", "new_step", "constructor"]
+        script = (
+            table
+            + helpers
+            + f"\nconst steps = {json.dumps(steps)};"
+            + "\nconsole.log(JSON.stringify(steps.map((s) => [stepShortLabel(s), stepRunningLabel(s)])));"
+        )
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout) == [
+            ["Develop", "Developing"],
+            ["Rearrange", "Rearrange commits"],
+            ["Address", "Addressing review"],
+            ["new_step", "New step"],
+            ["constructor", "Constructor"],
+        ]
+
+    def test_the_run_page_names_its_steps_from_the_table(self) -> None:
+        run_detail = (_TEMPLATES / "run_detail.html").read_text(encoding="utf-8")
+        assert "stepShortLabel(s.step_name)" in run_detail
+        assert "STEP_LABELS" not in run_detail
 
 
 class TestSupervisorGraphLegend:

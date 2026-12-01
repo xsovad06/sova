@@ -342,7 +342,7 @@ class TestDashboardHealth:
     async def test_status_badge_has_step_label_mapping(self, client: AsyncClient) -> None:
         resp = await client.get("/static/js/core/status.js")
         js = resp.text
-        assert "_STEP_LABELS" in js
+        assert "var STEP_LABELS = {" in js
         assert "_WAITING_STEPS" in js
         assert "_computeBadgeLabel" in js
         assert "_getBadgeColors" in js
@@ -416,11 +416,10 @@ class TestDashboardHealth:
         # Verify non-waiting steps like 'develop' have explicit labels
         import re
 
-        labels_match = re.search(r"_STEP_LABELS\s*=\s*\{([^}]+)\}", js)
+        labels_match = re.search(r"var STEP_LABELS = \{(.*?)\n\};", js, re.DOTALL)
         assert labels_match
-        # develop should map to 'Developing', not be in _WAITING_STEPS
-        assert "develop:" in labels_match.group(1)
-        assert "'Developing'" in labels_match.group(1) or '"Developing"' in labels_match.group(1)
+        # develop runs as 'Developing', and is not in _WAITING_STEPS
+        assert re.search(r"^\s*develop:\s*\{[^}]*running: 'Developing'", labels_match.group(1), re.MULTILINE)
 
     async def test_badge_fallback_label_capitalizes_first_letter(self, client: AsyncClient) -> None:
         """Verify unmapped steps get capitalized fallback labels."""

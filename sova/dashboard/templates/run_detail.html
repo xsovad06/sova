@@ -524,7 +524,7 @@ function _stepRowHtml(s, isOutputTarget) {
   var statusClasses = _stepStatusClasses(s.status);
   var dotCls = statusClasses.dot;
   var statusCls = statusClasses.text;
-  var label = STEP_LABELS[s.step_name] || s.step_name;
+  var label = stepShortLabel(s.step_name);
   var dur = s.duration_formatted || formatDuration(s.duration_ms) || '--';
   var cost = s.cost_usd != null ? '$' + parseFloat(s.cost_usd).toFixed(4) : '--';
 
