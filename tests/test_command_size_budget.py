@@ -78,7 +78,10 @@ _COMMAND_CAPS: dict[str, int] = {
     # double-dash check that runs before the review is posted.
     # Issue #1418 raised this by 1,200 for the per-criterion acceptance check that replaced the PR body's
     # closing verdicts.
-    "review-pr.md": 23_700,
+    # Issue #1439 raised this by 1,200 for reading the diff, findings and body with errors="replace", for the
+    # guards that post nothing when build_payload fails, the inline strip fails or the helper is importable,
+    # and for the double-dash check on the helper-unavailable fallback's body.
+    "review-pr.md": 24_900,
 }
 # Skill directory name -> cap for its SKILL.md. Only skills over _DEFAULT_SKILL_CAP belong here.
 _SKILL_CAPS: dict[str, int] = {

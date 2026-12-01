@@ -266,7 +266,9 @@ command-driven review and an autonomous one produce identical output. A
 blocking finding that maps to a diff line becomes its own inline comment, and
 `build_payload` collapses that same finding's body entry to
 `see inline comment above.` rather than repeating its full text; the `sova-address-pr` skill
-reads the text back out of the inline comment.
+reads the text back out of the inline comment. Both artifacts are read with
+`errors='replace'`, so a diff holding non-UTF-8 bytes (a windows-1250 file)
+still builds: only line structure matters for the inline comments.
 
 ```bash
 # ARTIFACT_PREFIX must equal the exact value computed in Step 1 (this block
@@ -282,20 +284,26 @@ build_payload() {
   EVENT="$1" REVISE_AT="$REVISE_AT" BLOCK_AT="$BLOCK_AT" python3 -c "
 import os, sys
 from sova.roles._review_comments import build_review_payload_from_json
-print(build_review_payload_from_json(
-    open(sys.argv[1]).read(), open(sys.argv[2]).read(), os.environ['EVENT'],
+R = dict(encoding='utf-8', errors='replace')
+sys.stdout.write(build_review_payload_from_json(
+    open(sys.argv[1], **R).read(), open(sys.argv[2], **R).read(), os.environ['EVENT'],
     revise_at=int(os.environ['REVISE_AT']), block_at=int(os.environ['BLOCK_AT'])))
 " "${ARTIFACT_PREFIX}-findings.json" "${ARTIFACT_PREFIX}-diff.txt" \
     > "${ARTIFACT_PREFIX}-payload.json"
 }
 
-build_payload "$EVENT"
+# A failed or empty build stops here with the Python error and posts nothing.
+P="${ARTIFACT_PREFIX}-payload.json"
+if ! build_payload "$EVENT" || [ ! -s "$P" ]; then
+  echo "build_payload failed: nothing posted" >&2
+  exit 1
+fi
 # Never post a space-dash-dash-space separator: rewrite the findings and rebuild first.
-if grep -n ' -- ' "${ARTIFACT_PREFIX}-body.md" "${ARTIFACT_PREFIX}-payload.json"; then
+if grep -n ' -- ' "${ARTIFACT_PREFIX}-body.md" "$P"; then
   echo 'double-dash separator in review body: rewrite before posting' >&2
   exit 1
 fi
-gh api repos/<OWNER>/<REPO>/pulls/<PR_NUMBER>/reviews --method POST --input "${ARTIFACT_PREFIX}-payload.json"
+gh api repos/<OWNER>/<REPO>/pulls/<PR_NUMBER>/reviews --method POST --input "$P"
 ```
 
 Three fallbacks, in order, each mirroring what the Reviewer role does. Each
@@ -317,14 +325,18 @@ rather than relying on anything surviving from the main attempt.
      EVENT="$1" REVISE_AT="$REVISE_AT" BLOCK_AT="$BLOCK_AT" python3 -c "
 import os, sys
 from sova.roles._review_comments import build_review_payload_from_json
-print(build_review_payload_from_json(
-    open(sys.argv[1]).read(), open(sys.argv[2]).read(), os.environ['EVENT'],
+R = dict(encoding='utf-8', errors='replace')
+sys.stdout.write(build_review_payload_from_json(
+    open(sys.argv[1], **R).read(), open(sys.argv[2], **R).read(), os.environ['EVENT'],
     revise_at=int(os.environ['REVISE_AT']), block_at=int(os.environ['BLOCK_AT'])))
 " "${ARTIFACT_PREFIX}-findings.json" "${ARTIFACT_PREFIX}-diff.txt" \
        > "${ARTIFACT_PREFIX}-payload.json"
    }
-   build_payload COMMENT
    P="${ARTIFACT_PREFIX}-payload.json"
+   if ! build_payload COMMENT || [ ! -s "$P" ]; then
+     echo "build_payload failed: nothing posted" >&2
+     exit 1
+   fi
    gh api repos/<OWNER>/<REPO>/pulls/<PR_NUMBER>/reviews --method POST --input "$P"
    ```
 2. **Rejected inline comment** (422 naming a line or position): one finding
@@ -338,17 +350,21 @@ print(build_review_payload_from_json(
    ```bash
    ARTIFACT_PREFIX="<the exact value computed in Step 1>"
    P="${ARTIFACT_PREFIX}-payload.json"
-   python3 -c "
+   if ! python3 -c "
 import json, sys
-d = json.load(open(sys.argv[1]))
+R = dict(encoding='utf-8', errors='replace')
+d = json.load(open(sys.argv[1], **R))
 d['comments'] = []
-d['body'] = open(sys.argv[2]).read()
-json.dump(d, open(sys.argv[1], 'w'))
-" "$P" "${ARTIFACT_PREFIX}-body.md"
+d['body'] = open(sys.argv[2], **R).read()
+json.dump(d, open(sys.argv[1], 'w', encoding='utf-8'))
+" "$P" "${ARTIFACT_PREFIX}-body.md"; then
+     echo "could not strip the inline comments: nothing posted" >&2
+     exit 1
+   fi
    gh api repos/<OWNER>/<REPO>/pulls/<PR_NUMBER>/reviews --method POST --input "$P"
    ```
-3. **Helper unavailable** (SOVA not importable or the diff file missing, so the
-   payload file is empty or invalid JSON): fall back to the body-only form,
+3. **Helper unavailable** (`build_payload` stopped because SOVA is not
+   importable or the diff file is missing): fall back to the body-only form,
    posting the body Step 6 saved to `${ARTIFACT_PREFIX}-body.md`:
    ```bash
    ARTIFACT_PREFIX="<the exact value computed in Step 1>"
@@ -356,7 +372,16 @@ json.dump(d, open(sys.argv[1], 'w'))
    # (always COMMENT on your own PR, where GitHub rejects the other two).
    EVENT=<the EVENT used in the main attempt>
    BODY_FILE="${ARTIFACT_PREFIX}-body.md"
+   # Only a missing helper or diff qualifies: other build failures post nothing.
+   if python3 -c 'from sova.roles._review_comments import build_review_payload_from_json' 2>/dev/null && [ -s "${ARTIFACT_PREFIX}-diff.txt" ]; then
+     echo "build_payload failed with the helper available: fix it, nothing posted" >&2
+     exit 1
+   fi
    [ -s "$BODY_FILE" ] || { echo "Empty $BODY_FILE: write it per Step 6's fallback first" >&2; exit 1; }
+   if grep -n ' -- ' "$BODY_FILE"; then
+     echo 'double-dash separator in review body: rewrite before posting' >&2
+     exit 1
+   fi
    gh api repos/<OWNER>/<REPO>/pulls/<PR_NUMBER>/reviews -f event="$EVENT" -f body="$(cat "$BODY_FILE")"
    ```
 

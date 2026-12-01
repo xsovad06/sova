@@ -1052,12 +1052,17 @@ def build_review_payload_from_json(
     ``diff_text`` is the PR diff (``gh pr diff``). ``event`` is APPROVE,
     REQUEST_CHANGES or COMMENT. Returns a JSON string for ``gh api --input``.
 
-    For CLI use from the /review-pr command::
+    For CLI use from the /review-pr command, reading both files with
+    ``errors="replace"`` so a diff holding non-UTF-8 bytes still builds (only its
+    line structure matters here), and posting only a successful, non-empty build::
 
         python3 -c "import os, sys; \
             from sova.roles._review_comments import build_review_payload_from_json; \
-            print(build_review_payload_from_json(open(sys.argv[1]).read(), \
-                open(sys.argv[2]).read(), os.environ['EVENT']))" findings.json diff.txt
+            R = dict(encoding='utf-8', errors='replace'); \
+            print(build_review_payload_from_json(open(sys.argv[1], **R).read(), \
+                open(sys.argv[2], **R).read(), os.environ['EVENT']))" \
+            findings.json diff.txt > payload.json && [ -s payload.json ] && \
+            gh api repos/OWNER/REPO/pulls/N/reviews --method POST --input payload.json
     """
     from sova.git.diff import parse_diff_lines
 
