@@ -52,6 +52,11 @@ def _scan_fences(lines: list[str]) -> tuple[list[bool], str]:
     return flags, opener
 
 
+def fenced_line_flags(lines: list[str]) -> list[bool]:
+    """Flag each of *lines* that belongs to a fenced code block (fence lines included), per GFM rules."""
+    return _scan_fences(lines)[0]
+
+
 def close_unterminated_fence(text: str) -> str:
     """Append a closing fence when *text* ends inside a fenced code block.
 
@@ -71,6 +76,27 @@ def close_unterminated_fence(text: str) -> str:
 _strip_fenced_blocks = mask_fenced_blocks
 
 
+def section_span(text: str, heading: str, *, ignore_case: bool = False) -> tuple[int, int] | None:
+    """Return the ``[start, end)`` offsets of a ``## heading`` section's body in *text*, or ``None``.
+
+    The body runs from the end of the heading line to the next ``## `` heading or EOF, with
+    its surrounding whitespace included, so a caller can splice a new body in and leave every
+    other byte of *text* as it was. Boundaries follow :func:`extract_section`.
+    """
+    # Build a "mask" with code fences blanked out for boundary detection
+    masked = mask_fenced_blocks(text)
+
+    pattern = rf"^##[ \t]+{re.escape(heading)}[ \t\r]*$"
+    flags = re.MULTILINE | (re.IGNORECASE if ignore_case else 0)
+    match = re.search(pattern, masked, flags)
+    if not match:
+        return None
+    start = match.end()
+    next_heading = re.search(r"^##[ \t]", masked[start:], re.MULTILINE)
+    # Positions found in the masked text index the original text directly
+    return start, start + next_heading.start() if next_heading else len(text)
+
+
 def extract_section(text: str, heading: str, *, ignore_case: bool = False) -> str:
     """Extract the content of a markdown section (between ## heading and next ## or EOF).
 
@@ -83,19 +109,10 @@ def extract_section(text: str, heading: str, *, ignore_case: bool = False) -> st
     matches a newline, which would let a bare ``##`` line borrow the next
     line's text as its heading.
     """
-    # Build a "mask" with code fences blanked out for boundary detection
-    masked = mask_fenced_blocks(text)
-
-    pattern = rf"^##[ \t]+{re.escape(heading)}[ \t\r]*$"
-    flags = re.MULTILINE | (re.IGNORECASE if ignore_case else 0)
-    match = re.search(pattern, masked, flags)
-    if not match:
+    span = section_span(text, heading, ignore_case=ignore_case)
+    if span is None:
         return ""
-    start = match.end()
-    next_heading = re.search(r"^##[ \t]", masked[start:], re.MULTILINE)
-    # Use positions found in the masked text to slice the original text
-    section = text[start : start + next_heading.start()] if next_heading else text[start:]
-    return section.strip()
+    return text[span[0] : span[1]].strip()
 
 
 def remove_section(text: str, heading: str) -> str:

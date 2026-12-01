@@ -25,6 +25,21 @@ class TestReadTextOrNone:
         path.write_bytes(b"\xff\xfe\x00bad")
         assert read_text_or_none(path) is None
 
+    def test_translates_line_endings_by_default(self, tmp_path: Path) -> None:
+        path = tmp_path / "file.txt"
+        path.write_bytes(b"one\r\ntwo\r\n")
+        assert read_text_or_none(path) == "one\ntwo\n"
+
+    def test_newline_empty_keeps_line_endings(self, tmp_path: Path) -> None:
+        path = tmp_path / "file.txt"
+        path.write_bytes(b"one\r\ntwo\n")
+        assert read_text_or_none(path, newline="") == "one\r\ntwo\n"
+
+    def test_newline_empty_non_utf8_content_returns_none(self, tmp_path: Path) -> None:
+        path = tmp_path / "file.txt"
+        path.write_bytes(b"\xff\xfe")
+        assert read_text_or_none(path, newline="") is None
+
 
 class TestReadJsonOrNone:
     def test_missing_file_returns_none(self, tmp_path: Path) -> None:
