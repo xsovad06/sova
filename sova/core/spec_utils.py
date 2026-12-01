@@ -9,17 +9,19 @@ from __future__ import annotations
 import hashlib
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sova.config.context import get_project_dir
 from sova.utils.logging import get_logger
-from sova.utils.markdown import _strip_fenced_blocks
+from sova.utils.markdown import _strip_fenced_blocks, fenced_line_flags
 from sova.utils.markdown import extract_section as _extract_section
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sova.adapters.base import Task
 
 log = get_logger(component="core.spec_utils")
@@ -501,38 +503,264 @@ def _find_answer_marker(text: str) -> int | None:
         start = idx + 1
 
 
-def _extract_open_questions(text: str) -> list[dict]:
-    """Extract open questions from the spec."""
+# Minimum indent of every answer line: at least the width of the item's "N. " marker (wider from N = 10 on), so
+# GitHub and the dashboard render the answer inside its question's list item, and an answer line can never start
+# a new item.
+_ANSWER_INDENT = "   "
+# A real Markdown list marker (a bullet, or up to nine digits then "." or ")") and the space after it. Anything else
+# at the start of a line ("2FA?", "**Bold** question?", "1.5x faster?") is question text, never stripped.
+_LIST_MARKER_RE = re.compile(r"(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)")
+# An unindented line that is Markdown structure rather than a question: a heading, table row or block quote.
+_STRUCTURAL_LINE_RE = re.compile(r"#{1,6}(?:\s|$)|[|>]")
+# The answer marker, and how a question sub-point that starts with it is written so it is never read as the start
+# of the answer ("A\:" renders as "A:", as ":" is escapable Markdown punctuation).
+_ANSWER_MARKER = "A:"
+_ESCAPED_ANSWER_MARKER = "A\\:"
+# Markdown's tab stop, used to measure a sub-point's indent.
+_TAB_WIDTH = 4
+
+
+@dataclass
+class OpenQuestion:
+    """One item of a spec's Open Questions section.
+
+    ``lines`` holds the question: its first line without the list marker or ``Q:`` prefix, then any continuation
+    lines (sub-points) exactly as written, except that an escaped answer marker is read back as ``A:``. ``answer``
+    is "" for an unanswered question. ``bare`` marks an item with no list marker (``2FA or SSO?``), which an
+    unanswered rewrite keeps exactly as written instead of numbering it.
+    """
+
+    lines: list[str]
+    answer: str = ""
+    bare: bool = field(default=False, compare=False)
+
+    @property
+    def text(self) -> str:
+        return "\n".join(line.strip() for line in self.lines).strip()
+
+
+@dataclass
+class OpenQuestionsNote:
+    """Open Questions lines that are not a question, kept as written when the section is rewritten.
+
+    A ``(`` note line with its indented lines, or an item with no text.
+    """
+
+    lines: list[str]
+
+
+OpenQuestionsSegment = OpenQuestion | OpenQuestionsNote
+
+
+def _open_question_blocks(content: str) -> list[tuple[bool, list[str]]]:
+    """Group the Open Questions section's lines into blocks, each ``(is_item, lines)``.
+
+    An unindented line starts an item, except a ``(`` line, a heading, table row or block quote, and a fenced code
+    block, which start a note (a run of such structure lines is one note, and a fence runs from its opener to its
+    closer with every line kept as written). An indented line continues the current block (or starts a note before
+    the first one), and so do blank lines when an indented line follows them.
+    """
+    blocks: list[tuple[bool, list[str]]] = []
+    current: list[str] | None = None
+    structural = False
+    blank_run = 0
+    lines = content.split("\n")
+    in_fence = False
+    for raw, fenced in zip(lines, fenced_line_flags(lines), strict=True):
+        if fenced and in_fence and current is not None:
+            current.append(raw.rstrip("\r"))
+            continue
+        in_fence = fenced
+        line = raw.rstrip()
+        if not line:
+            blank_run += 1
+            continue
+        is_structure = not line[0].isspace() and not fenced and bool(_STRUCTURAL_LINE_RE.match(line))
+        if line[0].isspace() and current is not None:
+            current.extend([""] * blank_run)
+            current.append(line)
+        elif is_structure and structural and blank_run == 0 and current is not None:
+            current.append(line)
+        else:
+            current = [line]
+            structural = is_structure
+            is_note = line[0].isspace() or line.startswith("(") or fenced or is_structure
+            blocks.append((not is_note, current))
+        blank_run = 0
+    if blocks:
+        last = blocks[-1][1]
+        while last and not last[-1]:
+            last.pop()
+    return blocks
+
+
+def _answer_indent(marker: str) -> int:
+    """Width of the answer indent under an item whose list marker is *marker* (e.g. ``"10. "``)."""
+    return max(len(marker.rstrip()) + 1, len(_ANSWER_INDENT))
+
+
+def _dedent_answer_line(line: str, width: int) -> str:
+    """Remove the writer's answer indent (up to *width* spaces, or one tab) from *line*."""
+    if line.startswith("\t"):
+        return line[1:]
+    return line[min(len(line) - len(line.lstrip(" ")), width) :]
+
+
+def _split_indent(line: str) -> tuple[str, str]:
+    """Split *line* into its leading whitespace and the rest."""
+    stripped = line.lstrip()
+    return line[: len(line) - len(stripped)], stripped
+
+
+def _question_lines(first: str, sub_points: list[str]) -> list[str]:
+    """The question's lines: *first*, then *sub_points* without trailing blank lines and with markers unescaped.
+
+    A line inside a fenced code block is kept exactly as written: a backslash is literal there.
+    """
+    end = len(sub_points)
+    while end and not sub_points[end - 1]:
+        end -= 1
+    sub_points = sub_points[:end]
+    lines = [first]
+    for line, fenced in zip(sub_points, fenced_line_flags(sub_points), strict=True):
+        indent, stripped = _split_indent(line)
+        if not fenced and stripped.startswith(_ESCAPED_ANSWER_MARKER):
+            line = indent + _ANSWER_MARKER + stripped[len(_ESCAPED_ANSWER_MARKER) :]
+        lines.append(line)
+    return lines
+
+
+def _parse_open_question(block: list[str]) -> OpenQuestion:
+    """Split one item into its question and answer: the answer starts at the item's first ``A:`` line.
+
+    Only a ``Q:`` item has an answer, as only ``render_open_questions()`` and the legacy form write one: an ``A:``
+    sub-point under any other item (a researcher's "A: option one") stays part of the question, and the writer
+    escapes such a sub-point once the item is answered. A ``Q:`` item with no ``A:`` line falls back to the legacy
+    single-line ``Q: ... A: ...`` form. The ``A:`` line wins so a question whose own text contains " A:" is never
+    split by the legacy rule once it is answered.
+    """
+    marker = _LIST_MARKER_RE.match(block[0])
+    first = block[0][marker.end() :] if marker else block[0]
+    rest = block[1:]
+    if not first.startswith("Q:"):
+        return OpenQuestion(_question_lines(first, rest), bare=marker is None)
+    question = first[2:].strip()
+    width = _answer_indent(block[0][: len(block[0]) - len(first)])
+    for i, (line, fenced) in enumerate(zip(rest, fenced_line_flags(rest), strict=True)):
+        stripped = line.lstrip()
+        if not fenced and stripped.startswith(_ANSWER_MARKER):
+            head = stripped[2:].removeprefix(" ")
+            # A bare "A:" line puts the answer's first line on the next one (see _render_open_question()).
+            tail = [_dedent_answer_line(x, width) for x in rest[i + 1 :]]
+            answer_lines = [head, *tail] if head.strip() else tail
+            answer = "\n".join(answer_lines).rstrip()
+            return OpenQuestion(_question_lines(question, rest[:i]), answer if answer.strip() else "")
+    body = first[2:]
+    # A long run of spaces with no " A:" marker made both a negative-lookahead scan and a backtracking "\s+A:"
+    # regex super-linear (each rescans the whole remaining run from every position in the run). A direct
+    # str.find() for the literal "A:" is unambiguous and O(n).
+    sep = _find_answer_marker(body)
+    if sep is not None:
+        answer = "\n".join([body[sep + 2 :], *(_dedent_answer_line(x, width) for x in rest)]).strip()
+        return OpenQuestion([body[:sep].strip()], answer)
+    return OpenQuestion(_question_lines(question, rest))
+
+
+def parse_open_questions_section(text: str) -> list[OpenQuestionsSegment]:
+    """Parse the spec's Open Questions section into its questions and notes, in order. Linear in *text*'s length."""
     content = _extract_section(text, "Open Questions")
     normalized = content.strip().lower() if content else ""
     if not normalized or normalized.startswith("(omit") or normalized.startswith("none"):
         return []
+    segments: list[OpenQuestionsSegment] = []
+    for is_item, lines in _open_question_blocks(content):
+        question = _parse_open_question(lines) if is_item else None
+        if question is not None and (question.text or question.answer):
+            segments.append(question)
+        else:
+            segments.append(OpenQuestionsNote(lines))
+    return segments
 
-    questions = []
-    question_id = 0
-    for line in content.split("\n"):
-        line = line.strip()
-        if not line or line.startswith("("):
-            continue
-        # Strip list markers
-        cleaned = re.sub(r"^[-*\d.]+\s*", "", line)
-        if not cleaned:
-            continue
-        # Detect Q: ... A: ... format written by write_answers(). A long run
-        # of spaces with no " A:" marker made both a negative-lookahead scan
-        # and a backtracking "\s+A:" regex super-linear (each rescans the
-        # whole remaining run from every position in the run). A direct
-        # str.find() for the literal "A:" is unambiguous here and O(n).
-        answer = ""
-        if cleaned.startswith("Q:"):
-            rest = cleaned[2:]
-            sep = _find_answer_marker(rest)
-            if sep is not None:
-                cleaned = rest[:sep].strip()
-                answer = rest[sep + 2 :].strip()
-            else:
-                cleaned = rest.strip()
-        questions.append({"id": question_id, "text": cleaned, "answer": answer})
-        question_id += 1
 
-    return questions
+def parse_open_questions(text: str) -> list[OpenQuestion]:
+    """Parse the spec's Open Questions section into its questions, in order. Linear in the length of *text*."""
+    return [segment for segment in parse_open_questions_section(text) if isinstance(segment, OpenQuestion)]
+
+
+def _indent_width(indent: str) -> int:
+    return len(indent.expandtabs(_TAB_WIDTH))
+
+
+def _render_sub_points(sub_points: list[str], indent: str) -> list[str]:
+    """Re-indent *sub_points* under *indent*, keeping their relative nesting, with any answer marker escaped.
+
+    A line inside a fenced code block is not escaped: a backslash would change the code.
+    """
+    split = [_split_indent(line) for line in sub_points]
+    base = min((_indent_width(lead) for lead, stripped in split if stripped), default=0)
+    out: list[str] = []
+    for (lead, stripped), fenced in zip(split, fenced_line_flags(sub_points), strict=True):
+        if not stripped:
+            out.append("")
+            continue
+        if not fenced and stripped.startswith(_ANSWER_MARKER):
+            stripped = _ESCAPED_ANSWER_MARKER + stripped[len(_ANSWER_MARKER) :]
+        out.append(indent + " " * (_indent_width(lead) - base) + stripped)
+    return out
+
+
+def _render_open_question(number: int, question: OpenQuestion) -> list[str]:
+    first, *sub_points = question.lines
+    indent = " " * _answer_indent(f"{number}.")
+    prefix = "Q: " if question.answer else ""
+    # An unanswered item with no list marker is written back as it was found, never numbered.
+    head = first if question.bare and not question.answer else f"{number}. {prefix}{first}"
+    out = [head.rstrip(), *_render_sub_points(sub_points, indent)]
+    if question.answer:
+        if sub_points:
+            # Directly after a sub-point the answer would be a lazy continuation of that sub-point's paragraph.
+            out.append("")
+        lines = question.answer.split("\n")
+        if lines[0].lstrip().startswith(("```", "~~~")):
+            # After "A: " a fence line is plain text, so its closer would open a fence that masks every later
+            # "## " heading; on a line of its own, indented like the rest of the answer, it stays a fence.
+            out.append(f"{indent}A:")
+        else:
+            out.append(f"{indent}A: {lines.pop(0)}".rstrip())
+        out.extend(f"{indent}{line}" if line else "" for line in lines)
+    return out
+
+
+def render_open_questions(segments: Sequence[OpenQuestionsSegment]) -> str:
+    """Serialize *segments* as the Open Questions section body, in the one canonical format.
+
+    An answered item is ``N. Q: <question>``, then ``A: <first answer line>`` and the remaining answer lines, all
+    indented by the width of ``N. `` (an answer whose first line is a code fence gets a bare ``A:`` line with the
+    fence beneath it, so the fence still opens and closes); an unanswered one is ``N. <question>``, or the line
+    as written when it had no list marker. Question sub-points are re-indented to that width with their relative
+    nesting kept, and a blank line separates them from the answer. A note is kept as written, set off by blank
+    lines. :func:`parse_open_questions_section` reads it back unchanged.
+    """
+    out: list[str] = []
+    number = 0
+    previous_was_note = False
+    for segment in segments:
+        is_note = isinstance(segment, OpenQuestionsNote)
+        if out and (is_note or previous_was_note):
+            out.append("")
+        if isinstance(segment, OpenQuestionsNote):
+            out.extend(segment.lines)
+        else:
+            if not (segment.bare and not segment.answer):
+                number += 1
+            out.extend(_render_open_question(number, segment))
+        previous_was_note = is_note
+    return "\n".join(out)
+
+
+def _extract_open_questions(text: str) -> list[dict]:
+    """Extract open questions from the spec, one dict per item (``id`` is its position)."""
+    return [
+        {"id": question_id, "text": question.text, "answer": question.answer}
+        for question_id, question in enumerate(parse_open_questions(text))
+    ]
