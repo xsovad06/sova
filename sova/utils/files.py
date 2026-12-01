@@ -11,17 +11,22 @@ from pathlib import Path
 from typing import Any
 
 
-def read_text_or_none(path: Path) -> str | None:
+def read_text_or_none(path: Path, *, newline: str | None = None) -> str | None:
     """Read a file's UTF-8 text content, returning None if missing or unreadable.
 
     Guards against both OSError (missing file, permission denied) and
     UnicodeDecodeError (non-UTF-8 content), so a single bad file never aborts
-    a caller iterating over many.
+    a caller iterating over many. *newline* is ``open()``'s: the default
+    translates every line ending to ``\\n``, and ``""`` keeps them as stored,
+    for a caller that writes the text back and must not change them.
     """
     if not path.is_file():
         return None
     try:
-        return path.read_text(encoding="utf-8")
+        if newline is None:
+            return path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8", newline=newline) as handle:
+            return handle.read()
     except (OSError, UnicodeDecodeError):
         return None
 
