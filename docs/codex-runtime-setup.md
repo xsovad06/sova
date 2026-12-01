@@ -312,6 +312,7 @@ refresh inside a single `codex exec` invocation triggered by SOVA.
 | `CODEX_API_KEY`/`OPENAI_API_KEY` set globally from old guidance | See "Remediation" above; unset from shell profiles and `launchctl` |
 | Credential rotated while an agent run is in progress | That run keeps its original credential/env until it exits; unaffected until the next spawn |
 | Rolling back from Codex to Claude Code | `sova config set agent.runtime claude-code`; no other change needed |
+| A run killed mid-spawn (restart, SIGTERM) | Its spawn's tokens are recovered from the rollout file under `CODEX_HOME` (default `~/.codex`) when the step attempt ends, or the run is recovered, resumed or unwinds; a symlinked `sessions` directory is followed; keep `CODEX_HOME` the same for the server and `sova run`, and keep `~/.codex/sessions` |
 
 ## CLI Version Drift
 
