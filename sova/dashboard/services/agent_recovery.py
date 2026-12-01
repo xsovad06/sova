@@ -394,6 +394,18 @@ async def _get_pr_branch_for_recovery(pr_number: int, repo: str, project_dir: Pa
     return ""
 
 
+async def _retry_codex_recovery(project_dir: Path | None, finalized_ids: list[int]) -> None:
+    """Reconcile the Codex spend of *finalized_ids* and of recent finished runs an earlier sweep could not recover.
+
+    A finalized run is terminal, so the stale-run query never selects it again: without the retry set, a
+    reconcile that hit a transient database error or timeout would lose its spend for good (issue #1395).
+    """
+    from sova.ipc.codex_recovery import reconcile_runs_safely, runs_pending_recovery
+
+    retry_ids = await runs_pending_recovery(project_dir, exclude=finalized_ids)
+    await reconcile_runs_safely(project_dir, [*finalized_ids, *retry_ids])
+
+
 async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
     """Detect and mark stale non-terminal TaskRuns, on dashboard startup and in the periodic sweep.
 
@@ -521,6 +533,7 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
             await asyncio.gather(*orphan_kill_tasks, return_exceptions=True)
 
         if not dead_runs:
+            await _retry_codex_recovery(project_dir, [])
             return []
 
         # Phase 2: merge checks concurrently, bounded by the total timeout.
@@ -588,6 +601,7 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
 
         # Phase 3: single fast write transaction.
         interrupted = []
+        finalized_ids: list[int] = []
         async with await get_session(project_dir=project_dir) as session:
             async with session.begin():
                 stmt = select(TaskRun).where(TaskRun.id.in_([r["run_id"] for r in dead_runs]))
@@ -603,6 +617,7 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
                     final_status = rec["final_status"]
                     run.status = final_status
                     run.ended_at = datetime.now(timezone.utc)
+                    finalized_ids.append(run.id)
                     if final_status == "interrupted":
                         run.error_message = f"Stale run recovered on startup (was {rec['was_status']!r})"
                         interrupted.append(
@@ -625,6 +640,11 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
                         was_status=rec["was_status"],
                         final_status=final_status,
                     )
+
+        # Phase 3b: the spend of Codex spawns the dead process never reported, from their rollout files
+        # (issue #1395). After the write transaction, so its lock is free; a few runs at a time, each bounded and
+        # logged.
+        await _retry_codex_recovery(project_dir, finalized_ids)
 
         # Phase 4: create MergeQueueEntry records for PRs still in the queue.
         # Done outside the write transaction to avoid blocking on API calls.
