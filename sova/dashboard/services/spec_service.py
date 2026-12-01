@@ -10,11 +10,13 @@ from __future__ import annotations
 import asyncio
 import re
 from datetime import datetime, timezone
+from enum import StrEnum
 from pathlib import Path
 
 from sova.config.context import get_project_dir
 from sova.config.loader import load_config
 from sova.core.spec_utils import (
+    OpenQuestion,
     SpecDrift,
     SpecDriftResult,
     _extract_open_questions,
@@ -22,12 +24,15 @@ from sova.core.spec_utils import (
     _specs_dir,
     check_spec_code_drift,
     find_spec_file,
+    parse_open_questions_section,
     read_spec,
+    render_open_questions,
 )
 from sova.core.steps._spec_helpers import SECTION_IMPLEMENTATION_NOTES
 from sova.db.session import get_session
+from sova.utils.files import read_text_or_none, write_text_atomic
 from sova.utils.logging import get_logger
-from sova.utils.markdown import extract_section
+from sova.utils.markdown import close_unterminated_fence, extract_section, section_span
 
 log = get_logger(component="dashboard.service.spec")
 
@@ -43,6 +48,7 @@ __all__ = [
     "list_pending_specs",
     "list_all_specs",
     "write_answers",
+    "AnswerWrite",
     "spec_drift",
 ]
 
@@ -251,42 +257,100 @@ def list_all_specs(project_dir: Path | None = None) -> list[dict]:
     return results
 
 
+class AnswerWrite(StrEnum):
+    """What ``write_answers()`` did; only ``WRITTEN`` means every submitted answer is in the spec."""
+
+    WRITTEN = "written"
+    NO_SPEC = "no_spec"
+    NO_QUESTIONS = "no_questions"
+    COUNT_CHANGED = "count_changed"
+    READ_FAILED = "read_failed"
+    WRITE_FAILED = "write_failed"
+
+
+def _normalize_answer(answer: str) -> str:
+    """Return *answer* with LF line endings, no leading blank lines or trailing whitespace, and no fence left open.
+
+    Leading blank lines go because a bare ``A:`` line is how ``render_open_questions()`` writes an answer that
+    starts with a fence line, so the parser reads the line after it as the answer's first line.
+    """
+    lines = answer.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    # An unclosed fence would mask every later "## " heading, so the rest of the spec would vanish from its sections.
+    return close_unterminated_fence("\n".join(line.rstrip() for line in lines).strip("\n"))
+
+
+def _answer_updates(answers: dict[str, str], question_count: int) -> dict[int, str] | None:
+    """Map each answer's position to its normalized text ("" for a blank one), or ``None`` for an out-of-range one."""
+    updates: dict[int, str] = {}
+    for key, answer in answers.items():
+        position = int(key) if key.isdecimal() else -1
+        if not 0 <= position < question_count:
+            return None
+        normalized = _normalize_answer(answer)
+        updates[position] = normalized if normalized.strip() else ""
+    return updates
+
+
+def _newline_style(body: str, text: str) -> str:
+    """The line ending to write the Open Questions *body* with: the one it uses, else the file's (*text*)."""
+    sample = body if "\n" in body.lstrip() else text
+    return "\r\n" if "\r\n" in sample else "\n"
+
+
 def write_answers(
     issue_number: str,
     answers: dict[str, str],
     project_dir: Path | None = None,
-) -> None:
+    *,
+    question_count: int | None = None,
+) -> AnswerWrite:
     """Write user-provided answers into the spec's Open Questions section.
 
-    Each answer replaces the original question line with 'Q: ... A: ...' format.
+    *answers* maps a question's position (its ``id``) to the answer; a blank answer clears that question's answer,
+    and a question whose position is absent is left as it is. *question_count* is how many questions the caller
+    saw: when it, or an answer's position, no longer fits the spec, the spec changed since the page loaded and
+    nothing is written. Only the Open Questions section is rewritten, in the canonical format of
+    ``render_open_questions()`` and with the file's own line endings; every other byte of the file is kept, and
+    answers that change nothing leave the file untouched.
     """
     path = find_spec_file(issue_number, project_dir)
-    if path is None or not answers:
-        return
+    if path is None:
+        return AnswerWrite.NO_SPEC
+
+    # newline="" keeps a CRLF file's line endings, so the sections around Open Questions stay byte-identical.
+    text = read_text_or_none(path, newline="")
+    if text is None:
+        log.warning("spec.write_answers.read_failed", issue=issue_number, path=str(path))
+        return AnswerWrite.READ_FAILED
+
+    span = section_span(text, "Open Questions")
+    segments = parse_open_questions_section(text)
+    questions = [segment for segment in segments if isinstance(segment, OpenQuestion)]
+    if span is None or not questions:
+        return AnswerWrite.NO_QUESTIONS
+    if question_count is not None and question_count != len(questions):
+        return AnswerWrite.COUNT_CHANGED
+
+    updates = _answer_updates(answers, len(questions))
+    if updates is None:
+        return AnswerWrite.COUNT_CHANGED
+    changed = sorted(position for position, answer in updates.items() if questions[position].answer != answer)
+    if not changed:
+        return AnswerWrite.WRITTEN
+
+    for position in changed:
+        questions[position].answer = updates[position]
+    start, end = span
+    body = text[start:end]
+    leading = body[: len(body) - len(body.lstrip())]
+    trailing = body[len(body.rstrip()) :]
+    rendered = render_open_questions(segments).replace("\n", _newline_style(body, text))
+    new_text = text[:start] + leading + rendered + trailing + text[end:]
 
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        log.warning("spec.write_answers.read_failed", issue=issue_number, exc_info=True)
-        return
-
-    questions = _extract_open_questions(text)
-    if not questions:
-        return
-
-    for q in questions:
-        answer = answers.get(str(q["id"]), "")
-        if answer:
-            if q["answer"]:
-                # Re-answering: replace the complete Q/A entry to avoid corruption
-                old_entry = f"Q: {q['text']} A: {q['answer']}"
-                new_entry = f"Q: {q['text']} A: {answer}"
-                text = text.replace(old_entry, new_entry)
-            else:
-                # First-time answer: replace just the question text
-                text = text.replace(q["text"], f"Q: {q['text']} A: {answer}")
-
-    try:
-        path.write_text(text, encoding="utf-8")
+        write_text_atomic(path, new_text)
     except (OSError, UnicodeEncodeError):
         log.warning("spec.write_answers.write_failed", issue=issue_number, exc_info=True)
+        return AnswerWrite.WRITE_FAILED
+    log.info("spec.write_answers.written", issue=issue_number, answered=changed)
+    return AnswerWrite.WRITTEN

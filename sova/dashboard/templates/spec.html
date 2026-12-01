@@ -126,9 +126,10 @@ function renderQuestions(questions) {
   var html = '';
   for (var i = 0; i < questions.length; i++) {
     var q = questions[i];
+    var answerRows = Math.min(12, Math.max(2, (q.answer || '').split('\n').length));
     html += '<div class="bg-surface rounded-lg p-4 border border-gray-700/50">';
     html += '<p class="text-sm text-gray-200 mb-2 font-medium spec-question-text">' + renderMarkdownInline(q.text) + '</p>';
-    html += '<textarea id="answer-' + q.id + '" rows="2" placeholder="Enter your answer..." class="w-full bg-surface-card border border-gray-600 rounded px-3 py-2 text-sm text-gray-200 placeholder-gray-500 focus:border-accent focus:outline-none resize-y">' + escapeHtml(q.answer || '') + '</textarea>';
+    html += '<textarea id="answer-' + q.id + '" rows="' + answerRows + '" placeholder="Enter your answer..." class="w-full bg-surface-card border border-gray-600 rounded px-3 py-2 text-sm text-gray-200 placeholder-gray-500 focus:border-accent focus:outline-none resize-y">' + escapeHtml(q.answer || '') + '</textarea>';
     html += '</div>';
   }
   list.innerHTML = html;
@@ -198,8 +199,10 @@ function collectAnswers() {
     for (var i = 0; i < _specData.open_questions.length; i++) {
       var q = _specData.open_questions[i];
       var el = document.getElementById('answer-' + q.id);
-      if (el && el.value.trim()) {
-        answers[String(q.id)] = el.value.trim();
+      // A blank answer is sent too: it clears an answer the spec already holds. Only leading blank lines and
+      // trailing whitespace go: the server keeps the first line's indentation and normalizes the rest.
+      if (el) {
+        answers[String(q.id)] = el.value.replace(/^\s*\n/, '').replace(/\s+$/, '');
       }
     }
   }
@@ -214,7 +217,7 @@ async function approveSpec() {
     var resp = await fetch(apiUrl('/spec/' + _issueNumber + '/approve'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ answers: answers })
+      body: JSON.stringify({ answers: answers, question_count: (_specData && _specData.open_questions || []).length })
     });
     if (!resp.ok) {
       showToast(await getErrorDetail(resp, 'Failed to approve spec'), 'error');
