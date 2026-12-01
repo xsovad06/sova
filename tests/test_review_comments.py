@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
+import sys
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
 from sova.adapters.base import Task
+from sova.commands.catalog import get_canonical_dir
 from sova.roles._review_comments import (
     ReviewFinding,
     ReviewResult,
@@ -974,13 +980,11 @@ class TestBuildReviewPayloadFromJson:
 
     DIFF = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@\n context\n+added two\n+added three\n"
 
-    def _payload(self, findings: list[dict], event: str = "REQUEST_CHANGES") -> dict:
-        import json
-
+    def _payload(self, findings: list[dict], event: str = "REQUEST_CHANGES", diff: str | None = None) -> dict:
         from sova.roles._review_comments import build_review_payload_from_json
 
         raw = json.dumps({"findings": findings, "summary": "sum", "sha": "b" * 40})
-        return json.loads(build_review_payload_from_json(raw, self.DIFF, event))
+        return json.loads(build_review_payload_from_json(raw, diff if diff is not None else self.DIFF, event))
 
     def test_finding_on_a_diff_line_becomes_an_inline_comment(self) -> None:
         payload = self._payload(
@@ -991,6 +995,18 @@ class TestBuildReviewPayloadFromJson:
             {"path": "a.py", "line": 3, "side": "RIGHT", "body": "**[CRITICAL] bug**: boom\n\n**Suggestion**: fix"}
         ]
 
+    def test_diff_decoded_with_replace_from_non_utf8_bytes_keeps_its_inline_lines(self) -> None:
+        """The /review-pr recipe reads the saved diff with errors="replace": a windows-1250
+        byte (invalid UTF-8) turns into U+FFFD in line content only, so the line numbers
+        the inline comments use, and the JSON payload itself, stay valid."""
+        raw_diff = b"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@\n ctx\n+s = '\xb9\xe9'\n+added\n"
+        payload = self._payload(
+            [{"file": "a.py", "line": line, "severity": 8, "category": "bug", "description": "x"} for line in (2, 3)],
+            event="COMMENT",
+            diff=raw_diff.decode("utf-8", errors="replace"),
+        )
+        assert [(c["path"], c["line"]) for c in payload["comments"]] == [("a.py", 2), ("a.py", 3)]
+
     def test_finding_off_the_diff_stays_body_only(self) -> None:
         payload = self._payload(
             [{"file": "a.py", "line": 999, "severity": 4, "category": "style", "description": "far", "suggestion": ""}]
@@ -999,8 +1015,6 @@ class TestBuildReviewPayloadFromJson:
         assert "far" in payload["body"]
 
     def test_body_matches_the_shared_formatter_and_collapses_inline_findings(self) -> None:
-        import json
-
         from sova.roles._review_format import format_from_json
 
         findings = [
@@ -1042,8 +1056,6 @@ class TestBuildReviewPayloadFromJson:
     def test_non_dict_findings_are_dropped_from_both_halves(self) -> None:
         """A stray non-dict entry must not reach either half. Dropping it only from
         the comments would leave the body describing a finding with no thread."""
-        import json
-
         from sova.roles._review_comments import build_review_payload_from_json
 
         raw = json.dumps(
@@ -1087,8 +1099,6 @@ class TestBuildReviewPayloadFromJson:
         )
         assert len(payload["comments"]) == 1
 
-        import json
-
         from sova.roles._review_comments import build_review_payload_from_json
 
         raw = json.dumps(
@@ -1124,8 +1134,6 @@ class TestBuildReviewPayloadFromJson:
         """At revise_at=1 every finding blocks, including one with a missing severity
         (coerced to 0, clamped to 1). The posted inline comment's severity label must
         reflect that same coerced severity (LOW), not a separately-defaulted value."""
-        import json
-
         from sova.roles._review_comments import build_review_payload_from_json
 
         raw = json.dumps(
@@ -1140,10 +1148,167 @@ class TestBuildReviewPayloadFromJson:
 
     def test_malformed_sha_leaves_the_marker_unanchored(self) -> None:
         """Matches format_from_json: an unusable anchor must not be embedded."""
-        import json
-
         from sova.roles._review_comments import build_review_payload_from_json
 
         raw = json.dumps({"findings": [], "summary": "s", "sha": "not-a-sha"})
         payload = json.loads(build_review_payload_from_json(raw, self.DIFF, "COMMENT"))
         assert payload["body"].splitlines()[0] == "<!-- sova-review: approve -->"
+
+
+class TestReviewPrPostBlocks:
+    """Runs the shipped Step 7 bash blocks of /review-pr against a fake ``gh``.
+
+    The unit test above decodes the diff itself, so reverting ``errors='replace'`` in the
+    command's own recipe would leave it green. These tests execute the recipe as shipped.
+    """
+
+    DIFF = b"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@\n ctx\n+s = '\xb9\xe9'\n+added\n"
+    FINDINGS = {
+        "findings": [{"file": "a.py", "line": n, "severity": 8, "category": "bug", "description": "x"} for n in (2, 3)],
+        "summary": "sum",
+    }
+    GH = (
+        '#!/usr/bin/env bash\nprintf "%s\\n" "$@" >> "$GH_LOG"\n'
+        'while [ $# -gt 0 ]; do [ "$1" = --input ] && cat "$2" >> "$GH_LOG"; shift; done\n'
+    )
+
+    @staticmethod
+    def _block(marker: str, prefix: Path) -> str:
+        text = (get_canonical_dir() / "review-pr.md").read_text(encoding="utf-8")
+        step7 = text[text.index("## 7. Post Review on GitHub") : text.index("## Cross-References")]
+        block = next(b for b in re.findall(r"```bash\n(.*?)\n\s*```", step7, re.S) if marker in b)
+        block = re.sub(r'ARTIFACT_PREFIX="<[^>]*>"', f'ARTIFACT_PREFIX="{prefix}"', block)
+        block = block.replace("<the EVENT used in the main attempt>", "COMMENT")
+        for placeholder, value in (("<OWNER>", "o"), ("<REPO>", "r"), ("<PR_NUMBER>", "7")):
+            block = block.replace(placeholder, value)
+        return block
+
+    def _run(
+        self,
+        tmp_path: Path,
+        marker: str,
+        *,
+        importable: bool = True,
+        findings: str | None = None,
+        body: bytes = b"<!-- sova-review: block -->\nbody \xb9\n",
+    ) -> tuple[int, str, str]:
+        """Run one block over saved artifacts; return its exit code, stderr and what was posted."""
+        prefix = tmp_path / "review"
+        Path(f"{prefix}-diff.txt").write_bytes(self.DIFF)
+        findings_text = findings if findings is not None else json.dumps(self.FINDINGS)
+        Path(f"{prefix}-findings.json").write_text(findings_text, encoding="utf-8")
+        Path(f"{prefix}-thresholds.sh").write_text("REVISE_AT=3\nBLOCK_AT=7\n", encoding="utf-8")
+        Path(f"{prefix}-body.md").write_bytes(body)
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        # A wrapper, not a symlink, so a virtualenv interpreter still finds its site-packages;
+        # -S hides every installed copy of sova when the helper must be unavailable.
+        flag = "" if importable else " -S"
+        python3 = bin_dir / "python3"
+        python3.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}"{flag} "$@"\n', encoding="utf-8")
+        (bin_dir / "gh").write_text(self.GH, encoding="utf-8")
+        for script in (python3, bin_dir / "gh"):
+            script.chmod(0o755)
+        log = tmp_path / "gh.log"
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "GH_LOG": str(log),
+            "PYTHONPATH": str(Path(__file__).parent.parent) if importable else str(tmp_path),
+        }
+        block = self._block(marker, prefix)
+        result = subprocess.run(["bash", "-c", block], cwd=tmp_path, env=env, capture_output=True, text=True)
+        posted = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+        return result.returncode, result.stderr, posted
+
+    def test_main_block_posts_inline_comments_from_a_non_utf8_diff(self, tmp_path: Path) -> None:
+        rc, err, posted = self._run(tmp_path, "export EVENT=")
+        assert rc == 0, err
+        payload = json.loads((tmp_path / "review-payload.json").read_text(encoding="utf-8"))
+        assert payload["event"] == "REQUEST_CHANGES"
+        assert [(c["path"], c["line"]) for c in payload["comments"]] == [("a.py", 2), ("a.py", 3)]
+        assert "--input" in posted
+
+    def test_main_block_posts_nothing_when_the_build_fails(self, tmp_path: Path) -> None:
+        rc, err, posted = self._run(tmp_path, "export EVENT=", importable=False)
+        assert rc == 1
+        assert "nothing posted" in err
+        assert posted == ""
+
+    def test_main_block_posts_nothing_on_malformed_findings_with_the_helper_importable(self, tmp_path: Path) -> None:
+        rc, err, posted = self._run(tmp_path, "export EVENT=", findings="{not json")
+        assert rc == 1
+        assert "nothing posted" in err
+        assert posted == ""
+
+    def test_self_review_fallback_posts_inline_comments_from_a_non_utf8_diff(self, tmp_path: Path) -> None:
+        rc, err, posted = self._run(tmp_path, "build_payload COMMENT")
+        assert rc == 0, err
+        payload = json.loads((tmp_path / "review-payload.json").read_text(encoding="utf-8"))
+        assert payload["event"] == "COMMENT"
+        assert [(c["path"], c["line"]) for c in payload["comments"]] == [("a.py", 2), ("a.py", 3)]
+        assert "--input" in posted
+
+    def test_self_review_fallback_posts_nothing_when_the_build_fails(self, tmp_path: Path) -> None:
+        rc, err, posted = self._run(tmp_path, "build_payload COMMENT", importable=False)
+        assert rc == 1
+        assert "nothing posted" in err
+        assert posted == ""
+
+    def test_rejected_inline_fallback_swaps_in_a_non_utf8_body(self, tmp_path: Path) -> None:
+        payload_file = tmp_path / "review-payload.json"
+        saved = {"event": "COMMENT", "body": "collapsed", "comments": [{}]}
+        payload_file.write_text(json.dumps(saved), encoding="utf-8")
+        rc, err, posted = self._run(tmp_path, "d['comments'] = []")
+        assert rc == 0, err
+        payload = json.loads(payload_file.read_text(encoding="utf-8"))
+        assert payload["comments"] == []
+        assert payload["body"] == "<!-- sova-review: block -->\nbody \ufffd\n"
+        assert "--input" in posted
+
+    def test_rejected_inline_fallback_posts_nothing_when_the_strip_fails(self, tmp_path: Path) -> None:
+        rc, err, posted = self._run(tmp_path, "d['comments'] = []")  # no saved payload to strip
+        assert rc == 1
+        assert "nothing posted" in err
+        assert posted == ""
+
+    def test_helper_unavailable_fallback_refuses_when_the_helper_is_importable(self, tmp_path: Path) -> None:
+        rc, err, posted = self._run(tmp_path, "BODY_FILE=")
+        assert rc == 1
+        assert "nothing posted" in err
+        assert posted == ""
+
+    @staticmethod
+    def _stub_helper(tmp_path: Path, source: str) -> None:
+        """Shadow sova.roles._review_comments with ``source`` (used with ``importable=False``)."""
+        stub = tmp_path / "sova" / "roles"
+        stub.mkdir(parents=True)
+        for init in (tmp_path / "sova" / "__init__.py", stub / "__init__.py"):
+            init.write_text("", encoding="utf-8")
+        (stub / "_review_comments.py").write_text(source, encoding="utf-8")
+
+    def test_main_block_posts_nothing_when_the_build_returns_an_empty_payload(self, tmp_path: Path) -> None:
+        self._stub_helper(tmp_path, "def build_review_payload_from_json(*args, **kwargs):\n    return ''\n")
+        rc, err, posted = self._run(tmp_path, "export EVENT=", importable=False)
+        assert rc == 1
+        assert "nothing posted" in err
+        assert posted == ""
+
+    def test_helper_unavailable_fallback_posts_nothing_on_a_double_dash_body(self, tmp_path: Path) -> None:
+        body = b"<!-- sova-review: block -->\nfix this %s now\n" % (b"-" * 2)
+        rc, err, posted = self._run(tmp_path, "BODY_FILE=", importable=False, body=body)
+        assert rc == 1
+        assert "double-dash separator" in err
+        assert posted == ""
+
+    def test_helper_unavailable_fallback_posts_when_an_old_sova_lacks_the_builder(self, tmp_path: Path) -> None:
+        """An installed SOVA whose module predates the builder fails the build like a missing one."""
+        self._stub_helper(tmp_path, "")
+        rc, err, posted = self._run(tmp_path, "BODY_FILE=", importable=False)
+        assert rc == 0, err
+        assert "event=COMMENT" in posted
+
+    def test_helper_unavailable_fallback_posts_the_saved_body(self, tmp_path: Path) -> None:
+        rc, err, posted = self._run(tmp_path, "BODY_FILE=", importable=False)
+        assert rc == 0, err
+        assert "event=COMMENT" in posted
