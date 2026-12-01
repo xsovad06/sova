@@ -67,7 +67,7 @@ from starlette.websockets import WebSocketClose
 
 CSRF_COOKIE_NAME = "sova_csrf"
 CSRF_HEADER_NAME = "x-csrf-token"
-# The 403 detail for a missing or mismatched double-submit pair. `static/app.js`
+# The 403 detail for a missing or mismatched double-submit pair. `static/js/core/api.js`
 # matches this exact string to tell the user their page is stale (no cookie, or
 # JS from before a deploy) and must be reloaded, so changing it here breaks that.
 CSRF_REJECTED_DETAIL = "Missing or invalid CSRF token"

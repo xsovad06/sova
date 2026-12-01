@@ -74,7 +74,7 @@ const prefix = {{ prefix|default("")|tojson }};
 const apiBase = prefix ? `${prefix}/api` : '/api';
 const POLL_MS = 15000;
 
-// The header switch (settingSwitch in app.js) saves oversight.enabled; the save starts or stops the agent itself.
+// The header switch (settingSwitch in core/setting-controls.js) saves oversight.enabled; the save starts or stops the agent itself.
 // "Starting..." is shown only this long after an enable save; an agent still not running after that is stopped.
 const STARTING_WINDOW_MS = 10000;
 let _enabledAt = 0;

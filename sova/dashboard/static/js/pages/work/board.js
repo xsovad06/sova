@@ -1059,7 +1059,7 @@ var _runStatus = {};
 // When each _runStatus entry was received, so a redraw between pushes can advance its durations.
 var _runStatusAt = {};
 
-// The cached status with both durations advanced by the time since it was received (advanceRunStatus, app.js).
+// The cached status with both durations advanced by the time since it was received (advanceRunStatus, core/status.js).
 function _advancedRun(runId) {
   return advanceRunStatus(_runStatus[runId], _runStatusAt[runId]);
 }

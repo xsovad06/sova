@@ -195,7 +195,7 @@ function renderSummary(snapshot) {
   }
 }
 
-// The header switch (settingSwitch in app.js) saves dependency_health.enabled, which every snapshot request reads:
+// The header switch (settingSwitch in core/setting-controls.js) saves dependency_health.enabled, which every snapshot request reads:
 // switching it on starts a scan, switching it off shows the off state.
 var _scanControls = mountSettingControls(document, {
   'dependency_health.enabled': {

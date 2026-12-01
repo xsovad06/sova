@@ -1,7 +1,7 @@
-"""The shared modal component (`sovaModalOpen`, `sovaModalClose`, `sovaConfirm` in `app.js`, #1224).
+"""The shared modal component (`sovaModalOpen`, `sovaModalClose`, `sovaConfirm` in `js/core/modal.js`, #1224).
 
 There is no browser here, so the component runs under node against `tests/fixtures/fake_dom.cjs`: the real
-`escapeHtml`, `sovaBtn` and modal sections of `app.js`, sliced out by their section banners, in a VM context
+`escapeHtml` (core/format.js), the component helpers (core/components.js) and the modal (core/modal.js), in a VM context
 whose `document` is the fake DOM. A missing `node` skips locally but fails under CI (the same rule as
 `test_dashboard_agents_modules.py`).
 """
@@ -19,7 +19,7 @@ import pytest
 
 from tests.conftest import DASHBOARD_DIR
 
-_APP_JS = DASHBOARD_DIR / "static" / "app.js"
+_CORE_JS_DIR = DASHBOARD_DIR / "static" / "js" / "core"
 _FAKE_DOM = Path(__file__).parent / "fixtures" / "fake_dom.cjs"
 _TEMPLATES = DASHBOARD_DIR / "templates"
 
@@ -29,19 +29,9 @@ const vm = require('vm');
 const path = require('path');
 const { Document, key, clickOn } = require(process.argv[3]);
 const templates = process.argv[4];
-const statics = path.dirname(process.argv[2]);  // app.js lives in static/
-
-const src = fs.readFileSync(process.argv[2], 'utf8');
-// Each slice runs from its section banner's comment to the next banner's: a renamed banner fails here.
-function section(startMarker, endMarker) {
-  const startAt = src.indexOf(startMarker);
-  const endAt = src.indexOf(endMarker);
-  if (startAt < 0 || endAt < 0) throw new Error('section not found: ' + (startAt < 0 ? startMarker : endMarker));
-  const start = src.lastIndexOf('/*', startAt);
-  const end = src.lastIndexOf('/*', endAt);
-  if (start < 0 || end <= start) throw new Error('section not found: ' + startMarker);
-  return src.slice(start, end);
-}
+const core = process.argv[2];  // static/js/core
+const statics = path.resolve(core, '..', '..');
+const coreFile = (name) => fs.readFileSync(path.join(core, name), 'utf8');
 // One function declaration, from its keyword to the first closing brace that ends a slice node can compile, so a
 // brace inside the body (a block, an object literal, a string) cannot cut it short.
 function declaration(text, name) {
@@ -54,9 +44,7 @@ function declaration(text, name) {
   }
   throw new Error('function never closes: ' + name);
 }
-const code = declaration(src, 'escapeHtml') +
-  section('2b. COMPONENT HELPERS', '3. BROWSER NOTIFICATION API') +
-  section('5. MODAL DIALOGS', '6. VISIBILITY-AWARE POLLING');
+const code = declaration(coreFile('format.js'), 'escapeHtml') + coreFile('components.js') + '\n' + coreFile('modal.js');
 
 const doc = new Document();
 const ctx = { console, document: doc, setTimeout, clearTimeout, Promise, WeakMap, WeakSet, Array, String };
@@ -411,7 +399,7 @@ def modal_run(tmp_path_factory: pytest.TempPathFactory) -> dict:
     script: Path = tmp_path_factory.mktemp("modal") / "harness.cjs"
     script.write_text(_HARNESS, encoding="utf-8")
     proc = subprocess.run(
-        ["node", str(script), str(_APP_JS), str(_FAKE_DOM), str(_TEMPLATES)],
+        ["node", str(script), str(_CORE_JS_DIR), str(_FAKE_DOM), str(_TEMPLATES)],
         capture_output=True,
         text=True,
         timeout=60,

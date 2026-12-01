@@ -26,7 +26,7 @@ var CATALOG = null;
 
 var ACTIVE_BADGE = '<span class="sova-badge bg-accent-green/15 text-accent-green">active</span>';
 
-/* Named apart from app.js's global statusDot(), which maps a run status to a
+/* Named apart from core/status.js's global statusDot(), which maps a run status to a
    color class rather than rendering an availability dot. */
 function availabilityDot(available) {
   return '<span class="resource-widget-dot ' + (available ? 'resource-dot-green' : 'resource-dot-red') + ' inline-block mr-1.5"></span>';

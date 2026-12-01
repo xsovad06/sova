@@ -450,7 +450,7 @@ def proxied_app(tmp_path, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
 # One representative route per kind the identity check must cover.
 _PROXIED_ROUTES = [
     pytest.param("/agents", id="page"),
-    pytest.param("/static/app.js", id="static-file"),
+    pytest.param("/static/js/core/api.js", id="static-file"),
     pytest.param("/api/agents/active", id="api-read"),
     pytest.param("/api/feed/stream", id="sse-stream"),
 ]
@@ -478,7 +478,7 @@ class TestProxyIdentityAccess:
         # The refusal still carries the dashboard's security headers.
         assert response.headers["x-frame-options"] == "DENY"
 
-    @pytest.mark.parametrize("path", ["/static/app.js", "/healthz", "/api/agents/active"])
+    @pytest.mark.parametrize("path", ["/static/js/core/api.js", "/healthz", "/api/agents/active"])
     def test_proxied_request_with_allowed_login_passes(self, proxied_app: FastAPI, path: str) -> None:
         client = TestClient(proxied_app, base_url=_PROXY_ORIGIN)
         response = client.get(path, headers=_proxied_headers("Owner@GitHub"))

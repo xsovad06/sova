@@ -1,7 +1,7 @@
 import { actionAttrs, registerActions } from './actions.js';
 import { getActiveAgents } from './agent-cards.js';
 
-// The stream, its polling fallback and the row renderer are sovaOutputStream() and sovaOutputRenderer() in app.js,
+// The stream, its polling fallback and the row renderer are sovaOutputStream() and sovaOutputRenderer() in core/output.js,
 // shared with the run page; this module owns only the viewer chrome (open, close, tabs, button labels).
 // Timers: the one self-rescheduling setTimeout chain is poll() inside sovaOutputStream(). The only raw timers left
 // on this page are one-shot debounces (live-status.js, agent-cards.js) and a fetch abort (pr-tracker.js);

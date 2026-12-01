@@ -3,8 +3,8 @@
 The feed is an overlay that never pushes the page and resizes by drag; like the Work ticket detail it is a shared
 side panel (`static/js/components/side-panel.js`): one open at a time, closed by Escape, its close button or a click
 outside, focus returned, a wheel over it never scrolling the page, motion in CSS. There is no browser here, so the
-behavior tests run the modules under node against `tests/fixtures/fake_dom.cjs` (the panel) and the feed section of
-`app.js` against a stub (toasts and the gap fill); the markup and CSS rules are asserted on the shipped source. A
+behavior tests run the modules under node against `tests/fixtures/fake_dom.cjs` (the panel) and `js/core/feed.js`
+against a stub (toasts and the gap fill); the markup and CSS rules are asserted on the shipped source. A
 missing `node` skips locally but fails under CI (the same rule as `test_dashboard_agents_modules.py`).
 """
 
@@ -20,9 +20,9 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import DASHBOARD_DIR
+from tests.core_js import CORE_JS_DIR, core_js_bundle, core_js_source
 
 _STATIC = DASHBOARD_DIR / "static"
-_APP_JS = _STATIC / "app.js"
 _SIDE_PANEL_JS = _STATIC / "js" / "components" / "side-panel.js"
 _FEED_PANEL_JS = _STATIC / "js" / "feed" / "panel.js"
 _FAKE_DOM = Path(__file__).parent / "fixtures" / "fake_dom.cjs"
@@ -49,7 +49,7 @@ class TestFeedPanelMarkupAndStyle:
                 assert closed, f"{path.name}: a dialog with no hidden class or aria-hidden: {tag[:120]}"
 
     def test_panel_overlays_instead_of_pushing_the_page(self) -> None:
-        for source in (_APP_JS.read_text(encoding="utf-8"), _STYLE_CSS, _BASE_HTML):
+        for source in (core_js_source(), _STYLE_CSS, _BASE_HTML):
             assert "feed-panel-push" not in source
 
     def test_panel_width_comes_from_a_custom_property_capped_at_the_viewport(self) -> None:
@@ -93,8 +93,8 @@ class TestFeedPanelMarkupAndStyle:
         assert "toggleFeedPanel" not in _BASE_HTML
         assert "data-panel-close" in _BASE_HTML
 
-    def test_the_feed_state_lives_in_modules_not_app_js_globals(self) -> None:
-        app = _APP_JS.read_text(encoding="utf-8")
+    def test_the_feed_state_lives_in_modules_not_core_globals(self) -> None:
+        app = core_js_source()
         for name in ("toggleFeedPanel", "_feedPanelOpen", "initFeedPanel", "_FEED_WIDTH_KEY", "_feedDialogOpen"):
             assert name not in app, name
         assert "sova.feed.width" in _FEED_PANEL_JS.read_text(encoding="utf-8")
@@ -194,7 +194,7 @@ class TestFeedPanelMarkupAndStyle:
         feed_markup = _BASE_HTML[_BASE_HTML.index("<!-- Activity feed") : _BASE_HTML.index("<!-- Main content")]
         assert "<img" not in feed_markup, "every owl in the feed and the owl button comes from the shared macro"
         assert "owlAvatarHtml('sm')" in _FEED_PANEL_JS.read_text(encoding="utf-8"), "the briefing card does too"
-        for source in (_BASE_HTML, _APP_JS.read_text(encoding="utf-8"), _FEED_PANEL_JS.read_text(encoding="utf-8")):
+        for source in (_BASE_HTML, core_js_source(), _FEED_PANEL_JS.read_text(encoding="utf-8")):
             assert "object-fit: cover" not in source
 
 
@@ -206,16 +206,12 @@ def _require_node(reason: str) -> None:
     pytest.skip(reason)
 
 
-# The feed section of app.js: a toast for each live warning or error, and the gap fill after a reconnect.
+# js/core/feed.js: a toast for each live warning or error, and the gap fill after a reconnect.
 _TOAST_HARNESS = r"""
 const fs = require('fs');
 const vm = require('vm');
 
-const src = fs.readFileSync(process.argv[2], 'utf8');
-const start = src.indexOf('var _feedLastId');
-const end = src.lastIndexOf('/*', src.indexOf('8. PR & ISSUE LINK HELPERS'));
-// A renamed declaration or section banner must fail here, not slice some other code and fail confusingly later.
-if (start < 0 || end <= start) throw new Error('feed code not found in app.js: start=' + start + ' end=' + end);
+const src = fs.readFileSync(process.argv[2], 'utf8');  // js/core/feed.js
 const fetches = [];
 const toasts = [];
 let notifications = 0;
@@ -228,7 +224,7 @@ const ctx = {
   Number, Object,
 };
 vm.createContext(ctx);
-vm.runInContext(src.slice(start, end), ctx);
+vm.runInContext(src, ctx);
 const out = {};
 const flush = () => new Promise((r) => setImmediate(r));
 const addEvent = (id, severity, title) => ctx._feedAddEvent({ id, severity, title: title || 'e' + id });
@@ -263,7 +259,9 @@ def toast_run(tmp_path_factory: pytest.TempPathFactory) -> dict:
     _require_node("node is required to run the feed toast tests")
     script: Path = tmp_path_factory.mktemp("feed") / "toasts.cjs"
     script.write_text(_TOAST_HARNESS, encoding="utf-8")
-    proc = subprocess.run(["node", str(script), str(_APP_JS)], capture_output=True, text=True, timeout=60, check=False)
+    proc = subprocess.run(
+        ["node", str(script), str(CORE_JS_DIR / "feed.js")], capture_output=True, text=True, timeout=60, check=False
+    )
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)
 
@@ -293,7 +291,7 @@ import { pathToFileURL } from 'node:url';
 import fs from 'node:fs';
 import vm from 'node:vm';
 
-const [, , sidePanelPath, feedPanelPath, appJsPath, fakeDomPath] = process.argv;
+const [, , sidePanelPath, feedPanelPath, coreJsPath, fakeDomPath] = process.argv;
 const require = createRequire(import.meta.url);
 const { Document, key, clickOn, dispatch } = require(fakeDomPath);
 
@@ -305,7 +303,7 @@ if (typeof globalThis.CustomEvent !== 'function') {
 }
 doc.body.style.setProperty = function(k, v) { this[k] = v; };
 doc.body.style.removeProperty = function(k) { delete this[k]; };
-const appSrc = fs.readFileSync(appJsPath, 'utf8');
+const appSrc = fs.readFileSync(coreJsPath, 'utf8');
 function real(name) {
   const start = appSrc.indexOf('function ' + name + '(');
   return appSrc.slice(start, appSrc.indexOf('\n}\n', start) + 2);
@@ -579,7 +577,7 @@ def panel_run(tmp_path_factory: pytest.TempPathFactory) -> dict:
     script: Path = tmp_path_factory.mktemp("panel") / "harness.mjs"
     script.write_text(_PANEL_HARNESS, encoding="utf-8")
     proc = subprocess.run(
-        ["node", str(script), str(_SIDE_PANEL_JS), str(_FEED_PANEL_JS), str(_APP_JS), str(_FAKE_DOM)],
+        ["node", str(script), str(_SIDE_PANEL_JS), str(_FEED_PANEL_JS), str(core_js_bundle()), str(_FAKE_DOM)],
         capture_output=True,
         text=True,
         timeout=60,

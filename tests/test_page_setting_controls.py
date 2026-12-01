@@ -1,6 +1,6 @@
-"""Pages carry their own setting controls (#1461): each renders placeholders that app.js's
-mountSettingControls() turns into settingSwitch()/settingStepper() controls, labelled from the
-settings registry so they read the same as the Settings page.
+"""Pages carry their own setting controls (#1461): each renders placeholders that the core scripts'
+mountSettingControls() (core/setting-controls.js) turns into settingSwitch()/settingStepper() controls, labelled from
+the settings registry so they read the same as the Settings page.
 
 The controls' save, pending, error and revert behavior is tested in test_setting_controls.py;
 these tests check that each page declares the right keys and drops the old instructions.

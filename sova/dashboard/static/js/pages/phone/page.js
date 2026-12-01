@@ -5,7 +5,7 @@
 // (work/search.js, started through phone/start.js). The rest are this page's sections: Waiting on you, Running and
 // Finished today.
 //
-// The shared status socket (app.js subscribeSovaSocket) says when something changed; the HTTP endpoints stay the
+// The shared status socket (core/socket.js subscribeSovaSocket) says when something changed; the HTTP endpoints stay the
 // source of every payload, so a message only triggers a reload. The socket's catch-up fetch (onOpen) and its
 // fallback poll (which runs only while the socket is down) reload everything, so nothing waits on a push.
 //
@@ -52,7 +52,7 @@ function _onMessage(msg) {
 
 export function init() {
   initActions();
-  // Each init runs on its own: the header reaches into app.js's setting controls, and one module throwing must not
+  // Each init runs on its own: the header reaches into core/setting-controls.js's setting controls, and one module throwing must not
   // leave the sections after it unwired.
   [initHeader, initWaiting, initRunning, initStart].forEach(function(fn) {
     try {

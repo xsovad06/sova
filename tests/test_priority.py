@@ -226,7 +226,7 @@ class TestNoStragglerPriorityTables:
                     offenders.append(str(path.relative_to(repo_root)))
 
         # The duplicate tables this registry replaced mostly lived in the
-        # frontend (app.js's icon map, supervisor.html's sort order), not
+        # frontend (core/priority.js's icon map, supervisor.html's sort order), not
         # Python, so a template or JS straggler needs its own scan.
         dashboard_root = repo_root / "sova" / "dashboard"
         frontend_paths = list(dashboard_root.rglob("*.html")) + list(dashboard_root.rglob("*.js"))

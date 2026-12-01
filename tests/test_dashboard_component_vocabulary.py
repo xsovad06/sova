@@ -1,5 +1,5 @@
 """The shared dashboard component vocabulary (#1053): the Jinja macros in `_components.html`, their JS twins in
-`app.js`, the CSS they rely on, and the Catppuccin color table.
+`js/core/components.js`, the CSS they rely on, and the Catppuccin color table.
 
 A variant added on one side but not the other, or a color table that drifts from `style.css`, fails here.
 The JS half runs under `node` (a missing `node` skips locally and fails under CI, as in the other dashboard
@@ -18,10 +18,11 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from sova.dashboard.services import work_state
 from tests.conftest import DASHBOARD_DIR
+from tests.core_js import core_js_source
 from tests.test_dashboard_agents_modules import _require_node
 
 _STATIC = DASHBOARD_DIR / "static"
-_APP_JS = (_STATIC / "app.js").read_text(encoding="utf-8")
+_CORE_JS = core_js_source()
 _CSS = (_STATIC / "style.css").read_text(encoding="utf-8")
 
 _ENV = Environment(
@@ -35,10 +36,10 @@ def _macro(name: str, *args: Any, **kwargs: Any) -> str:
 
 
 def _slice(start: str, end: str) -> str:
-    assert start in _APP_JS, f"app.js no longer contains the marker {start!r}; update this test's slicing"
-    begin = _APP_JS.index(start)
-    assert end in _APP_JS[begin:], f"app.js has no {end!r} after {start!r}; update this test's slicing"
-    return _APP_JS[begin : _APP_JS.index(end, begin)]
+    assert start in _CORE_JS, f"the core scripts no longer contain the marker {start!r}; update this test's slicing"
+    begin = _CORE_JS.index(start)
+    assert end in _CORE_JS[begin:], f"the core scripts have no {end!r} after {start!r}; update this test's slicing"
+    return _CORE_JS[begin : _CORE_JS.index(end, begin)]
 
 
 def _function(name: str) -> str:
@@ -51,8 +52,8 @@ def _variable(name: str) -> str:
     return _slice(f"var {name} = ", ";\n") + ";\n"
 
 
-# The app.js declarations the JS twins need, loaded into node one by one (never as a text range, so reordering
-# app.js or reformatting a banner cannot produce a half-sliced script).
+# The core declarations the JS twins need, loaded into node one by one (never as a text range, so reordering
+# the core files or reformatting a comment cannot produce a half-sliced script).
 _PRELUDE_FUNCTIONS = (
     "escapeHtml",
     "_attrsHtml",
@@ -448,7 +449,7 @@ class TestColorTable:
             text = path.read_text(encoding="utf-8")
             names = set(re.findall(r"""\bsovaColor\(\s*['"]([\w-]+)['"]\s*\)""", text))
             names |= set(re.findall(r"""\bhexKey:\s*['"]([\w-]+)['"]""", text))
-            if path.name == "app.js":
+            if path.name == "colors.js":
                 names |= set(re.findall(r"'[\w-]+':\s*'(\w+)'", _slice("var _STATE_HEX_KEYS", "};")))
             if names:
                 used[path.name] = names

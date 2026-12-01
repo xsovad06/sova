@@ -5,7 +5,7 @@ import { isSelected, select } from './selection.js';
 
 // Every button on the Work board, and the drag from Up next into Queued or onto Running.
 //
-// Each action runs through runTrackedAction() (app.js, the shared running/result helper), keyed by the card's
+// Each action runs through runTrackedAction() (core/action-state.js, the shared running/result helper), keyed by the card's
 // issue, so the card shows "Starting...", then the result: a success briefly, an error until dismissed. The
 // board reloads after each one; the socket also announces the change to every other tab.
 

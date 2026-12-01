@@ -3,7 +3,7 @@
 // GET /feed/activity builds the whole view (every sentence included), so this module only draws it. A `feed`
 // message on the shared status socket says something changed: its event body is ignored and the payload is
 // fetched again, at most once a second. Nothing here keeps a state or colour table: each line carries the colour
-// token the server chose, and the lines are drawn through app.js's stateHex().
+// token the server chose, and the lines are drawn through core/colors.js's stateHex().
 //
 // The badge on the floating button counts attention lines the user has not seen. A line's identity is its kind, its
 // issue, PR or run key and the run it is about (the server builds it), so a new failure is a new line. Opening the
@@ -55,7 +55,7 @@ function _workUrl(params) {
 }
 
 // The action-state key of an attention line's button (runTrackedAction shows its running state and result). It is the
-// key the Work card of the same issue (or PR) uses (app.js actionKey), so both show one running state.
+// key the Work card of the same issue (or PR) uses (core/action-state.js actionKey), so both show one running state.
 function _actionKey(ref) {
   var pr = /^pr:(.+)$/.exec(ref);
   return pr ? actionKey('', pr[1]) : actionKey(ref, '');

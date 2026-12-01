@@ -1,5 +1,6 @@
-// Node harness for tests/test_phone_page_js.py: loads the shipped app.js and the phone page modules against a small
-// fake DOM and fetch, then runs one scenario script. Arguments: app.js, static/js/pages dir, scenario JSON.
+// Node harness for tests/test_phone_page_js.py: loads the shipped core scripts and the phone page modules against a
+// small fake DOM and fetch, then runs one scenario script. Arguments: the core bundle (tests/core_js.py
+// core_js_bundle(), static/js/core/ concatenated in load order), static/js/pages dir, scenario JSON.
 //
 // scenario.routes maps "METHOD /path" (the path after the API prefix, with or without its query: a route without one
 // answers any query) to an answer {status, body, delay_ms} or a list of them, consumed in order with the last
@@ -9,7 +10,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { pathToFileURL } from 'node:url';
 
-const [appJsPath, pagesDir, scenarioJson] = process.argv.slice(2);
+const [coreJsPath, pagesDir, scenarioJson] = process.argv.slice(2);
 const scenario = JSON.parse(scenarioJson);
 const prefix = scenario.prefix || '/api';
 
@@ -89,7 +90,7 @@ globalThis.document = new Proxy(absorb(), {
     if (p === 'body') return body;
     // Only the elements phone.html renders exist (its own ids, read from the template), so a module reaching for an
     // id Home does not have finds nothing, as in the browser: the Work header's figure tiles, the CodeRabbit tile,
-    // the spend comparison span. app.js looks for the sidebar and its widgets, which this harness leaves out too.
+    // the spend comparison span. The core looks for the sidebar and its widgets, which this harness leaves out too.
     if (p === 'getElementById') return (id) => (templateIds.has(String(id)) ? elementById(id) : null);
     if (p === 'createElement') return () => new FakeEl('created');
     return t[p];
@@ -102,10 +103,10 @@ Object.assign(globalThis, {
 globalThis.SOVA_API_PREFIX = prefix;
 const intervals = [];
 globalThis.setInterval = (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; };
-vm.runInThisContext(fs.readFileSync(appJsPath, 'utf8'));
+vm.runInThisContext(fs.readFileSync(coreJsPath, 'utf8'));
 intervals.length = 0;
 
-// After app.js, so the page modules (which call these as globals) get the stubs.
+// After the core, so the page modules (which call these as globals) get the stubs.
 const confirms = [];
 globalThis.sovaConfirm = async (message, options) => {
   confirms.push({ message, title: options && options.title, details: options && options.details });

@@ -12,7 +12,7 @@
   <p class="text-gray-500 text-sm col-span-full">Loading roles...</p>
 </div>
 
-<!-- Create Role Modal: opened and closed through sovaModalOpen() (app.js) -->
+<!-- Create Role Modal: opened and closed through sovaModalOpen() (core/modal.js) -->
 <div id="create-modal" class="sova-modal-backdrop" hidden>
   <div class="sova-modal-dialog sova-modal-dialog-md">
     <div class="sova-modal-header">
@@ -102,7 +102,7 @@ function renderRoles(roles) {
   }).join('');
 }
 
-// The shared modal (app.js) owns Escape, the backdrop, the Tab trap and focus return.
+// The shared modal (core/modal.js) owns Escape, the backdrop, the Tab trap and focus return.
 function showCreateModal() {
   sovaModalOpen(document.getElementById('create-modal'), { initialFocus: '#new-role-name' });
 }

@@ -1,0 +1,25 @@
+{#- The shared classic scripts (static/js/core/), in load order: each file uses only the files above it, and init.js
+    runs last. Their top-level names are globals that page modules and inline scripts call, so this include comes
+    before any page script. base.html, home.html and setup.html include it; tests/core_js.py reads this list. -#}
+<script src="/static/js/core/colors.js"></script>
+<script src="/static/js/core/format.js"></script>
+<script src="/static/js/core/notifications.js"></script>
+<script src="/static/js/core/api.js"></script>
+<script src="/static/js/core/models.js"></script>
+<script src="/static/js/core/poll.js"></script>
+<script src="/static/js/core/run-actions.js"></script>
+<script src="/static/js/core/status.js"></script>
+<script src="/static/js/core/components.js"></script>
+<script src="/static/js/core/modal.js"></script>
+<script src="/static/js/core/socket.js"></script>
+<script src="/static/js/core/storage.js"></script>
+<script src="/static/js/core/setting-controls.js"></script>
+<script src="/static/js/core/action-state.js"></script>
+<script src="/static/js/core/feed.js"></script>
+<script src="/static/js/core/batch.js"></script>
+<script src="/static/js/core/sidebar.js"></script>
+<script src="/static/js/core/links.js"></script>
+<script src="/static/js/core/priority.js"></script>
+<script src="/static/js/core/pipeline.js"></script>
+<script src="/static/js/core/output.js"></script>
+<script src="/static/js/core/init.js"></script>

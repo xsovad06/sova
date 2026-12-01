@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import DASHBOARD_DIR
+from tests.core_js import core_js_source
 
 _MODULE = DASHBOARD_DIR / "static" / "js" / "feed" / "activity.js"
 _BASE_HTML = (DASHBOARD_DIR / "templates" / "base.html").read_text(encoding="utf-8")
@@ -74,7 +75,7 @@ g.safeStorageSet = (k, v) => { storage[k] = v; };
 g.subscribeSovaSocket = (opts) => { sockets.push(opts); };
 g.jsonCsrfHeaders = () => ({ 'Content-Type': 'application/json' });
 g.getErrorDetail = async (_res, fallback) => fallback;
-// app.js's actionKey, which the Work card uses too.
+// The core's actionKey (core/action-state.js), which the Work card uses too.
 g.actionKey = (issue, pr, run) => (issue ? 'issue:' + issue : pr ? 'pr:' + pr : run ? 'run:' + run : '');
 g.sovaConfirm = async () => confirmAnswer;
 const tracked = [];
@@ -666,10 +667,11 @@ class TestWiring:
         assert "showToast(" in body
         assert "replaceState" in body
 
-    def test_every_app_js_global_the_module_calls_is_declared_there(self) -> None:
-        """app.js loads on every page, the module only where base.html imports it: a name defined by a Work-page module
-        would make init() throw elsewhere and leave the feed empty, which the stubbed harness cannot see."""
-        app = (DASHBOARD_DIR / "static" / "app.js").read_text(encoding="utf-8")
+    def test_every_core_global_the_module_calls_is_declared_there(self) -> None:
+        """The core scripts load on every page, the module only where base.html imports it: a name defined by a
+        Work-page module would make init() throw elsewhere and leave the feed empty, which the stubbed harness cannot
+        see."""
+        app = core_js_source()
         used = (
             "actionKey actionStateFor actionStatusHtml onActionStateChange runTrackedAction stateHex sovaBtn "
             "sovaConfirm subscribeSovaSocket getErrorDetail jsonCsrfHeaders safeStorageGet safeStorageSet apiUrl "
@@ -679,7 +681,7 @@ class TestWiring:
         for name in used:
             assert re.search(rf"\b{name}\(", source), f"{name} is no longer called: drop it from this list"
             assert re.search(rf"^(async )?function {name}\(", app, re.MULTILINE), (
-                f"{name} is not a top-level app.js function"
+                f"{name} is not a top-level core function"
             )
 
     def test_the_run_history_narrows_to_an_item_whose_card_the_board_could_not_open(self) -> None:

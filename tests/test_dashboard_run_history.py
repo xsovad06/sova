@@ -24,6 +24,7 @@ from sova.dashboard.services.work_state import RUN_ACTIONS, VARIANT_ACTIONS, run
 from sova.db.models import StepExecution, TaskRun
 from sova.db.session import get_session
 from tests.conftest import AGENTS_PAGE_JS_DIR, DASHBOARD_DIR
+from tests.core_js import core_js, core_js_source
 
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
@@ -383,13 +384,10 @@ class TestRunActionsReachThePage:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Browser side: app.js resolves names and colours from window.SOVA_RUN_ACTIONS, and history.js drives the table.
+# Browser side: core/run-actions.js resolves names and colours from window.SOVA_RUN_ACTIONS; history.js draws it.
 # ---------------------------------------------------------------------------------------------------------------
 
 _STATIC = DASHBOARD_DIR / "static"
-_APP_JS = (_STATIC / "app.js").read_text(encoding="utf-8")
-_RUN_ACTIONS_START = "/* ============================================================\n   13. RUN ACTIONS"
-_RUN_ACTIONS_END = "/* ============================================================\n   13. STEP PIPELINE BAR"
 
 
 def _require_node() -> None:
@@ -401,14 +399,14 @@ def _require_node() -> None:
 
 
 def _run_actions_block() -> str:
-    start = _APP_JS.index(_RUN_ACTIONS_START)
-    return _APP_JS[start : _APP_JS.index(_RUN_ACTIONS_END, start)]
+    return core_js("run-actions.js")
 
 
 def _sova_color_block() -> str:
     """The SOVA_COLORS fallback table and sovaColor(), which runActionColors() reads its hex from."""
-    start = _APP_JS.index("var _SOVA_COLOR_FALLBACK")
-    return _APP_JS[start : _APP_JS.index("\n}\n", _APP_JS.index("function sovaColor(", start)) + 3]
+    colors = core_js("colors.js")
+    start = colors.index("var _SOVA_COLOR_FALLBACK")
+    return colors[start : colors.index("\n}\n", colors.index("function sovaColor(", start)) + 3]
 
 
 def _run_node(tmp_path: Path, script: str, *, env: dict[str, str] | None = None) -> object:
@@ -463,16 +461,16 @@ class TestPageResolvesRunActionsFromTheTable:
         )
         assert _run_node(tmp_path, script) == ["integrate-pr", "developer", _TEXT_CLASS["gray"]]
 
-    def test_app_js_keeps_no_name_or_role_table_of_its_own(self) -> None:
+    def test_the_core_keeps_no_name_or_role_table_of_its_own(self) -> None:
         block = _run_actions_block()
         for action in RUN_ACTIONS.values():
             assert f"'{action.label}'" not in block, action.label
             assert f"'{action.running}'" not in block, action.running
         for role in ("developer", "reviewer", "researcher", "triage", "planner", "address-pr", "integrate-pr"):
             assert f"'{role}'" not in block, role
-        assert "ROLE_COLORS" not in _APP_JS
-        assert "_commandToRole" not in _APP_JS
-        assert "address pr" not in _APP_JS
+        assert "ROLE_COLORS" not in core_js_source()
+        assert "_commandToRole" not in core_js_source()
+        assert "address pr" not in core_js_source()
 
 
 _HISTORY_HARNESS = r"""
@@ -542,7 +540,8 @@ const stored = 'STORED_VIEW' in process.env ? { 'sova.history.view': process.env
 globalThis.safeStorageGet = (k) => (k in stored ? stored[k] : null);
 globalThis.safeStorageSet = (k, v) => { stored[k] = v; };
 
-const appSrc = fs.readFileSync(path.join(staticDir, 'app.js'), 'utf8');
+const coreFile = (name) => fs.readFileSync(path.join(staticDir, 'js', 'core', name), 'utf8');
+const appSrc = ['colors.js', 'format.js', 'components.js'].map(coreFile).join('\n');
 const grab = (name) => {
   const s = appSrc.indexOf('function ' + name + '(');
   return appSrc.slice(s, appSrc.indexOf('\n}\n', s) + 2);
@@ -550,14 +549,11 @@ const grab = (name) => {
 new Function(grab('escapeHtml') + grab('renderIfChanged') + grab('emptyStateHtml')
   + '; globalThis.escapeHtml = escapeHtml; globalThis.renderIfChanged = renderIfChanged;'
   + ' globalThis.emptyStateHtml = emptyStateHtml;')();
-const bar = '/* ============================================================\n   13. ';
-const start = appSrc.indexOf(bar + 'RUN ACTIONS');
-const end = appSrc.indexOf(bar + 'STEP PIPELINE BAR', start);
 window.SOVA_COLORS = {};
 const colorsStart = appSrc.indexOf('var _SOVA_COLOR_FALLBACK');
 (0, eval)(appSrc.slice(colorsStart, appSrc.indexOf('\n}\n', appSrc.indexOf('function sovaColor(')) + 2));
 window.SOVA_RUN_ACTIONS = JSON.parse(process.env.RUN_ACTIONS);
-(0, eval)(appSrc.slice(start, end) + '; globalThis.runActionColors = runActionColors;');
+(0, eval)(coreFile('run-actions.js') + '; globalThis.runActionColors = runActionColors;');
 globalThis.statusDot = (s) => 'dot-' + s;
 globalThis.stateBadgeClasses = (token) => 'badge-' + token;
 globalThis.issueLink = (n) => '<a class="issue">#' + n + '</a>';
@@ -847,7 +843,7 @@ process.stdout.write(JSON.stringify(out));
 """
 
 
-# Everything up to the page's init(): the stubs, the app.js helpers and the module under test, loaded. The flow after
+# Everything up to the page's init(): the stubs, the core helpers and the module under test, loaded. The flow after
 # it drives the page; the remembered-view test stops here and reads what init() already did.
 _PRELUDE_END = "\n// --- prelude end ---\n"
 assert _PRELUDE_END in _HISTORY_HARNESS, "the harness lost its prelude sentinel"

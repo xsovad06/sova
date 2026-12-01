@@ -4,9 +4,10 @@ Saving one setting re-renders only the rows bound to that key (its row in a sect
 Overview copy), never the page and never a status widget; a save answered with an HTTP error shows the server's
 message on the row; Reset to default deletes the stored value and re-renders the row from the answer.
 
-The tests run the shipped app.js and the shipped page modules under node, against a small fake DOM: an element
-is found by its attributes (data-key, data-setting-key, ...), and a row's parts (info, control, meta, msg) are
-child elements whose innerHTML is recorded rather than parsed. Every fetch is logged, so a widget reload would show.
+The tests run the shipped core scripts (static/js/core/) and the shipped page modules under node, against a small
+fake DOM: an element is found by its attributes (data-key, data-setting-key, ...), and a row's parts (info, control,
+meta, msg) are child elements whose innerHTML is recorded rather than parsed. Every fetch is logged, so a widget
+reload would show.
 """
 
 from __future__ import annotations
@@ -19,8 +20,9 @@ from pathlib import Path
 
 import pytest
 
+from tests.core_js import core_js_bundle
+
 _STATIC = Path(__file__).parent.parent / "sova" / "dashboard" / "static"
-APP_JS = _STATIC / "app.js"
 ROWS_JS = _STATIC / "js" / "pages" / "settings" / "rows.js"
 STATE_JS = _STATIC / "js" / "pages" / "settings" / "state.js"
 
@@ -92,7 +94,7 @@ def _run(script: str, *, post: dict | None = None, reset: dict | None = None, **
         **extra,
     }
     proc = subprocess.run(
-        ["node", str(_HARNESS), str(APP_JS), str(ROWS_JS), str(STATE_JS), json.dumps(scenario)],
+        ["node", str(_HARNESS), str(core_js_bundle()), str(ROWS_JS), str(STATE_JS), json.dumps(scenario)],
         capture_output=True,
         text=True,
         timeout=30,
@@ -363,7 +365,9 @@ await fire(host.children[0].children[2], 'click');
 
 
 class TestSharedControlMessages:
-    """A switch and the agent limit are app.js's shared controls: their result lands on the row, not only a toast."""
+    """A switch and the agent limit are the shared controls (core/setting-controls.js): their result lands on the row,
+    not only a toast.
+    """
 
     @pytest.mark.parametrize("control", [_SWITCH, _STEPPER], ids=["switch", "stepper"])
     def test_an_http_error_with_only_detail_shows_on_the_row_and_the_overview_copy(self, control: str) -> None:

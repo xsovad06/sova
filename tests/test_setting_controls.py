@@ -1,11 +1,11 @@
-"""Behavior of app.js's shared setting controls: settingSwitch() and settingStepper() (#1461).
+"""Behavior of the shared setting controls (core/setting-controls.js): settingSwitch() and settingStepper() (#1461).
 
 Both controls save one key through POST /settings/config, show a pending state while the
 request runs, read the stored value back afterwards, and on failure return to the stored
 value and surface the server's message. The Agents, Supervisor, Oversight, Dependencies and
 Costs pages use them, and the Settings redesign (#1463) reuses them for the same keys.
 
-The tests run the real `static/app.js` under node in a `vm` sandbox with a small fake DOM,
+The tests run the real core scripts (`static/js/core/`) under node in a `vm` sandbox with a small fake DOM,
 so they exercise the shipped controls rather than a copy of their logic.
 """
 
@@ -18,9 +18,9 @@ from pathlib import Path
 
 import pytest
 
-APP_JS = Path(__file__).parent.parent / "sova" / "dashboard" / "static" / "app.js"
+from tests.core_js import core_js_bundle
 
-# Loads app.js into a sandbox. document.createElement returns small fake elements that keep
+# Loads the core scripts into a sandbox. document.createElement returns small fake elements that keep
 # attributes, classes, children and listeners; any other DOM access is absorbed. fetch answers
 # POST /settings/config with scenario.post and GET /settings/config with scenario.config, and
 # runs scenario.onPost (a snapshot of the control while the save is in flight).
@@ -102,7 +102,7 @@ const ctx = {
       if (scenario.configError) return Promise.resolve(new Response('{}', { status: 500 }));
       return Promise.resolve(new Response(JSON.stringify({ config: scenario.config || {} }), { status: 200 }));
     }
-    return new Promise(() => {});  // app.js's own startup polling
+    return new Promise(() => {});  // the core scripts' own startup polling
   },
 };
 const doc = absorb();
@@ -144,12 +144,12 @@ function state(el) {
 
 def _run(tmp_path: Path, script: str, *, post: dict | None = None, config: dict | None = None, **extra: object) -> dict:
     if shutil.which("node") is None:
-        pytest.skip("node is required to run app.js")
+        pytest.skip("node is required to run the core scripts")
     harness = tmp_path / "harness.js"
     harness.write_text(_HARNESS, encoding="utf-8")
     scenario = json.dumps({"script": script, "post": post or _ok({}), "config": config or {}, **extra})
     proc = subprocess.run(
-        ["node", str(harness), str(APP_JS), scenario],
+        ["node", str(harness), str(core_js_bundle()), scenario],
         capture_output=True,
         text=True,
         timeout=30,

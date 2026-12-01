@@ -1,6 +1,6 @@
-"""Behavior of app.js's restart banner poll and getErrorDetail() status suffix (issue #1409).
+"""Behavior of the restart banner poll (core/sidebar.js) and getErrorDetail() status suffix (issue #1409).
 
-Runs the real `static/app.js` under node in a `vm` sandbox with a stubbed DOM and a scripted
+Runs the real core scripts (`static/js/core/`) under node in a `vm` sandbox with a stubbed DOM and a scripted
 `fetch`, so the shipped functions are exercised rather than a copy of their logic.
 """
 
@@ -13,10 +13,11 @@ from pathlib import Path
 
 import pytest
 
-APP_JS = Path(__file__).parent.parent / "sova" / "dashboard" / "static" / "app.js"
+from tests.core_js import core_js_bundle
+
 TEMPLATES = Path(__file__).parent.parent / "sova" / "dashboard" / "templates"
 
-pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is required to run app.js")
+pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is required to run the core scripts")
 
 _HARNESS = r"""
 const fs = require('fs');
@@ -88,7 +89,7 @@ vm.runInContext(fs.readFileSync(appJsPath, 'utf8'), ctx);
 
 def _run(scenario: dict) -> dict:
     result = subprocess.run(
-        ["node", "-e", _HARNESS, str(APP_JS), json.dumps(scenario)],
+        ["node", "-e", _HARNESS, str(core_js_bundle()), json.dumps(scenario)],
         capture_output=True,
         text=True,
         timeout=30,

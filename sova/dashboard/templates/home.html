@@ -74,7 +74,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  {% include "_core_scripts.html" %}
   <script>
   function _updateText(el, value) {
     if (!el) return;
@@ -172,7 +172,7 @@
   loadFleetStatus();
   setInterval(loadFleetStatus, 5000);
 
-  // Built per call on the shared modal component (app.js); resolves the chosen options, or null when cancelled.
+  // Built per call on the shared modal component (core/modal.js); resolves the chosen options, or null when cancelled.
   function showUninstallDialog(slug) {
     return new Promise(function(resolve) {
       var checkboxes = [

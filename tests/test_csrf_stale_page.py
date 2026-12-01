@@ -1,4 +1,4 @@
-"""Behavior of app.js's CSRF fetch() wrapper when the server rejects a stale page.
+"""Behavior of the CSRF fetch() wrapper (core/api.js) when the server rejects a stale page.
 
 A tab opened before a dashboard restart or deploy can lack the `sova_csrf` cookie, so
 every mutating call comes back 403 with `CSRF_REJECTED_DETAIL`. Callers surface that
@@ -6,7 +6,7 @@ detail verbatim ("Failed to start agent: Missing or invalid CSRF token"), which 
 as a server fault when the fix is a page reload. The wrapper rewrites that detail and
 offers a reload once per page.
 
-These tests run the real `static/app.js` under node in a `vm` sandbox with a stubbed
+These tests run the real core scripts (`static/js/core/`) under node in a `vm` sandbox with a stubbed
 DOM, so they exercise the shipped wrapper rather than a copy of its logic.
 """
 
@@ -20,10 +20,9 @@ from pathlib import Path
 import pytest
 
 from sova.dashboard.security import CSRF_REJECTED_DETAIL
+from tests.core_js import core_js, core_js_bundle
 
-APP_JS = Path(__file__).parent.parent / "sova" / "dashboard" / "static" / "app.js"
-
-# Loads app.js into a sandbox whose DOM is an "absorbing" proxy (any property read or
+# Loads the core scripts into a sandbox whose DOM is an "absorbing" proxy (any property read or
 # call returns another proxy), replaces the network fetch with a scripted one, then runs
 # the scenario JSON from argv against the patched window.fetch and prints the results.
 _HARNESS = r"""
@@ -61,7 +60,7 @@ const ctx = {
   fetch: (input, init) => {
     const headers = new Headers((init && init.headers) || {});
     sent.push({ url: String(input), csrf: headers.get('X-CSRF-Token') });
-    if (!nextReply) return new Promise(() => {});  // app.js's own startup polling
+    if (!nextReply) return new Promise(() => {});  // the core scripts' own startup polling
     const r = nextReply;
     return Promise.resolve(new Response(r.body, { status: r.status, headers: r.headers || {} }));
   },
@@ -102,12 +101,12 @@ ctx.showToast = (message, type, duration, action) => {
 
 def _run(tmp_path: Path, steps: list[dict], cookie: str = "") -> dict:
     if shutil.which("node") is None:
-        pytest.skip("node is required to run app.js")
+        pytest.skip("node is required to run the core scripts")
     harness = tmp_path / "harness.js"
     harness.write_text(_HARNESS, encoding="utf-8")
     scenario = json.dumps({"cookie": cookie, "steps": steps})
     proc = subprocess.run(
-        ["node", str(harness), str(APP_JS), scenario],
+        ["node", str(harness), str(core_js_bundle()), scenario],
         capture_output=True,
         text=True,
         timeout=30,
@@ -127,7 +126,7 @@ _POST = {"method": "POST", "headers": {"Content-Type": "application/json"}, "bod
 
 def test_app_js_matches_server_rejection_detail() -> None:
     """The wrapper keys on the server's exact detail string; a rename on either side must fail here."""
-    assert f"var CSRF_REJECTED_DETAIL = '{CSRF_REJECTED_DETAIL}';" in APP_JS.read_text(encoding="utf-8")
+    assert f"var CSRF_REJECTED_DETAIL = '{CSRF_REJECTED_DETAIL}';" in core_js("api.js")
 
 
 def test_csrf_rejection_is_rewritten_into_a_reload_hint(tmp_path: Path) -> None:

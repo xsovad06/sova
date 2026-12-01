@@ -65,7 +65,7 @@ def test_no_templates_passes(invariant_repo: InvariantRepo) -> None:
             "  integrity='sha384-abc'\n  crossorigin='anonymous'></script>",
             id="tag split across lines with single quotes",
         ),
-        pytest.param('<script src="/static/app.js"></script>', id="local script"),
+        pytest.param('<script src="/static/js/core/api.js"></script>', id="local script"),
         pytest.param("<script>window.x = 1;</script>", id="inline script"),
         pytest.param('<img src="https://avatars.githubusercontent.com/u/1?size=20">', id="remote image"),
         pytest.param('<a href="https://github.com/org/repo">repo</a>', id="link to another site"),

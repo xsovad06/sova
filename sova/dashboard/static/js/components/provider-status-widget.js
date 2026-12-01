@@ -9,7 +9,7 @@
     if (!document.getElementById('auth-widget')) return;
 
     initPopover();
-    // Uses global visibilityAwarePoll() from app.js
+    // Uses global visibilityAwarePoll() from core/poll.js
     visibilityAwarePoll(poll, POLL_INTERVAL);
   }
 
