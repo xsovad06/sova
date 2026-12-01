@@ -44,6 +44,9 @@ from typing import TYPE_CHECKING
 
 from sova.commands.catalog import parse_frontmatter
 from sova.core.check_cache import PIPELINE_STAGE_ENV_KEY
+from sova.ipc.codex import CodexStreamParser
+from sova.ipc.codex_recovery import record_codex_session
+from sova.ipc.codex_rollout import valid_session_id
 from sova.ipc.runtime import AgentRuntime, create_runtime, get_runtime, resolve_runtime_model_pin
 from sova.llm import client
 from sova.llm.cli_output_parsing import extract_claude_cli_failure_detail
@@ -680,16 +683,36 @@ async def _run_agent_process(
     )
     parser = runtime.create_stream_parser()
     parse_line = parser.parse_line if parser is not None else runtime.parse_output
+    codex_parser = parser if isinstance(parser, CodexStreamParser) else None
     result: LLMResult | None = None
     stdout_lines: list[str] = []
+    seen_session = ""
+    # Every thread of this spawn whose terminal result was folded into ``result``: a spawn can run several
+    # (CodexStreamParser._reset_for_thread()), and each one's tokens reach the step's CostRecord with ``result``.
+    sessions_with_result: set[str] = set()
 
     async def _drain_stdout() -> None:
-        nonlocal result
+        nonlocal result, seen_session
         async for line in proc.stdout_lines():
             event = parse_line(line)
+            if codex_parser is not None and codex_parser.session_id != seen_session:
+                # Persisted at thread.started, before any usage is known, so a run killed before turn.completed
+                # can still recover this spawn's spend from its rollout file (issue #1395). Never awaited here:
+                # a write waiting on the database lock must not stop stdout being read. The engine waits for it
+                # (ctx.codex_session_writes) before the step records its spend.
+                seen_session = codex_parser.session_id
+                _start_codex_session_write(ctx, codex_parser)
             if event is None:
                 continue
             if event.type == "result" and event.result is not None:
+                if (
+                    codex_parser is not None
+                    and valid_session_id(codex_parser.session_id) is not None
+                    and _reported_usage(event.result)
+                ):
+                    # Only a valid id (an invalid one has no entry on the step) whose result carries tokens: a
+                    # failure event with no usage field leaves the session unbilled, so recovery reads its rollout.
+                    sessions_with_result.add(codex_parser.session_id)
                 # accumulate, not overwrite: a thread that runs several turns
                 # (today only Codex) reports each turn's own token usage, not
                 # a thread-cumulative total, so a later turn.completed would
@@ -748,6 +771,12 @@ async def _run_agent_process(
         await _stop_quietly(proc, runtime, cause="agent_dispatch_error")
         raise
 
+    if result is not None and ctx is not None:
+        # A terminal result reaches the step's own CostRecord, so recovery must not record any thread folded into
+        # it again: a successful one through the step's own ctx.add_usage(), a failed one through the add_usage()
+        # below (persisted by the engine's failure path too).
+        ctx.codex_sessions_billed.update(sessions_with_result)
+
     if result is not None and not result.is_error:
         return result
 
@@ -800,6 +829,44 @@ async def _run_agent_process(
     detail = scan_and_redact(detail).redacted_text[:500]
     message = f"Agent runtime {runtime.name!r} failed (exit {proc.returncode}): {detail}"
     raise classify_error(detail)(message)
+
+
+def _reported_usage(result: LLMResult) -> bool:
+    """Whether *result* reports any token usage (a Codex ``turn.failed`` may carry none)."""
+    return bool(result.input_tokens or result.output_tokens or result.cache_read_tokens)
+
+
+# Strong references to in-flight session writes, so one outlives the dispatch that started it (a cancelled or
+# killed spawn is exactly the one whose entry recovery needs).
+_SESSION_WRITES: set[asyncio.Task[bool]] = set()
+
+
+def _start_codex_session_write(ctx: ExecutionContext | None, parser: CodexStreamParser) -> asyncio.Task[bool] | None:
+    """Start recording the Codex session *parser* just saw on the running step, when there is one to record it on.
+
+    The session id, model and cost source are read now, before the parser moves on to a later thread. The write
+    is added to ``ctx.codex_session_writes`` for the engine to wait on before the step records its spend.
+    """
+    if ctx is None or ctx.step_exec_id is None or not parser.session_id:
+        return None
+    if valid_session_id(parser.session_id) is None:
+        # record_codex_session() would reject it, so it is no spawn recovery can read: not "started" either.
+        log.warning("codex_recovery.session_id_rejected", step_exec_id=ctx.step_exec_id)
+        return None
+    ctx.codex_sessions_started.add(parser.session_id)
+    task = asyncio.create_task(
+        record_codex_session(
+            ctx.project_dir,
+            ctx.step_exec_id,
+            parser.session_id,
+            model=parser.model,
+            cost_source=parser.cost_source,
+        )
+    )
+    _SESSION_WRITES.add(task)
+    task.add_done_callback(_SESSION_WRITES.discard)
+    ctx.codex_session_writes.append(task)
+    return task
 
 
 # Bound for the shielded cleanup kill in _stop_quietly(). Generous relative to
