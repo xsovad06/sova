@@ -19,7 +19,7 @@ from sova.core.state import TaskStatus
 from sova.core.workflow import WorkflowEngine
 from sova.db.models import TaskRun
 from sova.db.session import get_session
-from sova.roles.base import TaskAssessment
+from sova.roles.base import RoleResult, TaskAssessment
 
 # Every test in this module runs against the shared per-worker in-memory DB
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -2653,16 +2653,251 @@ class TestReviewerRole:
         assert adapter.post_pr_review.call_count == 2
         adapter.post_pr_comment.assert_called_once()
 
-    async def test_rejects_wrong_state(self, tmp_path: Path) -> None:
+    async def test_rejects_wrong_state_without_an_open_pr(self, tmp_path: Path) -> None:
         from sova.roles.reviewer import ReviewerRole
 
         adapter = _mock_adapter(TaskState.BACKLOG)
         ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.BACKLOG, adapter=adapter)
         role = ReviewerRole()
 
-        result = await role.execute(ctx)
+        with patch("sova.roles.reviewer.find_pr_for_issue", new_callable=AsyncMock, return_value=None):
+            result = await role.execute(ctx)
 
         assert not result.success
+        assert "not in valid state for review" in result.summary
+        adapter.transition_state.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "state", [TaskState.BACKLOG, TaskState.TRIAGED, TaskState.RESEARCHED, TaskState.IN_PROGRESS]
+    )
+    async def test_moves_issue_with_open_pr_to_in_review(self, tmp_path: Path, state: TaskState) -> None:
+        from sova.roles.reviewer import ReviewerRole
+
+        adapter = _mock_adapter(state)
+        ctx = _make_ctx(tmp_path, role="reviewer", state=state, adapter=adapter, pr_number=99, branch_name="b")
+        role = ReviewerRole()
+
+        with patch(
+            "sova.roles.reviewer.get_pr_title_body_state",
+            new_callable=AsyncMock,
+            return_value=("t", "Closes #42", "OPEN"),
+        ):
+            task = await role._resolve_task(ctx)
+
+        assert not isinstance(task, RoleResult)
+        assert task.state is TaskState.IN_REVIEW
+        adapter.transition_state.assert_awaited_once_with("42", TaskState.IN_REVIEW)
+
+    @pytest.mark.parametrize("state", [TaskState.HUMAN_ONLY, TaskState.NEEDS_SPEC, TaskState.ON_QA, TaskState.DONE])
+    async def test_does_not_move_a_state_that_is_a_persons_call_or_past_review(
+        self, tmp_path: Path, state: TaskState
+    ) -> None:
+        from sova.roles.reviewer import ReviewerRole
+
+        adapter = _mock_adapter(state)
+        ctx = _make_ctx(tmp_path, role="reviewer", state=state, adapter=adapter, pr_number=99, branch_name="b")
+
+        result = await ReviewerRole()._resolve_task(ctx)
+
+        assert isinstance(result, RoleResult)
+        assert not result.success
+        adapter.transition_state.assert_not_awaited()
+
+    async def test_does_not_move_issue_when_pr_is_not_open(self, tmp_path: Path) -> None:
+        from sova.roles.reviewer import ReviewerRole
+
+        adapter = _mock_adapter(TaskState.IN_PROGRESS)
+        ctx = _make_ctx(
+            tmp_path, role="reviewer", state=TaskState.IN_PROGRESS, adapter=adapter, pr_number=99, branch_name="b"
+        )
+
+        with patch(
+            "sova.roles.reviewer.get_pr_title_body_state",
+            new_callable=AsyncMock,
+            return_value=("t", "b", "MERGED"),
+        ):
+            result = await ReviewerRole()._resolve_task(ctx)
+
+        assert isinstance(result, RoleResult)
+        assert not result.success
+        adapter.transition_state.assert_not_awaited()
+
+    async def test_does_not_move_issue_when_pr_state_is_unreadable(self, tmp_path: Path) -> None:
+        from sova.roles.reviewer import ReviewerRole
+
+        adapter = _mock_adapter(TaskState.IN_PROGRESS)
+        ctx = _make_ctx(
+            tmp_path, role="reviewer", state=TaskState.IN_PROGRESS, adapter=adapter, pr_number=99, branch_name="b"
+        )
+
+        with patch(
+            "sova.roles.reviewer.get_pr_title_body_state", new_callable=AsyncMock, side_effect=RuntimeError("gh")
+        ):
+            result = await ReviewerRole()._resolve_task(ctx)
+
+        assert isinstance(result, RoleResult)
+        assert not result.success
+        adapter.transition_state.assert_not_awaited()
+
+    async def test_refuses_the_run_when_the_move_fails(self, tmp_path: Path) -> None:
+        from sova.roles.reviewer import ReviewerRole
+
+        adapter = _mock_adapter(TaskState.IN_PROGRESS)
+        adapter.transition_state.side_effect = RuntimeError("tracker down")
+        ctx = _make_ctx(
+            tmp_path, role="reviewer", state=TaskState.IN_PROGRESS, adapter=adapter, pr_number=99, branch_name="b"
+        )
+
+        with patch(
+            "sova.roles.reviewer.get_pr_title_body_state",
+            new_callable=AsyncMock,
+            return_value=("t", "Closes #42", "OPEN"),
+        ):
+            result = await ReviewerRole()._resolve_task(ctx)
+
+        assert isinstance(result, RoleResult)
+        assert not result.success
+
+    @pytest.mark.parametrize("body", ["Closes #42", "## Issue\n\nPart of #42"])
+    async def test_discovers_the_open_pr_and_moves_the_issue(self, tmp_path: Path, body: str) -> None:
+        """The common ``/pr`` case: the run has no PR number, so the reviewer finds the PR itself."""
+        from sova.git.operations import PRInfo
+        from sova.roles.reviewer import ReviewerRole
+
+        adapter = _mock_adapter(TaskState.BACKLOG)
+        ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.BACKLOG, adapter=adapter)
+
+        with (
+            patch(
+                "sova.roles.reviewer.find_pr_for_issue",
+                new_callable=AsyncMock,
+                return_value=PRInfo(number=82, url="https://github.com/x/y/pull/82", branch="feat/issue-42"),
+            ),
+            patch(
+                "sova.roles.reviewer.get_pr_title_body_state",
+                new_callable=AsyncMock,
+                return_value=("t", body, "OPEN"),
+            ) as mock_state,
+        ):
+            task = await ReviewerRole()._resolve_task(ctx)
+
+        assert not isinstance(task, RoleResult)
+        assert task.state is TaskState.IN_REVIEW
+        assert ctx.pr_number == 82
+        assert mock_state.await_args.args[0] == 82
+        adapter.transition_state.assert_awaited_once_with("42", TaskState.IN_REVIEW)
+
+    async def test_does_not_move_issue_when_open_pr_does_not_link_it(self, tmp_path: Path) -> None:
+        """A mistyped or unrelated ``--pr`` must not relabel the issue: the body has to close or be part of it."""
+        from sova.roles.reviewer import ReviewerRole
+
+        adapter = _mock_adapter(TaskState.BACKLOG)
+        ctx = _make_ctx(
+            tmp_path, role="reviewer", state=TaskState.BACKLOG, adapter=adapter, pr_number=99, branch_name="b"
+        )
+
+        with patch(
+            "sova.roles.reviewer.get_pr_title_body_state",
+            new_callable=AsyncMock,
+            return_value=("t", "Closes #7, mentions #42", "OPEN"),
+        ):
+            result = await ReviewerRole()._resolve_task(ctx)
+
+        assert isinstance(result, RoleResult)
+        assert not result.success
+        assert "not in valid state for review" in result.summary
+        adapter.transition_state.assert_not_awaited()
+
+    async def test_refuses_the_run_when_the_open_pr_has_no_body(self, tmp_path: Path) -> None:
+        """A ``None`` body (nothing links the issue) refuses the run instead of crashing it."""
+        from sova.roles.reviewer import ReviewerRole
+
+        adapter = _mock_adapter(TaskState.BACKLOG)
+        ctx = _make_ctx(
+            tmp_path, role="reviewer", state=TaskState.BACKLOG, adapter=adapter, pr_number=99, branch_name="b"
+        )
+
+        with patch(
+            "sova.roles.reviewer.get_pr_title_body_state",
+            new_callable=AsyncMock,
+            return_value=("t", None, "OPEN"),
+        ):
+            result = await ReviewerRole()._resolve_task(ctx)
+
+        assert isinstance(result, RoleResult)
+        assert not result.success
+        adapter.transition_state.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("target", "exc"),
+        [
+            ("sova.roles.reviewer.get_pr_title_body_state", ValueError("bad json")),
+            ("sova.roles.reviewer.get_pr_title_body_state", KeyError("state")),
+            ("sova.roles.reviewer.find_pr_for_issue", TypeError("bad reply")),
+        ],
+    )
+    async def test_refuses_the_run_on_any_pr_lookup_failure(self, tmp_path: Path, target: str, exc: Exception) -> None:
+        from sova.roles.reviewer import ReviewerRole
+
+        adapter = _mock_adapter(TaskState.IN_PROGRESS)
+        ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.IN_PROGRESS, adapter=adapter)
+
+        with (
+            patch("sova.roles.reviewer.find_pr_for_issue", new_callable=AsyncMock, return_value=None),
+            patch(
+                "sova.roles.reviewer.get_pr_branch_and_head_sha",
+                new_callable=AsyncMock,
+                return_value=("feat/issue-42", "abc123"),
+            ),
+            patch(target, new_callable=AsyncMock, side_effect=exc),
+        ):
+            if target.endswith("get_pr_title_body_state"):
+                ctx.pr_number = 99
+            result = await ReviewerRole()._resolve_task(ctx)
+
+        assert isinstance(result, RoleResult)
+        assert not result.success
+        assert "not in valid state for review" in result.summary
+        adapter.transition_state.assert_not_awaited()
+
+    async def test_execute_reviews_a_backlog_issue_with_an_open_pr(self, tmp_path: Path) -> None:
+        """A moved issue goes on to a real review: the verdict is posted on the PR."""
+        import json
+        from decimal import Decimal
+
+        from sova.git.operations import PRInfo
+        from sova.llm.models import LLMResult
+        from sova.roles.reviewer import ReviewerRole
+
+        adapter = _mock_adapter(TaskState.BACKLOG)
+        ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.BACKLOG, adapter=adapter)
+        llm_result = LLMResult(
+            text=json.dumps({"findings": [], "summary": "OK"}), model="sonnet", cost_usd=Decimal("0")
+        )
+
+        with (
+            patch(
+                "sova.roles.reviewer.find_pr_for_issue",
+                new_callable=AsyncMock,
+                return_value=PRInfo(number=82, url="https://github.com/x/y/pull/82", branch="feat/issue-42"),
+            ),
+            patch(
+                "sova.roles.reviewer.get_pr_title_body_state",
+                new_callable=AsyncMock,
+                return_value=("t", "Closes #42", "OPEN"),
+            ),
+            patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
+            patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
+            patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
+            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
+            patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
+        ):
+            result = await ReviewerRole().execute(ctx)
+
+        assert result.success, result.error
+        adapter.transition_state.assert_awaited_once_with("42", TaskState.IN_REVIEW)
+        adapter.post_pr_review.assert_awaited()
 
     async def test_execute_includes_spec_in_review(self, tmp_path: Path) -> None:
         """When a spec file exists, review prompt includes spec context."""
@@ -6898,7 +7133,8 @@ class TestReviewerLLMReview:
         )
 
         role = ReviewerRole()
-        result = await role.execute(ctx)
+        with patch("sova.roles.reviewer.find_pr_for_issue", new_callable=AsyncMock, return_value=None):
+            result = await role.execute(ctx)
 
         assert not result.success
 

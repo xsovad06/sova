@@ -50,6 +50,13 @@ class TaskState(StrEnum):
     HUMAN_ONLY = "human_only"
 
 
+# States from which an open PR moves its issue forward to IN_REVIEW (mark_pr_issues_in_review() for ``/pr``, and the
+# reviewer).
+# HUMAN_ONLY and NEEDS_SPEC are a person's call and ON_QA and DONE are past review;
+# transition_state() replaces every state label, so moving those would erase that call.
+IN_REVIEW_FROM = frozenset({TaskState.BACKLOG, TaskState.TRIAGED, TaskState.RESEARCHED, TaskState.IN_PROGRESS})
+
+
 @dataclass
 class Task:
     """A task retrieved from a tracker."""
