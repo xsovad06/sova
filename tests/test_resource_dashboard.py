@@ -1610,7 +1610,7 @@ class TestCpuRenderingInTheClient:
         assert self._format([50.54, 0], "formatCpuPercent") == ["50.5%", "0.0%"]
 
     def test_the_pages_format_cpu_through_the_shared_helpers(self) -> None:
-        widget = (self._STATIC / "resource-widget.js").read_text(encoding="utf-8")
+        widget = (self._STATIC / "js" / "components" / "resource-widget.js").read_text(encoding="utf-8")
         run_detail = (self._TEMPLATES / "run_detail.html").read_text(encoding="utf-8")
         assert "formatCpuPercent(sys.cpu_percent)" in widget
         assert widget.count("formatCpuPercent(") == 1
