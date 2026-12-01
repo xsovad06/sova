@@ -222,7 +222,13 @@ Common patterns that reveal AI-generated code:
 
 Never set `overflow: hidden|auto|scroll` on containers with absolutely-positioned children (tooltips, popovers, notification panel). CSS computes the other axis to `auto`, clipping popouts. Use `max-width` and opacity transitions on individual children instead.
 
-## 10. Pre-Flight Checklist
+## 10. Script Layout (static/js)
+
+- `static/js/core/`: the shared classic scripts, loaded in the order `templates/_core_scripts.html` lists (`base.html`, `home.html` and `setup.html` include it before any page script). Their top-level names are globals that page modules and inline scripts call without importing: keep a name when moving it, and never declare it again elsewhere. A shared helper goes in the core file of its concern; a new core file goes in the load list below everything it uses and opens with an `Exports:` comment.
+- `static/js/components/` (shared UI pieces), `static/js/feed/` (the feed panel) and `static/js/pages/<page>/` (one folder per page) hold ES modules, loaded with `import()`. The corner widgets, `components/reconnect-flow.js` and `pages/role_editor/role-editor.js` are the only classic scripts outside `core/`.
+- No script sits at the top of `static/`. `make lint-js` checks what a template loads with a plain `<script src>` as a classic script and everything else as a module (docs/design-system.md, "Script Layout").
+
+## 11. Pre-Flight Checklist
 
 Before delivering UI work:
 

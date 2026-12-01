@@ -107,7 +107,7 @@ All component classes are defined in `sova/dashboard/static/style.css`.
 | `.sova-stat-value` | Large bold number |
 | `.sova-stat-detail` | Small detail text below stat value |
 
-To recolour a stat value or a badge after it renders, call `setColorClasses(el, colorClasses)` (`app.js`): it swaps only the palette colour classes (text and background colours such as `text-accent-red`, `bg-gray-600/30`, `text-white`, plus `border-accent-*`) and keeps every other class, the component's own (`sova-stat-value` and its size, `sova-badge`) and size or alignment utilities (`text-xs`, `text-right`) alike, which a `className` write would drop.
+To recolour a stat value or a badge after it renders, call `setColorClasses(el, colorClasses)` (`core/components.js`): it swaps only the palette colour classes (text and background colours such as `text-accent-red`, `bg-gray-600/30`, `text-white`, plus `border-accent-*`) and keeps every other class, the component's own (`sova-stat-value` and its size, `sova-badge`) and size or alignment utilities (`text-xs`, `text-right`) alike, which a `className` write would drop.
 
 ### Buttons
 
@@ -133,7 +133,7 @@ To recolour a stat value or a badge after it renders, call `setColorClasses(el, 
 
 ### Setting Controls
 
-A page changes a setting with one of two controls from `app.js`, never with its own save code or a second endpoint. Each binds to one setting key and saves through `POST /settings/config`:
+A page changes a setting with one of two controls from `core/setting-controls.js`, never with its own save code or a second endpoint. Each binds to one setting key and saves through `POST /settings/config`:
 
 - `settingSwitch(key, opts)`: an on/off switch (`.sova-toggle`) for a boolean setting.
 - `settingStepper(key, {min, max, step, format})`: a number with minus and plus buttons (`.sova-stepper`). The button that would cross `min` or `max` is disabled.
@@ -262,7 +262,7 @@ Tooltips match the Catppuccin Mocha theme: `--ctp-surface1` background, `--ctp-t
 
 ## Modal Dialogs
 
-Every dashboard dialog runs on one component in `app.js` Section 5 (#1224), styled by the `.sova-modal-*` classes in `style.css` Section 3b. Never use the browser's native `confirm()`, `alert()` or `prompt()`: use `sovaConfirm()` for a question and `showToast()` for a message. `tests/test_dashboard_design_drift_guard.py` fails on a native dialog call (`native_dialog`: bare, on `window`, `globalThis`, `self` or `top`, or by bracket access) or a hand-written `fixed inset-0` overlay (`modal_shell`) anywhere in the templates or static JS, and `tests/test_dashboard_modal.py` runs the component under node (with the Work page's Integrate handler and the drawer on the real side panel, so the drawer is shown to stay open behind the dialog) and checks that every page modal is closed with the `hidden` attribute and that its id is passed to both `sovaModalOpen()` and `sovaModalClose()`.
+Every dashboard dialog runs on one component in `core/modal.js` (#1224), styled by the `.sova-modal-*` classes in `style.css` Section 3b. Never use the browser's native `confirm()`, `alert()` or `prompt()`: use `sovaConfirm()` for a question and `showToast()` for a message. `tests/test_dashboard_design_drift_guard.py` fails on a native dialog call (`native_dialog`: bare, on `window`, `globalThis`, `self` or `top`, or by bracket access) or a hand-written `fixed inset-0` overlay (`modal_shell`) anywhere in the templates or static JS, and `tests/test_dashboard_modal.py` runs the component under node (with the Work page's Integrate handler and the drawer on the real side panel, so the drawer is shown to stay open behind the dialog) and checks that every page modal is closed with the `hidden` attribute and that its id is passed to both `sovaModalOpen()` and `sovaModalClose()`.
 
 ### Behavior
 
@@ -377,13 +377,13 @@ The floats sit under the panels on purpose: they never overlap an open panel, be
 
 ## Owl Avatar
 
-The SOVA owl (`static/owl-avatar.png`, transparent, ears at the top corners) is never clipped into a circle. Render it with the `owl_avatar(size)` macro or its twin `owlAvatarHtml(size)` in `app.js` (`sm` 30 px, `md` 36 px, `lg` 52 px): a `.sova-owl` circle that is only a backdrop, with the image at 90% of it, `object-fit: contain`, no `overflow` on the circle and no radius on the image, so the ears stick out past the circle. The feed's owl button, the feed header, the morning briefing card and the phone top bar all use it; the owl button is itself the circle, so its avatar has no backdrop of its own. Never `object-fit: cover` with a round clip. `tests/test_dashboard_component_vocabulary.py` checks the macro and the twin emit the same markup.
+The SOVA owl (`static/owl-avatar.png`, transparent, ears at the top corners) is never clipped into a circle. Render it with the `owl_avatar(size)` macro or its twin `owlAvatarHtml(size)` in `core/components.js` (`sm` 30 px, `md` 36 px, `lg` 52 px): a `.sova-owl` circle that is only a backdrop, with the image at 90% of it, `object-fit: contain`, no `overflow` on the circle and no radius on the image, so the ears stick out past the circle. The feed's owl button, the feed header, the morning briefing card and the phone top bar all use it; the owl button is itself the circle, so its avatar has no backdrop of its own. Never `object-fit: cover` with a round clip. `tests/test_dashboard_component_vocabulary.py` checks the macro and the twin emit the same markup.
 
 ## Phone Shell
 
 Under 768 px (`@media (max-width: 767.98px)` in `style.css`, `PHONE_QUERY` in `static/js/components/phone-shell.js`) every page that extends `base.html` drops the sidebar and shows the phone shell (#1564). At 768 px and wider nothing of it shows and the layout is the desktop one.
 
-- **One navigation definition**: `NAV_PAGES` in `sova/dashboard/navigation.py`, given to templates as `nav_links(prefix)`. The sidebar lists each page where its `sidebar` field says (main, the More group, the bottom), the tab bar shows the `tab` pages in order, and the More sheet shows every other page. Add a page there, never in a template. The sidebar's More group is open on a child page, else by the `sova.sidebar.moreOpen` localStorage preference, which only an explicit toggle writes (`initSidebarMore()` in `app.js`).
+- **One navigation definition**: `NAV_PAGES` in `sova/dashboard/navigation.py`, given to templates as `nav_links(prefix)`. The sidebar lists each page where its `sidebar` field says (main, the More group, the bottom), the tab bar shows the `tab` pages in order, and the More sheet shows every other page. Add a page there, never in a template. The sidebar's More group is open on a child page, else by the `sova.sidebar.moreOpen` localStorage preference, which only an explicit toggle writes (`initSidebarMore()` in `core/sidebar.js`).
 - **Top bar** (`#phone-topbar`, fixed, 56 px plus the top safe area): the owl (the `owl_avatar` helper) linking Home, the project name linking the project list (a single project shows its own name as plain text, with nothing to switch to), the activity dot (`#topbar-activity-dot`, the sidebar dot's twin, with an accessible name), the "N needs you" chip (`#needs-you-chip`, the handoffs awaiting action, hidden at zero and while the handoff state is unknown) and the menu button that opens the More sheet.
 - **Tab bar** (`#phone-tabbar`): Home (`/phone`), Work, the owl, Supervisor and Settings; the current page carries `aria-current="page"`. It floats 12 px from the sides and 16 px above the bottom edge, or above the home indicator. The owl is the feed's own owl button (`#feed-fab`), placed in the bar's centre by the stylesheet, so its unread badge and toggle are the feed's; its ears overflow the circle.
 - **The one translucent surface**: the tab bar is translucent (`--ctp-base` at 62% with `backdrop-filter: blur(22px) saturate(170%)`). It is the single, deliberate exception to the flat style, approved with the phone mockups, and turns solid `--color-surface-card` where `backdrop-filter` is unsupported (`@supports not`). Every other surface, the More sheet included, stays flat.
@@ -409,6 +409,22 @@ Under 768 px (`@media (max-width: 767.98px)` in `style.css`, `PHONE_QUERY` in `s
 | Main padding | `p-8` | Main content padding |
 | Nav item padding | `px-5 py-3` | Sidebar navigation items |
 
+## Script Layout
+
+Dashboard JavaScript lives under `sova/dashboard/static/js/`, loaded by plain script tags and `import()`, with no bundler or build step:
+
+| Directory | Holds | Loaded as |
+|-----------|-------|-----------|
+| `core/` | The shared layer every page uses: colours, formatting, the API and CSRF helpers, toasts, the modal, the shared socket, setting controls, action state, the sidebar, the output renderer | Classic scripts, in the order `templates/_core_scripts.html` lists |
+| `components/` | Shared UI pieces: the side panel and the phone shell; the corner widgets and the reconnect flow | ES modules; the corner widgets and `reconnect-flow.js` are classic scripts that `base.html` loads after the core |
+| `feed/` | The activity feed panel | ES modules |
+| `pages/<page>/` | One folder per page | ES modules; `pages/role_editor/role-editor.js` is a classic script |
+
+- A core file's top-level names are globals: page modules and inline page scripts call `escapeHtml`, `sovaBtn` or `subscribeSovaSocket` without importing them. Keep a name when moving it, and never declare it again anywhere else: a `const` of the same name in another script is a SyntaxError that stops that script, and a second `function` silently replaces the first.
+- `templates/_core_scripts.html` is the one load list, which `base.html`, `home.html` and `setup.html` include before any page script. Each core file uses only the files above it, and `init.js` runs last. A new core file goes in that list below everything it uses, and opens with a comment that lists what it exports.
+- A shared helper goes in the core file of its concern; page code goes in an ES module under `pages/<page>/`. No script sits at the top of `static/` except vendored minified files.
+- `make lint-js` checks a file a template loads with a plain `<script src="/static/...">` as a classic script (compiled as a browser parses it, so an `import` or `export` in it fails) and every other file under `static/js/` as an ES module. Tests read the core through `tests/core_js.py`, which reads the same load list.
+
 ## File Reference
 
 | File | Purpose |
@@ -421,5 +437,6 @@ Under 768 px (`@media (max-width: 767.98px)` in `style.css`, `PHONE_QUERY` in `s
 | `sova/dashboard/navigation.py` | The one navigation definition (sidebar, tab bar, More sheet) |
 | `sova/dashboard/static/js/components/side-panel.js` | The shared side panel (feed, Work ticket detail, More sheet) |
 | `sova/dashboard/static/js/components/phone-shell.js` | The phone shell's More sheet and the widgets it hosts |
-| `sova/dashboard/static/app.js` | Color system, toasts, confirmation modal, browser notifications, utilities |
+| `sova/dashboard/static/js/core/` | Shared classic scripts: color system, toasts, modal, browser notifications, utilities (see Script Layout) |
+| `sova/dashboard/templates/_core_scripts.html` | The core scripts' load order, included by `base.html`, `home.html` and `setup.html` |
 | `sova/dashboard/templates/style_guide.html` | Living style guide at `/style-guide` |

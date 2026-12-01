@@ -41,7 +41,7 @@ grep -rn --include='*.html' --include='*.js' --include='*.css' -E '(#[0-9a-fA-F]
 grep -rn --include='*.html' -E 'onchange=|onsubmit=|onkeydown=|onload=' sova/dashboard/templates/
 
 # Native title attribute instead of data-tooltip
-grep -rn --include='*.html' --include='*.js' 'title="' sova/dashboard/templates/ sova/dashboard/static/app.js | grep -v '<title>' | grep -v 'data-tooltip'
+grep -rn --include='*.html' --include='*.js' 'title="' sova/dashboard/templates/ sova/dashboard/static/js/ | grep -v '<title>' | grep -v 'data-tooltip'
 
 # transition: all (should specify properties)
 grep -rn --include='*.html' --include='*.css' --include='*.js' 'transition:\s*all\b' sova/dashboard/templates/ sova/dashboard/static/
@@ -58,7 +58,7 @@ grep -rn --include='*.html' --include='*.css' --include='*.js' --exclude='*.min.
 grep -rn --include='*.html' --include='*.js' --exclude='*.min.js' -E '\bfetch\(' sova/dashboard/templates/ sova/dashboard/static/
 
 # Raw setInterval( instead of visibilityAwarePoll (a raw timer keeps polling in a hidden tab).
-# Expect hits: the setInterval( inside visibilityAwarePoll itself, a few timers in static/app.js that its
+# Expect hits: the setInterval( inside visibilityAwarePoll itself, a few timers in static/js/core/ that its
 # own visibility handler manages (read the surrounding code), and pages that predate the helper. Apply the
 # same in-scope versus pre-existing split.
 grep -rn --include='*.html' --include='*.js' --exclude='*.min.js' 'setInterval(' sova/dashboard/templates/ sova/dashboard/static/
@@ -155,8 +155,8 @@ For each template in scope, check:
 | Pattern | Replacement | Severity |
 |---------|-------------|----------|
 | `text-[9px]`, `text-[10px]`, `text-[11px]`, `font-size: 10px` in a template or a `.js` file | `text-xs` or the type scale in `docs/design-system.md` | Medium |
-| Raw `fetch(` in page code | `fetchAPI(url)` from `app.js` | Medium |
-| Raw `setInterval(` for polling | `visibilityAwarePoll(fn, ms)` from `app.js` | High |
+| Raw `fetch(` in page code | `fetchAPI(url)` from `core/api.js` | Medium |
+| Raw `setInterval(` for polling | `visibilityAwarePoll(fn, ms)` from `core/poll.js` | High |
 
 ### Step 5: Report Format
 
