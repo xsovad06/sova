@@ -254,6 +254,9 @@ class CodexStreamParser:
         model: str = "",
     ) -> None:
         self._thread_id = ""
+        # The thread id only when thread.started carried it as a string: the rollout file name is built from it
+        # (sova.ipc.codex_recovery), where _thread_id's str() of a non-string value would name no real session.
+        self._session_id = ""
         self._model = ""
         # Lowest-precedence model fallback, supplied by the caller from the
         # spawn's own configuration (CodexConfig.model, i.e. the value SOVA
@@ -278,6 +281,21 @@ class CodexStreamParser:
         # caller that does not know or care about auth mode (tests, the
         # reviewer's repo-context sub-call) keeps today's behavior.
         self._cost_source = cost_source
+
+    @property
+    def session_id(self) -> str:
+        """The current thread's id as ``thread.started`` reported it, ``""`` before one or for a non-string id."""
+        return self._session_id
+
+    @property
+    def cost_source(self) -> CostSource:
+        """The cost provenance this spawn's results carry."""
+        return self._cost_source
+
+    @property
+    def model(self) -> str:
+        """The best model known before a terminal event: the thread's own, else the configured one."""
+        return self._model or self._configured_model
 
     def parse_line(self, line: str) -> StreamEvent | None:
         """Parse a single line of Codex ``exec --json`` output.
@@ -328,6 +346,7 @@ class CodexStreamParser:
         # terminal event; adopt the new thread id and start its first turn.
         raw_thread_id = data.get("thread_id")
         self._thread_id = "" if raw_thread_id is None else str(raw_thread_id)
+        self._session_id = raw_thread_id if isinstance(raw_thread_id, str) else ""
         # Thread-level model, carried across every turn of this thread unless
         # a later turn.completed reports its own (see _on_turn_completed).
         # Unconditional, like thread_id above: a second thread.started with no
