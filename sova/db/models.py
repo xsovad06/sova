@@ -135,6 +135,11 @@ class StepExecution(Base):
     retry_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # One entry per Codex spawn of this step, written at thread.started:
+    # {"session_id", "recorded", "model", "cost_source"}. "recorded" flips when a CostRecord covers the spawn
+    # (the step finished, or sova.ipc.codex_recovery recovered it from the rollout file), so it is the dedupe
+    # key. NULL means the step spawned no Codex session (issue #1395).
+    codex_sessions: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True, default=None)
 
     task_run: Mapped["TaskRun"] = relationship(back_populates="step_executions")
 

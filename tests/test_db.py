@@ -770,6 +770,61 @@ async def test_migration_046_recreates_an_index_an_interrupted_upgrade_left_miss
     assert both <= index_names()
 
 
+async def test_migration_047_adds_and_drops_step_codex_sessions(tmp_path: Path) -> None:
+    import asyncio
+    import sqlite3
+
+    from alembic import command
+
+    mod = _import_migration("047")
+    assert (mod.revision, mod.down_revision) == ("047", "046")
+
+    db_path = tmp_path / "codex_sessions.db"
+    cfg = _alembic_config_for(db_path)
+
+    def query(sql: str, params: tuple = ()) -> list[tuple]:
+        raw = sqlite3.connect(str(db_path))
+        try:
+            rows = raw.execute(sql, params).fetchall()
+            raw.commit()
+            return rows
+        finally:
+            raw.close()
+
+    def columns() -> dict[str, tuple]:
+        # PRAGMA table_info rows: (cid, name, type, notnull, dflt_value, pk).
+        return {row[1]: row for row in query("PRAGMA table_info(step_executions)")}
+
+    # A step row that exists before the upgrade, as an in-flight run's would.
+    await asyncio.to_thread(command.upgrade, cfg, "046")
+    now = "2026-12-01 00:00:00"
+    query(
+        "INSERT INTO task_runs (id, issue_number, role, status, started_at)"
+        " VALUES (1, '1395', 'developer', 'running', ?)",
+        (now,),
+    )
+    query(
+        "INSERT INTO step_executions (id, task_run_id, step_name, status, output_summary, started_at)"
+        " VALUES (7, 1, 'develop', 'running', 'kept', ?)",
+        (now,),
+    )
+    step_row = "SELECT id, task_run_id, step_name, status, output_summary FROM step_executions"
+    before = query(step_row)
+
+    await asyncio.to_thread(command.upgrade, cfg, "047")
+    column = columns()["codex_sessions"]
+    assert (column[3], column[4]) == (0, None)  # nullable, no default
+    assert query(step_row) == before
+    assert query("SELECT codex_sessions FROM step_executions WHERE id = 7") == [(None,)]
+
+    await asyncio.to_thread(command.downgrade, cfg, "046")
+    assert "codex_sessions" not in columns()
+    assert query(step_row) == before
+
+    await asyncio.to_thread(command.upgrade, cfg, "047")
+    assert "codex_sessions" in columns()
+
+
 def _alembic_config_for(db_path: Path, **attributes: object):
     from alembic.config import Config
 
