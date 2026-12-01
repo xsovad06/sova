@@ -110,6 +110,11 @@ async def _run_workflow(
     adapter = create_adapter(config)
 
     checkpoint = await _resume_checkpoint(resume_run_id, issue)
+    if resume_run_id is not None:
+        # The resumed run may have been killed mid-spawn with no recovery sweep since (issue #1395).
+        from sova.ipc.codex_recovery import reconcile_codex_spawns_safely
+
+        await reconcile_codex_spawns_safely(resolved_dir, resume_run_id)
 
     if override_suitability and resume_run_id is None and task_run_id is None:
         # dispatch() has no role for a human-only issue, so an override without --role would fail after this point.
@@ -341,6 +346,15 @@ async def _handle_sigterm_shutdown(
                 task_run.total_cost_usd = ctx.cost_usd - prior_cost
     except Exception:  # noqa: BLE001 (best-effort cleanup during shutdown must not raise)
         log.warning("run.sigterm_db_update_failed", run_id=task_run_id, exc_info=True)
+
+    # The Codex spawn the cancellation just stopped never reported its usage; its rollout file did (issue #1395).
+    # Its session write may still be in flight, so it is waited for first. The cancelled step never wrote its own
+    # CostRecords, so a spawn billed in ctx.runtime_usage is still unrecorded on the step and is recovered from its
+    # rollout too, once. Both waits are bounded and logged, so neither can hold up the exit.
+    from sova.ipc.codex_recovery import reconcile_codex_spawns_safely, settle_session_writes
+
+    await settle_session_writes(ctx.codex_session_writes)
+    await reconcile_codex_spawns_safely(ctx.project_dir, task_run_id)
 
 
 def _install_sigterm_handler(task_run_id: int | None) -> None:
