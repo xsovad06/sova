@@ -532,6 +532,7 @@ DEFAULT_COMMIT_SCOPES: tuple[str, ...] = (
     "awareness",
     "oversight",
     "work",
+    "runs",
     "deps",
 )
 
