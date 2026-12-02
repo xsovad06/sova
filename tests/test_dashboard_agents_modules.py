@@ -2533,7 +2533,7 @@ class TestStateDisplayHasOneSource:
         supervisor = page_source("supervisor")
         assert "function stateColor(" not in supervisor
         assert "function prStateColor(" not in supervisor
-        assert "stateLabels" not in (_TEMPLATES / "queue.html").read_text(encoding="utf-8")
+        assert "stateLabels" not in page_source("queue")
 
 
 class TestStatePayloads:
@@ -3860,7 +3860,7 @@ class TestLiveRunDetailAndQueueRendering:
     """Source guards for the pages that patch in place instead of rebuilding on every update."""
 
     _RUN_DETAIL = page_source("run_detail")
-    _QUEUE = (_TEMPLATES / "queue.html").read_text(encoding="utf-8")
+    _QUEUE = page_source("queue")
 
     @staticmethod
     def _function(source: str, name: str) -> str:
@@ -4749,6 +4749,7 @@ const escapeHtml = (s) => String(s);
 const stateGroupOrder = [];
 let activeFilters = {{ labels: [] }};
 let queueData = [{{ state: 's', labels: ['bug', 'docs', 'agent:ready'] }}];
+const getQueueData = () => queueData;
 {render}
 {filt}
 {populate}

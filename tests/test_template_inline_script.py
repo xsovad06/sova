@@ -38,7 +38,6 @@ _NOT_YET_MOVED: frozenset[str] = frozenset(
         "oversight.html",
         "phone.html",
         "pr_metrics.html",
-        "queue.html",
         "reliability.html",
         "roles.html",
         "settings.html",

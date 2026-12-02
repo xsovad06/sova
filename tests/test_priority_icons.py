@@ -21,8 +21,8 @@ def _template_source(template: str) -> str:
     """A dashboard template's source; the Agents page's JS lives in its ES modules, not the template."""
     if template == "agents.html":
         return agents_page_source()
-    if template == "supervisor.html":
-        return page_source("supervisor")
+    if template in ("supervisor.html", "queue.html"):
+        return page_source(template.removesuffix(".html"))
     return (Path(__file__).parent.parent / "sova" / "dashboard" / "templates" / template).read_text(encoding="utf-8")
 
 
@@ -190,9 +190,8 @@ class TestUndefinedPriorityRendering:
         assert "if (n.priority)" not in block, "Supervisor graph still guards icon rendering behind if(n.priority)"
 
     def test_queue_always_renders_priority_icon(self) -> None:
-        path = Path(__file__).parent.parent / "sova" / "dashboard" / "templates" / "queue.html"
-        content = path.read_text()
-        assert "priority ? '<img" not in content, "Queue template conditionally renders priority icon"
+        content = page_source("queue")
+        assert "priority ? '<img" not in content, "Queue page conditionally renders priority icon"
 
     def test_agents_planner_renders_icon_without_priority(self) -> None:
         content = agents_page_source()
