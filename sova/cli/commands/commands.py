@@ -16,6 +16,7 @@ from sova.commands.catalog import get_canonical_dir, get_guidelines_dir, get_ski
 from sova.commands.distribution import (
     ReverseDiffResult,
     UpdateResult,
+    canonical_command_names,
     diff_commands,
     diff_skills,
     find_skill_debris,
@@ -117,6 +118,7 @@ def update_cmd(
     canonical_dir = get_canonical_dir()
 
     target_dir.mkdir(parents=True, exist_ok=True)
+    adapter = ClaudeCodeAdapter()
 
     result = update_commands(
         canonical_dir,
@@ -124,16 +126,21 @@ def update_cmd(
         cfg,
         include_autonomous=include_autonomous,
         force=force,
-        adapter=ClaudeCodeAdapter(),
+        adapter=adapter,
+        prune_stale=True,
     )
 
     console.print(f"[green]Updated: {result.updated}[/green]")
     console.print(f"[dim]Skipped (unchanged): {result.skipped}[/dim]")
+    if result.removed:
+        console.print(f"[dim]Removed (retired upstream): {', '.join(result.removed)}[/dim]")
 
     if result.conflicts:
         console.print(f"\n[yellow]Conflicts ({len(result.conflicts)}):[/yellow]")
+        current = canonical_command_names(canonical_dir, adapter)
         for name in result.conflicts:
-            console.print(f"  ! {name}: locally modified, source also changed")
+            reason = "source also changed" if name in current else "retired upstream (--force deletes it)"
+            console.print(f"  ! {name}: locally modified, {reason}")
         console.print("[dim]Use --force to overwrite, or manually merge.[/dim]")
 
 
@@ -142,6 +149,7 @@ def _sync_across_projects(
     run_update: Callable[[Path, ProjectConfig], UpdateResult],
     *,
     after: Callable[[Path, ProjectConfig], None] | None = None,
+    conflict_note: Callable[[str], str] | None = None,
 ) -> None:
     """Apply run_update to subdir in every registered project, printing a per-project and summary report.
 
@@ -149,6 +157,9 @@ def _sync_across_projects(
     reusing the already-resolved ``project_dir``/``cfg`` from this same loop
     rather than requiring a second pass that re-globs ``list_projects()`` and
     re-calls the blocking ``load_config()`` per project.
+
+    ``conflict_note``, when given, maps a conflicting filename to a reason
+    printed beside it in the summary (empty string for none).
     """
     projects = list_projects()
     if not projects:
@@ -183,6 +194,8 @@ def _sync_across_projects(
 
         status = f"[green]+{result.updated}[/green]" if result.updated else "[dim]+0[/dim]"
         console.print(f"  {slug}: {status} updated, {result.skipped} unchanged")
+        if result.removed:
+            console.print(f"  [dim]{slug}: removed (retired upstream): {', '.join(result.removed)}[/dim]")
 
         for skill_name, extras in find_skill_debris(target_dir).items():
             console.print(
@@ -208,7 +221,8 @@ def _sync_across_projects(
     if all_conflicts:
         console.print(f"[yellow]Conflicts ({len(all_conflicts)}):[/yellow]")
         for slug, name in all_conflicts:
-            console.print(f"  ! {slug}/{name}")
+            note = conflict_note(name) if conflict_note is not None else ""
+            console.print(f"  ! {slug}/{name}" + (f": {note}" if note else ""))
 
 
 @app.command(name="sync")
@@ -216,8 +230,16 @@ def sync_cmd(
     include_autonomous: Annotated[bool, typer.Option("--autonomous", help="Include autonomous agent commands.")] = True,
     force: Annotated[bool, typer.Option("--force", help="Overwrite customized commands.")] = False,
 ) -> None:
-    """Sync commands across all registered projects."""
+    """Sync commands across all registered projects.
+
+    ``--force`` overwrites locally modified current commands but never
+    deletes a locally modified retired one in this bulk path: that file is
+    reported as a conflict for ``sova commands update --force`` in its own
+    project to clear, so one flag cannot discard edits across every project.
+    """
     canonical_dir = get_canonical_dir()
+    adapter = ClaudeCodeAdapter()
+    current = canonical_command_names(canonical_dir, adapter)
     _sync_across_projects(
         _COMMANDS_SUBDIR,
         lambda target_dir, cfg: update_commands(
@@ -226,7 +248,14 @@ def sync_cmd(
             cfg,
             include_autonomous=include_autonomous,
             force=force,
-            adapter=ClaudeCodeAdapter(),
+            adapter=adapter,
+            prune_stale=True,
+            prune_force=False,
+        ),
+        conflict_note=lambda name: (
+            ""
+            if name in current
+            else "locally modified, retired upstream (delete it, or run 'sova commands update --force' there)"
         ),
     )
 
