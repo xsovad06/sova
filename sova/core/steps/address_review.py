@@ -625,18 +625,23 @@ async def _load_coderabbit_findings(ctx: ExecutionContext) -> tuple[list[dict], 
     if not ctx.pr_number:
         return [], []
     try:
-        from sova.adapters.external_reviews import _fetch_coderabbit_threads
+        from sova.adapters.external_reviews import (
+            CODERABBIT_DEFAULT_SEVERITY,
+            CODERABBIT_SEVERITY_SCORES,
+            _fetch_coderabbit_threads,
+        )
 
         cr_result = await _fetch_coderabbit_threads(
             ctx.repo,
             ctx.pr_number,
             github_user=ctx.config.github_user,
         )
+        default_score = CODERABBIT_SEVERITY_SCORES[CODERABBIT_DEFAULT_SEVERITY]
         findings = [
             {
                 "file": f.file_path,
                 "line": f.line,
-                "severity": 6,
+                "severity": CODERABBIT_SEVERITY_SCORES.get(f.severity, default_score),
                 "category": "external-review",
                 "description": f.message,
                 "suggestion": "",

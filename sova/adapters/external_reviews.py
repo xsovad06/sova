@@ -562,6 +562,40 @@ def condense_coderabbit_comment(body: str) -> str:
     return _collapse_blank_runs(text).strip()
 
 
+# CodeRabbit's own rating, as a SOVA severity string and its score on address-review's 1-10 scale.
+CODERABBIT_SEVERITY_SCORES: dict[str, int] = {"CRITICAL": 9, "MAJOR": 6, "MINOR": 3, "TRIVIAL": 2}
+CODERABBIT_DEFAULT_SEVERITY = "MAJOR"
+
+# One header field, bold, italic or both nested: "** Minor**", "_<emoji> Minor_", "**_Minor_**". The rating must
+# be the whole field apart from a leading emoji or space, so "**Majority**" or "_Potential issue_" never match.
+_CODERABBIT_RATING_FIELD_RE = re.compile(
+    r"(\*\*|_)(?:\*\*|_)?[^\w*]*(?P<rating>critical|major|minor|trivial)\s*(?:\*\*|_)?\1",
+    re.IGNORECASE,
+)
+
+
+def parse_coderabbit_severity(condensed: str) -> str | None:
+    """CodeRabbit's rating from the header line of a condensed comment, or None when it has none.
+
+    Only the first non-empty line is read, split into fields on CodeRabbit's separators
+    (``·`` now, ``|`` in the older format), so a rating word in the finding text or a code
+    fence is never taken as the rating. Code on that line (a fence opener's info string, an
+    inline code span) is blanked before splitting, so a rating quoted in code is not read either.
+    A masked copy whose line count differs from the input (which ``_mask_code()`` promises never to
+    produce) reads as unrated, so the caller's MAJOR fallback applies instead of the fetch failing.
+    """
+    lines = condensed.split("\n")
+    masked = _mask_code(condensed).split("\n")
+    if len(masked) != len(lines):
+        return None
+    first_line = next((mask.strip() for line, mask in zip(lines, masked) if line.strip()), "")
+    for field_text in re.split(r"[·|]", first_line):
+        match = _CODERABBIT_RATING_FIELD_RE.fullmatch(field_text.strip())
+        if match:
+            return match.group("rating").upper()
+    return None
+
+
 async def _fetch_coderabbit_threads(
     repo: str,
     pr_number: int,
@@ -592,7 +626,12 @@ async def _fetch_coderabbit_threads(
         if author not in allowed:
             continue
 
+        thread_id = thread.get("id", "")
         body = condense_coderabbit_comment(comments[0].get("body") or "")
+        severity = parse_coderabbit_severity(body)
+        if severity is None:
+            severity = CODERABBIT_DEFAULT_SEVERITY
+            log.warning("external_reviews.coderabbit_severity_unknown", pr=pr_number, thread=thread_id)
         body = sanitize_external_input(body, source="coderabbit_review")
 
         out.findings.append(
@@ -600,12 +639,12 @@ async def _fetch_coderabbit_threads(
                 source="coderabbit",
                 file_path=thread.get("path", ""),
                 line=thread.get("line"),
-                severity="MAJOR",
+                severity=severity,
                 message=trim_payload(body, _CODERABBIT_MESSAGE_LIMIT, label="coderabbit_finding", keep="head"),
-                tool_id=thread.get("id", ""),
+                tool_id=thread_id,
             )
         )
-        out.thread_ids.append(thread.get("id", ""))
+        out.thread_ids.append(thread_id)
 
     log.info("external_reviews.coderabbit_fetched", count=len(out.findings), pr=pr_number)
     return out
