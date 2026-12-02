@@ -253,7 +253,7 @@ async def _run_rebase(issue_number: int, project_dir: PathType, action_id: str) 
 
     The card's line says why a failure happened and carries the action that fixes it (``rebase_outcome``).
     """
-    from sova.dashboard.services.agent_finalize import invalidate_work_item_caches
+    from sova.dashboard.services.work_refresh_service import invalidate_work_item_caches
     from sova.db.session import get_session_factory
     from sova.supervisor.rebase import attempt_auto_rebase
 
@@ -280,9 +280,10 @@ async def mark_failed(run_id: int, req: MarkFailedRequest | None = None) -> dict
 
     A run already terminal answers 200 with an ``error`` key (``run_detail.html`` reports it).
     """
-    from sova.dashboard.services import control_service, run_service
+    from sova.dashboard.services import run_service
+    from sova.runs import lifecycle as agent_lifecycle
 
-    await control_service.stop_agent(run_id=run_id)
+    await agent_lifecycle.stop_agent(run_id=run_id)
 
     reason = (req or MarkFailedRequest()).reason
     async with await get_session() as session:

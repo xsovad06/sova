@@ -17,7 +17,6 @@ from sqlalchemy import update
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig
 from sova.dashboard.services import conversation_actions as actions
-from sova.dashboard.services.agent_db import find_failed_step, mark_failed_step_done
 from sova.dashboard.services.conversation_actions import (
     KINDS,
     ActionContext,
@@ -31,6 +30,7 @@ from sova.db.models import FailureRecord, StepExecution, TaskRun
 from sova.db.session import get_session
 from sova.git.board import BoardOutcome
 from sova.git.worktree import GCEntry, GCResult
+from sova.runs.db import find_failed_step, mark_failed_step_done
 from sova.utils.shell import ShellResult
 from sova.utils.shell import run as real_run
 from sova.work.feed import FeedEventSeverity
@@ -269,7 +269,7 @@ class TestMarkStepDoneAndResume:
     async def test_records_the_user_and_reason_then_resumes_through_the_start_guards(self, ctx: ActionContext) -> None:
         run_id = await self._seed()
         start = AsyncMock(return_value={"status": "started", "run_id": run_id + 1})
-        with patch("sova.dashboard.services.control_service.start_agent", start), patch(f"{_MODULE}.emit_safe"):
+        with patch("sova.runs.lifecycle.start_agent", start), patch(f"{_MODULE}.emit_safe"):
             proposal, preview = await propose_action(
                 "mark_step_done_and_resume", {"run_id": run_id, "step": "validate"}, "fixed the lint by hand", ctx
             )
@@ -287,7 +287,7 @@ class TestMarkStepDoneAndResume:
     async def test_a_crashed_resume_says_the_step_is_already_marked_done(self, ctx: ActionContext) -> None:
         run_id = await self._seed()
         start = AsyncMock(side_effect=OSError("pool gone"))
-        with patch("sova.dashboard.services.control_service.start_agent", start), patch(f"{_MODULE}.emit_safe"):
+        with patch("sova.runs.lifecycle.start_agent", start), patch(f"{_MODULE}.emit_safe"):
             proposal, preview = await propose_action(
                 "mark_step_done_and_resume", {"run_id": run_id, "step": "validate"}, "fixed", ctx
             )
@@ -303,7 +303,7 @@ class TestMarkStepDoneAndResume:
         run_id = await self._seed()
         clicked = replace(ctx, confirmed_by="alice")
         start = AsyncMock(return_value={"status": "started", "run_id": run_id + 1})
-        with patch("sova.dashboard.services.control_service.start_agent", start), patch(f"{_MODULE}.emit_safe"):
+        with patch("sova.runs.lifecycle.start_agent", start), patch(f"{_MODULE}.emit_safe"):
             proposal, preview = await propose_action(
                 "mark_step_done_and_resume", {"run_id": run_id, "step": "validate"}, "fixed", clicked
             )
@@ -316,7 +316,7 @@ class TestMarkStepDoneAndResume:
     async def test_resumed_by_someone_else_refuses_the_confirm(self, ctx: ActionContext) -> None:
         run_id = await self._seed()
         start = AsyncMock()
-        with patch("sova.dashboard.services.control_service.start_agent", start):
+        with patch("sova.runs.lifecycle.start_agent", start):
             proposal, preview = await propose_action(
                 "mark_step_done_and_resume", {"run_id": run_id, "step": "validate"}, "fixed", ctx
             )
@@ -616,7 +616,7 @@ class TestConfirm:
         stop = AsyncMock(return_value={"status": "stopped"})
         with (
             patch(f"{_MODULE}._run_status", AsyncMock(return_value="running")),
-            patch("sova.dashboard.services.control_service.stop_agent", stop),
+            patch("sova.runs.lifecycle.stop_agent", stop),
         ):
             proposal, _preview = await propose_action("stop_run", {"run_id": 5}, "stuck", ctx)
             result = await confirm_action(proposal, "not-what-the-card-showed", ctx)
@@ -665,7 +665,7 @@ class TestStartRun:
         start = AsyncMock(return_value={"run_id": 3})
         with (
             patch(f"{_MODULE}._active_run_detail", AsyncMock(return_value="")),
-            patch("sova.dashboard.services.control_service.start_agent", start),
+            patch("sova.runs.lifecycle.start_agent", start),
             patch(f"{_MODULE}.emit_safe"),
         ):
             proposal, preview = await propose_action("start_run", {"issue": 42}, "ready", ctx)
@@ -688,8 +688,8 @@ class TestHandoffActions:
         changed = {"next_actions": [{"id": "review", "label": "Review", "command": "/integrate-pr 5"}]}
         execute = AsyncMock()
         with (
-            patch("sova.dashboard.services.handoff_service.get_handoff", side_effect=[_HANDOFF, changed]),
-            patch("sova.dashboard.services.handoff_service.execute_action", execute),
+            patch("sova.runs.handoff_store.get_handoff", side_effect=[_HANDOFF, changed]),
+            patch("sova.runs.handoff_store.execute_action", execute),
         ):
             proposal, preview = await propose_action("handoff_action", {"issue": 42, "action_id": "review"}, "r", ctx)
             result = await confirm_action(proposal, preview.fingerprint, ctx)
@@ -704,8 +704,8 @@ class TestHandoffActions:
         rewritten = {"next_actions": [{"id": "review", "label": "Review", "command": "/integrate-pr 5"}]}
         execute = AsyncMock()
         with (
-            patch("sova.dashboard.services.handoff_service.get_handoff", return_value=rewritten),
-            patch("sova.dashboard.services.handoff_service.execute_action", execute),
+            patch("sova.runs.handoff_store.get_handoff", return_value=rewritten),
+            patch("sova.runs.handoff_store.execute_action", execute),
             patch(f"{_MODULE}._require_request_project"),
         ):
             with pytest.raises(ActionFailed, match="nothing was run"):
@@ -713,16 +713,16 @@ class TestHandoffActions:
         execute.assert_not_awaited()
 
     async def test_an_unknown_action_is_blocked(self, ctx: ActionContext) -> None:
-        with patch("sova.dashboard.services.handoff_service.get_handoff", return_value=_HANDOFF):
+        with patch("sova.runs.handoff_store.get_handoff", return_value=_HANDOFF):
             _p, preview = await propose_action("handoff_action", {"issue": 42, "action_id": "merge"}, "r", ctx)
         assert preview.blocked == "#42 has no pending handoff action merge"
 
     async def test_dismiss_clears_only_the_reviewed_handoff(self, ctx: ActionContext) -> None:
-        clear = patch("sova.dashboard.services.handoff_service.clear_handoff", return_value=True)
+        clear = patch("sova.runs.handoff_store.clear_handoff", return_value=True)
         with (
-            patch("sova.dashboard.services.handoff_service.get_handoff", return_value=_HANDOFF),
+            patch("sova.runs.handoff_store.get_handoff", return_value=_HANDOFF),
             clear as cleared,
-            patch("sova.dashboard.services.handoff_service.invalidate_handoff_snapshot"),
+            patch("sova.dashboard.services.handoff_snapshot.invalidate_handoff_snapshot"),
             patch(f"{_MODULE}.emit_safe"),
         ):
             proposal, preview = await propose_action("handoff_dismiss", {"issue": 42}, "r", ctx)
@@ -733,8 +733,8 @@ class TestHandoffActions:
     async def test_dismiss_of_a_replaced_handoff_clears_nothing(self, ctx: ActionContext) -> None:
         replaced = {"next_actions": [{"id": "develop"}]}
         with (
-            patch("sova.dashboard.services.handoff_service.get_handoff", side_effect=[_HANDOFF, replaced]),
-            patch("sova.dashboard.services.handoff_service.clear_handoff") as cleared,
+            patch("sova.runs.handoff_store.get_handoff", side_effect=[_HANDOFF, replaced]),
+            patch("sova.runs.handoff_store.clear_handoff") as cleared,
         ):
             proposal, preview = await propose_action("handoff_dismiss", {"issue": 42}, "r", ctx)
             result = await confirm_action(proposal, preview.fingerprint, ctx)
@@ -748,8 +748,8 @@ class TestHandoffActions:
         proposal = validate_proposal("handoff_dismiss", {"issue": 42}, "r")
         draft = actions._Draft("s", (), "", {"exists": True, "handoff": actions._handoff_digest(_HANDOFF)})
         with (
-            patch("sova.dashboard.services.handoff_service.get_handoff", return_value=current),
-            patch("sova.dashboard.services.handoff_service.clear_handoff", return_value=clears),
+            patch("sova.runs.handoff_store.get_handoff", return_value=current),
+            patch("sova.runs.handoff_store.clear_handoff", return_value=clears),
         ):
             with pytest.raises(ActionFailed, match="changed or is gone"):
                 await actions._execute_handoff_dismiss(proposal, ctx, draft)
@@ -838,7 +838,7 @@ class TestMarkStepResumeOnly:
         run_id = await TestMarkStepDoneAndResume._seed()
         params = {"run_id": run_id, "step": "validate"}
         refused = AsyncMock(return_value={"error": "budget exhausted"})
-        with patch("sova.dashboard.services.control_service.start_agent", refused), patch(f"{_MODULE}.emit_safe"):
+        with patch("sova.runs.lifecycle.start_agent", refused), patch(f"{_MODULE}.emit_safe"):
             proposal, preview = await propose_action("mark_step_done_and_resume", params, "fixed by hand", ctx)
             first = await confirm_action(proposal, preview.fingerprint, ctx)
         assert first.status == "failed"
@@ -846,8 +846,8 @@ class TestMarkStepResumeOnly:
 
         started = AsyncMock(return_value={"status": "started", "run_id": run_id + 1})
         with (
-            patch("sova.dashboard.services.control_service.start_agent", started),
-            patch("sova.dashboard.services.agent_db.mark_failed_step_done", new_callable=AsyncMock) as mark,
+            patch("sova.runs.lifecycle.start_agent", started),
+            patch("sova.runs.db.mark_failed_step_done", new_callable=AsyncMock) as mark,
             patch(f"{_MODULE}.emit_safe"),
         ):
             again, again_preview = await propose_action("mark_step_done_and_resume", params, "guard cleared", ctx)
@@ -879,7 +879,7 @@ class TestMarkStepResumeOnly:
             is None
         )
         params = {"run_id": run_id, "step": "validate"}
-        with patch("sova.dashboard.services.control_service.start_agent", AsyncMock()):
+        with patch("sova.runs.lifecycle.start_agent", AsyncMock()):
             _proposal, preview = await propose_action("mark_step_done_and_resume", params, "guard cleared", ctx)
         # The retried develop failure is history: the run resumes after validate, never asks to mark develop.
         assert (preview.blocked, preview.facts["failed_step"], preview.facts["resume_only"]) == ("", "", True)
@@ -905,7 +905,7 @@ class TestMarkStepResumeOnly:
     async def test_the_step_update_runs_shielded_from_cancellation(self, ctx: ActionContext) -> None:
         import asyncio
 
-        from sova.dashboard.services import agent_db
+        from sova.runs import db as agent_db
 
         run_id = await TestMarkStepDoneAndResume._seed()
         with patch.object(agent_db.asyncio, "shield", side_effect=asyncio.shield) as shield:
@@ -969,7 +969,7 @@ class TestMarkStepAttribution:
         run_id = await TestMarkStepDoneAndResume._seed()
         anonymous = ActionContext(project_dir=tmp_path, github_user="")
         start = AsyncMock()
-        with patch("sova.dashboard.services.control_service.start_agent", start):
+        with patch("sova.runs.lifecycle.start_agent", start):
             proposal, preview = await propose_action(
                 "mark_step_done_and_resume", {"run_id": run_id, "step": "validate"}, "fixed", anonymous
             )
@@ -1196,21 +1196,21 @@ class TestCleanupOpenIssueMergedPr:
 
 class TestRequestProject:
     def test_a_request_scoped_to_another_project_fails_the_confirm(self, ctx: ActionContext, tmp_path: Path) -> None:
-        with patch("sova.dashboard.services.agent_pool.current_project_dir", return_value=tmp_path / "other"):
+        with patch("sova.runs.pool.current_project_dir", return_value=tmp_path / "other"):
             with pytest.raises(ActionFailed, match="scoped to another project"):
                 _REAL_REQUIRE_PROJECT(ctx)
 
     def test_the_matching_project_passes(self, ctx: ActionContext) -> None:
         with (
-            patch("sova.dashboard.services.agent_pool.current_project_dir", return_value=ctx.project_dir),
-            patch("sova.dashboard.services.handoff_service.current_project_dir", return_value=ctx.project_dir),
+            patch("sova.runs.pool.current_project_dir", return_value=ctx.project_dir),
+            patch("sova.runs.handoff_store.current_project_dir", return_value=ctx.project_dir),
         ):
             _REAL_REQUIRE_PROJECT(ctx, handoffs=True)
 
     def test_a_foreign_handoff_store_fails_the_confirm(self, ctx: ActionContext, tmp_path: Path) -> None:
         with (
-            patch("sova.dashboard.services.agent_pool.current_project_dir", return_value=ctx.project_dir),
-            patch("sova.dashboard.services.handoff_service.current_project_dir", return_value=tmp_path / "other"),
+            patch("sova.runs.pool.current_project_dir", return_value=ctx.project_dir),
+            patch("sova.runs.handoff_store.current_project_dir", return_value=tmp_path / "other"),
         ):
             with pytest.raises(ActionFailed):
                 _REAL_REQUIRE_PROJECT(ctx, handoffs=True)
@@ -1220,7 +1220,7 @@ class TestRequestProject:
         with (
             patch(f"{_MODULE}._run_status", AsyncMock(return_value="running")),
             patch(f"{_MODULE}._require_request_project", side_effect=ActionFailed("scoped to another project")),
-            patch("sova.dashboard.services.control_service.stop_agent", stop),
+            patch("sova.runs.lifecycle.stop_agent", stop),
             patch(f"{_MODULE}.emit_safe") as emit,
         ):
             proposal, preview = await propose_action("stop_run", {"run_id": 5}, "stuck", ctx)

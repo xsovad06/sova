@@ -23,9 +23,9 @@ def _no_active_agent_on_the_issue():
     """/revise peeks at the process-wide agent registry, which an earlier test's agent can still occupy."""
     from unittest.mock import AsyncMock, patch
 
-    from sova.dashboard.services import control_service
+    from sova.runs import lifecycle as agent_lifecycle
 
-    with patch.object(control_service, "issue_conflict", new=AsyncMock(return_value=None)):
+    with patch.object(agent_lifecycle, "issue_conflict", new=AsyncMock(return_value=None)):
         yield
 
 
@@ -182,10 +182,10 @@ class TestQuotaRouterErrors:
 
 class TestAgentsRouterErrors:
     async def test_run_command_error_dict_returns_409(self, client: AsyncClient) -> None:
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         with patch.object(
-            cs,
+            agent_lifecycle,
             "start_command",
             new_callable=AsyncMock,
             return_value={"error": "conflict", "detail": "Agent already running"},
@@ -199,10 +199,10 @@ class TestAgentsRouterErrors:
 
     async def test_run_command_status_error_dict_returns_409(self, client: AsyncClient) -> None:
         """Error dict with 'status': 'error' (no 'error' key) still returns 409."""
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         with patch.object(
-            cs,
+            agent_lifecycle,
             "start_command",
             new_callable=AsyncMock,
             return_value={"status": "error", "detail": "Issue conflict"},
@@ -216,10 +216,10 @@ class TestAgentsRouterErrors:
 
     async def test_start_agent_error_dict_returns_409(self, client: AsyncClient) -> None:
         """Error dict from start_agent with 'error' key returns 409."""
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         with patch.object(
-            cs,
+            agent_lifecycle,
             "start_agent",
             new_callable=AsyncMock,
             return_value={"error": "conflict", "detail": "Agent already running"},
@@ -233,10 +233,10 @@ class TestAgentsRouterErrors:
 
     async def test_start_agent_status_error_dict_returns_409(self, client: AsyncClient) -> None:
         """Error dict from start_agent with 'status': 'error' (no 'error' key) returns 409."""
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         with patch.object(
-            cs,
+            agent_lifecycle,
             "start_agent",
             new_callable=AsyncMock,
             return_value={"status": "error", "detail": "Issue already running"},
@@ -266,7 +266,7 @@ class TestQueueRouterErrors:
 
 class TestSpecRouterErrors:
     async def test_approve_spec_agent_error_returns_409(self, client: AsyncClient) -> None:
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         with (
             patch(
@@ -279,7 +279,7 @@ class TestSpecRouterErrors:
                 return_value=True,
             ),
             patch.object(
-                cs,
+                agent_lifecycle,
                 "start_agent",
                 new_callable=AsyncMock,
                 return_value={"error": "conflict", "detail": "Slot full"},
@@ -296,15 +296,15 @@ class TestSpecRouterErrors:
         self, client: AsyncClient, written: str, expected: int
     ) -> None:
         """A page that showed no questions sends no answers but its count: a question added since is a conflict."""
-        from sova.dashboard.services import control_service as cs
         from sova.dashboard.services.spec_service import AnswerWrite
+        from sova.runs import approval, lifecycle
 
         with (
             patch("sova.dashboard.routers.spec.spec_service.write_answers", return_value=AnswerWrite(written)) as write,
             patch("sova.dashboard.routers.spec.spec_service.approve_spec", return_value={"status": "approved"}),
-            patch.object(cs, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None),
+            patch.object(approval, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None),
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock),
-            patch.object(cs, "start_agent", new_callable=AsyncMock, return_value={"status": "started"}),
+            patch.object(lifecycle, "start_agent", new_callable=AsyncMock, return_value={"status": "started"}),
         ):
             resp = await client.post("/api/spec/42/approve", json={"answers": {}, "question_count": 0})
 
@@ -312,14 +312,14 @@ class TestSpecRouterErrors:
         write.assert_called_once_with("42", {}, question_count=0)
 
     async def test_an_approval_without_a_count_or_answers_writes_nothing(self, client: AsyncClient) -> None:
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import approval, lifecycle
 
         with (
             patch("sova.dashboard.routers.spec.spec_service.write_answers") as write,
             patch("sova.dashboard.routers.spec.spec_service.approve_spec", return_value={"status": "approved"}),
-            patch.object(cs, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None),
+            patch.object(approval, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None),
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock),
-            patch.object(cs, "start_agent", new_callable=AsyncMock, return_value={"status": "started"}),
+            patch.object(lifecycle, "start_agent", new_callable=AsyncMock, return_value={"status": "started"}),
         ):
             resp = await client.post("/api/spec/42/approve", json={})
 
@@ -327,16 +327,19 @@ class TestSpecRouterErrors:
         write.assert_not_called()
 
     async def test_a_failed_tracker_transition_is_a_502_and_starts_no_agent(self, client: AsyncClient) -> None:
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import approval as agent_approval
+        from sova.runs import lifecycle as agent_lifecycle
 
         adapter = MagicMock()
         adapter.transition_state = AsyncMock(side_effect=RuntimeError("gh: token=abc rejected"))
         with (
             patch("sova.dashboard.routers.spec.spec_service.approve_spec", return_value={"status": "approved"}),
-            patch.object(cs, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None),
+            patch.object(
+                agent_approval, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None
+            ),
             patch("sova.dashboard.routers.spec.load_config", return_value=MagicMock()),
             patch("sova.adapters.create_adapter", return_value=adapter),
-            patch.object(cs, "start_agent", new_callable=AsyncMock) as start,
+            patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock) as start,
         ):
             resp = await client.post("/api/spec/42/approve")
 
@@ -346,11 +349,13 @@ class TestSpecRouterErrors:
         start.assert_not_called()
 
     async def test_an_unloadable_config_answers_by_the_one_mapping(self, client: AsyncClient) -> None:
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import approval as agent_approval
 
         with (
             patch("sova.dashboard.routers.spec.spec_service.approve_spec", return_value={"status": "approved"}),
-            patch.object(cs, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None),
+            patch.object(
+                agent_approval, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None
+            ),
             patch("sova.dashboard.routers.spec.load_config", side_effect=FileNotFoundError("sova.toml")),
         ):
             resp = await client.post("/api/spec/42/approve")
@@ -360,14 +365,19 @@ class TestSpecRouterErrors:
 
     @pytest.mark.parametrize("action", ["approve", "revise", "skip"])
     async def test_an_agent_spawn_crash_reaches_the_catch_all_handler(self, client: AsyncClient, action: str) -> None:
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import approval as agent_approval
+        from sova.runs import lifecycle as agent_lifecycle
 
         with (
             patch("sova.dashboard.routers.spec.spec_service.approve_spec", return_value={"status": "approved"}),
-            patch.object(cs, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None),
+            patch.object(
+                agent_approval, "complete_awaiting_approval_by_issue", new_callable=AsyncMock, return_value=None
+            ),
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock),
             patch("sova.dashboard.routers.spec._issue_state", new=AsyncMock(return_value="researched")),
-            patch.object(cs, "start_agent", new_callable=AsyncMock, side_effect=RuntimeError("spawn: /secret/path")),
+            patch.object(
+                agent_lifecycle, "start_agent", new_callable=AsyncMock, side_effect=RuntimeError("spawn: /secret/path")
+            ),
         ):
             resp = await client.post(f"/api/spec/42/{action}")
 
@@ -914,7 +924,7 @@ class TestHandoffRouterErrors:
 
     async def test_execute_agent_action_error_dict_returns_409(self, client: AsyncClient) -> None:
         """Error dict from start_agent with 'error' key returns 409."""
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         handoff_data = {
             "issue": "10",
@@ -925,18 +935,18 @@ class TestHandoffRouterErrors:
         }
         with (
             patch(
-                "sova.dashboard.routers.handoff.handoff_service.get_all_handoffs",
+                "sova.dashboard.routers.handoff.handoff_store.get_all_handoffs",
                 return_value=[handoff_data],
             ),
             patch(
-                "sova.dashboard.routers.handoff.handoff_service.build_action_command",
+                "sova.dashboard.routers.handoff.handoff_store.build_action_command",
                 return_value={"type": "agent", "issue": "10", "role": "developer"},
             ),
             patch(
-                "sova.dashboard.routers.handoff.handoff_service.clear_handoff",
+                "sova.dashboard.routers.handoff.handoff_store.clear_handoff",
             ),
             patch.object(
-                cs,
+                agent_lifecycle,
                 "start_agent",
                 new_callable=AsyncMock,
                 return_value={"error": "conflict", "code": "no_free_slot", "detail": "Slot full"},
@@ -948,7 +958,7 @@ class TestHandoffRouterErrors:
 
     async def test_execute_agent_action_status_error_returns_409(self, client: AsyncClient) -> None:
         """Error dict from start_agent with 'status': 'error' (no 'error' key) returns 409."""
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         handoff_data = {
             "issue": "10",
@@ -959,18 +969,18 @@ class TestHandoffRouterErrors:
         }
         with (
             patch(
-                "sova.dashboard.routers.handoff.handoff_service.get_all_handoffs",
+                "sova.dashboard.routers.handoff.handoff_store.get_all_handoffs",
                 return_value=[handoff_data],
             ),
             patch(
-                "sova.dashboard.routers.handoff.handoff_service.build_action_command",
+                "sova.dashboard.routers.handoff.handoff_store.build_action_command",
                 return_value={"type": "agent", "issue": "10", "role": "developer"},
             ),
             patch(
-                "sova.dashboard.routers.handoff.handoff_service.clear_handoff",
+                "sova.dashboard.routers.handoff.handoff_store.clear_handoff",
             ),
             patch.object(
-                cs,
+                agent_lifecycle,
                 "start_agent",
                 new_callable=AsyncMock,
                 return_value={"status": "error", "code": "issue_conflict", "detail": "Issue already running"},
@@ -982,7 +992,7 @@ class TestHandoffRouterErrors:
 
     async def test_execute_command_action_error_dict_returns_409(self, client: AsyncClient) -> None:
         """Error dict from start_command with 'status': 'error' returns 409."""
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         handoff_data = {
             "issue": "10",
@@ -999,18 +1009,18 @@ class TestHandoffRouterErrors:
         }
         with (
             patch(
-                "sova.dashboard.routers.handoff.handoff_service.get_all_handoffs",
+                "sova.dashboard.routers.handoff.handoff_store.get_all_handoffs",
                 return_value=[handoff_data],
             ),
             patch(
-                "sova.dashboard.routers.handoff.handoff_service.build_action_command",
+                "sova.dashboard.routers.handoff.handoff_store.build_action_command",
                 return_value={"type": "claude-command", "command": "integrate-pr", "args": {}},
             ),
             patch(
-                "sova.dashboard.routers.handoff.handoff_service.clear_handoff",
+                "sova.dashboard.routers.handoff.handoff_store.clear_handoff",
             ),
             patch.object(
-                cs,
+                agent_lifecycle,
                 "start_command",
                 new_callable=AsyncMock,
                 return_value={"status": "error", "code": "no_free_slot", "detail": "No agent slots available"},
@@ -1790,7 +1800,7 @@ class TestRoutersStayThin:
 
     @staticmethod
     def _functions(module: str) -> list[ast.AsyncFunctionDef | ast.FunctionDef]:
-        path = Path(__file__).resolve().parent.parent / "sova" / "dashboard" / "services" / module
+        path = Path(__file__).resolve().parent.parent / "sova" / module
         tree = ast.parse(path.read_text(encoding="utf-8"))
         return [n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef | ast.FunctionDef)]
 
@@ -1798,14 +1808,18 @@ class TestRoutersStayThin:
     def _parameters(func: ast.AsyncFunctionDef | ast.FunctionDef) -> list[str]:
         return [a.arg for a in [*func.args.posonlyargs, *func.args.args, *func.args.kwonlyargs]]
 
-    @pytest.mark.parametrize("module", ["agent_recovery.py", "agent_status.py"])
+    @pytest.mark.parametrize("module", ["runs/recovery.py", "runs/status.py"])
     def test_an_orchestration_service_never_accepts_a_session(self, module: str) -> None:
         offenders = [f.name for f in self._functions(module) if "session" in self._parameters(f)]
 
         assert offenders == []
 
     def test_the_query_service_takes_the_session_first(self) -> None:
-        public = [f for f in self._functions("resource_service.py") if f.args.args and not f.name.startswith("_")]
+        public = [
+            f
+            for f in self._functions("dashboard/services/resource_service.py")
+            if f.args.args and not f.name.startswith("_")
+        ]
         runs_queries = [f for f in public if "session" in self._parameters(f)]
 
         assert runs_queries, "resource_service no longer takes an injected session"

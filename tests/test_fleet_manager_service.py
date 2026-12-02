@@ -18,15 +18,15 @@ from sova.config.registry import (
     unregister_project,
     update_fleet_priority,
 )
-from sova.dashboard.services.agent_pool import (
-    ProjectAgents,
-    list_all_pools,
-)
 from sova.dashboard.services.fleet_manager_service import (
     FleetManagerService,
     FleetStatus,
 )
 from sova.db.models import Base
+from sova.runs.pool import (
+    ProjectAgents,
+    list_all_pools,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -165,14 +165,14 @@ class TestUpdateFleetPriority:
 class TestAgentPoolPublicAPI:
     def test_list_all_pools_empty(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """list_all_pools returns empty dict when no projects initialized."""
-        import sova.dashboard.services.agent_pool as pool_mod
+        import sova.runs.pool as pool_mod
 
         monkeypatch.setattr(pool_mod, "_projects", {})
         assert list_all_pools() == {}
 
     def test_list_all_pools_returns_copy(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """list_all_pools returns a copy, not the internal dict."""
-        import sova.dashboard.services.agent_pool as pool_mod
+        import sova.runs.pool as pool_mod
 
         pa = ProjectAgents()
         monkeypatch.setattr(pool_mod, "_projects", {"test": pa})

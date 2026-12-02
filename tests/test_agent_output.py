@@ -53,7 +53,7 @@ class TestStepProgress:
     async def test_variant_and_index(
         self, step: str | None, kwargs: dict[str, object], variant: str, step_index: int
     ) -> None:
-        from sova.dashboard.services.agent_lifecycle import get_step_progress
+        from sova.runs.progress import get_step_progress
 
         result = await get_step_progress(step, **kwargs)
         assert result["pipeline_variant"] == variant
@@ -79,7 +79,7 @@ class TestStepProgress:
     async def test_variant_index_and_total(
         self, step: str | None, kwargs: dict[str, object], variant: str, step_index: int, total_steps: int
     ) -> None:
-        from sova.dashboard.services.agent_lifecycle import get_step_progress
+        from sova.runs.progress import get_step_progress
 
         result = await get_step_progress(step, **kwargs)
         assert result["pipeline_variant"] == variant
@@ -88,7 +88,7 @@ class TestStepProgress:
 
     async def test_configured_pipeline_overrides_builtin(self, tmp_path: Path) -> None:
         """A [pipelines] override in sova.toml drives the progress bar, not the built-in list."""
-        from sova.dashboard.services import agent_progress
+        from sova.runs import progress as agent_progress
 
         (tmp_path / "sova.toml").write_text('[pipelines]\ndeveloper = ["sync", "develop", "commit", "push"]\n')
         agent_progress._pipeline_cache.clear()
@@ -102,7 +102,7 @@ class TestStepProgress:
 
     async def test_unreadable_config_falls_back_to_builtin_pipeline(self, tmp_path: Path) -> None:
         """A broken sova.toml must not break the run listing."""
-        from sova.dashboard.services import agent_progress
+        from sova.runs import progress as agent_progress
 
         (tmp_path / "sova.toml").write_text("[pipelines\nnot valid toml")
         agent_progress._pipeline_cache.clear()
@@ -114,33 +114,33 @@ class TestStepProgress:
 
     async def test_workflow_engine_post_create_pr_is_developer(self) -> None:
         """WorkflowEngine TaskRun after CreatePRStep must not be mislabeled."""
-        from sova.dashboard.services.agent_lifecycle import get_step_progress
+        from sova.runs.progress import get_step_progress
 
         for step in ("monitor_ci", "extract_memory", "handoff_to_reviewer"):
             result = await get_step_progress(step, role="developer", pr_number=147)
             assert result["pipeline_variant"] == "developer", f"step={step} should be developer"
 
     async def test_reviewer_role_with_pr_number_is_command(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import get_step_progress
+        from sova.runs.progress import get_step_progress
 
         result = await get_step_progress("commit", role="reviewer", pr_number=147)
         assert result["pipeline_variant"] == "command"
 
     async def test_researcher_role_unaffected_by_command_check(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import get_step_progress
+        from sova.runs.progress import get_step_progress
 
         result = await get_step_progress(None, role="researcher")
         assert result["pipeline_variant"] == "researcher"
 
     async def test_planner_role_returns_planner_variant(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import get_step_progress
+        from sova.runs.progress import get_step_progress
 
         result = await get_step_progress(None, role="planner")
         assert result["pipeline_variant"] == "planner"
         assert result["total_steps"] == 4
 
     async def test_planner_step_detected_by_step_name(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import get_step_progress
+        from sova.runs.progress import get_step_progress
 
         for step, expected_idx in (("scan_project", 0), ("generate_tasks", 1), ("validate_tasks", 2)):
             result = await get_step_progress(step)
@@ -478,8 +478,8 @@ class TestBufferLine:
         from collections import deque
         from unittest.mock import MagicMock, patch
 
-        from sova.dashboard.services.agent_output import _buffer_line
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.output import _buffer_line
+        from sova.runs.pool import AgentState
 
         agent = MagicMock()
         agent.output_lines = deque()
@@ -490,7 +490,7 @@ class TestBufferLine:
         agent.output_writer = MagicMock()
         agent.output_writer.should_flush.return_value = False
         stream = MagicMock()
-        with patch("sova.dashboard.services.agent_output.get_output_stream_service", return_value=stream):
+        with patch("sova.runs.output.get_output_stream_service", return_value=stream):
             await _buffer_line(agent, "\x1b[2K\x1b[0m\n")
             assert (list(agent.output_lines), agent.output_seq) == ([], 0)
             stream.publish.assert_not_called()
@@ -514,20 +514,20 @@ class TestParseStreamLine:
         return a
 
     def test_empty_line(self) -> None:
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         assert _parse_stream_line("", self._agent()) == ""
         assert _parse_stream_line("   ", self._agent()) == ""
 
     def test_plain_text_passthrough(self) -> None:
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         assert _parse_stream_line("not json", self._agent()) == "not json"
 
     def test_assistant_message(self) -> None:
         import json
 
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         line = json.dumps(
             {
@@ -540,7 +540,7 @@ class TestParseStreamLine:
     def test_assistant_message_yields_a_line_per_block(self) -> None:
         import json
 
-        from sova.dashboard.services.agent_output import _parse_stream_lines
+        from sova.runs.output import _parse_stream_lines
 
         line = json.dumps(
             {
@@ -558,7 +558,7 @@ class TestParseStreamLine:
     def test_errored_tool_result_is_reported(self) -> None:
         import json
 
-        from sova.dashboard.services.agent_output import _parse_stream_lines
+        from sova.runs.output import _parse_stream_lines
 
         line = json.dumps(
             {"type": "user", "message": {"content": [{"type": "tool_result", "is_error": True, "content": "denied"}]}}
@@ -568,7 +568,7 @@ class TestParseStreamLine:
     def test_content_block_delta(self) -> None:
         import json
 
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         line = json.dumps(
             {
@@ -581,7 +581,7 @@ class TestParseStreamLine:
     def test_result_captures_cost(self) -> None:
         import json
 
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         agent = self._agent()
         line = json.dumps({"type": "result", "total_cost_usd": 1.23})
@@ -592,7 +592,7 @@ class TestParseStreamLine:
     def test_unknown_type_returns_empty(self) -> None:
         import json
 
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         line = json.dumps({"type": "system", "data": {}})
         assert _parse_stream_line(line, self._agent()) == ""
@@ -615,7 +615,7 @@ class TestParseStreamLineRuntimeParser:
     def test_empty_line_never_reaches_stream_parser(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         parser = MagicMock()
         assert _parse_stream_line("", self._agent(parser)) == ""
@@ -624,8 +624,8 @@ class TestParseStreamLineRuntimeParser:
     def test_content_event_returns_text(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_output import _parse_stream_line
         from sova.llm.models import StreamEvent
+        from sova.runs.output import _parse_stream_line
 
         parser = MagicMock()
         parser.parse_line.return_value = StreamEvent(type="content", text="hello from codex")
@@ -637,7 +637,7 @@ class TestParseStreamLineRuntimeParser:
     def test_none_event_returns_empty(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         parser = MagicMock()
         parser.parse_line.return_value = None
@@ -648,8 +648,8 @@ class TestParseStreamLineRuntimeParser:
         from decimal import Decimal
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_output import _parse_stream_line
         from sova.llm.models import CostSource, LLMResult, StreamEvent
+        from sova.runs.output import _parse_stream_line
 
         parser = MagicMock()
         result = LLMResult(
@@ -676,8 +676,8 @@ class TestParseStreamLineRuntimeParser:
         from decimal import Decimal
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_output import _parse_stream_line
         from sova.llm.models import CostSource, LLMResult, StreamEvent
+        from sova.runs.output import _parse_stream_line
 
         parser = MagicMock()
         result = LLMResult(
@@ -701,8 +701,8 @@ class TestParseStreamLineRuntimeParser:
         from decimal import Decimal
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_output import _parse_stream_line
         from sova.llm.models import CostSource, LLMResult, StreamEvent
+        from sova.runs.output import _parse_stream_line
 
         parser = MagicMock()
         result = LLMResult(
@@ -725,8 +725,8 @@ class TestParseStreamLineRuntimeParser:
         from decimal import Decimal
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_output import _parse_stream_line
         from sova.llm.models import CostSource, LLMResult, StreamEvent
+        from sova.runs.output import _parse_stream_line
 
         parser = MagicMock()
         result = LLMResult(
@@ -751,8 +751,8 @@ class TestParseStreamLineRuntimeParser:
         from decimal import Decimal
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_output import _parse_stream_line
         from sova.llm.models import CostSource, LLMResult, StreamEvent
+        from sova.runs.output import _parse_stream_line
 
         parser = MagicMock()
         result = LLMResult(
@@ -775,8 +775,8 @@ class TestParseStreamLineRuntimeParser:
         from decimal import Decimal
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_output import _parse_stream_line
         from sova.llm.models import CostSource, LLMResult, StreamEvent
+        from sova.runs.output import _parse_stream_line
 
         parser = MagicMock()
         result = LLMResult(
@@ -798,9 +798,9 @@ class TestParseStreamLineRuntimeParser:
         thread-cumulative total (CodexStreamParser._reset_for_turn lifts the terminal
         latch for exactly this reason), so a second turn.completed must add to the
         running total rather than overwrite the first turn's usage (issue #1128 review)."""
-        from sova.dashboard.services.agent_output import _parse_stream_line
-        from sova.dashboard.services.agent_pool import AgentState
         from sova.ipc.codex import CodexStreamParser
+        from sova.runs.output import _parse_stream_line
+        from sova.runs.pool import AgentState
 
         parser = CodexStreamParser(model="")
         agent = AgentState(run_id=1, issue="700", role="developer", process=None, stream_parser=parser)
@@ -826,8 +826,8 @@ class TestReadOutputResilience:
         from collections import deque
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_output import _read_output
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.output import _read_output
+        from sova.runs.pool import AgentState
 
         mock_process = AsyncMock()
 
@@ -849,7 +849,7 @@ class TestReadOutputResilience:
             output_lines=deque(maxlen=5000),
         )
 
-        with patch("sova.dashboard.services.agent_output.log") as mock_log:
+        with patch("sova.runs.output.log") as mock_log:
             await _read_output(agent)
 
         assert len(agent.output_lines) >= 1
@@ -864,8 +864,8 @@ class TestReadOutputResilience:
         from collections import deque
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_output import _read_stderr
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.output import _read_stderr
+        from sova.runs.pool import AgentState
 
         mock_process = AsyncMock()
 
@@ -887,7 +887,7 @@ class TestReadOutputResilience:
             output_lines=deque(maxlen=5000),
         )
 
-        with patch("sova.dashboard.services.agent_output.log") as mock_log:
+        with patch("sova.runs.output.log") as mock_log:
             await _read_stderr(agent)
 
         mock_log.exception.assert_called_once()
@@ -898,8 +898,8 @@ class TestReadOutputResilience:
         from collections import deque
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_output import _read_output
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.output import _read_output
+        from sova.runs.pool import AgentState
 
         mock_process = AsyncMock()
 
@@ -929,8 +929,8 @@ class TestOutputReaderWriteLineFallback:
         from collections import deque
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_output import _read_output
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.output import _read_output
+        from sova.runs.pool import AgentState
 
         mock_process = AsyncMock()
 
@@ -955,7 +955,7 @@ class TestOutputReaderWriteLineFallback:
             output_lines=deque(maxlen=5000),
         )
 
-        with patch("sova.dashboard.services.agent_output.log") as mock_log:
+        with patch("sova.runs.output.log") as mock_log:
             await _read_output(agent)
 
         # Error message should still be in the in-memory deque
@@ -972,7 +972,7 @@ class TestGetOutputBranches:
         from collections import deque
         from unittest.mock import MagicMock, patch
 
-        from sova.dashboard.services.agent_output import get_output
+        from sova.runs.output import get_output
 
         mock_agent = MagicMock()
         mock_agent.output_lines = deque(["line0", "line1", "line2"])
@@ -983,7 +983,7 @@ class TestGetOutputBranches:
         mock_pa = MagicMock()
         mock_pa.agents = {42: mock_agent}
 
-        with patch("sova.dashboard.services.agent_pool._get_project_agents", return_value=mock_pa):
+        with patch("sova.runs.pool._get_project_agents", return_value=mock_pa):
             lines, times = await get_output(since=1, run_id=42)
         assert lines == ["line1", "line2"]
         assert times == [t1, t2]
@@ -993,8 +993,8 @@ class TestGetOutputBranches:
         from unittest.mock import MagicMock, patch
 
         from sova.core.output import OutputWriter
-        from sova.dashboard.services.agent_output import get_output
         from sova.db.models import TaskRun
+        from sova.runs.output import get_output
 
         async with session.begin():
             session.add(TaskRun(id=200, role="developer", status="done"))
@@ -1007,7 +1007,7 @@ class TestGetOutputBranches:
         mock_pa.agents = {}
         mock_pa.project_dir = tmp_path / "fake"
 
-        with patch("sova.dashboard.services.agent_pool._get_project_agents", return_value=mock_pa):
+        with patch("sova.runs.pool._get_project_agents", return_value=mock_pa):
             lines, times = await get_output(since=0, run_id=200)
         assert lines == ["db line"]
         assert len(times) == 1
@@ -1035,7 +1035,7 @@ class TestGetOutputBranches:
         mock_pa.agents = {}
         mock_pa.project_dir = tmp_path / "fake"
 
-        with patch("sova.dashboard.services.agent_pool._get_project_agents", return_value=mock_pa):
+        with patch("sova.runs.pool._get_project_agents", return_value=mock_pa):
             body = await get_agent_output(run_id=201, since=0)
         assert body["lines"] == ["one", "two"]
         assert len(body["times"]) == 2
@@ -1058,7 +1058,7 @@ class TestGetOutputBranches:
         # get_output() imports read_lines when it runs, so patching it on sova.core.output takes effect: the DB read
         # is empty and the file fallback is the path under test.
         with (
-            patch("sova.dashboard.services.agent_pool._get_project_agents", return_value=mock_pa),
+            patch("sova.runs.pool._get_project_agents", return_value=mock_pa),
             patch("sova.core.output.read_lines", return_value=([], [], 0)),
         ):
             body = await get_agent_output(run_id=202, since=0)
@@ -1080,7 +1080,7 @@ class TestGetOutputBranches:
         mock_pa.agents = {203: agent}
         mock_pa.project_dir = tmp_path
 
-        with patch("sova.dashboard.services.agent_pool._get_project_agents", return_value=mock_pa):
+        with patch("sova.runs.pool._get_project_agents", return_value=mock_pa):
             body = await get_agent_output(run_id=203, since=1)
         assert body["lines"] == ["b", "c"]
         assert body["times"] == [None, None]
@@ -1090,8 +1090,8 @@ class TestGetOutputBranches:
         from collections import deque
         from unittest.mock import MagicMock, patch
 
-        from sova.dashboard.services.agent_output import get_output
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.output import get_output
+        from sova.runs.pool import AgentState
 
         agent = AgentState.__new__(AgentState)
         agent.output_lines = deque(maxlen=3)
@@ -1102,7 +1102,7 @@ class TestGetOutputBranches:
         mock_pa = MagicMock()
         mock_pa.agents = {9: agent}
 
-        with patch("sova.dashboard.services.agent_pool._get_project_agents", return_value=mock_pa):
+        with patch("sova.runs.pool._get_project_agents", return_value=mock_pa):
             everything, _ = await get_output(since=0, run_id=9)
             tail, tail_times = await get_output(since=4, run_id=9)
             ahead, _ = await get_output(since=5, run_id=9)
@@ -1120,7 +1120,7 @@ class TestGetOutputBranches:
         from unittest.mock import MagicMock, patch
 
         from sova.dashboard.routers.agents import get_agent_output
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
 
         agent = AgentState.__new__(AgentState)
         agent.output_lines = deque(maxlen=3)
@@ -1131,7 +1131,7 @@ class TestGetOutputBranches:
         mock_pa = MagicMock()
         mock_pa.agents = {10: agent}
 
-        with patch("sova.dashboard.services.agent_pool._get_project_agents", return_value=mock_pa):
+        with patch("sova.runs.pool._get_project_agents", return_value=mock_pa):
             first = await get_agent_output(run_id=10, since=0)
             second = await get_agent_output(run_id=10, since=first["total"])
             partial = await get_agent_output(run_id=10, since=4)
@@ -1151,7 +1151,7 @@ class TestGetOutputBranches:
         mock_pa = MagicMock()
         mock_pa.agents = {}
         with (
-            patch("sova.dashboard.services.agent_pool._get_project_agents", return_value=mock_pa),
+            patch("sova.runs.pool._get_project_agents", return_value=mock_pa),
             patch("sova.core.output.read_lines", return_value=(["a", "b"], [stamp, None], 2)),
         ):
             body = await get_agent_output(run_id=204, since=0)
@@ -1163,8 +1163,8 @@ class TestGetOutputBranches:
         from collections import deque
         from unittest.mock import MagicMock, patch
 
-        from sova.dashboard.services import agent_output
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs import output as agent_output
+        from sova.runs.pool import AgentState
 
         agent = AgentState.__new__(AgentState)
         agent.output_lines = deque(["a", "b"], maxlen=2)
@@ -1174,7 +1174,7 @@ class TestGetOutputBranches:
         mock_pa.agents = {8: agent}
 
         with (
-            patch("sova.dashboard.services.agent_pool._get_project_agents", return_value=mock_pa),
+            patch("sova.runs.pool._get_project_agents", return_value=mock_pa),
             patch.object(agent_output, "log") as mock_log,
         ):
             _, first = await agent_output.get_output(since=0, run_id=8)
@@ -1194,8 +1194,8 @@ class TestReadStderrFlushTrigger:
         from collections import deque
         from unittest.mock import AsyncMock, MagicMock
 
-        from sova.dashboard.services.agent_output import _read_stderr
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.output import _read_stderr
+        from sova.runs.pool import AgentState
 
         mock_process = AsyncMock()
 
@@ -1229,8 +1229,8 @@ class TestEngineRunStderrPersistence:
     async def test_stderr_of_a_run_without_a_writer_is_kept_for_finalization(self) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_output import _read_stderr
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.output import _read_stderr
+        from sova.runs.pool import AgentState
 
         mock_process = AsyncMock()
 
@@ -1249,8 +1249,8 @@ class TestEngineRunStderrPersistence:
     async def test_stderr_of_a_run_with_a_writer_is_not_kept_twice(self) -> None:
         from unittest.mock import AsyncMock, MagicMock
 
-        from sova.dashboard.services.agent_output import _read_stderr
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.output import _read_stderr
+        from sova.runs.pool import AgentState
 
         mock_process = AsyncMock()
 
@@ -1270,8 +1270,8 @@ class TestEngineRunStderrPersistence:
         from unittest.mock import AsyncMock
 
         from sova.core.output import OutputWriter, read_lines
-        from sova.dashboard.services.agent_finalize import _persist_stderr_tail
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.finalize import _persist_stderr_tail
+        from sova.runs.pool import AgentState
 
         async with session.begin():
             session.add(TaskRun(id=201, role="developer", status="running"))
@@ -1292,15 +1292,15 @@ class TestEngineRunStderrPersistence:
     async def test_finalize_leaves_a_run_with_a_writer_alone(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_finalize import _persist_stderr_tail
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.finalize import _persist_stderr_tail
+        from sova.runs.pool import AgentState
 
         agent = AgentState(
             run_id=202, issue="1", role="reviewer", process=AsyncMock(), output_writer=MagicMock(), project_dir=tmp_path
         )
         agent.stderr_tail.append("[stderr] x")
 
-        with patch("sova.dashboard.services.agent_finalize.OutputWriter") as writer_cls:
+        with patch("sova.runs.finalize.OutputWriter") as writer_cls:
             await _persist_stderr_tail(agent, 202)
 
         writer_cls.assert_not_called()
@@ -1311,14 +1311,14 @@ class TestMakeOutputWriter:
 
     @pytest.mark.parametrize("role", ["developer", "researcher", None])
     def test_engine_roles_get_no_dashboard_writer(self, tmp_path: Path, role: str | None) -> None:
-        from sova.dashboard.services.agent_lifecycle import make_output_writer
+        from sova.runs.lifecycle import make_output_writer
 
         assert make_output_writer(tmp_path, 1, role) is None
 
     @pytest.mark.parametrize("role", ["reviewer", "planner", "command:review"])
     def test_other_roles_get_a_writer(self, tmp_path: Path, role: str) -> None:
         from sova.core.output import OutputWriter
-        from sova.dashboard.services.agent_lifecycle import make_output_writer
+        from sova.runs.lifecycle import make_output_writer
 
         writer = make_output_writer(tmp_path, 7, role)
         assert isinstance(writer, OutputWriter)
@@ -1330,7 +1330,7 @@ class TestEngineWriterRolesMatchTheEngine:
 
     def test_set_equals_the_roles_that_construct_a_workflow_engine(self) -> None:
         import sova.roles
-        from sova.dashboard.services.agent_lifecycle import ENGINE_WRITER_ROLES
+        from sova.runs.lifecycle import ENGINE_WRITER_ROLES
 
         roles_dir = Path(sova.roles.__file__).parent
         engine_roles = {
@@ -1342,7 +1342,7 @@ class TestEngineWriterRolesMatchTheEngine:
     async def test_start_command_always_gives_a_command_run_a_writer(self) -> None:
         import inspect
 
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         source = inspect.getsource(agent_lifecycle.start_command)
 

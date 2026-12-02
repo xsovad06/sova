@@ -86,7 +86,7 @@ Tests MUST monkeypatch `get_project_dir` to `tmp_path` and may need to clear `_h
 
 ### TTL caches
 
-PR synthesis and issue-PR lookups in `agent_recovery.py` use `time.monotonic()` with a 60-second TTL (`_SYNTHESIS_TTL_SECONDS = 60`, `_check_ttl_cache()`). Use `time.monotonic()` (not `time.time()`) for TTL checks: immune to clock skew.
+PR synthesis and issue-PR lookups in `sova/runs/recovery.py` use `time.monotonic()` with a 60-second TTL (`_SYNTHESIS_TTL_SECONDS = 60`, `_check_ttl_cache()`). Use `time.monotonic()` (not `time.time()`) for TTL checks: immune to clock skew.
 
 The Agents page Tasks list reads two 120-second caches: `queue_service._queue_cache` (the adapter's sorted task list) and `pr_state._pr_cache` (open PRs). Cache only the remote round trip, never local data derived alongside it: `get_priority_queue()` rebuilds `last_run` (DB) and `spec_status` (spec files) on every call, because baking them into the cached entry hid a finished run's `awaiting_approval` status for the full TTL (#1149). Agent finalization drops both caches (`invalidate_queue_cache()`, `invalidate_pr_cache()`) and broadcasts an `agent_finished` WebSocket event after the agent leaves `pa.agents`, which the Agents page answers with a debounced work-items refetch. Both caches also carry a generation counter (`_queue_cache_generation`, `_pr_cache_generation`), bumped alongside the pop: a fetch already in flight when invalidation fires captures its generation via `setdefault` before awaiting and skips caching its result if the generation moved, so it can't resurrect the pre-invalidation data for the rest of the TTL (#1149, PR #1152).
 
@@ -101,7 +101,7 @@ The Agents page Tasks list reads two 120-second caches: `queue_service._queue_ca
 | Scope | Default | Config | File |
 |-------|---------|--------|------|
 | Parallel agents (`sova parallel`) | 2 | `max_parallel_agents` | `sova/cli/commands/run.py` |
-| Per-project agent slots | 3 | `max_concurrent` in ProjectAgents | `sova/dashboard/services/agent_pool.py` |
+| Per-project agent slots | 3 | `max_concurrent` in ProjectAgents | `sova/runs/pool.py` |
 | Batch triage | 3 | per-batch `max_concurrency` | `sova/dashboard/services/batch_service.py` |
 | Batch harden | 2 | per-batch `max_concurrency` | `sova/dashboard/services/batch_service.py` |
 
@@ -128,8 +128,8 @@ Always pass `return_exceptions=True` to `asyncio.gather()` during cancellation.
 
 | Buffer | Max Size | TTL | File |
 |--------|----------|-----|------|
-| Agent output lines | 5000 | n/a | `agent_pool.py` (`deque(maxlen=5000)`) |
-| Recently completed agents | 5 | 30s | `agent_pool.py` (`RECENTLY_COMPLETED_TTL`) |
+| Agent output lines | 5000 | n/a | `sova/runs/pool.py` (`deque(maxlen=5000)`) |
+| Recently completed agents | 5 | 30s | `sova/runs/pool.py` (`RECENTLY_COMPLETED_TTL`) |
 | Completed batches | 50 | n/a | `batch_service.py` (`_MAX_COMPLETED_BATCHES`) |
 
 ## Dashboard Polling Intervals

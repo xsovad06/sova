@@ -40,9 +40,9 @@ def _no_active_agent_on_the_issue():
     """/revise peeks at the process-wide agent registry, which an earlier test's agent can still occupy."""
     from unittest.mock import AsyncMock, patch
 
-    from sova.dashboard.services import control_service
+    from sova.runs import lifecycle as agent_lifecycle
 
-    with patch.object(control_service, "issue_conflict", new=AsyncMock(return_value=None)):
+    with patch.object(agent_lifecycle, "issue_conflict", new=AsyncMock(return_value=None)):
         yield
 
 
@@ -2141,7 +2141,9 @@ class TestSpecRouter:
         spec.write_text("# Spec\n\n**Status**: draft\n**Complexity**: simple\n")
 
         from sova.dashboard.routers.spec import approve_spec
-        from sova.dashboard.services import control_service, handoff_service, spec_service
+        from sova.dashboard.services import spec_service
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         call_order: list[str] = []
 
@@ -2150,14 +2152,14 @@ class TestSpecRouter:
             patch.object(spec_service, "write_answers"),
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock, return_value=True),
             patch.object(
-                control_service,
+                agent_lifecycle,
                 "start_agent",
                 new_callable=AsyncMock,
                 return_value={"pid": 123},
                 side_effect=lambda *a, **kw: call_order.append("start_agent") or {"pid": 123},
             ),
             patch.object(
-                handoff_service,
+                handoff_store,
                 "clear_handoff",
                 side_effect=lambda **kw: call_order.append("clear_handoff"),
             ),
@@ -2173,19 +2175,21 @@ class TestSpecRouter:
         spec.write_text("# Spec\n\n**Status**: draft\n**Complexity**: simple\n")
 
         from sova.dashboard.routers.spec import approve_spec
-        from sova.dashboard.services import control_service, handoff_service, spec_service
+        from sova.dashboard.services import spec_service
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         with (
             patch.object(spec_service, "approve_spec", return_value={"status": "approved"}),
             patch.object(spec_service, "write_answers"),
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock, return_value=True),
             patch.object(
-                control_service,
+                agent_lifecycle,
                 "start_agent",
                 new_callable=AsyncMock,
                 side_effect=RuntimeError("Budget exceeded"),
             ),
-            patch.object(handoff_service, "clear_handoff") as mock_clear,
+            patch.object(handoff_store, "clear_handoff") as mock_clear,
         ):
             with pytest.raises(RuntimeError, match="Budget exceeded"):
                 await approve_spec("42")
@@ -2198,14 +2202,16 @@ class TestSpecRouter:
         spec.write_text("# Spec\n\n**Status**: draft\n**Complexity**: simple\n")
 
         from sova.dashboard.routers.spec import ApproveRequest, approve_spec
-        from sova.dashboard.services import control_service, handoff_service, spec_service
+        from sova.dashboard.services import spec_service
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         with (
             patch.object(spec_service, "approve_spec", return_value={"status": "approved"}),
             patch.object(spec_service, "write_answers", return_value=spec_service.AnswerWrite.WRITTEN) as mock_write,
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock, return_value=True),
-            patch.object(control_service, "start_agent", new_callable=AsyncMock, return_value={"pid": 1}),
-            patch.object(handoff_service, "clear_handoff"),
+            patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock, return_value={"pid": 1}),
+            patch.object(handoff_store, "clear_handoff"),
         ):
             req = ApproveRequest(answers={"0": "Use X"}, question_count=2)
             await approve_spec("42", req=req)
@@ -2227,7 +2233,7 @@ class TestSpecRouter:
         from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import ApproveRequest, approve_spec
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         spec = _spec_dir / "42-test.md"
         if spec_text is not None:
@@ -2235,7 +2241,7 @@ class TestSpecRouter:
 
         with (
             patch("sova.core.spec_utils.get_project_dir", return_value=_spec_dir.parent.parent),
-            patch.object(control_service, "start_agent", new_callable=AsyncMock) as start,
+            patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock) as start,
         ):
             with pytest.raises(HTTPException) as excinfo:
                 await approve_spec("42", req=ApproveRequest(answers={"0": "Use X"}, question_count=question_count))
@@ -2259,7 +2265,7 @@ class TestSpecRouter:
         from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import ApproveRequest, approve_spec
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         spec = _spec_dir / "42-test.md"
         original = "# Spec\n\n**Status**: draft\n\n## Open Questions\n\n- Q1?\n"
@@ -2268,7 +2274,7 @@ class TestSpecRouter:
         with (
             patch("sova.core.spec_utils.get_project_dir", return_value=_spec_dir.parent.parent),
             patch("sova.utils.files.os.replace", side_effect=OSError("disk full")),
-            patch.object(control_service, "start_agent", new_callable=AsyncMock) as start,
+            patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock) as start,
         ):
             with pytest.raises(HTTPException) as excinfo:
                 await approve_spec("42", req=ApproveRequest(answers={"0": "Use X"}, question_count=1))
@@ -2280,7 +2286,8 @@ class TestSpecRouter:
 
     async def test_revise_clears_handoff_after_spawn(self) -> None:
         from sova.dashboard.routers.spec import revise_spec
-        from sova.dashboard.services import control_service, handoff_service
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         call_order: list[str] = []
 
@@ -2288,13 +2295,13 @@ class TestSpecRouter:
             patch("sova.dashboard.routers.spec._issue_state", new=AsyncMock(return_value=TaskState.RESEARCHED)),
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock),
             patch.object(
-                control_service,
+                agent_lifecycle,
                 "start_agent",
                 new_callable=AsyncMock,
                 side_effect=lambda *a, **kw: call_order.append("start_agent") or {"pid": 1},
             ),
             patch.object(
-                handoff_service,
+                handoff_store,
                 "clear_handoff",
                 side_effect=lambda **kw: call_order.append("clear_handoff"),
             ),
@@ -2305,17 +2312,18 @@ class TestSpecRouter:
 
     async def test_skip_preserves_handoff_on_failure(self) -> None:
         from sova.dashboard.routers.spec import skip_spec
-        from sova.dashboard.services import control_service, handoff_service
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         with (
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock, return_value=True),
             patch.object(
-                control_service,
+                agent_lifecycle,
                 "start_agent",
                 new_callable=AsyncMock,
                 side_effect=RuntimeError("Conflict"),
             ),
-            patch.object(handoff_service, "clear_handoff") as mock_clear,
+            patch.object(handoff_store, "clear_handoff") as mock_clear,
         ):
             with pytest.raises(RuntimeError, match="Conflict"):
                 await skip_spec("42")
@@ -2326,11 +2334,12 @@ class TestSpecRouter:
         from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import reject_spec
-        from sova.dashboard.services import handoff_service, spec_service
+        from sova.dashboard.services import spec_service
+        from sova.runs import handoff_store
 
         with (
             patch.object(spec_service, "reject_spec", return_value={"error": "Not found"}),
-            patch.object(handoff_service, "clear_handoff") as mock_clear,
+            patch.object(handoff_store, "clear_handoff") as mock_clear,
         ):
             with pytest.raises(HTTPException):
                 await reject_spec("99")
@@ -2394,18 +2403,19 @@ class TestSpecRouter:
 
     async def test_revise_spec_spawn_failure(self) -> None:
         from sova.dashboard.routers.spec import revise_spec
-        from sova.dashboard.services import control_service, handoff_service
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         with (
             patch("sova.dashboard.routers.spec._issue_state", new=AsyncMock(return_value=TaskState.RESEARCHED)),
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock),
             patch.object(
-                control_service,
+                agent_lifecycle,
                 "start_agent",
                 new_callable=AsyncMock,
                 side_effect=RuntimeError("No slots"),
             ),
-            patch.object(handoff_service, "clear_handoff") as mock_clear,
+            patch.object(handoff_store, "clear_handoff") as mock_clear,
         ):
             with pytest.raises(RuntimeError, match="No slots"):
                 await revise_spec("42")
@@ -2418,7 +2428,9 @@ class TestSpecRouter:
         spec.write_text("# Spec\n\n**Status**: draft\n**Complexity**: simple\n")
 
         from sova.dashboard.routers.spec import approve_spec
-        from sova.dashboard.services import control_service, handoff_service, spec_service
+        from sova.dashboard.services import spec_service
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         mock_adapter = AsyncMock()
         call_order: list[str] = []
@@ -2434,8 +2446,8 @@ class TestSpecRouter:
             patch("sova.config.context.get_project_dir", return_value=_spec_dir.parent),
             patch("sova.dashboard.routers.spec.load_config"),
             patch("sova.adapters.create_adapter", return_value=mock_adapter),
-            patch.object(control_service, "start_agent", new_callable=AsyncMock, side_effect=_track_start),
-            patch.object(handoff_service, "clear_handoff"),
+            patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock, side_effect=_track_start),
+            patch.object(handoff_store, "clear_handoff"),
         ):
             await approve_spec("42")
 
@@ -2453,7 +2465,9 @@ class TestSpecRouter:
         spec.write_text("# Spec\n\n**Status**: draft\n**Complexity**: simple\n")
 
         from sova.dashboard.routers.spec import approve_spec
-        from sova.dashboard.services import control_service, handoff_service, spec_service
+        from sova.dashboard.services import spec_service
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         mock_adapter = AsyncMock()
         mock_adapter.transition_state.side_effect = RuntimeError("API error")
@@ -2464,8 +2478,8 @@ class TestSpecRouter:
             patch("sova.config.context.get_project_dir", return_value=_spec_dir.parent),
             patch("sova.dashboard.routers.spec.load_config"),
             patch("sova.adapters.create_adapter", return_value=mock_adapter),
-            patch.object(control_service, "start_agent", new_callable=AsyncMock) as mock_start,
-            patch.object(handoff_service, "clear_handoff"),
+            patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock) as mock_start,
+            patch.object(handoff_store, "clear_handoff"),
         ):
             with pytest.raises(HTTPException) as exc_info:
                 await approve_spec("42")
@@ -2477,7 +2491,8 @@ class TestSpecRouter:
     async def test_skip_transitions_issue_to_researched(self, tmp_path: Path) -> None:
         """skip_spec calls adapter.transition_state(RESEARCHED) before spawning developer."""
         from sova.dashboard.routers.spec import skip_spec
-        from sova.dashboard.services import control_service, handoff_service
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         mock_adapter = AsyncMock()
         call_order: list[str] = []
@@ -2491,8 +2506,8 @@ class TestSpecRouter:
             patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch("sova.dashboard.routers.spec.load_config"),
             patch("sova.adapters.create_adapter", return_value=mock_adapter),
-            patch.object(control_service, "start_agent", new_callable=AsyncMock, side_effect=_track_start),
-            patch.object(handoff_service, "clear_handoff"),
+            patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock, side_effect=_track_start),
+            patch.object(handoff_store, "clear_handoff"),
         ):
             await skip_spec("42")
 
@@ -2507,7 +2522,8 @@ class TestSpecRouter:
         from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import skip_spec
-        from sova.dashboard.services import control_service, handoff_service
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         mock_adapter = AsyncMock()
         mock_adapter.transition_state.side_effect = RuntimeError("API error")
@@ -2516,8 +2532,8 @@ class TestSpecRouter:
             patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch("sova.dashboard.routers.spec.load_config"),
             patch("sova.adapters.create_adapter", return_value=mock_adapter),
-            patch.object(control_service, "start_agent", new_callable=AsyncMock) as mock_start,
-            patch.object(handoff_service, "clear_handoff"),
+            patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock) as mock_start,
+            patch.object(handoff_store, "clear_handoff"),
         ):
             with pytest.raises(HTTPException) as exc_info:
                 await skip_spec("42")
@@ -2528,17 +2544,18 @@ class TestSpecRouter:
 
     async def test_skip_spec_success(self) -> None:
         from sova.dashboard.routers.spec import skip_spec
-        from sova.dashboard.services import control_service, handoff_service
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         with (
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock, return_value=True),
             patch.object(
-                control_service,
+                agent_lifecycle,
                 "start_agent",
                 new_callable=AsyncMock,
                 return_value={"pid": 456},
             ),
-            patch.object(handoff_service, "clear_handoff") as mock_clear,
+            patch.object(handoff_store, "clear_handoff") as mock_clear,
         ):
             result = await skip_spec("42")
 
@@ -2548,7 +2565,8 @@ class TestSpecRouter:
 
     async def test_reject_spec_success_clears_handoff(self) -> None:
         from sova.dashboard.routers.spec import reject_spec
-        from sova.dashboard.services import handoff_service, spec_service
+        from sova.dashboard.services import spec_service
+        from sova.runs import handoff_store
 
         with (
             patch.object(
@@ -2556,7 +2574,7 @@ class TestSpecRouter:
                 "reject_spec",
                 return_value={"status": "rejected", "issue_number": "42"},
             ),
-            patch.object(handoff_service, "clear_handoff") as mock_clear,
+            patch.object(handoff_store, "clear_handoff") as mock_clear,
         ):
             result = await reject_spec("42")
 
@@ -2615,9 +2633,9 @@ class TestCompleteAwaitingApprovalByIssue:
             return run.id
 
     async def test_transitions_to_done(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import complete_awaiting_approval_by_issue
         from sova.db.models import TaskRun
         from sova.db.session import get_session
+        from sova.runs.approval import complete_awaiting_approval_by_issue
 
         run_id = await self._create_awaiting_run("42")
 
@@ -2630,9 +2648,9 @@ class TestCompleteAwaitingApprovalByIssue:
             assert run.ended_at is not None
 
     async def test_transitions_to_rejected(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import complete_awaiting_approval_by_issue
         from sova.db.models import TaskRun
         from sova.db.session import get_session
+        from sova.runs.approval import complete_awaiting_approval_by_issue
 
         run_id = await self._create_awaiting_run("42")
 
@@ -2645,16 +2663,16 @@ class TestCompleteAwaitingApprovalByIssue:
             assert run.ended_at is not None
 
     async def test_returns_none_when_no_matching_run(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import complete_awaiting_approval_by_issue
+        from sova.runs.approval import complete_awaiting_approval_by_issue
 
         result = await complete_awaiting_approval_by_issue("999", "done")
 
         assert result is None
 
     async def test_strips_hash_prefix(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import complete_awaiting_approval_by_issue
         from sova.db.models import TaskRun
         from sova.db.session import get_session
+        from sova.runs.approval import complete_awaiting_approval_by_issue
 
         run_id = await self._create_awaiting_run("42")
 
@@ -2666,9 +2684,9 @@ class TestCompleteAwaitingApprovalByIssue:
             assert run.status == "done"
 
     async def test_picks_most_recent_run(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import complete_awaiting_approval_by_issue
         from sova.db.models import TaskRun
         from sova.db.session import get_session
+        from sova.runs.approval import complete_awaiting_approval_by_issue
 
         old_id = await self._create_awaiting_run("42")
         new_id = await self._create_awaiting_run("42")
@@ -2684,9 +2702,9 @@ class TestCompleteAwaitingApprovalByIssue:
             assert old_run.status == "awaiting_approval"
 
     async def test_ignores_non_awaiting_runs(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import complete_awaiting_approval_by_issue
         from sova.db.models import TaskRun
         from sova.db.session import get_session
+        from sova.runs.approval import complete_awaiting_approval_by_issue
 
         async with await get_session() as session, session.begin():
             run = TaskRun(issue_number="42", role="researcher", status="done", current_step="spec")
@@ -2696,9 +2714,9 @@ class TestCompleteAwaitingApprovalByIssue:
         assert result is None
 
     async def test_ignores_non_researcher_awaiting_runs(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import complete_awaiting_approval_by_issue
         from sova.db.models import TaskRun
         from sova.db.session import get_session
+        from sova.runs.approval import complete_awaiting_approval_by_issue
 
         researcher_id = await self._create_awaiting_run("42", role="researcher")
         developer_id = await self._create_awaiting_run("42", role="developer")
@@ -2716,9 +2734,9 @@ class TestCompleteAwaitingApprovalByIssue:
     async def test_picks_highest_id_on_equal_started_at(self) -> None:
         from datetime import datetime, timezone
 
-        from sova.dashboard.services.agent_lifecycle import complete_awaiting_approval_by_issue
         from sova.db.models import TaskRun
         from sova.db.session import get_session
+        from sova.runs.approval import complete_awaiting_approval_by_issue
 
         fixed_ts = datetime(2026, 1, 1, tzinfo=timezone.utc)
         async with await get_session() as session, session.begin():
@@ -2749,9 +2767,9 @@ class TestCompleteAwaitingApprovalByIssue:
             assert (await session.get(TaskRun, old_id)).status == "awaiting_approval"
 
     async def test_nonfatal_on_db_error(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import complete_awaiting_approval_by_issue
+        from sova.runs.approval import complete_awaiting_approval_by_issue
 
-        with patch("sova.dashboard.services.agent_approval.get_session", side_effect=RuntimeError("DB down")):
+        with patch("sova.runs.approval.get_session", side_effect=RuntimeError("DB down")):
             result = await complete_awaiting_approval_by_issue("42", "done")
 
         assert result is None
@@ -2777,9 +2795,11 @@ class TestSpecRouterTaskRunTransition:
 
     async def test_approve_transitions_taskrun_to_done(self) -> None:
         from sova.dashboard.routers.spec import approve_spec
-        from sova.dashboard.services import control_service, handoff_service, spec_service
+        from sova.dashboard.services import spec_service
         from sova.db.models import TaskRun
         from sova.db.session import get_session
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         run_id = await self._create_awaiting_run("42")
 
@@ -2787,8 +2807,8 @@ class TestSpecRouterTaskRunTransition:
             patch.object(spec_service, "approve_spec", return_value={"status": "approved"}),
             patch.object(spec_service, "write_answers"),
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock, return_value=True),
-            patch.object(control_service, "start_agent", new_callable=AsyncMock, return_value={"pid": 123}),
-            patch.object(handoff_service, "clear_handoff"),
+            patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock, return_value={"pid": 123}),
+            patch.object(handoff_store, "clear_handoff"),
         ):
             await approve_spec("42")
 
@@ -2798,15 +2818,16 @@ class TestSpecRouterTaskRunTransition:
 
     async def test_reject_transitions_taskrun_to_rejected(self) -> None:
         from sova.dashboard.routers.spec import reject_spec
-        from sova.dashboard.services import handoff_service, spec_service
+        from sova.dashboard.services import spec_service
         from sova.db.models import TaskRun
         from sova.db.session import get_session
+        from sova.runs import handoff_store
 
         run_id = await self._create_awaiting_run("42")
 
         with (
             patch.object(spec_service, "reject_spec", return_value={"status": "rejected", "issue_number": "42"}),
-            patch.object(handoff_service, "clear_handoff"),
+            patch.object(handoff_store, "clear_handoff"),
         ):
             await reject_spec("42")
 
@@ -2816,16 +2837,17 @@ class TestSpecRouterTaskRunTransition:
 
     async def test_skip_transitions_taskrun_to_done(self) -> None:
         from sova.dashboard.routers.spec import skip_spec
-        from sova.dashboard.services import control_service, handoff_service
         from sova.db.models import TaskRun
         from sova.db.session import get_session
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         run_id = await self._create_awaiting_run("42")
 
         with (
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock, return_value=True),
-            patch.object(control_service, "start_agent", new_callable=AsyncMock, return_value={"pid": 456}),
-            patch.object(handoff_service, "clear_handoff"),
+            patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock, return_value={"pid": 456}),
+            patch.object(handoff_store, "clear_handoff"),
         ):
             await skip_spec("42")
 
@@ -2835,17 +2857,18 @@ class TestSpecRouterTaskRunTransition:
 
     async def test_revise_transitions_taskrun_to_rejected(self) -> None:
         from sova.dashboard.routers.spec import revise_spec
-        from sova.dashboard.services import control_service, handoff_service
         from sova.db.models import TaskRun
         from sova.db.session import get_session
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         run_id = await self._create_awaiting_run("42")
 
         with (
             patch("sova.dashboard.routers.spec._issue_state", new=AsyncMock(return_value=TaskState.RESEARCHED)),
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock),
-            patch.object(control_service, "start_agent", new_callable=AsyncMock, return_value={"pid": 789}),
-            patch.object(handoff_service, "clear_handoff"),
+            patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock, return_value={"pid": 789}),
+            patch.object(handoff_store, "clear_handoff"),
         ):
             await revise_spec("42")
 
@@ -2856,14 +2879,16 @@ class TestSpecRouterTaskRunTransition:
     async def test_approve_succeeds_without_awaiting_run(self) -> None:
         """Approve works even if no awaiting_approval TaskRun exists (non-fatal)."""
         from sova.dashboard.routers.spec import approve_spec
-        from sova.dashboard.services import control_service, handoff_service, spec_service
+        from sova.dashboard.services import spec_service
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         with (
             patch.object(spec_service, "approve_spec", return_value={"status": "approved"}),
             patch.object(spec_service, "write_answers"),
             patch("sova.dashboard.routers.spec._transition_issue", new_callable=AsyncMock, return_value=True),
-            patch.object(control_service, "start_agent", new_callable=AsyncMock, return_value={"pid": 123}),
-            patch.object(handoff_service, "clear_handoff"),
+            patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock, return_value={"pid": 123}),
+            patch.object(handoff_store, "clear_handoff"),
         ):
             result = await approve_spec("42")
 
@@ -2903,16 +2928,18 @@ class TestReviseReturnsIssueToTriaged:
         from contextlib import ExitStack
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services import control_service, handoff_service
+        from sova.runs import approval as agent_approval
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         stack = ExitStack()
         stack.enter_context(patch("sova.dashboard.routers.spec.load_config", return_value=MagicMock()))
         stack.enter_context(patch("sova.adapters.create_adapter", return_value=tracker))
         self.complete = AsyncMock(return_value=None)
-        stack.enter_context(patch.object(control_service, "complete_awaiting_approval_by_issue", new=self.complete))
-        stack.enter_context(patch.object(control_service, "start_agent", new=start))
-        stack.enter_context(patch.object(control_service, "issue_conflict", new=AsyncMock(return_value=conflict)))
-        clear = stack.enter_context(patch.object(handoff_service, "clear_handoff"))
+        stack.enter_context(patch.object(agent_approval, "complete_awaiting_approval_by_issue", new=self.complete))
+        stack.enter_context(patch.object(agent_lifecycle, "start_agent", new=start))
+        stack.enter_context(patch.object(agent_lifecycle, "issue_conflict", new=AsyncMock(return_value=conflict)))
+        clear = stack.enter_context(patch.object(handoff_store, "clear_handoff"))
         return stack, clear
 
     async def test_moves_a_researched_issue_to_triaged_before_starting_the_researcher(self) -> None:

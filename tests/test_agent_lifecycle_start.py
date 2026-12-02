@@ -14,10 +14,12 @@ import pytest
 from httpx import AsyncClient
 from structlog.testing import capture_logs
 
-from sova.dashboard.services.agent_lifecycle import ProjectAgents, cancel_background_tasks, start_command
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.git.artifact_exclusions import STASH_EXCLUDED_PATHS, exclude_pathspecs, unstage_command
+from sova.runs.lifecycle import start_command
+from sova.runs.pool import ProjectAgents
+from sova.runs.resource import cancel_background_tasks
 from sova.utils import agent_leases
 from sova.utils.env import PYTEST_WORKERS_ENV_KEY
 from tests.process_fakes import FakeAgentRuntime, FakeGh, add_issue_worktree
@@ -40,7 +42,7 @@ def researched_launch_issue(monkeypatch: pytest.MonkeyPatch) -> None:
     from unittest.mock import AsyncMock
 
     from sova.adapters.base import Task, TaskState
-    from sova.dashboard.services import agent_lifecycle
+    from sova.runs import lifecycle as agent_lifecycle
 
     monkeypatch.setattr(
         agent_lifecycle,
@@ -56,8 +58,9 @@ class TestDuplicateAgentPrevention:
         """Starting an agent for an issue that already has one running should fail."""
         from unittest.mock import MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import AgentState, ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import AgentState, ProjectAgents
 
         pa = ProjectAgents()
         existing = AgentState(
@@ -79,8 +82,9 @@ class TestDuplicateAgentPrevention:
         """Starting an agent for a different issue should succeed (mocked spawn)."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import AgentState, ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import AgentState, ProjectAgents
 
         pa = ProjectAgents()
         existing = AgentState(
@@ -109,7 +113,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("74")
 
@@ -120,8 +124,9 @@ class TestDuplicateAgentPrevention:
         """pr_number should be forwarded to _create_task_run for immediate persistence."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -154,7 +159,7 @@ class TestDuplicateAgentPrevention:
             ),
             patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("93", role="custom", pr_number=122)
 
@@ -167,8 +172,9 @@ class TestDuplicateAgentPrevention:
         """Reviewer agents must not trigger _transition_to_in_progress (would overwrite in_review)."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -197,7 +203,7 @@ class TestDuplicateAgentPrevention:
             ),
             patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock) as mock_transition,
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("75", role="reviewer", pr_number=78)
 
@@ -208,8 +214,9 @@ class TestDuplicateAgentPrevention:
         """Developer spawned with pr_number (address-review) must not transition to in_progress."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -238,7 +245,7 @@ class TestDuplicateAgentPrevention:
             ),
             patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock) as mock_transition,
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("80", role="developer", pr_number=88)
 
@@ -250,8 +257,9 @@ class TestDuplicateAgentPrevention:
         """Developer role uses spawn_direct with --run-id in cmd_parts."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -276,7 +284,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("99", role=role)
 
@@ -292,8 +300,9 @@ class TestDuplicateAgentPrevention:
         """The custom role goes through runtime.spawn(), never spawn_direct()."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -320,7 +329,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("99", role="custom")
 
@@ -334,8 +343,9 @@ class TestDuplicateAgentPrevention:
         pipeline roles are: as a plain trusted subprocess, never through an AgentRuntime."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -362,7 +372,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("99", role="reviewer")
 
@@ -377,8 +387,9 @@ class TestDuplicateAgentPrevention:
         when that sub-call is actually enabled via review.repo_context_agent."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
 
@@ -405,7 +416,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_resolve_repo_context_agent_enabled", return_value=True),
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("99", role="reviewer")
 
@@ -420,8 +431,9 @@ class TestDuplicateAgentPrevention:
         all, even though the key is present in the server's own environment."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
 
@@ -448,7 +460,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_resolve_repo_context_agent_enabled", return_value=False),
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("99", role="reviewer")
 
@@ -462,8 +474,9 @@ class TestDuplicateAgentPrevention:
         it is read solely by ReviewerRole._gather_repo_context()."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
 
@@ -490,7 +503,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_resolve_repo_context_agent_enabled", return_value=True),
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("99", role="developer")
 
@@ -503,8 +516,9 @@ class TestDuplicateAgentPrevention:
         (for the developer/pipeline roles) must not block the reviewer from spawning."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -531,7 +545,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("99", role="reviewer")
 
@@ -548,8 +562,9 @@ class TestDuplicateAgentPrevention:
         choice was discarded."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -574,7 +589,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
             patch.object(agent_lifecycle.log, "warning") as mock_warning,
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("99", role="reviewer", model="opus")
 
@@ -586,8 +601,9 @@ class TestDuplicateAgentPrevention:
         """The happy path (no override) must not carry a stale or empty warnings key."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -611,7 +627,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("99", role="reviewer")
 
@@ -622,8 +638,9 @@ class TestDuplicateAgentPrevention:
         """A non-pipeline spawn stores the runtime's per-process parser on AgentState."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -653,7 +670,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("99", role="custom")
 
@@ -671,8 +688,9 @@ class TestDuplicateAgentPrevention:
         """
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -701,7 +719,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_finalize_orphaned_run", new_callable=AsyncMock) as mock_orphan,
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("99", role="custom")
 
@@ -718,8 +736,9 @@ class TestDuplicateAgentPrevention:
         """
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -750,7 +769,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_finalize_orphaned_run", new_callable=AsyncMock) as mock_orphan,
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("99", role="custom")
 
@@ -763,8 +782,9 @@ class TestDuplicateAgentPrevention:
         """Pipeline roles bypass the runtime entirely (spawn_direct), so there is no parser to attach."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -789,7 +809,7 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("99", role="developer")
 
@@ -800,8 +820,9 @@ class TestDuplicateAgentPrevention:
         """If process spawn fails, the pre-created TaskRun should be marked failed."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -826,8 +847,9 @@ class TestDuplicateAgentPrevention:
         """When issue is empty but pr_number is set, derive issue from PR body."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -850,21 +872,21 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_link_run_to_lifecycle", new_callable=AsyncMock),
             patch(
-                "sova.dashboard.services.agent_lifecycle._resolve_issue_from_pr",
+                "sova.runs.lifecycle._resolve_issue_from_pr",
                 new_callable=AsyncMock,
                 return_value="55",
             ) as mock_resolve,
             patch(
-                "sova.dashboard.services.agent_lifecycle._resolve_branch_name",
+                "sova.runs.lifecycle._resolve_branch_name",
                 new_callable=AsyncMock,
                 return_value="fix/issue-55",
             ),
             patch(
-                "sova.dashboard.services.agent_lifecycle._resolve_issue_worktree",
+                "sova.runs.lifecycle._resolve_issue_worktree",
                 new_callable=AsyncMock,
                 return_value=pa.project_dir / ".claude" / "worktrees" / "55",
             ),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("", role="developer", pr_number=332)
 
@@ -877,8 +899,9 @@ class TestDuplicateAgentPrevention:
         """When issue is already provided, do not call _resolve_issue_from_pr."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -903,21 +926,21 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
             patch(
-                "sova.dashboard.services.agent_lifecycle._resolve_issue_from_pr",
+                "sova.runs.lifecycle._resolve_issue_from_pr",
                 new_callable=AsyncMock,
                 return_value="99",
             ) as mock_resolve,
             patch(
-                "sova.dashboard.services.agent_lifecycle._resolve_branch_name",
+                "sova.runs.lifecycle._resolve_branch_name",
                 new_callable=AsyncMock,
                 return_value="fix/issue-42",
             ),
             patch(
-                "sova.dashboard.services.agent_lifecycle._resolve_issue_worktree",
+                "sova.runs.lifecycle._resolve_issue_worktree",
                 new_callable=AsyncMock,
                 return_value=worktree_path,
             ),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("42", role="developer", pr_number=332)
 
@@ -928,8 +951,9 @@ class TestDuplicateAgentPrevention:
         """start_agent with pr_number should resolve worktree via branch lookup."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -956,21 +980,21 @@ class TestDuplicateAgentPrevention:
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_link_run_to_lifecycle", new_callable=AsyncMock),
             patch(
-                "sova.dashboard.services.agent_lifecycle._resolve_issue_from_pr",
+                "sova.runs.lifecycle._resolve_issue_from_pr",
                 new_callable=AsyncMock,
                 return_value="55",
             ),
             patch(
-                "sova.dashboard.services.agent_lifecycle._resolve_branch_name",
+                "sova.runs.lifecycle._resolve_branch_name",
                 new_callable=AsyncMock,
                 return_value="fix/issue-55",
             ) as mock_branch,
             patch(
-                "sova.dashboard.services.agent_lifecycle._resolve_issue_worktree",
+                "sova.runs.lifecycle._resolve_issue_worktree",
                 new_callable=AsyncMock,
                 return_value=worktree_path,
             ) as mock_wt,
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await start_agent("", role="developer", pr_number=332)
 
@@ -987,8 +1011,9 @@ class TestDuplicateAgentPrevention:
         failing at AssessStep with 'Open PR already exists'."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         # Seed a terminal developer run with a known pr_number in the test DB
         async with await get_session() as session:
@@ -1040,10 +1065,10 @@ class TestDuplicateAgentPrevention:
             ),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_link_run_to_lifecycle", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_check_issue_budget", new_callable=AsyncMock, return_value=None),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
-            patch("sova.dashboard.services.agent_lifecycle.get_session", side_effect=_ignore_project_dir),
-            patch("sova.dashboard.services.agent_validation.get_session", side_effect=_ignore_project_dir),
+            patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value=None),
+            patch("sova.runs.lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.get_session", side_effect=_ignore_project_dir),
+            patch("sova.runs.validation.get_session", side_effect=_ignore_project_dir),
         ):
             result = await start_agent("344", role="developer")  # no pr_number passed
 
@@ -1057,8 +1082,9 @@ class TestDuplicateAgentPrevention:
         Other roles are not affected."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         # Seed a terminal developer run with a pr_number
         async with await get_session() as session:
@@ -1102,10 +1128,10 @@ class TestDuplicateAgentPrevention:
             ),
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_link_run_to_lifecycle", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_check_issue_budget", new_callable=AsyncMock, return_value=None),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
-            patch("sova.dashboard.services.agent_lifecycle.get_session", side_effect=_ignore_project_dir),
-            patch("sova.dashboard.services.agent_validation.get_session", side_effect=_ignore_project_dir),
+            patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value=None),
+            patch("sova.runs.lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.get_session", side_effect=_ignore_project_dir),
+            patch("sova.runs.validation.get_session", side_effect=_ignore_project_dir),
         ):
             result = await start_agent("344", role="reviewer")  # reviewer role
 
@@ -1118,9 +1144,9 @@ class TestDuplicateAgentPrevention:
         """_recover_last_pr_number must return None (not raise) when the DB query fails."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import _recover_last_pr_number
+        from sova.runs.lifecycle import _recover_last_pr_number
 
-        with patch("sova.dashboard.services.agent_lifecycle.get_session", side_effect=RuntimeError("db boom")):
+        with patch("sova.runs.lifecycle.get_session", side_effect=RuntimeError("db boom")):
             result = await _recover_last_pr_number("42", tmp_path / "proj")
 
         assert result is None
@@ -1134,7 +1160,7 @@ class TestDuplicateAgentPrevention:
         """
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import _recover_last_pr_number
+        from sova.runs.lifecycle import _recover_last_pr_number
 
         async with await get_session() as session:
             async with session.begin():
@@ -1153,7 +1179,7 @@ class TestDuplicateAgentPrevention:
         async def _ignore_project_dir(**_kw):
             return await original()
 
-        with patch("sova.dashboard.services.agent_lifecycle.get_session", side_effect=_ignore_project_dir):
+        with patch("sova.runs.lifecycle.get_session", side_effect=_ignore_project_dir):
             result = await _recover_last_pr_number("345", tmp_path / "proj")
 
         assert result == 373
@@ -1162,8 +1188,9 @@ class TestDuplicateAgentPrevention:
         """start_command() should reject if the same issue already has an active agent."""
         from unittest.mock import MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import AgentState, ProjectAgents, start_command
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_command
+        from sova.runs.pool import AgentState, ProjectAgents
 
         pa = ProjectAgents()
         existing = AgentState(
@@ -1184,9 +1211,10 @@ class TestDuplicateAgentPrevention:
         """_check_issue_conflict should detect DB TaskRuns with alive PIDs."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import ProjectAgents, _check_issue_conflict
         from sova.db.models import TaskRun
         from sova.db.session import get_session as real_get_session
+        from sova.runs.pool import ProjectAgents
+        from sova.runs.validation import _check_issue_conflict
 
         pa = ProjectAgents()
 
@@ -1207,9 +1235,9 @@ class TestDuplicateAgentPrevention:
             return await original()
 
         with (
-            patch("sova.dashboard.services.agent_validation.get_session", side_effect=_ignore_project_dir),
+            patch("sova.runs.validation.get_session", side_effect=_ignore_project_dir),
             patch(
-                "sova.dashboard.services.agent_recovery._is_process_alive",
+                "sova.runs.recovery._is_process_alive",
                 return_value=True,
             ),
         ):
@@ -1223,11 +1251,12 @@ class TestDuplicateAgentPrevention:
         """_check_issue_conflict should return None (no conflict) if DB query fails."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import ProjectAgents, _check_issue_conflict
+        from sova.runs.pool import ProjectAgents
+        from sova.runs.validation import _check_issue_conflict
 
         pa = ProjectAgents()
 
-        with patch("sova.dashboard.services.agent_validation.get_session", side_effect=RuntimeError("DB down")):
+        with patch("sova.runs.validation.get_session", side_effect=RuntimeError("DB down")):
             result = await _check_issue_conflict("16", pa)
 
         assert result is None
@@ -1236,9 +1265,10 @@ class TestDuplicateAgentPrevention:
         """_check_issue_conflict should mark dead-PID DB runs as interrupted."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import ProjectAgents, _check_issue_conflict
         from sova.db.models import TaskRun
         from sova.db.session import get_session as real_get_session
+        from sova.runs.pool import ProjectAgents
+        from sova.runs.validation import _check_issue_conflict
 
         pa = ProjectAgents()
 
@@ -1254,7 +1284,7 @@ class TestDuplicateAgentPrevention:
         async def _ignore_project_dir(**_kw):
             return await original()
 
-        with patch("sova.dashboard.services.agent_validation.get_session", side_effect=_ignore_project_dir):
+        with patch("sova.runs.validation.get_session", side_effect=_ignore_project_dir):
             result = await _check_issue_conflict("84", pa)
 
         assert result is None
@@ -1269,9 +1299,10 @@ class TestDuplicateAgentPrevention:
         """_check_issue_conflict with force=True should skip live external agents."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import ProjectAgents, _check_issue_conflict
         from sova.db.models import TaskRun
         from sova.db.session import get_session as real_get_session
+        from sova.runs.pool import ProjectAgents
+        from sova.runs.validation import _check_issue_conflict
 
         pa = ProjectAgents()
 
@@ -1286,8 +1317,8 @@ class TestDuplicateAgentPrevention:
             return await original()
 
         with (
-            patch("sova.dashboard.services.agent_validation.get_session", side_effect=_ignore_project_dir),
-            patch("sova.dashboard.services.agent_recovery._is_process_alive", return_value=True),
+            patch("sova.runs.validation.get_session", side_effect=_ignore_project_dir),
+            patch("sova.runs.recovery._is_process_alive", return_value=True),
         ):
             result_no_force = await _check_issue_conflict("85", pa)
             assert result_no_force is not None
@@ -1325,8 +1356,8 @@ class TestTriageLaunchCredentials:
         from unittest.mock import AsyncMock, patch
 
         from sova.adapters.base import Task
-        from sova.dashboard.services import agent_lifecycle
         from sova.ipc.codex_runtime import CodexRuntime
+        from sova.runs import lifecycle as agent_lifecycle
         from tests.process_fakes import FakeAgentProcess
 
         seed_config(
@@ -1341,7 +1372,7 @@ class TestTriageLaunchCredentials:
         monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / '.claude' / 'sova.db'}")
         resume_run_id = None
         if saved_issue is not None:
-            from sova.dashboard.services.agent_db import _create_task_run
+            from sova.runs.db import _create_task_run
 
             resume_run_id = await _create_task_run(
                 saved_issue,
@@ -1397,7 +1428,8 @@ class TestTriageLaunchCredentials:
 
         from sqlalchemy.exc import OperationalError
 
-        from sova.dashboard.services import agent_db, agent_lifecycle
+        from sova.runs import db as agent_db
+        from sova.runs import lifecycle as agent_lifecycle
 
         pa = ProjectAgents(project_dir=tmp_path)
         with (
@@ -1425,9 +1457,9 @@ class TestTriageLaunchCredentials:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, Mock, patch
 
-        from sova.dashboard.services import agent_lifecycle
         from sova.dashboard.services.work_service import get_work_detail, get_work_history
         from sova.llm import keyring_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         seed_config(
             tmp_path,
@@ -1478,7 +1510,7 @@ class TestTriageLaunchCredentials:
     ) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         seed_config(
             tmp_path,
@@ -1512,7 +1544,7 @@ class TestTriageLaunchCredentials:
     async def test_roleless_launch_fails_before_spawn_when_tracker_read_fails(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         pa = ProjectAgents(project_dir=tmp_path)
         with (
@@ -1656,12 +1688,12 @@ class TestStartCommandWorktreeResolution:
     async def test_resolve_issue_worktree_returns_existing_worktree(self, tmp_path: Path, issue: str) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         worktree = tmp_path / ".claude" / "worktrees" / "42"
         worktree.mkdir(parents=True)
         with patch(
-            "sova.dashboard.services.agent_context.ensure_worktree_usable",
+            "sova.runs.context.ensure_worktree_usable",
             new_callable=AsyncMock,
             return_value=worktree,
         ):
@@ -1675,7 +1707,7 @@ class TestStartCommandWorktreeResolution:
         ],
     )
     async def test_resolve_issue_worktree_falls_back_to_project_dir(self, tmp_path: Path, issue: str) -> None:
-        from sova.dashboard.services.agent_lifecycle import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         assert await _resolve_issue_worktree(issue, tmp_path) == tmp_path
 
@@ -1683,7 +1715,7 @@ class TestStartCommandWorktreeResolution:
         """A reused issue-based worktree missing .claude artifacts gets them repopulated in place."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         (tmp_path / ".claude" / "commands").mkdir(parents=True)
         (tmp_path / ".claude" / "commands" / "dev.md").write_text("cmd")
@@ -1704,7 +1736,7 @@ class TestStartCommandWorktreeResolution:
         from dataclasses import dataclass
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         @dataclass
         class FakeWorktreeInfo:
@@ -1736,7 +1768,7 @@ class TestStartCommandWorktreeResolution:
         """An unusable issue-based worktree with no known branch falls back to project_dir."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         worktree = tmp_path / ".claude" / "worktrees" / "42"
         worktree.mkdir(parents=True)
@@ -1752,18 +1784,18 @@ class TestStartCommandWorktreeResolution:
         """_resolve_issue_worktree falls back to branch-based lookup."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         wt_path = tmp_path / "worktrees" / "feat-branch"
         wt_path.mkdir(parents=True)
         with (
             patch(
-                "sova.dashboard.services.agent_context.find_worktree_by_branch",
+                "sova.runs.context.find_worktree_by_branch",
                 new_callable=AsyncMock,
                 return_value=wt_path,
             ),
             patch(
-                "sova.dashboard.services.agent_context.ensure_worktree_usable",
+                "sova.runs.context.ensure_worktree_usable",
                 new_callable=AsyncMock,
                 return_value=wt_path,
             ),
@@ -1784,18 +1816,18 @@ class TestStartCommandWorktreeResolution:
         """
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         stale_wt_path = tmp_path / "elsewhere" / "feat-branch"
 
         with (
             patch(
-                "sova.dashboard.services.agent_context.find_worktree_by_branch",
+                "sova.runs.context.find_worktree_by_branch",
                 new_callable=AsyncMock,
                 return_value=stale_wt_path,
             ),
             patch(
-                "sova.dashboard.services.agent_context.ensure_worktree_usable",
+                "sova.runs.context.ensure_worktree_usable",
                 new_callable=AsyncMock,
                 return_value=None,
             ),
@@ -1803,7 +1835,7 @@ class TestStartCommandWorktreeResolution:
                 "sova.git.worktree.create_worktree",
                 new_callable=AsyncMock,
             ) as mock_create,
-            patch("sova.dashboard.services.agent_context.run_shell", new_callable=AsyncMock) as mock_run_shell,
+            patch("sova.runs.context.run_shell", new_callable=AsyncMock) as mock_run_shell,
         ):
             result = await _resolve_issue_worktree("42", tmp_path, branch_name="feat/issue-42")
 
@@ -1817,10 +1849,10 @@ class TestStartCommandWorktreeResolution:
         """_resolve_issue_worktree skips branch worktree if it equals project_dir."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         with patch(
-            "sova.dashboard.services.agent_context.find_worktree_by_branch",
+            "sova.runs.context.find_worktree_by_branch",
             new_callable=AsyncMock,
             return_value=tmp_path,
         ):
@@ -1831,10 +1863,10 @@ class TestStartCommandWorktreeResolution:
         """_resolve_issue_worktree handles branch lookup errors gracefully."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         with patch(
-            "sova.dashboard.services.agent_context.find_worktree_by_branch",
+            "sova.runs.context.find_worktree_by_branch",
             new_callable=AsyncMock,
             side_effect=RuntimeError("git error"),
         ):
@@ -1846,7 +1878,7 @@ class TestStartCommandWorktreeResolution:
         from dataclasses import dataclass
         from unittest.mock import AsyncMock, call, patch
 
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         @dataclass
         class FakeWorktreeInfo:
@@ -1885,17 +1917,17 @@ class TestStartCommandWorktreeResolution:
 
         with (
             patch(
-                "sova.dashboard.services.agent_context.runtime_stash_pathspecs",
+                "sova.runs.context.runtime_stash_pathspecs",
                 new_callable=AsyncMock,
                 return_value=exclude_pathspecs(STASH_EXCLUDED_PATHS),
             ) as stash_pathspecs,
             patch(
-                "sova.dashboard.services.agent_context.find_worktree_by_branch",
+                "sova.runs.context.find_worktree_by_branch",
                 new_callable=AsyncMock,
                 return_value=tmp_path,
             ),
             patch(
-                "sova.dashboard.services.agent_context.run_shell",
+                "sova.runs.context.run_shell",
                 mock_shell,
             ),
             patch(
@@ -1938,7 +1970,7 @@ class TestStartCommandWorktreeResolution:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         wt_path = tmp_path / ".claude" / "worktrees" / "pr-99"
         mock_shell = AsyncMock(
@@ -1952,16 +1984,16 @@ class TestStartCommandWorktreeResolution:
         )
         with (
             patch(
-                "sova.dashboard.services.agent_context.runtime_stash_pathspecs",
+                "sova.runs.context.runtime_stash_pathspecs",
                 new_callable=AsyncMock,
                 return_value=exclude_pathspecs(STASH_EXCLUDED_PATHS),
             ),
             patch(
-                "sova.dashboard.services.agent_context.find_worktree_by_branch",
+                "sova.runs.context.find_worktree_by_branch",
                 new_callable=AsyncMock,
                 return_value=tmp_path,
             ),
-            patch("sova.dashboard.services.agent_context.run_shell", mock_shell),
+            patch("sova.runs.context.run_shell", mock_shell),
             patch(
                 "sova.git.worktree.create_worktree",
                 new_callable=AsyncMock,
@@ -1977,7 +2009,7 @@ class TestStartCommandWorktreeResolution:
         """When git checkout fails, stash is popped and project_dir returned without attempting create_worktree."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         mock_shell = AsyncMock()
         dirty_result = AsyncMock()
@@ -2016,16 +2048,16 @@ class TestStartCommandWorktreeResolution:
         mock_create = AsyncMock()
         with (
             patch(
-                "sova.dashboard.services.agent_context.runtime_stash_pathspecs",
+                "sova.runs.context.runtime_stash_pathspecs",
                 new_callable=AsyncMock,
                 return_value=exclude_pathspecs(STASH_EXCLUDED_PATHS),
             ),
             patch(
-                "sova.dashboard.services.agent_context.find_worktree_by_branch",
+                "sova.runs.context.find_worktree_by_branch",
                 new_callable=AsyncMock,
                 return_value=tmp_path,
             ),
-            patch("sova.dashboard.services.agent_context.run_shell", mock_shell),
+            patch("sova.runs.context.run_shell", mock_shell),
             patch("sova.git.worktree.create_worktree", mock_create),
         ):
             result = await _resolve_issue_worktree("", tmp_path, branch_name="fix/stuff", pr_number=99)
@@ -2039,7 +2071,7 @@ class TestStartCommandWorktreeResolution:
         from dataclasses import dataclass
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         @dataclass
         class FakeWorktreeInfo:
@@ -2063,11 +2095,11 @@ class TestStartCommandWorktreeResolution:
 
         with (
             patch(
-                "sova.dashboard.services.agent_context.find_worktree_by_branch",
+                "sova.runs.context.find_worktree_by_branch",
                 new_callable=AsyncMock,
                 return_value=tmp_path,
             ),
-            patch("sova.dashboard.services.agent_context.run_shell", mock_shell),
+            patch("sova.runs.context.run_shell", mock_shell),
             patch("sova.git.worktree.create_worktree", new_callable=AsyncMock, return_value=fake_info),
         ):
             result = await _resolve_issue_worktree("", tmp_path, branch_name="fix/clean", pr_number=50)
@@ -2136,7 +2168,7 @@ class TestStartCommandValidatesItsInput:
         ],
     )
     def test_args_are_allowlisted_scalars(self, args: dict | None, accepted: bool) -> None:
-        from sova.dashboard.services.agent_context import command_args_error
+        from sova.runs.context import command_args_error
 
         assert (command_args_error(args) is None) is accepted
 
@@ -2164,7 +2196,7 @@ class TestStartCommandValidatesItsInput:
         ],
     )
     def test_every_callers_real_args_are_accepted(self, args: dict | None) -> None:
-        from sova.dashboard.services.agent_context import command_args_error
+        from sova.runs.context import command_args_error
 
         assert command_args_error(args) is None
 
@@ -2176,7 +2208,7 @@ class TestStartCommandValidatesItsInput:
 
 class TestBuildActionCommand:
     def test_uses_issue_key_over_pr(self) -> None:
-        from sova.dashboard.services.handoff_service import build_action_command
+        from sova.runs.handoff_store import build_action_command
 
         result = build_action_command(
             {
@@ -2189,7 +2221,7 @@ class TestBuildActionCommand:
         assert result["role"] == "developer"
 
     def test_falls_back_to_ticket_key(self) -> None:
-        from sova.dashboard.services.handoff_service import build_action_command
+        from sova.runs.handoff_store import build_action_command
 
         result = build_action_command(
             {
@@ -2200,7 +2232,7 @@ class TestBuildActionCommand:
         assert result["issue"] == "42"
 
     def test_falls_back_to_pr_as_issue(self) -> None:
-        from sova.dashboard.services.handoff_service import build_action_command
+        from sova.runs.handoff_store import build_action_command
 
         result = build_action_command(
             {
@@ -2212,7 +2244,7 @@ class TestBuildActionCommand:
 
     def test_keeps_explicitly_empty_issue(self) -> None:
         """An issue-less reviewer handoff must not turn its PR number into an issue number."""
-        from sova.dashboard.services.handoff_service import build_action_command
+        from sova.runs.handoff_store import build_action_command
 
         result = build_action_command(
             {
@@ -2229,7 +2261,7 @@ class TestBuildActionCommand:
     )
     def test_claude_command_is_reduced_to_its_name(self, raw: str | None, name: str) -> None:
         """A handoff action stores the slash form; start_command() takes only a catalog name."""
-        from sova.dashboard.services.handoff_service import build_action_command
+        from sova.runs.handoff_store import build_action_command
 
         result = build_action_command({"mode": "claude-command", "command": raw, "args": {"pr": 99}})
         assert result == {"type": "claude-command", "command": name, "args": {"pr": 99}}
@@ -2244,21 +2276,21 @@ class TestStartAgentMemoryGate:
     async def test_start_agent_blocked_by_memory(self) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import start_agent
+        from sova.runs.lifecycle import start_agent
 
         block_error = {"error": "Insufficient memory: 0.5 GB available"}
 
         with (
             patch(
-                "sova.dashboard.services.agent_lifecycle.check_memory_pressure",
+                "sova.runs.lifecycle.check_memory_pressure",
                 return_value=(block_error, None),
             ),
             patch(
-                "sova.dashboard.services.agent_lifecycle._check_issue_conflict",
+                "sova.runs.lifecycle._check_issue_conflict",
                 new_callable=AsyncMock,
                 return_value=None,
             ),
-            patch("sova.dashboard.services.agent_lifecycle._evict_completed_for_issue", new_callable=MagicMock),
+            patch("sova.runs.lifecycle._evict_completed_for_issue", new_callable=MagicMock),
         ):
             result = await start_agent("42", role="developer")
 
@@ -2268,34 +2300,34 @@ class TestStartAgentMemoryGate:
         """When force=True, memory pressure check is skipped."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import start_agent
+        from sova.runs.lifecycle import start_agent
 
         mock_check = MagicMock(return_value=({"error": "blocked"}, None))
 
         with (
             patch(
-                "sova.dashboard.services.agent_validation.check_memory_pressure",
+                "sova.runs.validation.check_memory_pressure",
                 mock_check,
             ),
             patch(
-                "sova.dashboard.services.agent_lifecycle._check_issue_conflict",
+                "sova.runs.lifecycle._check_issue_conflict",
                 new_callable=AsyncMock,
                 return_value=None,
             ),
-            patch("sova.dashboard.services.agent_lifecycle._evict_completed_for_issue", new_callable=MagicMock),
+            patch("sova.runs.lifecycle._evict_completed_for_issue", new_callable=MagicMock),
             patch(
-                "sova.dashboard.services.agent_lifecycle._resolve_branch_name",
+                "sova.runs.lifecycle._resolve_branch_name",
                 new_callable=AsyncMock,
                 return_value=None,
             ),
             patch(
-                "sova.dashboard.services.agent_lifecycle._resolve_issue_worktree",
+                "sova.runs.lifecycle._resolve_issue_worktree",
                 new_callable=AsyncMock,
                 return_value=tmp_path,
             ),
-            patch("sova.dashboard.services.agent_lifecycle._create_task_run", new_callable=AsyncMock, return_value=99),
-            patch("sova.dashboard.services.agent_lifecycle._transition_to_in_progress", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_lifecycle.get_runtime") as mock_runtime,
+            patch("sova.runs.lifecycle._create_task_run", new_callable=AsyncMock, return_value=99),
+            patch("sova.runs.lifecycle._transition_to_in_progress", new_callable=AsyncMock),
+            patch("sova.runs.lifecycle.get_runtime") as mock_runtime,
         ):
             mock_process = MagicMock()
             mock_process.pid = 12345
@@ -2310,21 +2342,21 @@ class TestStartAgentMemoryGate:
     async def test_start_command_blocked_by_memory(self) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import start_command
+        from sova.runs.lifecycle import start_command
 
         block_error = {"error": "Insufficient memory: 0.5 GB available"}
 
         with (
             patch(
-                "sova.dashboard.services.agent_lifecycle.check_memory_pressure",
+                "sova.runs.lifecycle.check_memory_pressure",
                 return_value=(block_error, None),
             ),
             patch(
-                "sova.dashboard.services.agent_lifecycle._check_issue_conflict",
+                "sova.runs.lifecycle._check_issue_conflict",
                 new_callable=AsyncMock,
                 return_value=None,
             ),
-            patch("sova.dashboard.services.agent_lifecycle._evict_completed_for_issue", new_callable=MagicMock),
+            patch("sova.runs.lifecycle._evict_completed_for_issue", new_callable=MagicMock),
         ):
             result = await start_command("review-pr", args={"issue": "42"})
 
@@ -2516,7 +2548,7 @@ class TestStartAgentModelParam:
         from unittest.mock import AsyncMock, patch
 
         with patch(
-            "sova.dashboard.services.control_service.start_agent",
+            "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
             return_value={"run_id": 1, "status": "started"},
         ) as mock_start:
@@ -2533,7 +2565,7 @@ class TestStartAgentModelParam:
         from unittest.mock import AsyncMock, patch
 
         with patch(
-            "sova.dashboard.services.control_service.start_agent",
+            "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
             return_value={"run_id": 1, "status": "started"},
         ) as mock_start:

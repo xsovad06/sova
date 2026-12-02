@@ -228,7 +228,7 @@ class CodexConfig(BaseSettings):
     # Upper bound (seconds) on how long dashboard finalization waits for the
     # output reader to drain a Codex process's terminal JSONL event after
     # exit, before falling back to the exit code alone. See
-    # sova/dashboard/services/agent_finalize.py:_drain_stream_reader.
+    # sova/runs/finalize.py:_drain_stream_reader.
     reader_drain_timeout: float = Field(10.0, gt=0)
     # Codex CLI has no mechanism to enforce a dollar cap (CodexRuntime.spawn()
     # cannot pass max_budget_usd to `codex exec` the way ClaudeCodeRuntime

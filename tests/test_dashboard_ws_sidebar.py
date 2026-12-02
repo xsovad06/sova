@@ -147,7 +147,7 @@ class TestProducerLoop:
                 mgr._groups.clear()
 
         with (
-            patch("sova.dashboard.services.agent_status.get_all_agent_statuses", AsyncMock(return_value=[])),
+            patch("sova.runs.status.get_all_agent_statuses", AsyncMock(return_value=[])),
             patch.object(agents_router, "_build_activity_message", AsyncMock(return_value={"type": "activity"})),
             patch.object(agents_router, "_build_handoff_message", AsyncMock(return_value={"type": "handoff"})),
             patch.object(agents_router.asyncio, "sleep", fake_sleep),
@@ -178,7 +178,7 @@ class TestProducerLoop:
 
         build = AsyncMock(side_effect=hung_handoff)
         with (
-            patch("sova.dashboard.services.agent_status.get_all_agent_statuses", AsyncMock(return_value=[])),
+            patch("sova.runs.status.get_all_agent_statuses", AsyncMock(return_value=[])),
             patch.object(agents_router, "_build_activity_message", AsyncMock(return_value={"type": "activity"})),
             patch.object(agents_router, "_build_handoff_message", build),
             patch.object(agents_router.asyncio, "sleep", fake_sleep),
@@ -204,7 +204,7 @@ class TestProducerLoop:
             return {"type": "activity"}
 
         with (
-            patch("sova.dashboard.services.agent_status.get_all_agent_statuses", AsyncMock(return_value=[])),
+            patch("sova.runs.status.get_all_agent_statuses", AsyncMock(return_value=[])),
             patch.object(agents_router, "_build_activity_message", build),
             patch.object(agents_router, "_build_handoff_message", AsyncMock(return_value={"type": "handoff"})),
             patch.object(agents_router.asyncio, "sleep", AsyncMock()),
@@ -226,7 +226,7 @@ class TestProducerLoop:
             return {"type": "activity"}
 
         with (
-            patch("sova.dashboard.services.agent_status.get_all_agent_statuses", AsyncMock(return_value=[])),
+            patch("sova.runs.status.get_all_agent_statuses", AsyncMock(return_value=[])),
             patch.object(agents_router, "_build_activity_message", build),
             patch.object(agents_router, "_build_handoff_message", AsyncMock(return_value={"type": "handoff"})),
             patch.object(agents_router.asyncio, "sleep", AsyncMock()),
@@ -255,7 +255,7 @@ class TestProducerLoop:
 
         build = AsyncMock(side_effect=hung_activity)
         with (
-            patch("sova.dashboard.services.agent_status.get_all_agent_statuses", AsyncMock(return_value=[])),
+            patch("sova.runs.status.get_all_agent_statuses", AsyncMock(return_value=[])),
             patch.object(agents_router, "_build_activity_message", build),
             patch.object(agents_router, "_build_handoff_message", AsyncMock(return_value={"type": "handoff"})),
             patch.object(agents_router.asyncio, "sleep", fake_sleep),
@@ -282,7 +282,7 @@ class TestProducerLoop:
             return {"type": "handoff"}
 
         with (
-            patch("sova.dashboard.services.agent_status.get_all_agent_statuses", AsyncMock(return_value=[])),
+            patch("sova.runs.status.get_all_agent_statuses", AsyncMock(return_value=[])),
             patch.object(agents_router, "_build_activity_message", AsyncMock(return_value={"type": "activity"})),
             patch.object(agents_router, "_build_handoff_message", blocked_handoff),
             patch.object(agents_router, "_STATUS_BROADCAST_INTERVAL", 0.01),
@@ -311,7 +311,7 @@ class TestConnectionLifecycle:
         mgr = _ConnectionManager()
         ws = _socket()
         with (
-            patch("sova.dashboard.services.agent_status.get_all_agent_statuses", AsyncMock(return_value=[])),
+            patch("sova.runs.status.get_all_agent_statuses", AsyncMock(return_value=[])),
             patch.object(agents_router, "_build_activity_message", AsyncMock(return_value={"type": "activity"})),
             patch.object(agents_router, "_build_handoff_message", AsyncMock(return_value={"type": "handoff"})),
         ):
@@ -425,7 +425,7 @@ class TestDrainingProducers:
             await real_sleep(0)
 
         with (
-            patch("sova.dashboard.services.agent_status.get_all_agent_statuses", AsyncMock(return_value=[])),
+            patch("sova.runs.status.get_all_agent_statuses", AsyncMock(return_value=[])),
             patch.object(agents_router, "_build_activity_message", AsyncMock(return_value={"type": "activity"})),
             patch.object(agents_router, "_build_handoff_message", slow_to_cancel_handoff),
             patch.object(agents_router.asyncio, "sleep", fake_sleep),
@@ -468,7 +468,7 @@ class TestWorkItemsSnapshotWiring:
                 mgr._groups.clear()
 
         with (
-            patch("sova.dashboard.services.agent_status.get_all_agent_statuses", AsyncMock(return_value=[])),
+            patch("sova.runs.status.get_all_agent_statuses", AsyncMock(return_value=[])),
             patch.object(agents_router, "_build_activity_message", AsyncMock(return_value={"type": "activity"})),
             patch.object(agents_router, "_build_handoff_message", AsyncMock(return_value={"type": "handoff"})),
             patch.object(agents_router.asyncio, "sleep", fake_sleep),
@@ -532,7 +532,7 @@ class TestGraphChangeReachesTheStatusSocket:
         mgr._groups[tmp_path.resolve()] = [ws]  # where a socket lands once a default project is set
         with (
             patch.object(agents_router, "_ws_manager", mgr),
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=tmp_path),
+            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
         ):
             await self._rebuild_with_a_changed_graph()
 
@@ -544,7 +544,7 @@ class TestGraphChangeReachesTheStatusSocket:
         mgr._groups[None] = [ws]  # no default project: the socket registers under None
         with (
             patch.object(agents_router, "_ws_manager", mgr),
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=None),
+            patch("sova.runs.pool.get_default_project_dir", return_value=None),
         ):
             await self._rebuild_with_a_changed_graph()
 
@@ -556,7 +556,7 @@ class TestGraphChangeReachesTheStatusSocket:
         mgr._groups[(tmp_path / "other").resolve()] = [other]
         with (
             patch.object(agents_router, "_ws_manager", mgr),
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=tmp_path),
+            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
         ):
             await self._rebuild_with_a_changed_graph()
 
@@ -567,7 +567,7 @@ class TestStatusUpdateCarriesTheRunRole:
     def test_a_status_update_run_names_its_role_and_pipeline_variant(self) -> None:
         # The step-less run badge is built from these two fields on every push, so a push without them would
         # overwrite the correct label with "Starting...".
-        from sova.dashboard.services.agent_status import AgentStatus, format_status_update
+        from sova.runs.status import AgentStatus, format_status_update
 
         status = AgentStatus(
             run_id=7,

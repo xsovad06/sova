@@ -25,10 +25,9 @@ The issue stays open for the items below. A pull request for a slice references 
 
 | Item | Why it is deferred | What closes it |
 |------|--------------------|----------------|
-| Remove the upward imports left in the `ignore_imports` baseline | Most are `supervisor` and `core` importing `dashboard.services` (`agent_lifecycle`, `agent_recovery`, `supervisor_service`), which #1273's move of the `agent_*` run management untangles | #1274: delete each baseline entry as its import goes (an entry that no longer matches fails CI, so the baseline can only shrink) |
-| Split the remaining god modules: `llm/client.py`, `dashboard/services/agent_recovery.py`, `core/workflow.py`, `dashboard/services/setup_service.py`, `git/worktree.py` | Each split needs its own seam analysis | One change per module; #1386 covers `agent_recovery.py` and the `agent_*` decomposition |
-| Delete `dashboard/services/control_service.py` | It is a thin re-export facade with 36 patch targets in tests; the decision is to delete it, not document it as an API | #1273: migrate the importers to the owning modules and delete the facade |
-| Give the underscore-private `sova.ipc` names other packages import public names: the Codex helpers `sova/roles/reviewer.py` imports (`_codex_exec_args`, `_resolve_codex_api_key`, `_resolve_codex_cost_source`), `_codex_extra_env` from `sova.ipc.codex_runtime` and `_PIPELINE_ROLES` from `sova.ipc.runtime`, both imported by `sova/dashboard/services/agent_lifecycle.py` | They are underscore-private names reached across a package boundary, a coupling that predates the Codex move; the move left it as is | A change that renames them in `sova/ipc/codex_runtime.py` and `sova/ipc/runtime.py` (or exposes one public function each caller uses) and updates `reviewer.py`, `agent_lifecycle.py` and their tests |
+| Remove the upward imports left in the `ignore_imports` baseline | Most are `supervisor` and `core` importing `dashboard.services` (`supervisor_service`, `spec_service`) and `core.dag` importing `runs.lifecycle` | #1274: delete each baseline entry as its import goes (an entry that no longer matches fails CI, so the baseline can only shrink) |
+| Split the remaining god modules: `llm/client.py`, `runs/recovery.py`, `core/workflow.py`, `dashboard/services/setup_service.py`, `git/worktree.py` | Each split needs its own seam analysis | One change per module; #1386 covers `runs/recovery.py` and the rest of the `sova/runs/` decomposition |
+| Give the underscore-private `sova.ipc` names other packages import public names: the Codex helpers `sova/roles/reviewer.py` imports (`_codex_exec_args`, `_resolve_codex_api_key`, `_resolve_codex_cost_source`), `_codex_extra_env` from `sova.ipc.codex_runtime` and `_PIPELINE_ROLES` from `sova.ipc.runtime`, both imported by `sova/runs/lifecycle.py` | They are underscore-private names reached across a package boundary, a coupling that predates the Codex move; the move left it as is | A change that renames them in `sova/ipc/codex_runtime.py` and `sova/ipc/runtime.py` (or exposes one public function each caller uses) and updates `reviewer.py`, `sova/runs/lifecycle.py` and their tests |
 
 ### Interface changes in the work package move (#1272)
 
@@ -85,4 +84,4 @@ means they are recorded here rather than left implicit.
   closing fence. A response that is wrapped in one fence goes through `strip_code_fences()`, so the two
   helpers agree on every wrapper shape; the prose-tolerant search is the one deliberate difference,
   because `strip_code_fences()` does not tolerate text outside its fence.
-- The package move, `control_service` and the remaining upward imports are tracked as #1272, #1273 and #1274.
+- The remaining upward imports are tracked as #1274; the work package move landed in #1272 and `control_service` was deleted in #1273.

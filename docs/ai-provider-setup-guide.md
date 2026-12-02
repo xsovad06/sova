@@ -58,7 +58,7 @@ fallback argument at all, so it is as inert on `llm.provider = "anthropic"` as i
 `claude-code`. This is the separate topic the next section covers.
 
 `agent.model` is a third, mostly unrelated path: `start_agent()` and
-`start_command()` (`sova/dashboard/services/agent_lifecycle.py`) read `cfg.agent.model` raw via
+`start_command()` (`sova/runs/lifecycle.py`) read `cfg.agent.model` raw via
 `_resolve_config_model()` and hand it straight to `runtime.spawn(model=...)` → the Claude CLI's
 `--model` flag, with no call to `resolve_alias()` anywhere in between; a pipeline step is different,
 since `ctx.config.agent.model` passed through `dispatch_command()` (e.g. `develop.py`) does reach

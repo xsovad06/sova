@@ -12,11 +12,10 @@ from sova.a2a.task_mapping import sova_status_to_a2a, task_run_to_a2a_task
 from sova.config.context import resolve_project_dir, resolve_project_dir_or_none
 from sova.config.loader import load_config
 from sova.config.models import ProjectConfig
-from sova.dashboard.services import mcp_service
-from sova.dashboard.services.agent_pool import get_default_project_dir
-from sova.dashboard.services.mcp_service import validate_mcp_token
 from sova.db.models import TaskRun
 from sova.db.session import get_session
+from sova.runs.mcp_token import get_or_generate_secret, validate_mcp_token
+from sova.runs.pool import get_default_project_dir
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.api.a2a")
@@ -108,7 +107,7 @@ def _validate_a2a_cancel_auth(
 
     Every other A2A route is a read, unauthenticated by design (see the module's
     read-only task/card endpoints above). Cancellation is the exception, so it
-    reuses `mcp_service`'s existing generate/validate pair rather than a new
+    reuses `sova.runs.mcp_token`'s existing generate/validate pair rather than a new
     scheme: a caller must hold a token minted for the exact run_id `task_id`
     encodes, the same bearer-token shape agents already present to `/mcp`.
 
@@ -127,7 +126,7 @@ def _validate_a2a_cancel_auth(
         raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
 
     project_dir = resolve_project_dir(default_project_dir=get_default_project_dir())
-    secret = mcp_service.get_or_generate_secret(project_dir)
+    secret = get_or_generate_secret(project_dir)
     token = authorization[7:]
 
     try:
@@ -150,7 +149,7 @@ async def cancel_a2a_task(
 ) -> dict[str, Any]:
     """Cancel a running SOVA task."""
     from sova.core.state import TASK_RUN_TERMINAL
-    from sova.dashboard.services import control_service
+    from sova.runs import lifecycle as agent_lifecycle
 
     async with await get_session() as session, session.begin():
         run = await session.get(TaskRun, authenticated_run_id)
@@ -162,7 +161,7 @@ async def cancel_a2a_task(
         run.status = "rejected"
 
     try:
-        await control_service.stop_agent(run_id=authenticated_run_id)
+        await agent_lifecycle.stop_agent(run_id=authenticated_run_id)
     except Exception:  # noqa: BLE001 (the run is already marked rejected; stop failure is reported only)
         log.warning("a2a.stop_agent_after_reject_failed", run_id=authenticated_run_id, exc_info=True)
     return {"id": task_id, "status": {"state": "canceled", "message": "Task canceled"}}

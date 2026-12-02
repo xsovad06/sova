@@ -125,7 +125,7 @@ def _board_kind(milestone: str, owner: str) -> str:
 def _resolve_project(project_dir: Path | None) -> Path:
     """The project a board is built for: the request's, else the default one (``build_board()``'s own rule)."""
     from sova.config.context import resolve_project_dir
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
 
     return resolve_project_dir(project_dir, default_project_dir=get_default_project_dir()).resolve()
 
@@ -1329,7 +1329,7 @@ async def build_board(
     only enrich the board fail open, and the ones that did are named in ``unavailable``.
     """
     from sova.config.context import resolve_project_dir
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
 
     project_dir = resolve_project_dir(project_dir, default_project_dir=get_default_project_dir())
     now = now or datetime.now(timezone.utc)

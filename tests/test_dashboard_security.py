@@ -423,7 +423,7 @@ def _stub_work_items_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agents_router, "_refresh_work_items_snapshot", AsyncMock())
     monkeypatch.setattr(agents_router, "_build_activity_message", AsyncMock(return_value={"type": "activity"}))
     monkeypatch.setattr(agents_router, "_build_handoff_message", AsyncMock(return_value={"type": "handoff"}))
-    monkeypatch.setattr("sova.dashboard.services.agent_status.get_all_agent_statuses", AsyncMock(return_value=[]))
+    monkeypatch.setattr("sova.runs.status.get_all_agent_statuses", AsyncMock(return_value=[]))
 
 
 @pytest.fixture
@@ -448,7 +448,7 @@ def proxied_app(tmp_path, monkeypatch: pytest.MonkeyPatch, _stub_db_probe: None)
 
     monkeypatch.setenv("SOVA_DASHBOARD_PROXY_ORIGINS", f'["{_PROXY_ORIGIN}"]')
     monkeypatch.setenv("SOVA_DASHBOARD_PROXY_ALLOWED_LOGINS", f'["{_LOGIN}"]')
-    monkeypatch.setattr("sova.dashboard.services.agent_pool._default_project_dir", None)
+    monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
     app = create_app(project_dir=tmp_path, host="127.0.0.1", port=8111)
 
     @app.post("/__test/guarded", dependencies=[Depends(require_same_origin_csrf)])
@@ -623,7 +623,7 @@ class TestProxyWithoutAllowedLogins:
         from sova.dashboard.app import create_app
 
         monkeypatch.setenv("SOVA_DASHBOARD_PROXY_ORIGINS", f'["{_PROXY_ORIGIN}"]')
-        monkeypatch.setattr("sova.dashboard.services.agent_pool._default_project_dir", None)
+        monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
         with capture_logs() as logs:
             app = create_app(project_dir=tmp_path, host="127.0.0.1", port=8111)
         assert any(e["event"] == "dashboard.proxy_no_allowed_logins" for e in logs)
@@ -640,7 +640,7 @@ class TestNoProxyConfigured:
         from sova.dashboard.app import create_app
         from sova.dashboard.security import ProxyIdentityMiddleware
 
-        monkeypatch.setattr("sova.dashboard.services.agent_pool._default_project_dir", None)
+        monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
         app = create_app(project_dir=tmp_path, host="127.0.0.1", port=8111)
         assert any(m.cls is ProxyIdentityMiddleware for m in app.user_middleware)
         assert app.state.allowed_origins == build_allowed_origins("127.0.0.1", 8111)
@@ -657,7 +657,7 @@ class TestNoProxyConfigured:
         from sova.dashboard.app import create_app
 
         monkeypatch.setenv("SOVA_DASHBOARD_PROXY_ALLOWED_LOGINS", f'["{_LOGIN}"]')
-        monkeypatch.setattr("sova.dashboard.services.agent_pool._default_project_dir", None)
+        monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
         app = create_app(project_dir=tmp_path, host="127.0.0.1", port=8111)
         client = TestClient(app, base_url="http://127.0.0.1:8111")
         forwarded = {"x-forwarded-for": "100.64.0.9", "tailscale-user-login": _LOGIN}
@@ -674,7 +674,7 @@ class TestHarnessTrustedHosts:
         from sova.dashboard.app import create_app
 
         monkeypatch.setattr("sova.dashboard.app.HARNESS_TRUSTED_HOSTS", ())
-        monkeypatch.setattr("sova.dashboard.services.agent_pool._default_project_dir", None)
+        monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
         app = create_app(project_dir=tmp_path, host="127.0.0.1", port=8111)
         assert TestClient(app, base_url="http://testserver").get("/healthz").status_code == 400
         assert TestClient(app, base_url="http://test").get("/healthz").status_code == 400
@@ -834,7 +834,7 @@ def lan_app(tmp_path, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     from sova.dashboard.app import create_app
 
     monkeypatch.setenv("SOVA_DASHBOARD_CSRF_SECRET", _SECRET)
-    monkeypatch.setattr("sova.dashboard.services.agent_pool._default_project_dir", None)
+    monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
     return create_app(project_dir=tmp_path, host=_LAN_HOST, port=8111)
 
 
@@ -966,7 +966,7 @@ class TestNonLoopbackBind:
         from sova.dashboard.routers import telemetry as telemetry_mod
 
         monkeypatch.setenv("SOVA_TELEMETRY_TOKEN", "telemetry-token")
-        monkeypatch.setattr("sova.dashboard.services.agent_pool._default_project_dir", None)
+        monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
         monkeypatch.setattr(telemetry_mod, "_rate_windows", defaultdict(deque))
         app = create_app(project_dir=tmp_path, host="0.0.0.0", port=8111)
         assert app.state.csrf_fail_closed is True
@@ -996,7 +996,7 @@ class TestNonLoopbackBind:
         from sova.dashboard.app import create_app
 
         monkeypatch.setenv("SOVA_DASHBOARD_CSRF_SECRET", secret)
-        monkeypatch.setattr("sova.dashboard.services.agent_pool._default_project_dir", None)
+        monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
         app = create_app(project_dir=tmp_path, host=_LAN_HOST, port=8111)
         assert app.state.csrf_fail_closed is True
         assert app.state.csrf_signing_secret == ""

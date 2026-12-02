@@ -7,20 +7,20 @@ from typing import TYPE_CHECKING
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.config.loader import load_config
-from sova.dashboard.services.agent_validation import (
+from sova.db.session import get_session
+from sova.runs import hooks
+from sova.runs.validation import (
     GH_LOGIN_MISMATCH,
     OWNED_BY_OTHER,
     check_memory_pressure,
 )
-from sova.db.session import get_session
 from sova.utils.logging import get_logger
-from sova.work.feed import FeedEventSeverity, emit_safe
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
     from sova.ipc.handoff import DashboardHandoff, HandoffAction
+    from sova.runs.pool import AgentState, ProjectAgents
 
 log = get_logger(component="dashboard.control.handoff")
 
@@ -55,22 +55,16 @@ async def _check_address_review_circuit_breaker(
     if role != "developer" or pr_number is None:
         return None
 
-    from sova.work.verdict import (
-        TRUNCATED_KEY,
-        UNRESOLVED_KEY,
-        invalidate_verdict,
-        resolve_verdict_for_pr,
-    )
-
     cfg = load_config(project_dir)
     max_cycles = cfg.pipeline.max_address_review_cycles
     if max_cycles <= 0:
         return None
 
-    invalidate_verdict(project_dir, pr_number)
-    verdict = await resolve_verdict_for_pr(issue, pr_number=pr_number, project_dir=project_dir, config=cfg)
+    verdicts = hooks.verdicts()
+    verdicts.invalidate_verdict(project_dir, pr_number)
+    verdict = await verdicts.resolve_verdict_for_pr(issue, pr_number=pr_number, project_dir=project_dir, config=cfg)
 
-    if verdict.get(TRUNCATED_KEY):
+    if verdict.get(verdicts.TRUNCATED_KEY):
         # More reviews than the history window holds: permanent, and far past any budget, so report it as
         # exhausted (the resolver routes it to Integrate) rather than as a transient outage to retry.
         return (
@@ -79,7 +73,7 @@ async def _check_address_review_circuit_breaker(
             f"Routed to Integrate for a manual decision."
         )
 
-    if verdict.get(UNRESOLVED_KEY):
+    if verdict.get(verdicts.UNRESOLVED_KEY):
         return (
             f"{_BUDGET_UNVERIFIABLE_PREFIX}: GitHub did not return the review "
             f"history for PR #{pr_number} on issue #{issue}, so the completed-cycle "
@@ -168,9 +162,9 @@ async def _record_ownership_refusal(agent: AgentState, action_id: str, result: d
     # The start's own refusal message, which names the owner (never exception text).
     refusal_message: str = result.get("error") or ""
     log.warning("auto_handoff.ownership_refused", run_id=agent.run_id, action_id=action_id, detail=refusal_message)
-    emit_safe(
+    hooks.emit_feed(
         f"{_issue_label(agent.issue or '')}: auto-handoff to {action_id} refused",
-        severity=FeedEventSeverity.warning,
+        severity="warning",
         detail=refusal_message,
         category="handoff",
         metadata={"issue": agent.issue, "run_id": agent.run_id, "code": result.get("code")},
@@ -205,7 +199,7 @@ def _slug_for_project(project_dir: Path | None, pool: ProjectAgents | None = Non
     with no pool) keeps ``start_agent()``'s default resolution.
     """
     from sova.config.registry import find_slug_for_path
-    from sova.dashboard.services.agent_pool import list_all_pools
+    from sova.runs.pool import list_all_pools
 
     pools = list_all_pools()
     if pool is not None:
@@ -227,13 +221,13 @@ def _clear_read_handoff(agent: AgentState, handoff: DashboardHandoff, data: dict
     Never an empty key: a PR-only run has no issue, and clearing by it must not wipe other issues' handoffs.
     *data* is the file content that was read, so a replacement written since then stays pending.
     """
-    from sova.dashboard.services import handoff_service
+    from sova.runs import handoff_store
 
     issue = str(handoff.issue or agent.issue or "").lstrip("#").strip()
     if issue:
-        handoff_service.clear_handoff(agent.project_dir, issue=issue, expected=data)
+        handoff_store.clear_handoff(agent.project_dir, issue=issue, expected=data)
     else:
-        handoff_service.clear_issueless_handoff(agent.project_dir, expected=data)
+        handoff_store.clear_issueless_handoff(agent.project_dir, expected=data)
 
 
 async def _start_follow_up(
@@ -243,7 +237,8 @@ async def _start_follow_up(
 
     Returns the start's result, or ``None`` when the action names nothing that can be started.
     """
-    from sova.dashboard.services import agent_lifecycle, handoff_service
+    from sova.runs import handoff_store
+    from sova.runs import lifecycle as agent_lifecycle
 
     if action.mode == "agent":
         result = await agent_lifecycle.start_agent(
@@ -252,10 +247,10 @@ async def _start_follow_up(
         log.info("auto_handoff.agent_started", result=result, slug=slug)
         return result
     if action.mode == "claude-command":
-        cmd = handoff_service.command_name(action.command)
+        cmd = handoff_store.command_name(action.command)
         if cmd:
             result = await agent_lifecycle.start_command(cmd, action.args, slug=slug, _skip_handoff_clear=True)
-            if handoff_service.start_succeeded(result):
+            if handoff_store.start_succeeded(result):
                 log.info("auto_handoff.command_started", result=result)
             return result
         return None
@@ -314,9 +309,9 @@ async def _review_already_done(action: HandoffAction, agent: AgentState, target_
     if action.id not in {"review", "review_pr"} or pr_num is None:
         return False
 
-    from sova.work.verdict import resolve_verdict_for_pr
-
-    verdict = await resolve_verdict_for_pr(target_issue, pr_number=pr_num, project_dir=agent.project_dir)
+    verdict = await hooks.verdicts().resolve_verdict_for_pr(
+        target_issue, pr_number=pr_num, project_dir=agent.project_dir
+    )
     if verdict.get("has_sova_review") and verdict.get("verdict") != "addressed":
         log.info(
             "auto_handoff.review_already_done",
@@ -350,9 +345,9 @@ async def _address_review_budget_blocked(
     )
     unverifiable = reason.startswith(_BUDGET_UNVERIFIABLE_PREFIX)
     headline = f"address-review budget {'unverifiable' if unverifiable else 'exhausted'}"
-    emit_safe(
+    hooks.emit_feed(
         f"{_issue_label(target_issue)}: {headline}",
-        severity=FeedEventSeverity.warning,
+        severity="warning",
         detail=reason,
         category="handoff",
         metadata={"issue": target_issue, "pr_number": pr_num, "run_id": agent.run_id},
@@ -407,7 +402,7 @@ def _memory_pressure_blocked(agent: AgentState, action: HandoffAction, handoff: 
 
 async def _run_auto_handoff(agent: AgentState, pool: ProjectAgents | None) -> None:
     """Body of ``_process_auto_handoff()``, which wraps it so no failure escapes into finalization."""
-    from sova.dashboard.services.handoff_service import start_succeeded
+    from sova.runs.handoff_store import start_succeeded
 
     actionable = _read_actionable_handoff(agent)
     if actionable is None:
@@ -448,7 +443,7 @@ async def _run_auto_handoff(agent: AgentState, pool: ProjectAgents | None) -> No
     )
 
     issue_label = f"#{handoff.issue}" if handoff.issue else "Agent"
-    emit_safe(
+    hooks.emit_feed(
         f"{issue_label}: auto-handoff to {action.id}",
         category="handoff",
         metadata={"action_id": action.id, "issue": handoff.issue, "run_id": agent.run_id},

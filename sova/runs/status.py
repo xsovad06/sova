@@ -16,14 +16,14 @@ from sqlalchemy import Select, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.core.state import STEP_DONE_STATUSES
-from sova.dashboard.services.agent_db import _TERMINAL_STATUSES
 from sova.db.session import get_session
+from sova.runs.db import _TERMINAL_STATUSES
 from sova.utils.formatting import format_cost_usd
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from sova.dashboard.services.agent_pool import AgentState
     from sova.db.models import StepExecution, TaskRun
+    from sova.runs.pool import AgentState
 
 log = get_logger(component="dashboard.agent_status")
 
@@ -107,8 +107,8 @@ async def get_all_agent_statuses(
 
     Uses at most 3 DB queries (TaskRuns, StepExecutions, newest output line per run) to avoid N+1.
     """
-    from sova.dashboard.services.agent_lifecycle import get_step_progress
     from sova.db.models import StepExecution, TaskRun
+    from sova.runs.progress import get_step_progress
 
     async with await get_session(project_dir=project_dir) as session:
         # Query 1: all non-terminal TaskRuns
@@ -219,7 +219,7 @@ def _resolve_live_pool_agents(project_dir: Path | None) -> dict[int, "AgentState
     multi-project mode. Returns {} when no pool matches (e.g. a project with
     no dashboard-spawned agent yet).
     """
-    from sova.dashboard.services.agent_pool import get_default_project_dir, list_all_pools
+    from sova.runs.pool import get_default_project_dir, list_all_pools
 
     target = (project_dir or get_default_project_dir() or Path.cwd()).resolve()
     for pa in list_all_pools().values():

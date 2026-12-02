@@ -1,4 +1,4 @@
-"""Tests for sova.dashboard.services.agent_pool."""
+"""Tests for sova.runs.pool."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-import sova.dashboard.services.agent_pool as pool_mod
-from sova.dashboard.services.agent_pool import (
+import sova.runs.pool as pool_mod
+from sova.runs.pool import (
     _DEFAULT_SLUG,
     _get_project_agents,
 )
@@ -174,7 +174,7 @@ class TestPruneCompleted:
         """_prune_completed uses time.monotonic() when now=None."""
         import time
 
-        from sova.dashboard.services.agent_pool import (
+        from sova.runs.pool import (
             CompletedAgent,
             ProjectAgents,
             _prune_completed,
@@ -191,7 +191,7 @@ class TestPruneCompleted:
 
     def test_prune_completed_removes_expired(self) -> None:
         """_prune_completed poplefts expired entries."""
-        from sova.dashboard.services.agent_pool import (
+        from sova.runs.pool import (
             RECENTLY_COMPLETED_TTL,
             CompletedAgent,
             ProjectAgents,
@@ -217,13 +217,13 @@ class TestAgentPoolConfig:
     def test_read_max_parallel_returns_config_value(self, tmp_path):
         toml_file = tmp_path / "sova.toml"
         toml_file.write_text("[project]\nmax_parallel_agents = 5\n")
-        from sova.dashboard.services.agent_pool import read_max_parallel
+        from sova.runs.pool import read_max_parallel
 
         result = read_max_parallel(tmp_path)
         assert result == 5
 
     def test_read_max_parallel_fallback_on_missing_config(self, tmp_path):
-        from sova.dashboard.services.agent_pool import ProjectAgents, read_max_parallel
+        from sova.runs.pool import ProjectAgents, read_max_parallel
 
         result = read_max_parallel(tmp_path / "nonexistent")
         assert result == ProjectAgents.max_concurrent
@@ -231,12 +231,12 @@ class TestAgentPoolConfig:
     def test_sync_max_concurrent_updates_pool(self, tmp_path, monkeypatch):
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services import agent_pool
+        from sova.runs import pool as agent_pool
 
         mock_cfg = MagicMock()
         mock_cfg.max_parallel_agents = 7
         mock_load_config = MagicMock(return_value=mock_cfg)
-        monkeypatch.setattr("sova.dashboard.services.agent_pool.load_config", mock_load_config)
+        monkeypatch.setattr("sova.runs.pool.load_config", mock_load_config)
         old_projects = agent_pool._projects.copy()
         agent_pool._projects.clear()
         try:
@@ -255,11 +255,11 @@ class TestAgentPoolConfig:
         starts until the count drops below the new limit."""
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services import agent_pool
+        from sova.runs import pool as agent_pool
 
         mock_cfg = MagicMock()
         mock_cfg.max_parallel_agents = 1
-        monkeypatch.setattr("sova.dashboard.services.agent_pool.load_config", MagicMock(return_value=mock_cfg))
+        monkeypatch.setattr("sova.runs.pool.load_config", MagicMock(return_value=mock_cfg))
         old_projects = agent_pool._projects.copy()
         agent_pool._projects.clear()
         try:
@@ -281,12 +281,12 @@ class TestAgentPoolConfig:
     def test_sync_max_concurrent_no_change_when_equal(self, tmp_path, monkeypatch):
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services import agent_pool
+        from sova.runs import pool as agent_pool
 
         mock_cfg = MagicMock()
         mock_cfg.max_parallel_agents = 2
         mock_load_config = MagicMock(return_value=mock_cfg)
-        monkeypatch.setattr("sova.dashboard.services.agent_pool.load_config", mock_load_config)
+        monkeypatch.setattr("sova.runs.pool.load_config", mock_load_config)
         old_projects = agent_pool._projects.copy()
         agent_pool._projects.clear()
         try:
@@ -302,10 +302,10 @@ class TestAgentPoolConfig:
     def test_sync_max_concurrent_swallows_config_errors(self, monkeypatch):
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services import agent_pool
+        from sova.runs import pool as agent_pool
 
         mock_load_config = MagicMock(side_effect=RuntimeError("no config"))
-        monkeypatch.setattr("sova.dashboard.services.agent_pool.load_config", mock_load_config)
+        monkeypatch.setattr("sova.runs.pool.load_config", mock_load_config)
         old_projects = agent_pool._projects.copy()
         agent_pool._projects.clear()
         try:
@@ -319,11 +319,11 @@ class TestAgentPoolConfig:
             agent_pool._projects.update(old_projects)
 
     def test_get_project_agents_reads_config_on_create(self, tmp_path, monkeypatch):
-        from sova.dashboard.services import agent_pool
+        from sova.runs import pool as agent_pool
 
         toml_file = tmp_path / "sova.toml"
         toml_file.write_text("[project]\nmax_parallel_agents = 4\n")
-        monkeypatch.setattr("sova.dashboard.services.agent_pool.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.runs.pool.get_project_dir", lambda: tmp_path)
         old_projects = agent_pool._projects.copy()
         agent_pool._projects.clear()
         try:
@@ -374,7 +374,7 @@ class TestListAllPools:
 
 class TestEvictCompletedForIssue:
     def test_removes_only_matching_issue(self) -> None:
-        from sova.dashboard.services.agent_pool import CompletedAgent, ProjectAgents, _evict_completed_for_issue
+        from sova.runs.pool import CompletedAgent, ProjectAgents, _evict_completed_for_issue
 
         pa = ProjectAgents()
         pa.recently_completed.append(CompletedAgent(run_id=1, issue="1", role="dev", status="done", cost=0.1))
@@ -387,7 +387,7 @@ class TestEvictCompletedForIssue:
         assert pa.recently_completed[0].issue == "2"
 
     def test_noop_when_no_match(self) -> None:
-        from sova.dashboard.services.agent_pool import CompletedAgent, ProjectAgents, _evict_completed_for_issue
+        from sova.runs.pool import CompletedAgent, ProjectAgents, _evict_completed_for_issue
 
         pa = ProjectAgents()
         pa.recently_completed.append(CompletedAgent(run_id=1, issue="5", role="dev", status="done", cost=0.1))

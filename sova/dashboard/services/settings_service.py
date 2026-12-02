@@ -20,8 +20,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sova.config.context import resolve_project_dir_or_none
 from sova.config.loader import load_config
 from sova.dashboard.services import daemon_registry
-from sova.dashboard.services.agent_pool import get_default_project_dir
 from sova.db.session import get_session
+from sova.runs.pool import get_default_project_dir
 from sova.utils.files import read_text_or_none
 from sova.utils.logging import get_logger
 
@@ -1963,7 +1963,7 @@ def _is_server_project(project_dir: Path | None) -> bool:
     project counts as that project.
     """
     from sova.config.root import owning_config_dir
-    from sova.dashboard.services.agent_pool import get_server_project_dir
+    from sova.runs.pool import get_server_project_dir
 
     server = get_server_project_dir()
     if server is None:
@@ -2037,7 +2037,7 @@ def key_requires_restart(key: str) -> bool:
 async def apply_config_update(project_dir: Path, key: str, result: dict) -> None:
     """Propagate a saved setting to running components and annotate *result*."""
     if key == "max_parallel_agents":
-        from sova.dashboard.services.agent_pool import sync_max_concurrent
+        from sova.runs.pool import sync_max_concurrent
 
         sync_max_concurrent(project_dir)
     lifecycle_error = await reload_all_configs(project_dir, key)

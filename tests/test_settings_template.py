@@ -284,7 +284,7 @@ class TestLaunchModalLlmOverride:
         assert "suggested_model" not in body
 
     def test_roles_mirror_the_server_side_set(self, agents_source: str) -> None:
-        from sova.dashboard.services.agent_lifecycle import LLM_MODEL_OVERRIDE_ROLES
+        from sova.runs.lifecycle import LLM_MODEL_OVERRIDE_ROLES
 
         match = re.search(r"var _LLM_OVERRIDE_ROLES = \{([^}]*)\};", agents_source)
         assert match, "_LLM_OVERRIDE_ROLES not found in the Agents page source"
@@ -348,7 +348,7 @@ class TestRuntimeModelSelectors:
         assert client_set == server_set
 
     def test_pin_roles_mirror_the_server_side_set(self, agents_source: str) -> None:
-        from sova.dashboard.services.agent_lifecycle import RUNTIME_MODEL_PIN_ROLES
+        from sova.runs.lifecycle import RUNTIME_MODEL_PIN_ROLES
 
         match = re.search(r"var _RUNTIME_MODEL_PIN_ROLES = \{([^}]*)\};", agents_source)
         assert match, "_RUNTIME_MODEL_PIN_ROLES not found in the Agents page source"

@@ -1164,16 +1164,16 @@ async def test_a_sigterm_shutdown_waits_for_a_pending_session_write(tmp_path: Pa
 
 
 async def test_recovering_a_dead_run_records_its_interrupted_spawn(tmp_path: Path, monkeypatch) -> None:
-    from sova.dashboard.services.agent_recovery import recover_stale_runs
+    from sova.runs.recovery import recover_stale_runs
 
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
     run_id, _step_id = await _seed_step([_entry(SID)])
     with (
-        patch("sova.dashboard.services.agent_recovery._get_managed_run_ids", return_value=(set(), True)),
-        patch("sova.dashboard.services.agent_recovery._find_completion_handoff", return_value=None),
-        patch("sova.dashboard.services.agent_recovery._derive_finished_outcome", new=AsyncMock(return_value=None)),
-        patch("sova.dashboard.services.agent_recovery.rollback_issue_state", new=AsyncMock()),
+        patch("sova.runs.recovery._get_managed_run_ids", return_value=(set(), True)),
+        patch("sova.runs.recovery._find_completion_handoff", return_value=None),
+        patch("sova.runs.recovery._derive_finished_outcome", new=AsyncMock(return_value=None)),
+        patch("sova.runs.recovery.rollback_issue_state", new=AsyncMock()),
     ):
         interrupted = await recover_stale_runs()
         async with await get_session() as session:
@@ -1207,7 +1207,7 @@ async def test_a_finished_run_with_an_unrecorded_session_is_picked_for_a_retry(t
 async def test_the_stale_run_sweep_retries_a_finished_run_whose_recovery_failed(tmp_path: Path, monkeypatch) -> None:
     from datetime import datetime, timezone
 
-    from sova.dashboard.services.agent_recovery import recover_stale_runs
+    from sova.runs.recovery import recover_stale_runs
 
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
@@ -1216,7 +1216,7 @@ async def test_the_stale_run_sweep_retries_a_finished_run_whose_recovery_failed(
         run = await session.get(TaskRun, run_id)
         run.status, run.ended_at = "interrupted", datetime.now(timezone.utc)
 
-    with patch("sova.dashboard.services.agent_recovery._get_managed_run_ids", return_value=(set(), True)):
+    with patch("sova.runs.recovery._get_managed_run_ids", return_value=(set(), True)):
         assert await recover_stale_runs() == []
 
     [record] = await _records()

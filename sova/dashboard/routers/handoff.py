@@ -7,7 +7,8 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
-from sova.dashboard.services import handoff_service
+from sova.dashboard.services import handoff_snapshot
+from sova.runs import handoff_store
 
 router = APIRouter(prefix="/handoff")
 
@@ -30,16 +31,16 @@ async def get_handoff(issue: Annotated[str | None, Query()] = None) -> dict:
     A read for one issue is always built on the spot.
     """
     if issue is not None:
-        return await handoff_service.read_handoff(issue)
-    return await handoff_service.get_handoff_snapshot()
+        return await handoff_store.read_handoff(issue)
+    return await handoff_snapshot.get_handoff_snapshot()
 
 
 _OUTCOME_STATUS = {
-    handoff_service.ActionOutcome.NOT_FOUND: 404,
-    handoff_service.ActionOutcome.REFUSED: 409,
-    handoff_service.ActionOutcome.INVALID_INPUT: 400,
-    handoff_service.ActionOutcome.UNSUPPORTED: 400,
-    handoff_service.ActionOutcome.FAILED: 500,
+    handoff_store.ActionOutcome.NOT_FOUND: 404,
+    handoff_store.ActionOutcome.REFUSED: 409,
+    handoff_store.ActionOutcome.INVALID_INPUT: 400,
+    handoff_store.ActionOutcome.UNSUPPORTED: 400,
+    handoff_store.ActionOutcome.FAILED: 500,
 }
 
 
@@ -53,9 +54,9 @@ _OUTCOME_STATUS = {
     },
 )
 async def execute_handoff_action(req: ExecuteActionRequest) -> dict:
-    """Execute a specific action from a pending handoff (see ``handoff_service.execute_action()``)."""
-    result = await handoff_service.execute_action(req.action_id, req.issue)
-    if result.outcome is not handoff_service.ActionOutcome.STARTED:
+    """Execute a specific action from a pending handoff (see ``handoff_store.execute_action()``)."""
+    result = await handoff_store.execute_action(req.action_id, req.issue)
+    if result.outcome is not handoff_store.ActionOutcome.STARTED:
         raise HTTPException(status_code=_OUTCOME_STATUS[result.outcome], detail=result.detail)
     return result.payload
 
@@ -69,8 +70,8 @@ async def clear_handoff(req: ClearHandoffRequest | None = None) -> dict:
     but empty (``null``, ``""``, ``"#"``) clears nothing, so a client that computed no issue cannot wipe them all.
     """
     if req is None or "issue" not in req.model_fields_set:
-        cleared = handoff_service.clear_all_handoffs()
+        cleared = handoff_store.clear_all_handoffs()
     else:
-        cleared = handoff_service.clear_handoff(issue=req.issue)
-    handoff_service.invalidate_handoff_snapshot()
+        cleared = handoff_store.clear_handoff(issue=req.issue)
+    handoff_snapshot.invalidate_handoff_snapshot()
     return {"cleared": cleared}

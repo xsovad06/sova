@@ -1719,7 +1719,7 @@ class TestFetchAgentMap:
                 {"issue": "10", "run_id": 5, "role": "developer", "status": "running", "elapsed_seconds": 90},
             ]
         }
-        with patch("sova.dashboard.services.agent_lifecycle.get_unified_agents", return_value=mock_data):
+        with patch("sova.runs.lifecycle.get_unified_agents", return_value=mock_data):
             result = await _fetch_agent_map()
         assert result[10]["run_id"] == 5
         assert result[10]["role"] == "developer"
@@ -1735,7 +1735,7 @@ class TestFetchAgentMap:
                 {"issue": "10", "run_id": 7, "role": "developer", "status": "running"},
             ]
         }
-        with patch("sova.dashboard.services.agent_lifecycle.get_unified_agents", return_value=mock_data):
+        with patch("sova.runs.lifecycle.get_unified_agents", return_value=mock_data):
             result = await _fetch_agent_map()
         assert result[10]["run_id"] == 7
 
@@ -1743,7 +1743,7 @@ class TestFetchAgentMap:
     async def test_agent_fetch_failure_returns_empty(self) -> None:
         from sova.dashboard.routers.dependencies import _fetch_agent_map
 
-        with patch("sova.dashboard.services.agent_lifecycle.get_unified_agents", side_effect=RuntimeError("fail")):
+        with patch("sova.runs.lifecycle.get_unified_agents", side_effect=RuntimeError("fail")):
             result = await _fetch_agent_map()
         assert result == {}
 
@@ -1752,7 +1752,7 @@ class TestFetchAgentMap:
         from sova.dashboard.routers.dependencies import _fetch_agent_map
 
         mock_data = {"agents": [{"issue": None, "run_id": 1, "role": "dev", "status": "running"}]}
-        with patch("sova.dashboard.services.agent_lifecycle.get_unified_agents", return_value=mock_data):
+        with patch("sova.runs.lifecycle.get_unified_agents", return_value=mock_data):
             result = await _fetch_agent_map()
         assert result == {}
 
@@ -1761,7 +1761,7 @@ class TestFetchAgentMap:
         from sova.dashboard.routers.dependencies import _fetch_agent_map
 
         mock_data = {"agents": [{"issue": "#42", "run_id": 1, "role": "dev", "status": "running"}]}
-        with patch("sova.dashboard.services.agent_lifecycle.get_unified_agents", return_value=mock_data):
+        with patch("sova.runs.lifecycle.get_unified_agents", return_value=mock_data):
             result = await _fetch_agent_map()
         assert 42 in result
 
@@ -1782,7 +1782,7 @@ class TestFetchHandoffMap:
                 "next_actions": [{"label": "Integrate PR", "role": "integrate-pr"}],
             },
         ]
-        with patch("sova.dashboard.services.handoff_service.get_all_handoffs", return_value=mock_handoffs):
+        with patch("sova.runs.handoff_store.get_all_handoffs", return_value=mock_handoffs):
             result = _fetch_handoff_map()
         assert result[10]["next_action"] == "Address PR"
         assert result[20]["next_action"] == "Integrate PR"
@@ -1791,14 +1791,14 @@ class TestFetchHandoffMap:
         from sova.dashboard.routers.dependencies import _fetch_handoff_map
 
         mock_handoffs = [{"issue": "10", "status": "awaiting_action", "next_actions": []}]
-        with patch("sova.dashboard.services.handoff_service.get_all_handoffs", return_value=mock_handoffs):
+        with patch("sova.runs.handoff_store.get_all_handoffs", return_value=mock_handoffs):
             result = _fetch_handoff_map()
         assert result[10]["next_action"] == ""
 
     def test_handoff_fetch_failure_returns_empty(self) -> None:
         from sova.dashboard.routers.dependencies import _fetch_handoff_map
 
-        with patch("sova.dashboard.services.handoff_service.get_all_handoffs", side_effect=OSError("fail")):
+        with patch("sova.runs.handoff_store.get_all_handoffs", side_effect=OSError("fail")):
             result = _fetch_handoff_map()
         assert result == {}
 
@@ -1806,7 +1806,7 @@ class TestFetchHandoffMap:
         from sova.dashboard.routers.dependencies import _fetch_handoff_map
 
         mock_handoffs = [{"issue": None, "status": "awaiting_action", "next_actions": [{"label": "test"}]}]
-        with patch("sova.dashboard.services.handoff_service.get_all_handoffs", return_value=mock_handoffs):
+        with patch("sova.runs.handoff_store.get_all_handoffs", return_value=mock_handoffs):
             result = _fetch_handoff_map()
         assert result == {}
 
@@ -1814,7 +1814,7 @@ class TestFetchHandoffMap:
         from sova.dashboard.routers.dependencies import _fetch_handoff_map
 
         mock_handoffs = [{"issue": "#42", "status": "awaiting_action", "next_actions": [{"label": "Review"}]}]
-        with patch("sova.dashboard.services.handoff_service.get_all_handoffs", return_value=mock_handoffs):
+        with patch("sova.runs.handoff_store.get_all_handoffs", return_value=mock_handoffs):
             result = _fetch_handoff_map()
         assert 42 in result
 
@@ -1826,7 +1826,7 @@ class TestFetchHandoffMap:
             {"issue": "20", "status": "completed", "next_actions": [{"label": "Address PR"}]},
             {"issue": "30", "status": "failed", "next_actions": [{"label": "Retry"}]},
         ]
-        with patch("sova.dashboard.services.handoff_service.get_all_handoffs", return_value=mock_handoffs):
+        with patch("sova.runs.handoff_store.get_all_handoffs", return_value=mock_handoffs):
             result = _fetch_handoff_map()
         assert 10 in result
         assert 20 not in result
@@ -2122,7 +2122,7 @@ class TestDependencyAPI:
                 side_effect=KeyError("linked_issues"),
             ),
             patch(
-                "sova.dashboard.services.agent_lifecycle.get_unified_agents",
+                "sova.runs.lifecycle.get_unified_agents",
                 new_callable=AsyncMock,
                 return_value={"agents": [], "completed": []},
             ),

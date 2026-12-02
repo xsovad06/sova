@@ -437,7 +437,7 @@ def _with_check_output_tail(summary: str, check_output: str) -> str:
     return value flows into ``TaskRun.error_message``, which
     ``telemetry_push.py`` posts to an external hub: redact before truncating
     (mirroring ``_build_exit_failure_message()`` in
-    ``sova/dashboard/services/agent_db.py``) so a secret can't be sliced in
+    ``sova/runs/db.py``) so a secret can't be sliced in
     half at the truncation boundary and survive redaction as a mangled
     fragment. The tail's lines are joined with " | " rather than embedded
     newlines for the same reason that function does it: this value is

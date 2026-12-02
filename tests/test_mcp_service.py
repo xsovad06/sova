@@ -12,17 +12,16 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.dashboard.services.mcp_service import (
-    generate_mcp_token,
     get_budget,
     get_gate_results,
     get_issue_context,
     get_pr_status,
     get_run_status,
     list_run_history,
-    validate_mcp_token,
 )
 from sova.db.models import StepExecution, TaskRun
 from sova.db.session import get_session
+from sova.runs.mcp_token import generate_mcp_token, validate_mcp_token
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -360,7 +359,7 @@ def test_get_or_generate_secret_falls_back_when_persisted_read_fails(tmp_path, m
     """A corrupt/unreadable persisted secret file is logged and a new secret is generated."""
     from unittest.mock import MagicMock, patch
 
-    from sova.dashboard.services.mcp_service import get_or_generate_secret
+    from sova.runs.mcp_token import get_or_generate_secret
 
     cfg = MagicMock()
     cfg.mcp.token_secret = ""
@@ -369,7 +368,7 @@ def test_get_or_generate_secret_falls_back_when_persisted_read_fails(tmp_path, m
     secret_file.write_text("existing-secret")
 
     with (
-        patch("sova.dashboard.services.mcp_service.load_config", return_value=cfg),
+        patch("sova.runs.mcp_token.load_config", return_value=cfg),
         patch.object(Path, "read_text", side_effect=OSError("corrupt file")),
     ):
         secret = get_or_generate_secret(tmp_path)
@@ -382,7 +381,7 @@ def test_get_or_generate_secret_swallows_write_failure(tmp_path):
     """A failing persist write (parent path is not a directory) is logged; the secret is still returned."""
     from unittest.mock import MagicMock, patch
 
-    from sova.dashboard.services.mcp_service import get_or_generate_secret
+    from sova.runs.mcp_token import get_or_generate_secret
 
     cfg = MagicMock()
     cfg.mcp.token_secret = ""
@@ -390,7 +389,7 @@ def test_get_or_generate_secret_swallows_write_failure(tmp_path):
     # write path raises instead of the secret file's read path being taken.
     (tmp_path / ".claude").write_text("not a directory")
 
-    with patch("sova.dashboard.services.mcp_service.load_config", return_value=cfg):
+    with patch("sova.runs.mcp_token.load_config", return_value=cfg):
         secret = get_or_generate_secret(tmp_path)
 
     assert secret

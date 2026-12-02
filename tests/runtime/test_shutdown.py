@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
-from sova.dashboard.services.agent_pool import AgentState
+from sova.runs.pool import AgentState
 
 
 @pytest.mark.runtime
@@ -79,12 +79,12 @@ class TestShutdownCancelsWsProducerTasks:
         # thread (a tracker or git call in CI) cannot be cancelled and held the test's teardown past its timeout.
         with (
             patch(
-                "sova.dashboard.services.agent_status.get_all_agent_statuses",
+                "sova.runs.status.get_all_agent_statuses",
                 new_callable=AsyncMock,
                 return_value=[],
             ),
             patch(
-                "sova.dashboard.services.agent_status.format_status_update",
+                "sova.runs.status.format_status_update",
                 return_value={"type": "status_update", "runs": []},
             ),
             patch.object(agents_router, "_build_activity_message", AsyncMock(return_value={"type": "activity"})),
@@ -151,8 +151,8 @@ class TestShutdownCancelsAllAgentTasks:
 
     async def test_cancels_reader_stderr_resource_tasks(self, clean_agent_state) -> None:
         """cancel_background_tasks() cancels all three per-agent task types."""
-        from sova.dashboard.services.agent_lifecycle import cancel_background_tasks
-        from sova.dashboard.services.agent_pool import _get_project_agents
+        from sova.runs.pool import _get_project_agents
+        from sova.runs.resource import cancel_background_tasks
 
         pa = _get_project_agents()
         mock_process = MagicMock()
@@ -178,8 +178,8 @@ class TestShutdownCancelsAllAgentTasks:
 
     async def test_stops_resource_collectors(self, clean_agent_state) -> None:
         """cancel_background_tasks() stops ResourceCollectors on each agent."""
-        from sova.dashboard.services.agent_lifecycle import cancel_background_tasks
-        from sova.dashboard.services.agent_pool import _get_project_agents
+        from sova.runs.pool import _get_project_agents
+        from sova.runs.resource import cancel_background_tasks
 
         pa = _get_project_agents()
         mock_process = MagicMock()
@@ -203,8 +203,8 @@ class TestShutdownTimeout:
 
     async def test_cancel_background_tasks_timeout_on_stuck_task(self) -> None:
         """If a task's CancelledError handler blocks, shutdown still completes."""
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.agent_lifecycle import cancel_background_tasks
+        from sova.runs import resource as agent_resource
+        from sova.runs.resource import cancel_background_tasks
 
         async def _sticky_task() -> None:
             try:
@@ -214,7 +214,7 @@ class TestShutdownTimeout:
 
         task = asyncio.create_task(_sticky_task())
         await asyncio.sleep(0)  # let the task reach its sleep so cancellation lands inside the sticky handler
-        agent_lifecycle._background_tasks.add(task)
+        agent_resource._background_tasks.add(task)
 
         try:
             with capture_logs() as logs:
@@ -222,7 +222,7 @@ class TestShutdownTimeout:
             warnings = [e["event"] for e in logs if e["log_level"] == "warning"]
             assert warnings == ["cancel_background_tasks.timeout"]
         finally:
-            agent_lifecycle._background_tasks.discard(task)
+            agent_resource._background_tasks.discard(task)
             if not task.done():
                 task.cancel()
                 try:
@@ -243,7 +243,7 @@ class TestShutdownTimeout:
         sweep = asyncio.create_task(_hang())
 
         with (
-            patch("sova.dashboard.services.agent_lifecycle.cancel_background_tasks", new_callable=AsyncMock),
+            patch("sova.runs.resource.cancel_background_tasks", new_callable=AsyncMock),
             patch("sova.dashboard.routers.agents._ws_manager") as mock_ws,
             patch("sova.dashboard.services.batch_service.cancel_all_batches", new_callable=AsyncMock),
         ):
@@ -263,9 +263,9 @@ class TestWaitAndFinalizeCancellation:
 
     async def test_cancellation_terminates_process(self) -> None:
         """When _wait_and_finalize is cancelled, it terminates the agent process."""
-        from sova.dashboard.services.agent_lifecycle import _wait_and_finalize
-        from sova.dashboard.services.agent_pool import AgentState, _get_project_agents
         from sova.ipc.testing import MockAgentProcess
+        from sova.runs.finalize import _wait_and_finalize
+        from sova.runs.pool import AgentState, _get_project_agents
 
         pa = _get_project_agents()
         process = MockAgentProcess(should_hang=True)

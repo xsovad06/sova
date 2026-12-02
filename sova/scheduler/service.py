@@ -15,13 +15,9 @@ import time
 from collections.abc import Awaitable, Callable
 
 from sova.utils.logging import get_logger
+from sova.utils.service_manager import STDERR_LOG_ENV, STDOUT_LOG_ENV
 
 log = get_logger(component="scheduler.service")
-
-# Paths the service manager opened for stdout and stderr, exported by the unit or plist so SIGHUP can
-# reopen them after a log rotation. Unset (journald, a terminal) means there is nothing to reopen.
-STDOUT_LOG_ENV = "SOVA_SERVER_LOG"
-STDERR_LOG_ENV = "SOVA_SERVER_ERR_LOG"
 
 # systemd asks for a ping within WatchdogSec. Pinging at a quarter of it, on a fixed schedule, leaves room for
 # a probe that takes seconds and for a failed beat without the gap between pings ever reaching WatchdogSec.
@@ -30,25 +26,6 @@ _WATCHDOG_PING_FRACTION = 0.25
 # Consecutive failed probes before a ping is withheld. One slow or failed probe (a SQLite write stall, a
 # backup) must not restart the server; only a sustained failure should.
 _WATCHDOG_FAILURES_BEFORE_WITHHOLD = 3
-
-
-def is_service_managed() -> bool:
-    """True when a service manager owns this process's log files (a log env var is set).
-
-    SIGHUP is only taken over in that case. An interactive server keeps the default action, so closing
-    its terminal still stops it instead of leaving a server on a dead tty that holds the port.
-    """
-    return bool(os.environ.get(STDOUT_LOG_ENV) or os.environ.get(STDERR_LOG_ENV))
-
-
-def agents_outlive_server() -> bool:
-    """True when a service manager runs this server, so a shutdown leaves its agents for the next one to adopt.
-
-    Under systemd (``NOTIFY_SOCKET``) or launchd (the log env vars) the service restarts the server and
-    startup recovery adopts what is still running. An interactive server (Ctrl+C, ``sova dashboard``) has no
-    such successor, so it stops its agents on the way out instead of leaving them running unmanaged.
-    """
-    return bool(os.environ.get("NOTIFY_SOCKET")) or is_service_managed()
 
 
 def sd_notify(state: str) -> bool:

@@ -119,13 +119,13 @@ removes the primary runaway-loop stop for exactly the providers the migration ad
   to pick its own model, and `WorkflowEngine._update_step_execution` writes that step's
   `CostRecord` whenever there is cost, token usage, or a reported model (not only `cost_usd > 0`,
   which a Codex step's always-`$0` cost would never satisfy). The dashboard spawn path mirrors both
-  halves via `AgentState.runtime_model`/token fields (`sova/dashboard/services/agent_output.py`) and
-  `agent_db.py:_record_cost()`, gated on `last_result_cost is not None or runtime_model is not None`.
+  halves via `AgentState.runtime_model`/token fields (`sova/runs/output.py`) and
+  `sova/runs/db.py:_record_cost()`, gated on `last_result_cost is not None or runtime_model is not None`.
   Net effect: a Codex-executed step's `CostRecord.model` names the model Codex ran, and the record
   exists at all despite the $0 cost, rather than the Claude id `agent.model` resolved to before the
   runtime was even chosen, and rather than silently writing nothing.
   `CostRecord.cost_source` (nullable `String(20)`, migration 037) now persists this provenance from
-  all three writers (`WorkflowEngine._update_step_execution`, `agent_db._record_cost`, and
+  all three writers (`WorkflowEngine._update_step_execution`, `sova.runs.db._record_cost`, and
   `sova/llm/cost.py:record_cost()`, the latter used by `TriageRole`), so a Codex run's `$0.00` in
   the dashboard cost views is distinguishable from a genuine priced zero; NULL still means legacy
   (pre-#1128) data. By-source/by-model aggregation that consumes the column in the dashboard UI
@@ -139,7 +139,7 @@ removes the primary runaway-loop stop for exactly the providers the migration ad
   and the remainder as the provider record, so Codex's tokens are never folded into a record
   labelled with the extraction call's Claude model, and the provider record reads `priced` however
   the calls were ordered. The dashboard's Claude Code spawn path
-  (`agent_output.py:_parse_stream_line`'s inline `"result"` branch) now also builds its
+  (`sova/runs/output.py:_parse_stream_line`'s inline `"result"` branch) now also builds its
   `LLMResult` via the shared `build_claude_cli_result()` helper and sets `agent.runtime_model` from
   the real model id it carries, instead of leaving that field unset for the only runtime whose
   stream parser is `None`; `_record_cost()`'s fallback chain additionally excludes the literal

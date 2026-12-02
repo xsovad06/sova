@@ -1,4 +1,4 @@
-"""Tests for sova.dashboard.services.agent_adopt: adopting agents that outlived the previous server."""
+"""Tests for sova.runs.adopt: adopting agents that outlived the previous server."""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from sova.dashboard.services import agent_adopt
-from sova.dashboard.services.agent_pool import ProjectAgents
 from sova.ipc.control import EXIT_OUTCOME_UNKNOWN, FileAgentProcess
+from sova.runs import adopt as agent_adopt
+from sova.runs.pool import ProjectAgents
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -41,10 +41,10 @@ def _run(run_id: int = 11, pid: int = 4242, issue: str | None = "77") -> MagicMo
 def background():
     """Neutralise the tasks adoption starts; each is an AsyncMock so create_task has a coroutine."""
     with (
-        patch("sova.dashboard.services.agent_output._read_output", new=AsyncMock()) as reader,
-        patch("sova.dashboard.services.agent_output._read_stderr", new=AsyncMock()) as stderr,
-        patch("sova.dashboard.services.agent_finalize._wait_and_finalize", new=AsyncMock()) as finalize,
-        patch("sova.dashboard.services.agent_resource._start_resource_monitoring") as monitoring,
+        patch("sova.runs.output._read_output", new=AsyncMock()) as reader,
+        patch("sova.runs.output._read_stderr", new=AsyncMock()) as stderr,
+        patch("sova.runs.finalize._wait_and_finalize", new=AsyncMock()) as finalize,
+        patch("sova.runs.resource._start_resource_monitoring") as monitoring,
     ):
         yield {"reader": reader, "stderr": stderr, "finalize": finalize, "monitoring": monitoring}
 
@@ -71,7 +71,7 @@ class TestAdoptOrphanedRun:
         background["monitoring"].assert_called_once()
 
     async def test_the_adopted_run_is_seen_by_the_issue_conflict_check(self, tmp_path: Path, background) -> None:
-        from sova.dashboard.services.agent_validation import _check_issue_conflict
+        from sova.runs.validation import _check_issue_conflict
 
         pa = ProjectAgents(project_dir=tmp_path)
         with patch.object(agent_adopt, "_pool_for", return_value=pa):
@@ -131,12 +131,8 @@ class TestDeriveExitCode:
         from contextlib import ExitStack
 
         stack = ExitStack()
-        stack.enter_context(
-            patch("sova.dashboard.services.agent_db._get_task_run_status", new=AsyncMock(return_value=status))
-        )
-        stack.enter_context(
-            patch("sova.dashboard.services.agent_recovery._find_completion_handoff", return_value=handoff)
-        )
+        stack.enter_context(patch("sova.runs.db._get_task_run_status", new=AsyncMock(return_value=status)))
+        stack.enter_context(patch("sova.runs.recovery._find_completion_handoff", return_value=handoff))
         return stack
 
     @staticmethod
@@ -219,7 +215,7 @@ class TestDeriveExitCodeFromRuntimeAndPr:
             '{"type":"thread.started","thread_id":"t"}\n{"type":"turn.completed","usage":{}}\n', encoding="utf-8"
         )
         with (
-            patch("sova.dashboard.services.agent_db._get_task_run_status", new=AsyncMock(return_value="running")),
+            patch("sova.runs.db._get_task_run_status", new=AsyncMock(return_value="running")),
             patch.object(agent_adopt, "_fresh_stream_parser", return_value=CodexStreamParser()),
         ):
             assert await agent_adopt._derive_exit_code(1, None, None, tmp_path, stdout, role="command:/x") == 0
@@ -230,7 +226,7 @@ class TestDeriveExitCodeFromRuntimeAndPr:
         stdout = tmp_path / "1.stdout"
         stdout.write_text('{"type":"turn.failed","error":{"message":"boom"}}\n', encoding="utf-8")
         with (
-            patch("sova.dashboard.services.agent_db._get_task_run_status", new=AsyncMock(return_value="running")),
+            patch("sova.runs.db._get_task_run_status", new=AsyncMock(return_value="running")),
             patch.object(agent_adopt, "_fresh_stream_parser", return_value=CodexStreamParser()),
         ):
             assert await agent_adopt._derive_exit_code(1, None, None, tmp_path, stdout, role="command:/x") == 1
@@ -243,7 +239,7 @@ class TestDeriveExitCodeFromRuntimeAndPr:
             tmp_path, DashboardHandoff(source="reviewer", status="awaiting_action", pr_number=42, summary="reviewed")
         )
         other = DashboardHandoff(source="reviewer", status="awaiting_action", pr_number=43, summary="other pr")
-        with patch("sova.dashboard.services.agent_db._get_task_run_status", new=AsyncMock(return_value="running")):
+        with patch("sova.runs.db._get_task_run_status", new=AsyncMock(return_value="running")):
             done = await agent_adopt._derive_exit_code(
                 1, None, started, tmp_path, tmp_path / "1.stdout", role="reviewer", pr_number=42
             )
@@ -360,8 +356,8 @@ class TestAdoptedCommandWorktree:
         run.branch_name = "feat/x"
         with (
             patch.object(agent_adopt, "_pool_for", return_value=pa),
-            patch("sova.dashboard.services.agent_context._resolve_issue_worktree", new=AsyncMock()) as resolve,
-            patch("sova.dashboard.services.agent_context._resolve_branch_name", new=AsyncMock()) as branch,
+            patch("sova.runs.context._resolve_issue_worktree", new=AsyncMock()) as resolve,
+            patch("sova.runs.context._resolve_branch_name", new=AsyncMock()) as branch,
             patch("sova.git.worktree.ensure_worktree_usable", new=AsyncMock()) as usable,
             patch("sova.git.worktree.create_worktree", new=AsyncMock()) as create,
             patch("sova.utils.shell.run", new=AsyncMock()) as shell,
@@ -399,7 +395,7 @@ class TestStreamParserOnAdoption:
         pa = ProjectAgents(project_dir=tmp_path)
         with (
             patch.object(agent_adopt, "_pool_for", return_value=pa),
-            patch("sova.dashboard.services.agent_lifecycle.get_runtime", return_value=runtime),
+            patch("sova.runs.lifecycle.get_runtime", return_value=runtime),
         ):
             assert await agent_adopt.adopt_orphaned_run(run, tmp_path) is True
 
@@ -412,7 +408,7 @@ class TestStreamParserOnAdoption:
         pa = ProjectAgents(project_dir=tmp_path)
         with (
             patch.object(agent_adopt, "_pool_for", return_value=pa),
-            patch("sova.dashboard.services.agent_lifecycle.get_runtime") as get_runtime,
+            patch("sova.runs.lifecycle.get_runtime") as get_runtime,
         ):
             assert await agent_adopt.adopt_orphaned_run(_run(), tmp_path) is True
 
@@ -431,7 +427,7 @@ class TestStreamParserOnAdoption:
         pa = ProjectAgents(project_dir=tmp_path)
         with (
             patch.object(agent_adopt, "_pool_for", return_value=pa),
-            patch("sova.dashboard.services.agent_lifecycle.get_runtime", return_value=runtime),
+            patch("sova.runs.lifecycle.get_runtime", return_value=runtime),
         ):
             assert await agent_adopt.adopt_orphaned_run(run, tmp_path) is True
 
@@ -446,9 +442,7 @@ class TestRuntimeBuildFailureOnAdoption:
         pa = ProjectAgents(project_dir=tmp_path)
         with (
             patch.object(agent_adopt, "_pool_for", return_value=pa),
-            patch(
-                "sova.dashboard.services.agent_lifecycle.get_runtime", side_effect=RuntimeError("runtime config broken")
-            ),
+            patch("sova.runs.lifecycle.get_runtime", side_effect=RuntimeError("runtime config broken")),
         ):
             assert await agent_adopt.adopt_orphaned_run(run, tmp_path) is True
 
@@ -544,16 +538,16 @@ class TestAdoptionClaim:
 
 class TestUnknownOutcomeFinalization:
     def test_classified_as_interrupted_not_failed(self) -> None:
-        from sova.dashboard.services.agent_db import _classify_exit_status
         from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
+        from sova.runs.db import _classify_exit_status
 
         agent = MagicMock()
         agent.process.termination_record = None
         assert _classify_exit_status(EXIT_OUTCOME_UNKNOWN, agent) == ("interrupted", "outcome_unknown")
 
     def test_the_failure_message_says_the_outcome_is_unknown(self) -> None:
-        from sova.dashboard.services.agent_db import _build_exit_failure_message
         from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
+        from sova.runs.db import _build_exit_failure_message
 
         message = _build_exit_failure_message(EXIT_OUTCOME_UNKNOWN, [], None)
         assert message.startswith("Outcome unknown")
@@ -562,9 +556,9 @@ class TestUnknownOutcomeFinalization:
     async def test_finalize_neither_notifies_a_failure_nor_fails_the_lifecycle_phase(self, tmp_path: Path) -> None:
         import asyncio
 
-        from sova.dashboard.services import agent_finalize
-        from sova.dashboard.services.agent_pool import AgentState
         from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState
 
         process = MagicMock()
         process.wait = AsyncMock(return_value=EXIT_OUTCOME_UNKNOWN)
@@ -576,30 +570,30 @@ class TestUnknownOutcomeFinalization:
         with (
             patch.object(agent_finalize, "_wait_with_terminal_check", new=AsyncMock(return_value=EXIT_OUTCOME_UNKNOWN)),
             patch.object(agent_finalize, "_finalize_task_run", new=finalize_task_run),
-            patch("sova.dashboard.services.agent_resource._finalize_resource_monitoring", new=AsyncMock()),
+            patch("sova.runs.resource._finalize_resource_monitoring", new=AsyncMock()),
             patch.object(agent_finalize, "_get_task_run_status", new=AsyncMock(return_value="interrupted")),
             patch.object(agent_finalize, "_announce_agent_finished", new=AsyncMock()),
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new=AsyncMock()) as phase,
+            patch("sova.runs.approval._finalize_lifecycle_phase", new=AsyncMock()) as phase,
             patch("sova.ipc.notifications.notify") as notify,
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new=AsyncMock()) as handoff,
+            patch("sova.runs.handoff._process_auto_handoff", new=AsyncMock()) as handoff,
         ):
             await asyncio.wait_for(agent_finalize._wait_and_finalize(pa, agent), timeout=10)
 
         assert finalize_task_run.await_args.kwargs["exit_code"] == EXIT_OUTCOME_UNKNOWN
         notify.assert_not_called()
-        phase.assert_awaited_once()  # the phase is stopped, not failed: see lifecycle_service.finalize_phase_from_run
+        phase.assert_awaited_once()  # the phase is stopped, not failed: see issue_lifecycle.finalize_phase_from_run
         handoff.assert_not_called()
 
     def test_the_feed_detail_hides_the_sentinel(self) -> None:
         from decimal import Decimal
 
-        from sova.dashboard.services import agent_db
         from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
+        from sova.runs import db as agent_db
 
         agent = MagicMock()
         agent.issue = "77"
         agent.role = "developer"
-        with patch.object(agent_db, "emit_safe") as emit:
+        with patch.object(agent_db.hooks, "emit_feed") as emit:
             agent_db._emit_finalize_event(
                 5, status="interrupted", exit_code=EXIT_OUTCOME_UNKNOWN, agent=agent, cost=Decimal("0")
             )
@@ -608,9 +602,9 @@ class TestUnknownOutcomeFinalization:
     async def test_a_merge_role_with_unknown_outcome_but_a_merged_pr_notifies_success(self, tmp_path: Path) -> None:
         import asyncio
 
-        from sova.dashboard.services import agent_finalize
-        from sova.dashboard.services.agent_pool import AgentState
         from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState
 
         process = MagicMock()
         agent = AgentState(
@@ -632,11 +626,11 @@ class TestUnknownOutcomeFinalization:
             ),
             patch.object(agent_finalize, "_validate_pipeline_outcome", new=AsyncMock(return_value="")),
             patch.object(agent_finalize, "_finalize_task_run", new=finalize_task_run),
-            patch("sova.dashboard.services.agent_resource._finalize_resource_monitoring", new=AsyncMock()),
+            patch("sova.runs.resource._finalize_resource_monitoring", new=AsyncMock()),
             patch.object(agent_finalize, "_get_task_run_status", new=AsyncMock(return_value="done")),
             patch.object(agent_finalize, "_announce_agent_finished", new=AsyncMock()),
             patch("sova.ipc.notifications.notify") as notify,
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new=AsyncMock()),
+            patch("sova.runs.handoff._process_auto_handoff", new=AsyncMock()),
         ):
             await asyncio.wait_for(agent_finalize._wait_and_finalize(pa, agent), timeout=10)
 
@@ -645,8 +639,8 @@ class TestUnknownOutcomeFinalization:
         assert "finished" in notify.call_args.kwargs["subtitle"]
 
     async def test_the_lifecycle_phase_is_stopped_not_failed(self) -> None:
-        from sova.dashboard.services import lifecycle_service
         from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
+        from sova.runs import issue_lifecycle
 
         run = MagicMock()
         run.lifecycle_id = 3
@@ -658,12 +652,12 @@ class TestUnknownOutcomeFinalization:
         session.get = AsyncMock(return_value=run)
 
         with (
-            patch.object(lifecycle_service, "infer_phase_from_role", return_value="develop"),
-            patch.object(lifecycle_service, "get_lifecycle", new=AsyncMock(return_value=None)),
-            patch.object(lifecycle_service, "stop_phase", new=AsyncMock()) as stop,
-            patch.object(lifecycle_service, "fail_phase", new=AsyncMock()) as fail,
+            patch.object(issue_lifecycle, "infer_phase_from_role", return_value="develop"),
+            patch.object(issue_lifecycle, "get_lifecycle", new=AsyncMock(return_value=None)),
+            patch.object(issue_lifecycle, "stop_phase", new=AsyncMock()) as stop,
+            patch.object(issue_lifecycle, "fail_phase", new=AsyncMock()) as fail,
         ):
-            await lifecycle_service.finalize_phase_from_run(session, 5, EXIT_OUTCOME_UNKNOWN)
+            await issue_lifecycle.finalize_phase_from_run(session, 5, EXIT_OUTCOME_UNKNOWN)
 
         stop.assert_awaited_once()
         fail.assert_not_called()
@@ -673,15 +667,15 @@ class TestPoolFor:
     def test_picks_the_pool_that_owns_the_project_dir(self, tmp_path: Path) -> None:
         other = ProjectAgents(project_dir=tmp_path / "other")
         mine = ProjectAgents(project_dir=tmp_path)
-        with patch("sova.dashboard.services.agent_pool.list_all_pools", return_value={"a": other, "b": mine}):
+        with patch("sova.runs.pool.list_all_pools", return_value={"a": other, "b": mine}):
             assert agent_adopt._pool_for(tmp_path) is mine
 
     def test_falls_back_to_the_default_pool(self, tmp_path: Path) -> None:
         default = ProjectAgents(project_dir=tmp_path)
         with (
-            patch("sova.dashboard.services.agent_pool.list_all_pools", return_value={}),
+            patch("sova.runs.pool.list_all_pools", return_value={}),
             patch("sova.config.registry.find_slug_for_path", return_value=None),
-            patch("sova.dashboard.services.agent_pool._get_project_agents", return_value=default) as get,
+            patch("sova.runs.pool._get_project_agents", return_value=default) as get,
         ):
             assert agent_adopt._pool_for(tmp_path) is default
         get.assert_called_once_with(None)
@@ -698,7 +692,7 @@ class TestShutdownLeavesFileBackedAgentsRunning:
         monkeypatch.setenv("NOTIFY_SOCKET", "/run/systemd/notify")
         from types import SimpleNamespace
 
-        from sova.dashboard.services.agent_finalize import _wait_and_finalize
+        from sova.runs.finalize import _wait_and_finalize
 
         proc = MagicMock()
         proc.pid = 4242
@@ -706,7 +700,7 @@ class TestShutdownLeavesFileBackedAgentsRunning:
         process = FileAgentProcess(proc, stdout_path=tmp_path / "1.stdout", stderr_path=tmp_path / "1.stderr")
         agent = SimpleNamespace(run_id=1, process=process, project_dir=tmp_path)
 
-        target = "sova.dashboard.services.agent_finalize._wait_with_terminal_check"
+        target = "sova.runs.finalize._wait_with_terminal_check"
         controller = MagicMock()
         with patch(target, side_effect=asyncio.CancelledError):
             with pytest.raises(asyncio.CancelledError):
@@ -722,7 +716,7 @@ class TestShutdownLeavesFileBackedAgentsRunning:
         import asyncio
         from types import SimpleNamespace
 
-        from sova.dashboard.services.agent_finalize import _wait_and_finalize
+        from sova.runs.finalize import _wait_and_finalize
 
         monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
         monkeypatch.delenv("SOVA_SERVER_LOG", raising=False)
@@ -734,7 +728,7 @@ class TestShutdownLeavesFileBackedAgentsRunning:
         process = FileAgentProcess(proc, stdout_path=tmp_path / "1.stdout", stderr_path=tmp_path / "1.stderr")
         agent = SimpleNamespace(run_id=1, process=process, project_dir=tmp_path)
 
-        target = "sova.dashboard.services.agent_finalize._wait_with_terminal_check"
+        target = "sova.runs.finalize._wait_with_terminal_check"
         with patch(target, side_effect=asyncio.CancelledError):
             with pytest.raises(asyncio.CancelledError):
                 await _wait_and_finalize(MagicMock(), agent)
@@ -751,9 +745,11 @@ class TestAdoptedRunFollowUpPool:
         import asyncio
 
         from sova.config.context import clear_project_context, set_project_context
-        from sova.dashboard.services import agent_finalize, agent_lifecycle, agent_pool
-        from sova.dashboard.services.agent_pool import AgentState, _get_project_agents
         from sova.ipc.handoff import DashboardHandoff, HandoffAction, write_handoff_file
+        from sova.runs import finalize as agent_finalize
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs import pool as agent_pool
+        from sova.runs.pool import AgentState, _get_project_agents
 
         alpha, beta = tmp_path / "alpha", tmp_path / "beta"
         for d in (alpha, beta):
@@ -789,12 +785,12 @@ class TestAdoptedRunFollowUpPool:
             with (
                 patch.object(agent_finalize, "_wait_with_terminal_check", new=AsyncMock(return_value=0)),
                 patch.object(agent_finalize, "_finalize_task_run", new=AsyncMock(return_value=True)),
-                patch("sova.dashboard.services.agent_resource._finalize_resource_monitoring", new=AsyncMock()),
+                patch("sova.runs.resource._finalize_resource_monitoring", new=AsyncMock()),
                 patch.object(agent_finalize, "_get_task_run_status", new=AsyncMock(return_value="done")),
                 patch.object(agent_finalize, "_announce_agent_finished", new=AsyncMock()),
-                patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new=AsyncMock()),
+                patch("sova.runs.approval._finalize_lifecycle_phase", new=AsyncMock()),
                 patch("sova.ipc.notifications.notify"),
-                patch("sova.dashboard.services.agent_handoff.check_memory_pressure", return_value=(None, None)),
+                patch("sova.runs.handoff.check_memory_pressure", return_value=(None, None)),
                 patch.object(agent_lifecycle, "start_agent", new=start_agent),
             ):
                 await asyncio.wait_for(agent_finalize._wait_and_finalize(pa_beta, agent), timeout=10)

@@ -11,7 +11,10 @@ from sova.adapters.base import AdapterError, TaskAdapter, TaskState
 from sova.config.context import get_project_dir
 from sova.config.loader import load_config
 from sova.dashboard.config_errors import load_config_or_http
-from sova.dashboard.services import control_service, handoff_service, spec_service
+from sova.dashboard.services import spec_service
+from sova.runs import approval as agent_approval
+from sova.runs import handoff_store
+from sova.runs import lifecycle as agent_lifecycle
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.api.spec")
@@ -162,18 +165,18 @@ async def approve_spec(issue_number: str, req: ApproveRequest | None = None) -> 
         raise HTTPException(status_code=404, detail=result["error"])
 
     # Transition the researcher's TaskRun from awaiting_approval to done
-    updated_run_id = await control_service.complete_awaiting_approval_by_issue(issue_number, "done")
+    updated_run_id = await agent_approval.complete_awaiting_approval_by_issue(issue_number, "done")
     if updated_run_id:
         log.info("spec.approve.taskrun_completed", issue=issue_number, run_id=updated_run_id)
 
     await _transition_issue(issue_number, TaskState.RESEARCHED)
 
     # Spawn developer agent, then clear handoff only on success
-    agent_result = await control_service.start_agent(issue_number, role="developer")
+    agent_result = await agent_lifecycle.start_agent(issue_number, role="developer")
     if isinstance(agent_result, dict) and ("error" in agent_result or agent_result.get("status") == "error"):
         detail = agent_result.get("detail") or agent_result.get("error") or "Agent start failed"
         raise HTTPException(status_code=409, detail=detail)
-    handoff_service.clear_handoff(issue=issue_number)
+    handoff_store.clear_handoff(issue=issue_number)
     result["agent"] = agent_result
     return result
 
@@ -199,7 +202,7 @@ async def revise_spec(issue_number: str) -> dict:
         prior = await _issue_state(issue_number)
 
         # An agent already running on the issue refuses the start, so refuse before any state is written.
-        conflict = await control_service.issue_conflict(issue_number)
+        conflict = await agent_lifecycle.issue_conflict(issue_number)
         if conflict:
             raise HTTPException(status_code=409, detail=conflict.get("error") or "Agent start failed")
 
@@ -209,7 +212,7 @@ async def revise_spec(issue_number: str) -> dict:
 
         # Respawn researcher to re-run /spec, then reject the awaiting-approval run and clear handoff on success
         try:
-            agent_result = await control_service.start_agent(issue_number, role="researcher")
+            agent_result = await agent_lifecycle.start_agent(issue_number, role="researcher")
         except Exception:
             if moved:
                 await _restore_state(issue_number, prior)
@@ -222,10 +225,10 @@ async def revise_spec(issue_number: str) -> dict:
 
         # Transition the researcher's TaskRun from awaiting_approval to rejected (spec sent back), only once the
         # revision started: a refused start leaves the run awaiting approval, matching the issue's restored state.
-        updated_run_id = await control_service.complete_awaiting_approval_by_issue(issue_number, "rejected")
+        updated_run_id = await agent_approval.complete_awaiting_approval_by_issue(issue_number, "rejected")
         if updated_run_id:
             log.info("spec.revise.taskrun_rejected", issue=issue_number, run_id=updated_run_id)
-        handoff_service.clear_handoff(issue=issue_number)
+        handoff_store.clear_handoff(issue=issue_number)
         return {"status": "revision_started", "agent": agent_result}
 
 
@@ -233,17 +236,17 @@ async def revise_spec(issue_number: str) -> dict:
 async def skip_spec(issue_number: str) -> dict:
     """Skip spec review and proceed to development."""
     # Transition the researcher's TaskRun from awaiting_approval to done
-    updated_run_id = await control_service.complete_awaiting_approval_by_issue(issue_number, "done")
+    updated_run_id = await agent_approval.complete_awaiting_approval_by_issue(issue_number, "done")
     if updated_run_id:
         log.info("spec.skip.taskrun_completed", issue=issue_number, run_id=updated_run_id)
 
     await _transition_issue(issue_number, TaskState.RESEARCHED)
     # Spawn developer without spec, then clear handoff on success
-    agent_result = await control_service.start_agent(issue_number, role="developer")
+    agent_result = await agent_lifecycle.start_agent(issue_number, role="developer")
     if isinstance(agent_result, dict) and ("error" in agent_result or agent_result.get("status") == "error"):
         detail = agent_result.get("detail") or agent_result.get("error") or "Agent start failed"
         raise HTTPException(status_code=409, detail=detail)
-    handoff_service.clear_handoff(issue=issue_number)
+    handoff_store.clear_handoff(issue=issue_number)
     return {"status": "skipped", "agent": agent_result}
 
 
@@ -255,9 +258,9 @@ async def reject_spec(issue_number: str) -> dict:
         raise HTTPException(status_code=404, detail=result["error"])
 
     # Transition the researcher's TaskRun from awaiting_approval to rejected
-    updated_run_id = await control_service.complete_awaiting_approval_by_issue(issue_number, "rejected")
+    updated_run_id = await agent_approval.complete_awaiting_approval_by_issue(issue_number, "rejected")
     if updated_run_id:
         log.info("spec.reject.taskrun_rejected", issue=issue_number, run_id=updated_run_id)
 
-    handoff_service.clear_handoff(issue=issue_number)
+    handoff_store.clear_handoff(issue=issue_number)
     return result

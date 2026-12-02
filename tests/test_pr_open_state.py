@@ -233,7 +233,7 @@ class TestListOpenPrsWithStateDefaultProjectDir:
     async def test_a_dashboard_caller_supplies_the_startup_default(self, tmp_path: Path) -> None:
         listing = AsyncMock(return_value=[])
         with (
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=tmp_path),
+            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
             patch("sova.work.pr_state.list_open_prs_with_state", new=listing),
         ):
             assert await _safe_prs(None) == []
@@ -508,48 +508,48 @@ class TestRecoverLastPrNumber:
         return MagicMock(github_repo=repo, github_user="u")
 
     async def test_older_open_pr_wins_over_newer_merged_one(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.agent_lifecycle import _first_open_pr
+        from sova.runs.lifecycle import _first_open_pr
 
         states = self._states({300: PROpenState.NOT_OPEN, 200: PROpenState.OPEN, 100: PROpenState.OPEN})
         with (
-            patch("sova.dashboard.services.agent_lifecycle.load_config", return_value=self._cfg()),
+            patch("sova.runs.lifecycle.load_config", return_value=self._cfg()),
             patch("sova.git.pr.get_pr_open_state", new=states),
         ):
             assert await _first_open_pr([300, 200, 100], tmp_path) == 200
 
     async def test_all_not_open_recovers_nothing(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.agent_lifecycle import _first_open_pr
+        from sova.runs.lifecycle import _first_open_pr
 
         states = self._states({300: PROpenState.NOT_OPEN})
         with (
-            patch("sova.dashboard.services.agent_lifecycle.load_config", return_value=self._cfg()),
+            patch("sova.runs.lifecycle.load_config", return_value=self._cfg()),
             patch("sova.git.pr.get_pr_open_state", new=states),
         ):
             assert await _first_open_pr([300], tmp_path) is None
 
     async def test_unknown_falls_back_to_the_newest_unconfirmed(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.agent_lifecycle import _first_open_pr
+        from sova.runs.lifecycle import _first_open_pr
 
         states = self._states({300: PROpenState.UNKNOWN, 200: PROpenState.NOT_OPEN})
         with (
-            patch("sova.dashboard.services.agent_lifecycle.load_config", return_value=self._cfg()),
+            patch("sova.runs.lifecycle.load_config", return_value=self._cfg()),
             patch("sova.git.pr.get_pr_open_state", new=states),
         ):
             assert await _first_open_pr([300, 200], tmp_path) == 300
 
     async def test_no_repo_makes_no_github_call(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.agent_lifecycle import _first_open_pr
+        from sova.runs.lifecycle import _first_open_pr
 
         lookup = AsyncMock()
         with (
-            patch("sova.dashboard.services.agent_lifecycle.load_config", return_value=self._cfg("")),
+            patch("sova.runs.lifecycle.load_config", return_value=self._cfg("")),
             patch("sova.git.pr.get_pr_open_state", new=lookup),
         ):
             assert await _first_open_pr([300, 200], tmp_path) == 300
         lookup.assert_not_awaited()
 
     async def test_deadline_returns_the_candidate_being_looked_up(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         async def _lookup(pr: int, **_kw: object) -> PROpenState:
             if pr == 300:
@@ -558,14 +558,14 @@ class TestRecoverLastPrNumber:
             return PROpenState.OPEN
 
         with (
-            patch("sova.dashboard.services.agent_lifecycle.load_config", return_value=self._cfg()),
+            patch("sova.runs.lifecycle.load_config", return_value=self._cfg()),
             patch("sova.git.pr.get_pr_open_state", new=AsyncMock(side_effect=_lookup)),
             patch.object(agent_lifecycle, "_RECOVER_PR_DEADLINE", 0.01),
         ):
             assert await agent_lifecycle._first_open_pr([300, 200, 100], tmp_path) == 200
 
     async def test_deadline_keeps_an_earlier_unconfirmed_candidate(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         async def _lookup(pr: int, **_kw: object) -> PROpenState:
             if pr == 300:
@@ -574,16 +574,16 @@ class TestRecoverLastPrNumber:
             return PROpenState.OPEN
 
         with (
-            patch("sova.dashboard.services.agent_lifecycle.load_config", return_value=self._cfg()),
+            patch("sova.runs.lifecycle.load_config", return_value=self._cfg()),
             patch("sova.git.pr.get_pr_open_state", new=AsyncMock(side_effect=_lookup)),
             patch.object(agent_lifecycle, "_RECOVER_PR_DEADLINE", 0.01),
         ):
             assert await agent_lifecycle._first_open_pr([300, 200], tmp_path) == 300
 
     async def test_unreadable_config_keeps_the_newest_candidate(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.agent_lifecycle import _first_open_pr
+        from sova.runs.lifecycle import _first_open_pr
 
-        with patch("sova.dashboard.services.agent_lifecycle.load_config", side_effect=ValueError("bad config")):
+        with patch("sova.runs.lifecycle.load_config", side_effect=ValueError("bad config")):
             assert await _first_open_pr([300, 200], tmp_path) == 300
 
 
@@ -594,16 +594,16 @@ class TestDeveloperStartPrNumber:
     async def _pr_for_start(
         tmp_path: Path, requested: int | None, state: PROpenState, *, resuming: bool = False
     ) -> tuple[int | None, AsyncMock]:
-        from sova.dashboard.services.agent_lifecycle import _developer_pr_number
+        from sova.runs.lifecycle import _developer_pr_number
 
         recover = AsyncMock(return_value=500)
         with (
             patch(
-                "sova.dashboard.services.agent_lifecycle.load_config",
+                "sova.runs.lifecycle.load_config",
                 return_value=MagicMock(github_repo="o/r", github_user="u"),
             ),
             patch("sova.git.pr.get_pr_open_state", new=AsyncMock(return_value=state)),
-            patch("sova.dashboard.services.agent_lifecycle._recover_last_pr_number", new=recover),
+            patch("sova.runs.lifecycle._recover_last_pr_number", new=recover),
         ):
             return await _developer_pr_number("42", requested, tmp_path, resuming=resuming), recover
 
@@ -635,7 +635,7 @@ class TestDeveloperStartPrNumber:
         recover.assert_awaited_once()
 
     async def test_start_agent_applies_it_to_developer_runs_only(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         pick = AsyncMock(return_value=None)
         recover = AsyncMock(return_value=None)
@@ -660,7 +660,7 @@ class TestDeveloperStartPrNumber:
         recover.assert_awaited_once_with("42", tmp_path)
 
     async def test_start_agent_resume_with_a_merged_pr_does_not_spawn_with_another_pr(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         class _StopLock:
             async def __aenter__(self) -> None:
@@ -674,11 +674,11 @@ class TestDeveloperStartPrNumber:
         capture = AsyncMock(return_value=None)
         with (
             patch(
-                "sova.dashboard.services.agent_lifecycle.load_config",
+                "sova.runs.lifecycle.load_config",
                 return_value=MagicMock(github_repo="o/r", github_user="u"),
             ),
             patch(
-                "sova.dashboard.services.agent_validation.load_config",
+                "sova.runs.validation.load_config",
                 return_value=MagicMock(github_repo="o/r", github_user="u"),
             ),
             patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value={"GH_TOKEN": "test-token"})),
@@ -687,7 +687,7 @@ class TestDeveloperStartPrNumber:
             patch.object(agent_lifecycle, "_get_project_agents", return_value=agents),
             patch.object(agent_lifecycle, "check_memory_pressure", return_value=(None, None)),
             patch.object(agent_lifecycle, "check_network_connectivity", return_value=(None, None)),
-            patch("sova.dashboard.services.agent_db._capture_pr_head_sha", new=capture),
+            patch("sova.runs.db._capture_pr_head_sha", new=capture),
             pytest.raises(RuntimeError, match="stop here"),
         ):
             await agent_lifecycle.start_agent("42", role="developer", resume_run_id=5, pr_number=88)
@@ -723,9 +723,7 @@ class TestRunKeepsStoredPrForDispatch:
         lookup = AsyncMock(return_value=PROpenState.NOT_OPEN)
         with (
             patch("sova.cli.commands.run.load_config", return_value=ProjectConfig(github_repo="o/r")),
-            patch(
-                "sova.dashboard.services.agent_validation.load_config", return_value=ProjectConfig(github_repo="o/r")
-            ),
+            patch("sova.runs.validation.load_config", return_value=ProjectConfig(github_repo="o/r")),
             patch("sova.adapters.create_adapter", return_value=MagicMock()),
             patch("sova.db.session.init_db", new=AsyncMock()),
             patch("sova.utils.logging.setup_logging"),
@@ -790,9 +788,7 @@ class TestDeveloperResumeWithClosedCheckpointPr:
         lookup = AsyncMock(return_value=PROpenState.NOT_OPEN)
         with (
             patch("sova.cli.commands.run.load_config", return_value=ProjectConfig(github_repo="o/r")),
-            patch(
-                "sova.dashboard.services.agent_validation.load_config", return_value=ProjectConfig(github_repo="o/r")
-            ),
+            patch("sova.runs.validation.load_config", return_value=ProjectConfig(github_repo="o/r")),
             patch("sova.adapters.create_adapter", return_value=adapter),
             patch("sova.db.session.init_db", new=AsyncMock()),
             patch("sova.utils.logging.setup_logging"),
@@ -1074,7 +1070,7 @@ class TestGetWorkItemsStalePr:
             ),
             patch("sova.dashboard.services.work_item_service._load_graph_or_none", new=AsyncMock(return_value=None)),
             patch("sova.dashboard.services.work_item_service.fetch_sova_verdicts", new=AsyncMock(return_value={})),
-            patch("sova.dashboard.services.agent_pool._get_project_agents", MagicMock(return_value=None)),
+            patch("sova.runs.pool._get_project_agents", MagicMock(return_value=None)),
             patch("sova.dashboard.services.work_item_service.load_config", return_value=cfg),
             patch(
                 "sova.work.pr_state.get_pr_open_state",
@@ -1357,7 +1353,7 @@ class TestQueueLastRunPrNumber:
             self._one_queued_issue(),
             patch("sova.dashboard.services.queue_service.load_config", return_value=ProjectConfig(github_repo="o/r")),
             patch("sova.work.pr_state.list_open_prs_with_state", new=listing),
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=Path("/startup")),
+            patch("sova.runs.pool.get_default_project_dir", return_value=Path("/startup")),
         ):
             queue = await queue_service.get_priority_queue(None)
         assert queue[0]["last_run"]["pr_number"] is None
@@ -1387,10 +1383,10 @@ class TestQueueLastRunPrNumber:
             patch("sova.dashboard.services.queue_service.load_config", return_value=ProjectConfig(github_repo="o/r")),
             patch("sova.work.pr_state.list_open_prs_with_state", new=listing),
             patch(
-                "sova.dashboard.services.agent_lifecycle.get_unified_agents",
+                "sova.runs.lifecycle.get_unified_agents",
                 new=AsyncMock(return_value={"agents": [], "completed": []}),
             ),
-            patch("sova.dashboard.services.handoff_service.get_all_handoffs", return_value=[]),
+            patch("sova.runs.handoff_store.get_all_handoffs", return_value=[]),
         ):
             queue, prs, _, _ = await _fetch_all_sources(project_dir=None, slug=None)
         assert queue[0]["last_run"]["pr_number"] is None
@@ -1450,7 +1446,7 @@ class TestFetchOpenPrs:
         listing = AsyncMock(return_value=[{"number": 2}])
         with (
             patch("sova.work.pr_state.list_open_prs_with_state", new=listing),
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=Path("/startup")),
+            patch("sova.runs.pool.get_default_project_dir", return_value=Path("/startup")),
         ):
             assert await queue_service._fetch_open_prs(Path("/p"), None) == [{"number": 2}]
         listing.assert_awaited_once_with(Path("/p"), raise_on_error=True, default_project_dir=Path("/startup"))

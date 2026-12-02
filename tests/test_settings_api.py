@@ -463,7 +463,7 @@ class TestSettingsMaxParallelSync:
             MagicMock(update_config=AsyncMock(return_value={"status": "ok", "key": "max_parallel_agents"})),
         )
         monkeypatch.setattr(
-            "sova.dashboard.services.agent_pool.sync_max_concurrent",
+            "sova.runs.pool.sync_max_concurrent",
             lambda *a, **kw: sync_called.append(True),
         )
         resp = await client.post(
@@ -483,7 +483,7 @@ class TestSettingsMaxParallelSync:
             MagicMock(update_config=AsyncMock(return_value={"status": "ok", "key": "github_repo"})),
         )
         monkeypatch.setattr(
-            "sova.dashboard.services.agent_pool.sync_max_concurrent",
+            "sova.runs.pool.sync_max_concurrent",
             lambda *a, **kw: sync_called.append(True),
         )
         resp = await client.post(

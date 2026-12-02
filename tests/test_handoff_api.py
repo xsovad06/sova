@@ -134,16 +134,16 @@ class TestPerIssueHandoffFiles:
 
 class TestPerIssueHandoffService:
     def test_clear_specific_issue(self, tmp_path: Path, monkeypatch) -> None:
-        from sova.dashboard.services import handoff_service
         from sova.ipc.handoff import DashboardHandoff, write_handoff_file
+        from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_service, "_resolve_project_dir", lambda: tmp_path)
-        handoff_service._handoff_caches.clear()
+        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        handoff_store._handoff_caches.clear()
 
         write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="113", summary="a"))
         write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="114", summary="b"))
 
-        cleared = handoff_service.clear_handoff(issue="113")
+        cleared = handoff_store.clear_handoff(issue="113")
         assert cleared is True
 
         cdir = tmp_path / ".claude" / "agent-control"
@@ -151,16 +151,16 @@ class TestPerIssueHandoffService:
         assert (cdir / "handoff-114.json").exists()
 
     def test_clear_all(self, tmp_path: Path, monkeypatch) -> None:
-        from sova.dashboard.services import handoff_service
         from sova.ipc.handoff import DashboardHandoff, write_handoff_file
+        from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_service, "_resolve_project_dir", lambda: tmp_path)
-        handoff_service._handoff_caches.clear()
+        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        handoff_store._handoff_caches.clear()
 
         write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="113", summary="a"))
         write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="114", summary="b"))
 
-        cleared = handoff_service.clear_all_handoffs()
+        cleared = handoff_store.clear_all_handoffs()
         assert cleared is True
 
         cdir = tmp_path / ".claude" / "agent-control"
@@ -168,31 +168,31 @@ class TestPerIssueHandoffService:
         assert not (cdir / "handoff-114.json").exists()
 
     def test_get_all_handoffs(self, tmp_path: Path, monkeypatch) -> None:
-        from sova.dashboard.services import handoff_service
         from sova.ipc.handoff import DashboardHandoff, write_handoff_file
+        from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_service, "_resolve_project_dir", lambda: tmp_path)
-        handoff_service._handoff_caches.clear()
+        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        handoff_store._handoff_caches.clear()
 
         write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="113", summary="a"))
         write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="114", summary="b"))
 
-        all_h = handoff_service.get_all_handoffs()
+        all_h = handoff_store.get_all_handoffs()
         assert len(all_h) == 2
         issues = {h["issue"] for h in all_h}
         assert issues == {"113", "114"}
 
     def test_get_handoff_with_issue(self, tmp_path: Path, monkeypatch) -> None:
-        from sova.dashboard.services import handoff_service
         from sova.ipc.handoff import DashboardHandoff, write_handoff_file
+        from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_service, "_resolve_project_dir", lambda: tmp_path)
-        handoff_service._handoff_caches.clear()
+        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        handoff_store._handoff_caches.clear()
 
         write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="113", summary="a"))
         write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="114", summary="b"))
 
-        h = handoff_service.get_handoff(issue="113")
+        h = handoff_store.get_handoff(issue="113")
         assert h is not None
         assert h["issue"] == "113"
 
@@ -205,10 +205,10 @@ class TestPerIssueHandoffService:
 class TestHandoffAPI:
     @pytest.fixture(autouse=True)
     def _isolate_handoff(self, tmp_path, monkeypatch):
-        from sova.dashboard.services import handoff_service
+        from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_service, "_resolve_project_dir", lambda: tmp_path)
-        handoff_service._handoff_caches.clear()
+        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        handoff_store._handoff_caches.clear()
 
     async def test_get_handoff_none(self, client: AsyncClient) -> None:
         resp = await client.get("/api/handoff")
@@ -421,7 +421,7 @@ class TestHandoffAPI:
         import json
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         control_dir = tmp_path / ".claude" / "agent-control"
         control_dir.mkdir(parents=True)
@@ -449,7 +449,10 @@ class TestHandoffAPI:
         )
 
         with patch.object(
-            cs, "start_agent", new_callable=AsyncMock, return_value={"status": "started", "run_id": 1, "pid": 123}
+            agent_lifecycle,
+            "start_agent",
+            new_callable=AsyncMock,
+            return_value={"status": "started", "run_id": 1, "pid": 123},
         ) as mock_start:
             resp = await client.post("/api/handoff/execute", json={"action_id": "address_review"})
 
@@ -464,7 +467,7 @@ class TestHandoffAPI:
         import json
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         control_dir = tmp_path / ".claude" / "agent-control"
         control_dir.mkdir(parents=True)
@@ -482,7 +485,10 @@ class TestHandoffAPI:
             )
         )
         with patch.object(
-            cs, "start_agent", new_callable=AsyncMock, return_value={"status": "started", "run_id": 1, "pid": 123}
+            agent_lifecycle,
+            "start_agent",
+            new_callable=AsyncMock,
+            return_value={"status": "started", "run_id": 1, "pid": 123},
         ) as mock_start:
             wrong = await client.post("/api/handoff/execute", json={"action_id": "merge", "issue": "pr:68"})
             right = await client.post("/api/handoff/execute", json={"action_id": "merge", "issue": "pr:67"})
@@ -503,7 +509,7 @@ class TestHandoffAPI:
         import json
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         control_dir = tmp_path / ".claude" / "agent-control"
         control_dir.mkdir(parents=True)
@@ -521,7 +527,7 @@ class TestHandoffAPI:
                 }
             )
         )
-        with patch.object(cs, "start_agent", new_callable=AsyncMock) as mock_start:
+        with patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock) as mock_start:
             resp = await client.post("/api/handoff/execute", json={"action_id": "merge", "issue": ref})
 
         assert resp.status_code == 404
@@ -535,7 +541,7 @@ class TestHandoffAPI:
         import json
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         control_dir = tmp_path / ".claude" / "agent-control"
         control_dir.mkdir(parents=True)
@@ -567,7 +573,10 @@ class TestHandoffAPI:
             )
         )
         with patch.object(
-            cs, "start_agent", new_callable=AsyncMock, return_value={"status": "started", "run_id": 1, "pid": 123}
+            agent_lifecycle,
+            "start_agent",
+            new_callable=AsyncMock,
+            return_value={"status": "started", "run_id": 1, "pid": 123},
         ) as mock_start:
             # The PR of an issue-backed handoff finds it (the PR is the same work), and clears only that issue's file.
             by_pr = await client.post("/api/handoff/execute", json={"action_id": "merge", "issue": "pr:67"})
@@ -764,10 +773,10 @@ class TestHandoffAPI:
 class TestHandoffFallback:
     @pytest.fixture(autouse=True)
     def _isolate(self, tmp_path, monkeypatch):
-        from sova.dashboard.services import handoff_service
+        from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_service, "_resolve_project_dir", lambda: tmp_path)
-        handoff_service._handoff_caches.clear()
+        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        handoff_store._handoff_caches.clear()
 
     async def test_get_handoff_falls_back_to_synthesized(self, client: AsyncClient, monkeypatch) -> None:
         from unittest.mock import AsyncMock
@@ -788,7 +797,7 @@ class TestHandoffFallback:
             ],
         }
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.get_synthesized_handoff",
+            "sova.runs.handoff_store.get_synthesized_handoff",
             AsyncMock(return_value=synthesized),
         )
 
@@ -820,7 +829,7 @@ class TestHandoffFallback:
 
         mock_synth = AsyncMock(return_value={"source": "pr-review-state", "next_actions": []})
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.get_synthesized_handoff",
+            "sova.runs.handoff_store.get_synthesized_handoff",
             mock_synth,
         )
 
@@ -835,7 +844,7 @@ class TestHandoffFallback:
         from unittest.mock import AsyncMock
 
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.get_synthesized_handoff",
+            "sova.runs.handoff_store.get_synthesized_handoff",
             AsyncMock(return_value=None),
         )
 
@@ -852,10 +861,10 @@ class TestHandoffFallback:
 class TestExecuteHandoffAction:
     @pytest.fixture(autouse=True)
     def _isolate(self, tmp_path, monkeypatch):
-        from sova.dashboard.services import handoff_service
+        from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_service, "_resolve_project_dir", lambda: tmp_path)
-        handoff_service._handoff_caches.clear()
+        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        handoff_store._handoff_caches.clear()
 
     async def test_execute_synthesized_handoff_action(self, client: AsyncClient, monkeypatch) -> None:
         from unittest.mock import AsyncMock, MagicMock
@@ -880,16 +889,16 @@ class TestExecuteHandoffAction:
             ],
         }
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.get_synthesized_handoff",
+            "sova.runs.handoff_store.get_synthesized_handoff",
             AsyncMock(return_value=synthesized),
         )
         monkeypatch.setattr(
-            "sova.dashboard.services.control_service.start_agent",
+            "sova.runs.lifecycle.start_agent",
             AsyncMock(return_value={"status": "started", "run_id": 1}),
         )
         mock_invalidate = MagicMock()
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.invalidate_synthesis_cache",
+            "sova.runs.handoff_store.invalidate_synthesis_cache",
             mock_invalidate,
         )
 
@@ -903,7 +912,7 @@ class TestExecuteHandoffAction:
         from unittest.mock import AsyncMock
 
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.get_synthesized_handoff",
+            "sova.runs.handoff_store.get_synthesized_handoff",
             AsyncMock(
                 return_value={
                     "source": "pr-review-state",
@@ -919,7 +928,7 @@ class TestExecuteHandoffAction:
         from unittest.mock import AsyncMock
 
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.get_synthesized_handoff",
+            "sova.runs.handoff_store.get_synthesized_handoff",
             AsyncMock(return_value=None),
         )
 
@@ -937,24 +946,24 @@ class TestExecuteSpecActions:
 
     @pytest.fixture(autouse=True)
     def _isolate(self, tmp_path, monkeypatch):
-        from sova.dashboard.services import handoff_service
+        from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_service, "_resolve_project_dir", lambda: tmp_path)
-        handoff_service._handoff_caches.clear()
+        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        handoff_store._handoff_caches.clear()
 
     async def test_approve_spec_calls_resume_from_approval(self, client: AsyncClient, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.get_synthesized_handoff",
+            "sova.runs.handoff_store.get_synthesized_handoff",
             AsyncMock(return_value=None),
         )
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.find_awaiting_approval_run",
+            "sova.runs.handoff_store.find_awaiting_approval_run",
             AsyncMock(return_value=42),
         )
         monkeypatch.setattr(
-            "sova.dashboard.services.control_service.resume_from_approval",
+            "sova.runs.approval.resume_from_approval",
             AsyncMock(return_value={"run_id": 100, "resumed_from": 42, "issue": "258", "role": "researcher"}),
         )
 
@@ -968,15 +977,15 @@ class TestExecuteSpecActions:
         from unittest.mock import AsyncMock
 
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.get_synthesized_handoff",
+            "sova.runs.handoff_store.get_synthesized_handoff",
             AsyncMock(return_value=None),
         )
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.find_awaiting_approval_run",
+            "sova.runs.handoff_store.find_awaiting_approval_run",
             AsyncMock(return_value=42),
         )
         monkeypatch.setattr(
-            "sova.dashboard.services.control_service.reject_spec",
+            "sova.runs.approval.reject_spec",
             AsyncMock(return_value={"run_id": 42, "issue": "258", "status": "rejected"}),
         )
 
@@ -990,11 +999,11 @@ class TestExecuteSpecActions:
         from unittest.mock import AsyncMock
 
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.get_synthesized_handoff",
+            "sova.runs.handoff_store.get_synthesized_handoff",
             AsyncMock(return_value=None),
         )
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.find_awaiting_approval_run",
+            "sova.runs.handoff_store.find_awaiting_approval_run",
             AsyncMock(return_value=None),
         )
 
@@ -1005,15 +1014,15 @@ class TestExecuteSpecActions:
         from unittest.mock import AsyncMock
 
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.get_synthesized_handoff",
+            "sova.runs.handoff_store.get_synthesized_handoff",
             AsyncMock(return_value=None),
         )
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.find_awaiting_approval_run",
+            "sova.runs.handoff_store.find_awaiting_approval_run",
             AsyncMock(return_value=42),
         )
         monkeypatch.setattr(
-            "sova.dashboard.services.control_service.resume_from_approval",
+            "sova.runs.approval.resume_from_approval",
             AsyncMock(return_value={"error": "conflict", "detail": "Already claimed"}),
         )
 
@@ -1030,7 +1039,7 @@ class TestRejectSpec:
     """DB-level tests for the reject_spec service function."""
 
     async def test_reject_success(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import reject_spec
+        from sova.runs.approval import reject_spec
 
         async with await get_session() as session, session.begin():
             run = TaskRun(issue_number="80", role="researcher", status="awaiting_approval")
@@ -1048,13 +1057,13 @@ class TestRejectSpec:
         assert updated.status == "rejected"
 
     async def test_reject_not_found(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import reject_spec
+        from sova.runs.approval import reject_spec
 
         result = await reject_spec(999999)
         assert result["error"] == "not_found"
 
     async def test_reject_wrong_status(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import reject_spec
+        from sova.runs.approval import reject_spec
 
         async with await get_session() as session, session.begin():
             run = TaskRun(issue_number="81", role="researcher", status="done")
@@ -1076,7 +1085,7 @@ class TestFindAwaitingApprovalRun:
     """DB-level tests for the handoff router helper."""
 
     async def test_finds_most_recent(self) -> None:
-        from sova.dashboard.services.handoff_service import find_awaiting_approval_run
+        from sova.runs.handoff_store import find_awaiting_approval_run
 
         async with await get_session() as session, session.begin():
             older = TaskRun(issue_number="90", role="researcher", status="awaiting_approval")
@@ -1088,13 +1097,13 @@ class TestFindAwaitingApprovalRun:
         assert result == newer.id
 
     async def test_returns_none_when_no_match(self) -> None:
-        from sova.dashboard.services.handoff_service import find_awaiting_approval_run
+        from sova.runs.handoff_store import find_awaiting_approval_run
 
         result = await find_awaiting_approval_run("nonexistent")
         assert result is None
 
     async def test_ignores_non_awaiting_runs(self) -> None:
-        from sova.dashboard.services.handoff_service import find_awaiting_approval_run
+        from sova.runs.handoff_store import find_awaiting_approval_run
 
         async with await get_session() as session, session.begin():
             run = TaskRun(issue_number="91", role="researcher", status="done")
@@ -1113,10 +1122,10 @@ class TestFindAwaitingApprovalRun:
 class TestExecuteHandoffActionBranches:
     @pytest.fixture(autouse=True)
     def _isolate(self, tmp_path, monkeypatch):
-        from sova.dashboard.services import handoff_service
+        from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_service, "_resolve_project_dir", lambda: tmp_path)
-        handoff_service._handoff_caches.clear()
+        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        handoff_store._handoff_caches.clear()
 
     async def test_execute_claude_command_action(self, client: AsyncClient, monkeypatch) -> None:
         from unittest.mock import AsyncMock
@@ -1136,13 +1145,13 @@ class TestExecuteHandoffActionBranches:
             ],
         }
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.get_synthesized_handoff",
+            "sova.runs.handoff_store.get_synthesized_handoff",
             AsyncMock(return_value=synthesized),
         )
         start = AsyncMock(return_value={"status": "started", "run_id": 2})
-        monkeypatch.setattr("sova.dashboard.services.control_service.start_command", start)
+        monkeypatch.setattr("sova.runs.lifecycle.start_command", start)
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.invalidate_synthesis_cache",
+            "sova.runs.handoff_store.invalidate_synthesis_cache",
             lambda *a: None,
         )
 
@@ -1173,7 +1182,7 @@ class TestExecuteHandoffActionBranches:
             ],
         }
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.get_synthesized_handoff",
+            "sova.runs.handoff_store.get_synthesized_handoff",
             AsyncMock(return_value=synthesized),
         )
 
@@ -1194,7 +1203,7 @@ class TestExecuteHandoffActionBranches:
             ],
         }
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.get_synthesized_handoff",
+            "sova.runs.handoff_store.get_synthesized_handoff",
             AsyncMock(return_value=synthesized),
         )
 
@@ -1212,7 +1221,7 @@ class TestExecuteHandoffActionBranches:
             ],
         }
         monkeypatch.setattr(
-            "sova.dashboard.services.handoff_service.get_synthesized_handoff",
+            "sova.runs.handoff_store.get_synthesized_handoff",
             AsyncMock(return_value=synthesized),
         )
 
@@ -1233,7 +1242,7 @@ class TestResumeFromApproval:
         """Successful resume spawns a new agent with resume_run_id."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import resume_from_approval
+        from sova.runs.approval import resume_from_approval
 
         # Seed a TaskRun with awaiting_approval status
         async with await get_session() as session:
@@ -1249,7 +1258,7 @@ class TestResumeFromApproval:
             run_id = run.id
 
         with patch(
-            "sova.dashboard.services.agent_lifecycle.start_agent",
+            "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
             return_value={"status": "started", "pid": 999, "run_id": run_id + 1},
         ) as mock_start:
@@ -1267,14 +1276,14 @@ class TestResumeFromApproval:
 
     async def test_resume_not_found(self) -> None:
         """Resuming a non-existent run returns not_found error."""
-        from sova.dashboard.services.agent_lifecycle import resume_from_approval
+        from sova.runs.approval import resume_from_approval
 
         result = await resume_from_approval(999999)
         assert result["error"] == "not_found"
 
     async def test_resume_wrong_status(self) -> None:
         """Resuming a run with wrong status returns conflict error."""
-        from sova.dashboard.services.agent_lifecycle import resume_from_approval
+        from sova.runs.approval import resume_from_approval
 
         async with await get_session() as session:
             async with session.begin():
@@ -1295,7 +1304,7 @@ class TestResumeFromApproval:
         """Successful resume clears the handoff file for the issue."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import resume_from_approval
+        from sova.runs.approval import resume_from_approval
 
         async with await get_session() as session:
             async with session.begin():
@@ -1310,12 +1319,12 @@ class TestResumeFromApproval:
 
         with (
             patch(
-                "sova.dashboard.services.agent_lifecycle.start_agent",
+                "sova.runs.lifecycle.start_agent",
                 new_callable=AsyncMock,
                 return_value={"status": "started", "pid": 111, "run_id": run_id + 1},
             ),
             patch(
-                "sova.dashboard.services.handoff_service.clear_handoff",
+                "sova.runs.handoff_store.clear_handoff",
             ) as mock_clear,
         ):
             result = await resume_from_approval(run_id)
@@ -1358,7 +1367,7 @@ class TestResumeFromApproval:
         """When start_agent fails, the TaskRun status reverts to awaiting_approval."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import resume_from_approval
+        from sova.runs.approval import resume_from_approval
 
         async with await get_session() as session:
             async with session.begin():
@@ -1373,7 +1382,7 @@ class TestResumeFromApproval:
             run_id = run.id
 
         with patch(
-            "sova.dashboard.services.agent_lifecycle.start_agent",
+            "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
             return_value={"error": "Maximum concurrent agents reached (1)", "running": 1},
         ):
@@ -1390,7 +1399,7 @@ class TestResumeFromApproval:
         """When start_agent fails, the handoff file is NOT cleared."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import resume_from_approval
+        from sova.runs.approval import resume_from_approval
 
         async with await get_session() as session:
             async with session.begin():
@@ -1405,12 +1414,12 @@ class TestResumeFromApproval:
 
         with (
             patch(
-                "sova.dashboard.services.agent_lifecycle.start_agent",
+                "sova.runs.lifecycle.start_agent",
                 new_callable=AsyncMock,
                 return_value={"error": "spawn failed"},
             ),
             patch(
-                "sova.dashboard.services.handoff_service.clear_handoff",
+                "sova.runs.handoff_store.clear_handoff",
             ) as mock_clear,
         ):
             result = await resume_from_approval(run_id)
@@ -1437,7 +1446,7 @@ class TestResumeFromApproval:
         transport = ASGITransport(app=app)
 
         with patch(
-            "sova.dashboard.services.agent_lifecycle.start_agent",
+            "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
             return_value={"error": "spawn_failed", "detail": "Agent process died"},
         ):
@@ -1453,7 +1462,7 @@ class TestResumeFromApproval:
         """Two concurrent resume calls: second one gets conflict due to CAS."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import resume_from_approval
+        from sova.runs.approval import resume_from_approval
 
         async with await get_session() as session:
             async with session.begin():
@@ -1474,7 +1483,7 @@ class TestResumeFromApproval:
             return {"status": "started", "pid": 999, "run_id": run_id + call_count}
 
         with patch(
-            "sova.dashboard.services.agent_lifecycle.start_agent",
+            "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
             side_effect=mock_start,
         ):
@@ -1490,7 +1499,7 @@ class TestResumeFromApproval:
         """When start_agent returns a budget/concurrent error, resume propagates it."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import resume_from_approval
+        from sova.runs.approval import resume_from_approval
 
         async with await get_session() as session:
             async with session.begin():
@@ -1504,7 +1513,7 @@ class TestResumeFromApproval:
             run_id = run.id
 
         with patch(
-            "sova.dashboard.services.agent_lifecycle.start_agent",
+            "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
             return_value={"error": "budget_exceeded", "detail": "Run budget exceeded"},
         ):
@@ -1521,7 +1530,7 @@ class TestResumeFromApproval:
         """Resuming a run with no issue_number still works (skips handoff clear)."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import resume_from_approval
+        from sova.runs.approval import resume_from_approval
 
         async with await get_session() as session:
             async with session.begin():
@@ -1536,12 +1545,12 @@ class TestResumeFromApproval:
 
         with (
             patch(
-                "sova.dashboard.services.agent_lifecycle.start_agent",
+                "sova.runs.lifecycle.start_agent",
                 new_callable=AsyncMock,
                 return_value={"status": "started", "pid": 222, "run_id": run_id + 1},
             ),
             patch(
-                "sova.dashboard.services.handoff_service.clear_handoff",
+                "sova.runs.handoff_store.clear_handoff",
             ) as mock_clear,
         ):
             result = await resume_from_approval(run_id)
@@ -1555,7 +1564,7 @@ class TestResumeFromApproval:
         """When clear_handoff raises, resume still succeeds (non-fatal)."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import resume_from_approval
+        from sova.runs.approval import resume_from_approval
 
         async with await get_session() as session:
             async with session.begin():
@@ -1570,12 +1579,12 @@ class TestResumeFromApproval:
 
         with (
             patch(
-                "sova.dashboard.services.agent_lifecycle.start_agent",
+                "sova.runs.lifecycle.start_agent",
                 new_callable=AsyncMock,
                 return_value={"status": "started", "pid": 333, "run_id": run_id + 1},
             ),
             patch(
-                "sova.dashboard.services.handoff_service.clear_handoff",
+                "sova.runs.handoff_store.clear_handoff",
                 side_effect=OSError("disk full"),
             ),
         ):
@@ -1608,7 +1617,7 @@ class TestHandoffIssueFilter:
             },
         ]
 
-        with patch("sova.dashboard.services.handoff_service.get_all_handoffs", return_value=handoffs):
+        with patch("sova.runs.handoff_store.get_all_handoffs", return_value=handoffs):
             resp = await client.get("/api/handoff?issue=planner")
 
         assert resp.status_code == 200
@@ -1630,7 +1639,7 @@ class TestHandoffIssueFilter:
             },
         ]
 
-        with patch("sova.dashboard.services.handoff_service.get_all_handoffs", return_value=handoffs):
+        with patch("sova.runs.handoff_store.get_all_handoffs", return_value=handoffs):
             resp = await client.get("/api/handoff?issue=planner")
 
         assert resp.status_code == 200

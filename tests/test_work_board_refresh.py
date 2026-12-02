@@ -19,7 +19,6 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from sova.dashboard.services import (
-    agent_finalize,
     queue_service,
     snapshot_service,
     work_board_service,
@@ -29,6 +28,7 @@ from sova.dashboard.services import (
 from sova.dashboard.services.work_refresh_service import RunMark, board_transitions
 from sova.git.conditional import ConditionalProbe, ProbeOutcome
 from sova.git.pr import PRLookupError
+from sova.runs import finalize as agent_finalize
 from sova.utils.shell import ShellResult
 from sova.work import pr_state
 from sova.work import verdict as work_verdict
@@ -282,7 +282,7 @@ def pr_sources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespa
     monkeypatch.setattr(pr_state, "_record_state_transitions", AsyncMock())
     monkeypatch.setattr(pr_state, "get_active_gh_user", AsyncMock(return_value="alice"))
     monkeypatch.setattr(
-        "sova.dashboard.services.agent_lifecycle.get_unified_agents",
+        "sova.runs.lifecycle.get_unified_agents",
         AsyncMock(return_value={"agents": [], "completed": []}),
     )
     return SimpleNamespace(project=tmp_path)
@@ -372,7 +372,7 @@ class TestBoardTransitions:
         cfg = SimpleNamespace(github_repo="owner/repo")
 
         try:
-            with patch.object(agent_finalize, "load_config", return_value=cfg):
+            with patch.object(work_refresh_service, "load_config", return_value=cfg):
                 work_refresh_service.apply_run_changes(project, {1: _mark(10)}, {})
         finally:
             work_verdict.clear_verdict_cache()
@@ -393,7 +393,7 @@ class TestBoardTransitions:
         self, tmp_path: Path, current: dict, invalidated: int, refreshed: int
     ) -> None:
         with (
-            patch.object(agent_finalize, "invalidate_work_item_caches") as invalidate,
+            patch.object(work_refresh_service, "invalidate_work_item_caches") as invalidate,
             patch.object(work_board_service, "refresh_work_snapshots") as refresh,
         ):
             work_refresh_service.apply_run_changes(tmp_path, {1: _mark(10)}, current)
@@ -404,7 +404,7 @@ class TestBoardTransitions:
     async def test_the_producer_invalidates_before_the_tick_it_saw_the_run_leave(self, tmp_path: Path) -> None:
         """A CLI run leaving the active set is seen by the producer alone: it invalidates before sending the tick."""
         from sova.dashboard.routers import agents
-        from sova.dashboard.services.agent_status import AgentStatus
+        from sova.runs.status import AgentStatus
 
         def status(run_id: int) -> AgentStatus:
             return AgentStatus(
@@ -444,14 +444,16 @@ class TestBoardTransitions:
             events.append(f"{message['type']}:{len(message.get('runs', []))}")
 
         with (
-            patch("sova.dashboard.services.agent_status.get_all_agent_statuses", side_effect=statuses),
+            patch("sova.runs.status.get_all_agent_statuses", side_effect=statuses),
             patch.object(manager, "_broadcast", side_effect=broadcast),
             patch.object(agents, "_STATUS_BROADCAST_INTERVAL", 0),
             patch.object(agents, "_build_activity_message", AsyncMock(return_value={"type": "activity"})),
             patch.object(agents, "_build_handoff_message", AsyncMock(return_value={"type": "handoff"})),
             patch.object(agents, "_refresh_work_items_snapshot", AsyncMock()),
             patch.object(
-                agent_finalize, "invalidate_work_item_caches", side_effect=lambda *a, **k: events.append("invalidate")
+                work_refresh_service,
+                "invalidate_work_item_caches",
+                side_effect=lambda *a, **k: events.append("invalidate"),
             ),
         ):
             await manager._produce_loop(tmp_path)
@@ -462,7 +464,7 @@ class TestBoardTransitions:
 
 class TestFinalizeOrder:
     async def test_caches_are_invalidated_before_the_status_write_and_agent_finished(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs.pool import AgentState, ProjectAgents
 
         order: list[str] = []
         agent = AgentState(run_id=5, issue="77", role="developer", process=MagicMock(), project_dir=tmp_path)
@@ -482,14 +484,14 @@ class TestFinalizeOrder:
             patch.object(agent_finalize, "_finalize_task_run", side_effect=finalize_run),
             patch.object(agent_finalize, "_validate_command_outcome", new=AsyncMock()) as validate,
             patch.object(agent_finalize, "_validate_pipeline_outcome", new=AsyncMock(return_value=None)),
-            patch("sova.dashboard.services.agent_resource._finalize_resource_monitoring", new=AsyncMock()),
+            patch("sova.runs.resource._finalize_resource_monitoring", new=AsyncMock()),
             patch.object(agent_finalize, "_get_task_run_status", new=AsyncMock(return_value="done")),
             patch("sova.dashboard.routers.agents._ws_manager.broadcast_event", side_effect=broadcast),
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new=AsyncMock()),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new=AsyncMock()),
             patch("sova.ipc.notifications.notify"),
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new=AsyncMock()),
+            patch("sova.runs.handoff._process_auto_handoff", new=AsyncMock()),
             patch.object(
-                agent_finalize,
+                work_refresh_service,
                 "invalidate_work_item_caches",
                 side_effect=lambda _p, *prs, **_k: order.append(f"invalidated:{list(prs)}"),
             ),
@@ -586,7 +588,7 @@ class TestProbeOnce:
         with (
             patch.object(work_refresh_service, "load_config", return_value=_probe_config()),
             patch.object(ConditionalProbe, "check", check),
-            patch.object(agent_finalize, "invalidate_work_item_caches") as invalidate,
+            patch.object(work_refresh_service, "invalidate_work_item_caches") as invalidate,
             patch("sova.git.pr.list_open_prs", listed),
             patch("sova.supervisor.dependency_graph.invalidate_graph_cache") as invalidate_graph,
         ):
@@ -897,14 +899,14 @@ class TestHandoffChange:
 class TestAnnounceInvalidatesAgain:
     async def test_the_announcement_drops_the_caches_after_the_rollback(self, tmp_path: Path) -> None:
         from sova.dashboard.routers import agents
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
 
         agent = AgentState(run_id=5, issue="77", role="developer", process=None, project_dir=tmp_path)
         agent.pr_number = 42
         order: list[str] = []
         with (
             patch.object(
-                agent_finalize,
+                work_refresh_service,
                 "invalidate_work_item_caches",
                 side_effect=lambda _p, *prs, **kwargs: order.append(f"invalidate:{list(prs)}:{kwargs}"),
             ),
@@ -917,7 +919,7 @@ class TestAnnounceInvalidatesAgain:
             await agent_finalize._announce_agent_finished(agent, status_changed=False, status="failed")
 
         # The PR list was dropped before the status write: the second pass keeps it (one gh pr list per exit).
-        assert order == ["invalidate:[42]:{'prs': False}", "agent_finished"]
+        assert order == ["invalidate:[42]:{'prs': False, 'every_verdict': False}", "agent_finished"]
 
 
 class TestEtagParsing:
@@ -979,7 +981,7 @@ class TestProbeCommitsWhatItActedOn:
             patch.object(work_refresh_service, "load_config", return_value=_probe_config()),
             patch("sova.git.conditional.run", side_effect=run),
             patch("sova.git.conditional.resolve_gh_env", AsyncMock(return_value=None)),
-            patch.object(agent_finalize, "invalidate_work_item_caches") as invalidate,
+            patch.object(work_refresh_service, "invalidate_work_item_caches") as invalidate,
         ):
             first = asyncio.create_task(work_refresh_service.probe_github_once(tmp_path))
             for _ in range(10):
@@ -1006,7 +1008,7 @@ class TestProbeCommitsWhatItActedOn:
         with (
             patch.object(work_refresh_service, "load_config", return_value=_probe_config()),
             patch.object(ConditionalProbe, "check", check),
-            patch.object(agent_finalize, "invalidate_work_item_caches", return_value=rebuilding),
+            patch.object(work_refresh_service, "invalidate_work_item_caches", return_value=rebuilding),
         ):
             await work_refresh_service.probe_github_once(tmp_path, on_unreported=on_unreported)
 
@@ -1030,7 +1032,7 @@ class TestProbeCommitsWhatItActedOn:
             patch.object(work_refresh_service, "load_config", return_value=_probe_config()),
             patch("sova.git.conditional.run", AsyncMock(side_effect=lambda *_a, **_k: next(responses))),
             patch("sova.git.conditional.resolve_gh_env", AsyncMock(return_value=None)),
-            patch.object(agent_finalize, "invalidate_work_item_caches") as invalidate,
+            patch.object(work_refresh_service, "invalidate_work_item_caches") as invalidate,
             patch("sova.supervisor.dependency_graph.invalidate_graph_cache") as invalidate_graph,
             patch.object(work_item_service, "request_graph_rebuild") as rebuild_graph,
         ):
@@ -1078,12 +1080,12 @@ class TestIssueChangeRefreshesTheBoardGraph:
         try:
             with (
                 patch.object(work_item_service, "load_dependency_graph", loads),
-                patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=tmp_path),
+                patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
                 patch.object(work_refresh_service, "load_config", return_value=_probe_config()),
                 patch.object(
                     ConditionalProbe, "check", AsyncMock(side_effect=[ProbeOutcome.UNCHANGED, ProbeOutcome.CHANGED])
                 ),
-                patch.object(agent_finalize, "invalidate_work_item_caches"),
+                patch.object(work_refresh_service, "invalidate_work_item_caches"),
             ):
                 await work_item_service.load_ranking_graph(tmp_path)  # what the board ranked from so far
                 await work_refresh_service.probe_github_once(tmp_path)
@@ -1116,7 +1118,7 @@ class TestIssueChangeRefreshesTheBoardGraph:
 
         with (
             patch.object(work_item_service, "load_dependency_graph", side_effect=load),
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=tmp_path),
+            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
         ):
             await work_item_service.load_ranking_graph(tmp_path)
             await work_item_service.load_ranking_graph(tmp_path)  # starts the stale rebuild behind the old graph
@@ -1130,7 +1132,7 @@ class TestIssueChangeRefreshesTheBoardGraph:
         assert ranked.get_task(1).title == "new"
 
     def test_a_project_with_no_graph_yet_is_left_to_its_first_ranking(self, tmp_path: Path) -> None:
-        with patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=tmp_path):
+        with patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path):
             work_item_service.request_graph_rebuild(tmp_path)  # no running loop needed: nothing starts
 
         assert work_item_service._graph_builds == {}
@@ -1174,7 +1176,7 @@ class TestNoSlugSocketsHearTheBoard:
         manager._groups[None] = [ws]  # connected without a slug: shows the default project
         with (
             patch.object(agents, "_ws_manager", manager),
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=tmp_path),
+            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
         ):
             await agents._on_snapshot_changed("board:all:", tmp_path.resolve())
 
@@ -1189,7 +1191,7 @@ class TestNoSlugSocketsHearTheBoard:
         manager._groups[None] = [ws]
         with (
             patch.object(agents, "_ws_manager", manager),
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=tmp_path),
+            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
         ):
             await agents._on_snapshot_changed("board:all:", (tmp_path / "other").resolve())
 
@@ -1218,7 +1220,7 @@ class TestOneReloadPerGraphChange:
         with (
             patch.object(work_board_service, "refresh_work_snapshots", return_value=False),
             patch.object(agents._ws_manager, "broadcast_event", broadcast),
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=tmp_path / "x"),
+            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path / "x"),
         ):
             await agents._on_graph_changed(tmp_path)
 
@@ -1229,7 +1231,7 @@ class TestOneInvalidationPerExit:
     def test_the_producer_skips_an_exit_the_dashboard_finalize_covered(self, tmp_path: Path) -> None:
         agent_finalize._remember_finalized(1)
         with (
-            patch.object(agent_finalize, "invalidate_work_item_caches") as invalidate,
+            patch.object(work_refresh_service, "invalidate_work_item_caches") as invalidate,
             patch.object(work_board_service, "refresh_work_snapshots") as refresh,
         ):
             work_refresh_service.apply_run_changes(tmp_path, {1: _mark(10)}, {})
@@ -1239,7 +1241,7 @@ class TestOneInvalidationPerExit:
 
     def test_a_cli_run_leaving_is_still_invalidated(self, tmp_path: Path) -> None:
         agent_finalize._remember_finalized(2)
-        with patch.object(agent_finalize, "invalidate_work_item_caches") as invalidate:
+        with patch.object(work_refresh_service, "invalidate_work_item_caches") as invalidate:
             work_refresh_service.apply_run_changes(tmp_path, {1: _mark(10)}, {})
 
         invalidate.assert_called_once_with(tmp_path, 10)
@@ -1274,8 +1276,9 @@ class TestColdBoardBuild:
 
         project = pr_sources.project
         cfg = ProjectConfig(github_repo="owner/repo", github_user="alice")
-        for module in ("agent_pool", "queue_service", "work_board_service", "work_item_service"):
+        for module in ("queue_service", "work_board_service", "work_item_service"):
             monkeypatch.setattr(f"sova.dashboard.services.{module}.load_config", lambda *_a, **_k: cfg)
+        monkeypatch.setattr("sova.runs.pool.load_config", lambda *_a, **_k: cfg)
         monkeypatch.setattr("sova.work.pr_state.load_config", lambda *_a, **_k: cfg)
         monkeypatch.setattr("sova.work.verdict.load_config", lambda *_a, **_k: cfg)
         monkeypatch.setattr("sova.git.pr.run", run)
@@ -1285,7 +1288,7 @@ class TestColdBoardBuild:
         monkeypatch.setattr(work_board_service, "load_ranking_graph", AsyncMock(return_value=DependencyGraph([])))
         monkeypatch.setattr(work_board_service, "load_task_queue", AsyncMock(return_value=[]))
         monkeypatch.setattr(work_board_service, "load_hidden_issues", AsyncMock(return_value=[]))
-        monkeypatch.setattr("sova.dashboard.services.agent_pool.get_default_project_dir", lambda: project)
+        monkeypatch.setattr("sova.runs.pool.get_default_project_dir", lambda: project)
 
         board = await work_board_service.build_board(project)
 
@@ -1360,7 +1363,7 @@ class TestUnsetProjectSharesTheBoardKey:
             return {"up_next": [], "n": builds}
 
         with (
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=tmp_path),
+            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
             patch.object(work_board_service, "build_board", side_effect=build),
         ):
             await work_board_service.get_board_snapshot(tmp_path)
@@ -1388,7 +1391,7 @@ class TestVisibleBoardsDoNotLapse:
         with (
             patch.object(agents, "_resolve_group_project", return_value=tmp_path.resolve()),
             patch.object(agents._ws_manager, "broadcast_event", broadcast),
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=tmp_path),
+            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
         ):
             kept = await agents._invalidate_on_run_transitions(
                 tmp_path, {1: _mark(10)}, {1: _mark(10, step="validate")}
@@ -1423,7 +1426,7 @@ class TestVisibleBoardsDoNotLapse:
             return []
 
         with (
-            patch("sova.dashboard.services.agent_status.get_all_agent_statuses", side_effect=statuses),
+            patch("sova.runs.status.get_all_agent_statuses", side_effect=statuses),
             patch.object(agents, "_STATUS_BROADCAST_INTERVAL", 0),
             patch.object(agents, "_keep_visible_boards_alive") as keep,
             patch.object(agents, "_refresh_work_items_snapshot", AsyncMock()),
@@ -1477,7 +1480,7 @@ class TestStepChangeReachesTheBoard:
             patch.object(work_board_service, "build_board", side_effect=build),
             patch.object(agents, "_resolve_group_project", return_value=tmp_path.resolve()),
             patch.object(agents._ws_manager, "broadcast_event", broadcast),
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=tmp_path / "x"),
+            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path / "x"),
         ):
             await work_board_service.get_board_snapshot(tmp_path)
             await agents._invalidate_on_run_transitions(tmp_path, {1: _mark(10)}, current)
@@ -1539,7 +1542,7 @@ class TestPrProbeDropsOnlyMovedVerdicts:
             patch.object(work_refresh_service, "load_config", return_value=_probe_config()),
             patch("sova.git.conditional.run", AsyncMock(side_effect=lambda *_a, **_k: next(responses))),
             patch("sova.git.conditional.resolve_gh_env", AsyncMock(return_value=None)),
-            patch.object(agent_finalize, "invalidate_work_item_caches") as invalidate,
+            patch.object(work_refresh_service, "invalidate_work_item_caches") as invalidate,
         ):
             await work_refresh_service.probe_github_once(tmp_path)
             await work_refresh_service.probe_github_once(tmp_path)

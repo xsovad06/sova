@@ -128,7 +128,7 @@ class AgentState:
     # spawn time from AgentRuntime.name. None for a direct-spawn role
     # (spawn_direct(), e.g. reviewer), which never goes through an
     # AgentRuntime at all. Used only as a cost-attribution fallback
-    # (agent_db._record_cost()) when the runtime's own stream reported no
+    # (sova.runs.db._record_cost()) when the runtime's own stream reported no
     # model of its own: honest attribution to the runtime that ran, rather
     # than the hardcoded Claude Code default.
     runtime_name: str | None = None

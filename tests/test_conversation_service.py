@@ -277,7 +277,7 @@ class TestTurnOutcome:
 
 class TestLimitsAndBinding:
     async def test_a_fourth_turn_is_refused_and_takes_no_pool_slot(self, project: Path, use_runtime: Callable) -> None:
-        from sova.dashboard.services import agent_pool
+        from sova.runs import pool as agent_pool
 
         hold = asyncio.Event()
         use_runtime(FakeRuntime(continues=False, script=lambda n: FakeProcess([], hold=hold)))

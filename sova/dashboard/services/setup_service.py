@@ -594,7 +594,7 @@ def get_github_user(project_dir: Path | None) -> str | None:
     retries. A successful read is cached per project for ``_GITHUB_USER_CACHE_TTL`` seconds. Falls back to
     the single-project default when no project is scoped.
     """
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
 
     resolved_dir = project_dir or get_default_project_dir()
     cache_key = str(resolved_dir)

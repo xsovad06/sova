@@ -1,4 +1,4 @@
-"""Tests for sova.dashboard.services.lifecycle_service and lifecycle router."""
+"""Tests for sova.runs.issue_lifecycle and lifecycle router."""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
 
 from sova.core.state import PhaseStatus
-from sova.dashboard.services import lifecycle_service
 from sova.db.models import IssueLifecycle, LifecyclePhaseRecord, TaskRun
 from sova.db.session import get_session
+from sova.runs import issue_lifecycle
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -27,9 +27,9 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 def phase_transitions():
     """Replace the three phase transitions with spies, returning them keyed by name."""
     with (
-        patch.object(lifecycle_service, "complete_phase", new_callable=AsyncMock) as complete,
-        patch.object(lifecycle_service, "fail_phase", new_callable=AsyncMock) as fail,
-        patch.object(lifecycle_service, "stop_phase", new_callable=AsyncMock) as stop,
+        patch.object(issue_lifecycle, "complete_phase", new_callable=AsyncMock) as complete,
+        patch.object(issue_lifecycle, "fail_phase", new_callable=AsyncMock) as fail,
+        patch.object(issue_lifecycle, "stop_phase", new_callable=AsyncMock) as stop,
     ):
         yield {"complete": complete, "fail": fail, "stop": stop}
 
@@ -89,168 +89,168 @@ class TestIssueLifecycleModel:
 class TestLifecycleServiceCRUD:
     async def test_get_or_create_lifecycle_creates(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
             assert lc.issue_number == "42"
             assert lc.current_phase == "development"
             assert lc.phase_status == "pending"
 
     async def test_get_or_create_lifecycle_idempotent(self, session: AsyncSession):
         async with session.begin():
-            lc1 = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            lc2 = await lifecycle_service.get_or_create_lifecycle(session, "42")
+            lc1 = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            lc2 = await issue_lifecycle.get_or_create_lifecycle(session, "42")
             assert lc1.id == lc2.id
 
     async def test_get_or_create_strips_hash(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "#42")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "#42")
             assert lc.issue_number == "42"
 
     async def test_list_active_lifecycles(self, session: AsyncSession):
         async with session.begin():
-            await lifecycle_service.get_or_create_lifecycle(session, "42")
-            await lifecycle_service.get_or_create_lifecycle(session, "43")
-            lifecycles = await lifecycle_service.list_active_lifecycles(session)
+            await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            await issue_lifecycle.get_or_create_lifecycle(session, "43")
+            lifecycles = await issue_lifecycle.list_active_lifecycles(session)
             assert len(lifecycles) == 2
 
     async def test_list_active_excludes_terminal(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
             lc.current_phase = "done"
             await session.flush()
-            lifecycles = await lifecycle_service.list_active_lifecycles(session)
+            lifecycles = await issue_lifecycle.list_active_lifecycles(session)
             assert len(lifecycles) == 0
 
 
 class TestPhaseTransitions:
     async def test_start_phase(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            record = await lifecycle_service.start_phase(session, lc.id, "development")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            record = await issue_lifecycle.start_phase(session, lc.id, "development")
             assert record is not None
             assert record.status == PhaseStatus.ACTIVE
             assert record.attempt == 1
 
     async def test_start_phase_idempotent(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            r1 = await lifecycle_service.start_phase(session, lc.id, "development")
-            r2 = await lifecycle_service.start_phase(session, lc.id, "development")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            r1 = await issue_lifecycle.start_phase(session, lc.id, "development")
+            r2 = await issue_lifecycle.start_phase(session, lc.id, "development")
             assert r1.id == r2.id
 
     async def test_start_phase_already_active_links_task_run(self, session: AsyncSession):
         """When phase is already active but missing task_run_id, linking a new one updates it."""
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            r1 = await lifecycle_service.start_phase(session, lc.id, "development")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            r1 = await issue_lifecycle.start_phase(session, lc.id, "development")
             assert r1.task_run_id is None
-            r2 = await lifecycle_service.start_phase(session, lc.id, "development", task_run_id=99)
+            r2 = await issue_lifecycle.start_phase(session, lc.id, "development", task_run_id=99)
             assert r2.task_run_id == 99
             assert r1.id == r2.id
 
     async def test_complete_phase_advances(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            await lifecycle_service.start_phase(session, lc.id, "development")
-            ok = await lifecycle_service.complete_phase(session, lc.id, "development", cost=0.50)
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            await issue_lifecycle.start_phase(session, lc.id, "development")
+            ok = await issue_lifecycle.complete_phase(session, lc.id, "development", cost=0.50)
             assert ok
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
             assert lc.current_phase == "post_pr"
             assert lc.phase_status == PhaseStatus.PENDING
 
     async def test_complete_terminal_phase_sets_done(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            await lifecycle_service.start_phase(session, lc.id, "post_merge")
-            ok = await lifecycle_service.complete_phase(session, lc.id, "post_merge")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            await issue_lifecycle.start_phase(session, lc.id, "post_merge")
+            ok = await issue_lifecycle.complete_phase(session, lc.id, "post_merge")
             assert ok
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
             assert lc.current_phase == "done"
             assert lc.completed_at is not None
 
     async def test_fail_phase(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            await lifecycle_service.start_phase(session, lc.id, "development")
-            ok = await lifecycle_service.fail_phase(session, lc.id, "development", "Tests failed")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            await issue_lifecycle.start_phase(session, lc.id, "development")
+            ok = await issue_lifecycle.fail_phase(session, lc.id, "development", "Tests failed")
             assert ok
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
             assert lc.phase_status == PhaseStatus.FAILED
 
     async def test_stop_phase(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            await lifecycle_service.start_phase(session, lc.id, "development")
-            ok = await lifecycle_service.stop_phase(session, lc.id, "development")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            await issue_lifecycle.start_phase(session, lc.id, "development")
+            ok = await issue_lifecycle.stop_phase(session, lc.id, "development")
             assert ok
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
             assert lc.phase_status == PhaseStatus.STOPPED
 
     async def test_stop_phase_missing_lifecycle(self, session: AsyncSession):
         async with session.begin():
-            ok = await lifecycle_service.stop_phase(session, 99999, "development")
+            ok = await issue_lifecycle.stop_phase(session, 99999, "development")
             assert ok is False
 
     async def test_stop_phase_no_active_record(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            ok = await lifecycle_service.stop_phase(session, lc.id, "review")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            ok = await issue_lifecycle.stop_phase(session, lc.id, "review")
             assert ok is False
 
     async def test_skip_phase(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            ok = await lifecycle_service.skip_phase(session, lc.id, "development")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            ok = await issue_lifecycle.skip_phase(session, lc.id, "development")
             assert ok
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
             assert lc.current_phase == "post_pr"
 
     async def test_restart_phase(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            await lifecycle_service.start_phase(session, lc.id, "review")
-            await lifecycle_service.fail_phase(session, lc.id, "review", "Gate failed")
-            record = await lifecycle_service.restart_phase(session, lc.id, "review")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            await issue_lifecycle.start_phase(session, lc.id, "review")
+            await issue_lifecycle.fail_phase(session, lc.id, "review", "Gate failed")
+            record = await issue_lifecycle.restart_phase(session, lc.id, "review")
             assert record is not None
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
             assert lc.current_phase == "review"
             assert lc.phase_status == PhaseStatus.PENDING
 
     async def test_restart_phase_from_stopped(self, session: AsyncSession):
         """A stopped phase is restartable, same as a failed one."""
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            await lifecycle_service.start_phase(session, lc.id, "review")
-            await lifecycle_service.stop_phase(session, lc.id, "review")
-            record = await lifecycle_service.restart_phase(session, lc.id, "review")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            await issue_lifecycle.start_phase(session, lc.id, "review")
+            await issue_lifecycle.stop_phase(session, lc.id, "review")
+            record = await issue_lifecycle.restart_phase(session, lc.id, "review")
             assert record is not None
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
             assert lc.current_phase == "review"
             assert lc.phase_status == PhaseStatus.PENDING
 
     async def test_force_advance(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            ok = await lifecycle_service.force_advance(session, lc.id, "integrate")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            ok = await issue_lifecycle.force_advance(session, lc.id, "integrate")
             assert ok
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
             assert lc.current_phase == "integrate"
 
     async def test_force_advance_to_done(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            ok = await lifecycle_service.force_advance(session, lc.id, "done")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            ok = await issue_lifecycle.force_advance(session, lc.id, "done")
             assert ok
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
             assert lc.current_phase == "done"
             assert lc.completed_at is not None
 
     async def test_abandon_lifecycle(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            await lifecycle_service.start_phase(session, lc.id, "development")
-            ok = await lifecycle_service.abandon_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            await issue_lifecycle.start_phase(session, lc.id, "development")
+            ok = await issue_lifecycle.abandon_lifecycle(session, lc.id)
             assert ok
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
             assert lc.current_phase == "abandoned"
 
 
@@ -271,7 +271,7 @@ class TestLifecycleReconstruction:
             await session.flush()
 
         async with session.begin():
-            view = await lifecycle_service.build_lifecycle_view(session, "42")
+            view = await issue_lifecycle.build_lifecycle_view(session, "42")
             assert view is not None
             assert view["reconstructed"] is True
             assert view["pr_number"] == 10
@@ -280,16 +280,16 @@ class TestLifecycleReconstruction:
 
     async def test_build_lifecycle_view_no_runs(self, session: AsyncSession):
         async with session.begin():
-            view = await lifecycle_service.build_lifecycle_view(session, "999")
+            view = await issue_lifecycle.build_lifecycle_view(session, "999")
             assert view is None
 
     async def test_build_lifecycle_view_prefers_real(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            await lifecycle_service.start_phase(session, lc.id, "development")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            await issue_lifecycle.start_phase(session, lc.id, "development")
 
         async with session.begin():
-            view = await lifecycle_service.build_lifecycle_view(session, "42")
+            view = await issue_lifecycle.build_lifecycle_view(session, "42")
             assert view is not None
             assert view["reconstructed"] is False
             assert view["id"] == lc.id
@@ -300,9 +300,9 @@ class TestSyntheticMergePhases:
 
     @pytest.fixture(autouse=True)
     def clear_pr_cache(self):
-        lifecycle_service._pr_state_cache.clear()
+        issue_lifecycle._pr_state_cache.clear()
         yield
-        lifecycle_service._pr_state_cache.clear()
+        issue_lifecycle._pr_state_cache.clear()
 
     async def test_merged_pr_synthesizes_integrate_and_post_merge(self, session: AsyncSession):
         """When PR is merged and no integrate phase exists, synthesize both phases."""
@@ -323,9 +323,9 @@ class TestSyntheticMergePhases:
         mock_status = AsyncMock()
         mock_status.state = "MERGED"
 
-        with patch("sova.dashboard.services.lifecycle_service.get_pr_status", return_value=mock_status):
+        with patch("sova.runs.issue_lifecycle.get_pr_status", return_value=mock_status):
             async with session.begin():
-                view = await lifecycle_service.build_lifecycle_view(
+                view = await issue_lifecycle.build_lifecycle_view(
                     session, "42", github_repo="owner/repo", github_user="testuser"
                 )
 
@@ -365,9 +365,9 @@ class TestSyntheticMergePhases:
         mock_status = AsyncMock()
         mock_status.state = "CLOSED"
 
-        with patch("sova.dashboard.services.lifecycle_service.get_pr_status", return_value=mock_status):
+        with patch("sova.runs.issue_lifecycle.get_pr_status", return_value=mock_status):
             async with session.begin():
-                view = await lifecycle_service.build_lifecycle_view(
+                view = await issue_lifecycle.build_lifecycle_view(
                     session, "42", github_repo="owner/repo", github_user="testuser"
                 )
 
@@ -387,9 +387,9 @@ class TestSyntheticMergePhases:
             session.add(run)
             await session.flush()
 
-        with patch("sova.dashboard.services.lifecycle_service.get_pr_status") as mock_get:
+        with patch("sova.runs.issue_lifecycle.get_pr_status") as mock_get:
             async with session.begin():
-                view = await lifecycle_service.build_lifecycle_view(
+                view = await issue_lifecycle.build_lifecycle_view(
                     session, "42", github_repo="owner/repo", github_user="testuser"
                 )
             mock_get.assert_not_called()
@@ -411,9 +411,9 @@ class TestSyntheticMergePhases:
             session.add(run)
             await session.flush()
 
-        with patch("sova.dashboard.services.lifecycle_service.get_pr_status") as mock_get:
+        with patch("sova.runs.issue_lifecycle.get_pr_status") as mock_get:
             async with session.begin():
-                await lifecycle_service.build_lifecycle_view(session, "42")
+                await issue_lifecycle.build_lifecycle_view(session, "42")
             mock_get.assert_not_called()
 
     async def test_adapter_error_fails_open(self, session: AsyncSession):
@@ -431,11 +431,11 @@ class TestSyntheticMergePhases:
             await session.flush()
 
         with patch(
-            "sova.dashboard.services.lifecycle_service.get_pr_status",
+            "sova.runs.issue_lifecycle.get_pr_status",
             side_effect=RuntimeError("API error"),
         ):
             async with session.begin():
-                view = await lifecycle_service.build_lifecycle_view(
+                view = await issue_lifecycle.build_lifecycle_view(
                     session, "42", github_repo="owner/repo", github_user="testuser"
                 )
 
@@ -468,9 +468,9 @@ class TestSyntheticMergePhases:
         mock_status = AsyncMock()
         mock_status.state = "MERGED"
 
-        with patch("sova.dashboard.services.lifecycle_service.get_pr_status", return_value=mock_status):
+        with patch("sova.runs.issue_lifecycle.get_pr_status", return_value=mock_status):
             async with session.begin():
-                view = await lifecycle_service.build_lifecycle_view(
+                view = await issue_lifecycle.build_lifecycle_view(
                     session, "42", github_repo="owner/repo", github_user="testuser"
                 )
 
@@ -495,13 +495,13 @@ class TestSyntheticMergePhases:
         mock_status = AsyncMock()
         mock_status.state = "MERGED"
 
-        with patch("sova.dashboard.services.lifecycle_service.get_pr_status", return_value=mock_status) as mock_get:
+        with patch("sova.runs.issue_lifecycle.get_pr_status", return_value=mock_status) as mock_get:
             async with session.begin():
-                await lifecycle_service.build_lifecycle_view(
+                await issue_lifecycle.build_lifecycle_view(
                     session, "42", github_repo="owner/repo", github_user="testuser"
                 )
             async with session.begin():
-                await lifecycle_service.build_lifecycle_view(
+                await issue_lifecycle.build_lifecycle_view(
                     session, "42", github_repo="owner/repo", github_user="testuser"
                 )
 
@@ -524,17 +524,17 @@ class TestSyntheticMergePhases:
         mock_status = AsyncMock()
         mock_status.state = "MERGED"
 
-        with patch("sova.dashboard.services.lifecycle_service.get_pr_status", return_value=mock_status) as mock_get:
+        with patch("sova.runs.issue_lifecycle.get_pr_status", return_value=mock_status) as mock_get:
             async with session.begin():
-                await lifecycle_service.build_lifecycle_view(
+                await issue_lifecycle.build_lifecycle_view(
                     session, "42", github_repo="owner/repo", github_user="testuser"
                 )
 
             # Clear the cache to simulate TTL expiry
-            lifecycle_service._pr_state_cache.clear()
+            issue_lifecycle._pr_state_cache.clear()
 
             async with session.begin():
-                await lifecycle_service.build_lifecycle_view(
+                await issue_lifecycle.build_lifecycle_view(
                     session, "42", github_repo="owner/repo", github_user="testuser"
                 )
 
@@ -543,9 +543,9 @@ class TestSyntheticMergePhases:
     async def test_real_lifecycle_also_gets_synthetic_phases(self, session: AsyncSession):
         """Real lifecycle (not reconstructed) with no integrate phase also benefits."""
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            await lifecycle_service.start_phase(session, lc.id, "development")
-            await lifecycle_service.complete_phase(session, lc.id, "development")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            await issue_lifecycle.start_phase(session, lc.id, "development")
+            await issue_lifecycle.complete_phase(session, lc.id, "development")
             # Lifecycle is now at post_pr, no integrate phase
             lc.pr_number = 10
             await session.flush()
@@ -553,9 +553,9 @@ class TestSyntheticMergePhases:
         mock_status = AsyncMock()
         mock_status.state = "MERGED"
 
-        with patch("sova.dashboard.services.lifecycle_service.get_pr_status", return_value=mock_status):
+        with patch("sova.runs.issue_lifecycle.get_pr_status", return_value=mock_status):
             async with session.begin():
-                view = await lifecycle_service.build_lifecycle_view(
+                view = await issue_lifecycle.build_lifecycle_view(
                     session, "42", github_repo="owner/repo", github_user="testuser"
                 )
 
@@ -597,15 +597,15 @@ class TestSyntheticMergePhases:
             return open_status
 
         with patch(
-            "sova.dashboard.services.lifecycle_service.get_pr_status",
+            "sova.runs.issue_lifecycle.get_pr_status",
             side_effect=side_effect,
         ):
             async with session.begin():
-                view_a = await lifecycle_service.build_lifecycle_view(
+                view_a = await issue_lifecycle.build_lifecycle_view(
                     session, "50", github_repo="owner/repo-a", github_user="testuser"
                 )
             async with session.begin():
-                view_b = await lifecycle_service.build_lifecycle_view(
+                view_b = await issue_lifecycle.build_lifecycle_view(
                     session, "51", github_repo="owner/repo-b", github_user="testuser"
                 )
 
@@ -632,9 +632,9 @@ class TestSyntheticMergePhases:
         mock_status = AsyncMock()
         mock_status.state = "MERGED"
 
-        with patch("sova.dashboard.services.lifecycle_service.get_pr_status", return_value=mock_status):
+        with patch("sova.runs.issue_lifecycle.get_pr_status", return_value=mock_status):
             async with session.begin():
-                view = await lifecycle_service.build_lifecycle_view(
+                view = await issue_lifecycle.build_lifecycle_view(
                     session, "99", github_repo="owner/repo", github_user="testuser"
                 )
 
@@ -659,9 +659,9 @@ class TestSyntheticMergePhases:
             session.add(run)
             await session.flush()
 
-        with patch("sova.dashboard.services.lifecycle_service.get_pr_status") as mock_get:
+        with patch("sova.runs.issue_lifecycle.get_pr_status") as mock_get:
             async with session.begin():
-                await lifecycle_service.build_lifecycle_view(session, "42", github_repo="owner/repo", github_user="")
+                await issue_lifecycle.build_lifecycle_view(session, "42", github_repo="owner/repo", github_user="")
             mock_get.assert_not_called()
 
 
@@ -696,7 +696,7 @@ class TestReconstructionDuplicatePhases:
             await session.flush()
 
         async with session.begin():
-            view = await lifecycle_service.build_lifecycle_view(session, "42")
+            view = await issue_lifecycle.build_lifecycle_view(session, "42")
 
         assert view is not None
         dev_phases = [p for p in view["phases"] if p["phase"] == "development"]
@@ -728,7 +728,7 @@ class TestReconstructionDuplicatePhases:
             await session.flush()
 
         async with session.begin():
-            view = await lifecycle_service.build_lifecycle_view(session, "42")
+            view = await issue_lifecycle.build_lifecycle_view(session, "42")
 
         dev_phases = [p for p in view["phases"] if p["phase"] == "development"]
         assert len(dev_phases) == 1
@@ -748,7 +748,7 @@ class TestReconstructionDuplicatePhases:
             await session.flush()
 
         async with session.begin():
-            view = await lifecycle_service.build_lifecycle_view(session, "42")
+            view = await issue_lifecycle.build_lifecycle_view(session, "42")
 
         assert view is not None
         assert any(p["phase"] == "development" for p in view["phases"])
@@ -756,31 +756,31 @@ class TestReconstructionDuplicatePhases:
 
 class TestInferPhaseStatus:
     def test_done_maps_to_completed(self):
-        assert lifecycle_service._infer_phase_status("done") == PhaseStatus.COMPLETED
+        assert issue_lifecycle._infer_phase_status("done") == PhaseStatus.COMPLETED
 
     def test_failed_maps_to_failed(self):
-        assert lifecycle_service._infer_phase_status("failed") == PhaseStatus.FAILED
+        assert issue_lifecycle._infer_phase_status("failed") == PhaseStatus.FAILED
 
     def test_rejected_maps_to_failed(self):
-        assert lifecycle_service._infer_phase_status("rejected") == PhaseStatus.FAILED
+        assert issue_lifecycle._infer_phase_status("rejected") == PhaseStatus.FAILED
 
     def test_interrupted_maps_to_failed(self):
-        assert lifecycle_service._infer_phase_status("interrupted") == PhaseStatus.FAILED
+        assert issue_lifecycle._infer_phase_status("interrupted") == PhaseStatus.FAILED
 
     def test_stopped_maps_to_stopped(self):
-        assert lifecycle_service._infer_phase_status("stopped") == PhaseStatus.STOPPED
+        assert issue_lifecycle._infer_phase_status("stopped") == PhaseStatus.STOPPED
 
     def test_running_maps_to_active(self):
-        assert lifecycle_service._infer_phase_status("running") == PhaseStatus.ACTIVE
+        assert issue_lifecycle._infer_phase_status("running") == PhaseStatus.ACTIVE
 
     def test_pending_maps_to_active(self):
-        assert lifecycle_service._infer_phase_status("pending") == PhaseStatus.ACTIVE
+        assert issue_lifecycle._infer_phase_status("pending") == PhaseStatus.ACTIVE
 
 
 class TestFinalizePhaseFromRun:
     async def test_finalize_success(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
             run = TaskRun(
                 issue_number="42",
                 role="developer",
@@ -791,20 +791,20 @@ class TestFinalizePhaseFromRun:
             )
             session.add(run)
             await session.flush()
-            await lifecycle_service.start_phase(session, lc.id, "development", task_run_id=run.id)
+            await issue_lifecycle.start_phase(session, lc.id, "development", task_run_id=run.id)
 
         async with session.begin():
-            await lifecycle_service.finalize_phase_from_run(session, run.id, exit_code=0, cost=0.50)
+            await issue_lifecycle.finalize_phase_from_run(session, run.id, exit_code=0, cost=0.50)
 
         async with session.begin():
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
             assert lc.current_phase == "post_pr"
             assert lc.pr_number == 10
             assert lc.branch_name == "feat/test"
 
     async def test_finalize_failure(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
             run = TaskRun(
                 issue_number="42",
                 role="developer",
@@ -814,19 +814,19 @@ class TestFinalizePhaseFromRun:
             )
             session.add(run)
             await session.flush()
-            await lifecycle_service.start_phase(session, lc.id, "development", task_run_id=run.id)
+            await issue_lifecycle.start_phase(session, lc.id, "development", task_run_id=run.id)
 
         async with session.begin():
-            await lifecycle_service.finalize_phase_from_run(session, run.id, exit_code=1)
+            await issue_lifecycle.finalize_phase_from_run(session, run.id, exit_code=1)
 
         async with session.begin():
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
             assert lc.phase_status == PhaseStatus.FAILED
 
     async def test_finalize_stopped(self, session: AsyncSession):
         """A deliberately-stopped run is not represented as PhaseStatus.FAILED."""
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
             run = TaskRun(
                 issue_number="42",
                 role="developer",
@@ -835,21 +835,21 @@ class TestFinalizePhaseFromRun:
             )
             session.add(run)
             await session.flush()
-            await lifecycle_service.start_phase(session, lc.id, "development", task_run_id=run.id)
+            await issue_lifecycle.start_phase(session, lc.id, "development", task_run_id=run.id)
 
         # A signal-shaped exit code (e.g. 128 + SIGTERM) still classifies as
         # stopped, not failed, since run.status is checked ahead of exit_code.
         async with session.begin():
-            await lifecycle_service.finalize_phase_from_run(session, run.id, exit_code=143)
+            await issue_lifecycle.finalize_phase_from_run(session, run.id, exit_code=143)
 
         async with session.begin():
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
             assert lc.phase_status == PhaseStatus.STOPPED
 
     async def test_finalize_no_run(self, session: AsyncSession, phase_transitions: dict[str, AsyncMock]):
         """Non-existent run_id is a no-op."""
         async with session.begin():
-            await lifecycle_service.finalize_phase_from_run(session, 99999, exit_code=0)
+            await issue_lifecycle.finalize_phase_from_run(session, 99999, exit_code=0)
 
         assert {name: spy.await_count for name, spy in phase_transitions.items()} == {
             "complete": 0,
@@ -865,7 +865,7 @@ class TestFinalizePhaseFromRun:
             await session.flush()
 
         async with session.begin():
-            await lifecycle_service.finalize_phase_from_run(session, run.id, exit_code=0)
+            await issue_lifecycle.finalize_phase_from_run(session, run.id, exit_code=0)
 
         assert {name: spy.await_count for name, spy in phase_transitions.items()} == {
             "complete": 0,
@@ -876,7 +876,7 @@ class TestFinalizePhaseFromRun:
     async def test_finalize_unknown_role(self, session: AsyncSession, phase_transitions: dict[str, AsyncMock]):
         """Run with unmapped role is a no-op."""
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
             run = TaskRun(
                 issue_number="42",
                 role="unknown_role",
@@ -887,7 +887,7 @@ class TestFinalizePhaseFromRun:
             await session.flush()
 
         async with session.begin():
-            await lifecycle_service.finalize_phase_from_run(session, run.id, exit_code=0)
+            await issue_lifecycle.finalize_phase_from_run(session, run.id, exit_code=0)
 
         assert {name: spy.await_count for name, spy in phase_transitions.items()} == {
             "complete": 0,
@@ -898,7 +898,7 @@ class TestFinalizePhaseFromRun:
     async def test_finalize_exception_is_non_fatal(self, session: AsyncSession):
         """Errors during finalization are logged but not raised."""
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
             run = TaskRun(
                 issue_number="42",
                 role="developer",
@@ -909,11 +909,11 @@ class TestFinalizePhaseFromRun:
             await session.flush()
 
         with (
-            patch.object(lifecycle_service, "complete_phase", side_effect=RuntimeError("DB error")),
+            patch.object(issue_lifecycle, "complete_phase", side_effect=RuntimeError("DB error")),
             capture_logs() as logs,
         ):
             async with session.begin():
-                await lifecycle_service.finalize_phase_from_run(session, run.id, exit_code=0)
+                await issue_lifecycle.finalize_phase_from_run(session, run.id, exit_code=0)
 
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["lifecycle.finalize_failed"]
 
@@ -923,61 +923,61 @@ class TestNoneLifecycleErrorBranches:
 
     async def test_start_phase_missing_lifecycle(self, session: AsyncSession):
         async with session.begin():
-            result = await lifecycle_service.start_phase(session, 99999, "development")
+            result = await issue_lifecycle.start_phase(session, 99999, "development")
             assert result is None
 
     async def test_complete_phase_missing_lifecycle(self, session: AsyncSession):
         async with session.begin():
-            result = await lifecycle_service.complete_phase(session, 99999, "development")
+            result = await issue_lifecycle.complete_phase(session, 99999, "development")
             assert result is False
 
     async def test_complete_phase_no_active_record(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            result = await lifecycle_service.complete_phase(session, lc.id, "development")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            result = await issue_lifecycle.complete_phase(session, lc.id, "development")
             assert result is False
 
     async def test_fail_phase_missing_lifecycle(self, session: AsyncSession):
         async with session.begin():
-            result = await lifecycle_service.fail_phase(session, 99999, "development")
+            result = await issue_lifecycle.fail_phase(session, 99999, "development")
             assert result is False
 
     async def test_fail_phase_no_active_record(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            result = await lifecycle_service.fail_phase(session, lc.id, "development")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            result = await issue_lifecycle.fail_phase(session, lc.id, "development")
             assert result is False
 
     async def test_skip_phase_missing_lifecycle(self, session: AsyncSession):
         async with session.begin():
-            result = await lifecycle_service.skip_phase(session, 99999, "development")
+            result = await issue_lifecycle.skip_phase(session, 99999, "development")
             assert result is False
 
     async def test_restart_phase_missing_lifecycle(self, session: AsyncSession):
         async with session.begin():
-            result = await lifecycle_service.restart_phase(session, 99999, "development")
+            result = await issue_lifecycle.restart_phase(session, 99999, "development")
             assert result is None
 
     async def test_restart_phase_no_failed_record(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            result = await lifecycle_service.restart_phase(session, lc.id, "development")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            result = await issue_lifecycle.restart_phase(session, lc.id, "development")
             assert result is None
 
     async def test_force_advance_missing_lifecycle(self, session: AsyncSession):
         async with session.begin():
-            result = await lifecycle_service.force_advance(session, 99999, "integrate")
+            result = await issue_lifecycle.force_advance(session, 99999, "integrate")
             assert result is False
 
     async def test_force_advance_invalid_phase(self, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            result = await lifecycle_service.force_advance(session, lc.id, "nonexistent_phase")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            result = await issue_lifecycle.force_advance(session, lc.id, "nonexistent_phase")
             assert result is False
 
     async def test_abandon_missing_lifecycle(self, session: AsyncSession):
         async with session.begin():
-            result = await lifecycle_service.abandon_lifecycle(session, 99999)
+            result = await issue_lifecycle.abandon_lifecycle(session, 99999)
             assert result is False
 
 
@@ -985,18 +985,18 @@ class TestForceAdvanceIntermediateSkipping:
     async def test_force_advance_skips_intermediate_phases(self, session: AsyncSession):
         """Advancing from development to integrate should skip intermediate phase records."""
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            await lifecycle_service.start_phase(session, lc.id, "development")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            await issue_lifecycle.start_phase(session, lc.id, "development")
 
         async with session.begin():
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
-            ok = await lifecycle_service.force_advance(session, lc.id, "integrate")
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
+            ok = await issue_lifecycle.force_advance(session, lc.id, "integrate")
             assert ok
 
         async with session.begin():
-            lc = await lifecycle_service.get_lifecycle(session, lc.id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc.id)
             assert lc.current_phase == "integrate"
-            dev_records = await lifecycle_service._find_phase_records(session, lc.id, "development")
+            dev_records = await issue_lifecycle._find_phase_records(session, lc.id, "development")
             assert all(r.status == PhaseStatus.SKIPPED for r in dev_records)
 
 
@@ -1012,9 +1012,9 @@ class TestLinkTaskRunExceptionPath:
             session.add(run)
             await session.flush()
 
-        with patch.object(lifecycle_service, "get_or_create_lifecycle", side_effect=SQLAlchemyError("DB error")):
+        with patch.object(issue_lifecycle, "get_or_create_lifecycle", side_effect=SQLAlchemyError("DB error")):
             async with session.begin():
-                result = await lifecycle_service.link_task_run_to_lifecycle(session, run)
+                result = await issue_lifecycle.link_task_run_to_lifecycle(session, run)
                 assert result is None
 
     async def test_link_no_issue_number(self, session: AsyncSession):
@@ -1024,7 +1024,7 @@ class TestLinkTaskRunExceptionPath:
             session.add(run)
             await session.flush()
 
-            result = await lifecycle_service.link_task_run_to_lifecycle(session, run)
+            result = await issue_lifecycle.link_task_run_to_lifecycle(session, run)
             assert result is None
 
 
@@ -1040,7 +1040,7 @@ class TestLinkTaskRun:
             session.add(run)
             await session.flush()
 
-            lc_id = await lifecycle_service.link_task_run_to_lifecycle(session, run)
+            lc_id = await issue_lifecycle.link_task_run_to_lifecycle(session, run)
             assert lc_id is not None
             assert run.lifecycle_id == lc_id
 
@@ -1056,9 +1056,9 @@ class TestLinkTaskRun:
             session.add(run)
             await session.flush()
 
-            lc_id = await lifecycle_service.link_task_run_to_lifecycle(session, run)
+            lc_id = await issue_lifecycle.link_task_run_to_lifecycle(session, run)
             assert lc_id is not None
-            lc = await lifecycle_service.get_lifecycle(session, lc_id)
+            lc = await issue_lifecycle.get_lifecycle(session, lc_id)
             assert lc.branch_name == "feat/my-branch"
 
     async def test_link_unknown_role_returns_none(self, session: AsyncSession):
@@ -1071,7 +1071,7 @@ class TestLinkTaskRun:
             session.add(run)
             await session.flush()
 
-            lc_id = await lifecycle_service.link_task_run_to_lifecycle(session, run)
+            lc_id = await issue_lifecycle.link_task_run_to_lifecycle(session, run)
             assert lc_id is None
 
 
@@ -1117,8 +1117,8 @@ class TestLifecycleRouter:
     async def test_get_by_issue_returns_result(self, app, session: AsyncSession):
         """When lifecycle exists, return it."""
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            await lifecycle_service.start_phase(session, lc.id, "development")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            await issue_lifecycle.start_phase(session, lc.id, "development")
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             client.headers.update(_csrf_request_headers(client))
@@ -1137,7 +1137,7 @@ class TestLifecycleRouter:
 
     async def test_start_phase_invalid_phase(self, app, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             client.headers.update(_csrf_request_headers(client))
@@ -1153,7 +1153,7 @@ class TestLifecycleRouter:
 
     async def test_skip_phase_invalid_phase(self, app, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             client.headers.update(_csrf_request_headers(client))
@@ -1169,7 +1169,7 @@ class TestLifecycleRouter:
 
     async def test_restart_phase_invalid_phase(self, app, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             client.headers.update(_csrf_request_headers(client))
@@ -1179,7 +1179,7 @@ class TestLifecycleRouter:
 
     async def test_restart_phase_no_failed(self, app, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             client.headers.update(_csrf_request_headers(client))
@@ -1190,9 +1190,9 @@ class TestLifecycleRouter:
     async def test_restart_phase_success(self, app, session: AsyncSession):
         """Successfully restart a previously failed phase."""
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
-            await lifecycle_service.start_phase(session, lc.id, "development")
-            await lifecycle_service.fail_phase(session, lc.id, "development", "CI failed")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
+            await issue_lifecycle.start_phase(session, lc.id, "development")
+            await issue_lifecycle.fail_phase(session, lc.id, "development", "CI failed")
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             client.headers.update(_csrf_request_headers(client))
@@ -1226,7 +1226,7 @@ class TestLifecycleRouter:
 
     async def test_full_lifecycle_flow(self, app, session: AsyncSession):
         async with session.begin():
-            lc = await lifecycle_service.get_or_create_lifecycle(session, "42")
+            lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
             lc_id = lc.id
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

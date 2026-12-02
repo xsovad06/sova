@@ -29,7 +29,7 @@ def _real_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int = _LIM
     from sova.dashboard.app import create_app
 
     monkeypatch.setenv("SOVA_DASHBOARD_RATE_LIMIT_PER_MINUTE", str(limit))
-    monkeypatch.setattr("sova.dashboard.services.agent_pool._default_project_dir", None)
+    monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
     return create_app(project_dir=tmp_path, host="127.0.0.1", port=8111)
 
 
@@ -108,7 +108,7 @@ class TestRealAppLimits:
         from sova.scheduler.server import SOVAServer
 
         monkeypatch.setenv("SOVA_DASHBOARD_RATE_LIMIT_PER_MINUTE", str(_LIMIT))
-        monkeypatch.setattr("sova.dashboard.services.agent_pool._default_project_dir", None)
+        monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
         server = SOVAServer(config=ProjectConfig(github_repo="owner/repo"), project_dir=tmp_path)
         client = _client(server.create_app())
         statuses = [client.get("/api/scheduler/status").status_code for _ in range(_LIMIT + 1)]
@@ -146,7 +146,7 @@ class TestMultiProjectLimits:
         from sova.dashboard.app import create_app
 
         monkeypatch.setenv("SOVA_DASHBOARD_RATE_LIMIT_PER_MINUTE", str(_LIMIT))
-        monkeypatch.setattr("sova.dashboard.services.agent_pool._default_project_dir", None)
+        monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
         project_dir = tmp_path / "project"
         project_dir.mkdir()
         slug = register_project(project_dir)

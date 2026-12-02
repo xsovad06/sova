@@ -14,8 +14,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters.base import Task
 from sova.config.loader import load_config
-from sova.dashboard.services.agent_pool import ProjectAgents
+from sova.core.state import TASK_RUN_TERMINAL
 from sova.db.session import get_session
+from sova.runs.pool import ProjectAgents
 from sova.supervisor.suitability import Suitability, SuitabilityMode, assess_suitability
 from sova.utils.formatting import decimal_to_json
 from sova.utils.logging import get_logger
@@ -53,16 +54,15 @@ async def _check_issue_conflict(issue: str, pa: ProjectAgents, *, force: bool = 
     try:
         from sqlalchemy import select
 
-        from sova.dashboard.services.agent_recovery import _is_process_alive
-        from sova.dashboard.services.work_service import _TERMINAL
         from sova.db.models import TaskRun
+        from sova.runs.recovery import _is_process_alive
 
         in_memory_ids = set(pa.agents.keys())
         async with await get_session(project_dir=pa.project_dir) as session:
             async with session.begin():
                 stmt = select(TaskRun).where(
                     TaskRun.issue_number == issue,
-                    TaskRun.status.notin_(_TERMINAL),
+                    TaskRun.status.notin_(TASK_RUN_TERMINAL),
                     TaskRun.pid.isnot(None),
                 )
                 result = await session.execute(stmt)
@@ -109,7 +109,7 @@ async def _check_pr_merged_on_failure(pr_number: int | None, project_dir: Path |
         return False
 
 
-async def _check_issue_budget(issue: str, project_dir: Path) -> dict | None:
+async def check_issue_budget(issue: str, project_dir: Path) -> dict | None:
     """Check if the issue has exceeded its cumulative budget across all runs.
 
     Returns an error dict if over budget, None if clear.
@@ -119,7 +119,7 @@ async def _check_issue_budget(issue: str, project_dir: Path) -> dict | None:
     block all agent operations. The failure is logged as a warning.
     """
     try:
-        from sova.dashboard.services.lifecycle_service import get_lifecycle_for_issue
+        from sova.runs.issue_lifecycle import get_lifecycle_for_issue
 
         cfg = load_config(project_dir)
         max_budget = cfg.agent.max_issue_budget

@@ -182,8 +182,8 @@ class TestResourceService:
         assert result is None
 
     def test_get_live_metrics_no_collector(self) -> None:
-        from sova.dashboard.services.agent_pool import AgentState, _get_project_agents
         from sova.dashboard.services.resource_service import get_live_metrics
+        from sova.runs.pool import AgentState, _get_project_agents
 
         pa = _get_project_agents()
         mock_process = MagicMock()
@@ -200,9 +200,9 @@ class TestResourceService:
             del pa.agents[777]
 
     def test_get_live_metrics_with_collector(self) -> None:
-        from sova.dashboard.services.agent_pool import AgentState, _get_project_agents
         from sova.dashboard.services.resource_service import get_live_metrics
         from sova.monitoring.models import ResourceSample
+        from sova.runs.pool import AgentState, _get_project_agents
 
         pa = _get_project_agents()
         mock_process = MagicMock()
@@ -231,8 +231,8 @@ class TestResourceService:
             del pa.agents[778]
 
     def test_get_live_metrics_empty_samples(self) -> None:
-        from sova.dashboard.services.agent_pool import AgentState, _get_project_agents
         from sova.dashboard.services.resource_service import get_live_metrics
+        from sova.runs.pool import AgentState, _get_project_agents
 
         pa = _get_project_agents()
         mock_process = MagicMock()
@@ -292,8 +292,8 @@ class TestNoCpuReadingYet:
 
     @staticmethod
     def _agent_with_unmeasured_sample(run_id: int):
-        from sova.dashboard.services.agent_pool import AgentState
         from sova.monitoring.models import ResourceSample
+        from sova.runs.pool import AgentState
 
         process = MagicMock()
         process.pid = 12345
@@ -317,8 +317,8 @@ class TestNoCpuReadingYet:
         return agent
 
     def test_live_metrics_report_null_cpu_with_the_memory_reading(self) -> None:
-        from sova.dashboard.services.agent_pool import _get_project_agents
         from sova.dashboard.services.resource_service import get_live_metrics
+        from sova.runs.pool import _get_project_agents
 
         pa = _get_project_agents()
         pa.agents[880] = self._agent_with_unmeasured_sample(880)
@@ -329,8 +329,8 @@ class TestNoCpuReadingYet:
         assert result == {"run_id": 880, "cpu_percent": None, "memory_rss_bytes": 150_000_000}
 
     def test_system_metrics_report_null_agent_cpu(self) -> None:
-        from sova.dashboard.services.agent_pool import _get_project_agents
         from sova.dashboard.services.resource_service import _metrics_cache, get_system_metrics
+        from sova.runs.pool import _get_project_agents
 
         _metrics_cache.clear()
         pa = _get_project_agents()
@@ -427,8 +427,8 @@ class TestNoCpuReadingYet:
 
     @pytest.mark.asyncio
     async def test_agent_listing_reports_null_cpu(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import get_all_agents
-        from sova.dashboard.services.agent_pool import _get_project_agents
+        from sova.runs.lifecycle import get_all_agents
+        from sova.runs.pool import _get_project_agents
 
         pa = _get_project_agents()
         pa.agents[882] = self._agent_with_unmeasured_sample(882)
@@ -441,7 +441,7 @@ class TestNoCpuReadingYet:
         assert entry["memory_rss_bytes"] == 150_000_000
 
     def test_agent_status_live_fields_report_null_cpu(self) -> None:
-        from sova.dashboard.services.agent_status import _compute_live_fields
+        from sova.runs.status import _compute_live_fields
 
         agent = self._agent_with_unmeasured_sample(883)
         fields = _compute_live_fields(MagicMock(id=883), {883: agent})
@@ -504,8 +504,8 @@ class TestResourceRouter:
         from collections import deque
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_pool import AgentState, _get_project_agents
         from sova.monitoring.models import ResourceSample
+        from sova.runs.pool import AgentState, _get_project_agents
 
         pa = _get_project_agents()
         mock_process = MagicMock()
@@ -769,9 +769,9 @@ class TestRunToDict:
 class TestAgentLiveMetrics:
     @pytest.mark.asyncio
     async def test_get_all_agents_includes_resource_fields(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import get_all_agents
-        from sova.dashboard.services.agent_pool import AgentState, _get_project_agents
         from sova.monitoring.models import ResourceSample
+        from sova.runs.lifecycle import get_all_agents
+        from sova.runs.pool import AgentState, _get_project_agents
 
         pa = _get_project_agents()
         mock_process = MagicMock()
@@ -802,8 +802,8 @@ class TestAgentLiveMetrics:
 
     @pytest.mark.asyncio
     async def test_get_all_agents_null_collector(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import get_all_agents
-        from sova.dashboard.services.agent_pool import AgentState, _get_project_agents
+        from sova.runs.lifecycle import get_all_agents
+        from sova.runs.pool import AgentState, _get_project_agents
 
         pa = _get_project_agents()
         mock_process = MagicMock()
@@ -873,9 +873,9 @@ class TestSystemMetricsService:
         assert isinstance(result["agents"], list)
 
     def test_with_running_agent_and_collector(self) -> None:
-        from sova.dashboard.services.agent_pool import AgentState, _get_project_agents
         from sova.dashboard.services.resource_service import get_system_metrics
         from sova.monitoring.models import ResourceSample
+        from sova.runs.pool import AgentState, _get_project_agents
 
         pa = _get_project_agents()
         mock_process = MagicMock()
@@ -907,8 +907,8 @@ class TestSystemMetricsService:
             del pa.agents[900]
 
     def test_with_agent_no_collector(self) -> None:
-        from sova.dashboard.services.agent_pool import AgentState, _get_project_agents
         from sova.dashboard.services.resource_service import get_system_metrics
+        from sova.runs.pool import AgentState, _get_project_agents
 
         pa = _get_project_agents()
         mock_process = MagicMock()
@@ -1181,8 +1181,8 @@ class TestComputeAndStoreEnergy:
         """End-to-end: _compute_and_store_energy updates ResourceSummaryRecord."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import _compute_and_store_energy
         from sova.monitoring.collector import ResourceSummary
+        from sova.runs.resource import _compute_and_store_energy
 
         now = datetime.now(timezone.utc)
         run = TaskRun(
@@ -1249,8 +1249,8 @@ class TestComputeAndStoreEnergy:
         """Missing TaskRun is a no-op."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import _compute_and_store_energy
         from sova.monitoring.collector import ResourceSummary
+        from sova.runs.resource import _compute_and_store_energy
 
         summary = ResourceSummary(
             sample_count=5,
@@ -1271,8 +1271,8 @@ class TestComputeAndStoreEnergy:
         """A run that ended before its second sample has no CPU reading, so no energy is estimated from 0.0."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import _compute_and_store_energy
         from sova.monitoring.collector import ResourceSummary
+        from sova.runs.resource import _compute_and_store_energy
 
         summary = ResourceSummary(
             sample_count=1,
@@ -1286,7 +1286,7 @@ class TestComputeAndStoreEnergy:
             cpu_measured=False,
         )
         with (
-            patch("sova.dashboard.services.agent_resource.get_session") as mock_session,
+            patch("sova.runs.resource.get_session") as mock_session,
             patch("sova.monitoring.energy.estimate_energy") as mock_est,
         ):
             await _compute_and_store_energy(1, summary, None)
@@ -1296,8 +1296,8 @@ class TestComputeAndStoreEnergy:
     @pytest.mark.asyncio
     async def test_zero_duration_noop(self, session: AsyncSession) -> None:
         """Zero-duration estimate returns None, no DB update."""
-        from sova.dashboard.services.agent_lifecycle import _compute_and_store_energy
         from sova.monitoring.collector import ResourceSummary
+        from sova.runs.resource import _compute_and_store_energy
 
         now = datetime.now(timezone.utc)
         run = TaskRun(

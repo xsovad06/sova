@@ -9,14 +9,14 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from sova.dashboard.services.output_stream_service import get_output_stream_service
 from sova.ipc.claude_stream import claude_event_lines
+from sova.runs.output_stream import get_output_stream_service
 from sova.utils.formatting import strip_ansi
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from sova.dashboard.services.agent_pool import AgentState
     from sova.ipc.runtime import StreamParser
+    from sova.runs.pool import AgentState
 
 log = get_logger(component="dashboard.output")
 
@@ -33,7 +33,7 @@ async def get_output(
     in memory, then to a legacy log file for pre-migration runs, whose lines have no time (``None``).
     """
     from sova.core.output import read_lines, read_lines_from_file
-    from sova.dashboard.services.agent_pool import _get_project_agents
+    from sova.runs.pool import _get_project_agents
 
     pa = _get_project_agents(slug)
 
@@ -74,7 +74,7 @@ def get_output_seq(slug: str | None = None, *, run_id: int) -> int | None:
     Read with no ``await`` between it and ``get_output()`` or an SSE subscribe, it is exactly the number
     of lines that call sees: ``_buffer_line()`` counts a line and publishes it in one step.
     """
-    from sova.dashboard.services.agent_pool import _get_project_agents
+    from sova.runs.pool import _get_project_agents
 
     agent = _get_project_agents(slug).agents.get(run_id)
     return agent.output_seq if agent is not None else None
@@ -143,7 +143,7 @@ def _parse_runtime_stream_line(line: str, agent: AgentState, parser: StreamParse
     ``stop_reason`` of the single ``StreamEvent`` returned for this line.
 
     Also records ``result.model`` onto ``agent.runtime_model`` when the
-    runtime reported one, so a later cost record (``agent_db._record_cost()``)
+    runtime reported one, so a later cost record (``sova.runs.db._record_cost()``)
     can attribute spend to the model the runtime actually ran instead of
     hardcoding the Claude Code default. ``result.cost_usd``/token counts are
     likewise recorded unconditionally (even when cost is exactly zero): a

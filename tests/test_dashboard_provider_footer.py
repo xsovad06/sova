@@ -136,7 +136,7 @@ class TestConfiguredGithubUser:
 
     def test_none_project_dir_falls_back_to_default_project(self, tmp_path: Path) -> None:
         with (
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=tmp_path),
+            patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
             patch(
                 "sova.dashboard.services.setup_service.load_config",
                 return_value=SimpleNamespace(github_user="xsovad06"),

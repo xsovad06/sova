@@ -240,7 +240,7 @@ Each browser tab is a fully independent workspace: its own agent status, costs, 
 ### Evolving Areas
 
 1. **Home page as command center**: cross-project summary: running agents, pending checkpoints, total daily cost, recent activity across all projects. Currently a project list; expanding to a full overview.
-2. **Process isolation**: each project has independent process state via `_ProjectAgents` dict in `agent_lifecycle.py`. Further isolation (separate process groups, resource limits) is possible.
+2. **Process isolation**: each project has independent process state via the per-project `_projects` registry in `sova/runs/pool.py`. Further isolation (separate process groups, resource limits) is possible.
 3. **Cross-project cost dashboard**: aggregate view: "How much have I spent today across all projects?" with breakdown by project.
 4. **Quick actions from home**: start/stop agents, see checkpoint alerts, jump to control page from the project list.
 

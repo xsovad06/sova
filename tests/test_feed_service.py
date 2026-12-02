@@ -702,8 +702,8 @@ def test_serialize_item_without_recurring_fields() -> None:
 class TestEmitFinalizeEvent:
     def test_emit_finalize_event_success(self) -> None:
         import sova.work.feed as mod
-        from sova.dashboard.services.agent_db import _emit_finalize_event
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _emit_finalize_event
+        from sova.runs.pool import AgentState
 
         svc = FeedService()
         mod._feed_service = svc
@@ -724,8 +724,8 @@ class TestEmitFinalizeEvent:
 
     def test_emit_finalize_event_failure(self) -> None:
         import sova.work.feed as mod
-        from sova.dashboard.services.agent_db import _emit_finalize_event
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _emit_finalize_event
+        from sova.runs.pool import AgentState
 
         svc = FeedService()
         mod._feed_service = svc

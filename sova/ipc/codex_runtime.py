@@ -168,7 +168,7 @@ def _codex_extra_env(env: Mapping[str, str] | None = None) -> dict[str, str] | N
     ``sova.utils.env``), so it is absent from the ``env`` a ``CodexRuntime``
     spawn would otherwise receive. This re-injects it after scrubbing, scoped
     to two callers: ``CodexRuntime.spawn()``/``_probe_codex_auth()`` scope it
-    to a single ``codex exec`` child, while ``agent_lifecycle.py`` passes it
+    to a single ``codex exec`` child, while ``sova/runs/lifecycle.py`` passes it
     to the reviewer's own ``spawn_direct()`` process (gated on
     ``review.repo_context_agent``), not a Codex child at all. The key still
     never reaches a Claude Code or Aider child: any such child spawned from
@@ -540,7 +540,7 @@ class CodexRuntime(AgentRuntime):
     prompt never mentions sova at all). The caller's own prompt text still
     ends up on argv on the fallback path: a non-pipeline role (reviewer,
     custom) spawned through this runtime wraps its command in a
-    ``sova run ...`` invocation (``agent_lifecycle.py``'s ``cmd_parts``), so
+    ``sova run ...`` invocation (``sova/runs/lifecycle.py``'s ``cmd_parts``), so
     that literal substring still reaches argv for those roles even with the
     static example gone. Never reap SOVA processes by matching prompt text.
 

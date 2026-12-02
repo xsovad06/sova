@@ -60,7 +60,7 @@ def _resolve_project_dir() -> Path:
     In single-project mode the context var is unset, so we infer from the
     daemon registry (exactly one entry) or fall back to cwd.
     """
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
 
     return resolve_project_dir(
         daemon_registry=daemon_registry.get_registry(), default_project_dir=get_default_project_dir()

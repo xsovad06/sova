@@ -12,7 +12,7 @@ from starlette.requests import Request
 
 from sova.config.context import get_project_dir
 from sova.dashboard.services import mcp_service
-from sova.dashboard.services.mcp_service import validate_mcp_token
+from sova.runs.mcp_token import get_or_generate_secret, validate_mcp_token
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.mcp")
@@ -87,7 +87,7 @@ def _filter_tool_arguments(tool_func: Callable[..., Any], arguments: dict) -> di
 
 def _get_mcp_secret(project_dir: Path | None = None) -> str:
     """Load MCP token secret from config."""
-    return mcp_service.get_or_generate_secret(project_dir)
+    return get_or_generate_secret(project_dir)
 
 
 def _validate_mcp_auth(

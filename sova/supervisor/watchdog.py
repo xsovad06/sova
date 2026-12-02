@@ -465,7 +465,7 @@ class AgentWatchdog:
 
     async def _kill_agent(self, finding: WatchdogFinding) -> None:
         """Kill an agent process. Re-query status to guard against races."""
-        from sova.dashboard.services.agent_lifecycle import stop_agent
+        from sova.runs.lifecycle import stop_agent
 
         # Re-query to guard against race with _wait_and_finalize
         async with await get_session(project_dir=self._project_dir) as session:

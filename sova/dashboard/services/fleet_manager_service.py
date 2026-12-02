@@ -17,8 +17,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from sova.config.loader import load_config
 from sova.config.registry import ProjectEntry, get_project_entries, list_projects
-from sova.dashboard.services.agent_pool import list_all_pools, read_max_parallel
 from sova.db.session import get_session
+from sova.runs.pool import list_all_pools, read_max_parallel
 from sova.supervisor.coderabbit_quota import effective_reviews_per_hour, get_cached_stars
 from sova.utils.logging import get_logger
 
@@ -152,7 +152,7 @@ class FleetManagerService:
         Returns (status, cr_review_ids) where cr_review_ids is the set of
         CodeRabbit review IDs from this project's DB (for global dedup).
         """
-        from sova.dashboard.services.agent_pool import ProjectAgents
+        from sova.runs.pool import ProjectAgents
 
         active_agents = 0
         max_concurrent = 2  # default

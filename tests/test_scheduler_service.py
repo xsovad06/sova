@@ -14,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from sova.scheduler import service
+from sova.utils import service_manager
 
 
 @pytest.fixture
@@ -155,26 +156,28 @@ class TestWatchdogLoop:
 
 class TestReopenLogs:
     def test_unset_env_is_a_no_op(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv(service.STDOUT_LOG_ENV, raising=False)
-        monkeypatch.delenv(service.STDERR_LOG_ENV, raising=False)
+        monkeypatch.delenv(service_manager.STDOUT_LOG_ENV, raising=False)
+        monkeypatch.delenv(service_manager.STDERR_LOG_ENV, raising=False)
         with patch.object(service.os, "dup2") as dup2:
             service.reopen_logs()
         dup2.assert_not_called()
 
     def test_a_terminal_is_left_alone(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv(service.STDOUT_LOG_ENV, str(tmp_path / "out.log"))
-        monkeypatch.delenv(service.STDERR_LOG_ENV, raising=False)
+        monkeypatch.setenv(service_manager.STDOUT_LOG_ENV, str(tmp_path / "out.log"))
+        monkeypatch.delenv(service_manager.STDERR_LOG_ENV, raising=False)
         with patch.object(service.os, "isatty", return_value=True), patch.object(service.os, "dup2") as dup2:
             service.reopen_logs()
         dup2.assert_not_called()
         assert not (tmp_path / "out.log").exists()
 
-    @pytest.mark.parametrize(("env_name", "fd"), [(service.STDOUT_LOG_ENV, 1), (service.STDERR_LOG_ENV, 2)])
+    @pytest.mark.parametrize(
+        ("env_name", "fd"), [(service_manager.STDOUT_LOG_ENV, 1), (service_manager.STDERR_LOG_ENV, 2)]
+    )
     def test_rebinds_the_descriptor_to_the_fresh_path(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_name: str, fd: int
     ) -> None:
         log_path = tmp_path / "out.log"
-        for name in (service.STDOUT_LOG_ENV, service.STDERR_LOG_ENV):
+        for name in (service_manager.STDOUT_LOG_ENV, service_manager.STDERR_LOG_ENV):
             monkeypatch.delenv(name, raising=False)
         monkeypatch.setenv(env_name, str(log_path))
         seen: list[tuple[int, int]] = []
@@ -192,8 +195,8 @@ class TestReopenLogs:
 
     def test_both_streams_are_rebound_to_their_own_files(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         out_path, err_path = tmp_path / "out.log", tmp_path / "err.log"
-        monkeypatch.setenv(service.STDOUT_LOG_ENV, str(out_path))
-        monkeypatch.setenv(service.STDERR_LOG_ENV, str(err_path))
+        monkeypatch.setenv(service_manager.STDOUT_LOG_ENV, str(out_path))
+        monkeypatch.setenv(service_manager.STDERR_LOG_ENV, str(err_path))
         seen: dict[int, int] = {}
 
         def check(src: int, dst: int) -> None:
@@ -209,8 +212,8 @@ class TestReopenLogs:
 
     def test_an_unwritable_path_is_logged_not_raised(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         missing_dir = tmp_path / "missing-dir"
-        monkeypatch.setenv(service.STDOUT_LOG_ENV, str(missing_dir / "out.log"))
-        monkeypatch.delenv(service.STDERR_LOG_ENV, raising=False)
+        monkeypatch.setenv(service_manager.STDOUT_LOG_ENV, str(missing_dir / "out.log"))
+        monkeypatch.delenv(service_manager.STDERR_LOG_ENV, raising=False)
         with patch.object(service.os, "isatty", return_value=False), patch.object(service.os, "dup2") as dup2:
             service.reopen_logs()
 
@@ -229,7 +232,7 @@ class TestSighupHandler:
 
     @pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="no SIGHUP on this platform")
     async def test_a_real_sighup_reopens_the_logs(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv(service.STDOUT_LOG_ENV, str(tmp_path / "out.log"))
+        monkeypatch.setenv(service_manager.STDOUT_LOG_ENV, str(tmp_path / "out.log"))
         loop = asyncio.get_running_loop()
         previous = signal.getsignal(signal.SIGHUP)
         reopened = asyncio.Event()
@@ -288,11 +291,11 @@ class TestIsServiceManaged:
     def test_false_with_no_log_env_var(self, monkeypatch) -> None:
         monkeypatch.delenv("SOVA_SERVER_LOG", raising=False)
         monkeypatch.delenv("SOVA_SERVER_ERR_LOG", raising=False)
-        assert service.is_service_managed() is False
+        assert service_manager.is_service_managed() is False
 
     @pytest.mark.parametrize("name", ["SOVA_SERVER_LOG", "SOVA_SERVER_ERR_LOG"])
     def test_true_when_either_log_env_var_is_set(self, monkeypatch, name: str) -> None:
         monkeypatch.delenv("SOVA_SERVER_LOG", raising=False)
         monkeypatch.delenv("SOVA_SERVER_ERR_LOG", raising=False)
         monkeypatch.setenv(name, "/tmp/sova.log")
-        assert service.is_service_managed() is True
+        assert service_manager.is_service_managed() is True

@@ -13,12 +13,14 @@ from cachetools import TTLCache
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.config.loader import load_config
-from sova.dashboard.services.agent_adopt import (
+from sova.core.state import TASK_RUN_TERMINAL
+from sova.db.session import get_session
+from sova.runs import hooks
+from sova.runs.adopt import (
     _find_pr_completion_handoff,
     _read_result_is_error,
     adopt_orphaned_run,
 )
-from sova.db.session import get_session
 from sova.utils.logging import get_logger
 from sova.utils.process import is_process_alive
 
@@ -230,9 +232,9 @@ def _find_completion_handoff(project_dir: Path | None, issue: str | None, starte
     if not issue:
         return None
     try:
-        from sova.dashboard.services import handoff_service
+        from sova.runs import handoff_store
 
-        hf = handoff_service.get_handoff(project_dir, issue=issue)
+        hf = handoff_store.get_handoff(project_dir, issue=issue)
         if not hf or hf.get("status") != "awaiting_action":
             return None
         run_start = started_at or datetime.min.replace(tzinfo=timezone.utc)
@@ -260,7 +262,7 @@ async def _derive_finished_outcome(run: TaskRun, project_dir: Path | None) -> bo
     """
     import asyncio
 
-    from sova.dashboard.services.agent_db import _COMMAND_ROLE_PREFIX
+    from sova.runs.db import _COMMAND_ROLE_PREFIX
 
     root = project_dir or Path.cwd()
     if run.role == "triage":
@@ -293,7 +295,7 @@ def _get_managed_run_ids() -> tuple[set[int], bool]:
     so callers can decide how to handle unknown managed state.
     """
     try:
-        from sova.dashboard.services.agent_pool import _projects
+        from sova.runs.pool import _projects
 
         ids: set[int] = set()
         for pa in _projects.values():
@@ -319,7 +321,6 @@ async def _kill_terminal_zombies(project_dir: Path | None = None) -> int:
 
     from sqlalchemy import func, select
 
-    from sova.dashboard.services.work_service import _TERMINAL
     from sova.db.models import TaskRun
 
     managed_run_ids, _ = _get_managed_run_ids()
@@ -329,7 +330,7 @@ async def _kill_terminal_zombies(project_dir: Path | None = None) -> int:
         cutoff = datetime.now(timezone.utc) - timedelta(hours=_ZOMBIE_RECENCY_HOURS)
         async with await get_session(project_dir=project_dir) as session:
             stmt = select(TaskRun.id, TaskRun.pid, TaskRun.started_at).where(
-                TaskRun.status.in_(_TERMINAL),
+                TaskRun.status.in_(TASK_RUN_TERMINAL),
                 TaskRun.pid.isnot(None),
                 func.coalesce(TaskRun.ended_at, TaskRun.started_at) >= cutoff,
             )
@@ -434,16 +435,13 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
 
         from sqlalchemy import select
 
-        from sova.dashboard.services.agent_lifecycle import (
-            _MERGE_ROLES,
-            _check_pr_merged_on_failure,
-        )
-        from sova.dashboard.services.work_service import _TERMINAL
         from sova.db.models import TaskRun
+        from sova.runs.finalize import _MERGE_ROLES
+        from sova.runs.validation import _check_pr_merged_on_failure
 
         # Phase 1: load stale runs and apply fast (synchronous) checks.
         async with await get_session(project_dir=project_dir) as session:
-            stmt = select(TaskRun).where(TaskRun.status.notin_(_TERMINAL))
+            stmt = select(TaskRun).where(TaskRun.status.notin_(TASK_RUN_TERMINAL))
             result = await session.execute(stmt)
             all_stale = result.scalars().all()
 
@@ -612,7 +610,7 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
                     run = runs_by_id.get(rec["run_id"])
                     if run is None:
                         continue
-                    if run.status in _TERMINAL:
+                    if run.status in TASK_RUN_TERMINAL:
                         continue  # finalized by a concurrent writer between Phase 1 and Phase 3
                     final_status = rec["final_status"]
                     run.status = final_status
@@ -650,7 +648,7 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
         # Done outside the write transaction to avoid blocking on API calls.
         queue_candidates = [r for r in dead_runs if r.get("needs_queue_entry")]
         if queue_candidates:
-            from sova.dashboard.services.merge_queue_monitor import create_merge_queue_entry
+            from sova.runs.merge_queue import create_merge_queue_entry
 
             repo, github_user = _get_recovery_config(project_dir)
             for rec in queue_candidates:
@@ -716,11 +714,9 @@ _STATE_READ_RETRY_DELAY_S = 1.0
 def _emit_rollback_stranded_event(run_id: int, issue_number: str, reason: str) -> None:
     """Surface an issue left in progress with no agent, with the *reason* the rollback left it (non-fatal)."""
     try:
-        from sova.work.feed import FeedEventSeverity, emit_safe
-
-        emit_safe(
+        hooks.emit_feed(
             f"#{issue_number} may be stuck in progress",
-            severity=FeedEventSeverity.warning,
+            severity="warning",
             detail=(
                 f"Run {run_id} failed and {reason}, so the in-progress label was left as it is. "
                 "Check the issue and relabel it if no agent is working on it."
@@ -820,9 +816,8 @@ async def rollback_issue_state(run_id: int, project_dir: Path | None = None) -> 
 
         from sova.adapters import create_adapter
         from sova.adapters.base import TaskState
-        from sova.dashboard.services.agent_db import PRIOR_STATE_KEY
-        from sova.dashboard.services.work_service import _TERMINAL
         from sova.db.models import TaskRun
+        from sova.runs.db import PRIOR_STATE_KEY
 
         async with await get_session(project_dir=project_dir) as session:
             task_run = await session.get(TaskRun, run_id)
@@ -844,7 +839,7 @@ async def rollback_issue_state(run_id: int, project_dir: Path | None = None) -> 
                 .where(
                     TaskRun.issue_number == issue_number,
                     TaskRun.id != run_id,
-                    TaskRun.status.notin_(_TERMINAL),
+                    TaskRun.status.notin_(TASK_RUN_TERMINAL),
                 )
                 .limit(1)
             )
@@ -893,52 +888,13 @@ async def rollback_issue_state(run_id: int, project_dir: Path | None = None) -> 
         return False
 
 
-# Window matching the banner's own copy ("interrupted when the dashboard was
-# restarted"): bounds both queries so an old interrupted run cannot pin the
-# banner open forever. Dismiss still only clears the ids currently displayed
-# (at most `limit`), so a `total` above `limit` needs repeated clicks to clear.
-_INTERRUPTED_RUN_WINDOW = timedelta(hours=24)
-
-
-async def get_interrupted_runs_and_total(limit: int = 5) -> tuple[list[dict], int]:
-    """Get task runs interrupted within `_INTERRUPTED_RUN_WINDOW`, plus the total count.
-
-    The total (independent of `limit`) lets the banner distinguish "these are
-    all of them" from "there are more than the five shown". Both queries run
-    in one session since every poll of the banner needs both.
-    """
-    from sqlalchemy import func, select
-
-    from sova.dashboard.services import run_service
-    from sova.db.models import TaskRun
-
-    cutoff = datetime.now(timezone.utc) - _INTERRUPTED_RUN_WINDOW
-    try:
-        async with await get_session() as session:
-            async with session.begin():
-                runs = await run_service.list_runs(session, status="interrupted", limit=limit, since_ended=cutoff)
-                count_stmt = (
-                    select(func.count())
-                    .select_from(TaskRun)
-                    .where(
-                        TaskRun.status == "interrupted",
-                        func.coalesce(TaskRun.ended_at, TaskRun.started_at) >= cutoff,
-                    )
-                )
-                total = (await session.execute(count_stmt)).scalar_one()
-                return runs, total
-    except (OSError, RuntimeError, SQLAlchemyError):
-        log.debug("interrupted_runs.query_failed", exc_info=True)
-        return [], 0
-
-
 async def dismiss_interrupted_runs(run_ids: list[int], *, preserve_diagnostic: bool = False) -> int:
     """Mark the given interrupted runs as failed. Returns count of dismissed runs, or
     -1 on a database error (distinct from the legitimate "0 matched" case, so a
     swallowed failure is never reported as a no-op success).
 
     Scoped to `run_ids` (the runs actually shown in the banner) rather than
-    every interrupted run, since `get_interrupted_runs_and_total()` caps its
+    every interrupted run, since the banner's `get_interrupted_runs_and_total()` caps its
     result at `limit` and a run the user never saw must not be dismissed.
 
     `preserve_diagnostic=True` leaves `error_message` untouched: used when the
@@ -1059,9 +1015,8 @@ async def get_pr_status_for_issue(issue_number: str) -> dict:
     from types import SimpleNamespace
 
     from sova.config.context import get_project_dir as _get_project_dir
-    from sova.work.verdict import resolve_sova_verdict
 
-    sova_review = await resolve_sova_verdict(
+    sova_review = await hooks.verdicts().resolve_sova_verdict(
         issue_number,
         pr_number=status.number,
         project_dir=_get_project_dir(),
@@ -1087,7 +1042,6 @@ async def _has_active_run(issue_number: str) -> bool:
     """Check if there are non-terminal TaskRuns for this issue."""
     from sqlalchemy import select
 
-    from sova.dashboard.services.work_service import _TERMINAL
     from sova.db.models import TaskRun
 
     async with await get_session() as session:
@@ -1096,7 +1050,7 @@ async def _has_active_run(issue_number: str) -> bool:
                 select(TaskRun.id)
                 .where(
                     TaskRun.issue_number == issue_number,
-                    TaskRun.status.notin_(_TERMINAL),
+                    TaskRun.status.notin_(TASK_RUN_TERMINAL),
                 )
                 .limit(1)
             )
@@ -1529,7 +1483,7 @@ async def _resume_one(candidate: dict, project_dir: Path | None) -> list[dict]:
     pre-seeded by ``set_project_dir()``.
     """
     from sova.config.registry import find_slug_for_path
-    from sova.dashboard.services.agent_lifecycle import start_agent
+    from sova.runs.lifecycle import start_agent
 
     slug = find_slug_for_path(project_dir) if project_dir else None
 
@@ -1567,12 +1521,10 @@ async def _resume_one(candidate: dict, project_dir: Path | None) -> list[dict]:
 
 def _emit_self_heal_event(candidate: dict) -> None:
     try:
-        from sova.work.feed import FeedEventSeverity, emit_safe
-
         skipped = f" Skipping {candidate['steps_done']} completed step(s)." if candidate["steps_done"] else ""
-        emit_safe(
+        hooks.emit_feed(
             f"#{candidate['issue']} {candidate['role']} resumed after network recovery",
-            severity=FeedEventSeverity.info,
+            severity="info",
             detail=f"The previous run failed while the connection was down.{skipped}",
             category="connectivity",
         )

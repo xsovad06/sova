@@ -208,7 +208,7 @@ async def test_project_dir_is_always_allowed(tmp_path: Path, roots, monkeypatch:
 
     project = roots[1]
     # create_app(project_dir=...) sets a process-wide default; restore it afterwards.
-    monkeypatch.setattr("sova.dashboard.services.agent_pool._default_project_dir", None)
+    monkeypatch.setattr("sova.runs.pool._default_project_dir", None)
     app = create_app(project_dir=project)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1:8111") as ac:
         ac.headers.update(csrf_request_headers(ac))

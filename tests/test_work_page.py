@@ -2331,7 +2331,7 @@ class TestStartWithNoFreeSlot:
 
     async def test_the_server_marks_a_full_pool_refusal_with_its_code(self, client: AsyncClient) -> None:
         refused = {"error": "Maximum concurrent agents reached (3)", "code": "no_free_slot", "running": 3}
-        with patch("sova.dashboard.routers.agents.control_service.start_agent", AsyncMock(return_value=refused)):
+        with patch("sova.runs.lifecycle.start_agent", AsyncMock(return_value=refused)):
             resp = await client.post("/api/agents/start", json={"issue": "42", "role": "developer"})
 
         assert resp.status_code == 409
@@ -2456,7 +2456,7 @@ class TestActionRegistry:
         # default project dir, so the registry must key and broadcast there too.
         broadcast = AsyncMock()
         with (
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=PROJECT),
+            patch("sova.runs.pool.get_default_project_dir", return_value=PROJECT),
             patch("sova.dashboard.routers.agents._ws_manager.broadcast_event", broadcast),
         ):
             await action_registry.begin(None, kind="rebase", label="Rebasing", issue=5)
@@ -2513,7 +2513,7 @@ class TestRebaseInTheBackground:
         with (
             patch("sova.supervisor.rebase.attempt_auto_rebase", slow_rebase),
             patch("sova.db.session.get_session_factory", AsyncMock(return_value=MagicMock())),
-            patch("sova.dashboard.services.agent_finalize.invalidate_work_item_caches", invalidate),
+            patch("sova.dashboard.services.work_refresh_service.invalidate_work_item_caches", invalidate),
         ):
             resp = await client.post("/api/work/issue/5/rebase")
             assert resp.status_code == 202
@@ -2543,10 +2543,10 @@ class TestRebaseInTheBackground:
         rebase = AsyncMock(return_value={"status": "success", "pr_number": 40})
         invalidate = MagicMock()
         with (
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=PROJECT),
+            patch("sova.runs.pool.get_default_project_dir", return_value=PROJECT),
             patch("sova.supervisor.rebase.attempt_auto_rebase", rebase),
             patch("sova.db.session.get_session_factory", factory),
-            patch("sova.dashboard.services.agent_finalize.invalidate_work_item_caches", invalidate),
+            patch("sova.dashboard.services.work_refresh_service.invalidate_work_item_caches", invalidate),
         ):
             await client.post("/api/work/issue/5/rebase")
             for _ in range(50):
@@ -2561,7 +2561,7 @@ class TestRebaseInTheBackground:
     async def test_no_project_is_an_error_and_schedules_nothing(self, client: AsyncClient) -> None:
         rebase = AsyncMock()
         with (
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=None),
+            patch("sova.runs.pool.get_default_project_dir", return_value=None),
             patch("sova.supervisor.rebase.attempt_auto_rebase", rebase),
         ):
             resp = await client.post("/api/work/issue/5/rebase")
@@ -2574,7 +2574,7 @@ class TestRebaseInTheBackground:
         with (
             patch("sova.supervisor.rebase.attempt_auto_rebase", rebase),
             patch("sova.db.session.get_session_factory", AsyncMock(return_value=MagicMock())),
-            patch("sova.dashboard.services.agent_finalize.invalidate_work_item_caches", MagicMock()),
+            patch("sova.dashboard.services.work_refresh_service.invalidate_work_item_caches", MagicMock()),
         ):
             await client.post("/api/work/issue/5/rebase")
             for _ in range(50):
@@ -2627,7 +2627,7 @@ class TestStopARunTheDashboardDidNotStart:
         session.get = AsyncMock(return_value=run)
         not_held = {"status": "not_found", "message": "No agent with run_id 3"}
         with (
-            patch("sova.dashboard.routers.agents.control_service.stop_agent", AsyncMock(return_value=not_held)),
+            patch("sova.runs.lifecycle.stop_agent", AsyncMock(return_value=not_held)),
             patch("sova.dashboard.routers.agents.get_session", AsyncMock(return_value=session)),
         ):
             resp = await client.post("/api/agents/3/stop")
@@ -2645,7 +2645,7 @@ class TestStopARunTheDashboardDidNotStart:
         session.get = AsyncMock(return_value=run)
         not_held = {"status": "not_found", "message": "No agent with run_id 3"}
         with (
-            patch("sova.dashboard.routers.agents.control_service.stop_agent", AsyncMock(return_value=not_held)),
+            patch("sova.runs.lifecycle.stop_agent", AsyncMock(return_value=not_held)),
             patch("sova.dashboard.routers.agents.get_session", AsyncMock(return_value=session)),
         ):
             resp = await client.post("/api/agents/3/stop")

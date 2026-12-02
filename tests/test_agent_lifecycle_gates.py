@@ -28,7 +28,7 @@ def researched_launch_issue(monkeypatch: pytest.MonkeyPatch) -> None:
     from unittest.mock import AsyncMock
 
     from sova.adapters.base import Task, TaskState
-    from sova.dashboard.services import agent_lifecycle
+    from sova.runs import lifecycle as agent_lifecycle
 
     monkeypatch.setattr(
         agent_lifecycle,
@@ -44,15 +44,15 @@ def researched_launch_issue(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class TestIssueBudgetCheck:
-    """_check_issue_budget must block spawns when cumulative cost exceeds limit."""
+    """check_issue_budget must block spawns when cumulative cost exceeds limit."""
 
     async def test_blocks_over_budget_issue(self) -> None:
         from pathlib import Path
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import _check_issue_budget
         from sova.db.models import IssueLifecycle
         from sova.db.session import get_session as real_get_session
+        from sova.runs.validation import check_issue_budget
 
         async with await get_session() as session:
             async with session.begin():
@@ -68,8 +68,8 @@ class TestIssueBudgetCheck:
         async def _ignore_project_dir(**_kw):
             return await original()
 
-        with patch("sova.dashboard.services.agent_validation.get_session", side_effect=_ignore_project_dir):
-            result = await _check_issue_budget("200", Path.cwd())
+        with patch("sova.runs.validation.get_session", side_effect=_ignore_project_dir):
+            result = await check_issue_budget("200", Path.cwd())
 
         assert result is not None
         assert "error" in result
@@ -80,9 +80,9 @@ class TestIssueBudgetCheck:
         from pathlib import Path
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import _check_issue_budget
         from sova.db.models import IssueLifecycle
         from sova.db.session import get_session as real_get_session
+        from sova.runs.validation import check_issue_budget
 
         async with await get_session() as session:
             async with session.begin():
@@ -98,8 +98,8 @@ class TestIssueBudgetCheck:
         async def _ignore_project_dir(**_kw):
             return await original()
 
-        with patch("sova.dashboard.services.agent_validation.get_session", side_effect=_ignore_project_dir):
-            result = await _check_issue_budget("201", Path.cwd())
+        with patch("sova.runs.validation.get_session", side_effect=_ignore_project_dir):
+            result = await check_issue_budget("201", Path.cwd())
 
         assert result is None
 
@@ -108,16 +108,16 @@ class TestIssueBudgetCheck:
         from pathlib import Path
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import _check_issue_budget
         from sova.db.session import get_session as real_get_session
+        from sova.runs.validation import check_issue_budget
 
         original = real_get_session
 
         async def _ignore_project_dir(**_kw):
             return await original()
 
-        with patch("sova.dashboard.services.agent_validation.get_session", side_effect=_ignore_project_dir):
-            result = await _check_issue_budget("999", Path.cwd())
+        with patch("sova.runs.validation.get_session", side_effect=_ignore_project_dir):
+            result = await check_issue_budget("999", Path.cwd())
         assert result is None
 
 
@@ -131,12 +131,12 @@ class TestBudgetOverride:
     """Budget override: structured 409 response, DB recording, workflow bypass."""
 
     async def test_budget_error_includes_code_field(self) -> None:
-        """_check_issue_budget returns code='budget_exceeded' for structured routing."""
+        """check_issue_budget returns code='budget_exceeded' for structured routing."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import _check_issue_budget
         from sova.db.models import IssueLifecycle
         from sova.db.session import get_session as real_get_session
+        from sova.runs.validation import check_issue_budget
 
         async with await get_session() as session:
             async with session.begin():
@@ -153,8 +153,8 @@ class TestBudgetOverride:
         async def _ignore_project_dir(**_kw):
             return await original()
 
-        with patch("sova.dashboard.services.agent_validation.get_session", side_effect=_ignore_project_dir):
-            result = await _check_issue_budget("500", Path.cwd())
+        with patch("sova.runs.validation.get_session", side_effect=_ignore_project_dir):
+            result = await check_issue_budget("500", Path.cwd())
 
         assert result is not None
         assert result["code"] == "budget_exceeded"
@@ -164,7 +164,7 @@ class TestBudgetOverride:
         """POST /agents/start returns a structured 409 with code + spend + limit."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         budget_error = {
             "code": "budget_exceeded",
@@ -177,7 +177,7 @@ class TestBudgetOverride:
         app = create_app()
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
-            with patch.object(control_service, "start_agent", mock_start):
+            with patch.object(agent_lifecycle, "start_agent", mock_start):
                 resp = await ac.post("/api/agents/start", json={"issue": "42"}, headers=_csrf_request_headers(ac))
 
         assert resp.status_code == 409
@@ -191,7 +191,7 @@ class TestBudgetOverride:
         """Non-budget 409 errors must NOT include code='budget_exceeded'."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         conflict_error = {"error": "Issue #42 already has a running agent"}
         mock_start = AsyncMock(return_value=conflict_error)
@@ -199,7 +199,7 @@ class TestBudgetOverride:
         app = create_app()
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
-            with patch.object(control_service, "start_agent", mock_start):
+            with patch.object(agent_lifecycle, "start_agent", mock_start):
                 resp = await ac.post("/api/agents/start", json={"issue": "42"}, headers=_csrf_request_headers(ac))
 
         assert resp.status_code == 409
@@ -212,9 +212,9 @@ class TestBudgetOverride:
         """_record_budget_override creates a BudgetOverride row."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import _record_budget_override
         from sova.db.models import BudgetOverride, TaskRun
         from sova.db.session import get_session as real_get_session
+        from sova.runs.lifecycle import _record_budget_override
 
         async with await get_session() as session:
             async with session.begin():
@@ -233,7 +233,7 @@ class TestBudgetOverride:
             "max_issue_budget": "50.000000",
         }
 
-        with patch("sova.dashboard.services.agent_lifecycle.get_session", side_effect=_ignore_project_dir):
+        with patch("sova.runs.lifecycle.get_session", side_effect=_ignore_project_dir):
             await _record_budget_override("600", run_id, budget_error, Path.cwd())
 
         async with await get_session() as session:
@@ -251,7 +251,7 @@ class TestBudgetOverride:
         """_record_budget_override swallows DB errors and logs a warning instead of raising."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import _record_budget_override
+        from sova.runs.lifecycle import _record_budget_override
 
         budget_error = {
             "total_cost_usd": "55.000000",
@@ -259,8 +259,8 @@ class TestBudgetOverride:
         }
 
         with (
-            patch("sova.dashboard.services.agent_lifecycle.get_session", side_effect=RuntimeError("db unavailable")),
-            patch("sova.dashboard.services.agent_lifecycle.log") as mock_log,
+            patch("sova.runs.lifecycle.get_session", side_effect=RuntimeError("db unavailable")),
+            patch("sova.runs.lifecycle.log") as mock_log,
         ):
             await _record_budget_override("600", 1, budget_error, Path.cwd())
 
@@ -271,8 +271,9 @@ class TestBudgetOverride:
         """start_agent with budget_override=True records the override when issue is over budget."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -324,14 +325,14 @@ class TestBudgetOverride:
             patch.object(agent_lifecycle, "_link_run_to_lifecycle", new_callable=AsyncMock),
             patch.object(
                 agent_lifecycle,
-                "_check_issue_budget",
+                "check_issue_budget",
                 new_callable=AsyncMock,
                 return_value=budget_error,
             ),
             patch.object(agent_lifecycle, "_record_budget_override", mock_record),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
-            patch("sova.dashboard.services.agent_lifecycle.get_session", side_effect=_ignore_project_dir),
-            patch("sova.dashboard.services.agent_validation.get_session", side_effect=_ignore_project_dir),
+            patch("sova.runs.lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.get_session", side_effect=_ignore_project_dir),
+            patch("sova.runs.validation.get_session", side_effect=_ignore_project_dir),
         ):
             result = await start_agent("600", budget_override=True)
 
@@ -351,8 +352,9 @@ class TestBudgetOverride:
         """
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -375,7 +377,7 @@ class TestBudgetOverride:
                 new_callable=AsyncMock,
                 return_value=tmp_path / "wt",
             ),
-            patch.object(agent_lifecycle, "_check_issue_budget", new_callable=AsyncMock, return_value=budget_error),
+            patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value=budget_error),
             patch.object(agent_lifecycle, "_record_budget_override", mock_record),
         ):
             result = await start_agent("600", force=True, budget_override=False)
@@ -388,8 +390,9 @@ class TestBudgetOverride:
         """start_agent without force returns budget error, does not record override."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.control_service import ProjectAgents, start_agent
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
 
         pa = ProjectAgents()
 
@@ -412,7 +415,7 @@ class TestBudgetOverride:
                 new_callable=AsyncMock,
                 return_value=tmp_path / "wt",
             ),
-            patch.object(agent_lifecycle, "_check_issue_budget", new_callable=AsyncMock, return_value=budget_error),
+            patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value=budget_error),
             patch.object(agent_lifecycle, "_record_budget_override", mock_record),
         ):
             result = await start_agent("600", force=False)
@@ -557,10 +560,10 @@ class TestNetworkConnectivityPreSpawnCheck:
     def test_blocks_while_unreachable(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_validation import check_network_connectivity
+        from sova.runs.validation import check_network_connectivity
 
         with (
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=self._cfg()),
+            patch("sova.runs.validation.load_config", return_value=self._cfg()),
             patch("sova.supervisor.network_health.get_connectivity_status", return_value=self._status(is_down=True)),
         ):
             block, warn = check_network_connectivity(tmp_path)
@@ -574,10 +577,10 @@ class TestNetworkConnectivityPreSpawnCheck:
     def test_clear_when_reachable(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_validation import check_network_connectivity
+        from sova.runs.validation import check_network_connectivity
 
         with (
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=self._cfg()),
+            patch("sova.runs.validation.load_config", return_value=self._cfg()),
             patch("sova.supervisor.network_health.get_connectivity_status", return_value=self._status(is_down=False)),
         ):
             assert check_network_connectivity(tmp_path) == (None, None)
@@ -585,23 +588,21 @@ class TestNetworkConnectivityPreSpawnCheck:
     def test_respects_disabled_config(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_validation import check_network_connectivity
+        from sova.runs.validation import check_network_connectivity
 
         with patch("sova.supervisor.network_health.get_connectivity_status", return_value=self._status(is_down=True)):
-            with patch("sova.dashboard.services.agent_validation.load_config", return_value=self._cfg(enabled=False)):
+            with patch("sova.runs.validation.load_config", return_value=self._cfg(enabled=False)):
                 assert check_network_connectivity(tmp_path) == (None, None)
-            with patch(
-                "sova.dashboard.services.agent_validation.load_config", return_value=self._cfg(block_spawns=False)
-            ):
+            with patch("sova.runs.validation.load_config", return_value=self._cfg(block_spawns=False)):
                 assert check_network_connectivity(tmp_path) == (None, None)
 
     def test_fails_open_when_unevaluable(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_validation import check_network_connectivity
+        from sova.runs.validation import check_network_connectivity
 
         # An unloadable config must not stop every spawn on the machine.
-        with patch("sova.dashboard.services.agent_validation.load_config", side_effect=RuntimeError("bad config")):
+        with patch("sova.runs.validation.load_config", side_effect=RuntimeError("bad config")):
             assert check_network_connectivity(tmp_path) == (None, None)
 
 
@@ -618,14 +619,14 @@ class TestMemoryPressureGate:
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_validation import check_memory_pressure
+        from sova.runs.validation import check_memory_pressure
 
         guard = SimpleNamespace(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=1.0)
         cfg = SimpleNamespace(memory_guard=guard)
         mem = SimpleNamespace(available=int(0.5 * 1024**3))
 
         with (
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=cfg),
+            patch("sova.runs.validation.load_config", return_value=cfg),
             patch("psutil.virtual_memory", return_value=mem),
         ):
             block, warn = check_memory_pressure(tmp_path)
@@ -639,14 +640,14 @@ class TestMemoryPressureGate:
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_validation import check_memory_pressure
+        from sova.runs.validation import check_memory_pressure
 
         guard = SimpleNamespace(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=1.0)
         cfg = SimpleNamespace(memory_guard=guard)
         mem = SimpleNamespace(available=int(2.5 * 1024**3))
 
         with (
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=cfg),
+            patch("sova.runs.validation.load_config", return_value=cfg),
             patch("psutil.virtual_memory", return_value=mem),
         ):
             block, warn = check_memory_pressure(tmp_path)
@@ -659,14 +660,14 @@ class TestMemoryPressureGate:
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_validation import check_memory_pressure
+        from sova.runs.validation import check_memory_pressure
 
         guard = SimpleNamespace(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=1.0)
         cfg = SimpleNamespace(memory_guard=guard)
         mem = SimpleNamespace(available=int(8.0 * 1024**3))
 
         with (
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=cfg),
+            patch("sova.runs.validation.load_config", return_value=cfg),
             patch("psutil.virtual_memory", return_value=mem),
         ):
             block, warn = check_memory_pressure(tmp_path)
@@ -678,12 +679,12 @@ class TestMemoryPressureGate:
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_validation import check_memory_pressure
+        from sova.runs.validation import check_memory_pressure
 
         guard = SimpleNamespace(enabled=False, warn_threshold_gb=4.0, block_threshold_gb=1.0)
         cfg = SimpleNamespace(memory_guard=guard)
 
-        with patch("sova.dashboard.services.agent_validation.load_config", return_value=cfg):
+        with patch("sova.runs.validation.load_config", return_value=cfg):
             block, warn = check_memory_pressure(tmp_path)
 
         assert block is None
@@ -693,13 +694,13 @@ class TestMemoryPressureGate:
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_validation import check_memory_pressure
+        from sova.runs.validation import check_memory_pressure
 
         guard = SimpleNamespace(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=1.0)
         cfg = SimpleNamespace(memory_guard=guard)
 
         with (
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=cfg),
+            patch("sova.runs.validation.load_config", return_value=cfg),
             patch("psutil.virtual_memory", side_effect=OSError("no psutil")),
         ):
             block, warn = check_memory_pressure(tmp_path)
@@ -710,10 +711,10 @@ class TestMemoryPressureGate:
     def test_config_load_failure_is_fail_open(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_validation import check_memory_pressure
+        from sova.runs.validation import check_memory_pressure
 
         with patch(
-            "sova.dashboard.services.agent_validation.load_config",
+            "sova.runs.validation.load_config",
             side_effect=RuntimeError("bad config"),
         ):
             block, warn = check_memory_pressure(tmp_path)
@@ -725,14 +726,14 @@ class TestMemoryPressureGate:
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_validation import check_memory_pressure
+        from sova.runs.validation import check_memory_pressure
 
         guard = SimpleNamespace(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=1.0)
         cfg = SimpleNamespace(memory_guard=guard)
         mem = SimpleNamespace(available=int(0.5 * 1024**3))
 
         with (
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=cfg),
+            patch("sova.runs.validation.load_config", return_value=cfg),
             patch("psutil.virtual_memory", return_value=mem),
         ):
             block, _ = check_memory_pressure(tmp_path)
@@ -745,7 +746,7 @@ class TestMemoryPressureGate:
         """start_agent returns error when memory is below block threshold."""
         from unittest.mock import patch
 
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         mem_error = {"error": "Insufficient memory: 0.5 GB available"}
 
@@ -753,7 +754,7 @@ class TestMemoryPressureGate:
             patch.object(agent_lifecycle, "_get_project_agents") as mock_gpa,
             patch.object(agent_lifecycle, "check_memory_pressure", return_value=(mem_error, None)),
         ):
-            from sova.dashboard.services.agent_pool import ProjectAgents
+            from sova.runs.pool import ProjectAgents
 
             mock_gpa.return_value = ProjectAgents(project_dir=tmp_path)
 
@@ -766,7 +767,7 @@ class TestMemoryPressureGate:
         """start_agent with force=True skips the memory check."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         mock_process = MagicMock()
         mock_process.pid = 99
@@ -781,9 +782,9 @@ class TestMemoryPressureGate:
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_link_run_to_lifecycle", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "check_memory_pressure") as mock_mem,
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
-            from sova.dashboard.services.agent_pool import ProjectAgents
+            from sova.runs.pool import ProjectAgents
 
             pa = ProjectAgents()
             pa.project_dir = tmp_path
@@ -798,7 +799,7 @@ class TestMemoryPressureGate:
         """start_command returns error when memory is below block threshold."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         mem_error = {"error": "Insufficient memory: 0.5 GB available"}
 
@@ -809,7 +810,7 @@ class TestMemoryPressureGate:
                 agent_lifecycle, "_resolve_command_context", new_callable=AsyncMock, return_value=(None, "42")
             ),
         ):
-            from sova.dashboard.services.agent_pool import ProjectAgents
+            from sova.runs.pool import ProjectAgents
 
             pa = ProjectAgents()
             pa.project_dir = MagicMock()
@@ -904,14 +905,14 @@ class TestCheckMemoryPressure:
         from unittest.mock import MagicMock, patch
 
         from sova.config.models import MemoryGuardConfig, ProjectConfig
-        from sova.dashboard.services.agent_validation import check_memory_pressure
+        from sova.runs.validation import check_memory_pressure
 
         cfg = ProjectConfig(memory_guard=MemoryGuardConfig(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=2.0))
         mock_mem = MagicMock()
         mock_mem.available = int(1.0 * 1024**3)  # 1.0 GB, below block_threshold_gb=2.0
 
         with (
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=cfg),
+            patch("sova.runs.validation.load_config", return_value=cfg),
             patch("psutil.virtual_memory", return_value=mock_mem),
         ):
             block, warn = check_memory_pressure(tmp_path)
@@ -925,14 +926,14 @@ class TestCheckMemoryPressure:
         from unittest.mock import MagicMock, patch
 
         from sova.config.models import MemoryGuardConfig, ProjectConfig
-        from sova.dashboard.services.agent_validation import check_memory_pressure
+        from sova.runs.validation import check_memory_pressure
 
         cfg = ProjectConfig(memory_guard=MemoryGuardConfig(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=2.0))
         mock_mem = MagicMock()
         mock_mem.available = int(3.0 * 1024**3)  # 3.0 GB, below warn=4.0 but above block=2.0
 
         with (
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=cfg),
+            patch("sova.runs.validation.load_config", return_value=cfg),
             patch("psutil.virtual_memory", return_value=mock_mem),
         ):
             block, warn = check_memory_pressure(tmp_path)
@@ -945,14 +946,14 @@ class TestCheckMemoryPressure:
         from unittest.mock import MagicMock, patch
 
         from sova.config.models import MemoryGuardConfig, ProjectConfig
-        from sova.dashboard.services.agent_validation import check_memory_pressure
+        from sova.runs.validation import check_memory_pressure
 
         cfg = ProjectConfig(memory_guard=MemoryGuardConfig(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=2.0))
         mock_mem = MagicMock()
         mock_mem.available = int(8.0 * 1024**3)
 
         with (
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=cfg),
+            patch("sova.runs.validation.load_config", return_value=cfg),
             patch("psutil.virtual_memory", return_value=mock_mem),
         ):
             block, warn = check_memory_pressure(tmp_path)
@@ -964,13 +965,13 @@ class TestCheckMemoryPressure:
         from unittest.mock import patch
 
         from sova.config.models import MemoryGuardConfig, ProjectConfig
-        from sova.dashboard.services.agent_validation import check_memory_pressure
+        from sova.runs.validation import check_memory_pressure
 
         cfg = ProjectConfig(
             memory_guard=MemoryGuardConfig(enabled=False, warn_threshold_gb=4.0, block_threshold_gb=2.0)
         )
 
-        with patch("sova.dashboard.services.agent_validation.load_config", return_value=cfg):
+        with patch("sova.runs.validation.load_config", return_value=cfg):
             block, warn = check_memory_pressure(tmp_path)
 
         assert block is None
@@ -979,9 +980,9 @@ class TestCheckMemoryPressure:
     def test_fail_open_on_exception(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_validation import check_memory_pressure
+        from sova.runs.validation import check_memory_pressure
 
-        with patch("sova.dashboard.services.agent_validation.load_config", side_effect=RuntimeError("boom")):
+        with patch("sova.runs.validation.load_config", side_effect=RuntimeError("boom")):
             block, warn = check_memory_pressure(tmp_path)
 
         assert block is None

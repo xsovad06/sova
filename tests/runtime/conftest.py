@@ -41,11 +41,11 @@ def mock_runtime_hanging():
 @pytest.fixture
 async def clean_agent_state(tmp_path):
     """Reset module-level agent lifecycle state between tests."""
-    from sova.dashboard.services import agent_lifecycle
-    from sova.dashboard.services.agent_pool import _projects, set_project_dir
+    from sova.runs import resource as agent_resource
+    from sova.runs.pool import _projects, set_project_dir
 
     set_project_dir(tmp_path)
-    agent_lifecycle._background_tasks.clear()
+    agent_resource._background_tasks.clear()
     yield tmp_path
     cancelled: list[asyncio.Task[object]] = []
     for pa in _projects.values():
@@ -58,7 +58,7 @@ async def clean_agent_state(tmp_path):
         pa.agents.clear()
     if cancelled:
         await asyncio.gather(*cancelled, return_exceptions=True)
-    agent_lifecycle._background_tasks.clear()
+    agent_resource._background_tasks.clear()
 
 
 @pytest.fixture

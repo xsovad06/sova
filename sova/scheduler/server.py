@@ -27,6 +27,7 @@ from sova.db.session import get_session
 from sova.scheduler import service
 from sova.utils.logging import get_logger
 from sova.utils.process import is_process_alive
+from sova.utils.service_manager import is_service_managed
 from sova.utils.version import get_code_staleness, get_git_sha, get_version
 
 log = get_logger(component="scheduler.server")
@@ -201,7 +202,7 @@ class SOVAServer:
                     yield
                 finally:
                     service.sd_notify("STOPPING=1")
-                    if service.is_service_managed():
+                    if is_service_managed():
                         service.remove_sighup_handler(asyncio.get_running_loop())
                     if watchdog_task is not None:
                         watchdog_task.cancel()
@@ -312,9 +313,9 @@ class SOVAServer:
     def _count_active_agents(self) -> int:
         """Count currently active agents across all projects."""
         try:
-            from sova.dashboard.services.control_service import _projects
+            from sova.runs.pool import list_all_pools
 
-            return sum(len(pa.agents) for pa in _projects.values())
+            return sum(len(pa.agents) for pa in list_all_pools().values())
         except (ImportError, AttributeError):
             log.warning("server.agent_count_failed", exc_info=True)
             return 0
@@ -494,7 +495,7 @@ class SOVAServer:
         here: uvicorn binds its listening socket after the lifespan startup, so ``run()`` sends it from
         ``_ReadyNotifyingServer`` once the port is actually accepting connections.
         """
-        if service.is_service_managed():
+        if is_service_managed():
             service.install_sighup_handler(asyncio.get_running_loop())
         interval = service.watchdog_ping_interval()
         if interval is None:
@@ -585,7 +586,7 @@ class SOVAServer:
         # the loop handler only exists between the lifespan's startup and shutdown, so a rotation landing
         # outside it is dropped, not fatal. An interactive server keeps the default, so closing its
         # terminal still stops it.
-        managed = service.is_service_managed()
+        managed = is_service_managed()
         if managed:
             service.ignore_sighup()
         try:

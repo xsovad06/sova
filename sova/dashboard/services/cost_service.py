@@ -120,7 +120,7 @@ async def get_daily(session: AsyncSession, days: int = 14) -> list[dict]:
     """Daily cost totals for the last N days.
 
     Uses TaskRun.total_cost_usd (consistent with summary) rather than
-    CostRecord, which misses costs from the dashboard control_service path.
+    CostRecord, which misses costs from the dashboard's sova.runs path.
     """
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     day_col = func.date(TaskRun.started_at).label("day")

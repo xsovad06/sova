@@ -18,10 +18,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from sova.dashboard.services import agent_lifecycle
-from sova.dashboard.services.control_service import ProjectAgents, start_agent
 from sova.ipc.runtime import RUN_RUNTIME_MODEL_OVERRIDE_ENV, _inject_agent_marker
 from sova.llm.client import RUN_MODEL_OVERRIDE_ENV
+from sova.runs import lifecycle as agent_lifecycle
+from sova.runs.lifecycle import start_agent
+from sova.runs.pool import ProjectAgents
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 # Emits feed events, whose background write needs the shared DB and its teardown drain
@@ -83,7 +84,7 @@ def _spawn_harness(pa: ProjectAgents, spawn_direct: AsyncMock, *, run_ids: list[
         # which hangs the test past the suite timeout in CI.
         patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock),
         patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-        patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+        patch("sova.runs.lifecycle.OutputWriter"),
     ):
         yield
 
@@ -196,7 +197,7 @@ class TestStartAgentRouter:
                 return_value=_DISCOVERY,
             ) as mock_discovery,
             patch(
-                "sova.dashboard.services.control_service.start_agent",
+                "sova.runs.lifecycle.start_agent",
                 new_callable=AsyncMock,
                 return_value={"run_id": 1, "status": "started"},
             ) as mock_start,
@@ -215,7 +216,7 @@ class TestStartAgentRouter:
                 "sova.dashboard.services.models_service.get_available_models", new_callable=AsyncMock
             ) as mock_discovery,
             patch(
-                "sova.dashboard.services.control_service.start_agent",
+                "sova.runs.lifecycle.start_agent",
                 new_callable=AsyncMock,
                 return_value={"run_id": 1, "status": "started"},
             ) as mock_start,
@@ -226,7 +227,7 @@ class TestStartAgentRouter:
         mock_discovery.assert_not_awaited()
 
     async def test_ineligible_role_is_400(self, client: AsyncClient) -> None:
-        with patch("sova.dashboard.services.control_service.start_agent", new_callable=AsyncMock) as mock_start:
+        with patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock) as mock_start:
             resp = await client.post(
                 "/api/agents/start",
                 json={"issue": "42", "role": "triage", "llm_model_override": "claude-haiku-4-5"},
@@ -243,7 +244,7 @@ class TestStartAgentRouter:
                 new_callable=AsyncMock,
                 return_value=_DISCOVERY,
             ),
-            patch("sova.dashboard.services.control_service.start_agent", new_callable=AsyncMock) as mock_start,
+            patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock) as mock_start,
         ):
             resp = await client.post(
                 "/api/agents/start",
@@ -267,7 +268,7 @@ class TestStartAgentRouter:
                 new_callable=AsyncMock,
                 return_value=curated,
             ),
-            patch("sova.dashboard.services.control_service.start_agent", new_callable=AsyncMock) as mock_start,
+            patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock) as mock_start,
         ):
             resp = await client.post(
                 "/api/agents/start",
@@ -283,7 +284,7 @@ class TestStartAgentRouter:
                 new_callable=AsyncMock,
                 side_effect=RuntimeError("provider down"),
             ),
-            patch("sova.dashboard.services.control_service.start_agent", new_callable=AsyncMock) as mock_start,
+            patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock) as mock_start,
         ):
             resp = await client.post(
                 "/api/agents/start",
@@ -398,7 +399,7 @@ class TestStartAgentRouterRuntimeModel:
                 **discovery_kwargs,
             ),
             patch(
-                "sova.dashboard.services.control_service.start_agent",
+                "sova.runs.lifecycle.start_agent",
                 new_callable=AsyncMock,
                 return_value={"run_id": 1, "status": "started"},
             ),

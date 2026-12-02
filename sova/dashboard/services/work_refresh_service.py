@@ -31,9 +31,65 @@ from sova.git.conditional import ConditionalProbe, ProbeOutcome
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from sova.dashboard.services.agent_status import AgentStatus
+    from sova.runs.status import AgentStatus
 
 log = get_logger(component="dashboard.work_refresh")
+
+
+def invalidate_work_item_caches(
+    project_dir: Path, *pr_numbers: int | None, prs: bool = True, every_verdict: bool = False
+) -> bool:
+    """Drop the cached task, PR, verdict and merged-PR state a change made stale, then rebuild the snapshots.
+
+    The one helper for every local or GitHub-side change (#1534): an exiting agent, a finished dashboard action,
+    a run transition the status producer saw, and a changed GitHub probe answer. Without it the Work board and
+    the Tasks list keep serving pre-run labels, PR state and the superseded SOVA verdict until the caches expire
+    on their own TTLs (#1149, #1152). ``prs=False`` keeps the PR list and the merged-PR list (a change to the issues
+    alone, or a second pass after one that already dropped them); the verdicts of the given ``pr_numbers`` go
+    either way. ``every_verdict`` drops each cached verdict of the project when the changed PR is not known.
+    Best-effort: a failure only means the next refresh waits out the TTL as before.
+
+    Returns whether a snapshot rebuild was requested (``refresh_work_snapshots()``), False when none was or the
+    request failed: a caller whose change no rebuild will report then tells the sockets itself.
+    """
+    try:
+        from sova.dashboard.services.queue_service import invalidate_queue_cache
+
+        invalidate_queue_cache(project_dir)
+    except Exception:  # noqa: BLE001 (cache invalidation is best-effort; a stale cache only waits out its TTL)
+        log.warning("work_refresh.queue_cache_invalidation_failed", project_dir=str(project_dir), exc_info=True)
+    if prs:
+        try:
+            from sova.work.pr_state import invalidate_pr_cache
+
+            repo = load_config(project_dir).github_repo
+            if repo:
+                invalidate_pr_cache(repo)
+        except Exception:  # noqa: BLE001 (cache invalidation is best-effort; a stale cache only waits out its TTL)
+            log.warning("work_refresh.pr_cache_invalidation_failed", project_dir=str(project_dir), exc_info=True)
+        try:
+            from sova.dashboard.services.work_board_service import invalidate_merged_cache
+
+            invalidate_merged_cache(project_dir)
+        except Exception:  # noqa: BLE001 (cache invalidation is best-effort; a stale cache only waits out its TTL)
+            log.warning("work_refresh.merged_cache_invalidation_failed", project_dir=str(project_dir), exc_info=True)
+    try:
+        from sova.work.verdict import invalidate_project_verdicts, invalidate_verdict
+
+        for pr_number in pr_numbers:
+            invalidate_verdict(project_dir, pr_number)
+        if every_verdict:
+            invalidate_project_verdicts(project_dir)
+    except Exception:  # noqa: BLE001 (cache invalidation is best-effort; a stale cache only waits out its TTL)
+        log.warning("work_refresh.verdict_cache_invalidation_failed", project_dir=str(project_dir), exc_info=True)
+    try:
+        from sova.dashboard.services.work_board_service import refresh_work_snapshots
+
+        return refresh_work_snapshots(project_dir)
+    except Exception:  # noqa: BLE001 (a snapshot rebuild is best-effort; the next request or tick retries it)
+        log.warning("work_refresh.snapshot_refresh_failed", project_dir=str(project_dir), exc_info=True)
+        return False
+
 
 # The steps whose completion changes what GitHub reports about a run's PR (opened, CI settled).
 _BOARD_STEPS = frozenset({"create_pr", "monitor_ci"})
@@ -126,8 +182,8 @@ def apply_run_changes(
     Returns whether something moved that no snapshot rebuild will report (none was built yet, or every board key
     lapsed): the caller then tells the sockets itself, so an open board refetches instead of going stale.
     """
-    from sova.dashboard.services.agent_finalize import finalized_run_ids, invalidate_work_item_caches
     from sova.dashboard.services.work_board_service import refresh_work_snapshots
+    from sova.runs.finalize import finalized_run_ids
 
     changed, pr_numbers = board_transitions(previous, current, finalized=finalized_run_ids())
     if changed:
@@ -251,8 +307,6 @@ def _invalidate_changed(
 
     Returns whether a snapshot rebuild was requested, which then reports the change to the sockets itself.
     """
-    from sova.dashboard.services.agent_finalize import invalidate_work_item_caches
-
     if issues_changed:
         from sova.dashboard.services.work_item_service import request_graph_rebuild
         from sova.supervisor.dependency_graph import invalidate_graph_cache

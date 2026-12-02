@@ -83,6 +83,7 @@ from sova.dashboard.routers import (
     tasks,
     work,
 )
+from sova.dashboard.run_hooks import register_dashboard_run_hooks
 from sova.dashboard.security import (
     CSRF_SECRET_MIN_DISTINCT_CHARS,
     CSRF_SECRET_MIN_LENGTH,
@@ -99,14 +100,7 @@ from sova.dashboard.security import (
     proxy_hostnames,
     require_same_origin_csrf,
 )
-from sova.dashboard.services import (
-    awareness_service,
-    control_service,
-    feed_narration,
-    handoff_service,
-    setup_service,
-)
-from sova.dashboard.services.control_service import recover_stale_runs
+from sova.dashboard.services import awareness_service, feed_narration, setup_service
 from sova.dashboard.services.conversation_service import mark_interrupted_turns
 from sova.dashboard.services.daemon_registry import (
     clear_registries,
@@ -120,6 +114,9 @@ from sova.dashboard.settings_meta import GROUPS as SETTING_GROUPS
 from sova.dashboard.settings_meta import SECTION_LABELS, SECTIONS, SUPERVISOR_SWITCH_GROUPS
 from sova.dashboard.settings_meta import get_meta as get_setting_meta
 from sova.db.session import ProjectNotResolvedError, close_db, get_session, init_db, init_db_for_project
+from sova.runs import handoff_store
+from sova.runs import pool as agent_pool
+from sova.runs.recovery import recover_stale_runs
 from sova.utils.logging import get_logger
 from sova.utils.process import is_process_alive
 from sova.utils.version import get_code_staleness, get_version, record_startup_code_sha
@@ -362,10 +359,11 @@ async def _liveness_sweep_once(project_dir: Path | None, *, is_multi: bool) -> N
     from sqlalchemy import select
     from sqlalchemy.exc import OperationalError
 
-    from sova.dashboard.services.agent_lifecycle import _MERGE_ROLES, _check_pr_merged_on_failure
-    from sova.dashboard.services.agent_recovery import _MERGE_CHECK_TIMEOUT, _RECOVERY_TOTAL_TIMEOUT
-    from sova.dashboard.services.control_service import _is_process_alive, _projects
     from sova.db.models import TaskRun
+    from sova.runs.finalize import _MERGE_ROLES
+    from sova.runs.pool import _projects
+    from sova.runs.recovery import _MERGE_CHECK_TIMEOUT, _RECOVERY_TOTAL_TIMEOUT, _is_process_alive
+    from sova.runs.validation import _check_pr_merged_on_failure
 
     managed_run_ids_by_dir: dict[Path, set[int]] = {}
     for pa in _projects.values():
@@ -524,7 +522,7 @@ async def _periodic_recovery_loop(project_dir: Path | None, is_multi: bool) -> N
     while True:
         await asyncio.sleep(_RECOVERY_INTERVAL)
         try:
-            from sova.dashboard.services.agent_recovery import attempt_network_self_heal
+            from sova.runs.recovery import attempt_network_self_heal
 
             for d in _collect_sweep_dirs(project_dir, is_multi=is_multi):
                 try:
@@ -578,10 +576,10 @@ async def _shutdown_tasks(
     """Cancel all background tasks during lifespan shutdown."""
     from sova.dashboard.routers.agents import _ws_manager
     from sova.dashboard.routers.oversight import cancel_run_now_tasks
-    from sova.dashboard.services.agent_lifecycle import cancel_background_tasks
     from sova.dashboard.services.batch_service import cancel_all_batches
     from sova.dashboard.services.snapshot_service import cancel_snapshot_builds
     from sova.dashboard.services.work_item_service import cancel_graph_builds
+    from sova.runs.resource import cancel_background_tasks
 
     await cancel_background_tasks()
     await _ws_manager.cancel_all()
@@ -813,6 +811,7 @@ def create_app(
         port: Bind port, used the same way. Falls back to `SOVA_DASHBOARD_PORT`, then
             `dashboard.port` from config.
     """
+    register_dashboard_run_hooks()
     if project_dir is None:
         env_project = os.environ.get("SOVA_DASHBOARD_PROJECT")
         if env_project:
@@ -845,9 +844,9 @@ def create_app(
         # The global LLM provider and agent runtime come from this project's config. A multi-project server
         # also resolves them per project (``provider_for()``, ``runtime_for()``), so every registered project's
         # in-process calls and spawned commands use its own provider and runtime, not this one's.
-        from sova.dashboard.services.agent_pool import set_server_project_dir
         from sova.ipc.runtime import enable_project_scoped_runtimes, reload_runtime
         from sova.llm.client import enable_project_scoped_providers, reload_provider_async
+        from sova.runs.pool import set_server_project_dir
 
         await reload_provider_async(cfg, resolved)
         reload_runtime(cfg)
@@ -856,8 +855,8 @@ def create_app(
         enable_project_scoped_runtimes(is_multi)
 
         from sova.core.output import cleanup_old_output
-        from sova.dashboard.services.agent_recovery import _kill_terminal_zombies
         from sova.monitoring.writer import cleanup_old_resources
+        from sova.runs.recovery import _kill_terminal_zombies
         from sova.work.feed import get_feed_service
 
         gc_task: asyncio.Task | None = None
@@ -1324,8 +1323,8 @@ def _setup_single_project(
 ) -> None:
     """Configure routes for single-project mode (backward compatible)."""
     resolved = (project_dir or Path.cwd()).resolve()
-    control_service.set_project_dir(resolved)
-    handoff_service.set_project_dir(resolved)
+    agent_pool.set_project_dir(resolved)
+    handoff_store.set_project_dir(resolved)
 
     # Page routes
     @app.get("/")
@@ -1946,7 +1945,7 @@ def _register_a2a_routes(app: FastAPI, *, prefix: str) -> None:
     async def well_known_agent_card(request: Request) -> Response:
         from sova.a2a.agent_card import generate_agent_card
         from sova.config.context import resolve_project_dir_or_none
-        from sova.dashboard.services.agent_pool import get_default_project_dir
+        from sova.runs.pool import get_default_project_dir
 
         project_dir = resolve_project_dir_or_none(default_project_dir=get_default_project_dir())
         if project_dir is None:

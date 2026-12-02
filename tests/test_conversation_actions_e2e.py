@@ -78,16 +78,17 @@ def integrated_repo(tmp_path: Path) -> tuple[Path, Path, str]:
 @pytest.fixture
 def served(dashboard_app: Any, integrated_repo: tuple[Path, Path, str], monkeypatch: pytest.MonkeyPatch) -> Any:
     """The dashboard app serving the temporary repository as its single project."""
-    from sova.dashboard.services import agent_pool, control_service, handoff_service
+    from sova.runs import handoff_store
+    from sova.runs import pool as agent_pool
 
     repo = integrated_repo[0].resolve()
     monkeypatch.setattr(agent_pool, "_default_project_dir", agent_pool._default_project_dir)
-    monkeypatch.setattr(handoff_service, "_default_project_dir", handoff_service._default_project_dir)
+    monkeypatch.setattr(handoff_store, "_default_project_dir", handoff_store._default_project_dir)
     pool = agent_pool._get_project_agents(agent_pool._DEFAULT_SLUG)
     monkeypatch.setattr(pool, "project_dir", pool.project_dir)
     monkeypatch.chdir(repo)
-    control_service.set_project_dir(repo)
-    handoff_service.set_project_dir(repo)
+    agent_pool.set_project_dir(repo)
+    handoff_store.set_project_dir(repo)
     return dashboard_app
 
 

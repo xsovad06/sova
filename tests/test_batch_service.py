@@ -902,7 +902,7 @@ class TestBatchConcurrency:
 
 
 class TestStartBatchRun:
-    @patch("sova.dashboard.services.control_service.start_agent", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     async def test_starts_first_issue(self, mock_start, tmp_path: Path) -> None:
         mock_start.return_value = {"status": "started", "pid": 1234}
 

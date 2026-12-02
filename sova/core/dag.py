@@ -31,7 +31,7 @@ _start_command_fn: Callable[..., Awaitable[Any]] | None = None
 def _get_start_command() -> Callable[..., Awaitable[Any]]:
     global _start_command_fn
     if _start_command_fn is None:
-        from sova.dashboard.services.agent_lifecycle import start_command
+        from sova.runs.lifecycle import start_command
 
         _start_command_fn = start_command
     return _start_command_fn

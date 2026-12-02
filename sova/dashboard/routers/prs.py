@@ -7,8 +7,8 @@ from fastapi import APIRouter, HTTPException, Query
 from sova.config.context import resolve_project_dir
 from sova.config.loader import load_config
 from sova.dashboard.config_errors import load_config_or_http
-from sova.dashboard.services.agent_pool import get_default_project_dir
 from sova.git.pr import PRLookupError
+from sova.runs.pool import get_default_project_dir
 from sova.work.pr_state import list_open_prs_with_state
 
 router = APIRouter(prefix="/prs", tags=["prs"])

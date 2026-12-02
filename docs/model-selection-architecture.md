@@ -346,7 +346,7 @@ The AgentRuntime walk in `sova.core.agent_dispatch` does not see it: that path u
 agent's own model namespace (the runtime model picker is #1039).
 
 Only `researcher`, `developer`, `planner` and `reviewer` (the direct-spawn roles,
-`agent_lifecycle.LLM_MODEL_OVERRIDE_ROLES`) can honor it. The modal disables the control for any
+`sova.runs.lifecycle.LLM_MODEL_OVERRIDE_ROLES`) can honor it. The modal disables the control for any
 other role, `POST /api/agents/start` rejects such a request with 400, and also rejects with 400 an
 ID the current `layer="llm"` discovery no longer offers (503 when discovery itself fails, or when it
 answers with `source: "curated"`, which is `models_service`'s Anthropic-only static fallback rather

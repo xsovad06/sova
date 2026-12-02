@@ -20,197 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sova.config.loader import load_config
 from sova.config.models import RUNTIME_MODEL_PIN_ROLES
 from sova.core.output import OutputWriter
-from sova.core.state import MANUAL_STOP_CAUSE
-from sova.dashboard.services.agent_adopt import hold_spawn_claim
-from sova.dashboard.services.agent_approval import (  # re-export facade
-    _claim_awaiting_approval as _claim_awaiting_approval,
-)
-from sova.dashboard.services.agent_approval import (
-    _clear_handoff_for_issue as _clear_handoff_for_issue,
-)
-from sova.dashboard.services.agent_approval import (
-    _finalize_lifecycle_phase as _finalize_lifecycle_phase,
-)
-from sova.dashboard.services.agent_approval import (
-    _link_run_to_lifecycle as _link_run_to_lifecycle,
-)
-from sova.dashboard.services.agent_approval import (
-    complete_awaiting_approval_by_issue as complete_awaiting_approval_by_issue,
-)
-from sova.dashboard.services.agent_approval import (
-    reject_spec as reject_spec,
-)
-from sova.dashboard.services.agent_approval import (
-    resume_from_approval as resume_from_approval,
-)
-from sova.dashboard.services.agent_context import (
-    LaunchCredentialError,
-    command_args_error,
-    jira_credential_error,
-    known_command_names,
-    with_check_worker_cap,
-)
-from sova.dashboard.services.agent_context import (
-    _resolve_branch_name as _resolve_branch_name,
-)
-from sova.dashboard.services.agent_context import (  # re-export facade
-    _resolve_command_context as _resolve_command_context,
-)
-from sova.dashboard.services.agent_context import (
-    _resolve_command_prompt as _resolve_command_prompt,
-)
-from sova.dashboard.services.agent_context import (
-    _resolve_issue_from_pr as _resolve_issue_from_pr,
-)
-from sova.dashboard.services.agent_context import (
-    _resolve_issue_worktree as _resolve_issue_worktree,
-)
-from sova.dashboard.services.agent_context import (
-    _resolve_project_gh_env as _resolve_project_gh_env,
-)
-from sova.dashboard.services.agent_context import (
-    _strip_frontmatter as _strip_frontmatter,
-)
-from sova.dashboard.services.agent_db import (
-    PRIOR_STATE_KEY,
-    SUITABILITY_CHECK_KEY,
-    SUITABILITY_OVERRIDDEN,
-    SUITABILITY_RESUMABLE,
-    SUITABILITY_SKIPPED,
-    _create_task_run,
-    _fetch_run_states,
-    _finalize_orphaned_run,
-    _load_suitability_check,
-    _load_task_run_role,
-    _update_task_run_output_path,
-    _update_task_run_pid,
-)
-from sova.dashboard.services.agent_finalize import (
-    _DB_TERMINAL_POLL_INTERVAL as _DB_TERMINAL_POLL_INTERVAL,
-)
-from sova.dashboard.services.agent_finalize import (  # re-export facade
-    _MERGE_ROLES as _MERGE_ROLES,
-)
-from sova.dashboard.services.agent_finalize import (
-    _check_merge_queue_marker_file as _check_merge_queue_marker_file,
-)
-from sova.dashboard.services.agent_finalize import (
-    _check_merge_queue_on_failure as _check_merge_queue_on_failure,
-)
-from sova.dashboard.services.agent_finalize import (
-    _crash_recovery_cleanup as _crash_recovery_cleanup,
-)
-from sova.dashboard.services.agent_finalize import (
-    _is_run_terminal_in_db as _is_run_terminal_in_db,
-)
-from sova.dashboard.services.agent_finalize import (
-    _wait_and_finalize as _wait_and_finalize,
-)
-from sova.dashboard.services.agent_finalize import (
-    _wait_with_terminal_check as _wait_with_terminal_check,
-)
-from sova.dashboard.services.agent_pool import (
-    AgentState as AgentState,
-)
-from sova.dashboard.services.agent_pool import (
-    CompletedAgent as CompletedAgent,
-)
-from sova.dashboard.services.agent_pool import (
-    ProjectAgents as ProjectAgents,
-)
-from sova.dashboard.services.agent_pool import (
-    _evict_completed_for_issue,
-    _get_project_agents,
-    _prune_completed,
-)
-from sova.dashboard.services.agent_progress import (
-    _ADDRESS_REVIEW_ONLY as _ADDRESS_REVIEW_ONLY,
-)
-from sova.dashboard.services.agent_progress import (
-    _PLANNER_ONLY as _PLANNER_ONLY,
-)
-from sova.dashboard.services.agent_progress import (
-    _RESEARCHER_ONLY as _RESEARCHER_ONLY,
-)
-from sova.dashboard.services.agent_progress import (
-    _STANDALONE_ROLES as _STANDALONE_ROLES,
-)
-from sova.dashboard.services.agent_progress import (  # re-export facade
-    ADDRESS_REVIEW_PIPELINE as ADDRESS_REVIEW_PIPELINE,
-)
-from sova.dashboard.services.agent_progress import (
-    DEVELOPER_PIPELINE as DEVELOPER_PIPELINE,
-)
-from sova.dashboard.services.agent_progress import (
-    PLANNER_PIPELINE as PLANNER_PIPELINE,
-)
-from sova.dashboard.services.agent_progress import (
-    RESEARCHER_PIPELINE as RESEARCHER_PIPELINE,
-)
-from sova.dashboard.services.agent_progress import (
-    _detect_pipeline as _detect_pipeline,
-)
-from sova.dashboard.services.agent_progress import (
-    get_step_progress as get_step_progress,
-)
-from sova.dashboard.services.agent_resource import (  # re-export facade
-    _background_tasks as _background_tasks,
-)
-from sova.dashboard.services.agent_resource import (
-    _cancel_agent_io_tasks as _cancel_agent_io_tasks,
-)
-from sova.dashboard.services.agent_resource import (
-    _compute_and_store_energy as _compute_and_store_energy,
-)
-from sova.dashboard.services.agent_resource import (
-    _finalize_resource_monitoring as _finalize_resource_monitoring,
-)
-from sova.dashboard.services.agent_resource import (
-    _resource_flush_loop as _resource_flush_loop,
-)
-from sova.dashboard.services.agent_resource import (
-    _start_resource_monitoring as _start_resource_monitoring,
-)
-from sova.dashboard.services.agent_resource import (
-    cancel_background_tasks as cancel_background_tasks,
-)
-from sova.dashboard.services.agent_validation import (  # re-export facade
-    _check_issue_budget as _check_issue_budget,
-)
-from sova.dashboard.services.agent_validation import (
-    _check_issue_conflict as _check_issue_conflict,
-)
-from sova.dashboard.services.agent_validation import (
-    _check_pr_merged_on_failure as _check_pr_merged_on_failure,
-)
-from sova.dashboard.services.agent_validation import (
-    _transition_to_in_progress as _transition_to_in_progress,
-)
-from sova.dashboard.services.agent_validation import canonical_role
-from sova.dashboard.services.agent_validation import (
-    check_developer_state as check_developer_state,
-)
-from sova.dashboard.services.agent_validation import (
-    check_issue_suitability as check_issue_suitability,
-)
-from sova.dashboard.services.agent_validation import (
-    check_memory_pressure as check_memory_pressure,
-)
-from sova.dashboard.services.agent_validation import (
-    check_network_connectivity as check_network_connectivity,
-)
-from sova.dashboard.services.agent_validation import (
-    check_stale_command as check_stale_command,
-)
-from sova.dashboard.services.agent_validation import (
-    check_write_ownership as check_write_ownership,
-)
-from sova.dashboard.services.agent_validation import (
-    dispatched_role as dispatched_role,
-)
-from sova.dashboard.services.agent_validation import (
-    fetch_launch_task as fetch_launch_task,
-)
+from sova.core.state import MANUAL_STOP_CAUSE, TASK_RUN_TERMINAL
 from sova.db.session import get_session
 from sova.ipc.codex_runtime import _codex_extra_env
 from sova.ipc.runtime import (
@@ -224,17 +34,79 @@ from sova.ipc.runtime import (
 )
 from sova.llm.backends import TIER_NAMES
 from sova.llm.client import RUN_MODEL_OVERRIDE_ENV
+from sova.runs import hooks
+from sova.runs.adopt import hold_spawn_claim
+from sova.runs.approval import (
+    _link_run_to_lifecycle,
+)
+from sova.runs.context import (
+    LaunchCredentialError,
+    _resolve_branch_name,
+    _resolve_command_context,
+    _resolve_command_prompt,
+    _resolve_issue_from_pr,
+    _resolve_issue_worktree,
+    _resolve_project_gh_env,
+    command_args_error,
+    jira_credential_error,
+    known_command_names,
+    with_check_worker_cap,
+)
+from sova.runs.db import (
+    PRIOR_STATE_KEY,
+    SUITABILITY_CHECK_KEY,
+    SUITABILITY_OVERRIDDEN,
+    SUITABILITY_RESUMABLE,
+    SUITABILITY_SKIPPED,
+    _create_task_run,
+    _fetch_run_states,
+    _finalize_orphaned_run,
+    _load_suitability_check,
+    _load_task_run_role,
+    _update_task_run_output_path,
+    _update_task_run_pid,
+)
+from sova.runs.finalize import (
+    _wait_and_finalize,
+)
+from sova.runs.pool import (
+    AgentState,
+    ProjectAgents,
+    _evict_completed_for_issue,
+    _get_project_agents,
+    _prune_completed,
+)
+from sova.runs.progress import (
+    get_step_progress,
+)
+from sova.runs.resource import (
+    _background_tasks,
+    _start_resource_monitoring,
+)
+from sova.runs.validation import (
+    _check_issue_conflict,
+    _transition_to_in_progress,
+    canonical_role,
+    check_developer_state,
+    check_issue_budget,
+    check_issue_suitability,
+    check_memory_pressure,
+    check_network_connectivity,
+    check_stale_command,
+    check_write_ownership,
+    dispatched_role,
+    fetch_launch_task,
+)
 from sova.utils.agent_leases import acquire_lease_for, release_lease
 from sova.utils.formatting import format_cost_usd
 from sova.utils.logging import get_logger
-from sova.work.feed import emit_safe
 
 log = get_logger(component="dashboard.control")
 
 # The error code of a start refused because every agent slot is taken: the Work page queues the issue instead.
 NO_FREE_SLOT = "no_free_slot"
 # Codes of a start that failed rather than being refused: the request was valid, but the run record or the spawn
-# broke. handoff_service.execute_action() reports them as FAILED (HTTP 500), not as a 409 refusal.
+# broke. handoff_store.execute_action() reports them as FAILED (HTTP 500), not as a 409 refusal.
 RUN_RECORD_FAILED = "run_record_failed"
 SPAWN_FAILED = "spawn_failed"
 CREDENTIAL_UNAVAILABLE = "credential_unavailable"
@@ -396,7 +268,7 @@ async def get_unified_agents(slug: str | None = None) -> dict:
     """Get all agents: dashboard-spawned (in-memory) + CLI-spawned (DB with alive PID)."""
     from datetime import datetime, timezone
 
-    from sova.dashboard.services.agent_recovery import _is_process_alive
+    from sova.runs.recovery import _is_process_alive
 
     base = await get_all_agents(slug)
     pa = _get_project_agents(slug)
@@ -406,13 +278,12 @@ async def get_unified_agents(slug: str | None = None) -> dict:
     try:
         from sqlalchemy import select
 
-        from sova.dashboard.services.work_service import _TERMINAL
         from sova.db.models import TaskRun
 
         async with await get_session(project_dir=pa.project_dir) as session:
             async with session.begin():
                 stmt = select(TaskRun).where(
-                    TaskRun.status.notin_(_TERMINAL),
+                    TaskRun.status.notin_(TASK_RUN_TERMINAL),
                     TaskRun.pid.isnot(None),
                 )
                 result = await session.execute(stmt)
@@ -616,11 +487,9 @@ async def _record_budget_override(issue: str, run_id: int, budget_error: dict, p
                     limit_usd=Decimal(str(limit)),
                 )
                 session.add(override)
-        from sova.work.feed import FeedEventSeverity
-
-        emit_safe(
+        hooks.emit_feed(
             f"Budget override: issue #{issue} (${spend} / ${limit})",
-            severity=FeedEventSeverity.warning,
+            severity="warning",
             category="budget",
             metadata={"issue": issue, "run_id": run_id, "spend_usd": spend, "limit_usd": limit},
         )
@@ -682,8 +551,8 @@ async def start_agent(
     that state and the run would otherwise fail after being reported as started.
     """
     from sova.adapters.base import TaskState
-    from sova.dashboard.services.agent_db import _capture_pr_head_sha
-    from sova.dashboard.services.agent_output import _read_output, _read_stderr
+    from sova.runs.db import _capture_pr_head_sha
+    from sova.runs.output import _read_output, _read_stderr
 
     if llm_model_override:
         role_error = llm_model_override_role_error(role)
@@ -843,7 +712,7 @@ async def start_agent(
 
         _budget_override_pending: dict | None = None
         if issue:
-            budget_error = await _check_issue_budget(issue, project_dir)
+            budget_error = await check_issue_budget(issue, project_dir)
             if budget_error:
                 if not budget_override:
                     return budget_error
@@ -879,12 +748,12 @@ async def start_agent(
 
         if not _skip_handoff_clear:
             try:
-                from sova.dashboard.services import handoff_service
+                from sova.runs import handoff_store
 
                 if issue:
-                    handoff_service.clear_handoff(project_dir, issue=issue)
+                    handoff_store.clear_handoff(project_dir, issue=issue)
                 else:
-                    handoff_service.clear_handoff(project_dir, issue=effective_role)
+                    handoff_store.clear_handoff(project_dir, issue=effective_role)
             except Exception:  # noqa: BLE001 (non-fatal: handoff cleanup must not block agent spawn)
                 log.debug("agent.clear_handoff_failed", issue=issue or effective_role, exc_info=True)
 
@@ -906,7 +775,7 @@ async def start_agent(
         if pr_number:
             cmd_parts.extend(["--pr", str(pr_number)])
 
-        from sova.dashboard.services.agent_context import merge_mcp_env
+        from sova.runs.context import merge_mcp_env
 
         gh_env = merge_mcp_env(gh_env, run_id, project_dir)
         output_dir = project_dir / ".claude" / "agent-output"
@@ -1042,7 +911,7 @@ async def start_agent(
 
     label = f"#{issue}" if issue else "Agent"
     role_label = effective_role.capitalize()
-    emit_safe(
+    hooks.emit_feed(
         f"{label} {role_label} started",
         category="agent",
         metadata={"run_id": run_id, "issue": issue, "role": effective_role},
@@ -1148,8 +1017,8 @@ async def start_command(
     *_skip_handoff_clear* leaves the issue's handoff in place for a caller that clears it itself once the start
     succeeded, like ``start_agent()``'s flag of the same name.
     """
-    from sova.dashboard.services.agent_db import _capture_pr_head_sha, _capture_worktree_head_sha
-    from sova.dashboard.services.agent_output import _read_output, _read_stderr
+    from sova.runs.db import _capture_pr_head_sha, _capture_worktree_head_sha
+    from sova.runs.output import _read_output, _read_stderr
 
     pa = _get_project_agents(slug)
     rejection = _command_request_rejection(command, args, pa.project_dir)
@@ -1237,9 +1106,9 @@ async def start_command(
 
         if not _skip_handoff_clear:
             try:
-                from sova.dashboard.services import handoff_service
+                from sova.runs import handoff_store
 
-                handoff_service.clear_handoff(project_dir, issue=issue)
+                handoff_store.clear_handoff(project_dir, issue=issue)
             except Exception:  # noqa: BLE001 (handoff cleanup is non-fatal and must not block command spawn)
                 log.debug("command.clear_handoff_failed", issue=issue, exc_info=True)
 
@@ -1253,7 +1122,7 @@ async def start_command(
         if pre_run_id is None:
             return {"error": "Failed to create task run record", "code": RUN_RECORD_FAILED}
 
-        from sova.dashboard.services.agent_context import merge_mcp_env
+        from sova.runs.context import merge_mcp_env
 
         gh_env = merge_mcp_env(gh_env, pre_run_id, project_dir)
         output_dir = project_dir / ".claude" / "agent-output"

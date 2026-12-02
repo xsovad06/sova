@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from sova.dashboard.services import work_refresh_service
 from sova.db.models import CostRecord, StepExecution, TaskRun
 from sova.db.session import get_session
 
@@ -32,8 +33,8 @@ class TestFinalizeTaskRunGuard:
     async def test_finalize_skips_already_failed_run(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _finalize_task_run
+        from sova.runs.pool import AgentState
 
         async with await get_session() as session:
             async with session.begin():
@@ -71,8 +72,8 @@ class TestFinalizeTaskRunGuard:
         """Already-done runs must not be overwritten (even with different exit code)."""
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _finalize_task_run
+        from sova.runs.pool import AgentState
 
         async with await get_session() as session:
             async with session.begin():
@@ -109,8 +110,8 @@ class TestFinalizeTaskRunGuard:
         """WorkflowEngine may set status to 'paused' (budget exceeded); dashboard must not overwrite."""
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _finalize_task_run
+        from sova.runs.pool import AgentState
 
         async with await get_session() as session:
             async with session.begin():
@@ -148,8 +149,8 @@ class TestFinalizeTaskRunGuard:
         """Even when status is terminal, stream cost should be written (more accurate)."""
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _finalize_task_run
+        from sova.runs.pool import AgentState
 
         async with await get_session() as session:
             async with session.begin():
@@ -193,8 +194,8 @@ class TestFinalizeTaskRunGuard:
         """
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _finalize_task_run
+        from sova.runs.pool import AgentState
 
         async with await get_session() as session:
             async with session.begin():
@@ -236,8 +237,8 @@ class TestFinalizeTaskRunGuard:
             return await original()
 
         with (
-            patch("sova.dashboard.services.agent_db._read_file_handoff", return_value=file_handoff_data),
-            patch("sova.dashboard.services.agent_db.get_session", side_effect=_ignore_project_dir),
+            patch("sova.runs.db._read_file_handoff", return_value=file_handoff_data),
+            patch("sova.runs.db.get_session", side_effect=_ignore_project_dir),
             patch("sova.supervisor.pr_throttle.dequeue", AsyncMock()),
         ):
             await _finalize_task_run(run_id, exit_code=0, agent=mock_agent)
@@ -271,12 +272,12 @@ class TestMergeAwareFinalization:
     async def test_pr_state(self, state: str, expected: bool) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import _check_pr_merged_on_failure
+        from sova.runs.validation import _check_pr_merged_on_failure
 
         mock_cfg = MagicMock(github_repo="owner/repo", github_user="user")
         mock_status = MagicMock(state=state)
         with (
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=mock_cfg),
+            patch("sova.runs.validation.load_config", return_value=mock_cfg),
             patch("sova.git.pr.get_pr_status", new_callable=AsyncMock, return_value=mock_status),
         ):
             assert await _check_pr_merged_on_failure(pr_number=88, project_dir=None) is expected
@@ -284,17 +285,17 @@ class TestMergeAwareFinalization:
     async def test_returns_false_on_gh_failure(self) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import _check_pr_merged_on_failure
+        from sova.runs.validation import _check_pr_merged_on_failure
 
         mock_cfg = MagicMock(github_repo="owner/repo", github_user="user")
         with (
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=mock_cfg),
+            patch("sova.runs.validation.load_config", return_value=mock_cfg),
             patch("sova.git.pr.get_pr_status", new_callable=AsyncMock, side_effect=RuntimeError("not found")),
         ):
             assert await _check_pr_merged_on_failure(pr_number=88, project_dir=None) is False
 
     async def test_returns_false_when_no_pr(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import _check_pr_merged_on_failure
+        from sova.runs.validation import _check_pr_merged_on_failure
 
         assert await _check_pr_merged_on_failure(pr_number=None, project_dir=None) is False
 
@@ -302,7 +303,7 @@ class TestMergeAwareFinalization:
         """start_command should extract pr from args and pass to _create_task_run."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         mock_process = MagicMock()
         mock_process.pid = 12345
@@ -337,14 +338,14 @@ class TestMergeAwareFinalization:
                 new_callable=AsyncMock,
                 return_value=tmp_path / "fake-worktree-32",
             ),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
             patch(
-                "sova.dashboard.services.agent_context.ensure_worktree_usable",
+                "sova.runs.context.ensure_worktree_usable",
                 new_callable=AsyncMock,
                 side_effect=lambda project_dir, worktree_path, **kwargs: worktree_path,
             ),
         ):
-            from sova.dashboard.services.agent_pool import ProjectAgents
+            from sova.runs.pool import ProjectAgents
 
             pa = ProjectAgents()
             pa.project_dir = MagicMock()
@@ -365,8 +366,8 @@ class TestMergeAwareFinalization:
         import json
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.agent_pool import ProjectAgents
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.pool import ProjectAgents
         from sova.utils.shell import ShellResult
 
         control = tmp_path / ".claude" / "agent-control"
@@ -379,7 +380,7 @@ class TestMergeAwareFinalization:
 
         with (
             patch.object(agent_lifecycle, "_get_project_agents", return_value=ProjectAgents(project_dir=tmp_path)),
-            patch("sova.dashboard.services.agent_context.run_shell", new=AsyncMock(return_value=failed_view)),
+            patch("sova.runs.context.run_shell", new=AsyncMock(return_value=failed_view)),
             patch.object(
                 agent_lifecycle, "get_runtime", return_value=MagicMock(spawn=AsyncMock(return_value=mock_process))
             ),
@@ -388,17 +389,15 @@ class TestMergeAwareFinalization:
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_resolve_branch_name", new_callable=AsyncMock, return_value=""),
             patch.object(agent_lifecycle, "_link_run_to_lifecycle", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_db._capture_pr_head_sha", new_callable=AsyncMock, return_value=None),
-            patch(
-                "sova.dashboard.services.agent_db._capture_worktree_head_sha", new_callable=AsyncMock, return_value=None
-            ),
+            patch("sova.runs.db._capture_pr_head_sha", new_callable=AsyncMock, return_value=None),
+            patch("sova.runs.db._capture_worktree_head_sha", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "check_memory_pressure", return_value=(None, None)),
             patch.object(agent_lifecycle, "check_network_connectivity", return_value=(None, None)),
             patch.object(agent_lifecycle, "check_stale_command", return_value=None),
             patch.object(
                 agent_lifecycle, "_resolve_issue_worktree", new_callable=AsyncMock, return_value=tmp_path / "wt-88"
             ),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
             result = await agent_lifecycle.start_command("integrate-pr", args={"pr": 88})
 
@@ -410,7 +409,7 @@ class TestMergeAwareFinalization:
         """start_command stores the runtime's per-process parser on AgentState, like start_agent."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         mock_process = MagicMock()
         mock_process.pid = 12345
@@ -443,9 +442,9 @@ class TestMergeAwareFinalization:
                 new_callable=AsyncMock,
                 return_value=tmp_path / "fake-worktree-32",
             ),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
-            from sova.dashboard.services.agent_pool import ProjectAgents
+            from sova.runs.pool import ProjectAgents
 
             pa = ProjectAgents()
             pa.project_dir = MagicMock()
@@ -470,7 +469,7 @@ class TestMergeAwareFinalization:
         """
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         mock_process = MagicMock()
         mock_process.pid = 12345
@@ -502,9 +501,9 @@ class TestMergeAwareFinalization:
                 new_callable=AsyncMock,
                 return_value=tmp_path / "fake-worktree-32",
             ),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
-            from sova.dashboard.services.agent_pool import ProjectAgents
+            from sova.runs.pool import ProjectAgents
 
             pa = ProjectAgents()
             pa.project_dir = MagicMock()
@@ -528,7 +527,7 @@ class TestMergeAwareFinalization:
         """
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         mock_process = MagicMock()
         mock_process.pid = 12345
@@ -562,9 +561,9 @@ class TestMergeAwareFinalization:
                 new_callable=AsyncMock,
                 return_value=tmp_path / "fake-worktree-32",
             ),
-            patch("sova.dashboard.services.agent_lifecycle.OutputWriter"),
+            patch("sova.runs.lifecycle.OutputWriter"),
         ):
-            from sova.dashboard.services.agent_pool import ProjectAgents
+            from sova.runs.pool import ProjectAgents
 
             pa = ProjectAgents()
             pa.project_dir = MagicMock()
@@ -585,8 +584,8 @@ class TestMergeAwareFinalization:
         """_wait_and_finalize should mark status 'done' when integration cmd fails but PR is merged."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import agent_finalize, agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, CompletedAgent, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, CompletedAgent, ProjectAgents
 
         mock_process = AsyncMock()
         mock_process.wait = AsyncMock(return_value=1)
@@ -606,12 +605,15 @@ class TestMergeAwareFinalization:
         with (
             patch.object(agent_finalize, "_check_pr_merged_on_failure", new_callable=AsyncMock, return_value=True),
             patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock) as mock_finalize,
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_db.load_config", side_effect=Exception("skip notifications")),
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=Exception("skip notifications")),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
+            patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock),
+            patch("sova.runs.db.load_config", side_effect=Exception("skip notifications")),
+            patch("sova.runs.finalize.load_config", side_effect=Exception("skip notifications")),
+            patch(
+                "sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip notifications")
+            ),
         ):
-            await agent_lifecycle._wait_and_finalize(pa, agent)
+            await agent_finalize._wait_and_finalize(pa, agent)
 
         assert len(pa.recently_completed) == 1
         completed: CompletedAgent = pa.recently_completed[0]
@@ -675,8 +677,8 @@ class TestFinalizeTaskRunReturnValue:
     async def test_returns_true_on_status_transition(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _finalize_task_run
+        from sova.runs.pool import AgentState
 
         async with await get_session() as session:
             async with session.begin():
@@ -706,8 +708,8 @@ class TestFinalizeTaskRunReturnValue:
     async def test_returns_false_when_already_terminal(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _finalize_task_run
+        from sova.runs.pool import AgentState
 
         async with await get_session() as session:
             async with session.begin():
@@ -736,8 +738,8 @@ class TestFinalizeTaskRunReturnValue:
     async def test_returns_false_for_missing_run(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _finalize_task_run
+        from sova.runs.pool import AgentState
 
         mock_agent = MagicMock(spec=AgentState)
         mock_agent.last_result_cost = 0.0
@@ -773,7 +775,7 @@ class TestFinalizeTaskRunRuntimeSessionId:
     def _agent(self, *, runtime_session_id):
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
 
         mock_agent = MagicMock(spec=AgentState)
         mock_agent.last_result_cost = 0.0
@@ -792,7 +794,7 @@ class TestFinalizeTaskRunRuntimeSessionId:
         return mock_agent
 
     async def test_session_id_persisted_on_new_run(self) -> None:
-        from sova.dashboard.services.agent_db import _finalize_task_run
+        from sova.runs.db import _finalize_task_run
 
         run_id = await self._make_run()
         await _finalize_task_run(run_id, exit_code=0, agent=self._agent(runtime_session_id="thread-abc"))
@@ -802,7 +804,7 @@ class TestFinalizeTaskRunRuntimeSessionId:
             assert task_run.assessment_json == {"runtime": {"session_id": "thread-abc"}}
 
     async def test_session_id_merges_without_overwriting_existing_keys(self) -> None:
-        from sova.dashboard.services.agent_db import _finalize_task_run
+        from sova.runs.db import _finalize_task_run
 
         run_id = await self._make_run(assessment_json={"confidence_score": 87})
         await _finalize_task_run(run_id, exit_code=0, agent=self._agent(runtime_session_id="thread-xyz"))
@@ -816,7 +818,7 @@ class TestFinalizeTaskRunRuntimeSessionId:
 
     async def test_empty_session_id_is_not_persisted(self) -> None:
         """thread.started never arrived: no empty string written into assessment_json."""
-        from sova.dashboard.services.agent_db import _finalize_task_run
+        from sova.runs.db import _finalize_task_run
 
         run_id = await self._make_run()
         await _finalize_task_run(run_id, exit_code=0, agent=self._agent(runtime_session_id=""))
@@ -833,7 +835,7 @@ class TestFinalizeTaskRunRuntimeSessionId:
         merge runs before the return precisely so this common path still keeps the
         diagnostic id. Regression test for the gap CodeRabbit flagged on PR #1085.
         """
-        from sova.dashboard.services.agent_db import _finalize_task_run
+        from sova.runs.db import _finalize_task_run
 
         run_id = await self._make_run(status="done")
         await _finalize_task_run(run_id, exit_code=0, agent=self._agent(runtime_session_id="thread-terminal"))
@@ -845,7 +847,7 @@ class TestFinalizeTaskRunRuntimeSessionId:
 
     async def test_non_string_session_id_is_not_persisted(self) -> None:
         """A Mock attribute (unset in a test double) must never be written as a session id."""
-        from sova.dashboard.services.agent_db import _finalize_task_run
+        from sova.runs.db import _finalize_task_run
 
         run_id = await self._make_run()
         await _finalize_task_run(run_id, exit_code=0, agent=self._agent(runtime_session_id=object()))
@@ -880,10 +882,10 @@ class TestRecordCostRuntimeModel:
     async def test_codex_zero_cost_turn_is_recorded_under_its_own_model(self) -> None:
         from decimal import Decimal
 
-        from sova.dashboard.services.agent_db import _record_cost
-        from sova.dashboard.services.agent_output import _parse_stream_line
-        from sova.dashboard.services.agent_pool import AgentState
         from sova.ipc.codex import CodexStreamParser
+        from sova.runs.db import _record_cost
+        from sova.runs.output import _parse_stream_line
+        from sova.runs.pool import AgentState
 
         run_id = await self._make_run()
         agent = AgentState(run_id=run_id, issue="700", role="developer", process=None)
@@ -914,8 +916,8 @@ class TestRecordCostRuntimeModel:
         sets runtime_model, so the hardcoded default must still apply."""
         from decimal import Decimal
 
-        from sova.dashboard.services.agent_db import _record_cost
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _record_cost
+        from sova.runs.pool import AgentState
 
         run_id = await self._make_run()
         agent = AgentState(run_id=run_id, issue="700", role="developer", process=None)
@@ -937,8 +939,8 @@ class TestRecordCostRuntimeModel:
         than the hardcoded Claude Code default (issue #1128 review)."""
         from decimal import Decimal
 
-        from sova.dashboard.services.agent_db import _record_cost
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _record_cost
+        from sova.runs.pool import AgentState
 
         run_id = await self._make_run()
         agent = AgentState(run_id=run_id, issue="700", role="developer", process=None, runtime_name="codex")
@@ -962,9 +964,9 @@ class TestRecordCostRuntimeModel:
         it, and the real model id must win over the runtime_name fallback."""
         from decimal import Decimal
 
-        from sova.dashboard.services.agent_db import _record_cost
-        from sova.dashboard.services.agent_output import _parse_stream_line
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _record_cost
+        from sova.runs.output import _parse_stream_line
+        from sova.runs.pool import AgentState
 
         run_id = await self._make_run()
         agent = AgentState(run_id=run_id, issue="700", role="developer", process=None, runtime_name="claude-code")
@@ -996,8 +998,8 @@ class TestRecordCostRuntimeModel:
         not split across a "claude"/"claude-code" boundary (issue #1128 review)."""
         from decimal import Decimal
 
-        from sova.dashboard.services.agent_db import _record_cost
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _record_cost
+        from sova.runs.pool import AgentState
 
         run_id = await self._make_run()
         agent = AgentState(run_id=run_id, issue="700", role="developer", process=None, runtime_name="claude-code")
@@ -1017,8 +1019,8 @@ class TestRecordCostRuntimeModel:
         stream event arrived): nothing to attribute, so no record is written."""
         from decimal import Decimal
 
-        from sova.dashboard.services.agent_db import _record_cost
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _record_cost
+        from sova.runs.pool import AgentState
 
         run_id = await self._make_run()
         agent = AgentState(run_id=run_id, issue="700", role="developer", process=None)
@@ -1036,8 +1038,8 @@ class TestWaitAndFinalizeGraphBroadcast:
     async def test_broadcasts_graph_invalidated_on_finalization(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_finalize, agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
 
         mock_process = AsyncMock()
         mock_process.wait = AsyncMock(return_value=0)
@@ -1058,12 +1060,15 @@ class TestWaitAndFinalizeGraphBroadcast:
 
         with (
             patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock, return_value=True),
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=Exception("skip notifications")),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
+            patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock),
+            patch("sova.runs.finalize.load_config", side_effect=Exception("skip notifications")),
+            patch(
+                "sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip notifications")
+            ),
             patch("sova.dashboard.routers.agents._ws_manager", mock_ws_manager),
         ):
-            await agent_lifecycle._wait_and_finalize(pa, agent)
+            await agent_finalize._wait_and_finalize(pa, agent)
 
         project = tmp_path
         assert [c.args for c in mock_ws_manager.broadcast_event.await_args_list] == [
@@ -1075,8 +1080,8 @@ class TestWaitAndFinalizeGraphBroadcast:
         """A run that reached a terminal status on its own (awaiting_approval) still refreshes the Tasks list."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_finalize, agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
 
         mock_process = AsyncMock()
         mock_process.wait = AsyncMock(return_value=0)
@@ -1097,12 +1102,15 @@ class TestWaitAndFinalizeGraphBroadcast:
 
         with (
             patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock, return_value=False),
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=Exception("skip notifications")),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
+            patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock),
+            patch("sova.runs.finalize.load_config", side_effect=Exception("skip notifications")),
+            patch(
+                "sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip notifications")
+            ),
             patch("sova.dashboard.routers.agents._ws_manager", mock_ws_manager),
         ):
-            await agent_lifecycle._wait_and_finalize(pa, agent)
+            await agent_finalize._wait_and_finalize(pa, agent)
 
         mock_ws_manager.broadcast_event.assert_awaited_once_with(
             "agent_finished",
@@ -1113,8 +1121,8 @@ class TestWaitAndFinalizeGraphBroadcast:
     async def test_broadcasts_even_when_auto_handoff_raises(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_finalize, agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
 
         mock_process = AsyncMock()
         mock_process.wait = AsyncMock(return_value=0)
@@ -1137,17 +1145,20 @@ class TestWaitAndFinalizeGraphBroadcast:
 
         with (
             patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock, return_value=True),
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new_callable=AsyncMock),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
             patch(
-                "sova.dashboard.services.agent_handoff._process_auto_handoff",
+                "sova.runs.handoff._process_auto_handoff",
                 new_callable=AsyncMock,
                 side_effect=RuntimeError("handoff exploded"),
             ),
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=Exception("skip notifications")),
+            patch("sova.runs.finalize.load_config", side_effect=Exception("skip notifications")),
+            patch(
+                "sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip notifications")
+            ),
             patch("sova.dashboard.routers.agents._ws_manager", mock_ws_manager),
         ):
             with pytest.raises(RuntimeError, match="handoff exploded"):
-                await agent_lifecycle._wait_and_finalize(pa, agent)
+                await agent_finalize._wait_and_finalize(pa, agent)
 
         events = [c.args[0] for c in mock_ws_manager.broadcast_event.await_args_list]
         assert events == ["agent_finished", "graph_invalidated"]
@@ -1156,8 +1167,8 @@ class TestWaitAndFinalizeGraphBroadcast:
         """A client refetching on agent_finished must not still see the agent as running (#1149)."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_finalize, agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
 
         mock_process = AsyncMock()
         mock_process.wait = AsyncMock(return_value=0)
@@ -1181,20 +1192,23 @@ class TestWaitAndFinalizeGraphBroadcast:
 
         with (
             patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock, return_value=True),
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=Exception("skip notifications")),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
+            patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock),
+            patch("sova.runs.finalize.load_config", side_effect=Exception("skip notifications")),
+            patch(
+                "sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip notifications")
+            ),
             patch("sova.dashboard.routers.agents._ws_manager", mock_ws_manager),
         ):
-            await agent_lifecycle._wait_and_finalize(pa, agent)
+            await agent_finalize._wait_and_finalize(pa, agent)
 
         assert seen_running == [False, False]
 
     async def test_invalidates_queue_and_pr_caches(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, MagicMock, call, patch
 
-        from sova.dashboard.services import agent_finalize, agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
 
         mock_process = AsyncMock()
         mock_process.wait = AsyncMock(return_value=0)
@@ -1216,16 +1230,17 @@ class TestWaitAndFinalizeGraphBroadcast:
 
         with (
             patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock, return_value=False),
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_finalize.load_config", return_value=cfg),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
+            patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock),
+            patch("sova.runs.finalize.load_config", return_value=cfg),
+            patch("sova.dashboard.services.work_refresh_service.load_config", return_value=cfg),
             patch("sova.ipc.notifications.notify"),
             patch("sova.dashboard.routers.agents._ws_manager", mock_ws_manager),
             patch("sova.dashboard.services.queue_service.invalidate_queue_cache") as invalidate_queue,
             patch("sova.work.pr_state.invalidate_pr_cache") as invalidate_prs,
             patch("sova.work.verdict.invalidate_verdict") as invalidate_verdict,
         ):
-            await agent_lifecycle._wait_and_finalize(pa, agent)
+            await agent_finalize._wait_and_finalize(pa, agent)
 
         # The queue and the verdict twice: before the terminal status is written, and again in the announcement,
         # after the rollback. The PR list once: the rollback changes labels, not PRs (one gh pr list per exit).
@@ -1241,15 +1256,15 @@ class TestWaitAndFinalizeGraphBroadcast:
         """
         from unittest.mock import patch
 
-        from sova.dashboard.services import agent_finalize
+        from sova.dashboard.services import work_refresh_service
 
         with (
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=RuntimeError("bad config")),
+            patch("sova.dashboard.services.work_refresh_service.load_config", side_effect=RuntimeError("bad config")),
             patch("sova.dashboard.services.queue_service.invalidate_queue_cache", side_effect=OSError("boom")),
             patch("sova.work.pr_state.invalidate_pr_cache") as invalidate_prs,
             patch("sova.work.verdict.invalidate_verdict") as invalidate_verdict,
         ):
-            agent_finalize.invalidate_work_item_caches(tmp_path, 99)
+            work_refresh_service.invalidate_work_item_caches(tmp_path, 99)
 
         invalidate_prs.assert_not_called()
         invalidate_verdict.assert_called_once_with(tmp_path, 99)
@@ -1257,14 +1272,14 @@ class TestWaitAndFinalizeGraphBroadcast:
     def test_queue_cache_invalidated_even_when_config_load_fails(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services import agent_finalize
+        from sova.dashboard.services import work_refresh_service
 
         with (
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=RuntimeError("bad config")),
+            patch("sova.dashboard.services.work_refresh_service.load_config", side_effect=RuntimeError("bad config")),
             patch("sova.dashboard.services.queue_service.invalidate_queue_cache") as invalidate_queue,
             patch("sova.work.pr_state.invalidate_pr_cache") as invalidate_prs,
         ):
-            agent_finalize.invalidate_work_item_caches(tmp_path)
+            work_refresh_service.invalidate_work_item_caches(tmp_path)
 
         invalidate_queue.assert_called_once_with(tmp_path)
         invalidate_prs.assert_not_called()
@@ -1273,16 +1288,16 @@ class TestWaitAndFinalizeGraphBroadcast:
         """A failed queue cache invalidation degrades to stale-until-TTL, not a propagated exception (#1149 review)."""
         from unittest.mock import MagicMock, patch
 
-        from sova.dashboard.services import agent_finalize
+        from sova.dashboard.services import work_refresh_service
 
         cfg = MagicMock()
         cfg.github_repo = "owner/repo"
         with (
-            patch("sova.dashboard.services.agent_finalize.load_config", return_value=cfg),
+            patch("sova.dashboard.services.work_refresh_service.load_config", return_value=cfg),
             patch("sova.dashboard.services.queue_service.invalidate_queue_cache", side_effect=OSError("stale symlink")),
             patch("sova.work.pr_state.invalidate_pr_cache") as invalidate_prs,
         ):
-            agent_finalize.invalidate_work_item_caches(tmp_path)
+            work_refresh_service.invalidate_work_item_caches(tmp_path)
 
         invalidate_prs.assert_called_once_with("owner/repo")
 
@@ -1290,16 +1305,16 @@ class TestWaitAndFinalizeGraphBroadcast:
         """A Jira-only project has no repo-keyed PR cache entry to drop."""
         from unittest.mock import MagicMock, patch
 
-        from sova.dashboard.services import agent_finalize
+        from sova.dashboard.services import work_refresh_service
 
         cfg = MagicMock()
         cfg.github_repo = ""
         with (
-            patch("sova.dashboard.services.agent_finalize.load_config", return_value=cfg),
+            patch("sova.dashboard.services.work_refresh_service.load_config", return_value=cfg),
             patch("sova.dashboard.services.queue_service.invalidate_queue_cache"),
             patch("sova.work.pr_state.invalidate_pr_cache") as invalidate_prs,
         ):
-            agent_finalize.invalidate_work_item_caches(tmp_path)
+            work_refresh_service.invalidate_work_item_caches(tmp_path)
 
         invalidate_prs.assert_not_called()
 
@@ -1309,42 +1324,42 @@ class TestWaitAndFinalizeGraphBroadcast:
 
         from structlog.testing import capture_logs
 
-        from sova.dashboard.services import agent_finalize
+        from sova.dashboard.services import work_refresh_service
 
         with (
             capture_logs() as logs,
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=RuntimeError("bad config")),
+            patch("sova.dashboard.services.work_refresh_service.load_config", side_effect=RuntimeError("bad config")),
             patch("sova.dashboard.services.queue_service.invalidate_queue_cache"),
             patch("sova.work.verdict.invalidate_verdict", side_effect=OSError("boom")),
         ):
-            agent_finalize.invalidate_work_item_caches(tmp_path, 99)
+            work_refresh_service.invalidate_work_item_caches(tmp_path, 99)
 
         warnings = [e["event"] for e in logs if e["log_level"] == "warning"]
         assert warnings == [
-            "finalize.pr_cache_invalidation_failed",
-            "finalize.verdict_cache_invalidation_failed",
+            "work_refresh.pr_cache_invalidation_failed",
+            "work_refresh.verdict_cache_invalidation_failed",
         ]
 
     def test_repo_context_agent_defaults_off_when_config_load_fails(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
-        with patch("sova.dashboard.services.agent_lifecycle.load_config", side_effect=RuntimeError("bad config")):
+        with patch("sova.runs.lifecycle.load_config", side_effect=RuntimeError("bad config")):
             assert agent_lifecycle._resolve_repo_context_agent_enabled(tmp_path) is False
 
     async def test_broadcast_failure_does_not_raise(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_finalize
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState
 
         agent = AgentState(run_id=47, issue="1", role="developer", process=None, project_dir=tmp_path)
         mock_ws_manager = MagicMock()
         mock_ws_manager.broadcast_event = AsyncMock(side_effect=RuntimeError("socket gone"))
 
         with (
-            patch.object(agent_finalize, "invalidate_work_item_caches"),
+            patch.object(work_refresh_service, "invalidate_work_item_caches"),
             patch("sova.dashboard.routers.agents._ws_manager", mock_ws_manager),
         ):
             await agent_finalize._announce_agent_finished(agent, status_changed=True, status="done")
@@ -1368,7 +1383,7 @@ class TestWaitWithTerminalCheck:
         ],
     )
     async def test_is_run_terminal_in_db(self, status: str, expected: bool) -> None:
-        from sova.dashboard.services.agent_lifecycle import _is_run_terminal_in_db
+        from sova.runs.finalize import _is_run_terminal_in_db
 
         session = await get_session()
         async with session.begin():
@@ -1381,7 +1396,7 @@ class TestWaitWithTerminalCheck:
         assert result is expected
 
     async def test_is_run_terminal_in_db_missing(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import _is_run_terminal_in_db
+        from sova.runs.finalize import _is_run_terminal_in_db
 
         result = await _is_run_terminal_in_db(99999, None)
         assert result is True
@@ -1390,9 +1405,9 @@ class TestWaitWithTerminalCheck:
         """DB errors should return False (fail open for polling safety)."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import _is_run_terminal_in_db
+        from sova.runs.finalize import _is_run_terminal_in_db
 
-        with patch("sova.dashboard.services.agent_finalize.get_session", side_effect=Exception("db broken")):
+        with patch("sova.runs.finalize.get_session", side_effect=Exception("db broken")):
             result = await _is_run_terminal_in_db(1, None)
         assert result is False
 
@@ -1414,8 +1429,8 @@ class TestWaitWithTerminalCheck:
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_lifecycle import _wait_with_terminal_check
         from sova.ipc.testing import MockAgentProcess
+        from sova.runs.finalize import _wait_with_terminal_check
 
         session = await get_session()
         async with session.begin():
@@ -1427,7 +1442,7 @@ class TestWaitWithTerminalCheck:
         process = MockAgentProcess(should_hang=should_hang, exit_code=exit_code, pid=pid)
         agent = SimpleNamespace(run_id=run_id, process=process, project_dir=None)
 
-        with patch("sova.dashboard.services.agent_finalize._DB_TERMINAL_POLL_INTERVAL", 0.1):
+        with patch("sova.runs.finalize._DB_TERMINAL_POLL_INTERVAL", 0.1):
             rc = await asyncio.wait_for(_wait_with_terminal_check(agent), timeout=5.0)
 
         assert rc == exit_code
@@ -1438,7 +1453,7 @@ class TestWaitWithTerminalCheck:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_lifecycle import _wait_with_terminal_check
+        from sova.runs.finalize import _wait_with_terminal_check
 
         session = await get_session()
         async with session.begin():
@@ -1458,7 +1473,7 @@ class TestWaitWithTerminalCheck:
 
         agent = SimpleNamespace(run_id=run_id, process=mock_process, project_dir=None)
 
-        with patch("sova.dashboard.services.agent_finalize._DB_TERMINAL_POLL_INTERVAL", 0.1):
+        with patch("sova.runs.finalize._DB_TERMINAL_POLL_INTERVAL", 0.1):
             rc = await asyncio.wait_for(_wait_with_terminal_check(agent), timeout=5.0)
 
         mock_proc.kill.assert_called_once()
@@ -1490,9 +1505,9 @@ class TestWaitWithTerminalCheck:
             pre_run_sha=None,
         )
 
-        from sova.dashboard.services.agent_lifecycle import _wait_and_finalize
+        from sova.runs.finalize import _wait_and_finalize
 
-        patch_target = "sova.dashboard.services.agent_finalize._wait_with_terminal_check"
+        patch_target = "sova.runs.finalize._wait_with_terminal_check"
         with patch(patch_target, side_effect=asyncio.CancelledError):
             with pytest.raises(asyncio.CancelledError):
                 await _wait_and_finalize(pa, agent)
@@ -1524,9 +1539,9 @@ class TestWaitWithTerminalCheck:
             pre_run_sha=None,
         )
 
-        from sova.dashboard.services.agent_lifecycle import _wait_and_finalize
+        from sova.runs.finalize import _wait_and_finalize
 
-        patch_target = "sova.dashboard.services.agent_finalize._wait_with_terminal_check"
+        patch_target = "sova.runs.finalize._wait_with_terminal_check"
         with patch(patch_target, side_effect=asyncio.CancelledError):
             with pytest.raises(asyncio.CancelledError):
                 await _wait_and_finalize(pa, agent)
@@ -1558,9 +1573,9 @@ class TestWaitWithTerminalCheck:
             pre_run_sha=None,
         )
 
-        from sova.dashboard.services.agent_lifecycle import _wait_and_finalize
+        from sova.runs.finalize import _wait_and_finalize
 
-        patch_target = "sova.dashboard.services.agent_finalize._wait_with_terminal_check"
+        patch_target = "sova.runs.finalize._wait_with_terminal_check"
         with patch(patch_target, side_effect=asyncio.CancelledError):
             with pytest.raises(asyncio.CancelledError):
                 await _wait_and_finalize(pa, agent)
@@ -1592,9 +1607,9 @@ class TestWaitWithTerminalCheck:
             pre_run_sha=None,
         )
 
-        from sova.dashboard.services.agent_lifecycle import _wait_and_finalize
+        from sova.runs.finalize import _wait_and_finalize
 
-        patch_target = "sova.dashboard.services.agent_finalize._wait_with_terminal_check"
+        patch_target = "sova.runs.finalize._wait_with_terminal_check"
         with patch(patch_target, side_effect=asyncio.CancelledError):
             with pytest.raises(asyncio.CancelledError):
                 await _wait_and_finalize(pa, agent)
@@ -1608,7 +1623,7 @@ class TestDowngradeToFailed:
     """_downgrade_to_failed changes done runs to failed with a reason."""
 
     async def test_downgrades_done_to_failed(self) -> None:
-        from sova.dashboard.services.agent_db import _downgrade_to_failed
+        from sova.runs.db import _downgrade_to_failed
 
         session = await get_session()
         async with session.begin():
@@ -1626,7 +1641,7 @@ class TestDowngradeToFailed:
                 assert refreshed.error_message == "Did not push changes"
 
     async def test_does_not_downgrade_non_done(self) -> None:
-        from sova.dashboard.services.agent_db import _downgrade_to_failed
+        from sova.runs.db import _downgrade_to_failed
 
         session = await get_session()
         async with session.begin():
@@ -1650,8 +1665,8 @@ class TestOrphanedStepFinalization:
     async def test_running_step_marked_interrupted(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _finalize_task_run
+        from sova.runs.pool import AgentState
 
         async with await get_session() as session:
             async with session.begin():
@@ -1691,8 +1706,8 @@ class TestOrphanedStepFinalization:
     async def test_no_running_steps_is_noop(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _finalize_task_run
+        from sova.runs.pool import AgentState
 
         async with await get_session() as session:
             async with session.begin():
@@ -1732,8 +1747,8 @@ class TestOrphanedStepFinalization:
         """Regression: already-terminal early-return path must also finalize orphaned steps."""
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _finalize_task_run
+        from sova.runs.pool import AgentState
 
         async with await get_session() as session:
             async with session.begin():
@@ -1777,8 +1792,8 @@ class TestInterruptedStepValidation:
     async def test_interrupted_last_step_detected(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_db import _validate_pipeline_outcome
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.pool import AgentState
 
         async with await get_session() as session:
             async with session.begin():
@@ -1807,8 +1822,8 @@ class TestInterruptedStepValidation:
     async def test_completed_last_step_passes(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_db import _validate_pipeline_outcome
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.pool import AgentState
 
         async with await get_session() as session:
             async with session.begin():
@@ -1837,8 +1852,8 @@ class TestInterruptedStepValidation:
     async def test_researcher_interrupted_detected(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_db import _validate_pipeline_outcome
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.pool import AgentState
 
         async with await get_session() as session:
             async with session.begin():
@@ -1874,8 +1889,8 @@ class TestWaitAndFinalizeOrdering:
         """The run_id must still be in pa.agents when _finalize_task_run is called."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import agent_finalize, agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
 
         mock_process = AsyncMock()
         mock_process.wait = AsyncMock(return_value=0)
@@ -1898,11 +1913,14 @@ class TestWaitAndFinalizeOrdering:
 
         with (
             patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock, side_effect=tracking_finalize),
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=Exception("skip notifications")),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
+            patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock),
+            patch("sova.runs.finalize.load_config", side_effect=Exception("skip notifications")),
+            patch(
+                "sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip notifications")
+            ),
         ):
-            await agent_lifecycle._wait_and_finalize(pa, agent)
+            await agent_finalize._wait_and_finalize(pa, agent)
 
         assert was_in_agents_during_finalize == [True], (
             "_finalize_task_run must be called while run_id is still in pa.agents"
@@ -1913,8 +1931,8 @@ class TestWaitAndFinalizeOrdering:
         """Sweep should skip runs still in pa.agents, preventing the interrupted race."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import agent_finalize, agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
 
         mock_process = AsyncMock()
         mock_process.wait = AsyncMock(return_value=1)
@@ -1949,12 +1967,15 @@ class TestWaitAndFinalizeOrdering:
                 new_callable=AsyncMock,
                 side_effect=recording_finalize,
             ),
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_db.load_config", side_effect=Exception("skip notifications")),
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=Exception("skip notifications")),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
+            patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock),
+            patch("sova.runs.db.load_config", side_effect=Exception("skip notifications")),
+            patch("sova.runs.finalize.load_config", side_effect=Exception("skip notifications")),
+            patch(
+                "sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip notifications")
+            ),
         ):
-            await agent_lifecycle._wait_and_finalize(pa, agent)
+            await agent_finalize._wait_and_finalize(pa, agent)
 
         assert finalize_call_order[0] == ("finalize", True)
 
@@ -1973,7 +1994,7 @@ class TestLivenessSweepMergeCheck:
 
         stack = ExitStack()
         stack.enter_context(patch("sova.dashboard.app.get_session", _test_get_session))
-        stack.enter_context(patch("sova.dashboard.services.control_service._is_process_alive", return_value=False))
+        stack.enter_context(patch("sova.runs.recovery._is_process_alive", return_value=False))
         for target, mock_val in extra_patches.items():
             stack.enter_context(patch(target, **mock_val))
         return stack
@@ -1998,7 +2019,7 @@ class TestLivenessSweepMergeCheck:
 
         with self._patch_sweep_deps(
             **{
-                "sova.dashboard.services.agent_lifecycle._check_pr_merged_on_failure": {
+                "sova.runs.validation._check_pr_merged_on_failure": {
                     "new_callable": AsyncMock,
                     "return_value": True,
                 },
@@ -2041,7 +2062,7 @@ class TestLivenessSweepMergeCheck:
         """Runs still in pa.agents should be skipped by the sweep."""
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.control_service import _projects
+        from sova.runs.pool import _projects
 
         async with await get_session() as session:
             async with session.begin():
@@ -2056,7 +2077,7 @@ class TestLivenessSweepMergeCheck:
                 await session.flush()
                 run_id = run.id
 
-        from sova.dashboard.services.agent_pool import ProjectAgents
+        from sova.runs.pool import ProjectAgents
 
         mock_pa = ProjectAgents()
         mock_pa.agents[run_id] = MagicMock()
@@ -2103,7 +2124,7 @@ class TestLivenessSweepMergeCheck:
 
         with self._patch_sweep_deps(
             **{
-                "sova.dashboard.services.control_service._is_process_alive": {
+                "sova.runs.recovery._is_process_alive": {
                     "return_value": alive,
                 },
             }
@@ -2224,8 +2245,8 @@ class TestWaitAndFinalizeOutputWriter:
         """output_writer.close() should be called before finalization."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_finalize, agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
 
         mock_process = AsyncMock()
         mock_process.wait = AsyncMock(return_value=0)
@@ -2246,11 +2267,12 @@ class TestWaitAndFinalizeOutputWriter:
 
         with (
             patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=Exception("skip")),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
+            patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock),
+            patch("sova.runs.finalize.load_config", side_effect=Exception("skip")),
+            patch("sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip")),
         ):
-            await agent_lifecycle._wait_and_finalize(pa, agent)
+            await agent_finalize._wait_and_finalize(pa, agent)
 
         mock_writer.close.assert_awaited_once()
 
@@ -2258,8 +2280,8 @@ class TestWaitAndFinalizeOutputWriter:
         """If output_writer.close() raises, finalization must still proceed."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services import agent_finalize, agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
 
         mock_process = AsyncMock()
         mock_process.wait = AsyncMock(return_value=0)
@@ -2285,11 +2307,12 @@ class TestWaitAndFinalizeOutputWriter:
 
         with (
             patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock, side_effect=track_finalize),
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=Exception("skip")),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
+            patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock),
+            patch("sova.runs.finalize.load_config", side_effect=Exception("skip")),
+            patch("sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip")),
         ):
-            await agent_lifecycle._wait_and_finalize(pa, agent)
+            await agent_finalize._wait_and_finalize(pa, agent)
 
         assert finalize_called == [61], "finalization must run even if close() fails"
         assert 61 not in pa.agents
@@ -2301,8 +2324,8 @@ class TestWaitAndFinalizeStreamFailure:
     async def test_stream_failure_with_zero_exit_code_downgrades_to_failed(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import agent_finalize, agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
 
         mock_process = AsyncMock()
         mock_process.wait = AsyncMock(return_value=0)
@@ -2327,11 +2350,12 @@ class TestWaitAndFinalizeStreamFailure:
 
         with (
             patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock, side_effect=track_finalize),
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock) as mock_ah,
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=Exception("skip")),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
+            patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock) as mock_ah,
+            patch("sova.runs.finalize.load_config", side_effect=Exception("skip")),
+            patch("sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip")),
         ):
-            await agent_lifecycle._wait_and_finalize(pa, agent)
+            await agent_finalize._wait_and_finalize(pa, agent)
 
         assert recorded_exit_codes == [1]
         mock_ah.assert_not_awaited()
@@ -2342,8 +2366,8 @@ class TestWaitAndFinalizeStreamFailure:
         """When the process already exited nonzero, the stream failure adds no extra action."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import agent_finalize, agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
 
         mock_process = AsyncMock()
         mock_process.wait = AsyncMock(return_value=1)
@@ -2369,11 +2393,12 @@ class TestWaitAndFinalizeStreamFailure:
         with (
             patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock, side_effect=track_finalize),
             patch.object(agent_finalize, "log") as mock_log,
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=Exception("skip")),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
+            patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock),
+            patch("sova.runs.finalize.load_config", side_effect=Exception("skip")),
+            patch("sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip")),
         ):
-            await agent_lifecycle._wait_and_finalize(pa, agent)
+            await agent_finalize._wait_and_finalize(pa, agent)
 
         assert recorded_exit_codes == [1]
         stream_warnings = [
@@ -2384,8 +2409,8 @@ class TestWaitAndFinalizeStreamFailure:
     async def test_no_stream_failure_finalizes_as_success(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import agent_finalize, agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
 
         mock_process = AsyncMock()
         mock_process.wait = AsyncMock(return_value=0)
@@ -2409,11 +2434,12 @@ class TestWaitAndFinalizeStreamFailure:
 
         with (
             patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock, side_effect=track_finalize),
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock) as mock_ah,
-            patch("sova.dashboard.services.agent_finalize.load_config", side_effect=Exception("skip")),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
+            patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock) as mock_ah,
+            patch("sova.runs.finalize.load_config", side_effect=Exception("skip")),
+            patch("sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip")),
         ):
-            await agent_lifecycle._wait_and_finalize(pa, agent)
+            await agent_finalize._wait_and_finalize(pa, agent)
 
         assert recorded_exit_codes == [0]
         mock_ah.assert_awaited_once()
@@ -2434,8 +2460,8 @@ class TestWaitAndFinalizeStreamFailure:
         import contextlib
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import agent_finalize, agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
 
         mock_process = AsyncMock()
         mock_process.wait = AsyncMock(return_value=0)
@@ -2469,19 +2495,16 @@ class TestWaitAndFinalizeStreamFailure:
                 patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock, side_effect=track_finalize)
             )
             mock_log = stack.enter_context(patch.object(agent_finalize, "log"))
+            stack.enter_context(patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock))
+            stack.enter_context(patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock))
+            stack.enter_context(patch("sova.runs.finalize.load_config", side_effect=Exception("skip")))
             stack.enter_context(
-                patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new_callable=AsyncMock)
-            )
-            stack.enter_context(
-                patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock)
-            )
-            stack.enter_context(
-                patch("sova.dashboard.services.agent_finalize.load_config", side_effect=Exception("skip"))
+                patch("sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip"))
             )
             if drain_timeout is not None:
                 stack.enter_context(patch.object(agent_finalize, "_READER_DRAIN_TIMEOUT", drain_timeout))
 
-            await agent_lifecycle._wait_and_finalize(pa, agent)
+            await agent_finalize._wait_and_finalize(pa, agent)
 
         if not agent.reader_task.done():
             agent.reader_task.cancel()
@@ -2538,8 +2561,8 @@ class TestWaitAndFinalizeStreamFailure:
         import asyncio
         from unittest.mock import patch
 
-        from sova.dashboard.services import agent_finalize
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState
 
         agent = AgentState(
             run_id=76,
@@ -2571,8 +2594,8 @@ class TestWaitAndFinalizeStreamFailure:
         import contextlib
         from unittest.mock import patch
 
-        from sova.dashboard.services import agent_finalize
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState
 
         agent = AgentState(
             run_id=79,
@@ -2602,8 +2625,8 @@ class TestWaitAndFinalizeStreamFailure:
         """The drain bound comes from AgentState.stream_reader_drain_timeout (set once at spawn
         time from AgentRuntime.stream_reader_drain_timeout()), not a config read on the hot path.
         """
-        from sova.dashboard.services import agent_finalize
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState
 
         agent = AgentState(
             run_id=77,
@@ -2622,8 +2645,8 @@ class TestWaitAndFinalizeStreamFailure:
         """A runtime that declares no tuning of its own (stream_reader_drain_timeout=None) falls
         back to the module default, with no config read involved.
         """
-        from sova.dashboard.services import agent_finalize
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState
 
         agent = AgentState(
             run_id=78,

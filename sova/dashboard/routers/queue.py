@@ -9,9 +9,9 @@ from pydantic import BaseModel, Field, field_validator
 
 from sova.config.context import get_project_dir
 from sova.dashboard.services import batch_service
-from sova.dashboard.services.agent_validation import suitability_blocked_detail
-from sova.dashboard.services.control_service import start_agent
 from sova.dashboard.services.queue_service import get_priority_queue, untriaged_issues
+from sova.runs.lifecycle import start_agent
+from sova.runs.validation import suitability_blocked_detail
 
 router = APIRouter(prefix="/queue", tags=["queue"])
 

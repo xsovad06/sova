@@ -6,7 +6,7 @@ from fastapi import APIRouter
 
 from sova.config.context import resolve_project_dir
 from sova.dashboard.services import health_service
-from sova.dashboard.services.agent_pool import get_default_project_dir
+from sova.runs.pool import get_default_project_dir
 
 router = APIRouter(prefix="/health", tags=["health"])
 

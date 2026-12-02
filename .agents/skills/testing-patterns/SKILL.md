@@ -54,7 +54,7 @@ Call `create_app()` yourself only for an app built differently (build-time env o
 
 2. **Use `patch.object` for split modules**: patch the actual submodule, not the re-export facade:
    ```python
-   patch.object(agent_lifecycle, "_get_project_agents", return_value=pa)
+   patch.object(sova.runs.pool, "_get_project_agents", return_value=pa)  # not a facade that re-exports it
    ```
 
 3. **ShellResult factory**: define per-file:

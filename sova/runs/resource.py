@@ -14,8 +14,8 @@ if TYPE_CHECKING:
     from sova.monitoring.models import ResourceSummary
 
 from sova.config.loader import load_config
-from sova.dashboard.services.agent_pool import AgentState
 from sova.db.session import get_session
+from sova.runs.pool import AgentState
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.control")
@@ -46,7 +46,7 @@ async def cancel_background_tasks() -> None:
     Called during lifespan shutdown to prevent orphaned subprocess I/O tasks
     and in-flight DB queries from blocking uvicorn reload.
     """
-    from sova.dashboard.services.agent_pool import _projects
+    from sova.runs.pool import _projects
 
     all_tasks: list[asyncio.Task] = []
     for pa in _projects.values():

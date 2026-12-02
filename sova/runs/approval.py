@@ -68,9 +68,9 @@ def _clear_handoff_for_issue(issue: str, caller: str) -> None:
     if not issue:
         return
     try:
-        from sova.dashboard.services import handoff_service
+        from sova.runs import handoff_store
 
-        handoff_service.clear_handoff(issue=issue)
+        handoff_store.clear_handoff(issue=issue)
     except (OSError, ValueError):
         log.debug(f"{caller}.clear_handoff_failed", issue=issue, exc_info=True)
 
@@ -98,7 +98,7 @@ async def resume_from_approval(run_id: int) -> dict:
     role = run_data["role"] or "developer"
     pr_number = run_data["pr_number"]
 
-    from sova.dashboard.services.agent_lifecycle import start_agent
+    from sova.runs.lifecycle import start_agent
 
     # Spawn first, clear state second: _skip_handoff_clear prevents start_agent
     # from clearing the approval handoff before spawn succeeds
@@ -214,8 +214,8 @@ async def _link_run_to_lifecycle(
 ) -> None:
     """Link a newly created TaskRun to an IssueLifecycle."""
     try:
-        from sova.dashboard.services.lifecycle_service import link_task_run_to_lifecycle
         from sova.db.models import TaskRun
+        from sova.runs.issue_lifecycle import link_task_run_to_lifecycle
 
         async with await get_session(project_dir=project_dir) as session:
             async with session.begin():
@@ -234,7 +234,7 @@ async def _finalize_lifecycle_phase(
 ) -> None:
     """Update lifecycle phase status after a run completes."""
     try:
-        from sova.dashboard.services.lifecycle_service import finalize_phase_from_run
+        from sova.runs.issue_lifecycle import finalize_phase_from_run
 
         async with await get_session(project_dir=project_dir) as session:
             async with session.begin():

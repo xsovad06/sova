@@ -26,8 +26,8 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 class TestCancelBackgroundTasks:
     async def test_cancels_pending_tasks(self) -> None:
         """cancel_background_tasks should cancel all tasks in _background_tasks."""
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.agent_lifecycle import cancel_background_tasks
+        from sova.runs import resource as agent_resource
+        from sova.runs.resource import cancel_background_tasks
 
         finished = False
 
@@ -37,21 +37,18 @@ class TestCancelBackgroundTasks:
             finished = True
 
         task = asyncio.create_task(_long_running())
-        agent_lifecycle._background_tasks.add(task)
+        agent_resource._background_tasks.add(task)
         try:
             await cancel_background_tasks()
             assert task.cancelled()
             assert not finished
-            assert len(agent_lifecycle._background_tasks) == 0
+            assert len(agent_resource._background_tasks) == 0
         finally:
-            agent_lifecycle._background_tasks.discard(task)
+            agent_resource._background_tasks.discard(task)
 
     async def test_idempotent_when_empty(self) -> None:
         """cancel_background_tasks should be safe to call with no tasks."""
-        from sova.dashboard.services.agent_lifecycle import (
-            _background_tasks,
-            cancel_background_tasks,
-        )
+        from sova.runs.resource import _background_tasks, cancel_background_tasks
 
         _background_tasks.clear()
         await cancel_background_tasks()
@@ -61,8 +58,8 @@ class TestCancelBackgroundTasks:
         """cancel_background_tasks must also cancel per-agent reader/stderr/resource tasks."""
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_lifecycle import cancel_background_tasks
-        from sova.dashboard.services.agent_pool import AgentState, _get_project_agents
+        from sova.runs.pool import AgentState, _get_project_agents
+        from sova.runs.resource import cancel_background_tasks
 
         pa = _get_project_agents()
         mock_process = MagicMock()
@@ -114,7 +111,7 @@ class TestShutdownTasks:
         monitor = asyncio.create_task(_hang())
         writer = AsyncMock()
 
-        cancel_bg = "sova.dashboard.services.agent_lifecycle.cancel_background_tasks"
+        cancel_bg = "sova.runs.resource.cancel_background_tasks"
         cancel_batch = "sova.dashboard.services.batch_service.cancel_all_batches"
         with (
             patch(cancel_bg, new_callable=AsyncMock) as mock_bg,
@@ -146,7 +143,7 @@ class TestShutdownTasks:
         build = asyncio.create_task(_hang())
         work_item_service._graph_builds["shutdown-test"] = build
 
-        cancel_bg = "sova.dashboard.services.agent_lifecycle.cancel_background_tasks"
+        cancel_bg = "sova.runs.resource.cancel_background_tasks"
         cancel_batch = "sova.dashboard.services.batch_service.cancel_all_batches"
         try:
             with (
@@ -172,7 +169,7 @@ class TestShutdownTasks:
 
         sweep = asyncio.create_task(_hang())
 
-        cancel_bg = "sova.dashboard.services.agent_lifecycle.cancel_background_tasks"
+        cancel_bg = "sova.runs.resource.cancel_background_tasks"
         cancel_batch = "sova.dashboard.services.batch_service.cancel_all_batches"
         with (
             patch(cancel_bg, new_callable=AsyncMock) as mock_bg,
@@ -200,7 +197,7 @@ class TestShutdownTasks:
         failing = MagicMock(stop=AsyncMock(side_effect=RuntimeError("stop failed")))
         healthy = MagicMock(stop=AsyncMock())
 
-        cancel_bg = "sova.dashboard.services.agent_lifecycle.cancel_background_tasks"
+        cancel_bg = "sova.runs.resource.cancel_background_tasks"
         cancel_batch = "sova.dashboard.services.batch_service.cancel_all_batches"
         with (
             patch(cancel_bg, new_callable=AsyncMock),
@@ -224,7 +221,7 @@ class TestShutdownTasks:
 
         sweep = asyncio.create_task(_hang())
 
-        cancel_bg = "sova.dashboard.services.agent_lifecycle.cancel_background_tasks"
+        cancel_bg = "sova.runs.resource.cancel_background_tasks"
         cancel_batch = "sova.dashboard.services.batch_service.cancel_all_batches"
         with (
             patch(cancel_bg, new_callable=AsyncMock) as mock_bg,
@@ -266,7 +263,7 @@ class TestPeriodicRecoveryLoopIsolation:
             patch("sova.dashboard.app._collect_sweep_dirs", return_value=[project_a, project_b]),
             patch("sova.dashboard.app.recover_stale_runs", side_effect=fake_recover),
             patch(
-                "sova.dashboard.services.agent_recovery.attempt_network_self_heal",
+                "sova.runs.recovery.attempt_network_self_heal",
                 new_callable=AsyncMock,
                 return_value=[],
             ),
@@ -288,8 +285,8 @@ class TestCrashRecoveryCleanup:
         from pathlib import Path
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_pool import AgentState
         from sova.ipc.control import FileAgentProcess
+        from sova.runs.pool import AgentState
 
         mock_process = AsyncMock(spec=FileAgentProcess)
         return AgentState(
@@ -310,24 +307,24 @@ class TestCrashRecoveryCleanup:
         agent = self._make_agent()
 
         with (
-            patch("sova.dashboard.services.agent_finalize.load_config") as mock_load_config,
+            patch("sova.runs.finalize.load_config") as mock_load_config,
             patch("sova.adapters.create_adapter"),
             patch(
-                "sova.dashboard.services.agent_finalize.get_pr_branch",
+                "sova.runs.finalize.get_pr_branch",
                 new_callable=AsyncMock,
                 return_value="feat/issue-42",
             ) as mock_get_branch,
             patch(
-                "sova.dashboard.services.agent_finalize.delete_remote_branch",
+                "sova.runs.finalize.delete_remote_branch",
                 new_callable=AsyncMock,
                 return_value=True,
             ) as mock_delete_branch,
             patch(
-                "sova.dashboard.services.agent_finalize.handle_post_merge_state",
+                "sova.runs.finalize.handle_post_merge_state",
                 new_callable=AsyncMock,
             ) as mock_post_merge,
             patch(
-                "sova.dashboard.services.agent_finalize._resolve_issue_from_pr",
+                "sova.runs.finalize._resolve_issue_from_pr",
                 new_callable=AsyncMock,
                 return_value=None,
             ),
@@ -339,7 +336,7 @@ class TestCrashRecoveryCleanup:
             mock_cfg.task_source.type = "jira"
             mock_load_config.return_value = mock_cfg
 
-            from sova.dashboard.services.agent_lifecycle import _crash_recovery_cleanup
+            from sova.runs.finalize import _crash_recovery_cleanup
 
             await _crash_recovery_cleanup(agent)
 
@@ -361,32 +358,32 @@ class TestCrashRecoveryCleanup:
         agent = self._make_agent()
 
         with (
-            patch("sova.dashboard.services.agent_finalize.load_config") as mock_load_config,
+            patch("sova.runs.finalize.load_config") as mock_load_config,
             patch("sova.adapters.create_adapter"),
             patch(
-                "sova.dashboard.services.agent_finalize.get_pr_branch",
+                "sova.runs.finalize.get_pr_branch",
                 new_callable=AsyncMock,
                 return_value="feat/issue-42",
             ),
             patch(
-                "sova.dashboard.services.agent_finalize.delete_remote_branch",
+                "sova.runs.finalize.delete_remote_branch",
                 new_callable=AsyncMock,
                 return_value=True,
             ),
             patch(
-                "sova.dashboard.services.agent_finalize.handle_merged_pr_issues",
+                "sova.runs.finalize.handle_merged_pr_issues",
                 new_callable=AsyncMock,
                 return_value=MergedIssues(part_of=["42"]),
             ) as mock_merged,
             patch(
-                "sova.dashboard.services.agent_finalize.handle_post_merge_state",
+                "sova.runs.finalize.handle_post_merge_state",
                 new_callable=AsyncMock,
             ) as mock_post_merge,
             patch(
-                "sova.dashboard.services.agent_finalize._resolve_issue_from_pr",
+                "sova.runs.finalize._resolve_issue_from_pr",
                 new_callable=AsyncMock,
             ) as mock_resolve,
-            patch("sova.dashboard.services.agent_finalize.log") as mock_log,
+            patch("sova.runs.finalize.log") as mock_log,
         ):
             mock_cfg = MagicMock()
             mock_cfg.github_repo = "owner/repo"
@@ -395,7 +392,7 @@ class TestCrashRecoveryCleanup:
             mock_cfg.task_source.type = "github"
             mock_load_config.return_value = mock_cfg
 
-            from sova.dashboard.services.agent_lifecycle import _crash_recovery_cleanup
+            from sova.runs.finalize import _crash_recovery_cleanup
 
             await _crash_recovery_cleanup(agent)
 
@@ -420,15 +417,15 @@ class TestCrashRecoveryCleanup:
         merged = MergedIssues(transitioned=["42"], labels_left={"42": ("agent:in-review",)})
 
         with (
-            patch("sova.dashboard.services.agent_finalize.load_config") as mock_load_config,
+            patch("sova.runs.finalize.load_config") as mock_load_config,
             patch("sova.adapters.create_adapter"),
-            patch("sova.dashboard.services.agent_finalize.get_pr_branch", new_callable=AsyncMock, return_value=""),
+            patch("sova.runs.finalize.get_pr_branch", new_callable=AsyncMock, return_value=""),
             patch(
-                "sova.dashboard.services.agent_finalize.handle_merged_pr_issues",
+                "sova.runs.finalize.handle_merged_pr_issues",
                 new_callable=AsyncMock,
                 return_value=merged,
             ),
-            patch("sova.dashboard.services.agent_finalize.log") as mock_log,
+            patch("sova.runs.finalize.log") as mock_log,
         ):
             mock_cfg = MagicMock()
             mock_cfg.github_repo = "owner/repo"
@@ -437,7 +434,7 @@ class TestCrashRecoveryCleanup:
             mock_cfg.task_source.type = "github"
             mock_load_config.return_value = mock_cfg
 
-            from sova.dashboard.services.agent_lifecycle import _crash_recovery_cleanup
+            from sova.runs.finalize import _crash_recovery_cleanup
 
             await _crash_recovery_cleanup(agent)
 
@@ -455,24 +452,24 @@ class TestCrashRecoveryCleanup:
         agent = self._make_agent()
 
         with (
-            patch("sova.dashboard.services.agent_finalize.load_config") as mock_load_config,
+            patch("sova.runs.finalize.load_config") as mock_load_config,
             patch("sova.adapters.create_adapter"),
             patch(
-                "sova.dashboard.services.agent_finalize.get_pr_branch",
+                "sova.runs.finalize.get_pr_branch",
                 new_callable=AsyncMock,
                 return_value="feat/issue-42",
             ),
             patch(
-                "sova.dashboard.services.agent_finalize.delete_remote_branch",
+                "sova.runs.finalize.delete_remote_branch",
                 new_callable=AsyncMock,
                 return_value=False,
             ) as mock_delete_branch,
             patch(
-                "sova.dashboard.services.agent_finalize.handle_post_merge_state",
+                "sova.runs.finalize.handle_post_merge_state",
                 new_callable=AsyncMock,
             ) as mock_post_merge,
             patch(
-                "sova.dashboard.services.agent_finalize._resolve_issue_from_pr",
+                "sova.runs.finalize._resolve_issue_from_pr",
                 new_callable=AsyncMock,
                 return_value=None,
             ),
@@ -484,7 +481,7 @@ class TestCrashRecoveryCleanup:
             mock_cfg.task_source.type = "jira"
             mock_load_config.return_value = mock_cfg
 
-            from sova.dashboard.services.agent_lifecycle import _crash_recovery_cleanup
+            from sova.runs.finalize import _crash_recovery_cleanup
 
             await _crash_recovery_cleanup(agent)
 
@@ -498,23 +495,23 @@ class TestCrashRecoveryCleanup:
         agent = self._make_agent()
 
         with (
-            patch("sova.dashboard.services.agent_finalize.load_config") as mock_load_config,
+            patch("sova.runs.finalize.load_config") as mock_load_config,
             patch("sova.adapters.create_adapter"),
             patch(
-                "sova.dashboard.services.agent_finalize.get_pr_branch",
+                "sova.runs.finalize.get_pr_branch",
                 new_callable=AsyncMock,
                 return_value="",
             ),
             patch(
-                "sova.dashboard.services.agent_finalize.delete_remote_branch",
+                "sova.runs.finalize.delete_remote_branch",
                 new_callable=AsyncMock,
             ) as mock_delete_branch,
             patch(
-                "sova.dashboard.services.agent_finalize.handle_post_merge_state",
+                "sova.runs.finalize.handle_post_merge_state",
                 new_callable=AsyncMock,
             ) as mock_post_merge,
             patch(
-                "sova.dashboard.services.agent_finalize._resolve_issue_from_pr",
+                "sova.runs.finalize._resolve_issue_from_pr",
                 new_callable=AsyncMock,
                 return_value=None,
             ),
@@ -526,7 +523,7 @@ class TestCrashRecoveryCleanup:
             mock_cfg.task_source.type = "jira"
             mock_load_config.return_value = mock_cfg
 
-            from sova.dashboard.services.agent_lifecycle import _crash_recovery_cleanup
+            from sova.runs.finalize import _crash_recovery_cleanup
 
             await _crash_recovery_cleanup(agent)
 
@@ -538,10 +535,10 @@ class TestCrashRecoveryCleanup:
         from pathlib import Path
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_db import OutcomeValidation
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
         from sova.db.models import TaskRun
         from sova.ipc.control import FileAgentProcess
+        from sova.runs.db import OutcomeValidation
+        from sova.runs.pool import AgentState, ProjectAgents
 
         # Create a TaskRun in the database
         run = TaskRun(
@@ -577,31 +574,31 @@ class TestCrashRecoveryCleanup:
 
         with (
             patch(
-                "sova.dashboard.services.agent_finalize._check_pr_merged_on_failure",
+                "sova.runs.finalize._check_pr_merged_on_failure",
                 new_callable=AsyncMock,
                 return_value=True,
             ),
             patch(
-                "sova.dashboard.services.agent_finalize._crash_recovery_cleanup",
+                "sova.runs.finalize._crash_recovery_cleanup",
                 new_callable=AsyncMock,
                 side_effect=RuntimeError("GitHub API timeout"),
             ) as mock_cleanup,
-            patch("sova.dashboard.services.agent_resource._finalize_resource_monitoring", new_callable=AsyncMock),
+            patch("sova.runs.resource._finalize_resource_monitoring", new_callable=AsyncMock),
             patch(
-                "sova.dashboard.services.agent_finalize._validate_command_outcome",
+                "sova.runs.finalize._validate_command_outcome",
                 new_callable=AsyncMock,
                 return_value=OutcomeValidation(None),
             ),
             patch(
-                "sova.dashboard.services.agent_finalize._validate_pipeline_outcome",
+                "sova.runs.finalize._validate_pipeline_outcome",
                 new_callable=AsyncMock,
                 return_value=None,
             ),
-            patch("sova.dashboard.services.agent_finalize._check_merge_queue_marker_file", new_callable=AsyncMock),
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new_callable=AsyncMock),
+            patch("sova.runs.finalize._check_merge_queue_marker_file", new_callable=AsyncMock),
+            patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock),
             patch("sova.dashboard.routers.agents._ws_manager", MagicMock()),
         ):
-            from sova.dashboard.services.agent_lifecycle import _wait_and_finalize
+            from sova.runs.finalize import _wait_and_finalize
 
             # Should not raise even though _crash_recovery_cleanup raises
             await _wait_and_finalize(pa, agent)
@@ -620,21 +617,21 @@ class TestCrashRecoveryCleanup:
         agent = self._make_agent(pr_number=None)
 
         with (
-            patch("sova.dashboard.services.agent_finalize.load_config") as mock_load_config,
+            patch("sova.runs.finalize.load_config") as mock_load_config,
             patch(
-                "sova.dashboard.services.agent_finalize.get_pr_branch",
+                "sova.runs.finalize.get_pr_branch",
                 new_callable=AsyncMock,
             ) as mock_get_branch,
             patch(
-                "sova.dashboard.services.agent_finalize.delete_remote_branch",
+                "sova.runs.finalize.delete_remote_branch",
                 new_callable=AsyncMock,
             ) as mock_delete_branch,
             patch(
-                "sova.dashboard.services.agent_finalize.handle_post_merge_state",
+                "sova.runs.finalize.handle_post_merge_state",
                 new_callable=AsyncMock,
             ) as mock_post_merge,
         ):
-            from sova.dashboard.services.agent_lifecycle import _crash_recovery_cleanup
+            from sova.runs.finalize import _crash_recovery_cleanup
 
             await _crash_recovery_cleanup(agent)
 
@@ -650,17 +647,17 @@ class TestCrashRecoveryCleanup:
         agent = self._make_agent()
 
         with (
-            patch("sova.dashboard.services.agent_finalize.load_config") as mock_load_config,
+            patch("sova.runs.finalize.load_config") as mock_load_config,
             patch(
-                "sova.dashboard.services.agent_finalize.get_pr_branch",
+                "sova.runs.finalize.get_pr_branch",
                 new_callable=AsyncMock,
             ) as mock_get_branch,
             patch(
-                "sova.dashboard.services.agent_finalize.delete_remote_branch",
+                "sova.runs.finalize.delete_remote_branch",
                 new_callable=AsyncMock,
             ) as mock_delete_branch,
             patch(
-                "sova.dashboard.services.agent_finalize.handle_post_merge_state",
+                "sova.runs.finalize.handle_post_merge_state",
                 new_callable=AsyncMock,
             ) as mock_post_merge,
         ):
@@ -669,7 +666,7 @@ class TestCrashRecoveryCleanup:
             mock_cfg.github_user = "testuser"
             mock_load_config.return_value = mock_cfg
 
-            from sova.dashboard.services.agent_lifecycle import _crash_recovery_cleanup
+            from sova.runs.finalize import _crash_recovery_cleanup
 
             await _crash_recovery_cleanup(agent)
 

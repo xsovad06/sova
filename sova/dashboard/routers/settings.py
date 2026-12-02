@@ -18,7 +18,6 @@ from sova.config.models import ProjectConfig
 from sova.dashboard.config_errors import load_config_or_http
 from sova.dashboard.security import require_same_origin_csrf
 from sova.dashboard.services import github_labels_service, model_profile_service, settings_service
-from sova.dashboard.services.agent_pool import get_default_project_dir
 from sova.dashboard.services.settings_service import (
     apply_config_update,
     config_value_to_str,
@@ -28,6 +27,7 @@ from sova.dashboard.services.settings_service import (
 from sova.dashboard.settings_meta import get_meta
 from sova.db.session import get_session
 from sova.llm.errors import ComponentMisconfiguredError
+from sova.runs.pool import get_default_project_dir
 from sova.utils.logging import get_logger
 
 router = APIRouter(prefix="/settings", tags=["settings"])

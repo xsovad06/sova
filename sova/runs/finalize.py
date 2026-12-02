@@ -16,10 +16,15 @@ from sqlalchemy.exc import SQLAlchemyError
 from sova.config.loader import load_config
 from sova.config.models import CodexConfig
 from sova.core.output import OutputWriter
-from sova.dashboard.services.agent_context import (
+from sova.db.session import get_session
+from sova.git.merge import delete_remote_branch, handle_merged_pr_issues, handle_post_merge_state
+from sova.git.pr import get_pr_branch
+from sova.ipc.control import EXIT_OUTCOME_UNKNOWN, FileAgentProcess
+from sova.runs import hooks
+from sova.runs.context import (
     _resolve_issue_from_pr,
 )
-from sova.dashboard.services.agent_db import (
+from sova.runs.db import (
     _downgrade_to_failed,
     _engine_announced_failure,
     _finalize_task_run,
@@ -28,18 +33,14 @@ from sova.dashboard.services.agent_db import (
     _validate_pipeline_outcome,
     _validate_triage_outcome,
 )
-from sova.dashboard.services.agent_pool import (
+from sova.runs.pool import (
     AgentState,
     CompletedAgent,
     ProjectAgents,
 )
-from sova.dashboard.services.agent_validation import (
+from sova.runs.validation import (
     _check_pr_merged_on_failure,
 )
-from sova.db.session import get_session
-from sova.git.merge import delete_remote_branch, handle_merged_pr_issues, handle_post_merge_state
-from sova.git.pr import get_pr_branch
-from sova.ipc.control import EXIT_OUTCOME_UNKNOWN, FileAgentProcess
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.control")
@@ -190,8 +191,8 @@ async def _check_merge_queue_on_failure(
     the merge is tracked). Returns the updated (status, exit_code).
     """
     try:
-        from sova.dashboard.services.merge_queue_monitor import create_merge_queue_entry
         from sova.git.merge import get_merge_queue_status
+        from sova.runs.merge_queue import create_merge_queue_entry
 
         cfg = load_config(agent.project_dir)
         repo = cfg.github_repo
@@ -240,11 +241,9 @@ async def _check_merge_queue_on_failure(
             branch_name=branch,
         )
 
-        from sova.work.feed import FeedEventSeverity, emit_safe
-
-        emit_safe(
+        hooks.emit_feed(
             f"PR #{agent.pr_number} enqueued in merge queue (monitored)",
-            severity=FeedEventSeverity.info,
+            severity="info",
             detail=f"Agent exited but merge queue monitor is tracking PR #{agent.pr_number}",
             category="merge_queue",
             metadata={"pr_number": agent.pr_number, "repo": repo},
@@ -268,8 +267,8 @@ async def _is_run_terminal_in_db(run_id: int, project_dir: Path | None) -> bool:
     Safety net: detects when the subprocess has finalized the DB record
     but the process is still alive (e.g., cleanup hang, stuck I/O).
     """
-    from sova.dashboard.services.agent_db import _TERMINAL_STATUSES
     from sova.db.models import TaskRun
+    from sova.runs.db import _TERMINAL_STATUSES
 
     try:
         async with await get_session(project_dir=project_dir) as session:
@@ -318,7 +317,7 @@ async def _check_merge_queue_marker_file(agent: AgentState, run_id: int | None) 
                 marker_path.unlink(missing_ok=True)
                 continue
 
-            from sova.dashboard.services.merge_queue_monitor import create_merge_queue_entry
+            from sova.runs.merge_queue import create_merge_queue_entry
 
             await create_merge_queue_entry(
                 pr_number=int(pr_number),
@@ -330,11 +329,9 @@ async def _check_merge_queue_marker_file(agent: AgentState, run_id: int | None) 
                 branch_name=branch_name,
             )
 
-            from sova.work.feed import FeedEventSeverity, emit_safe
-
-            emit_safe(
+            hooks.emit_feed(
                 f"PR #{pr_number} enqueued in merge queue (monitored)",
-                severity=FeedEventSeverity.info,
+                severity="info",
                 category="merge_queue",
                 metadata={"pr_number": pr_number, "repo": repo},
             )
@@ -457,68 +454,13 @@ async def _persist_stderr_tail(agent: AgentState, run_id: int) -> None:
         log.warning("finalize.stderr_tail_persist_failed", run_id=run_id, exc_info=True)
 
 
-def invalidate_work_item_caches(
-    project_dir: Path, *pr_numbers: int | None, prs: bool = True, every_verdict: bool = False
-) -> bool:
-    """Drop the cached task, PR, verdict and merged-PR state a change made stale, then rebuild the snapshots.
-
-    The one helper for every local or GitHub-side change (#1534): an exiting agent, a finished dashboard action,
-    a run transition the status producer saw, and a changed GitHub probe answer. Without it the Work board and
-    the Tasks list keep serving pre-run labels, PR state and the superseded SOVA verdict until the caches expire
-    on their own TTLs (#1149, #1152). ``prs=False`` keeps the PR list and the merged-PR list (a change to the issues
-    alone, or a second pass after one that already dropped them); the verdicts of the given ``pr_numbers`` go
-    either way. ``every_verdict`` drops each cached verdict of the project when the changed PR is not known.
-    Best-effort: a failure only means the next refresh waits out the TTL as before.
-
-    Returns whether a snapshot rebuild was requested (``refresh_work_snapshots()``), False when none was or the
-    request failed: a caller whose change no rebuild will report then tells the sockets itself.
-    """
-    try:
-        from sova.dashboard.services.queue_service import invalidate_queue_cache
-
-        invalidate_queue_cache(project_dir)
-    except Exception:  # noqa: BLE001 (cache invalidation is best-effort; finalization must complete regardless)
-        log.warning("finalize.queue_cache_invalidation_failed", project_dir=str(project_dir), exc_info=True)
-    if prs:
-        try:
-            from sova.work.pr_state import invalidate_pr_cache
-
-            repo = load_config(project_dir).github_repo
-            if repo:
-                invalidate_pr_cache(repo)
-        except Exception:  # noqa: BLE001 (cache invalidation is best-effort; finalization must complete regardless)
-            log.warning("finalize.pr_cache_invalidation_failed", project_dir=str(project_dir), exc_info=True)
-        try:
-            from sova.dashboard.services.work_board_service import invalidate_merged_cache
-
-            invalidate_merged_cache(project_dir)
-        except Exception:  # noqa: BLE001 (cache invalidation is best-effort; finalization must complete regardless)
-            log.warning("finalize.merged_cache_invalidation_failed", project_dir=str(project_dir), exc_info=True)
-    try:
-        from sova.work.verdict import invalidate_project_verdicts, invalidate_verdict
-
-        for pr_number in pr_numbers:
-            invalidate_verdict(project_dir, pr_number)
-        if every_verdict:
-            invalidate_project_verdicts(project_dir)
-    except Exception:  # noqa: BLE001 (cache invalidation is best-effort; finalization must complete regardless)
-        log.warning("finalize.verdict_cache_invalidation_failed", project_dir=str(project_dir), exc_info=True)
-    try:
-        from sova.dashboard.services.work_board_service import refresh_work_snapshots
-
-        return refresh_work_snapshots(project_dir)
-    except Exception:  # noqa: BLE001 (a snapshot rebuild is best-effort; the next request or tick retries it)
-        log.warning("finalize.snapshot_refresh_failed", project_dir=str(project_dir), exc_info=True)
-        return False
-
-
 async def _announce_agent_finished(agent: AgentState, *, status_changed: bool, status: str) -> None:
     """Invalidate the source caches again, rebuild the work snapshots and tell connected dashboards an agent exited.
 
     The source caches were already invalidated before the terminal status was written (``_wait_and_finalize``),
     but a rebuild started in between could still read the run as active, or cache the task labels from before the
     rollback ``_finalize_task_run()`` applies to a failed, interrupted or stopped run. So the queue and this run's
-    verdict are dropped again here, and ``invalidate_work_item_caches()`` rebuilds the snapshots from what is now
+    verdict are dropped again here, and ``hooks.work_items_changed()`` rebuilds the snapshots from what is now
     stored. The PR list is not: the rollback changes task labels, not PRs, and refetching it again would cost a
     second ``gh pr list`` and per-PR review reads for the same exit.
 
@@ -536,11 +478,9 @@ async def _announce_agent_finished(agent: AgentState, *, status_changed: bool, s
     non-terminal ``TaskRun`` rows, so a finished run never appears there with
     its terminal status for the client to observe.
     """
-    invalidate_work_item_caches(agent.project_dir, agent.pr_number, prs=False)
+    hooks.work_items_changed(agent.project_dir, agent.pr_number, prs=False)
     try:
-        from sova.dashboard.routers.agents import _ws_manager
-
-        await _ws_manager.broadcast_event(
+        await hooks.broadcast_event(
             "agent_finished",
             agent.project_dir,
             extra={
@@ -552,7 +492,7 @@ async def _announce_agent_finished(agent: AgentState, *, status_changed: bool, s
             },
         )
         if status_changed:
-            await _ws_manager.broadcast_event("graph_invalidated", agent.project_dir)
+            await hooks.broadcast_event("graph_invalidated", agent.project_dir)
     except Exception:  # noqa: BLE001 (best-effort UI notification must not crash finalization)
         log.debug("ws.agent_finished_broadcast_failed", run_id=agent.run_id, exc_info=True)
 
@@ -597,8 +537,8 @@ def _exit_notification_kind(
 
 async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
     """Wait for the process to exit, then finalize the DB record."""
-    from sova.dashboard.services.agent_handoff import _process_auto_handoff
-    from sova.dashboard.services.agent_resource import _finalize_resource_monitoring
+    from sova.runs.handoff import _process_auto_handoff
+    from sova.runs.resource import _finalize_resource_monitoring
 
     if agent.process is None:
         return
@@ -610,7 +550,7 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
         # restarted and a file-backed agent, which runs in its own session with its output in files, outlives
         # it: leave it for the next server to adopt (recover_stale_runs). An interactive server has no
         # successor, so it stops its agents like a pipe-backed one, whose pipes die with it anyway.
-        from sova.scheduler.service import agents_outlive_server
+        from sova.utils.service_manager import agents_outlive_server
 
         if isinstance(agent.process, FileAgentProcess) and agents_outlive_server():
             log.info("finalize.cancelled_agent_left_running", run_id=agent.run_id, pid=agent.process.pid)
@@ -710,7 +650,7 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
     # leave the active set, and that reload must not be answered from caches this run made stale (#1534). Remembered,
     # so the producer seeing the same exit does not refetch the PR list a second time.
     _remember_finalized(run_id)
-    invalidate_work_item_caches(agent.project_dir, agent.pr_number)
+    hooks.work_items_changed(agent.project_dir, agent.pr_number)
 
     # Finalize the DB record BEFORE removing from pa.agents so the
     # liveness sweep (which skips managed run_ids) cannot race us and
@@ -769,7 +709,7 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
 
     # Finalize lifecycle phase (only for issue-based runs)
     if agent.issue:
-        from sova.dashboard.services.agent_approval import _finalize_lifecycle_phase
+        from sova.runs.approval import _finalize_lifecycle_phase
 
         await _finalize_lifecycle_phase(run_id, exit_code, agent.last_result_cost or 0.0, agent.project_dir)
 
@@ -841,11 +781,11 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
 
     # Schedule non-blocking telemetry push if hub is configured
     try:
-        from sova.dashboard.services.agent_resource import _background_tasks
+        from sova.runs.resource import _background_tasks
 
         tel_cfg = load_config(agent.project_dir)
         if tel_cfg.telemetry.hub_url and run_id:
-            from sova.dashboard.services.telemetry_push import push_telemetry
+            from sova.runs.telemetry_push import push_telemetry
 
             t = asyncio.create_task(push_telemetry(run_id, agent.project_dir, tel_cfg))
             _background_tasks.add(t)

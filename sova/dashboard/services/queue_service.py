@@ -356,7 +356,7 @@ async def _fetch_open_prs(project_dir: Path | None, open_prs: Awaitable[list[dic
     """Await the caller's open-PR listing, or fetch it; ``None`` when the fetch failed (open state unknown)."""
     if open_prs is not None:
         return await open_prs
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
     from sova.work.pr_state import list_open_prs_with_state
 
     try:

@@ -14,15 +14,15 @@ from structlog.testing import capture_logs
 
 from sova.config.models import ProjectConfig, SupervisorConfig
 from sova.core.ownership import Ownership, check_ownership, issue_owned_by_other, pr_owned_by_other
-from sova.dashboard.services.agent_validation import GH_LOGIN_MISMATCH, OWNED_BY_OTHER, check_write_ownership
 from sova.ipc.handoff import DashboardHandoff
+from sova.runs.validation import GH_LOGIN_MISMATCH, OWNED_BY_OTHER, check_write_ownership
 from sova.supervisor.gates.ownership import check_ownership_gate
 from sova.utils.gh import get_acting_gh_login as _real_get_acting_gh_login  # before conftest stubs it
 from sova.utils.shell import ShellResult
 from sova.work.state import PRFacts, WorkItemState, resolve_next_action
 
 _AUTHOR = "sova.core.ownership.get_pr_author"
-_CONFIG = "sova.dashboard.services.agent_validation.load_config"
+_CONFIG = "sova.runs.validation.load_config"
 
 
 def _config(*, respect_ownership: bool = True) -> ProjectConfig:
@@ -172,7 +172,7 @@ class TestGhLoginMismatch:
         assert "carol" in refusal["error"]
 
     async def test_start_command_with_no_issue_or_pr_is_refused_on_a_mismatch(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         create_run = AsyncMock()
         with (
@@ -236,14 +236,14 @@ def _pool(tmp_path: Path) -> MagicMock:
 
 @pytest.fixture
 def launch_github_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("sova.dashboard.services.agent_lifecycle.load_config", lambda _: _config())
+    monkeypatch.setattr("sova.runs.lifecycle.load_config", lambda _: _config())
     monkeypatch.setattr("sova.utils.gh.resolve_gh_env", AsyncMock(return_value={"GH_TOKEN": "test-token"}))
 
 
 class TestStartPathsRefuse:
     @pytest.mark.usefixtures("launch_github_credentials")
     async def test_start_agent_refuses_another_logins_pr_before_any_run(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         create_run = AsyncMock()
         with (
@@ -259,7 +259,7 @@ class TestStartPathsRefuse:
         create_run.assert_not_awaited()
 
     async def test_start_command_refuses_another_logins_pr_before_any_run(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         create_run = AsyncMock()
         with (
@@ -278,7 +278,7 @@ class TestStartPathsRefuse:
     async def test_start_command_on_an_authorless_pr_falls_back_to_the_assignees(self, tmp_path: Path) -> None:
         """The same fallback the board's _item_owner() applies, so a direct start refuses what the board hides."""
         from sova.adapters.base import Task
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         adapter = MagicMock()
         adapter.get_task = AsyncMock(return_value=Task(id="7", title="t", assignees=["bob"]))
@@ -307,10 +307,10 @@ class TestStartPathsRefuse:
 
 @pytest.mark.usefixtures("reset_db_rows")
 async def test_auto_handoff_records_the_ownership_refusal_on_the_finished_run(tmp_path: Path) -> None:
-    from sova.dashboard.services import agent_handoff
     from sova.db.models import TaskRun
     from sova.db.session import get_session
     from sova.ipc.handoff import HandoffAction, write_handoff_file
+    from sova.runs import handoff as agent_handoff
 
     async with await get_session() as session:
         async with session.begin():
@@ -461,7 +461,7 @@ class TestReviewFollowUps:
         with (
             patch(_CONFIG, return_value=_config()),
             patch(_AUTHOR, _slow),
-            patch("sova.dashboard.services.agent_validation._OWNERSHIP_CHECK_TIMEOUT_S", 0.01),
+            patch("sova.runs.validation._OWNERSHIP_CHECK_TIMEOUT_S", 0.01),
             patch("sova.utils.gh.get_acting_gh_login", AsyncMock(return_value="alice")),
             capture_logs() as logs,
         ):
@@ -487,8 +487,8 @@ class TestReviewFollowUps:
     async def test_roleless_start_routed_to_the_reviewer_checks_the_pr_author(self, tmp_path: Path) -> None:
         """An unassigned in-review issue still has a PR: dispatch() sends it to the reviewer, so its author decides."""
         from sova.adapters.base import Task, TaskState
-        from sova.dashboard.services import agent_lifecycle
         from sova.git.pr import PRInfo
+        from sova.runs import lifecycle as agent_lifecycle
 
         launch_task = Task(id="7", title="t", state=TaskState.IN_REVIEW, assignees=[])
         create_run = AsyncMock()
@@ -509,23 +509,24 @@ class TestReviewFollowUps:
         create_run.assert_not_awaited()
 
     async def test_handoff_execute_reports_an_ownership_refusal_as_a_conflict(self) -> None:
-        from sova.dashboard.services import handoff_service
+        from sova.runs import handoff_store
 
         refusal = {"error": "PR #12 is owned by bob (not alice)", "code": OWNED_BY_OTHER, "owner": "bob"}
-        outcome = handoff_service._failure_outcome(refusal)
-        assert outcome.outcome is handoff_service.ActionOutcome.REFUSED
+        outcome = handoff_store._failure_outcome(refusal)
+        assert outcome.outcome is handoff_store.ActionOutcome.REFUSED
         assert outcome.detail == refusal["error"]
-        mismatch = handoff_service._failure_outcome({"error": "gh is logged in as carol", "code": GH_LOGIN_MISMATCH})
-        assert mismatch.outcome is handoff_service.ActionOutcome.REFUSED
+        mismatch = handoff_store._failure_outcome({"error": "gh is logged in as carol", "code": GH_LOGIN_MISMATCH})
+        assert mismatch.outcome is handoff_store.ActionOutcome.REFUSED
 
 
 @pytest.mark.usefixtures("reset_db_rows", "launch_github_credentials")
 async def test_auto_handoff_follow_up_start_reaches_the_ownership_check(tmp_path: Path) -> None:
     """A follow-up with valid credentials still refuses to review another account's PR."""
-    from sova.dashboard.services import agent_handoff, agent_lifecycle
     from sova.db.models import TaskRun
     from sova.db.session import get_session
     from sova.ipc.handoff import HandoffAction, write_handoff_file
+    from sova.runs import handoff as agent_handoff
+    from sova.runs import lifecycle as agent_lifecycle
 
     async with await get_session() as session:
         async with session.begin():

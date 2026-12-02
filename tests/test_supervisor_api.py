@@ -567,7 +567,7 @@ class TestSupervisorRouter:
         try:
             with (
                 patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=None),
-                patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=None),
+                patch("sova.runs.pool.get_default_project_dir", return_value=None),
                 patch("sova.dashboard.routers.supervisor.load_config", return_value=mock_cfg) as mock_load,
             ):
                 async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

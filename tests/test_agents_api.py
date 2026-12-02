@@ -142,7 +142,7 @@ class TestAgentsInterruptedAPI:
             return -1
 
         monkeypatch.setattr(
-            "sova.dashboard.services.agent_recovery.dismiss_interrupted_runs",
+            "sova.runs.recovery.dismiss_interrupted_runs",
             _fail,
         )
         resp = await client.post("/api/agents/interrupted/dismiss", json={"run_ids": [1]})
@@ -279,7 +279,7 @@ class TestAgentsAPI:
         from unittest.mock import AsyncMock, patch
 
         with patch(
-            "sova.dashboard.services.control_service.start_agent",
+            "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
             return_value={"run_id": 1, "status": "started"},
         ):
@@ -305,7 +305,7 @@ class TestAgentsAPI:
         from unittest.mock import AsyncMock, patch
 
         with patch(
-            "sova.dashboard.services.control_service.start_agent",
+            "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
             return_value={"run_id": 1, "status": "started"},
         ):
@@ -432,8 +432,8 @@ class TestAgentsAPI:
         """
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services import agent_lifecycle
-        from sova.dashboard.services.agent_pool import AgentState, CompletedAgent, ProjectAgents
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.pool import AgentState, CompletedAgent, ProjectAgents
 
         mock_process = MagicMock()
         mock_process.pid = 88888
@@ -504,7 +504,7 @@ class TestAgentsAPI:
 
         with (
             patch("sova.config.context.get_project_dir", return_value=str(tmp_path)),
-            patch("sova.dashboard.services.agent_recovery.load_config", return_value=FakeConfig()),
+            patch("sova.runs.recovery.load_config", return_value=FakeConfig()),
             patch("sova.git.operations.find_pr_for_issue", new_callable=AsyncMock, return_value=FakePRInfo()),
             patch("sova.git.operations.get_pr_status", new_callable=AsyncMock, return_value=FakePRStatus()),
             patch("sova.git.operations.get_ci_checks", new_callable=AsyncMock, return_value=[]),
@@ -532,7 +532,7 @@ class TestAgentsAPI:
 
         with (
             patch("sova.config.context.get_project_dir", return_value=str(tmp_path)),
-            patch("sova.dashboard.services.agent_recovery.load_config", return_value=FakeConfig()),
+            patch("sova.runs.recovery.load_config", return_value=FakeConfig()),
             patch("sova.git.operations.find_pr_for_issue", new_callable=AsyncMock, return_value=None),
         ):
             resp = await client.get("/api/agents/issue/99/pr-status")
@@ -543,10 +543,13 @@ class TestAgentsAPI:
     async def test_run_command_endpoint(self, client: AsyncClient) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         with patch.object(
-            cs, "start_command", new_callable=AsyncMock, return_value={"status": "started", "run_id": 1, "pid": 123}
+            agent_lifecycle,
+            "start_command",
+            new_callable=AsyncMock,
+            return_value={"status": "started", "run_id": 1, "pid": 123},
         ):
             resp = await client.post("/api/agents/command", json={"command": "integrate-pr", "args": {"pr": 73}})
 

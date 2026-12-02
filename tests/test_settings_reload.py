@@ -257,7 +257,7 @@ class TestReloadDaemonConfigLifecycle:
             with (
                 patch("sova.dashboard.services.daemon_registry.load_config", return_value=cfg),
                 patch.object(sup_mod, "get_project_dir", return_value=None),
-                patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=None),
+                patch("sova.runs.pool.get_default_project_dir", return_value=None),
                 patch("sova.supervisor.daemon.SupervisorDaemon") as daemon_cls,
             ):
                 await sup_mod.reload_daemon_config(None)
@@ -284,7 +284,7 @@ class TestReloadDaemonConfigLifecycle:
             with (
                 patch("sova.dashboard.services.daemon_registry.load_config", return_value=cfg),
                 patch.object(sup_mod, "get_project_dir", return_value=None),
-                patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=None),
+                patch("sova.runs.pool.get_default_project_dir", return_value=None),
             ):
                 await sup_mod.reload_daemon_config(None)
 
@@ -309,7 +309,7 @@ class TestReloadDaemonConfigLifecycle:
             with (
                 patch("sova.dashboard.services.daemon_registry.load_config", return_value=cfg),
                 patch.object(sup_mod, "get_project_dir", return_value=None),
-                patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=tmp_path),
+                patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path),
             ):
                 await sup_mod.reload_daemon_config(None)
 
@@ -453,7 +453,7 @@ class TestApplyConfigUpdate:
 
         result: dict = {"status": "ok"}
         with (
-            patch("sova.dashboard.services.agent_pool.sync_max_concurrent") as sync,
+            patch("sova.runs.pool.sync_max_concurrent") as sync,
             patch.object(settings_service, "reload_all_configs", AsyncMock(return_value=None)) as reload,
             patch.object(settings_service, "key_requires_restart", return_value=True),
         ):
@@ -468,7 +468,7 @@ class TestApplyConfigUpdate:
 
         result: dict = {"status": "ok"}
         with (
-            patch("sova.dashboard.services.agent_pool.sync_max_concurrent") as sync,
+            patch("sova.runs.pool.sync_max_concurrent") as sync,
             patch.object(settings_service, "reload_all_configs", AsyncMock(return_value="boom")),
         ):
             await settings_service.apply_config_update(tmp_path, "llm.provider", result)

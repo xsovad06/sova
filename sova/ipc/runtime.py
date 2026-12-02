@@ -1034,7 +1034,7 @@ async def spawn_direct(
     This intentionally bypasses ``sova/utils/shell.py`` because it returns
     a live process handle for streaming output, which the shared runner's
     fire-and-wait model cannot support. Timeout and lifecycle management
-    are handled by ``_wait_and_finalize()`` in ``agent_lifecycle.py``.
+    are handled by ``_wait_and_finalize()`` in ``sova/runs/lifecycle.py``.
 
     ``extra_env`` re-admits variables the shared scrub strips by default
     (see ``_inject_agent_marker()``), e.g. ``_codex_extra_env()`` for the

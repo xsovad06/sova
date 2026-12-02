@@ -829,7 +829,7 @@ class TestResolveIssueWorktreeOSErrorHandling:
     """
 
     async def test_candidate_is_dir_oserror_falls_through(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         project = tmp_path / "project"
         project.mkdir()
@@ -847,14 +847,14 @@ class TestResolveIssueWorktreeOSErrorHandling:
         assert result == project
 
     async def test_ensure_worktree_usable_oserror_falls_through(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         project = tmp_path / "project"
         worktree = project / ".claude" / "worktrees" / "42"
         worktree.mkdir(parents=True)
 
         with patch(
-            "sova.dashboard.services.agent_context.ensure_worktree_usable",
+            "sova.runs.context.ensure_worktree_usable",
             new_callable=AsyncMock,
             side_effect=PermissionError("denied"),
         ):
@@ -867,7 +867,7 @@ class TestResolveIssueWorktreeOSErrorHandling:
         issue-id branch, it must not be probed a second time (duplicate git subprocess +
         possible repopulate attempt for a result already known).
         """
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         project = tmp_path / "project"
         worktree = project / ".claude" / "worktrees" / "42"
@@ -875,12 +875,12 @@ class TestResolveIssueWorktreeOSErrorHandling:
 
         with (
             patch(
-                "sova.dashboard.services.agent_context.ensure_worktree_usable",
+                "sova.runs.context.ensure_worktree_usable",
                 new_callable=AsyncMock,
                 return_value=None,
             ) as mock_usable,
             patch(
-                "sova.dashboard.services.agent_context.find_worktree_by_branch",
+                "sova.runs.context.find_worktree_by_branch",
                 new_callable=AsyncMock,
                 return_value=worktree,
             ),
@@ -897,7 +897,7 @@ class TestEnsureWorktreeUsableRealWorktree:
     Regression coverage for a bug where ensure_worktree_usable() mocked out at
     the unit-test level hid the caller's real fallthrough behavior: a real,
     still-checked-out worktree that ensure_worktree_usable() could not repair
-    used to make _resolve_issue_worktree() (sova/dashboard/services/agent_context.py)
+    used to make _resolve_issue_worktree() (sova/runs/context.py)
     fall through to creating a brand-new worktree under a different identity
     for a branch git already has checked out elsewhere, which git refuses.
     """
@@ -947,7 +947,7 @@ class TestEnsureWorktreeUsableRealWorktree:
         second worktree for the same already-checked-out branch under a
         different identity, which git would refuse.
         """
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         project = tmp_path / "project"
         project.mkdir()

@@ -19,9 +19,9 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
 from sova.dashboard.app import create_app
-from sova.dashboard.services import mcp_service
 from sova.db.models import TaskRun, TelemetryEvent
 from sova.db.session import get_session
+from sova.runs import mcp_token
 from tests.conftest import csrf_request_headers
 
 pytestmark = pytest.mark.usefixtures("_dispose_project_engines")
@@ -150,8 +150,8 @@ async def test_a2a_reads_and_cancels_in_the_project_of_the_url(client: AsyncClie
     assert alpha_run == beta_run  # same id in both databases: only the URL can tell them apart
 
     beta_tasks = await client.get("/p/beta/a2a/tasks")
-    token = mcp_service.generate_mcp_token(alpha_run, mcp_service.get_or_generate_secret(projects["alpha"]))
-    with patch("sova.dashboard.services.control_service.stop_agent", new_callable=AsyncMock):
+    token = mcp_token.generate_mcp_token(alpha_run, mcp_token.get_or_generate_secret(projects["alpha"]))
+    with patch("sova.runs.lifecycle.stop_agent", new_callable=AsyncMock):
         cancel = await client.post(
             f"/p/alpha/a2a/tasks/sova-run-{alpha_run}/cancel", headers={"Authorization": f"Bearer {token}"}
         )
@@ -172,9 +172,9 @@ async def test_a2a_cancel_refuses_another_projects_token_for_a_colliding_run_id(
     alpha_run = await _add_run(projects["alpha"])
     beta_run = await _add_run(projects["beta"])
     assert alpha_run == beta_run  # only the per-project secret tells alpha's token from beta's
-    alpha_token = mcp_service.generate_mcp_token(alpha_run, mcp_service.get_or_generate_secret(projects["alpha"]))
+    alpha_token = mcp_token.generate_mcp_token(alpha_run, mcp_token.get_or_generate_secret(projects["alpha"]))
 
-    with patch("sova.dashboard.services.control_service.stop_agent", new_callable=AsyncMock) as stop:
+    with patch("sova.runs.lifecycle.stop_agent", new_callable=AsyncMock) as stop:
         cancel = await client.post(
             f"/p/beta/a2a/tasks/sova-run-{beta_run}/cancel", headers={"Authorization": f"Bearer {alpha_token}"}
         )
@@ -278,7 +278,7 @@ async def test_old_mark_failed_path_redirects_with_the_post_intact(
     run_id = await _add_run(projects["alpha"])
 
     moved = await client.post(f"/p/alpha/api/runs/{run_id}/mark-failed", follow_redirects=False)
-    with patch("sova.dashboard.services.control_service.stop_agent", new_callable=AsyncMock):
+    with patch("sova.runs.lifecycle.stop_agent", new_callable=AsyncMock):
         followed = await client.post(
             f"/p/alpha/api/runs/{run_id}/mark-failed", json={"reason": "abandoned by script"}, follow_redirects=True
         )

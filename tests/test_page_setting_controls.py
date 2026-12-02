@@ -225,7 +225,7 @@ class TestPageKeysSave:
             "sova.dashboard.routers.settings.settings_service",
             MagicMock(update_config=AsyncMock(side_effect=update_config)),
         )
-        monkeypatch.setattr("sova.dashboard.services.agent_pool.sync_max_concurrent", lambda *a, **kw: None)
+        monkeypatch.setattr("sova.runs.pool.sync_max_concurrent", lambda *a, **kw: None)
         return calls
 
     @pytest.mark.parametrize(

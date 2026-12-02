@@ -47,9 +47,9 @@ def jira_credential_error(config: ProjectConfig) -> str | None:
 
 _CLAUDE_DIR = ".claude"
 
-# Repo root of this SOVA checkout (sova/dashboard/services/ -> three levels up).
+# Repo root of this SOVA checkout (sova/runs/ -> two levels up).
 # Only meaningful for an editable install; a wheel install has no `.claude/` there.
-_SOVA_ROOT = Path(__file__).resolve().parents[3]
+_SOVA_ROOT = Path(__file__).resolve().parents[2]
 
 # The only command arguments start_command() accepts. Each becomes a ``key=value`` token in the
 # agent's prompt (``_resolve_command_prompt()``), so neither key nor value may be free text. Every
@@ -503,7 +503,7 @@ async def _is_issue(number: str, project_dir: Path) -> bool:
 
 def _resolve_mcp_env(run_id: int, project_dir: Path) -> dict[str, str]:
     """Generate MCP token and URL for the agent subprocess."""
-    from sova.dashboard.services.mcp_service import generate_mcp_token, get_or_generate_secret
+    from sova.runs.mcp_token import generate_mcp_token, get_or_generate_secret
 
     try:
         cfg = load_config(project_dir)

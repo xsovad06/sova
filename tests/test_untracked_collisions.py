@@ -212,7 +212,7 @@ class TestDashboardBranchFreeing:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         work = repo.dir
         repo.write("base.txt", "base\n")
@@ -233,7 +233,7 @@ class TestDashboardBranchFreeing:
 
         create = AsyncMock(return_value=SimpleNamespace(path=work / "wt"))
         with (
-            patch("sova.dashboard.services.agent_context.find_worktree_by_branch", AsyncMock(return_value=work)),
+            patch("sova.runs.context.find_worktree_by_branch", AsyncMock(return_value=work)),
             patch("sova.git.worktree.create_worktree", create),
         ):
             result = await _resolve_issue_worktree("", work, branch_name="feat/work", pr_number=99)
@@ -501,7 +501,7 @@ class TestIgnoredRuntimePaths:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_context import _resolve_issue_worktree
+        from sova.runs.context import _resolve_issue_worktree
 
         work = repo.dir
         repo.write("base.txt", "base\n")
@@ -514,7 +514,7 @@ class TestIgnoredRuntimePaths:
 
         create = AsyncMock(return_value=SimpleNamespace(path=work / "wt"))
         with (
-            patch("sova.dashboard.services.agent_context.find_worktree_by_branch", AsyncMock(return_value=work)),
+            patch("sova.runs.context.find_worktree_by_branch", AsyncMock(return_value=work)),
             patch("sova.git.worktree.create_worktree", create),
         ):
             result = await _resolve_issue_worktree("", work, branch_name="feat/work", pr_number=99)
