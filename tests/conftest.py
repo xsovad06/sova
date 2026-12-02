@@ -1758,7 +1758,7 @@ def page_source(page: str) -> str:
     """
     parts = [(DASHBOARD_DIR / "templates" / f"{page}.html").read_text(encoding="utf-8")]
     parts += [
-        p.read_text(encoding="utf-8") for p in sorted((DASHBOARD_DIR / "static" / "js" / "pages" / page).glob("*.js"))
+        p.read_text(encoding="utf-8") for p in sorted((DASHBOARD_DIR / "static" / "js" / "pages" / page).rglob("*.js"))
     ]
     return "\n".join(parts)
 

@@ -1,7 +1,7 @@
 // The filter bar: the search box (kept in the URL as ?q=) and the state, milestone and label dropdowns.
 // The active filters are private here; changing one clears the selection and redraws the list.
 
-import { registerActions } from '../agents/actions.js';
+import { registerActions } from '../../components/actions.js';
 import { clearSelection, getQueueData, renderFilteredQueue, stateGroupOrder, updateSelectionUI } from './queue.js';
 
 var activeFilters = { search: '', states: [], milestones: [], labels: [] };
@@ -10,7 +10,8 @@ function initFiltersFromUrl() {
   var params = new URLSearchParams(window.location.search);
   var q = params.get('q');
   if (q) {
-    activeFilters.search = q;
+    // The same normalization applyFilters() gives typed text, so ?q=Fix matches what typing Fix matches.
+    activeFilters.search = q.trim().toLowerCase();
     var input = document.getElementById('filter-search');
     if (input) input.value = q;
   }
@@ -46,7 +47,7 @@ function applyFilters() {
 export function getFilteredItems() {
   if (!hasActiveFilters()) return getQueueData();
 
-  var search = activeFilters.search;
+  var search = activeFilters.search.toLowerCase();
   return getQueueData().filter(function(item) {
     if (search) {
       var haystack = (item.title + ' ' + item.issue + ' ' + (item.jira_key || '')).toLowerCase();

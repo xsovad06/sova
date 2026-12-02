@@ -4,8 +4,20 @@
    sendBrowserNotification */
 
 var _browserNotifPermission = 'default';
+// The banner's buttons are bound once, however often initBrowserNotifications() runs, so one click never asks twice.
+var _notifBannerBound = false;
 
 function initBrowserNotifications() {
+  // The banner's buttons are bound here rather than by an inline onclick (tests/test_template_inline_script.py).
+  // Each is null-guarded: home.html and setup.html load the core scripts without base.html's banner.
+  if (!_notifBannerBound) {
+    _notifBannerBound = true;
+    var dismiss = document.getElementById('notif-permission-dismiss');
+    if (dismiss) dismiss.addEventListener('click', dismissPermissionBanner);
+    // Enable has nothing to ask for without the Notification API (the banner then stays hidden too).
+    var enable = 'Notification' in window ? document.getElementById('notif-permission-enable') : null;
+    if (enable) enable.addEventListener('click', requestNotificationPermission);
+  }
   if (!('Notification' in window)) return;
   _browserNotifPermission = Notification.permission;
 

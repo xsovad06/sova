@@ -1,7 +1,7 @@
 // The graph's pure helpers: a node's mode, its drawer badges and queue button, the change key and the priority colors.
 // No DOM and no page state; the renderer (graph.js) and the drawer (drawer.js) both read them.
 
-import { actionAttrs } from '../agents/actions.js';
+import { actionAttrs } from '../../components/actions.js';
 
 export function isDoneState(state) {
   const normalized = (state || '').toLowerCase();
@@ -91,8 +91,10 @@ const PRIORITY_CONFIG = {
   undefined: { colorKey: 'grayDim' }
 };
 
+// 'undefined' is the tracker's own level (Priority.UNDEFINED, the priority:undefined label). A node with no priority
+// (a missing field, null or '') reads as that level too, so every unprioritized node gets the same stripe.
 export function priorityColor(priority) {
-  const cfg = PRIORITY_CONFIG[priority];
+  const cfg = PRIORITY_CONFIG[priority || 'undefined'];
   if (!cfg) return null;
   return cfg.hex || sovaColor(cfg.colorKey);
 }

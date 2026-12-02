@@ -11,7 +11,7 @@
 // Writes always name their item: /handoff/execute and /handoff/clear carry the issue (a missing one would clear
 // every handoff) and /supervisor/plan/approve carries issue_numbers (an empty list approves the whole plan).
 
-import { registerActions } from '../agents/actions.js';
+import { registerActions } from '../../components/actions.js';
 import { postJson, setSectionError, setSectionHtml } from './api.js';
 import { loadRunning } from './running.js';
 import { onTitles, titleOf } from './summary.js';

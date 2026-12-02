@@ -1,13 +1,12 @@
 // The pending actions plan: the supervisor's proposed runs, each approved or skipped here, or all approved at once.
 
-import { registerActions } from '../agents/actions.js';
-import { apiBase } from './context.js';
+import { registerActions } from '../../components/actions.js';
 import { loadDecisions } from './decisions.js';
 
 // Pending Actions plan
 export async function loadPlan() {
   try {
-    const res = await fetch(`${apiBase}/supervisor/plan`);
+    const res = await fetch(apiUrl(`/supervisor/plan`));
     if (!res.ok) { _hidePlan(); return; }
     const data = await res.json();
     const items = data.pending || [];
@@ -31,15 +30,15 @@ export async function loadPlan() {
     itemsEl.innerHTML = items.map(item => `
       <div class="flex items-center justify-between gap-3 text-xs py-1.5 px-2 rounded bg-surface/60 border border-gray-700/40 max-md:flex-wrap max-md:gap-2 max-md:text-sm">
         <div class="flex items-center gap-2 min-w-0 max-md:flex-wrap max-md:gap-x-2 max-md:gap-y-1">
-          <span class="font-mono text-accent shrink-0">#${item.issue_number}</span>
+          <span class="font-mono text-accent shrink-0">#${esc(String(item.issue_number))}</span>
           <span class="text-gray-400 capitalize shrink-0">${esc((item.action || '').replace(/_/g, ' '))}</span>
           ${item.role ? `<span class="text-gray-600 shrink-0">(${esc(item.role)})</span>` : ''}
           <span class="text-gray-600 truncate max-md:basis-full max-md:whitespace-normal">${esc(item.reason || '')}</span>
         </div>
         <div class="flex items-center gap-1.5 shrink-0 max-md:ml-auto">
-          <button type="button" data-approve-issue="${item.issue_number}"
+          <button type="button" data-approve-issue="${esc(String(item.issue_number))}"
                   class="plan-approve-btn sova-btn sova-btn-success sova-btn-xs">Run</button>
-          <button type="button" data-skip-issue="${item.issue_number}"
+          <button type="button" data-skip-issue="${esc(String(item.issue_number))}"
                   data-tooltip="Removes this item until the next supervisor poll cycle. To defer permanently, change the issue state or adjust supervisor gates."
                   data-tooltip-wide data-tooltip-pos="left"
                   class="plan-skip-btn sova-btn sova-btn-secondary sova-btn-xs">Skip</button>
@@ -53,7 +52,7 @@ export async function loadPlan() {
       deferredEl.classList.remove('hidden');
       deferredItemsEl.innerHTML = deferredItems.map(item => `
         <div class="flex items-center gap-2 text-xs py-1 px-2 text-gray-500">
-          <span class="font-mono shrink-0">#${item.issue}</span>
+          <span class="font-mono shrink-0">#${esc(String(item.issue))}</span>
           <span class="capitalize shrink-0">${esc((item.action || '').replace(/_/g, ' '))}</span>
           <span class="truncate">${esc(item.reason || '')}</span>
         </div>
@@ -85,7 +84,7 @@ async function approvePlan() {
   const btn = document.getElementById('approve-all-btn');
   if (btn) { btn.disabled = true; btn.textContent = 'Approving...'; }
   try {
-    const res = await fetch(`${apiBase}/supervisor/plan/approve`, {
+    const res = await fetch(apiUrl(`/supervisor/plan/approve`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({}),
@@ -101,6 +100,7 @@ async function approvePlan() {
     }
   } catch (e) {
     console.error('approvePlan failed:', e);
+    showToast(`Approval failed: ${e.message}`, 'error');
     if (btn) { btn.disabled = false; btn.textContent = 'Approve All'; }
     return;
   }
@@ -117,7 +117,7 @@ export function init() {
       approveBtn.disabled = true;
       approveBtn.textContent = '...';
       try {
-        const res = await fetch(`${apiBase}/supervisor/plan/approve`, {
+        const res = await fetch(apiUrl(`/supervisor/plan/approve`), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ issue_numbers: [issue] }),
@@ -127,7 +127,10 @@ export function init() {
           console.error('approveItem failed:', failure.message);
           showToast(failure.partial ? `Partial failure: ${failure.message}` : `Approval failed: ${failure.message}`, 'error');
         }
-      } catch (e) { console.error('approveItem failed:', e); }
+      } catch (e) {
+        console.error('approveItem failed:', e);
+        showToast(`Approval failed: ${e.message}`, 'error');
+      }
       // The plan item is consumed whatever the outcome, so the plan and decisions are reloaded either way.
       await Promise.all([loadPlan(), loadDecisions()]);
       return;
@@ -137,13 +140,16 @@ export function init() {
       const issue = parseInt(skipBtn.dataset.skipIssue, 10);
       skipBtn.disabled = true;
       try {
-        const res = await fetch(`${apiBase}/supervisor/plan/skip/${issue}`, { method: 'POST' });
+        const res = await fetch(apiUrl(`/supervisor/plan/skip/${issue}`), { method: 'POST' });
         if (!res.ok) {
           const detail = await res.text().catch(() => res.statusText);
           console.error('skipItem failed:', detail);
           showToast(`Skip failed: ${detail}`, 'error');
         }
-      } catch (e) { console.error('skipItem failed:', e); }
+      } catch (e) {
+        console.error('skipItem failed:', e);
+        showToast(`Skip failed: ${e.message}`, 'error');
+      }
       await loadPlan();
     }
   });

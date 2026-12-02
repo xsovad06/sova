@@ -1,7 +1,7 @@
 /* Priority icons and names, from window.SOVA_PRIORITIES.
 
    Exports: priorityIconUrl, priorityDisplayName
-   Read by other code: _priorityRankMap (supervisor.html) */
+   Read by other code: _priorityRankMap (pages/supervisor/graph.js) */
 
 // Sourced from window.SOVA_PRIORITIES (rendered server-side from the single
 // Priority registry in sova/adapters/priority.py), not a hand-kept copy.

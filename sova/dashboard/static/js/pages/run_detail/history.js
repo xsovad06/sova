@@ -1,6 +1,6 @@
 // The run history row: every run for the same issue, oldest first, each one a link to its own page.
 
-import { actionAttrs } from '../agents/actions.js';
+import { actionAttrs } from '../../components/actions.js';
 
 export async function loadRunChain(issueNumber, currentRunId) {
   try {
@@ -17,7 +17,7 @@ export async function loadRunChain(issueNumber, currentRunId) {
           var link = isCurrent ? '' : actionAttrs('navigate', [prefix + '/work/' + r.id]);
           var dot = '<span class="w-1.5 h-1.5 rounded-full inline-block ' + statusDot(r.status) + ' mr-1"></span>';
           return (i > 0 ? '<span class="text-gray-600">&#8594;</span>' : '') +
-            '<span class="' + cls + '"' + link + '>' + dot + '#' + r.id + ' ' + r.status + '</span>';
+            '<span class="' + cls + '"' + link + '>' + dot + '#' + escapeHtml(String(r.id)) + ' ' + escapeHtml(r.status) + '</span>';
         }).join('');
       document.getElementById('run-chain').classList.remove('hidden');
     }

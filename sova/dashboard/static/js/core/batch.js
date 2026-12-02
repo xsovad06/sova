@@ -1,7 +1,10 @@
 /* The global batch progress bar.
 
    Exports: initGlobalBatch, startGlobalBatch, cancelGlobalBatch, globalBatchRunning, onGlobalBatchCleared
-   Read by other code: _globalBatchId, _globalBatchPollInterval, _pollGlobalBatch, _GLOBAL_BATCH_POLL_MS (sidebar.js) */
+   Read by other code: _globalBatchId, _globalBatchPollInterval, _pollGlobalBatch, _GLOBAL_BATCH_POLL_MS (sidebar.js)
+   Called by page modules: onGlobalBatchCleared (pages/queue/index.js), globalBatchRunning (pages/queue/queue.js,
+   pages/work/header.js). A page subscribes through onGlobalBatchCleared(): no global _onGlobalBatchCleared hook is
+   called any more (tests/test_template_inline_script.py checks none is defined). */
 
 var _globalBatchId = null;
 var _globalBatchPollInterval = null;
@@ -31,6 +34,10 @@ function _batchStorageKey() {
 }
 
 function initGlobalBatch() {
+  // The only binding: base.html's button has no inline onclick (tests/test_template_inline_script.py), so one click
+  // sends one cancel. Null-guarded: home.html and setup.html load this script without base.html's bar.
+  var cancelBtn = document.getElementById('global-batch-cancel-btn');
+  if (cancelBtn) cancelBtn.addEventListener('click', function() { cancelGlobalBatch(); });
   var stored = sessionStorage.getItem(_batchStorageKey());
   if (stored) {
     _resumeGlobalBatchPolling(stored);
@@ -168,6 +175,14 @@ function _clearGlobalBatch() {
     progressBar.classList.add('bg-accent');
   }
 
-  _globalBatchClearedHandlers.forEach(function(fn) { fn(); });
+  // Announce first, and run each page handler on its own, so one that throws cannot leave the batch-starting
+  // controls disabled.
   _announceGlobalBatch();
+  _globalBatchClearedHandlers.forEach(function(fn) {
+    try {
+      fn();
+    } catch (e) {
+      console.error('batch cleared handler failed', e);
+    }
+  });
 }

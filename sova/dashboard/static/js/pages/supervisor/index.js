@@ -1,6 +1,6 @@
 // The Supervisor page's entry: starts each panel's module, then the shared socket and the 30 s refresh.
 
-import { init as initActions } from '../agents/actions.js';
+import { init as initActions } from '../../components/actions.js';
 import { loadDecisions, init as initDecisions } from './decisions.js';
 import { init as initDrawer } from './drawer.js';
 import { loadGraph, refitGraph, init as initGraph } from './graph.js';

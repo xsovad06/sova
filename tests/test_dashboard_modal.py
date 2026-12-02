@@ -328,7 +328,7 @@ const focusedText = () => doc.activeElement.textContent.trim();
     fs.readFileSync(path.join(statics, 'js', 'components', 'side-panel.js'), 'utf8'), {});
   const selection = loadModule(work('selection.js'), {});
   const drawer = loadModule(work('drawer.js'), Object.assign({ getBoard: () => null }, sidePanelMod, selection), {
-    stubbed: ['./board.js', '../agents/actions.js', './priority-picker.js'],
+    stubbed: ['./board.js', '../../components/actions.js', './priority-picker.js'],
     expose: ['_panel'],
   });
   selection.init();

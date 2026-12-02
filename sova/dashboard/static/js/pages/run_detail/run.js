@@ -1,7 +1,7 @@
 // The run's header, actions and live state: the one full render, the in-place patch, and the status channel,
 // refresh backoff and waiting-run check that decide when to do which. All of that state is private here.
 
-import { registerActions } from '../agents/actions.js';
+import { registerActions } from '../../components/actions.js';
 import { _RUN_ID, _isLive, safeStepId } from './context.js';
 import { loadRunChain } from './history.js';
 import { loadResources } from './resources.js';
@@ -13,6 +13,12 @@ var _WAITING = ['paused', 'awaiting_approval'];
 var _WAITING_POLL_MS = 10000;
 
 var _RESTARTABLE = ['failed', 'interrupted', 'paused', 'stopped'];
+// The run the Resume button resumes, set while the run is restartable (controls.js reads it through restartableRun()).
+var _restartableRun = null;
+
+export function restartableRun() {
+  return _restartableRun;
+}
 var _runStatusChannel = null;
 // The status the last full render or the last push carried, so a push only costs a refetch when it moved.
 var _pushedStatus = null;
@@ -175,11 +181,8 @@ function _applyActionButtons(run) {
   var restartable = _RESTARTABLE.indexOf(run.status) !== -1;
   var resumeBtn = document.getElementById('btn-resume');
   resumeBtn.classList.toggle('hidden', !restartable);
-  if (restartable) {
-    resumeBtn.dataset.issue = run.issue_number;
-    resumeBtn.dataset.role = run.role;
-    resumeBtn.dataset.runId = run.id;
-  }
+  // Kept as values, not dataset strings: a dataset turns a null issue or role into the text "null".
+  _restartableRun = restartable ? { issue: run.issue_number, role: run.role, id: run.id } : null;
   // mark_run_failed() refuses every terminal status (restartable ones included), so only a live run offers it.
   document.getElementById('btn-mark-failed').classList.toggle('hidden', !_isLive(run.status));
 }
@@ -382,6 +385,7 @@ async function markFailed() {
 }
 
 export function init() {
+  if (_RUN_ID === null) throw new Error('#page-data has no integer runId');
   registerActions({ 'run-mark-failed': markFailed });
 
   // The output stream closes and reconciles itself on tab visibility (sovaOutputStream()).

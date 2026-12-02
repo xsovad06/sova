@@ -95,12 +95,17 @@ def _render_questions_source() -> str:
 
 
 def _page_value(html: str, name: str) -> object:
-    """A server value written into a page: a key of its page-data block, or a `var` a page not moved yet declares."""
+    """A server value written into a page: a key of its page-data block, or a `var` a page not moved yet declares.
+
+    The `var` branch is for lifecycle.html, still in test_template_inline_script.py's `_NOT_YET_MOVED`; drop it once
+    that page reads its value from page-data.
+    """
     block = re.search(r'<script type="application/json" id="page-data">(.*?)</script>', html, re.DOTALL)
     data = json.loads(block.group(1)) if block else {}
     if name in data:
         return data[name]
-    line = next(line for line in html.splitlines() if f"var {name} = " in line)
+    line = next((line for line in html.splitlines() if f"var {name} = " in line), None)
+    assert line is not None, f"{name} not found in page-data or a var declaration"
     return json.loads(line.split(" = ", 1)[1].strip().removesuffix(";"))
 
 

@@ -1,8 +1,8 @@
 // The action drawer under the graph: one issue's state, badges and the actions it offers (start an agent, copy a
 // command, call an API action, add it to the queue).
 
-import { registerActions } from '../agents/actions.js';
-import { apiBase, githubRepo, prefix } from './context.js';
+import { registerActions } from '../../components/actions.js';
+import { githubRepo, prefix } from './context.js';
 import { loadGraph } from './graph.js';
 import { drawerModeBadges, drawerQueueHtml } from './graph-model.js';
 
@@ -43,8 +43,6 @@ export function showDrawer(node) {
   }
 
   // Agent/handoff/last-run status badges (priority: agent > handoff > last-run)
-  const existingBadges = document.getElementById('drawer-status-badges');
-  if (existingBadges) existingBadges.remove();
   let statusBadges = drawerModeBadges(node);
   if (node.agent_running) {
     const agentLink = node.agent_run_id != null ? `<a href="${esc(`${prefix}/work/${encodeURIComponent(node.agent_run_id)}`)}" class="hover:underline">` : '';
@@ -141,7 +139,7 @@ async function spawnAgent(issue, role, overrideSuitability = false) {
   try {
     const body = { issue: String(issue), role };
     if (overrideSuitability) body.override_suitability = true;
-    const r = await fetch(`${apiBase}/agents/start`, {
+    const r = await fetch(apiUrl(`/agents/start`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -176,7 +174,7 @@ async function copyCommand(command) {
 
 async function addToQueueFromDrawer(issueNum) {
   try {
-    const res = await fetch(`${apiBase}/supervisor/queue`, {
+    const res = await fetch(apiUrl(`/supervisor/queue`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ issue_number: issueNum }),
@@ -216,7 +214,7 @@ export function init() {
       const originalLabel = apiBtn.dataset.label || apiBtn.textContent.trim();
       apiBtn.disabled = true;
       apiBtn.textContent = '...';
-      fetch(apiBase + apiBtn.dataset.url, { method: 'POST' })
+      fetch(apiUrl(apiBtn.dataset.url), { method: 'POST' })
         .then(r => {
           if (!r.ok) return r.json().then(d => { throw new Error(d.detail || `HTTP ${r.status}`); });
         })

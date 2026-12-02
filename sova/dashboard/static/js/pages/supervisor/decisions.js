@@ -1,6 +1,5 @@
 // The decisions panel: the supervisor's logged decisions and activity, filtered by component and event type.
 
-import { apiBase } from './context.js';
 
 // Decisions / Activity Stream
 export async function loadDecisions() {
@@ -11,7 +10,8 @@ export async function loadDecisions() {
   if (eventType) params.set('event_type', eventType);
 
   try {
-    const res = await fetch(`${apiBase}/supervisor/decisions?${params}`);
+    const res = await fetch(apiUrl(`/supervisor/decisions?${params}`));
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     const list = document.getElementById('decisions-list');
 

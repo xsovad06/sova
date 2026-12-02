@@ -1,6 +1,5 @@
 // The graph's Next up row: the Work page's own Up next list, each chip centring its issue on the graph.
 
-import { apiBase } from './context.js';
 import { scrollToGraphNode } from './graph.js';
 
 // The Work page's own Up next (`up_next` of GET /work/board), shown as returned: hidden and queued issues are
@@ -18,7 +17,7 @@ export async function loadNextUp() {
   const seq = ++nextUpSeq;
   const message = (text) => { host.replaceChildren(Object.assign(document.createElement('span'), { className: 'text-gray-600', textContent: text })); };
   try {
-    const data = await fetchAPI(`${apiBase}/work/board`);
+    const data = await fetchAPI(apiUrl(`/work/board`));
     // A slower, older request must not overwrite the result of a newer one.
     if (seq !== nextUpSeq) return;
     const tasks = data.up_next || [];

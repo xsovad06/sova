@@ -1,10 +1,10 @@
 // A card's Start button and the bulk bar's Triage, Harden and Run actions.
 
-import { registerActions } from '../agents/actions.js';
+import { registerActions } from '../../components/actions.js';
 import { getQueueData, getSelectedItems, updateSelectionUI, validStates } from './queue.js';
 
-async function startFromQueue(issue, role, e) {
-  var btn = e.target;
+// btn is the [data-action] button the dispatcher matched, not e.target, which may be a label or icon inside it.
+async function startFromQueue(issue, role, btn) {
   var originalLabel = btn.textContent;
   btn.disabled = true;
   btn.textContent = 'Starting...';
@@ -80,18 +80,18 @@ async function executeBulkAction(action) {
   }
 
   try {
-    var resp = await fetch(apiUrl('/queue/batch'), {
+    var batchResp = await fetch(apiUrl('/queue/batch'), {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ issues: issues, action: action, options: {} }),
     });
-    if (!resp.ok) {
-      showToast(await getErrorDetail(resp, 'Failed to start batch'), 'error');
+    if (!batchResp.ok) {
+      showToast(await getErrorDetail(batchResp, 'Failed to start batch'), 'error');
       return;
     }
-    var data = await resp.json();
+    var batchData = await batchResp.json();
 
-    startGlobalBatch(data.batch_id, action, issues.length);
+    startGlobalBatch(batchData.batch_id, action, issues.length);
     updateSelectionUI();
   } catch (e) {
     showToast('Failed to start batch: ' + e.message, 'error');
@@ -100,7 +100,7 @@ async function executeBulkAction(action) {
 
 export function init() {
   registerActions({
-    'queue-start': function(el, e, issue, role) { startFromQueue(issue, role, e); },
+    'queue-start': function(el, e, issue, role) { startFromQueue(issue, role, el); },
     'queue-bulk': function(el, e, action) { executeBulkAction(action); },
   });
 }

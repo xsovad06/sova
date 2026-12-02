@@ -21,7 +21,7 @@ function readPageData() {
 
 /* Runs a page's module inits in order, each on its own: one that throws (an id renamed in the template, a restricted
    browser context) is logged and does not stop the rest. inits is a list of [name, init] pairs; the shared click
-   dispatcher (pages/agents/actions.js) goes first, since the others register their handlers into it. */
+   dispatcher (components/actions.js) goes first, since the others register their handlers into it. */
 function initPageModules(page, inits) {
   inits.forEach(function(entry) {
     try {

@@ -10,6 +10,7 @@ error into a green build.
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -46,8 +47,12 @@ def _js_function(source: str, header: str) -> str:
     return source[start : source.index("\n" + " " * indent + "}\n", start) + 2 + indent]
 
 
-_CORE_HELPER_CALL = re.compile(r"\b(?:escapeHtml|timeAgo|esc|statusBadge|setText|renderSectionError)\(")
+# The markdown renderers moved from _head.html into core/markdown.js, so they load with the rest of the core.
+_CORE_HELPER_CALL = re.compile(
+    r"\b(?:escapeHtml|timeAgo|esc|statusBadge|setText|renderSectionError|renderMarkdown|renderMarkdownInline)\("
+)
 _PAGES_JS = _STATIC / "js" / "pages"
+_DISPATCHER_JS = _STATIC / "js" / "components" / "actions.js"
 _WORK_TEMPLATE = _TEMPLATES / "work.html"
 # The Work page's modules after actions.js, in the template's init order: (label in its init list, path under
 # static/js/pages/). work/priority-picker.js is a helper with no init, like agents/render-utils.js.
@@ -70,14 +75,23 @@ _PAGE_MODULES = [path for _label, path in _PAGE_MODULE_ENTRIES]
 
 
 def _module_source(name: str) -> str:
-    """A page module's source: `name` is a path under static/js/pages/, or a bare agents/ module name."""
+    """A page module's source: `name` is a path under static/js/pages/, or a bare agents/ module name.
+
+    "actions" reads the shared dispatcher (components/actions.js), which agents/actions.js only re-exports.
+    """
+    if name in ("actions", "agents/actions"):
+        return _DISPATCHER_JS.read_text(encoding="utf-8")
     rel = name if "/" in name else f"agents/{name}"
     return (_PAGES_JS / f"{rel}.js").read_text(encoding="utf-8")
 
 
 def _all_page_sources() -> dict[str, str]:
-    """Every page module, keyed by its agents/ stem or by `work/<stem>` for the Work board's modules."""
+    """Every Work page module, keyed by its agents/ stem or by `work/<stem>` for the Work board's modules.
+
+    "actions" is the shared dispatcher itself (components/actions.js), not agents/actions.js, which only re-exports it.
+    """
     sources = {p.stem: p.read_text(encoding="utf-8") for p in sorted(AGENTS_PAGE_JS_DIR.glob("*.js"))}
+    sources["actions"] = _DISPATCHER_JS.read_text(encoding="utf-8")
     sources.update({f"work/{p.stem}": p.read_text(encoding="utf-8") for p in sorted(WORK_PAGE_JS_DIR.glob("*.js"))})
     return sources
 
@@ -2164,7 +2178,7 @@ class TestDelegatedActions:
         owned |= {"stop", "navigate"}
         assert emitted <= owned | {"rerun"}, sorted(emitted - owned)
         assert "'rerun':" in _module_source("launch-modal")
-        actions = _module_source("actions")
+        actions = _DISPATCHER_JS.read_text(encoding="utf-8")
         assert "'stop': function(el, e) { e.stopPropagation(); }" in actions
 
     def test_no_handler_is_registered_twice(self) -> None:
@@ -2180,22 +2194,59 @@ class TestDelegatedActions:
 
     def test_handler_table_has_no_inherited_names(self) -> None:
         """A data-action of `constructor` or `toString` must not resolve to an Object.prototype member."""
-        assert "var _handlers = Object.create(null);" in _module_source("actions")
+        assert "var _handlers = Object.create(null);" in _DISPATCHER_JS.read_text(encoding="utf-8")
 
     def test_dispatcher_resolves_the_closest_action_on_body(self) -> None:
-        source = (AGENTS_PAGE_JS_DIR / "actions.js").read_text(encoding="utf-8")
+        source = _DISPATCHER_JS.read_text(encoding="utf-8")
         assert "e.target.closest('[data-action]')" in source
         assert "document.body.addEventListener('click', _dispatch)" in source
 
     def test_arguments_travel_as_escaped_json(self) -> None:
-        source = (AGENTS_PAGE_JS_DIR / "actions.js").read_text(encoding="utf-8")
+        source = _DISPATCHER_JS.read_text(encoding="utf-8")
         assert "escapeHtml(JSON.stringify(args))" in source
         assert "JSON.parse(raw)" in source
 
     def test_malformed_arguments_are_reported_not_thrown(self) -> None:
-        source = (AGENTS_PAGE_JS_DIR / "actions.js").read_text(encoding="utf-8")
+        source = _DISPATCHER_JS.read_text(encoding="utf-8")
         assert "console.error('Malformed data-args for data-action'" in source
         assert source.index("try {") < source.index("JSON.parse(raw)") < source.index("} catch (err) {")
+
+    def test_init_adds_the_body_listener_once(self) -> None:
+        """A page that starts two module groups must not dispatch every click twice."""
+        source = _DISPATCHER_JS.read_text(encoding="utf-8")
+        init = source[source.index("export function init() {") :]
+        assert init.index("if (_started) return;") < init.index("document.body.addEventListener('click', _dispatch)")
+
+    def test_a_name_registered_again_with_another_handler_is_reported(self) -> None:
+        source = _DISPATCHER_JS.read_text(encoding="utf-8")
+        assert "_handlers[name] && _handlers[name] !== map[name]" in source
+        assert "console.warn('data-action registered twice" in source
+
+    @pytest.mark.parametrize(
+        ("url", "allowed"),
+        [
+            ("/p/sova/work/12", "http://dash.test/p/sova/work/12"),
+            ("https://github.com/o/r/pull/3", "https://github.com/o/r/pull/3"),
+            ("javascript:alert(1)", None),
+            (" JavaScript:alert(1)", None),
+            ("data:text/html,x", None),
+            ("", None),
+        ],
+    )
+    def test_navigate_follows_only_http_urls(self, url: str, allowed: str | None) -> None:
+        _require_node("node is required to run the dispatcher's URL check")
+        source = _DISPATCHER_JS.read_text(encoding="utf-8")
+        start = source.index("export function safeNavigationUrl(")
+        fn = _strip_exports(source[start : source.index("\n}\n", start) + 3])
+        script = (
+            "globalThis.window = { location: { href: 'http://dash.test/p/sova/queue' } };\n"
+            + fn
+            + "console.log(JSON.stringify(safeNavigationUrl(process.argv[1])));"
+        )
+        proc = subprocess.run(["node", "-e", script, url], capture_output=True, text=True, timeout=30, check=False)
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout) == allowed
+        assert "var target = safeNavigationUrl(url);" in source
 
 
 class TestPollingUsesVisibilityAwarePoll:
@@ -2811,6 +2862,11 @@ class TestOneStepLabelTable:
         assert "STEP_LABELS" not in run_detail
 
 
+def _strip_exports(source: str) -> str:
+    """An ES module slice as a plain script: the `export ` that starts a declaration line is dropped."""
+    return re.sub(r"^export ", "", source, flags=re.MULTILINE)
+
+
 class TestSupervisorGraphLegend:
     """The graph legend is built from the labels and tokens the API attaches to nodes, not a second palette."""
 
@@ -2862,23 +2918,31 @@ class TestSupervisorGraphLegend:
         for name in names:
             start = src.index(f"function {name}(")
             parts.append(src[start : src.index("\n}\n", start) + 2])
-        # The constants are exports of graph-model.js; node runs them as a plain script.
-        const = src[src.index("const GRAPH_DIM_OPACITY") : src.index("function nodeMode(")].replace("export ", "")
+        # The constants are exports of graph-model.js, sliced from that file alone; node runs them as a plain script,
+        # so only a declaration's leading `export ` is dropped, never one inside a string.
+        model = (_STATIC / "js" / "pages" / "supervisor" / "graph-model.js").read_text(encoding="utf-8")
+        const = _strip_exports(model[model.index("const GRAPH_DIM_OPACITY") : model.index("function nodeMode(")])
         badges_start = src.index("const DRAWER_MODE_BADGES")
         badges = src[badges_start : src.index("};\n", badges_start) + 3]
-        esc = "const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n"
-        # The queue button names its handler through the shared dispatcher (pages/agents/actions.js).
-        esc += (
-            "const actionAttrs = (name, args) => ' data-action=\"' + name + '\" data-args=\"' + JSON.stringify(args)"
-            " + '\"';\n"
-        )
+        helpers = ["const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n"]
+        # The queue button names its handler through the shared dispatcher, so its real actionAttrs() is evaluated.
+        dispatcher = _DISPATCHER_JS.read_text(encoding="utf-8")
+        attrs_start = dispatcher.index("export function actionAttrs(")
+        helpers.append(_strip_exports(dispatcher[attrs_start : dispatcher.index("\n}\n", attrs_start) + 3]))
         # The drawer badges go through the core badge component, so the real one is evaluated with them.
         badge_start = _CORE_JS.index("var STATE_BADGE_CLASSES = {")
         badge_src = _CORE_JS[badge_start : _CORE_JS.index("\n};\n", badge_start) + 4]
         for fn in ("stateBadgeClasses", "escapeHtml", "_attrsHtml", "_extraClass", "badgeHtml"):
             fn_start = _CORE_JS.index(f"function {fn}(")
             badge_src += _CORE_JS[fn_start : _CORE_JS.index("\n}\n", fn_start) + 2] + "\n"
-        script = esc + badge_src + const + badges + "\n".join(parts) + f"\nconsole.log(JSON.stringify({expression}));"
+        script = (
+            "".join(helpers)
+            + badge_src
+            + const
+            + badges
+            + "\n".join(parts)
+            + f"\nconsole.log(JSON.stringify({expression}));"
+        )
         proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
         assert proc.returncode == 0, proc.stderr
         return json.loads(proc.stdout)
@@ -2957,6 +3021,11 @@ class TestSupervisorGraphLegend:
             self._DRAWER_FUNCTIONS, f"{json.dumps([eligible, queued, done])}.map(drawerQueueHtml)"
         )
         assert "dep-queue-btn" in add
+        # The button reaches the dispatcher: its action name and the JSON arguments the click hands the handler.
+        assert re.search(r'\sdata-action="drawer-add-to-queue"', add)
+        args = re.search(r'\sdata-args="([^"]*)"', add)
+        assert args
+        assert json.loads(html.unescape(args.group(1))) == [3]
         assert "In queue (Q2)" in in_queue
         assert finished == ""
 
@@ -3984,6 +4053,7 @@ console.log(JSON.stringify({{ stringIdFinished, stringIdPush, absentFirst, uncha
         is_live = self._function(self._RUN_DETAIL, "_isLive")
         script = f"""
 const _RESTARTABLE = ['failed', 'interrupted', 'paused', 'stopped'];
+let _restartableRun = null;
 {terminal}
 {is_live}
 const btn = (id) => ({{ id, dataset: {{}}, hidden: true,
@@ -4005,6 +4075,43 @@ console.log(JSON.stringify(out));
         for status in ("failed", "interrupted", "paused", "stopped"):
             assert out[status] == {"markFailedHidden": True, "resumeHidden": False}, status
         assert out["done"] == {"markFailedHidden": True, "resumeHidden": True}
+
+    def test_resume_sends_real_values_for_a_run_with_no_issue_or_role(self) -> None:
+        """A PR-only run has no issue number and may have no role: Resume must not send the text "null" for them,
+        as a dataset string would."""
+        apply = self._function(self._RUN_DETAIL, "_applyActionButtons")
+        resume = "async " + self._function(self._RUN_DETAIL, "resumeRun")
+        is_live = self._function(self._RUN_DETAIL, "_isLive")
+        script = f"""
+const _RESTARTABLE = ['failed', 'interrupted', 'paused', 'stopped'];
+let _restartableRun = null;
+const restartableRun = () => _restartableRun;
+{self._terminal_decl()}
+{is_live}
+const el = () => ({{ dataset: {{}}, classList: {{ toggle() {{}} }} }});
+const buttons = {{ 'btn-resume': el(), 'btn-mark-failed': el() }};
+globalThis.document = {{ getElementById: (id) => buttons[id] }};
+globalThis.window = {{ location: {{ href: '' }} }};
+const sent = [];
+globalThis.apiUrl = (p) => p;
+globalThis.showToast = () => {{}};
+globalThis.fetch = async (url, opts) => {{ sent.push(JSON.parse(opts.body)); return {{ ok: true }}; }};
+{apply}
+{resume}
+_applyActionButtons({{ status: 'failed', issue_number: null, role: null, id: 9 }});
+await resumeRun();
+_applyActionButtons({{ status: 'stopped', issue_number: 12, role: 'command:review', id: 10 }});
+await resumeRun();
+_applyActionButtons({{ status: 'paused', issue_number: 13, role: 'developer', id: 11 }});
+await resumeRun();
+console.log(JSON.stringify(sent));
+"""
+        assert self._run_node(script, module=True) == [
+            {"issue": "", "role": None, "force": True, "resume_run_id": 9},
+            {"issue": "12", "role": None, "force": True, "resume_run_id": 10},
+            {"issue": "13", "role": "developer", "force": True, "resume_run_id": 11},
+        ]
+        assert "dataset.issue" not in self._RUN_DETAIL
 
     def test_mark_failed_reports_the_error_body_of_a_run_that_already_finished(self) -> None:
         mark = "async " + self._function(self._RUN_DETAIL, "markFailed")
@@ -4293,6 +4400,7 @@ globalThis.document = { getElementById: getEl, querySelector: () => null,
 console.error = (...a) => process.stderr.write(a.map((x) => (x && x.stack) || String(x)).join(' ') + '\n');
 __TERMINAL__
 const _RESTARTABLE = ['failed', 'interrupted', 'paused', 'stopped'];
+let _restartableRun = null;
 let _runStatusChannel = { stop() { stops++; } }, stops = 0;
 let _runRefreshing = false, _runRefreshQueued = false, _runQueuedFromAbsence = false, _runSeenInPush = false;
 let _runQueuedForce = false, _waitingChecking = false;
@@ -4857,3 +4965,51 @@ class TestLaunchModalBadgeAndTooltip:
     @pytest.mark.parametrize("tier", ["", "huge"])
     def test_an_unknown_tier_renders_gray(self, tier: str) -> None:
         assert self._badge_classes(tier) == ["sova-badge", "bg-gray-600/30", "text-gray-300"]
+
+
+class TestQueueSearchFromUrl:
+    """A ?q= link or reload reaches the same search as typing it: both are trimmed and lowercased before matching."""
+
+    _SCRIPT = """
+import { pathToFileURL } from 'node:url';
+const listeners = {};
+const el = (id) => ({ id, value: '', addEventListener: (t, fn) => { listeners[id + ':' + t] = fn; } });
+const els = {};
+globalThis.window = { location: { search: process.argv[3], href: 'http://x/queue' + process.argv[3] } };
+globalThis.document = { getElementById: (id) => (els[id] = els[id] || el(id)), addEventListener() {} };
+const filters = await import(pathToFileURL(process.argv[2]).href);
+filters.init();
+const out = { input: els['filter-search'].value, matched: filters.getFilteredItems().map((i) => i.issue) };
+console.log(JSON.stringify(out));
+"""
+
+    _QUEUE_STUB = (
+        "const items = [{ issue: 1, title: 'Fix the login', labels: [] },\n"
+        "  { issue: 2, title: 'Add docs', labels: [] }];\n"
+        "export const getQueueData = () => items;\n"
+        "export const stateGroupOrder = [];\n"
+        "export function clearSelection() {}\n"
+        "export function renderFilteredQueue() {}\n"
+        "export function updateSelectionUI() {}\n"
+    )
+
+    def test_an_uppercase_query_in_the_url_matches_like_typed_text(self, tmp_path: Path) -> None:
+        _require_node("node is required to run the queue filters")
+        queue = tmp_path / "pages" / "queue"
+        queue.mkdir(parents=True)
+        (tmp_path / "components").mkdir()
+        shutil.copy(_PAGES_JS / "queue" / "filters.js", queue / "filters.js")
+        (queue / "queue.js").write_text(self._QUEUE_STUB, encoding="utf-8")
+        (tmp_path / "components" / "actions.js").write_text("export function registerActions() {}\n", encoding="utf-8")
+        script = tmp_path / "run.mjs"
+        script.write_text(self._SCRIPT, encoding="utf-8")
+        proc = subprocess.run(
+            ["node", str(script), str(queue / "filters.js"), "?q=%20FIX%20"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        # The box shows what the link carried; the match ignores case and surrounding spaces.
+        assert json.loads(proc.stdout) == {"input": " FIX ", "matched": [1]}

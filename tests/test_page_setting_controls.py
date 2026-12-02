@@ -81,11 +81,14 @@ class TestSupervisorPage:
     async def test_on_off_saves_through_the_settings_path_only(self, client: AsyncClient) -> None:
         """The save starts or stops the daemon itself; separate start/stop calls would race it."""
         source = page_source("supervisor")
+        # The rendered page too: a partial or macro it includes is not in the page source.
+        html = (await client.get("/supervisor")).text
 
         assert "mountSettingControls(document" in source
-        assert "/supervisor/start" not in source
-        assert "/supervisor/stop" not in source
-        assert "toggleSupervisor" not in source
+        for text in (source, html):
+            assert "/supervisor/start" not in text
+            assert "/supervisor/stop" not in text
+            assert "toggleSupervisor" not in text
 
 
 class TestWorkPage:

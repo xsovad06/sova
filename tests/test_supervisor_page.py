@@ -45,20 +45,54 @@ class TestPageScript:
         graph = (DASHBOARD_DIR / "static" / "js" / "pages" / "supervisor" / "graph.js").read_text(encoding="utf-8")
         start = graph.index("export function scrollToGraphNode(")
         body = graph[start : graph.index("\n}\n", start)]
-        imported = {n.strip() for m in re.findall(r"import \{([^}]*)\}", graph) for n in m.split(",")}
-        core_globals = {"showToast"}
+        # `import { a as b }` binds b.
+        imported = {n.split(" as ")[-1].strip() for m in re.findall(r"import \{([^}]*)\}", graph) for n in m.split(",")}
+        # Core globals the page may call, plus the JS and browser built-ins a function body can call bare.
+        core_globals = {"showToast", "stateHex", "esc", "escapeHtml", "apiUrl"}
+        builtins = {
+            "Array",
+            "Boolean",
+            "Date",
+            "Map",
+            "Number",
+            "Object",
+            "Promise",
+            "Set",
+            "String",
+            "Math",
+            "JSON",
+            "parseInt",
+            "parseFloat",
+            "isNaN",
+            "encodeURIComponent",
+            "requestAnimationFrame",
+            "setTimeout",
+            "clearTimeout",
+            "fetch",
+        }
         for name in set(re.findall(r"(?<![\w.$])([A-Za-z_$][\w$]*)\(", body)) - {"if", "scrollToGraphNode"}:
             declared = re.search(
                 rf"^(?:export )?(?:async )?function {re.escape(name)}\(|^(?:let|const|var) {re.escape(name)}\b",
                 graph,
                 re.M,
             )
-            assert declared or name in imported or name in core_globals, f"{name}() is not in module scope"
+            assert declared or name in imported or name in core_globals | builtins, f"{name}() is not in module scope"
 
     async def test_the_page_renders(self, client: AsyncClient) -> None:
         response = await client.get("/supervisor")
         assert response.status_code == 200
         assert 'id="supervisor-switches"' in response.text
+
+    def test_activity_stream_filters_reload_on_change(self) -> None:
+        """The two filter selects lost their inline onchange: the decisions module binds a change listener to each."""
+        decisions = (DASHBOARD_DIR / "static" / "js" / "pages" / "supervisor" / "decisions.js").read_text(
+            encoding="utf-8"
+        )
+        assert "['filter-component', 'filter-type'].forEach" in decisions
+        assert "addEventListener('change', () => loadDecisions())" in decisions
+        template = (DASHBOARD_DIR / "templates" / "supervisor.html").read_text(encoding="utf-8")
+        for select in ("filter-component", "filter-type"):
+            assert re.search(rf'<select id="{select}"[^>]*>', template), select
 
 
 # --- The phone (#1566) ------------------------------------------------------------------------------------------

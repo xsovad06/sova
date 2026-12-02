@@ -1,5 +1,5 @@
 import { createSidePanel } from '../../components/side-panel.js';
-import { actionAttrs } from '../agents/actions.js';
+import { actionAttrs } from '../../components/actions.js';
 import {
   actionSignature, cardParts, ciHtml, entryKey, getBoard, holdBoardScroll, iconHtml, lastRunHtml, loadBoard, onBoard, onBoardRendered, prFlags, prPill,
   queuePosition, sizeHtml, statePill, threadsHtml,

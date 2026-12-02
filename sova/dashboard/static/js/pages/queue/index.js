@@ -1,6 +1,6 @@
 // The queue page's entry: starts each module, then loads the queue every 15 s while the tab is visible.
 
-import { init as initActions } from '../agents/actions.js';
+import { init as initActions } from '../../components/actions.js';
 import { init as initBulk } from './bulk.js';
 import { init as initFilters } from './filters.js';
 import { deselectAll, loadQueue, init as initQueue } from './queue.js';

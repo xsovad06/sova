@@ -14,7 +14,7 @@
 // sections on a timer while it is visible. "Finished today" follows the local date the same way: the day turning over
 // under an open page sends nothing, so the timer reloads it when the date changes.
 
-import { init as initActions } from '../agents/actions.js';
+import { init as initActions } from '../../components/actions.js';
 import { init as initHeader } from '../work/header.js';
 import { init as initWaiting, loadWaiting } from './waiting.js';
 import { init as initRunning, loadRunning } from './running.js';
