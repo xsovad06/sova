@@ -415,7 +415,7 @@ Dashboard JavaScript lives under `sova/dashboard/static/js/`, loaded by plain sc
 
 | Directory | Holds | Loaded as |
 |-----------|-------|-----------|
-| `core/` | The shared layer every page uses: colours, formatting, the API and CSRF helpers, toasts, the modal, the shared socket, setting controls, action state, the sidebar, the output renderer | Classic scripts, in the order `templates/_core_scripts.html` lists |
+| `core/` | The shared layer every page uses: colours, formatting, markdown rendering, the API and CSRF helpers, toasts, the modal, the shared socket, setting controls, action state, the sidebar, the output renderer | Classic scripts, in the order `templates/_core_scripts.html` lists |
 | `components/` | Shared UI pieces: the side panel and the phone shell; the corner widgets and the reconnect flow | ES modules; the corner widgets and `reconnect-flow.js` are classic scripts that `base.html` loads after the core |
 | `feed/` | The activity feed panel | ES modules |
 | `pages/<page>/` | One folder per page | ES modules; `pages/role_editor/role-editor.js` is a classic script |
