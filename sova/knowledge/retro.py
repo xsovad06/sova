@@ -47,8 +47,18 @@ _RULES_DIR = ".claude/rules"
 
 SEVERITIES = ("critical", "high", "medium", "low", "unknown")
 MEDIUM_OR_WORSE = frozenset({"critical", "high", "medium"})
-# SonarCloud and CodeRabbit labels. Sonar's CRITICAL sits one below BLOCKER, so it maps to high.
-_EXTERNAL_SEVERITY = {"BLOCKER": "critical", "CRITICAL": "high", "MAJOR": "medium", "MINOR": "low", "INFO": "low"}
+# SonarCloud and CodeRabbit labels. Sonar's CRITICAL sits one below BLOCKER, so the bare label maps to high;
+# CodeRabbit's CRITICAL is its top rating, so ``_SOURCE_SEVERITY`` overrides it by source. TRIVIAL is CodeRabbit's
+# lowest rating.
+_EXTERNAL_SEVERITY = {
+    "BLOCKER": "critical",
+    "CRITICAL": "high",
+    "MAJOR": "medium",
+    "MINOR": "low",
+    "TRIVIAL": "low",
+    "INFO": "low",
+}
+_SOURCE_SEVERITY = {("coderabbit", "CRITICAL"): "critical"}
 # Developer runs copy the reviewer findings they fixed without a source, and ``github-review`` entries are SOVA's
 # own reviews read back from GitHub: both repeat findings already collected from the reviewer runs.
 _NOT_EXTERNAL_SOURCES = frozenset({"", "github-review"})
@@ -289,8 +299,11 @@ def _clean_text(text: str) -> str:
     return text
 
 
-def _severity_of(value: object) -> str:
-    """Map a 1-10 reviewer score or an external tool's label to a severity bucket."""
+def _severity_of(value: object, source: str = "") -> str:
+    """Map a 1-10 reviewer score or an external tool's label to a severity bucket.
+
+    *source* names the external tool, since the same label can sit at a different level in each.
+    """
     from sova.roles._review_format import severity_label
 
     if isinstance(value, bool):
@@ -298,7 +311,8 @@ def _severity_of(value: object) -> str:
     if isinstance(value, int):
         return severity_label(value).lower()
     if isinstance(value, str):
-        return _EXTERNAL_SEVERITY.get(value.strip().upper(), "unknown")
+        label = value.strip().upper()
+        return _SOURCE_SEVERITY.get((source, label)) or _EXTERNAL_SEVERITY.get(label, "unknown")
     return "unknown"
 
 
@@ -319,7 +333,7 @@ def _external_entry(entry: object) -> tuple[tuple[str, ...], str, str, str, str]
     file = str(entry.get("file_path") or entry.get("file") or "")
     tool_id = str(entry.get("tool_id") or entry.get("comment_id") or "")
     key = (source, tool_id) if tool_id else (source, file, text)
-    return key, source, _severity_of(severity), file, text
+    return key, source, _severity_of(severity, source), file, text
 
 
 async def collect_pr_review_data(session: AsyncSession, pr_number: int) -> PrReviewData:

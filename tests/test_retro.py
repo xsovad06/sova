@@ -25,6 +25,7 @@ from sova.knowledge.retro import (
     RetroFinding,
     RuleBullet,
     RuleCatalog,
+    _severity_of,
     build_report,
     collect_pr_review_data,
     load_rule_bullets,
@@ -222,6 +223,20 @@ async def _seed_runs(pr: int = 7) -> None:
             ]
         )
         await session.commit()
+
+
+@pytest.mark.parametrize(
+    ("label", "bucket"),
+    [("BLOCKER", "critical"), ("MAJOR", "medium"), ("MINOR", "low"), ("TRIVIAL", "low"), ("coverage", "unknown")],
+)
+def test_severity_of_maps_every_external_label(label: str, bucket: str) -> None:
+    assert _severity_of(label) == bucket
+
+
+def test_severity_of_reads_a_coderabbit_critical_as_critical() -> None:
+    assert _severity_of("CRITICAL", "coderabbit") == "critical"
+    assert _severity_of("CRITICAL", "sonarcloud") == "high"
+    assert _severity_of("CRITICAL") == "high"
 
 
 @pytest.mark.usefixtures("reset_db_rows")
