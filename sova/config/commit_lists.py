@@ -29,7 +29,7 @@ from sova.config.models import (
     DEFAULT_COMMIT_TYPES,
     FALLBACK_COMMIT_TYPES,
 )
-from sova.utils.env import scrub_orchestrator_env
+from sova.utils.env import GIT_LOCATION_VARS, scrub_orchestrator_env
 from sova.utils.files import read_text_or_none
 from sova.utils.logging import get_logger
 from sova.utils.shell import ShellResult, run_sync
@@ -150,25 +150,9 @@ def parse_docs_lists(project_dir: Path) -> dict[Kind, list[str]]:
     return found
 
 
-# Variables that make git read a repository other than the one at `cwd` (a git hook exports GIT_DIR). Left in
-# the child environment they would turn another repository's history into this project's commit conventions.
-_GIT_LOCATION_VARS = frozenset(
-    {
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_NAMESPACE",
-        "GIT_PREFIX",
-    }
-)
-
-
 def _run_git(project_dir: Path, args: list[str]) -> ShellResult:
     """Run git in *project_dir* with the scrubbed environment, no inherited repository location, and a bounded wait."""
-    env = {key: value for key, value in scrub_orchestrator_env().items() if key not in _GIT_LOCATION_VARS}
+    env = {key: value for key, value in scrub_orchestrator_env().items() if key not in GIT_LOCATION_VARS}
     return run_sync("git", *args, cwd=project_dir, env=env, timeout=GIT_LOG_TIMEOUT_S)
 
 
