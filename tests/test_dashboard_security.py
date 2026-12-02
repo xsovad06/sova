@@ -427,7 +427,22 @@ def _stub_work_items_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def proxied_app(tmp_path, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
+def _stub_db_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep `/healthz` off a real database: these tests check the identity gate, not readiness.
+
+    The probe has a 2 s budget, so on a loaded CI runner a first-use SQLite create answered 503
+    and failed an assertion about the proxy identity check. Not autouse: a test of the DB-unhealthy
+    path of `/healthz` must see the real probe, so only the identity tests request this.
+    """
+
+    async def _db_ok(project_dir=None, **_: object) -> str:
+        return "ok"
+
+    monkeypatch.setattr("sova.dashboard.app._check_db_health", _db_ok)
+
+
+@pytest.fixture
+def proxied_app(tmp_path, monkeypatch: pytest.MonkeyPatch, _stub_db_probe: None) -> FastAPI:
     """A real dashboard app with one proxy origin and one allowed login."""
     from sova.dashboard.app import create_app
 
@@ -592,7 +607,7 @@ class TestProxyIdentityAccess:
             assert ws.receive_json()["type"] == "status_update"
 
 
-@pytest.mark.usefixtures("reset_db_rows")
+@pytest.mark.usefixtures("reset_db_rows", "_stub_db_probe")
 class TestProxyWithoutAllowedLogins:
     def test_every_proxied_request_is_refused_and_startup_warns(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
@@ -611,7 +626,7 @@ class TestProxyWithoutAllowedLogins:
         assert TestClient(app, base_url="http://127.0.0.1:8111").get("/healthz").status_code == 200
 
 
-@pytest.mark.usefixtures("reset_db_rows")
+@pytest.mark.usefixtures("reset_db_rows", "_stub_db_probe")
 class TestNoProxyConfigured:
     def test_identity_middleware_is_installed_and_refuses_a_proxy_marker(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
@@ -645,7 +660,7 @@ class TestNoProxyConfigured:
         assert client.get("/healthz").status_code == 200
 
 
-@pytest.mark.usefixtures("reset_db_rows")
+@pytest.mark.usefixtures("reset_db_rows", "_stub_db_probe")
 class TestHarnessTrustedHosts:
     def test_test_transport_hosts_are_refused_unless_the_harness_passes_them(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
