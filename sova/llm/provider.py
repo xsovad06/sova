@@ -145,7 +145,9 @@ class LLMProvider(ABC):
         Without a *system_prompt* of its own, an isolated Claude CLI turn also
         replaces the CLI's agent system prompt with ``ISOLATED_SYSTEM_PROMPT``
         (``sova/llm/cli_args.py``), which tells the model it has no tools.
-        Providers that never load workspace context (LiteLLM, the Anthropic
+        ``ClaudeCodeProvider`` also spawns an isolated turn in one fixed empty
+        directory rather than *cwd*, so the checkout's path and git state stay
+        out of the prompt (#1549). Providers that never load workspace context (LiteLLM, the Anthropic
         API) accept and ignore it, since there is nothing to isolate from.
         """
         ...

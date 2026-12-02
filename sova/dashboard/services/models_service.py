@@ -298,10 +298,11 @@ async def _resolve_llm_models(
     try:
         # On timeout, asyncio.wait_for cancels the awaited coroutine, and
         # that cancellation is delivered wherever it is currently
-        # suspended. For ClaudeCodeProvider that is always inside
-        # run()'s `await proc.communicate()` (sova/utils/shell.py,
-        # _probe_model() in providers/claude_code.py has no subprocess
-        # handling of its own), and run() already guarantees
+        # suspended. For ClaudeCodeProvider that is either the
+        # asyncio.to_thread() resolving the isolated directory (no
+        # subprocess yet) or run()'s `await proc.communicate()`
+        # (sova/utils/shell.py, _probe_model() in providers/claude_code.py
+        # has no subprocess handling of its own), and run() already guarantees
         # kill-then-reap before re-raising on asyncio.CancelledError
         # (sova/utils/shell.py's `except asyncio.CancelledError` branch
         # in run()), pinned by

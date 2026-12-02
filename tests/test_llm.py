@@ -2707,6 +2707,157 @@ class TestClaudeCodeProvider:
         assert call_args[call_args.index("--system-prompt") + 1] == ISOLATED_SYSTEM_PROMPT
         assert "--tools" in call_args
 
+    async def test_isolated_invoke_spawns_in_one_fixed_neutral_directory(
+        self, mock_run: AsyncMock, tmp_path: Path
+    ) -> None:
+        """Every isolated call runs from the same empty non-git directory, never the caller's checkout (#1549)."""
+        from sova.llm.providers.claude_code import ClaudeCodeProvider
+        from sova.utils.shell import ShellResult
+
+        mock_run.return_value = ShellResult(returncode=0, stdout=_make_cli_json(), stderr="")
+        checkout = tmp_path / "checkout"
+        checkout.mkdir()
+
+        await ClaudeCodeProvider().invoke("Review this diff", cwd=checkout, isolated=True)
+        await ClaudeCodeProvider().invoke("Review this diff", cwd=None, isolated=True)
+
+        spawn_dirs = [Path(call.kwargs["cwd"]) for call in mock_run.call_args_list]
+        assert spawn_dirs[0] == spawn_dirs[1]
+        neutral = spawn_dirs[0]
+        # conftest redirects Path.home() to a per-test fake home and unsets XDG_CACHE_HOME.
+        assert neutral == Path.home() / ".cache" / "sova" / "isolated-cwd"
+        assert neutral.is_dir()
+        assert list(neutral.iterdir()) == []
+        assert checkout not in neutral.parents
+        assert not any((d / ".git").exists() for d in (neutral, *neutral.parents))
+
+    async def test_isolated_invoke_fails_when_the_neutral_directory_cannot_be_created(
+        self, mock_run: AsyncMock, tmp_path: Path
+    ) -> None:
+        """An uncreatable directory raises instead of quietly spawning in the caller's checkout."""
+        from sova.llm.errors import ConfigurationError
+        from sova.llm.providers.claude_code import ClaudeCodeProvider
+
+        blocked_home = tmp_path / "home"
+        blocked_home.mkdir()
+        (blocked_home / ".cache").write_text("not a directory", encoding="utf-8")
+
+        with (
+            patch.object(Path, "home", return_value=blocked_home),
+            pytest.raises(ConfigurationError, match="Cannot create the isolated Claude CLI working directory"),
+        ):
+            await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path, isolated=True)
+
+        mock_run.assert_not_called()
+
+    async def test_isolated_invoke_fails_when_the_neutral_directory_is_inside_a_git_worktree(
+        self, mock_run: AsyncMock, tmp_path: Path
+    ) -> None:
+        """A home kept under Git would make the fixed directory report that repository, so it raises instead."""
+        from sova.llm.errors import ConfigurationError
+        from sova.llm.providers.claude_code import ClaudeCodeProvider
+
+        git_home = tmp_path / "home"
+        (git_home / ".git").mkdir(parents=True)
+
+        with (
+            patch.object(Path, "home", return_value=git_home),
+            pytest.raises(ConfigurationError, match="inside the Git worktree.*XDG_CACHE_HOME"),
+        ):
+            await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path, isolated=True)
+
+        mock_run.assert_not_called()
+
+    async def test_isolated_invoke_reports_an_unreadable_git_ancestry_distinctly(
+        self, mock_run: AsyncMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failed ancestry check is not reported as a failed mkdir: the directory itself was created."""
+        from sova.llm.errors import ConfigurationError
+        from sova.llm.providers.claude_code import ClaudeCodeProvider
+
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+        with (
+            patch.object(Path, "resolve", side_effect=PermissionError("denied")),
+            pytest.raises(ConfigurationError, match="Cannot check whether"),
+        ):
+            await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path, isolated=True)
+
+        assert (tmp_path / "cache" / "sova" / "isolated-cwd").is_dir()
+        mock_run.assert_not_called()
+
+    async def test_isolated_invoke_uses_an_absolute_xdg_cache_home(
+        self, mock_run: AsyncMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """XDG_CACHE_HOME relocates the directory (the override for a Git-tracked cache); a relative one is ignored."""
+        from sova.llm.providers.claude_code import ClaudeCodeProvider
+        from sova.utils.shell import ShellResult
+
+        mock_run.return_value = ShellResult(returncode=0, stdout=_make_cli_json(), stderr="")
+
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
+        await ClaudeCodeProvider().invoke("Review this diff", isolated=True)
+        monkeypatch.setenv("XDG_CACHE_HOME", "relative/cache")
+        await ClaudeCodeProvider().invoke("Review this diff", isolated=True)
+
+        spawn_dirs = [Path(call.kwargs["cwd"]) for call in mock_run.call_args_list]
+        assert spawn_dirs == [
+            tmp_path / "xdg-cache" / "sova" / "isolated-cwd",
+            Path.home() / ".cache" / "sova" / "isolated-cwd",
+        ]
+
+    async def test_isolated_invoke_drops_inherited_git_location_vars(
+        self, mock_run: AsyncMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A GIT_DIR from a hook that launched SOVA would point the CLI back at that repository (#1549)."""
+        from sova.llm.providers.claude_code import ClaudeCodeProvider
+        from sova.utils.env import GIT_LOCATION_VARS
+        from sova.utils.shell import ShellResult
+
+        mock_run.return_value = ShellResult(returncode=0, stdout=_make_cli_json(), stderr="")
+        monkeypatch.setenv("GIT_DIR", str(tmp_path / "repo" / ".git"))
+        monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "repo"))
+
+        await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path, isolated=True)
+        await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path)
+
+        isolated_env, plain_env = (call.kwargs["env"] for call in mock_run.call_args_list)
+        assert not GIT_LOCATION_VARS & isolated_env.keys()
+        assert plain_env["GIT_DIR"] == str(tmp_path / "repo" / ".git")
+
+    async def test_isolated_invoke_resolves_routing_and_fallbacks_from_the_caller_cwd(
+        self, mock_run: AsyncMock, tmp_path: Path
+    ) -> None:
+        """Only the subprocess cwd moves: the project's llm.routing and agent.fallback_models still apply."""
+        from sova.config.models import AgentConfig, LLMConfig, ProjectConfig
+        from sova.llm import client
+        from sova.utils.shell import ShellResult
+
+        project = tmp_path / "project"
+        project.mkdir()
+        cfg = ProjectConfig(
+            llm=LLMConfig(routing={"develop": "claude-haiku-5-5"}),
+            agent=AgentConfig(model="claude-opus-5-5", fallback_models=["claude-sonnet-5-5"]),
+        )
+        mock_run.side_effect = [
+            ShellResult(returncode=1, stdout="", stderr="rate_limit exceeded"),
+            ShellResult(returncode=0, stdout=_make_cli_json(), stderr=""),
+        ]
+
+        client.reset_availability_cache()
+        try:
+            with patch.object(client, "_try_load_config", return_value=cfg) as mock_load:
+                await client.invoke("Review this diff", task_type="develop", cwd=project, isolated=True)
+        finally:
+            client.reset_availability_cache()
+
+        assert {Path(call.args[0]) for call in mock_load.call_args_list} == {project}
+        models = [call.args[call.args.index("--model") + 1] for call in mock_run.call_args_list]
+        assert models == ["claude-haiku-5-5", "claude-sonnet-5-5"]
+        assert {call.kwargs["cwd"] for call in mock_run.call_args_list} == {
+            Path.home() / ".cache" / "sova" / "isolated-cwd"
+        }
+
     async def test_invoke_streaming(self, mock_run: AsyncMock) -> None:
         from sova.llm.providers.claude_code import ClaudeCodeProvider
 
@@ -6657,6 +6808,38 @@ class TestClaudeCodeListAvailableModels:
         assert "claude-opus-5-5" not in {m.id for m in models}
         assert len(models) == len(CURATED_MODELS) - 1
 
+    async def test_probe_configuration_error_is_not_cached_as_unavailable(self) -> None:
+        """An unusable isolated directory says nothing about the model, so the
+        next enumeration probes again instead of serving a cached negative. The
+        directory is resolved once per pass, so one fault logs one warning."""
+        from sova.llm.client import get_availability_cache
+        from sova.llm.errors import ConfigurationError
+        from sova.llm.models import CURATED_MODELS
+        from sova.llm.providers.claude_code import ClaudeCodeProvider
+
+        run = AsyncMock(side_effect=self._run_side_effect())
+        broken_cwd = patch(
+            "sova.llm.providers.claude_code._isolated_cwd",
+            side_effect=ConfigurationError("Cannot create the isolated Claude CLI working directory"),
+        )
+
+        with patch("sova.llm.providers.claude_code.run", run):
+            with broken_cwd as resolve, patch("sova.llm.providers.claude_code.log") as log:
+                fallback = await ClaudeCodeProvider().list_available_models()
+
+            assert resolve.call_count == 1
+            assert [c.args[0] for c in log.warning.call_args_list] == ["llm.model_probe.not_run"]
+            assert fallback == list(CURATED_MODELS)
+            identity = "claude-code:dev@example.com"
+            cache = get_availability_cache()
+            assert all(cache.get_probe_outcome(identity, m.id) is None for m in CURATED_MODELS)
+            assert not [c for c in run.call_args_list if "--model" in c.args]
+
+            recovered = await ClaudeCodeProvider().list_available_models()
+
+        assert {m.source for m in recovered} == {"probed"}
+        assert len([c for c in run.call_args_list if "--model" in c.args]) == len(CURATED_MODELS)
+
     async def test_different_accounts_get_independent_probed_sets(self) -> None:
         """Identity is scoped by account email, so two ClaudeCodeProvider
         instances logged in as different accounts never share a probed set."""
@@ -6787,14 +6970,15 @@ class TestClaudeCodeListAvailableModels:
         project hooks, MCP servers, or CLAUDE.md, and cannot execute tools:
         bypassPermissions mode would otherwise let a contributor-controlled
         repository run arbitrary commands merely by being probed for model
-        availability."""
+        availability. It also runs in the same neutral directory as an isolated
+        invoke(), so it never starts inside a worktree (#1549)."""
         from sova.llm.providers.claude_code import ClaudeCodeProvider
         from sova.utils.shell import ShellResult
 
-        captured_args: list[tuple] = []
+        captured: list[tuple[tuple, dict]] = []
 
         async def _run(*args, **kwargs):
-            captured_args.append(args)
+            captured.append((args, kwargs))
             if "auth" in args:
                 return ShellResult(returncode=0, stdout='{"loggedIn": true, "email": "dev@example.com"}', stderr="")
             return ShellResult(returncode=0, stdout="{}", stderr="")
@@ -6802,10 +6986,11 @@ class TestClaudeCodeListAvailableModels:
         with patch("sova.llm.providers.claude_code.run", _run):
             await ClaudeCodeProvider().list_available_models()
 
-        model_probe_calls = [args for args in captured_args if "--model" in args]
+        model_probe_calls = [(args, kwargs) for args, kwargs in captured if "--model" in args]
         assert model_probe_calls, "expected at least one per-model probe call"
-        for args in model_probe_calls:
+        for args, kwargs in model_probe_calls:
             assert "--safe-mode" in args
             tools_idx = args.index("--tools")
             assert args[tools_idx + 1] == ""
             assert "--system-prompt" in args
+            assert kwargs["cwd"] == Path.home() / ".cache" / "sova" / "isolated-cwd"
