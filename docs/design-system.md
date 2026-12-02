@@ -415,7 +415,7 @@ Dashboard JavaScript lives under `sova/dashboard/static/js/`, loaded by plain sc
 
 | Directory | Holds | Loaded as |
 |-----------|-------|-----------|
-| `core/` | The shared layer every page uses: colours, formatting, markdown rendering, the API and CSRF helpers, toasts, the modal, the shared socket, setting controls, action state, the sidebar, the output renderer | Classic scripts, in the order `templates/_core_scripts.html` lists |
+| `core/` | The shared layer every page uses: colours, formatting, markdown rendering, the page-data reader and module start, the API and CSRF helpers, toasts, the modal, the shared socket, setting controls, action state, the sidebar, the output renderer | Classic scripts, in the order `templates/_core_scripts.html` lists |
 | `components/` | Shared UI pieces: the side panel and the phone shell; the corner widgets and the reconnect flow | ES modules; the corner widgets and `reconnect-flow.js` are classic scripts that `base.html` loads after the core |
 | `feed/` | The activity feed panel | ES modules |
 | `pages/<page>/` | One folder per page | ES modules; `pages/role_editor/role-editor.js` is a classic script |
@@ -423,6 +423,7 @@ Dashboard JavaScript lives under `sova/dashboard/static/js/`, loaded by plain sc
 - A core file's top-level names are globals: page modules and inline page scripts call `escapeHtml`, `sovaBtn` or `subscribeSovaSocket` without importing them. Keep a name when moving it, and never declare it again anywhere else: a `const` of the same name in another script is a SyntaxError that stops that script, and a second `function` silently replaces the first.
 - `templates/_core_scripts.html` is the one load list, which `base.html`, `home.html` and `setup.html` include before any page script. Each core file uses only the files above it, and `init.js` runs last. A new core file goes in that list below everything it uses, and opens with a comment that lists what it exports.
 - A shared helper goes in the core file of its concern; page code goes in an ES module under `pages/<page>/`. No script sits at the top of `static/` except vendored minified files.
+- A moved page's template holds markup and one `<script type="application/json" id="page-data">` block (its server values, written with `|tojson` and read with `readPageData()`), and loads `pages/<page>/index.js` with one `<script type="module" src>` tag. `index.js` starts the modules with `initPageModules()` (`core/page.js`), which runs each `init()` in its own try/catch, `pages/agents/actions.js` first. Markup names a click handler with `data-action` (`actionAttrs()` in generated markup), never an inline `on*` attribute, because a module's functions are not globals. `tests/test_template_inline_script.py` enforces this, with an allow-list of the templates not moved yet (#1278).
 - `make lint-js` checks a file a template loads with a plain `<script src="/static/...">` as a classic script (compiled as a browser parses it, so an `import` or `export` in it fails) and every other file under `static/js/` as an ES module. Tests read the core through `tests/core_js.py`, which reads the same load list.
 
 ## File Reference
