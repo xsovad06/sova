@@ -105,6 +105,7 @@ scope_paths() {
     oversight) echo "sova/oversight/ sova/dashboard/" ;;
     personas) echo "sova/commands/data/personas/" ;;
     roles) echo "sova/roles/ sova/dashboard/" ;;
+    runs) echo "sova/runs/ sova/dashboard/" ;;
     scheduler) echo "sova/scheduler/" ;;
     supervisor) echo "sova/supervisor/ sova/dashboard/" ;;
     work) echo "sova/work/ sova/dashboard/" ;;
