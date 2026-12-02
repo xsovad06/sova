@@ -262,6 +262,9 @@ jobs:
         if: needs.changes.outputs.code != 'false'
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Release tags, so test_changelog_release_is_not_behind_the_latest_tag has a tag to compare
+          # (a default checkout fetches none and the test would always skip).
+          fetch-tags: true
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: needs.changes.outputs.code != 'false'

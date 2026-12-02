@@ -1,8 +1,9 @@
 """Version and build provenance helpers.
 
 Single-sources the package version from installed distribution metadata
-(``pyproject.toml`` via ``importlib.metadata``) instead of a hardcoded
-string, so ``sova/__init__.py`` and ``pyproject.toml`` cannot drift apart.
+(``importlib.metadata``) instead of a hardcoded string. pyproject.toml has no
+version field: setuptools-scm derives it from the nearest ``vX.Y.Z`` git tag
+at install time, so an editable install reports the version it was installed at.
 """
 
 from __future__ import annotations
