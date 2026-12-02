@@ -1,4 +1,4 @@
-"""Tests for PR tracker service."""
+"""Tests for sova.work.pr_state (open-PR state)."""
 
 from __future__ import annotations
 
@@ -10,12 +10,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
-from sova.dashboard.services.pr_service import (
+from sova.ipc.handoff import DashboardHandoff
+from sova.work.pr_state import (
     ComputedPRState,
     _age_seconds,
     _count_pr_commits,
     _enrich_pr,
-    _extract_all_linked_issues,
     _extract_latest_approval_at,
     _extract_linked_issue,
     _extract_pr_assignees,
@@ -26,13 +26,13 @@ from sova.dashboard.services.pr_service import (
     _stale_bot_review_state,
     _summarize_ci,
     compute_pr_state,
+    extract_all_linked_issues,
     extract_jira_key,
     get_unresolved_thread_count,
     list_open_prs_with_state,
     parse_linked_issue,
     resolve_head_verdict,
 )
-from sova.ipc.handoff import DashboardHandoff
 
 
 def _state(**kwargs: object) -> str:
@@ -606,11 +606,11 @@ class TestExtractLinkedIssue:
                 "feat/PROJ-77-some-change",
             ),
         }
-        assert _extract_all_linked_issues(raw, jira_keys=False) == []
+        assert extract_all_linked_issues(raw, jira_keys=False) == []
         assert _enrich_pr({**raw, "_jira_keys": False}, 0)["linked_issue"] is None
-        assert _extract_all_linked_issues(raw, jira_keys=True) == [77]
+        assert extract_all_linked_issues(raw, jira_keys=True) == [77]
         github = {"number": 11, **_linked_raw("Closes #42", "feat: [PROJ-77] x", "feat/PROJ-77-x")}
-        assert _extract_all_linked_issues(github, jira_keys=False) == [42]
+        assert extract_all_linked_issues(github, jira_keys=False) == [42]
 
 
 def _check(conclusion: str, status: str = "COMPLETED") -> dict[str, str]:
@@ -1452,7 +1452,7 @@ class TestGetUnresolvedThreadCount:
 
 
 class TestExtractAllLinkedIssues:
-    """Tests for _extract_all_linked_issues helper."""
+    """Tests for extract_all_linked_issues helper."""
 
     @pytest.mark.parametrize(
         ("raw", "expected"),
@@ -1489,7 +1489,7 @@ class TestExtractAllLinkedIssues:
         ],
     )
     def test_extract_all_linked_issues(self, raw: dict, expected: list[int]) -> None:
-        assert _extract_all_linked_issues(raw, jira_keys=True) == expected
+        assert extract_all_linked_issues(raw, jira_keys=True) == expected
 
 
 class TestPrimaryClosingReference:
@@ -1612,7 +1612,7 @@ class TestPrimaryClosingReference:
 
     def test_disagreement_is_logged(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #1354")
-        with patch("sova.dashboard.services.pr_service.log") as mock_log:
+        with patch("sova.work.pr_state.log") as mock_log:
             _extract_linked_issue(raw, jira_keys=True)
         mock_log.warning.assert_called_once()
         assert mock_log.warning.call_args.args[0] == "pr_service.multiple_closing_references"
@@ -1622,9 +1622,9 @@ class TestPrimaryClosingReference:
 
     def test_single_override_logs_one_warning_and_drops_the_foreign_reference(self) -> None:
         raw = self._raw(body="## Issue\n\nPart of #1213", branch="feat/issue-1213", numbers=(42,))
-        with patch("sova.dashboard.services.pr_service.log") as mock_log:
-            assert _extract_all_linked_issues(raw, jira_keys=True) == [1213]
-            assert _extract_all_linked_issues(raw, jira_keys=True) == [1213]
+        with patch("sova.work.pr_state.log") as mock_log:
+            assert extract_all_linked_issues(raw, jira_keys=True) == [1213]
+            assert extract_all_linked_issues(raw, jira_keys=True) == [1213]
         mock_log.warning.assert_called_once()
         assert mock_log.warning.call_args.args[0] == "pr_service.closing_reference_overridden"
         assert mock_log.warning.call_args.kwargs["first_listed"] == 42
@@ -1635,7 +1635,7 @@ class TestPrimaryClosingReference:
         from sova.dashboard.services.work_item_service import _open_pr_issues
 
         raw = self._raw(body="## Issue\n\nPart of #1213", branch="feat/issue-1213", numbers=(42,))
-        linked = _extract_all_linked_issues(raw, jira_keys=True)
+        linked = extract_all_linked_issues(raw, jira_keys=True)
         pr = {"linked_issue": _extract_linked_issue(raw, jira_keys=True), "linked_issues": linked}
         assert _open_pr_issues([pr]) == {1213}
 
@@ -1643,30 +1643,30 @@ class TestPrimaryClosingReference:
         from sova.dashboard.services.work_item_service import _open_pr_issues
 
         raw = self._raw(body="## Issue\n\nPart of #1213", branch="feat/issue-1213", numbers=(42, 43))
-        linked = _extract_all_linked_issues(raw, jira_keys=True)
+        linked = extract_all_linked_issues(raw, jira_keys=True)
         assert linked == [1213]
         pr = {"linked_issue": _extract_linked_issue(raw, jira_keys=True), "linked_issues": linked}
         assert _open_pr_issues([pr]) == {1213}
 
     def test_multi_reference_keeps_the_others_when_the_primary_is_listed(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #1354", branch="feat/issue-1354", numbers=(42, 1354))
-        assert _extract_all_linked_issues(raw, jira_keys=True) == [1354, 42]
+        assert extract_all_linked_issues(raw, jira_keys=True) == [1354, 42]
 
     def test_changed_decision_on_same_head_is_logged_again(self) -> None:
         stacked = self._raw(body="## Issue\n\nCloses #12", branch="feat/issue-5", numbers=(12,))
         edited = self._raw(body="## Issue\n\nPart of #5", branch="feat/issue-5", numbers=(12,))
-        with patch("sova.dashboard.services.pr_service.log") as mock_log:
-            _extract_all_linked_issues(stacked, jira_keys=True)
-            _extract_all_linked_issues(edited, jira_keys=True)
+        with patch("sova.work.pr_state.log") as mock_log:
+            extract_all_linked_issues(stacked, jira_keys=True)
+            extract_all_linked_issues(edited, jira_keys=True)
         mock_log.info.assert_called_once()
         mock_log.warning.assert_called_once()
         assert mock_log.warning.call_args.args[0] == "pr_service.closing_reference_overridden"
 
     def test_single_stacked_reference_logs_a_branch_mismatch_at_info(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #12", branch="feat/issue-5", numbers=(12,))
-        with patch("sova.dashboard.services.pr_service.log") as mock_log:
-            assert _extract_all_linked_issues(raw, jira_keys=True) == [12]
-            assert _extract_all_linked_issues(raw, jira_keys=True) == [12]
+        with patch("sova.work.pr_state.log") as mock_log:
+            assert extract_all_linked_issues(raw, jira_keys=True) == [12]
+            assert extract_all_linked_issues(raw, jira_keys=True) == [12]
         mock_log.warning.assert_not_called()
         mock_log.info.assert_called_once()
         assert mock_log.info.call_args.args[0] == "pr_service.closing_reference_branch_mismatch"
@@ -1675,7 +1675,7 @@ class TestPrimaryClosingReference:
 
     def test_multi_reference_stacked_pr_logs_at_info_not_warning(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #12", branch="feat/issue-5", numbers=(12, 1354))
-        with patch("sova.dashboard.services.pr_service.log") as mock_log:
+        with patch("sova.work.pr_state.log") as mock_log:
             assert _extract_linked_issue(raw, jira_keys=True) == 12
         mock_log.warning.assert_not_called()
         mock_log.info.assert_called_once()
@@ -1685,14 +1685,14 @@ class TestPrimaryClosingReference:
     @pytest.mark.parametrize("branch", ["feat/issue-12", ""])
     def test_single_reference_without_disagreement_logs_nothing(self, branch: str) -> None:
         raw = self._raw(body="## Issue\n\nCloses #12", branch=branch, numbers=(12,))
-        with patch("sova.dashboard.services.pr_service.log") as mock_log:
-            assert _extract_all_linked_issues(raw, jira_keys=True) == [12]
+        with patch("sova.work.pr_state.log") as mock_log:
+            assert extract_all_linked_issues(raw, jira_keys=True) == [12]
         mock_log.warning.assert_not_called()
         mock_log.info.assert_not_called()
 
     def test_untied_choice_is_logged(self) -> None:
         raw = self._raw()
-        with patch("sova.dashboard.services.pr_service.log") as mock_log:
+        with patch("sova.work.pr_state.log") as mock_log:
             assert _extract_linked_issue(raw, jira_keys=True) == 12
         mock_log.info.assert_called_once()
         assert mock_log.info.call_args.kwargs["signal"] == "none"
@@ -1700,7 +1700,7 @@ class TestPrimaryClosingReference:
 
     def test_primary_listed_first_still_logs_the_extra_closing_reference(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #1340", branch="fix/issue-1340", numbers=(1340, 12))
-        with patch("sova.dashboard.services.pr_service.log") as mock_log:
+        with patch("sova.work.pr_state.log") as mock_log:
             assert _extract_linked_issue(raw, jira_keys=True) == 1340
         mock_log.info.assert_called_once()
         assert mock_log.info.call_args.args[0] == "pr_service.multiple_closing_references"
@@ -1709,22 +1709,22 @@ class TestPrimaryClosingReference:
 
     def test_repeated_resolution_of_the_same_pr_head_logs_once(self) -> None:
         raw = {**self._raw(body="## Issue\n\nCloses #1354"), "headRefOid": "abc"}
-        with patch("sova.dashboard.services.pr_service.log") as mock_log:
+        with patch("sova.work.pr_state.log") as mock_log:
             _extract_linked_issue(raw, jira_keys=True)
-            _extract_all_linked_issues(raw, jira_keys=True)
+            extract_all_linked_issues(raw, jira_keys=True)
             _extract_linked_issue(raw, jira_keys=True)
         mock_log.warning.assert_called_once()
 
     def test_new_head_sha_logs_again(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #1354")
-        with patch("sova.dashboard.services.pr_service.log") as mock_log:
+        with patch("sova.work.pr_state.log") as mock_log:
             _extract_linked_issue({**raw, "headRefOid": "abc"}, jira_keys=True)
             _extract_linked_issue({**raw, "headRefOid": "def"}, jira_keys=True)
         assert mock_log.warning.call_count == 2
 
     def test_all_linked_issues_lists_primary_first(self) -> None:
         raw = self._raw(body="## Issue\n\nCloses #1354")
-        assert _extract_all_linked_issues(raw, jira_keys=True) == [1354, 12]
+        assert extract_all_linked_issues(raw, jira_keys=True) == [1354, 12]
 
     def test_pr_1351_body_resolves_to_its_own_issue(self) -> None:
         """The incident: GitHub listed #12 (from review-guidance prose) before #1340."""
@@ -1735,7 +1735,7 @@ class TestPrimaryClosingReference:
         )
         raw = self._raw(body=body, branch="fix/issue-1340", numbers=(12, 1340))
         assert _extract_linked_issue(raw, jira_keys=True) == 1340
-        assert _extract_all_linked_issues(raw, jira_keys=True) == [1340, 12]
+        assert extract_all_linked_issues(raw, jira_keys=True) == [1340, 12]
 
     def test_both_extractors_agree_on_primary(self) -> None:
         for raw in (
@@ -1744,7 +1744,7 @@ class TestPrimaryClosingReference:
             self._raw(),
             self._raw(numbers=(5, 6, 7), branch="feat/issue-7"),
         ):
-            assert _extract_all_linked_issues(raw, jira_keys=True)[0] == _extract_linked_issue(raw, jira_keys=True)
+            assert extract_all_linked_issues(raw, jira_keys=True)[0] == _extract_linked_issue(raw, jira_keys=True)
 
 
 _PLAIN_BOT_CR = {"state": "CHANGES_REQUESTED", "author": {"login": "bot[bot]"}}
@@ -1816,13 +1816,13 @@ class TestListOpenPrsWithState:
     ) -> None:
         """A GitHub task source never turns a PROJ-77 branch into issue 77; a Jira source still does."""
         from sova.config.models import ProjectConfig, TaskSourceConfig
-        from sova.dashboard.services import pr_service
+        from sova.work import pr_state
 
         for cache in ("_pr_cache", "_pr_cache_generation", "_pr_inflight", "_pr_fetch_failed_until"):
-            monkeypatch.setattr(pr_service, cache, {})
+            monkeypatch.setattr(pr_state, cache, {})
         monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         cfg = ProjectConfig(github_repo="owner/repo", github_user="me", task_source=TaskSourceConfig(type=source))
-        monkeypatch.setattr("sova.dashboard.services.pr_service.load_config", lambda _: cfg)
+        monkeypatch.setattr("sova.work.pr_state.load_config", lambda _: cfg)
         raw_prs = [{"number": 10, **_linked_raw("", "feat: [PROJ-77] Some change", "feat/PROJ-77-some-change")}]
         monkeypatch.setattr("sova.git.pr.list_open_prs", AsyncMock(return_value=raw_prs))
         monkeypatch.setattr("sova.git.pr.get_pr_review_data", AsyncMock(return_value={}))
@@ -1844,7 +1844,7 @@ class TestListOpenPrsWithState:
             seen_dirs.append(project_dir)
             raise RuntimeError("config error")
 
-        monkeypatch.setattr("sova.dashboard.services.pr_service.load_config", _raise_config)
+        monkeypatch.setattr("sova.work.pr_state.load_config", _raise_config)
         result = await list_open_prs_with_state()
         assert result == []
         assert seen_dirs == [tmp_path]
@@ -1858,7 +1858,7 @@ class TestListOpenPrsWithState:
         mock_cfg = MagicMock()
         mock_cfg.github_repo = ""
         load_config = MagicMock(return_value=mock_cfg)
-        monkeypatch.setattr("sova.dashboard.services.pr_service.load_config", load_config)
+        monkeypatch.setattr("sova.work.pr_state.load_config", load_config)
         result = await list_open_prs_with_state()
         assert result == []
         load_config.assert_called_once_with(tmp_path)
@@ -1872,7 +1872,7 @@ class TestListOpenPrsWithState:
         mock_cfg = MagicMock()
         mock_cfg.github_repo = "owner/repo"
         mock_cfg.github_user = "testuser"
-        monkeypatch.setattr("sova.dashboard.services.pr_service.load_config", lambda _: mock_cfg)
+        monkeypatch.setattr("sova.work.pr_state.load_config", lambda _: mock_cfg)
 
         raw_prs = [{"number": 10, "title": "Test"}]
         monkeypatch.setattr("sova.git.pr.list_open_prs", AsyncMock(return_value=raw_prs))
@@ -1881,7 +1881,7 @@ class TestListOpenPrsWithState:
             AsyncMock(side_effect=RuntimeError("thread count error")),
         )
         monkeypatch.setattr(
-            "sova.dashboard.services.pr_service._enrich_pr",
+            "sova.work.pr_state._enrich_pr",
             lambda pr, now: {**pr, "computed_state": "test"},
         )
 
@@ -1896,13 +1896,13 @@ class TestListOpenPrsWithState:
 
         monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         mock_cfg = MagicMock(github_repo="owner/verdict-wiring", github_user="sova-bot")
-        monkeypatch.setattr("sova.dashboard.services.pr_service.load_config", lambda _: mock_cfg)
+        monkeypatch.setattr("sova.work.pr_state.load_config", lambda _: mock_cfg)
         write_handoff_file(tmp_path, _handoff("revise", _HEAD, pr=10))
         raw_prs = [{"number": 10, "headRefOid": _HEAD}]
         monkeypatch.setattr("sova.git.pr.list_open_prs", AsyncMock(return_value=raw_prs))
         monkeypatch.setattr("sova.git.pr.get_pr_review_data", AsyncMock(return_value={10: _review_data([])}))
         monkeypatch.setattr(
-            "sova.dashboard.services.pr_service._enrich_pr",
+            "sova.work.pr_state._enrich_pr",
             lambda pr, now: {**pr, "computed_state": "test"},
         )
 
@@ -1919,13 +1919,13 @@ class TestListOpenPrsWithState:
         mock_cfg = MagicMock()
         mock_cfg.github_repo = "owner/repo"
         mock_cfg.github_user = "testuser"
-        monkeypatch.setattr("sova.dashboard.services.pr_service.load_config", lambda _: mock_cfg)
+        monkeypatch.setattr("sova.work.pr_state.load_config", lambda _: mock_cfg)
 
         raw_prs = [{"number": 10}]
         monkeypatch.setattr("sova.git.pr.list_open_prs", AsyncMock(return_value=raw_prs))
         monkeypatch.setattr("sova.git.pr.get_pr_review_data", AsyncMock(return_value={}))
         monkeypatch.setattr(
-            "sova.dashboard.services.pr_service._enrich_pr",
+            "sova.work.pr_state._enrich_pr",
             lambda pr, now: {**pr, "computed_state": "test"},
         )
 
@@ -1933,7 +1933,7 @@ class TestListOpenPrsWithState:
         async def mock_record(prs, *, repo, project_dir) -> None:
             pass
 
-        monkeypatch.setattr("sova.dashboard.services.pr_service._record_state_transitions", mock_record)
+        monkeypatch.setattr("sova.work.pr_state._record_state_transitions", mock_record)
 
         # Should not raise
         result = await list_open_prs_with_state()
@@ -1946,32 +1946,32 @@ class TestRecordStateTransitions:
     @pytest.mark.asyncio
     async def test_skips_prs_with_no_previous_state(self, monkeypatch, tmp_path: Path) -> None:
         """Test lines 523-524: early continue when prev is None."""
-        from sova.dashboard.services import pr_service
-        from sova.dashboard.services.pr_service import _record_state_transitions
+        from sova.work import pr_state
+        from sova.work.pr_state import _record_state_transitions
 
         # Clear any previous state
-        pr_service._last_known_states.clear()
+        pr_state._last_known_states.clear()
 
         prs = [{"number": 10, "computed_state": "approved"}]
         sessions = AsyncMock()
-        monkeypatch.setattr("sova.dashboard.services.pr_service.get_session", sessions)
+        monkeypatch.setattr("sova.work.pr_state.get_session", sessions)
         await _record_state_transitions(prs, repo="owner/repo", project_dir=tmp_path)
 
         sessions.assert_not_called()
-        assert pr_service._last_known_states[10] == "approved"
+        assert pr_state._last_known_states[10] == "approved"
 
     @pytest.mark.asyncio
     async def test_skips_prs_with_same_state(self, monkeypatch, tmp_path: Path) -> None:
         """Test lines 525-526: early continue when state == prev."""
-        from sova.dashboard.services import pr_service
-        from sova.dashboard.services.pr_service import _record_state_transitions
+        from sova.work import pr_state
+        from sova.work.pr_state import _record_state_transitions
 
         # Set previous state
-        pr_service._last_known_states[10] = "approved"
+        pr_state._last_known_states[10] = "approved"
 
         prs = [{"number": 10, "computed_state": "approved", "updated_at": "2026-08-01T12:00:00Z"}]
         sessions = AsyncMock()
-        monkeypatch.setattr("sova.dashboard.services.pr_service.get_session", sessions)
+        monkeypatch.setattr("sova.work.pr_state.get_session", sessions)
         await _record_state_transitions(prs, repo="owner/repo", project_dir=tmp_path)
 
         sessions.assert_not_called()
@@ -1979,25 +1979,25 @@ class TestRecordStateTransitions:
     @pytest.mark.asyncio
     async def test_skips_state_with_no_event_mapping(self, monkeypatch, tmp_path: Path) -> None:
         """Test lines 528-530: early continue when state has no event type mapping."""
-        from sova.dashboard.services import pr_service
-        from sova.dashboard.services.pr_service import _record_state_transitions
+        from sova.work import pr_state
+        from sova.work.pr_state import _record_state_transitions
 
         # Set previous state
-        pr_service._last_known_states[10] = "some_old_state"
+        pr_state._last_known_states[10] = "some_old_state"
 
         prs = [{"number": 10, "computed_state": "unknown_state", "updated_at": "2026-08-01T12:00:00Z"}]
         sessions = AsyncMock()
-        monkeypatch.setattr("sova.dashboard.services.pr_service.get_session", sessions)
+        monkeypatch.setattr("sova.work.pr_state.get_session", sessions)
         await _record_state_transitions(prs, repo="owner/repo", project_dir=tmp_path)
 
         sessions.assert_not_called()
-        assert pr_service._last_known_states[10] == "unknown_state"
+        assert pr_state._last_known_states[10] == "unknown_state"
 
     @pytest.mark.asyncio
     async def test_handles_event_write_exception_gracefully(self, monkeypatch, tmp_path) -> None:
         """Test lines 555-556: individual event write exception is logged but doesn't fail."""
-        from sova.dashboard.services import pr_service
-        from sova.dashboard.services.pr_service import _record_state_transitions
+        from sova.work import pr_state
+        from sova.work.pr_state import _record_state_transitions
 
         # Mock get_session to raise on commit
         async def mock_session(*args, **kwargs):
@@ -2016,10 +2016,10 @@ class TestRecordStateTransitions:
 
             return MockSession()
 
-        monkeypatch.setattr("sova.dashboard.services.pr_service.get_session", mock_session)
+        monkeypatch.setattr("sova.work.pr_state.get_session", mock_session)
 
         # Set previous state so transition happens
-        pr_service._last_known_states[10] = "draft"
+        pr_state._last_known_states[10] = "draft"
 
         prs = [
             {
@@ -2038,15 +2038,15 @@ class TestRecordStateTransitions:
     @pytest.mark.asyncio
     async def test_handles_session_exception_gracefully(self, monkeypatch, tmp_path) -> None:
         """Test outer exception handler catches session errors."""
-        from sova.dashboard.services import pr_service
-        from sova.dashboard.services.pr_service import _record_state_transitions
+        from sova.work import pr_state
+        from sova.work.pr_state import _record_state_transitions
 
         async def _raise_session(*args, **kwargs):
             raise RuntimeError("session error")
 
-        monkeypatch.setattr("sova.dashboard.services.pr_service.get_session", _raise_session)
+        monkeypatch.setattr("sova.work.pr_state.get_session", _raise_session)
 
-        pr_service._last_known_states[10] = "draft"
+        pr_state._last_known_states[10] = "draft"
         prs = [{"number": 10, "computed_state": "approved_ci_green", "updated_at": "2026-08-01T12:00:00Z"}]
 
         with capture_logs() as logs:
@@ -2057,44 +2057,44 @@ class TestRecordStateTransitions:
 
 class TestInvalidatePrCache:
     def setup_method(self) -> None:
-        from sova.dashboard.services import pr_service
+        from sova.work import pr_state
 
-        pr_service._pr_cache.clear()
-        pr_service._pr_cache_generation.clear()
+        pr_state._pr_cache.clear()
+        pr_state._pr_cache_generation.clear()
 
     def teardown_method(self) -> None:
-        from sova.dashboard.services import pr_service
+        from sova.work import pr_state
 
-        pr_service._pr_cache.clear()
-        pr_service._pr_cache_generation.clear()
+        pr_state._pr_cache.clear()
+        pr_state._pr_cache_generation.clear()
 
     def test_drops_every_user_entry_for_the_repo(self) -> None:
-        from sova.dashboard.services import pr_service
+        from sova.work import pr_state
 
-        pr_service._pr_cache[("owner/repo", "alice")] = (time.monotonic(), [])
-        pr_service._pr_cache[("owner/repo", "bob")] = (time.monotonic(), [])
+        pr_state._pr_cache[("owner/repo", "alice")] = (time.monotonic(), [])
+        pr_state._pr_cache[("owner/repo", "bob")] = (time.monotonic(), [])
 
-        pr_service.invalidate_pr_cache("owner/repo")
+        pr_state.invalidate_pr_cache("owner/repo")
 
-        assert pr_service._pr_cache == {}
+        assert pr_state._pr_cache == {}
 
     def test_keeps_other_repos(self) -> None:
-        from sova.dashboard.services import pr_service
+        from sova.work import pr_state
 
-        pr_service._pr_cache[("owner/other", "alice")] = (time.monotonic(), [])
+        pr_state._pr_cache[("owner/other", "alice")] = (time.monotonic(), [])
 
-        pr_service.invalidate_pr_cache("owner/repo")
+        pr_state.invalidate_pr_cache("owner/repo")
 
-        assert ("owner/other", "alice") in pr_service._pr_cache
+        assert ("owner/other", "alice") in pr_state._pr_cache
 
     def test_bumps_generation_for_dropped_entries(self) -> None:
-        from sova.dashboard.services import pr_service
+        from sova.work import pr_state
 
-        pr_service._pr_cache[("owner/repo", "alice")] = (time.monotonic(), [])
+        pr_state._pr_cache[("owner/repo", "alice")] = (time.monotonic(), [])
 
-        pr_service.invalidate_pr_cache("owner/repo")
+        pr_state.invalidate_pr_cache("owner/repo")
 
-        assert pr_service._pr_cache_generation[("owner/repo", "alice")] == 1
+        assert pr_state._pr_cache_generation[("owner/repo", "alice")] == 1
 
     @pytest.mark.asyncio
     async def test_in_flight_fetch_does_not_resurrect_stale_entry_after_invalidation(
@@ -2103,36 +2103,36 @@ class TestInvalidatePrCache:
         """A fetch started before invalidation must not repopulate the cache once it lands."""
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services import pr_service
+        from sova.work import pr_state
 
         monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         mock_cfg = MagicMock()
         mock_cfg.github_repo = "owner/repo"
         mock_cfg.github_user = "testuser"
-        monkeypatch.setattr("sova.dashboard.services.pr_service.load_config", lambda _: mock_cfg)
+        monkeypatch.setattr("sova.work.pr_state.load_config", lambda _: mock_cfg)
 
         async def _slow_list_open_prs(*_args: object, **_kwargs: object) -> list:
             # Invalidate mid-fetch, simulating an agent finishing while this
             # repo's PR list is already being refetched for another request.
-            pr_service.invalidate_pr_cache("owner/repo")
+            pr_state.invalidate_pr_cache("owner/repo")
             return [{"number": 10}]
 
         monkeypatch.setattr("sova.git.pr.list_open_prs", _slow_list_open_prs)
         monkeypatch.setattr("sova.git.pr.get_pr_review_data", AsyncMock(return_value={}))
         monkeypatch.setattr(
-            "sova.dashboard.services.pr_service._enrich_pr",
+            "sova.work.pr_state._enrich_pr",
             lambda pr, now: {**pr, "computed_state": "test"},
         )
 
         async def mock_record(prs, *, repo, project_dir) -> None:
             pass
 
-        monkeypatch.setattr("sova.dashboard.services.pr_service._record_state_transitions", mock_record)
+        monkeypatch.setattr("sova.work.pr_state._record_state_transitions", mock_record)
 
-        await pr_service.list_open_prs_with_state()
+        await pr_state.list_open_prs_with_state()
         # The invalidation fired after the fetch had already started, so the
         # result must not have been cached.
-        assert ("owner/repo", "testuser") not in pr_service._pr_cache
+        assert ("owner/repo", "testuser") not in pr_state._pr_cache
 
 
 _HEAD = "a" * 40
@@ -2250,3 +2250,85 @@ class TestResolveHeadVerdict:
 
     def test_abbreviated_marker_sha_matches_full_head(self) -> None:
         assert self._resolve(_review_data([_marker_review("revise", _HEAD[:7], "2026-01-01")])) == "revise"
+
+
+class TestSummarizeCiRollup:
+    """Tests for _summarize_ci: CI rollup aggregation."""
+
+    @pytest.mark.parametrize(
+        ("rollup", "expected"),
+        [
+            pytest.param(None, "none", id="none-rollup"),
+            pytest.param([], "none", id="empty-rollup"),
+            pytest.param(
+                [
+                    {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                ],
+                "passed",
+                id="all-success",
+            ),
+            # CANCELLED runs from a superseded push must not poison a later successful run.
+            pytest.param(
+                [
+                    {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "CANCELLED"},
+                    {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "CANCELLED"},
+                    {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                ],
+                "passed",
+                id="cancelled-plus-success",
+            ),
+            # CANCELLED without SUCCESS returns passed (via skipped-only path), not failed.
+            pytest.param(
+                [{"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "CANCELLED"}],
+                "passed",
+                id="cancelled-alone",
+            ),
+            pytest.param(
+                [
+                    {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"},
+                    {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                ],
+                "failed",
+                id="failure-plus-success",
+            ),
+            # A real failure dominates over cancelled runs.
+            pytest.param(
+                [
+                    {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "CANCELLED"},
+                    {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"},
+                ],
+                "failed",
+                id="cancelled-plus-failure",
+            ),
+            pytest.param(
+                [{"__typename": "CheckRun", "status": "IN_PROGRESS", "conclusion": None}],
+                "pending",
+                id="pending-check",
+            ),
+            pytest.param([{"__typename": "StatusContext", "state": "SUCCESS"}], "passed", id="status-context-success"),
+            pytest.param([{"__typename": "StatusContext", "state": "FAILURE"}], "failed", id="status-context-failure"),
+        ],
+    )
+    def test_summarizes_rollup(self, rollup: list[dict[str, object]] | None, expected: str) -> None:
+        assert _summarize_ci(rollup) == expected
+
+
+class TestExtractLinkedIssuePrecedence:
+    """Tests for _extract_linked_issue PR-vs-issue disambiguation."""
+
+    def test_prefers_closing_issues_references(self) -> None:
+        raw = {"closingIssuesReferences": [{"number": 42}], "body": "Closes #99"}
+        assert _extract_linked_issue(raw, jira_keys=True) == 42
+
+    def test_falls_back_to_body_parsing(self) -> None:
+        raw = {"closingIssuesReferences": [], "body": "Fixes #55"}
+        assert _extract_linked_issue(raw, jira_keys=True) == 55
+
+    def test_returns_none_when_no_link(self) -> None:
+        raw = {"closingIssuesReferences": [], "body": "No issue link"}
+        assert _extract_linked_issue(raw, jira_keys=True) is None
+
+    def test_handles_missing_fields(self) -> None:
+        assert _extract_linked_issue({}, jira_keys=True) is None

@@ -13,8 +13,8 @@ from starlette.responses import StreamingResponse
 
 from sova.config.context import get_project_dir
 from sova.dashboard.services import awareness_service, feed_activity_service
-from sova.dashboard.services.feed_service import FeedService, get_feed_service
 from sova.utils.logging import get_logger
+from sova.work.feed import FeedService, get_feed_service
 
 log = get_logger(component="dashboard.feed.router")
 

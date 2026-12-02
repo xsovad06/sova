@@ -1,7 +1,7 @@
 """Activity feed service: in-memory event bus with SSE streaming + DB history.
 
-Captures significant dashboard operations (agent lifecycle, batch progress,
-handoff state changes) and streams them to connected browser tabs via SSE.
+Captures significant operations (agent lifecycle, batch progress, handoff
+state changes, pipeline steps) and streams them to connected browser tabs via SSE.
 
 The in-memory ring buffer drives SSE fan-out and fast reconnection gap-fill.
 Events are also persisted to the ``feed_events`` table so the chat-style

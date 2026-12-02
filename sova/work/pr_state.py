@@ -1,4 +1,8 @@
-"""PR tracker service: lists open PRs with computed lifecycle state."""
+"""Open-PR state: lists open PRs with computed lifecycle state behind a shared per-repo cache.
+
+The log component (``dashboard.pr_service``) and the ``pr_service.*`` event names predate the move
+into ``sova.work`` and are kept unchanged so existing log queries still match.
+"""
 
 from __future__ import annotations
 
@@ -14,8 +18,6 @@ from typing import TYPE_CHECKING
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.config.loader import load_config
-from sova.dashboard.services.work_state import state_color, state_label
-from sova.dashboard.services.work_verdict import parse_review_history
 from sova.db.session import get_session
 from sova.git.pr import OPEN_PR_LIST_LIMIT, PROpenState, get_pr_open_state
 from sova.utils.gh import BRANCH_ISSUE_RE as _BRANCH_ISSUE_RE
@@ -23,6 +25,8 @@ from sova.utils.gh import TITLE_ISSUE_RE as _TITLE_ISSUE_RE
 from sova.utils.gh import choose_pr_issue, get_active_gh_user, parse_issue_links
 from sova.utils.logging import get_logger
 from sova.utils.markdown import extract_section, mask_fenced_blocks
+from sova.work.state import state_color, state_label
+from sova.work.verdict import parse_review_history
 
 if TYPE_CHECKING:
     from sova.config.models import ProjectConfig
@@ -172,7 +176,7 @@ def _title_or_branch_linked_issue(raw: dict, *, jira_keys: bool) -> int | None:
 
     Used only once closingIssuesReferences and body-keyword parsing have both
     come up empty, by both :func:`_extract_linked_issue` and
-    :func:`_extract_all_linked_issues` so they can't disagree on a PR with no
+    :func:`extract_all_linked_issues` so they can't disagree on a PR with no
     closing reference and no body keyword (e.g. a ``Part of #N`` PR whose
     body phrasing a future change misses). With *jira_keys* False the ``PROJ-N`` markers are skipped,
     so a GitHub-tracked PR on a ``feat/PROJ-77-...`` branch is not linked to GitHub issue 77.
@@ -192,7 +196,7 @@ def _title_or_branch_linked_issue(raw: dict, *, jira_keys: bool) -> int | None:
     return None
 
 
-def _closing_references(raw: dict) -> list[int]:
+def closing_references(raw: dict) -> list[int]:
     """Issue numbers GitHub lists in closingIssuesReferences, entries without a number skipped."""
     return [r["number"] for r in raw.get("closingIssuesReferences") or [] if r.get("number") is not None]
 
@@ -256,11 +260,11 @@ def _extract_linked_issue(raw: dict, *, jira_keys: bool) -> int | None:
     > body keywords (Closes/Fixes/Resolves/Part of #N, JIRA links)
     > title (#N or [PROJ-N]) > branch (issue-N or PROJ-N). The Jira forms count only with *jira_keys*.
     """
-    issues = _extract_all_linked_issues(raw, jira_keys=jira_keys)
+    issues = extract_all_linked_issues(raw, jira_keys=jira_keys)
     return issues[0] if issues else None
 
 
-def _extract_all_linked_issues(raw: dict, *, jira_keys: bool) -> list[int]:
+def extract_all_linked_issues(raw: dict, *, jira_keys: bool) -> list[int]:
     """Return all issue numbers linked to a PR from closingIssuesReferences, body,
     or (with the same fallback chain as :func:`_extract_linked_issue`) title/branch.
 
@@ -274,7 +278,7 @@ def _extract_all_linked_issues(raw: dict, *, jira_keys: bool) -> list[int]:
     otherwise turn a ``PROJ-N`` from another tracker into GitHub issue N. It has no default, so a new
     caller must decide from the task source rather than inherit Jira behavior.
     """
-    refs = _closing_references(raw)
+    refs = closing_references(raw)
     if refs:
         return _primary_closing_reference(refs, raw)
     single = parse_linked_issue(raw.get("body"), raw.get("headRefName") or "", jira_keys=jira_keys)
@@ -282,10 +286,6 @@ def _extract_all_linked_issues(raw: dict, *, jira_keys: bool) -> list[int]:
         return [single]
     fallback = _title_or_branch_linked_issue(raw, jira_keys=jira_keys)
     return [fallback] if fallback is not None else []
-
-
-extract_all_linked_issues = _extract_all_linked_issues  # for callers outside this module (the Work board)
-closing_references = _closing_references  # for callers outside this module (the Work board)
 
 
 def _summarize_ci(rollup: list[dict] | None) -> str:
@@ -381,7 +381,7 @@ def _stale_bot_review_state(
     return ComputedPRState.AWAITING_BOT_REREVIEW
 
 
-# Mirrors work_state.py's _MERGE_STATES_BLOCKED_BY_GITHUB/_MERGE_STATES_UNMERGEABLE: a
+# Mirrors sova.work.state's _MERGE_STATES_BLOCKED_BY_GITHUB/_MERGE_STATES_UNMERGEABLE: a
 # GitHub mergeStateStatus of BLOCKED (e.g. branch protection awaiting a required review)
 # or DIRTY (a real conflict) must never be masked by an otherwise-green ci_status/mergeable
 # reading, since this is the signal sova/supervisor/pr_monitor.py's notify_on_ready_to_merge
@@ -582,7 +582,7 @@ def _enrich_pr(raw: dict, now: float) -> dict:
     """Transform a raw gh pr list entry into a PR tracker dict.
 
     ``raw["_jira_keys"]`` (default True) says whether a Jira key may stand in for the linked issue
-    number (see :func:`_extract_all_linked_issues`).
+    number (see :func:`extract_all_linked_issues`).
     """
     ci_status = _summarize_ci(raw.get("statusCheckRollup"))
     review_decision = raw.get("reviewDecision") or ""
@@ -609,7 +609,7 @@ def _enrich_pr(raw: dict, now: float) -> dict:
     labels = _extract_pr_labels(raw)
     pr_assignees = _extract_pr_assignees(raw)
     commit_count = _count_pr_commits(raw)
-    linked_issues = _extract_all_linked_issues(raw, jira_keys=raw.get("_jira_keys", True))
+    linked_issues = extract_all_linked_issues(raw, jira_keys=raw.get("_jira_keys", True))
 
     return {
         "number": raw["number"],
@@ -665,17 +665,24 @@ def get_unresolved_thread_count(pr_data: dict) -> int | None:
     return max(0, total - resolved)
 
 
-async def list_open_prs_with_state(project_dir: Path | None = None, *, raise_on_error: bool = False) -> list[dict]:
+async def list_open_prs_with_state(
+    project_dir: Path | None = None,
+    *,
+    raise_on_error: bool = False,
+    default_project_dir: Path | None = None,
+) -> list[dict]:
     """List all open PRs with computed state. Cached per-repo for 120s.
 
     When raise_on_error=True, config/retrieval failures propagate instead of
     returning [] (so callers can distinguish "no PRs" from "retrieval failed").
+    *default_project_dir* is the last fallback before the cwd when neither
+    *project_dir* nor the request contextvar names a project; a dashboard caller
+    passes its startup default, and every other caller passes *project_dir*.
     """
     from sova.config.context import resolve_project_dir
-    from sova.dashboard.services.agent_pool import get_default_project_dir
     from sova.git.pr import PRLookupError
 
-    project_dir = resolve_project_dir(project_dir, default_project_dir=get_default_project_dir())
+    project_dir = resolve_project_dir(project_dir, default_project_dir=default_project_dir)
 
     try:
         cfg = load_config(project_dir)

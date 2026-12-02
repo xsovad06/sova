@@ -59,7 +59,7 @@ function sovaColor(key) {
 }
 
 /* State colors. The API decides which token a state gets (state_color, from
-   sova/dashboard/services/work_state.py); these two lookups only turn a token into
+   sova/work/state.py); these two lookups only turn a token into
    badge classes or a hex, so no page keeps its own state-to-color table. */
 var STATE_BADGE_CLASSES = {
   'gray':         'bg-gray-600/30 text-gray-400',

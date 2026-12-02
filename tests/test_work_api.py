@@ -930,7 +930,8 @@ class TestWorkItemAwaitingApprovalFallback:
 
     def test_build_task_item_awaiting_approval_no_handoff(self) -> None:
         """When last run is awaiting_approval with no handoff, state is SPEC_REVIEW with resume action."""
-        from sova.dashboard.services.work_item_service import WorkItemState, _build_task_item
+        from sova.dashboard.services.work_item_service import _build_task_item
+        from sova.work.state import WorkItemState
 
         task = {
             "issue": 99,
@@ -945,7 +946,8 @@ class TestWorkItemAwaitingApprovalFallback:
 
     def test_awaiting_approval_no_handoff_synthesizes_spec_actions(self) -> None:
         """When handoff file is missing, synthesize approve/reject actions for the UI."""
-        from sova.dashboard.services.work_item_service import WorkItemState, _build_task_item
+        from sova.dashboard.services.work_item_service import _build_task_item
+        from sova.work.state import WorkItemState
 
         task = {
             "issue": 258,
@@ -964,7 +966,8 @@ class TestWorkItemAwaitingApprovalFallback:
 
     def test_awaiting_approval_with_handoff_uses_handoff_actions(self) -> None:
         """When handoff file exists, use its actions instead of synthesized ones."""
-        from sova.dashboard.services.work_item_service import WorkItemState, _build_task_item
+        from sova.dashboard.services.work_item_service import _build_task_item
+        from sova.work.state import WorkItemState
 
         task = {
             "issue": 99,
@@ -980,7 +983,8 @@ class TestWorkItemAwaitingApprovalFallback:
 
     def test_build_task_item_awaiting_approval_with_handoff(self) -> None:
         """When handoff is present, handoff takes priority over last_run_status."""
-        from sova.dashboard.services.work_item_service import WorkItemState, _build_task_item
+        from sova.dashboard.services.work_item_service import _build_task_item
+        from sova.work.state import WorkItemState
 
         task = {
             "issue": 99,
@@ -995,7 +999,8 @@ class TestWorkItemAwaitingApprovalFallback:
 
     def test_build_task_item_no_awaiting_approval(self) -> None:
         """Without awaiting_approval, normal state computation proceeds."""
-        from sova.dashboard.services.work_item_service import WorkItemState, _build_task_item
+        from sova.dashboard.services.work_item_service import _build_task_item
+        from sova.work.state import WorkItemState
 
         task = {
             "issue": 99,

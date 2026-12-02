@@ -1547,8 +1547,9 @@ class TestFetchPrMapUnknownState:
         mock_prs = [
             {"number": 1, "url": "", "computed_state": "totally_unknown", "state_label": "", "linked_issues": [10]},
         ]
-        with patch("sova.dashboard.services.pr_service.list_open_prs_with_state", return_value=mock_prs):
+        with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
             result = await _fetch_pr_map()
+        listing.assert_awaited_once()
 
         assert result[10]["pr_state"] == "awaiting_review"
 
@@ -1556,11 +1557,12 @@ class TestFetchPrMapUnknownState:
     async def test_missing_computed_state_label_follows_the_awaiting_review_fallback(self) -> None:
         """pr_state falls back to awaiting_review; the label and dot must not say "Unknown" beside it."""
         from sova.dashboard.routers.dependencies import _fetch_pr_map
-        from sova.dashboard.services.work_state import state_color, state_label
+        from sova.work.state import state_color, state_label
 
         mock_prs = [{"number": 1, "url": "", "linked_issues": [10]}]
-        with patch("sova.dashboard.services.pr_service.list_open_prs_with_state", return_value=mock_prs):
+        with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
             result = await _fetch_pr_map()
+        listing.assert_awaited_once()
 
         assert result[10]["pr_state"] == "awaiting_review"
         assert result[10]["pr_state_label"] == state_label("awaiting_review") != "Unknown"
@@ -1573,8 +1575,9 @@ class TestFetchPrMapUnknownState:
         mock_prs = [
             {"number": 1, "url": "", "computed_state": "draft", "state_label": "", "linked_issues": None},
         ]
-        with patch("sova.dashboard.services.pr_service.list_open_prs_with_state", return_value=mock_prs):
+        with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
             result = await _fetch_pr_map()
+        listing.assert_awaited_once()
 
         assert result == {}
 
@@ -1600,8 +1603,9 @@ class TestFetchPrMap:
                 "linked_issues": [20],
             },
         ]
-        with patch("sova.dashboard.services.pr_service.list_open_prs_with_state", return_value=mock_prs):
+        with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
             result = await _fetch_pr_map()
+        listing.assert_awaited_once()
 
         assert 10 in result
         assert result[10]["pr_number"] == 42
@@ -1618,8 +1622,9 @@ class TestFetchPrMap:
         mock_prs = [
             {"number": 7, "url": "", "computed_state": "conflicted", "state_label": "Conflicts", "linked_issues": [30]},
         ]
-        with patch("sova.dashboard.services.pr_service.list_open_prs_with_state", return_value=mock_prs):
+        with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
             result = await _fetch_pr_map()
+        listing.assert_awaited_once()
 
         assert result[30]["pr_state"] == "conflicted"
 
@@ -1630,7 +1635,7 @@ class TestFetchPrMap:
         rebase endpoint (attempt_auto_rebase), not address-pr: that command
         addresses review findings and CI failures, never merge conflicts."""
         from sova.dashboard.routers.dependencies import _PR_STATE_ACTIONS, _PR_STATE_MAP
-        from sova.dashboard.services.pr_service import ComputedPRState
+        from sova.work.pr_state import ComputedPRState
 
         assert _PR_STATE_MAP[ComputedPRState.CONFLICTED] == "conflicted"
         actions = _PR_STATE_ACTIONS["conflicted"]
@@ -1646,8 +1651,9 @@ class TestFetchPrMap:
             {"number": 10, "url": "", "computed_state": "ci_failed", "state_label": "", "linked_issues": [5]},
             {"number": 20, "url": "", "computed_state": "approved_ci_green", "state_label": "", "linked_issues": [5]},
         ]
-        with patch("sova.dashboard.services.pr_service.list_open_prs_with_state", return_value=mock_prs):
+        with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
             result = await _fetch_pr_map()
+        listing.assert_awaited_once()
 
         assert result[5]["pr_number"] == 20
 
@@ -1656,7 +1662,7 @@ class TestFetchPrMap:
         from sova.dashboard.routers.dependencies import _fetch_pr_map
 
         with patch(
-            "sova.dashboard.services.pr_service.list_open_prs_with_state",
+            "sova.work.pr_state.list_open_prs_with_state",
             side_effect=RuntimeError("API error"),
         ):
             result = await _fetch_pr_map()
@@ -1668,8 +1674,9 @@ class TestFetchPrMap:
         from sova.dashboard.routers.dependencies import _fetch_pr_map
 
         mock_prs = [{"number": 42, "url": "", "computed_state": "draft", "state_label": "", "linked_issues": []}]
-        with patch("sova.dashboard.services.pr_service.list_open_prs_with_state", return_value=mock_prs):
+        with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
             result = await _fetch_pr_map()
+        listing.assert_awaited_once()
 
         assert result == {}
 
@@ -2110,7 +2117,7 @@ class TestDependencyAPI:
             p2,
             p3,
             patch(
-                "sova.dashboard.services.pr_service.list_open_prs_with_state",
+                "sova.work.pr_state.list_open_prs_with_state",
                 new_callable=AsyncMock,
                 side_effect=KeyError("linked_issues"),
             ),

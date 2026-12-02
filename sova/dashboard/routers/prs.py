@@ -8,8 +8,8 @@ from sova.config.context import resolve_project_dir
 from sova.config.loader import load_config
 from sova.dashboard.config_errors import load_config_or_http
 from sova.dashboard.services.agent_pool import get_default_project_dir
-from sova.dashboard.services.pr_service import list_open_prs_with_state
 from sova.git.pr import PRLookupError
+from sova.work.pr_state import list_open_prs_with_state
 
 router = APIRouter(prefix="/prs", tags=["prs"])
 
@@ -22,7 +22,7 @@ async def get_open_prs() -> dict:
     there are no open PRs and replace its last good list.
     """
     try:
-        prs = await list_open_prs_with_state(raise_on_error=True)
+        prs = await list_open_prs_with_state(raise_on_error=True, default_project_dir=get_default_project_dir())
     except PRLookupError:
         raise HTTPException(status_code=502, detail="Failed to load open PRs") from None
     return {"prs": prs}

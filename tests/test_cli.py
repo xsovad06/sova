@@ -2466,7 +2466,8 @@ class TestMergeSubjectCommand:
             ) as self.sole_squash_mock,
         ):
             args = ["merge-subject", "42", "--project", "."]
-            return runner.invoke(app, [*args, "--validate-only"] if validate_only else args)
+            # A wide terminal keeps the configured scope list and the hint after it on one line.
+            return runner.invoke(app, [*args, "--validate-only"] if validate_only else args, env={"COLUMNS": "400"})
 
     def test_squash_prints_the_subject(self) -> None:
         result = self._invoke()
@@ -2657,7 +2658,8 @@ class TestMergeSubjectCommand:
     def test_scope_hint_for_a_jira_title_says_the_scope_is_optional_after_the_key(self) -> None:
         result = self._invoke(title="[PROJ-7] perf: x", is_jira=True)
 
-        assert "(a scope is optional only after a [KEY-N] ticket key)" in result.output
+        # The scope list is long enough that the terminal may wrap the hint, so compare with whitespace collapsed.
+        assert "(a scope is optional only after a [KEY-N] ticket key)" in " ".join(result.output.split())
 
     def test_bracket_prefixed_title_is_rejected_for_a_github_project(self) -> None:
         result = self._invoke(title="[WIP-1] feat: add widget")

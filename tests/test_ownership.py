@@ -15,11 +15,11 @@ from structlog.testing import capture_logs
 from sova.config.models import ProjectConfig, SupervisorConfig
 from sova.core.ownership import Ownership, check_ownership, issue_owned_by_other, pr_owned_by_other
 from sova.dashboard.services.agent_validation import GH_LOGIN_MISMATCH, OWNED_BY_OTHER, check_write_ownership
-from sova.dashboard.services.work_state import PRFacts, WorkItemState, resolve_next_action
 from sova.ipc.handoff import DashboardHandoff
 from sova.supervisor.gates.ownership import check_ownership_gate
 from sova.utils.gh import get_acting_gh_login as _real_get_acting_gh_login  # before conftest stubs it
 from sova.utils.shell import ShellResult
+from sova.work.state import PRFacts, WorkItemState, resolve_next_action
 
 _AUTHOR = "sova.core.ownership.get_pr_author"
 _CONFIG = "sova.dashboard.services.agent_validation.load_config"
@@ -438,7 +438,7 @@ class TestResolverOwnership:
     def test_board_entry_of_another_logins_issue_has_no_start(self) -> None:
         from sova.dashboard.services.work_board_service import _item_entry
         from sova.dashboard.services.work_item_service import _build_task_item
-        from sova.dashboard.services.work_state import WorkStage
+        from sova.work.state import WorkStage
 
         task = {"issue": "7", "state": "researched", "assignees": ["bob"], "title": "t"}
         item = _build_task_item(task, None, None, None, github_user="alice")
@@ -603,9 +603,9 @@ class TestActingLoginReadFailures:
 
 class TestBoardOwnershipFallbacks:
     def test_pr_author_object_is_flattened_to_its_login(self) -> None:
-        from sova.dashboard.services.work_state import _build_pr_facts
+        from sova.work.state import build_pr_facts
 
-        facts = _build_pr_facts(
+        facts = build_pr_facts(
             {"number": 12, "author": {"login": "bob"}}, None, external_reviews_enabled=False, github_user="alice"
         )
         assert facts.pr_author == "bob"
