@@ -75,7 +75,7 @@ class TestPropose:
     ) -> None:
         cid, message_id = await _running_conversation(client)
 
-        with patch("sova.dashboard.services.control_service.start_agent", new_callable=AsyncMock) as start:
+        with patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock) as start:
             response = await client.post(f"/api/conversations/{cid}/proposals", json=_START)
 
         assert response.status_code == 200, response.text
@@ -233,7 +233,7 @@ def _confirm(client: AsyncClient, cid: int, proposal: dict, fingerprint: str | N
 def started() -> Any:
     """The start service the start_run kind calls, answering a started run; plus the Activity line emitter."""
     with (
-        patch("sova.dashboard.services.control_service.start_agent", new_callable=AsyncMock) as start,
+        patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock) as start,
         patch(f"{_ACTIONS}._require_request_project"),
         patch(f"{_ACTIONS}.emit_safe") as emit,
     ):

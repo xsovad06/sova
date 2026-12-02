@@ -44,7 +44,7 @@ MIN_RUNS_FOR_RATE = 10
 _STEP_TIMEOUT_MARKER = "step_hard_timeout"
 _FIX_LLM_TIMEOUT_PREFIX = "fix_llm_timeout on cycle"
 _FIX_LLM_FAILED_PREFIX = "fix_llm_failed on cycle"
-# Optional sign: _build_exit_failure_message() (agent_db.py) is fed the raw
+# Optional sign: _build_exit_failure_message() (sova/runs/db.py) is fed the raw
 # process exit_code, which can be negative under asyncio's signal-termination
 # convention (e.g. -9/-15 for SIGKILL/SIGTERM, including an OOM kill).
 _PROCESS_EXIT_RE = re.compile(r"^process exited with code -?\d+")
@@ -353,7 +353,7 @@ _ADDRESS_REVIEW_STEP = "address_review"
 _UNKNOWN_ROLE = "unknown"
 _COMMAND_ROLE_PREFIX = "command:"
 
-# CostRecord.phase for an agent-session run (agent_db.py), which is not a pipeline
+# CostRecord.phase for an agent-session run (sova/runs/db.py), which is not a pipeline
 # step: a command:* run's usage is reported per command phase from phase_usage instead.
 _AGENT_SESSION_PHASE = "agent"
 

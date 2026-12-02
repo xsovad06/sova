@@ -590,7 +590,7 @@ class TestStaleCommandsGate:
 
 class TestStaleCommandPreSpawnCheck:
     def test_stale_command_blocks(self, project: Path, cfg: ProjectConfig) -> None:
-        from sova.dashboard.services.agent_validation import check_stale_command
+        from sova.runs.validation import check_stale_command
 
         _age_manifest_entry(project, "rearrange-commits.md", "old recipe\n")
 
@@ -602,27 +602,27 @@ class TestStaleCommandPreSpawnCheck:
         assert "/rearrange-commits" in block["error"]
 
     def test_current_command_passes(self, project: Path, cfg: ProjectConfig) -> None:
-        from sova.dashboard.services.agent_validation import check_stale_command
+        from sova.runs.validation import check_stale_command
 
         with patch("sova.commands.staleness.load_config", return_value=cfg):
             assert check_stale_command(project, "review-full") is None
 
     def test_non_safety_command_skips_config_load(self, project: Path) -> None:
         """Every dashboard command passes through here: only the safety-critical ones may pay for a config load."""
-        from sova.dashboard.services.agent_validation import check_stale_command
+        from sova.runs.validation import check_stale_command
 
         # find_stale_command loads the config through the binding in sova.commands.staleness; the
         # agent_validation binding is patched too so a future direct load there is caught as well.
         mock_load = MagicMock()
         with (
             patch("sova.commands.staleness.load_config", mock_load),
-            patch("sova.dashboard.services.agent_validation.load_config", mock_load),
+            patch("sova.runs.validation.load_config", mock_load),
         ):
             assert check_stale_command(project, "agent-resume") is None
         mock_load.assert_not_called()
 
     def test_unevaluable_check_fails_open(self, project: Path) -> None:
-        from sova.dashboard.services.agent_validation import check_stale_command
+        from sova.runs.validation import check_stale_command
 
         with patch("sova.commands.staleness.load_config", side_effect=RuntimeError("boom")):
             assert check_stale_command(project, "address-pr") is None
@@ -630,24 +630,24 @@ class TestStaleCommandPreSpawnCheck:
 
 class TestStartCommandStaleBlock:
     async def test_start_command_returns_block_without_spawning(self) -> None:
-        from sova.dashboard.services.agent_lifecycle import start_command
+        from sova.runs.lifecycle import start_command
 
         block = {"code": "stale_command", "error": "/address-pr is out of date"}
         capture_sha = AsyncMock()
         with (
             patch(
-                "sova.dashboard.services.agent_lifecycle._get_project_agents",
+                "sova.runs.lifecycle._get_project_agents",
                 return_value=MagicMock(project_dir=Path("/tmp")),
             ),
             patch(
-                "sova.dashboard.services.agent_lifecycle._resolve_command_context",
+                "sova.runs.lifecycle._resolve_command_context",
                 new_callable=AsyncMock,
                 return_value=(7, "42"),
             ),
-            patch("sova.dashboard.services.agent_lifecycle.check_memory_pressure", return_value=(None, None)),
-            patch("sova.dashboard.services.agent_lifecycle.check_network_connectivity", return_value=(None, None)),
-            patch("sova.dashboard.services.agent_lifecycle.check_stale_command", return_value=block) as mock_stale,
-            patch("sova.dashboard.services.agent_db._capture_pr_head_sha", capture_sha),
+            patch("sova.runs.lifecycle.check_memory_pressure", return_value=(None, None)),
+            patch("sova.runs.lifecycle.check_network_connectivity", return_value=(None, None)),
+            patch("sova.runs.lifecycle.check_stale_command", return_value=block) as mock_stale,
+            patch("sova.runs.db._capture_pr_head_sha", capture_sha),
         ):
             result = await start_command("address-pr", {"pr": 7})
 
@@ -658,7 +658,7 @@ class TestStartCommandStaleBlock:
     async def test_start_command_blocks_an_outdated_copy_on_the_worktree_branch(self, tmp_path: Path) -> None:
         import asyncio
 
-        from sova.dashboard.services.agent_lifecycle import start_command
+        from sova.runs.lifecycle import start_command
 
         project_dir = tmp_path / "primary"
         worktree = tmp_path / "worktree"
@@ -668,23 +668,21 @@ class TestStartCommandStaleBlock:
         block = {"code": "stale_command", "error": "branch copy of /address-pr is out of date"}
         create_run = AsyncMock()
         with (
-            patch("sova.dashboard.services.agent_lifecycle._get_project_agents", return_value=pa),
+            patch("sova.runs.lifecycle._get_project_agents", return_value=pa),
             patch(
-                "sova.dashboard.services.agent_lifecycle._resolve_command_context",
+                "sova.runs.lifecycle._resolve_command_context",
                 new_callable=AsyncMock,
                 return_value=(7, "42"),
             ),
-            patch("sova.dashboard.services.agent_lifecycle.check_memory_pressure", return_value=(None, None)),
-            patch("sova.dashboard.services.agent_lifecycle.check_network_connectivity", return_value=(None, None)),
-            patch(
-                "sova.dashboard.services.agent_lifecycle.check_stale_command", side_effect=[None, block]
-            ) as mock_stale,
-            patch("sova.dashboard.services.agent_db._capture_pr_head_sha", AsyncMock(return_value="abc")),
-            patch("sova.dashboard.services.agent_lifecycle._check_issue_conflict", AsyncMock(return_value=None)),
-            patch("sova.dashboard.services.agent_lifecycle._evict_completed_for_issue"),
-            patch("sova.dashboard.services.agent_lifecycle._resolve_branch_name", AsyncMock(return_value="feat/x")),
-            patch("sova.dashboard.services.agent_lifecycle._resolve_issue_worktree", AsyncMock(return_value=worktree)),
-            patch("sova.dashboard.services.agent_lifecycle._create_task_run", create_run),
+            patch("sova.runs.lifecycle.check_memory_pressure", return_value=(None, None)),
+            patch("sova.runs.lifecycle.check_network_connectivity", return_value=(None, None)),
+            patch("sova.runs.lifecycle.check_stale_command", side_effect=[None, block]) as mock_stale,
+            patch("sova.runs.db._capture_pr_head_sha", AsyncMock(return_value="abc")),
+            patch("sova.runs.lifecycle._check_issue_conflict", AsyncMock(return_value=None)),
+            patch("sova.runs.lifecycle._evict_completed_for_issue"),
+            patch("sova.runs.lifecycle._resolve_branch_name", AsyncMock(return_value="feat/x")),
+            patch("sova.runs.lifecycle._resolve_issue_worktree", AsyncMock(return_value=worktree)),
+            patch("sova.runs.lifecycle._create_task_run", create_run),
         ):
             result = await start_command("address-pr", {"pr": 7})
 

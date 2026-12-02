@@ -70,7 +70,7 @@ def resolve_project(project_dir: Path | None) -> Path | None:
     a broadcast for ``None`` would find no socket and every tab would miss the change."""
     if project_dir is not None:
         return project_dir
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
 
     return get_default_project_dir()
 

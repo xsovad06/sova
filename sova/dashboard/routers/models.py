@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException
 
 from sova.config.context import resolve_project_dir
 from sova.dashboard.services import models_service
-from sova.dashboard.services.agent_pool import get_default_project_dir
+from sova.runs.pool import get_default_project_dir
 from sova.utils.logging import get_logger
 
 router = APIRouter(prefix="/models")

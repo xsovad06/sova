@@ -54,8 +54,8 @@ SOVA has four main components:
 - **Multi-agent control**: concurrent agents per project with slot limits; `start_agent()` and `start_command()` both call `_check_issue_conflict()`, which rejects a same-issue duplicate found in memory or in the DB (alive PID) and is skipped under `force=True` (full entry: docs/architecture-deep-dive.md).
 - **Batch operations**: triage/harden many issues concurrently (`asyncio.Semaphore`, `DEFAULT_CONCURRENCY`) with a global progress bar (full entry: docs/architecture-deep-dive.md).
 - **Conversations propose, users confirm**: `sova_propose_action` stores a proposal; confirm claims it once and runs it only on an unchanged preview fingerprint (full entry: docs/architecture-deep-dive.md, "Conversation actions").
-- **Handoff system**: agents write `.claude/agent-control/handoff.json`; `_process_auto_handoff()` (`agent_handoff.py`) auto-triggers `auto_execute=True` actions after agent exit, per `pipeline.auto_handoff` / `pipeline.auto_address_review` (full entry: docs/architecture-deep-dive.md).
-- **Claude command execution**: `agent_lifecycle.start_command()` runs Claude Code commands from handoff actions (re-exported via `control_service` facade)
+- **Handoff system**: agents write `.claude/agent-control/handoff.json`; `_process_auto_handoff()` (`sova/runs/handoff.py`) auto-triggers `auto_execute=True` actions after agent exit, per `pipeline.auto_handoff` / `pipeline.auto_address_review` (full entry: docs/architecture-deep-dive.md).
+- **Claude command execution**: `sova.runs.lifecycle.start_command()` runs Claude Code commands from handoff actions
 - Tests: `tests/test_*_api.py`, `tests/test_agent_*.py`, `tests/test_dashboard_app.py` (pytest + httpx ASGITransport, in-memory SQLite), via `make test-py`
 
 ### 4. Scheduler (`sova/scheduler/`)

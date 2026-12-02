@@ -3446,11 +3446,11 @@ async def test_resolve_issue_worktree_skips_when_wt_id_all_hyphens(tmp_path) -> 
     """Branch names of only path separators must not trigger create_worktree."""
     from unittest.mock import AsyncMock, patch
 
-    from sova.dashboard.services.agent_context import _resolve_issue_worktree
+    from sova.runs.context import _resolve_issue_worktree
 
     with (
         patch(
-            "sova.dashboard.services.agent_context.find_worktree_by_branch",
+            "sova.runs.context.find_worktree_by_branch",
             new_callable=AsyncMock,
             return_value=None,
         ),

@@ -1031,7 +1031,7 @@ _FIXTURE = Path(__file__).parent / "fixtures" / "address_pr_two_markers.stream.j
 
 
 def _command_agent(role: str = "command:address-pr") -> Any:
-    from sova.dashboard.services.agent_pool import AgentState
+    from sova.runs.pool import AgentState
 
     return AgentState(run_id=1, issue="1336", role=role, process=MagicMock(), project_dir=Path("."))
 
@@ -1044,7 +1044,7 @@ class TestStreamReplay:
     """
 
     def test_phase_breakdown_from_a_recorded_stream(self) -> None:
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         agent = _command_agent()
         for line in _FIXTURE.read_text(encoding="utf-8").splitlines():
@@ -1064,7 +1064,7 @@ class TestStreamReplay:
     def test_num_turns_sums_across_result_events(self) -> None:
         """A session that resumes after background tasks emits one result per segment, each with its own
         num_turns (run 2915: 43, 1, 4, 3, 1, 1 and 9), while total_cost_usd is cumulative."""
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         agent = _command_agent()
         for turns, cost in ((43, 2.49), (1, 2.54), (9, 3.42)):
@@ -1076,7 +1076,7 @@ class TestStreamReplay:
     def test_token_usage_sums_across_result_events(self) -> None:
         """Each segment reports its own usage while total_cost_usd is cumulative: the tokens are summed, the
         cost is the last event's. A zero segment adds nothing and an unreported cache write keeps the total."""
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         agent = _command_agent()
         assert agent.last_result_cache_write_tokens is None
@@ -1102,7 +1102,7 @@ class TestStreamReplay:
     def test_a_field_no_result_event_reported_stays_none(self) -> None:
         """build_claude_cli_result() fills a missing usage key with 0, so the parser must read the raw event: a
         result without usage, or with a malformed value, adds nothing and never turns NULL into 0."""
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         agent = _command_agent()
         for event in (
@@ -1122,8 +1122,8 @@ class TestStreamReplay:
     def test_single_result_event_matches_build_claude_cli_result(self) -> None:
         """One realistic CLI result event records what build_claude_cli_result() reads from it, so the two
         parsers cannot drift apart on the key names."""
-        from sova.dashboard.services.agent_output import _parse_stream_line
         from sova.llm.models import build_claude_cli_result
+        from sova.runs.output import _parse_stream_line
 
         event = {
             "type": "result",
@@ -1157,7 +1157,7 @@ class TestStreamReplay:
         assert agent.last_result_num_turns == expected.num_turns == 12
 
     def test_num_turns_stays_none_when_no_result_event_reports_it(self) -> None:
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         agent = _command_agent()
         _parse_stream_line(json.dumps({"type": "result", "total_cost_usd": 1.0}), agent)
@@ -1166,7 +1166,7 @@ class TestStreamReplay:
         assert agent.last_result_num_turns is None
 
     def test_a_result_without_num_turns_keeps_the_running_total(self) -> None:
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         agent = _command_agent()
         _parse_stream_line(json.dumps({"type": "result", "num_turns": 5}), agent)
@@ -1194,12 +1194,12 @@ class TestStreamReplay:
         self, total: int | None, usage: dict[str, Any], expected: int | None
     ) -> None:
         """A bool (an int subclass), a negative, a float or a string adds nothing and keeps the running total."""
-        from sova.dashboard.services.agent_output import _add_reported_tokens
+        from sova.runs.output import _add_reported_tokens
 
         assert _add_reported_tokens(total, usage, "input_tokens") == expected
 
     def test_result_event_with_bool_or_negative_tokens_keeps_the_totals(self) -> None:
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         agent = _command_agent()
         _parse_stream_line(json.dumps({"type": "result", "usage": {"input_tokens": 20, "output_tokens": 4}}), agent)
@@ -1242,7 +1242,7 @@ class TestFinalizeWritesTurnsAndPhases:
             return run.id
 
     def _replayed_agent(self, run_id: int) -> Any:
-        from sova.dashboard.services.agent_output import _parse_stream_line
+        from sova.runs.output import _parse_stream_line
 
         agent = _command_agent()
         agent.run_id = run_id
@@ -1254,9 +1254,9 @@ class TestFinalizeWritesTurnsAndPhases:
     async def test_finalize_writes_phase_usage_and_agent_record_turns(self) -> None:
         from sqlalchemy import select
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
         from sova.db.models import CostRecord, TaskRun
         from sova.db.session import get_session
+        from sova.runs.db import _finalize_task_run
 
         run_id = await self._run("running")
         await _finalize_task_run(run_id, exit_code=0, agent=self._replayed_agent(run_id))
@@ -1274,10 +1274,10 @@ class TestFinalizeWritesTurnsAndPhases:
         write no segment reported is stored as NULL."""
         from sqlalchemy import select
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
-        from sova.dashboard.services.agent_output import _parse_stream_line
         from sova.db.models import CostRecord
         from sova.db.session import get_session
+        from sova.runs.db import _finalize_task_run
+        from sova.runs.output import _parse_stream_line
 
         run_id = await self._run("running")
         agent = _command_agent()
@@ -1302,10 +1302,10 @@ class TestFinalizeWritesTurnsAndPhases:
         written, the cache read and write columns are NULL, and the combined cache_tokens is 0, not a crash."""
         from sqlalchemy import select
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
-        from sova.dashboard.services.agent_output import _parse_stream_line
         from sova.db.models import CostRecord
         from sova.db.session import get_session
+        from sova.runs.db import _finalize_task_run
+        from sova.runs.output import _parse_stream_line
 
         run_id = await self._run("running")
         agent = _command_agent()
@@ -1327,9 +1327,9 @@ class TestFinalizeWritesTurnsAndPhases:
 
     async def test_phase_usage_written_when_the_run_is_already_terminal(self) -> None:
         """The terminal-status early return must not drop the breakdown."""
-        from sova.dashboard.services.agent_db import _finalize_task_run
         from sova.db.models import TaskRun
         from sova.db.session import get_session
+        from sova.runs.db import _finalize_task_run
 
         run_id = await self._run("done")
         await _finalize_task_run(run_id, exit_code=0, agent=self._replayed_agent(run_id))
@@ -1342,9 +1342,9 @@ class TestFinalizeWritesTurnsAndPhases:
     async def test_run_without_a_tally_keeps_phase_usage_null(self) -> None:
         from sqlalchemy import text
 
-        from sova.dashboard.services.agent_db import _finalize_task_run
         from sova.db.models import TaskRun
         from sova.db.session import get_session
+        from sova.runs.db import _finalize_task_run
 
         run_id = await self._run("running")
         agent = _command_agent(role="reviewer")

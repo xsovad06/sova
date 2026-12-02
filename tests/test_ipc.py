@@ -2148,8 +2148,8 @@ class TestSpawnDirect:
 
     def test_pipeline_and_direct_spawn_roles(self) -> None:
         """Triage and reviewer run the trusted CLI without a step pipeline."""
-        from sova.dashboard.services.agent_lifecycle import _DIRECT_SPAWN_ROLES
         from sova.ipc.runtime import _PIPELINE_ROLES
+        from sova.runs.lifecycle import _DIRECT_SPAWN_ROLES
 
         assert _PIPELINE_ROLES == {"developer", "researcher", "planner"}
         assert _DIRECT_SPAWN_ROLES == {"developer", "researcher", "planner", "reviewer", "triage"}

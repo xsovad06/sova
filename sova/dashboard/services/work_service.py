@@ -16,7 +16,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from sova.core.state import TASK_RUN_TERMINAL
-from sova.dashboard.services.agent_progress import (
+from sova.dashboard.services.run_outcome import run_outcome
+from sova.db.models import StepExecution, TaskRun
+from sova.runs.progress import (
     _ADDRESS_REVIEW_ONLY,
     _RESEARCHER_ONLY,
     ADDRESS_REVIEW_PIPELINE,
@@ -25,8 +27,6 @@ from sova.dashboard.services.agent_progress import (
     _resolve_pipelines,
     get_step_progress,
 )
-from sova.dashboard.services.run_outcome import run_outcome
-from sova.db.models import StepExecution, TaskRun
 from sova.utils.formatting import decimal_to_json, format_cost_usd, iso_utc
 from sova.utils.logging import get_logger
 from sova.work.state import (

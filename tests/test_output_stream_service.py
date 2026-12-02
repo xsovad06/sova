@@ -1,4 +1,4 @@
-"""Tests for sova.dashboard.services.output_stream_service and SSE output endpoint."""
+"""Tests for sova.runs.output_stream and SSE output endpoint."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi.responses import StreamingResponse
 
-from sova.dashboard.services.output_stream_service import (
+from sova.runs.output_stream import (
     OutputEvent,
     OutputStreamService,
     get_output_stream_service,
@@ -122,7 +122,7 @@ class TestOutputStreamService:
 
 class TestGetOutputStreamService:
     def test_returns_singleton(self) -> None:
-        import sova.dashboard.services.output_stream_service as mod
+        import sova.runs.output_stream as mod
 
         mod._output_stream_service = None
         s1 = get_output_stream_service()
@@ -182,7 +182,7 @@ async def test_output_stream_sends_connected_event(reset_db_rows) -> None:
 @pytest.mark.asyncio
 async def test_output_stream_delivers_published_lines(reset_db_rows) -> None:
     """Lines published via OutputStreamService appear as SSE events."""
-    import sova.dashboard.services.output_stream_service as mod
+    import sova.runs.output_stream as mod
 
     svc = OutputStreamService()
     mod._output_stream_service = svc
@@ -243,7 +243,7 @@ async def test_output_stream_delivers_published_lines(reset_db_rows) -> None:
 @pytest.mark.asyncio
 async def test_output_stream_reports_a_dropped_line_as_a_gap_event(reset_db_rows) -> None:
     """A slow reader's full queue drops a line; the stream says so, since the client cannot find the hole."""
-    import sova.dashboard.services.output_stream_service as mod
+    import sova.runs.output_stream as mod
 
     svc = OutputStreamService()
     mod._output_stream_service = svc
@@ -275,7 +275,7 @@ async def test_output_stream_reports_a_dropped_line_as_a_gap_event(reset_db_rows
 
 @pytest.mark.asyncio
 async def test_output_stream_sends_no_gap_when_nothing_was_dropped(reset_db_rows) -> None:
-    import sova.dashboard.services.output_stream_service as mod
+    import sova.runs.output_stream as mod
 
     svc = OutputStreamService()
     mod._output_stream_service = svc
@@ -307,7 +307,7 @@ async def test_output_stream_sends_no_gap_when_nothing_was_dropped(reset_db_rows
 @pytest.mark.asyncio
 async def test_output_stream_sends_done_on_terminal_run(reset_db_rows) -> None:
     """When the run reaches terminal status, stream sends 'done' event."""
-    import sova.dashboard.services.output_stream_service as mod
+    import sova.runs.output_stream as mod
 
     svc = OutputStreamService()
     mod._output_stream_service = svc
@@ -345,13 +345,13 @@ async def test_output_stream_sends_done_on_terminal_run(reset_db_rows) -> None:
 @pytest.mark.asyncio
 async def test_buffer_line_publishes_to_output_stream(reset_db_rows) -> None:
     """_buffer_line should push lines to OutputStreamService subscribers."""
-    import sova.dashboard.services.output_stream_service as mod
+    import sova.runs.output_stream as mod
 
     svc = OutputStreamService()
     mod._output_stream_service = svc
 
-    from sova.dashboard.services.agent_output import _buffer_line
-    from sova.dashboard.services.agent_pool import AgentState
+    from sova.runs.output import _buffer_line
+    from sova.runs.pool import AgentState
 
     agent = AgentState.__new__(AgentState)
     agent.run_id = 10
@@ -393,7 +393,7 @@ async def test_check_run_terminal_exception_returns_false(reset_db_rows) -> None
 def _fake_agent(run_id: int, existing: list[str] | None = None):
     from collections import deque
 
-    from sova.dashboard.services.agent_pool import AgentState
+    from sova.runs.pool import AgentState
 
     agent = AgentState.__new__(AgentState)
     agent.run_id = run_id
@@ -409,7 +409,7 @@ async def test_buffer_line_counts_every_line_and_keeps_counting_past_the_deque_c
     """output_seq is the run's lifetime line count, so it is not capped like the deque is."""
     from collections import deque
 
-    from sova.dashboard.services.agent_output import _buffer_line
+    from sova.runs.output import _buffer_line
 
     agent = _fake_agent(11)
     agent.output_lines = deque(maxlen=2)
@@ -426,8 +426,8 @@ async def test_buffer_line_counts_every_line_and_keeps_counting_past_the_deque_c
 async def test_buffer_line_publishes_before_the_db_flush_can_suspend(reset_db_rows) -> None:
     """A subscriber that reads output_seq must receive every later line, so the count and the publish happen
     in one step with the flush (the only await) after them."""
-    import sova.dashboard.services.output_stream_service as mod
-    from sova.dashboard.services.agent_output import _buffer_line
+    import sova.runs.output_stream as mod
+    from sova.runs.output import _buffer_line
 
     svc = OutputStreamService()
     mod._output_stream_service = svc
@@ -462,11 +462,11 @@ async def test_buffer_line_publishes_before_the_db_flush_can_suspend(reset_db_ro
 def test_get_output_seq_reports_an_in_memory_agent_and_none_otherwise() -> None:
     from unittest.mock import MagicMock
 
-    from sova.dashboard.services.agent_output import get_output_seq
+    from sova.runs.output import get_output_seq
 
     pa = MagicMock()
     pa.agents = {42: _fake_agent(42, ["x", "y", "z"])}
-    with patch("sova.dashboard.services.agent_pool._get_project_agents", return_value=pa):
+    with patch("sova.runs.pool._get_project_agents", return_value=pa):
         assert get_output_seq(run_id=42) == 3
         assert get_output_seq(run_id=43) is None
 
@@ -479,7 +479,7 @@ async def test_output_endpoint_returns_the_sequence_read_with_the_lines(reset_db
 
     pa = MagicMock()
     pa.agents = {42: _fake_agent(42, ["x", "y", "z"])}
-    with patch("sova.dashboard.services.agent_pool._get_project_agents", return_value=pa):
+    with patch("sova.runs.pool._get_project_agents", return_value=pa):
         in_memory = await get_agent_output(run_id=42, since=0)
         absent = await get_agent_output(run_id=99, since=0)
 
@@ -495,7 +495,7 @@ async def test_connected_event_carries_the_sequence_at_subscribe_time(reset_db_r
     import json
     from unittest.mock import MagicMock
 
-    import sova.dashboard.services.output_stream_service as mod
+    import sova.runs.output_stream as mod
     from sova.dashboard.routers.agents import stream_agent_output
 
     svc = OutputStreamService()
@@ -507,7 +507,7 @@ async def test_connected_event_carries_the_sequence_at_subscribe_time(reset_db_r
     mock_request = AsyncMock()
     mock_request.is_disconnected = AsyncMock(side_effect=[False, True])
     try:
-        with patch("sova.dashboard.services.agent_pool._get_project_agents", return_value=pa):
+        with patch("sova.runs.pool._get_project_agents", return_value=pa):
             response = await stream_agent_output(run_id=42, request=mock_request)
             svc.publish(42, "z", _T0)
             agent.output_lines.append("z")
@@ -533,7 +533,7 @@ async def test_connected_event_has_no_sequence_for_an_agent_not_in_memory(reset_
     pa.agents = {}
     mock_request = AsyncMock()
     mock_request.is_disconnected = AsyncMock(return_value=True)
-    with patch("sova.dashboard.services.agent_pool._get_project_agents", return_value=pa):
+    with patch("sova.runs.pool._get_project_agents", return_value=pa):
         response = await stream_agent_output(run_id=77, request=mock_request)
         chunks = [chunk async for chunk in response.body_iterator]
 
@@ -544,7 +544,7 @@ async def test_connected_event_has_no_sequence_for_an_agent_not_in_memory(reset_
 @pytest.mark.asyncio
 async def test_output_event_is_one_json_object_with_the_time_and_the_unescaped_text(reset_db_rows) -> None:
     """A line holding a backslash, a newline and a quote round-trips through json.loads, with no hand escaping."""
-    import sova.dashboard.services.output_stream_service as mod
+    import sova.runs.output_stream as mod
     from sova.dashboard.routers.agents import stream_agent_output
 
     svc = OutputStreamService()

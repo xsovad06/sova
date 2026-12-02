@@ -1,4 +1,4 @@
-"""Tests for sova.dashboard.services.handoff_service: unreadable handoff surfacing."""
+"""Tests for sova.runs.handoff_store: unreadable handoff surfacing."""
 
 from __future__ import annotations
 
@@ -8,9 +8,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from sova.dashboard.services import handoff_service
-from sova.dashboard.services.handoff_service import ActionOutcome
 from sova.ipc import handoff as ipc_handoff
+from sova.runs import handoff_store, hooks
+from sova.runs.handoff_store import ActionOutcome
 from sova.utils.dedup_log import warn_key
 
 
@@ -25,7 +25,7 @@ class TestGetAllHandoffs:
         control = _control_dir(tmp_path)
         (control / "handoff-1.json").write_text('{"issue": "1", "created_at": "2024-01-01"}', encoding="utf-8")
 
-        results = handoff_service.get_all_handoffs(tmp_path)
+        results = handoff_store.get_all_handoffs(tmp_path)
 
         assert len(results) == 1
         assert results[0]["issue"] == "1"
@@ -36,7 +36,7 @@ class TestGetAllHandoffs:
         bad.write_text("{not json", encoding="utf-8")
 
         unreadable: list[str] = []
-        results = handoff_service.get_all_handoffs(tmp_path, unreadable_out=unreadable)
+        results = handoff_store.get_all_handoffs(tmp_path, unreadable_out=unreadable)
 
         assert results == []
         assert unreadable == [str(bad)]
@@ -50,7 +50,7 @@ class TestGetAllHandoffs:
         odd.write_text(content, encoding="utf-8")
 
         unreadable: list[str] = []
-        results = handoff_service.get_all_handoffs(tmp_path, unreadable_out=unreadable)
+        results = handoff_store.get_all_handoffs(tmp_path, unreadable_out=unreadable)
 
         assert [h["issue"] for h in results] == ["1"]
         assert unreadable == [str(odd)]
@@ -61,7 +61,7 @@ class TestGetAllHandoffs:
         odd.write_text("[]", encoding="utf-8")
 
         with patch.object(ipc_handoff, "log") as mock_log:
-            assert handoff_service.read_handoff_json(odd) is None
+            assert handoff_store.read_handoff_json(odd) is None
 
         assert mock_log.warning.call_count == 1
         assert mock_log.warning.call_args.kwargs["path"] == str(odd)
@@ -72,7 +72,7 @@ class TestGetAllHandoffs:
         (control / "handoff-1.json").write_text('{"issue": "1", "created_at": "2024-01-01"}', encoding="utf-8")
         (control / "handoff-2.json").write_text("{not json", encoding="utf-8")
 
-        results = handoff_service.get_all_handoffs(tmp_path)
+        results = handoff_store.get_all_handoffs(tmp_path)
 
         assert len(results) == 1
         assert results[0]["issue"] == "1"
@@ -91,7 +91,7 @@ class TestSchemaInvalidHandoffAcrossReaders:
         with patch.object(ipc_handoff, "log") as mock_log:
             for _ in range(3):
                 schema_invalid.clear()
-                dashboard = handoff_service.get_all_handoffs(
+                dashboard = handoff_store.get_all_handoffs(
                     tmp_path, unreadable_out=unreadable, schema_invalid_out=schema_invalid
                 )
                 pipeline = ipc_handoff.read_all_handoff_files(tmp_path)
@@ -111,9 +111,9 @@ class TestSchemaInvalidHandoffAcrossReaders:
 
         with patch.object(ipc_handoff, "log") as mock_log:
             ipc_handoff.read_all_handoff_files(tmp_path)
-            handoff_service.get_all_handoffs(tmp_path)
+            handoff_store.get_all_handoffs(tmp_path)
             bad.write_text('{"issue": "16", "source": "still missing the rest"}', encoding="utf-8")
-            handoff_service.get_all_handoffs(tmp_path)
+            handoff_store.get_all_handoffs(tmp_path)
             ipc_handoff.read_all_handoff_files(tmp_path)
 
         assert mock_log.warning.call_count == 2
@@ -127,7 +127,7 @@ class TestSchemaInvalidReporting:
         assert (control / "handoff-21.json").exists()
 
         schema_invalid: list[str] = []
-        results = handoff_service.get_all_handoffs(tmp_path, schema_invalid_out=schema_invalid)
+        results = handoff_store.get_all_handoffs(tmp_path, schema_invalid_out=schema_invalid)
 
         assert [h["issue"] for h in results] == ["21"]
         assert schema_invalid == []
@@ -143,7 +143,7 @@ class TestSchemaInvalidReporting:
         )
 
         schema_invalid: list[str] = []
-        results = handoff_service.get_all_handoffs(tmp_path, schema_invalid_out=schema_invalid)
+        results = handoff_store.get_all_handoffs(tmp_path, schema_invalid_out=schema_invalid)
 
         assert [h["issue"] for h in results] == ["22"]
         assert schema_invalid == [str(legacy)]
@@ -154,7 +154,7 @@ class TestSchemaInvalidReporting:
 
         unreadable: list[str] = []
         schema_invalid: list[str] = []
-        handoff_service.get_all_handoffs(tmp_path, unreadable_out=unreadable, schema_invalid_out=schema_invalid)
+        handoff_store.get_all_handoffs(tmp_path, unreadable_out=unreadable, schema_invalid_out=schema_invalid)
 
         assert len(unreadable) == 1
         assert schema_invalid == []
@@ -245,7 +245,7 @@ class TestWarnKeysShareOneSpace:
         assert warn_key(corrupt) in ipc_handoff._warned_unreadable
 
         corrupt.unlink()
-        handoff_service.get_all_handoffs(real)
+        handoff_store.get_all_handoffs(real)
 
         assert warn_key(corrupt) not in ipc_handoff._warned_unreadable
 
@@ -257,7 +257,7 @@ class TestCreatedAtSortIsTotal:
         (control / "handoff-18.json").write_text('{"issue": "18", "created_at": 1700000000}', encoding="utf-8")
         (control / "handoff-19.json").write_text('{"issue": "19", "created_at": null}', encoding="utf-8")
 
-        results = handoff_service.get_all_handoffs(tmp_path)
+        results = handoff_store.get_all_handoffs(tmp_path)
 
         assert sorted(h["issue"] for h in results) == ["17", "18", "19"]
 
@@ -272,7 +272,7 @@ class TestStaleTempFileSweep:
         inflight = control / ".handoff-21.json.cafe.tmp"
         inflight.write_text("{", encoding="utf-8")
 
-        handoff_service.archive_all_handoffs(tmp_path)
+        handoff_store.archive_all_handoffs(tmp_path)
 
         assert not leftover.exists()
         assert inflight.exists(), "a write that is happening right now must not be swept"
@@ -286,8 +286,8 @@ class TestReadCachedPath:
 
         ck = "test-cache-key"
         with patch.object(ipc_handoff, "log") as mock_log:
-            first = handoff_service._read_cached_path(bad, ck)
-            second = handoff_service._read_cached_path(bad, ck)
+            first = handoff_store._read_cached_path(bad, ck)
+            second = handoff_store._read_cached_path(bad, ck)
 
         assert first is None
         assert second is None
@@ -303,12 +303,12 @@ class TestReadCachedPath:
         mtime = hf.stat().st_mtime
 
         ck = "test-cache-key-2"
-        assert handoff_service._read_cached_path(hf, ck) is None
+        assert handoff_store._read_cached_path(hf, ck) is None
 
         hf.write_text('{"issue": "4"}', encoding="utf-8")
         os.utime(hf, (mtime, mtime))
 
-        assert handoff_service._read_cached_path(hf, ck) == {"issue": "4"}
+        assert handoff_store._read_cached_path(hf, ck) == {"issue": "4"}
 
 
 class TestUnreadableHandoffIsPreserved:
@@ -319,7 +319,7 @@ class TestUnreadableHandoffIsPreserved:
         raw = b'{"issue": "5", "note": "caf\xe9"}'
         (control / "handoff-5.json").write_bytes(raw)
 
-        assert handoff_service.clear_all_handoffs(tmp_path) is True
+        assert handoff_store.clear_all_handoffs(tmp_path) is True
 
         assert not (control / "handoff-5.json").exists()
         archived = list((control / "handoff-archive").glob("*.json"))
@@ -332,7 +332,7 @@ class TestUnreadableHandoffIsPreserved:
         (control / "handoff-1.json").write_text('{"issue": "1", "source": "developer"}', encoding="utf-8")
         (control / "handoff-2.json").write_bytes(b"\xff\xfe not json")
 
-        archived = handoff_service.archive_all_handoffs(tmp_path)
+        archived = handoff_store.archive_all_handoffs(tmp_path)
 
         assert archived == {"issue": "1", "source": "developer"}
         assert len(list((control / "handoff-archive").glob("*.json"))) == 2
@@ -341,7 +341,7 @@ class TestUnreadableHandoffIsPreserved:
         control = _control_dir(tmp_path)
         (control / "handoff-7.json").write_text('{"issue": "7", "source": "reviewer"}', encoding="utf-8")
 
-        handoff_service.archive_all_handoffs(tmp_path)
+        handoff_store.archive_all_handoffs(tmp_path)
 
         assert [p.name.split("_", 1)[1] for p in (control / "handoff-archive").glob("*.json")] == [
             "reviewer_7_handoff-7.json"
@@ -354,7 +354,7 @@ class TestReadHandoffFileEdges:
         gone = tmp_path / "handoff-9.json"
 
         with patch.object(ipc_handoff, "log") as mock_log:
-            assert handoff_service.read_handoff_json(gone) is None
+            assert handoff_store.read_handoff_json(gone) is None
 
         mock_log.warning.assert_not_called()
         assert warn_key(gone) not in ipc_handoff._warned_unreadable
@@ -364,7 +364,7 @@ class TestReadHandoffFileEdges:
         control = _control_dir(tmp_path)
         racing = control / "handoff-14.json"
         racing.write_text('{"issue": "14"}', encoding="utf-8")
-        real_read = handoff_service.read_handoff_json
+        real_read = handoff_store.read_handoff_json
 
         def clear_then_read(path: Path) -> dict | None:
             path.unlink()
@@ -372,10 +372,10 @@ class TestReadHandoffFileEdges:
 
         unreadable: list[str] = []
         with (
-            patch.object(handoff_service, "read_handoff_json", side_effect=clear_then_read),
+            patch.object(handoff_store, "read_handoff_json", side_effect=clear_then_read),
             patch.object(ipc_handoff, "log") as mock_log,
         ):
-            results = handoff_service.get_all_handoffs(tmp_path, unreadable_out=unreadable)
+            results = handoff_store.get_all_handoffs(tmp_path, unreadable_out=unreadable)
 
         assert results == []
         assert unreadable == []
@@ -385,12 +385,12 @@ class TestReadHandoffFileEdges:
         control = _control_dir(tmp_path)
         hf = control / "handoff-8.json"
         hf.write_text("{not json", encoding="utf-8")
-        assert handoff_service.read_handoff_json(hf) is None
+        assert handoff_store.read_handoff_json(hf) is None
         assert warn_key(hf) in ipc_handoff._warned_unreadable
 
         hf.write_text('{"issue": "8"}', encoding="utf-8")
 
-        assert handoff_service.read_handoff_json(hf) == {"issue": "8"}
+        assert handoff_store.read_handoff_json(hf) == {"issue": "8"}
         assert warn_key(hf) not in ipc_handoff._warned_unreadable
 
 
@@ -401,11 +401,11 @@ class TestWarnedUnreadablePruning:
         kept = control / "handoff-11.json"
         gone.write_text("{not json", encoding="utf-8")
         kept.write_text("{not json", encoding="utf-8")
-        assert handoff_service.get_all_handoffs(tmp_path) == []
+        assert handoff_store.get_all_handoffs(tmp_path) == []
         assert {warn_key(gone), warn_key(kept)} <= set(ipc_handoff._warned_unreadable)
 
         gone.unlink()
-        handoff_service.get_all_handoffs(tmp_path)
+        handoff_store.get_all_handoffs(tmp_path)
 
         assert warn_key(gone) not in ipc_handoff._warned_unreadable
         assert warn_key(kept) in ipc_handoff._warned_unreadable
@@ -414,12 +414,12 @@ class TestWarnedUnreadablePruning:
         control = _control_dir(tmp_path)
         hf = control / "handoff-12.json"
         hf.write_text("{not json", encoding="utf-8")
-        handoff_service.get_all_handoffs(tmp_path)
+        handoff_store.get_all_handoffs(tmp_path)
         assert warn_key(hf) in ipc_handoff._warned_unreadable
 
         hf.unlink()
         control.rmdir()
-        handoff_service.get_all_handoffs(tmp_path)
+        handoff_store.get_all_handoffs(tmp_path)
 
         assert warn_key(hf) not in ipc_handoff._warned_unreadable
 
@@ -427,11 +427,11 @@ class TestWarnedUnreadablePruning:
         other = tmp_path / "other"
         other_hf = _control_dir(other) / "handoff-13.json"
         other_hf.write_text("{not json", encoding="utf-8")
-        handoff_service.get_all_handoffs(other)
+        handoff_store.get_all_handoffs(other)
         mine = tmp_path / "mine"
         _control_dir(mine)
 
-        handoff_service.get_all_handoffs(mine)
+        handoff_store.get_all_handoffs(mine)
 
         assert warn_key(other_hf) in ipc_handoff._warned_unreadable
 
@@ -442,7 +442,7 @@ class TestReadCachedPathEdges:
         hf.exists.return_value = True
         hf.stat.side_effect = OSError("stale file handle")
 
-        assert handoff_service._read_cached_path(hf, "stat-failure-key") is None
+        assert handoff_store._read_cached_path(hf, "stat-failure-key") is None
 
     def test_unchanged_file_is_served_from_cache(self, tmp_path: Path) -> None:
         control = _control_dir(tmp_path)
@@ -450,9 +450,9 @@ class TestReadCachedPathEdges:
         hf.write_text('{"issue": "6"}', encoding="utf-8")
         ck = "cache-hit-key"
 
-        with patch.object(handoff_service, "read_handoff_json", wraps=handoff_service.read_handoff_json) as spy:
-            first = handoff_service._read_cached_path(hf, ck)
-            second = handoff_service._read_cached_path(hf, ck)
+        with patch.object(handoff_store, "read_handoff_json", wraps=handoff_store.read_handoff_json) as spy:
+            first = handoff_store._read_cached_path(hf, ck)
+            second = handoff_store._read_cached_path(hf, ck)
 
         assert first == second == {"issue": "6"}
         spy.assert_called_once()
@@ -474,7 +474,7 @@ class TestClearHandoffNeedsAKey:
         control = _control_dir(tmp_path)
         files = [_write(control, "handoff-1.json", issue="1"), _write(control, "handoff.json", pr_number=7)]
 
-        assert handoff_service.clear_handoff(tmp_path, issue=issue) is False
+        assert handoff_store.clear_handoff(tmp_path, issue=issue) is False
 
         assert all(f.exists() for f in files)
         assert not (control / "handoff-archive").exists()
@@ -484,7 +484,7 @@ class TestClearHandoffNeedsAKey:
         legacy = _write(control, "handoff.json", issue="#9")
         other = _write(control, "handoff-1.json", issue="1")
 
-        assert handoff_service.clear_handoff(tmp_path, issue="9") is True
+        assert handoff_store.clear_handoff(tmp_path, issue="9") is True
 
         assert not legacy.exists()
         assert other.exists()
@@ -493,17 +493,17 @@ class TestClearHandoffNeedsAKey:
         control = _control_dir(tmp_path)
         _write(control, "handoff-1.json", issue="1")
         _write(control, "handoff.json", pr_number=7)
-        assert handoff_service.get_handoff(tmp_path, issue="1") is not None
+        assert handoff_store.get_handoff(tmp_path, issue="1") is not None
 
         before = (control / "handoff-1.json").stat()
 
-        assert handoff_service.clear_all_handoffs(tmp_path) is True
+        assert handoff_store.clear_all_handoffs(tmp_path) is True
 
-        assert handoff_service.get_all_handoffs(tmp_path) == []
+        assert handoff_store.get_all_handoffs(tmp_path) == []
         # A rewrite carrying the very same mtime must still be read fresh, not answered from the cache.
         rewritten = _write(control, "handoff-1.json", issue="1", summary="rewritten")
         os.utime(rewritten, ns=(before.st_atime_ns, before.st_mtime_ns))
-        assert handoff_service.get_handoff(tmp_path, issue="1")["summary"] == "rewritten"
+        assert handoff_store.get_handoff(tmp_path, issue="1")["summary"] == "rewritten"
 
 
 class TestArchiveHandoffNeedsAKey:
@@ -513,7 +513,7 @@ class TestArchiveHandoffNeedsAKey:
         _write(control, "handoff-1.json", issue="1")
         _write(control, "handoff.json", pr_number=7)
 
-        assert handoff_service.archive_handoff(tmp_path, issue=issue) is None
+        assert handoff_store.archive_handoff(tmp_path, issue=issue) is None
         assert not (control / "handoff-archive").exists()
 
     def test_an_issue_archives_only_its_own_file(self, tmp_path: Path) -> None:
@@ -521,7 +521,7 @@ class TestArchiveHandoffNeedsAKey:
         _write(control, "handoff-1.json", issue="1")
         _write(control, "handoff-2.json", issue="2")
 
-        assert handoff_service.archive_handoff(tmp_path, issue="#1")["issue"] == "1"
+        assert handoff_store.archive_handoff(tmp_path, issue="#1")["issue"] == "1"
         assert len(list((control / "handoff-archive").glob("*.json"))) == 1
 
 
@@ -532,17 +532,17 @@ class TestClearIssuelessHandoff:
         _write(control, "handoff-1.json", issue="1")
         _write(control, "handoff-2.json", issue="2")
 
-        assert handoff_service.clear_issueless_handoff(tmp_path) is True
+        assert handoff_store.clear_issueless_handoff(tmp_path) is True
 
         assert not legacy.exists()
-        assert sorted(h["issue"] for h in handoff_service.get_all_handoffs(tmp_path)) == ["1", "2"]
+        assert sorted(h["issue"] for h in handoff_store.get_all_handoffs(tmp_path)) == ["1", "2"]
         assert len(list((control / "handoff-archive").glob("*.json"))) == 1
 
     def test_keeps_a_legacy_file_that_names_an_issue(self, tmp_path: Path) -> None:
         control = _control_dir(tmp_path)
         legacy = _write(control, "handoff.json", issue="3")
 
-        assert handoff_service.clear_issueless_handoff(tmp_path) is False
+        assert handoff_store.clear_issueless_handoff(tmp_path) is False
         assert legacy.exists()
 
 
@@ -556,32 +556,32 @@ class TestExecuteAction:
     def snapshot_invalidate(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
         from unittest.mock import AsyncMock
 
-        monkeypatch.setattr(handoff_service, "_resolve_project_dir", lambda: tmp_path)
-        monkeypatch.setattr(handoff_service, "get_synthesized_handoff", AsyncMock(return_value=None))
-        handoff_service._handoff_caches.clear()
+        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        monkeypatch.setattr(handoff_store, "get_synthesized_handoff", AsyncMock(return_value=None))
+        handoff_store._handoff_caches.clear()
         snapshot = MagicMock()
-        monkeypatch.setattr(handoff_service, "invalidate_handoff_snapshot", snapshot)
+        monkeypatch.setattr(hooks, "handoff_changed", snapshot)
         return snapshot
 
     async def test_a_pr_only_handoff_clears_its_own_file_and_leaves_two_others_pending(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         control = _control_dir(tmp_path)
         legacy = _write(control, "handoff.json", pr_number=7, next_actions=[_AGENT_ACTION])
         _write(control, "handoff-1.json", issue="1", next_actions=[_AGENT_ACTION])
         _write(control, "handoff-2.json", issue="2", next_actions=[_AGENT_ACTION])
 
-        with patch.object(control_service, "start_agent", AsyncMock(return_value={"status": "started"})) as start:
-            result = await handoff_service.execute_action("go", "pr:7")
+        with patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value={"status": "started"})) as start:
+            result = await handoff_store.execute_action("go", "pr:7")
 
         # start_agent() would clear before its spawn, which can still fail; execute_action() clears after it.
         assert start.await_args.kwargs["_skip_handoff_clear"] is True
         assert result.outcome is ActionOutcome.STARTED
         assert result.payload["action"] == "Go"
         assert not legacy.exists()
-        assert sorted(h["issue"] for h in handoff_service.get_all_handoffs()) == ["1", "2"]
+        assert sorted(h["issue"] for h in handoff_store.get_all_handoffs()) == ["1", "2"]
 
     @pytest.mark.parametrize(
         "refusal",
@@ -595,18 +595,18 @@ class TestExecuteAction:
     ) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         hf = _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[_AGENT_ACTION])
         start = AsyncMock(side_effect=[refusal, {"status": "started"}])
 
-        with patch.object(control_service, "start_agent", start):
-            refused = await handoff_service.execute_action("go", "1")
+        with patch.object(agent_lifecycle, "start_agent", start):
+            refused = await handoff_store.execute_action("go", "1")
             assert (refused.outcome, refused.detail) == (ActionOutcome.REFUSED, "busy")
             assert hf.exists()
             snapshot_invalidate.assert_not_called()
 
-            retried = await handoff_service.execute_action("go", "1")
+            retried = await handoff_store.execute_action("go", "1")
 
         assert retried.outcome is ActionOutcome.STARTED
         assert not hf.exists()
@@ -620,17 +620,17 @@ class TestExecuteAction:
     ) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         synthesized = {"source": "pr-review-state", "issue": "4", "pr_number": 9, "next_actions": [_AGENT_ACTION]}
-        monkeypatch.setattr(handoff_service, "get_synthesized_handoff", AsyncMock(return_value=synthesized))
+        monkeypatch.setattr(handoff_store, "get_synthesized_handoff", AsyncMock(return_value=synthesized))
         invalidate = MagicMock()
-        monkeypatch.setattr(handoff_service, "invalidate_synthesis_cache", invalidate)
+        monkeypatch.setattr(handoff_store, "invalidate_synthesis_cache", invalidate)
         clear = MagicMock()
-        monkeypatch.setattr(handoff_service, "clear_handoff", clear)
+        monkeypatch.setattr(handoff_store, "clear_handoff", clear)
 
-        with patch.object(control_service, "start_agent", AsyncMock(return_value=start_result)):
-            await handoff_service.execute_action("go", "4")
+        with patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value=start_result)):
+            await handoff_store.execute_action("go", "4")
 
         assert invalidate.called is invalidated
         clear.assert_not_called()
@@ -638,7 +638,7 @@ class TestExecuteAction:
     async def test_an_unsupported_mode_starts_nothing_and_keeps_the_handoff(self, tmp_path: Path) -> None:
         hf = _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[{"id": "sh", "mode": "shell"}])
 
-        result = await handoff_service.execute_action("sh", "1")
+        result = await handoff_store.execute_action("sh", "1")
 
         assert result.outcome is ActionOutcome.UNSUPPORTED
         assert hf.exists()
@@ -665,12 +665,12 @@ class TestExecuteAction:
     ) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         hf = _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[_AGENT_ACTION])
 
-        with patch.object(control_service, "start_agent", AsyncMock(return_value=start_result)):
-            result = await handoff_service.execute_action("go", "1")
+        with patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value=start_result)):
+            result = await handoff_store.execute_action("go", "1")
 
         assert result.outcome is outcome
         assert result.detail == start_result["error"]
@@ -685,7 +685,7 @@ class TestExecuteAction:
     ) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         control = _control_dir(tmp_path)
         _write(control, name, next_actions=[_AGENT_ACTION], **fields)
@@ -694,11 +694,11 @@ class TestExecuteAction:
             _write(control, name, summary="newer", **fields)
             return {"status": "started"}
 
-        with patch.object(control_service, "start_agent", AsyncMock(side_effect=_start)):
-            result = await handoff_service.execute_action("go", ref)
+        with patch.object(agent_lifecycle, "start_agent", AsyncMock(side_effect=_start)):
+            result = await handoff_store.execute_action("go", ref)
 
         assert result.outcome is ActionOutcome.STARTED
-        assert [h.get("summary") for h in handoff_service.get_all_handoffs()] == ["newer"]
+        assert [h.get("summary") for h in handoff_store.get_all_handoffs()] == ["newer"]
         assert not (control / "handoff-archive").exists()
 
     async def test_a_handoff_annotated_by_another_reader_is_still_cleared(
@@ -707,18 +707,18 @@ class TestExecuteAction:
         """A reader adding a derived key (``age_seconds``) to the dict it got must not make the clear a no-op."""
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         hf = _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[_AGENT_ACTION])
-        real = handoff_service.get_all_handoffs
+        real = handoff_store.get_all_handoffs
 
         def _annotated(*args: object, **kwargs: object) -> list[dict]:
             return [{**h, "age_seconds": 12} for h in real(*args, **kwargs)]
 
-        monkeypatch.setattr(handoff_service, "get_all_handoffs", _annotated)
+        monkeypatch.setattr(handoff_store, "get_all_handoffs", _annotated)
 
-        with patch.object(control_service, "start_agent", AsyncMock(return_value={"status": "started"})):
-            result = await handoff_service.execute_action("go", "1")
+        with patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value={"status": "started"})):
+            result = await handoff_store.execute_action("go", "1")
 
         assert result.outcome is ActionOutcome.STARTED
         assert not hf.exists()
@@ -728,7 +728,7 @@ class TestExecuteAction:
         import asyncio
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         hf = _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[_AGENT_ACTION])
         release = asyncio.Event()
@@ -738,10 +738,10 @@ class TestExecuteAction:
             return {"status": "started"}
 
         start = AsyncMock(side_effect=_slow_start)
-        with patch.object(control_service, "start_agent", start):
-            first = asyncio.create_task(handoff_service.execute_action("go", "1"))
+        with patch.object(agent_lifecycle, "start_agent", start):
+            first = asyncio.create_task(handoff_store.execute_action("go", "1"))
             await asyncio.sleep(0)
-            second = await handoff_service.execute_action("go", "1")
+            second = await handoff_store.execute_action("go", "1")
             release.set()
             first_result = await first
 
@@ -753,38 +753,28 @@ class TestExecuteAction:
     async def test_a_failed_start_releases_the_handoff_for_a_retry(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[_AGENT_ACTION])
         start = AsyncMock(side_effect=[RuntimeError("spawn exploded"), {"status": "started"}])
 
-        with patch.object(control_service, "start_agent", start):
+        with patch.object(agent_lifecycle, "start_agent", start):
             with pytest.raises(RuntimeError):
-                await handoff_service.execute_action("go", "1")
-            retried = await handoff_service.execute_action("go", "1")
+                await handoff_store.execute_action("go", "1")
+            retried = await handoff_store.execute_action("go", "1")
 
         assert retried.outcome is ActionOutcome.STARTED
-
-    @pytest.mark.parametrize("name", ["start_agent", "start_command"])
-    def test_the_facade_forwards_the_skip_clear_flag(self, name: str) -> None:
-        """execute_action() patches nothing at the agent_lifecycle level, so the facade must take the flag itself."""
-        import inspect
-
-        from sova.dashboard.services import agent_lifecycle, control_service
-
-        assert "_skip_handoff_clear" in inspect.signature(getattr(control_service, name)).parameters
-        assert getattr(control_service, name) is getattr(agent_lifecycle, name)
 
     async def test_a_command_action_starts_without_clearing_first(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         action = {"id": "merge", "label": "Merge", "mode": "claude-command", "command": "integrate-pr", "args": {}}
         hf = _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[action])
 
-        with patch.object(control_service, "start_command", AsyncMock(return_value={"status": "started"})) as start:
-            result = await handoff_service.execute_action("merge", "1")
+        with patch.object(agent_lifecycle, "start_command", AsyncMock(return_value={"status": "started"})) as start:
+            result = await handoff_store.execute_action("merge", "1")
 
         assert start.await_args.kwargs["_skip_handoff_clear"] is True
         assert result.outcome is ActionOutcome.STARTED
@@ -793,7 +783,7 @@ class TestExecuteAction:
     async def test_an_unknown_mode_is_unsupported(self, tmp_path: Path) -> None:
         hf = _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[{"id": "x", "mode": "teleport"}])
 
-        result = await handoff_service.execute_action("x", "1")
+        result = await handoff_store.execute_action("x", "1")
 
         assert result.outcome is ActionOutcome.UNSUPPORTED
         assert result.detail == "Unknown execution type: unknown"
@@ -803,7 +793,7 @@ class TestExecuteAction:
     async def test_a_malformed_pr_ref_matches_nothing(self, tmp_path: Path, ref: str) -> None:
         _write(_control_dir(tmp_path), "handoff.json", pr_number=7, next_actions=[_AGENT_ACTION])
 
-        result = await handoff_service.execute_action("go", ref)
+        result = await handoff_store.execute_action("go", ref)
 
         assert result.outcome is ActionOutcome.NOT_FOUND
 
@@ -814,16 +804,16 @@ class TestExecuteAction:
 
         from structlog.testing import capture_logs
 
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[_AGENT_ACTION])
-        monkeypatch.setattr(handoff_service, "clear_handoff", MagicMock(side_effect=OSError("read-only")))
+        monkeypatch.setattr(handoff_store, "clear_handoff", MagicMock(side_effect=OSError("read-only")))
 
         with (
-            patch.object(control_service, "start_agent", AsyncMock(return_value={"status": "started"})),
+            patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value={"status": "started"})),
             capture_logs() as logs,
         ):
-            result = await handoff_service.execute_action("go", "1")
+            result = await handoff_store.execute_action("go", "1")
 
         assert result.outcome is ActionOutcome.STARTED
         assert any(e["event"] == "handoff.clear_after_start_failed" for e in logs)
@@ -841,18 +831,18 @@ class TestClearExpectedVersion:
         read = json.loads(hf.read_text(encoding="utf-8"))
 
         _write(control, "handoff-1.json", issue="1", summary="newer")
-        assert handoff_service.clear_handoff(tmp_path, issue="1", expected=read) is False
+        assert handoff_store.clear_handoff(tmp_path, issue="1", expected=read) is False
         assert hf.exists()
 
         _write(control, "handoff-1.json", issue="1", summary="read")
-        assert handoff_service.clear_handoff(tmp_path, issue="1", expected=read) is True
+        assert handoff_store.clear_handoff(tmp_path, issue="1", expected=read) is True
         assert not hf.exists()
 
     def test_clear_issueless_handoff_skips_a_changed_file(self, tmp_path: Path) -> None:
         control = _control_dir(tmp_path)
         legacy = _write(control, "handoff.json", pr_number=7, summary="newer")
 
-        assert handoff_service.clear_issueless_handoff(tmp_path, expected={"pr_number": 7}) is False
+        assert handoff_store.clear_issueless_handoff(tmp_path, expected={"pr_number": 7}) is False
         assert legacy.exists()
         assert not (control / "handoff-archive").exists()
 
@@ -869,7 +859,7 @@ class TestArchivePruning:
             os.utime(path, (1_767_225_600 + i, 1_767_225_600 + i))
         _write(control, "handoff-1.json", issue="1")
 
-        handoff_service.clear_handoff(tmp_path, issue="1")
+        handoff_store.clear_handoff(tmp_path, issue="1")
 
         kept = {p.name for p in archive.glob("*.json")}
         assert len(kept) == 50

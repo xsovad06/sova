@@ -620,7 +620,7 @@ class TaskProgressionEngine:
             )
 
         from sova.config.registry import find_slug_for_path
-        from sova.dashboard.services.agent_lifecycle import start_agent
+        from sova.runs.lifecycle import start_agent
 
         role = decision.role or _ACTION_TO_ROLE.get(decision.action)
         if role is None:
@@ -681,7 +681,7 @@ class TaskProgressionEngine:
         Mirrors execute_decision()'s tail for the start_agent() path: same log
         line, same graph-cache invalidation, same result shape.
         """
-        from sova.dashboard.services.agent_lifecycle import start_command
+        from sova.runs.lifecycle import start_command
 
         log.info(
             "progression.execute",
@@ -806,7 +806,7 @@ class TaskProgressionEngine:
                     log.info("stale_reset.skipped_agent_alive", issue=issue_number, detail=alive_block.detail)
                     return {"skipped": True, "issue": issue_number, "reason": alive_block.detail}
             if last_run is not None:
-                from sova.dashboard.services.agent_recovery import rollback_issue_state
+                from sova.runs.recovery import rollback_issue_state
 
                 if not await rollback_issue_state(last_run.id, self._project_dir):
                     log.info("stale_reset.rollback_did_not_move", issue=issue_number, run_id=last_run.id)

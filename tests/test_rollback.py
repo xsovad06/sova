@@ -48,7 +48,7 @@ class TestRollbackIssueState:
 
     async def test_rollback_developer_to_researched(self, session, mock_adapter, mock_config, tmp_path):
         """Developer role without PR restores the state the run moved the issue out of (researched here)."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         task_run = TaskRun(
             issue_number="42",
@@ -61,7 +61,7 @@ class TestRollbackIssueState:
         session.add(task_run)
         await session.commit()
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 moved = await rollback_issue_state(task_run.id, tmp_path)
 
@@ -73,7 +73,7 @@ class TestRollbackIssueState:
         self, session, mock_adapter, mock_config, tmp_path, state
     ):
         """The tracker no longer shows in progress (something moved the issue since): nothing to undo."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         mock_adapter.get_task.return_value = MagicMock(state=state)
         task_run = TaskRun(
@@ -87,7 +87,7 @@ class TestRollbackIssueState:
         session.add(task_run)
         await session.commit()
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 moved = await rollback_issue_state(task_run.id, tmp_path)
 
@@ -106,7 +106,7 @@ class TestRollbackIssueState:
     ):
         """A Resume on an issue already in progress is a failed run whose tracker state reads in progress too, but
         this run never set it: its failure must not move the issue back to researched."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         task_run = TaskRun(
             issue_number="42",
@@ -119,7 +119,7 @@ class TestRollbackIssueState:
         session.add(task_run)
         await session.commit()
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 await rollback_issue_state(task_run.id, tmp_path)
 
@@ -134,7 +134,7 @@ class TestRollbackIssueState:
     ):
         """A run launched before the record existed (or whose state was unreadable at launch) is never guessed at:
         the issue is left alone, and when it reads in progress that is said in the feed, not only in a log."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         mock_adapter.get_task.return_value = MagicMock(state=tracker_state)
         task_run = TaskRun(
@@ -148,7 +148,7 @@ class TestRollbackIssueState:
         session.add(task_run)
         await session.commit()
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 with patch("sova.work.feed.emit_safe") as emit:
                     await rollback_issue_state(task_run.id, tmp_path)
@@ -161,7 +161,7 @@ class TestRollbackIssueState:
     ):
         """A force-started developer on a triaged issue moved it to in progress; its failure puts it back to
         triaged, not to researched (the #1418 promotion)."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         task_run = TaskRun(
             issue_number="42",
@@ -174,7 +174,7 @@ class TestRollbackIssueState:
         session.add(task_run)
         await session.commit()
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 await rollback_issue_state(task_run.id, tmp_path)
 
@@ -182,7 +182,7 @@ class TestRollbackIssueState:
 
     async def test_an_unreadable_state_reads_as_unknown_not_as_not_in_progress(self, mock_adapter) -> None:
         """A failed read must not look like an answer: the helper reports None, never False."""
-        from sova.dashboard.services.agent_recovery import _issue_in_progress
+        from sova.runs.recovery import _issue_in_progress
 
         mock_adapter.get_task.side_effect = RuntimeError("Failed to fetch issue #42")
         assert await _issue_in_progress(mock_adapter, "42") is None
@@ -197,8 +197,8 @@ class TestRollbackIssueState:
     ):
         """A tracker read failure is not "in progress": the read is retried once, then the rollback changes nothing
         and the stranded issue is surfaced as a feed event rather than only a log line."""
-        from sova.dashboard.services import agent_recovery
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs import recovery as agent_recovery
+        from sova.runs.recovery import rollback_issue_state
 
         monkeypatch.setattr(agent_recovery, "_STATE_READ_RETRY_DELAY_S", 0)
         mock_adapter.get_task.side_effect = RuntimeError("Failed to fetch issue #42")
@@ -213,7 +213,7 @@ class TestRollbackIssueState:
         session.add(task_run)
         await session.commit()
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 with patch("sova.work.feed.emit_safe") as emit:
                     await rollback_issue_state(task_run.id, tmp_path)
@@ -226,8 +226,8 @@ class TestRollbackIssueState:
     async def test_rollback_developer_recovers_when_the_retry_reads(
         self, session, mock_adapter, mock_config, tmp_path, monkeypatch
     ):
-        from sova.dashboard.services import agent_recovery
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs import recovery as agent_recovery
+        from sova.runs.recovery import rollback_issue_state
 
         monkeypatch.setattr(agent_recovery, "_STATE_READ_RETRY_DELAY_S", 0)
         mock_adapter.get_task.side_effect = [RuntimeError("blip"), MagicMock(state=TaskState.IN_PROGRESS)]
@@ -242,7 +242,7 @@ class TestRollbackIssueState:
         session.add(task_run)
         await session.commit()
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 await rollback_issue_state(task_run.id, tmp_path)
 
@@ -250,7 +250,7 @@ class TestRollbackIssueState:
 
     async def test_rollback_developer_with_pr_to_in_review(self, session, mock_adapter, mock_config, tmp_path):
         """Developer role with PR rolls back to in_review."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         task_run = TaskRun(
             issue_number="42",
@@ -262,7 +262,7 @@ class TestRollbackIssueState:
         session.add(task_run)
         await session.commit()
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 await rollback_issue_state(task_run.id, tmp_path)
 
@@ -270,7 +270,7 @@ class TestRollbackIssueState:
 
     async def test_rollback_researcher_to_triaged(self, session, mock_adapter, mock_config, tmp_path):
         """Researcher role rolls back to triaged."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         task_run = TaskRun(
             issue_number="42",
@@ -281,7 +281,7 @@ class TestRollbackIssueState:
         session.add(task_run)
         await session.commit()
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 await rollback_issue_state(task_run.id, tmp_path)
 
@@ -289,7 +289,7 @@ class TestRollbackIssueState:
 
     async def test_rollback_reviewer_to_in_review(self, session, mock_adapter, mock_config, tmp_path):
         """Reviewer role rolls back to in_review."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         task_run = TaskRun(
             issue_number="42",
@@ -301,7 +301,7 @@ class TestRollbackIssueState:
         session.add(task_run)
         await session.commit()
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 await rollback_issue_state(task_run.id, tmp_path)
 
@@ -309,7 +309,7 @@ class TestRollbackIssueState:
 
     async def test_rollback_triage_removes_all_agent_labels(self, session, mock_adapter, mock_config, tmp_path):
         """Triage role removes all agent: labels instead of transitioning."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         task_run = TaskRun(
             issue_number="42",
@@ -325,7 +325,7 @@ class TestRollbackIssueState:
             return_value=MagicMock(labels=["agent:triaged", "type:feature", "agent:in-progress"])
         )
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 await rollback_issue_state(task_run.id, tmp_path)
 
@@ -353,7 +353,7 @@ class TestRollbackIssueState:
         remove_effect: list | None,
         moved: bool,
     ) -> None:
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         task_run = TaskRun(issue_number="42", role="triage", status="failed", started_at=datetime.now(timezone.utc))
         session.add(task_run)
@@ -361,7 +361,7 @@ class TestRollbackIssueState:
         mock_adapter.remove_label = AsyncMock(side_effect=remove_effect)
         mock_adapter.get_task = AsyncMock(return_value=MagicMock(labels=labels))
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 assert await rollback_issue_state(task_run.id, tmp_path) is moved
 
@@ -369,7 +369,7 @@ class TestRollbackIssueState:
         self, session: AsyncSession, mock_adapter: MagicMock, mock_config: MagicMock, tmp_path: Path
     ) -> None:
         """A hold comes from a lead or /find-task, never triage, so a failed triage run must not lift it."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         task_run = TaskRun(
             issue_number="42",
@@ -383,7 +383,7 @@ class TestRollbackIssueState:
         mock_adapter.remove_label = AsyncMock()
         mock_adapter.get_task = AsyncMock(return_value=MagicMock(labels=["agent:ready", "agent:on-hold"]))
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 await rollback_issue_state(task_run.id, tmp_path)
 
@@ -391,7 +391,7 @@ class TestRollbackIssueState:
 
     async def test_rollback_command_integrate_pr(self, session, mock_adapter, mock_config, tmp_path):
         """Command integrate-pr rolls back to in_review."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         task_run = TaskRun(
             issue_number="42",
@@ -403,7 +403,7 @@ class TestRollbackIssueState:
         session.add(task_run)
         await session.commit()
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 await rollback_issue_state(task_run.id, tmp_path)
 
@@ -411,7 +411,7 @@ class TestRollbackIssueState:
 
     async def test_rollback_command_address_pr(self, session, mock_adapter, mock_config, tmp_path):
         """Command address-pr rolls back to in_review."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         task_run = TaskRun(
             issue_number="42",
@@ -423,7 +423,7 @@ class TestRollbackIssueState:
         session.add(task_run)
         await session.commit()
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 await rollback_issue_state(task_run.id, tmp_path)
 
@@ -431,7 +431,7 @@ class TestRollbackIssueState:
 
     async def test_rollback_skips_when_concurrent_run_exists(self, session, mock_adapter, mock_config, tmp_path):
         """Rollback skips when another non-terminal run exists for the same issue."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         task_run1 = TaskRun(
             issue_number="42",
@@ -448,7 +448,7 @@ class TestRollbackIssueState:
         session.add_all([task_run1, task_run2])
         await session.commit()
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 await rollback_issue_state(task_run1.id, tmp_path)
 
@@ -456,7 +456,7 @@ class TestRollbackIssueState:
 
     async def test_rollback_skips_when_issue_number_missing(self, session, mock_adapter, mock_config, tmp_path):
         """Rollback logs and skips when issue_number is None."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         task_run = TaskRun(
             issue_number=None,
@@ -467,7 +467,7 @@ class TestRollbackIssueState:
         session.add(task_run)
         await session.commit()
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 await rollback_issue_state(task_run.id, tmp_path)
 
@@ -475,7 +475,7 @@ class TestRollbackIssueState:
 
     async def test_rollback_is_non_fatal_on_api_error(self, session, mock_adapter, mock_config, tmp_path):
         """Rollback logs and continues on GitHub API error."""
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         task_run = TaskRun(
             issue_number="42",
@@ -489,9 +489,9 @@ class TestRollbackIssueState:
 
         mock_adapter.transition_state.side_effect = Exception("API rate limit exceeded")
 
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=mock_config):
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
-                with patch("sova.dashboard.services.agent_recovery.log") as mock_log:
+                with patch("sova.runs.recovery.log") as mock_log:
                     await rollback_issue_state(task_run.id, tmp_path)
 
         mock_adapter.transition_state.assert_awaited_once()
@@ -502,9 +502,9 @@ class TestTransitionToInProgress:
     """`_transition_to_in_progress` only moves the label: the state to restore is recorded with the run at launch."""
 
     async def _run(self, mock_adapter, mock_config, tmp_path) -> None:
-        from sova.dashboard.services.agent_validation import _transition_to_in_progress
+        from sova.runs.validation import _transition_to_in_progress
 
-        with patch("sova.dashboard.services.agent_validation.load_config", return_value=mock_config):
+        with patch("sova.runs.validation.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 await _transition_to_in_progress("42", tmp_path)
 

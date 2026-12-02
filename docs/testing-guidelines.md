@@ -62,18 +62,18 @@ All tests live in `tests/` as flat modules, with one subdirectory: `tests/runtim
 | Test file | Source package | Approx tests |
 |-----------|---------------|--------------|
 | `test_dashboard_app.py`, `test_*_api.py` (`runs_costs`, `work`, `agents`, `handoff`, `settings`, `setup`, `connections`, `roles`, `prs`) | `sova/dashboard/routers/` and the services behind them | ~585 |
-| `test_agent_lifecycle_{start,gates,finalize,shutdown}.py`, `test_agent_outcome_validation.py`, `test_agent_output.py` | `sova/dashboard/services/agent_*.py` | ~360 |
+| `test_agent_lifecycle_{start,gates,finalize,shutdown}.py`, `test_agent_outcome_validation.py`, `test_agent_output.py` | `sova/runs/*.py` | ~360 |
 | `test_workflow_engine.py`, `test_core_context.py`, `test_{sync_assess,develop,commit_validate,pr,review}_steps.py`, `test_monitor_ci_step.py` | `sova/core/` | ~630 |
 | `test_cli_pr.py`, `test_cli_run.py`, `test_cli_commands.py` | `sova/cli/commands/{pr,run,commands}.py`, behavioural through `CliRunner` | ~70 |
 | `test_roles.py` | `sova/roles/` | ~381 |
-| `test_agent_recovery.py` | `sova/dashboard/services/agent_recovery.py` | ~92 |
+| `test_agent_recovery.py` | `sova/runs/recovery.py` | ~92 |
 | `test_git.py` | `sova/git/` | ~219 |
 | `test_cli.py` | `sova/cli/` | ~137 |
 | `test_ipc.py` | `sova/ipc/` | ~251 |
 | `test_adapters.py` | `sova/adapters/` | ~104 |
 | `test_config.py` | `sova/config/` | ~147 |
-| `test_agent_handoff.py` | `sova/dashboard/services/agent_handoff.py` | ~24 |
-| `test_agent_pool.py` | `sova/dashboard/services/agent_pool.py` | ~17 |
+| `test_agent_handoff.py` | `sova/runs/handoff.py` | ~24 |
+| `test_agent_pool.py` | `sova/runs/pool.py` | ~17 |
 
 Plus: `test_batch_service.py`, `test_commands.py`, `test_dag.py`, `test_db.py`, `test_external_reviews.py`, `test_harden.py`, `test_jira_adapter.py`, `test_personas.py`, `test_lifecycle.py`, `test_llm.py`, `test_mcp.py`, `test_scheduler.py`, `test_settings_meta.py`, `test_spec.py`, `test_utils.py`.
 
@@ -91,7 +91,7 @@ A test of a command, a route or a service fakes only what crosses the process bo
 
 Rules for such a test:
 
-- **Do not patch a private helper or a module-level function inside `sova/cli/commands/` or `agent_lifecycle`.** Patching `_resolve_issue_worktree` or `get_runtime` makes the test assert the patch. If a branch cannot be reached through the command, report it rather than patching to reach it.
+- **Do not patch a private helper or a module-level function inside `sova/cli/commands/` or `sova.runs.lifecycle`.** Patching `_resolve_issue_worktree` or `get_runtime` makes the test assert the patch. If a branch cannot be reached through the command, report it rather than patching to reach it.
 - **Assert on the stream that carries the contract.** `CliRunner` captures stdout and stderr apart. A command's Rich console writes to stderr, so a message is asserted on `result.stderr`, while `linked-issues` (JSON) and `pr-verdict` (one word) are asserted whole on `result.stdout`. The suite's logging goes to stdout, so a test that asserts stdout whole takes `quiet_logs`; a test that needs a log event uses `structlog.testing.capture_logs()`.
 - **Take `no_cli_provider_init` in a CLI test.** Without it the root callback builds the real provider from the checkout's config and the test spends real money.
 - **`sova run` needs its own database file.** The command's `init_db()` builds a fresh engine, which for the shared `sqlite+aiosqlite://` database is a fresh empty database, so rows seeded before the command ran are gone. Point `SOVA_DATABASE_URL` at a file under `tmp_path` and take `_dispose_project_engines` (see `tests/test_cli_run.py`). `quiet_logs` also replaces `setup_logging()`, which would otherwise leave every module logger first used during the run bound to the closed `CliRunner` stream.
@@ -208,14 +208,14 @@ def test_something(tmp_path: Path) -> None:
 
 ### `patch.object` for split modules
 
-When a module was split with a re-export facade, patch the actual submodule:
+Patch the module that looks the name up, not the one that defines it. `sova/runs/lifecycle.py` imports `_create_task_run` from `sova/runs/db.py`, so `start_agent()` reads it from its own module:
 
 ```python
-# Correct
-patch.object(agent_lifecycle, "_get_project_agents", return_value=pa)
+# Correct: the name start_agent() looks up
+patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=5)
 
-# Wrong: only patches the facade's attribute
-patch.object(control_service, "_get_project_agents", return_value=pa)
+# Wrong: patches the defining module, which start_agent() never reads
+patch.object(agent_db, "_create_task_run", new_callable=AsyncMock, return_value=5)
 ```
 
 ## Dashboard / FastAPI Testing
@@ -230,7 +230,7 @@ async def client(dashboard_app):
         yield ac
 ```
 
-`tests/conftest.py` builds one `create_app(multi_project=False)` per test module (`_module_dashboard_app`), under the same cwd, home, env and keyring isolation the autouse fixtures give a test, and `dashboard_app` resets it around every test: it clears `dependency_overrides`, restores `app.state` to its built value, empties the rate limiter's counters, and points `control_service` and `handoff_service` at the test's working directory, as `create_app()` did. Building the app mounts every router and a Jinja environment that compiles each template on first render, which the shared app does once per module instead of once per test. `tests/test_dashboard_app_fixture.py` proves an override set in one test is gone in the next.
+`tests/conftest.py` builds one `create_app(multi_project=False)` per test module (`_module_dashboard_app`), under the same cwd, home, env and keyring isolation the autouse fixtures give a test, and `dashboard_app` resets it around every test: it clears `dependency_overrides`, restores `app.state` to its built value, empties the rate limiter's counters, and points `sova.runs.pool` and `sova.runs.handoff_store` at the test's working directory, as `create_app()` did. Building the app mounts every router and a Jinja environment that compiles each template on first render, which the shared app does once per module instead of once per test. `tests/test_dashboard_app_fixture.py` proves an override set in one test is gone in the next.
 
 Call `create_app()` yourself only when the test needs an app built differently: an env var or config value read at build time (`SOVA_DASHBOARD_RATE_LIMIT_PER_MINUTE`, host, port), an explicit `project_dir`, or multi-project mode. Do not mutate the shared app in a way the reset does not undo (adding routes or middleware).
 

@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
 
-from sova.dashboard.services import agent_db
+from sova.runs import db as agent_db
 
 
 def _broken_session(exc: Exception | None = None):
@@ -51,30 +51,30 @@ def _agent(project_dir: Path, **overrides) -> MagicMock:
 
 
 class TestAgentDbSessionFailures:
-    """`sova/dashboard/services/agent_db.py` DB-boundary handlers."""
+    """`sova/runs/db.py` DB-boundary handlers."""
 
     async def test_create_task_run_returns_none_when_session_fails(self, tmp_path: Path) -> None:
-        with patch("sova.dashboard.services.agent_db.get_session", _broken_session()):
+        with patch("sova.runs.db.get_session", _broken_session()):
             assert await agent_db._create_task_run("42", "developer", tmp_path) is None
 
     async def test_update_pid_swallows_session_failure(self, tmp_path: Path) -> None:
-        with patch("sova.dashboard.services.agent_db.get_session", _broken_session(OSError("disk gone"))):
+        with patch("sova.runs.db.get_session", _broken_session(OSError("disk gone"))):
             assert await agent_db._update_task_run_pid(1, 999, tmp_path) is None
 
     async def test_update_output_path_swallows_session_failure(self, tmp_path: Path) -> None:
-        with patch("sova.dashboard.services.agent_db.get_session", _broken_session(RuntimeError("closed"))):
+        with patch("sova.runs.db.get_session", _broken_session(RuntimeError("closed"))):
             assert await agent_db._update_task_run_output_path(1, str(tmp_path / "out"), tmp_path) is None
 
     async def test_finalize_orphaned_run_swallows_session_failure(self, tmp_path: Path) -> None:
-        with patch("sova.dashboard.services.agent_db.get_session", _broken_session()):
+        with patch("sova.runs.db.get_session", _broken_session()):
             assert await agent_db._finalize_orphaned_run(1, tmp_path) is None
 
     async def test_fetch_output_lines_returns_none_on_db_error(self, tmp_path: Path) -> None:
-        with patch("sova.dashboard.services.agent_db.get_session", _broken_session()):
+        with patch("sova.runs.db.get_session", _broken_session()):
             assert await agent_db._fetch_output_lines(1, tmp_path) is None
 
     async def test_fetch_run_states_returns_empty_dict_on_db_error(self) -> None:
-        with patch("sova.dashboard.services.agent_db.get_session", _broken_session()):
+        with patch("sova.runs.db.get_session", _broken_session()):
             assert await agent_db._fetch_run_states([1, 2]) == {}
 
     async def test_dequeue_pr_entry_swallows_db_error(self) -> None:
@@ -87,11 +87,11 @@ class TestAgentDbSessionFailures:
         assert await agent_db._finalize_orphaned_steps(session, 1) is None
 
     async def test_validate_pipeline_outcome_returns_none_on_db_error(self, tmp_path: Path) -> None:
-        with patch("sova.dashboard.services.agent_db.get_session", _broken_session()):
+        with patch("sova.runs.db.get_session", _broken_session()):
             assert await agent_db._validate_pipeline_outcome(1, _agent(tmp_path)) is None
 
     async def test_downgrade_to_failed_swallows_db_error(self, tmp_path: Path) -> None:
-        with patch("sova.dashboard.services.agent_db.get_session", _broken_session()):
+        with patch("sova.runs.db.get_session", _broken_session()):
             assert await agent_db._downgrade_to_failed(1, "bypassed", tmp_path) is None
 
     async def test_downgrade_to_failed_survives_rollback_failure(self, tmp_path: Path) -> None:
@@ -108,9 +108,9 @@ class TestAgentDbSessionFailures:
             return session
 
         with (
-            patch("sova.dashboard.services.agent_db.get_session", _get_session),
+            patch("sova.runs.db.get_session", _get_session),
             patch(
-                "sova.dashboard.services.agent_recovery.rollback_issue_state",
+                "sova.runs.recovery.rollback_issue_state",
                 side_effect=RuntimeError("tracker offline"),
             ),
         ):
@@ -121,7 +121,7 @@ class TestAgentDbSessionFailures:
 
     async def test_persist_review_verdict_reraises_after_logging(self, tmp_path: Path) -> None:
         with (
-            patch("sova.dashboard.services.agent_db.get_session", _broken_session()),
+            patch("sova.runs.db.get_session", _broken_session()),
             pytest.raises(SQLAlchemyError),
         ):
             await agent_db._persist_review_verdict(1, "approve", tmp_path)
@@ -135,11 +135,11 @@ class TestAgentDbSessionFailures:
             assert (await agent_db._validate_command_outcome(1, agent)).failure_reason is None
 
     async def test_check_pr_branch_pushed_returns_none_when_shell_raises(self, tmp_path: Path) -> None:
-        with patch("sova.dashboard.services.agent_db._fetch_pr_fields", side_effect=OSError("no gh")):
+        with patch("sova.runs.db._fetch_pr_fields", side_effect=OSError("no gh")):
             assert await agent_db._check_pr_branch_pushed(_agent(tmp_path)) == (None, False)
 
     async def test_finalize_task_run_returns_false_on_unexpected_error(self, tmp_path: Path) -> None:
-        with patch("sova.dashboard.services.agent_db.get_session", _broken_session(ValueError("bad state"))):
+        with patch("sova.runs.db.get_session", _broken_session(ValueError("bad state"))):
             assert await agent_db._finalize_task_run(1, exit_code=1, agent=_agent(tmp_path)) is False
 
 
@@ -375,8 +375,7 @@ class TestSchedulerServerFailurePaths:
 
     def test_active_agent_count_falls_back_to_zero(self, tmp_path: Path) -> None:
         server = self._server(tmp_path)
-        with patch("sova.dashboard.services.control_service._projects", None):
-            # `None` has no `.values()`, so the AttributeError branch is taken.
+        with patch("sova.runs.pool.list_all_pools", side_effect=AttributeError("pool registry gone")):
             assert server._count_active_agents() == 0
 
 
@@ -384,9 +383,9 @@ class TestMergeQueueMonitorFailurePaths:
     """`sova/dashboard/services/merge_queue_monitor.py` DB and startup handlers."""
 
     async def test_create_entry_returns_none_on_db_error(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.merge_queue_monitor import create_merge_queue_entry
+        from sova.runs.merge_queue import create_merge_queue_entry
 
-        with patch("sova.dashboard.services.merge_queue_monitor.get_session", _broken_session()):
+        with patch("sova.runs.merge_queue.get_session", _broken_session()):
             entry_id = await create_merge_queue_entry(
                 pr_number=7,
                 repo="owner/repo",

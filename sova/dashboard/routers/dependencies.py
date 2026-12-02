@@ -71,7 +71,7 @@ async def _build_graph(milestone: str = ""):
 
 async def _fetch_pr_map() -> dict[int, dict]:
     """Build {issue_number: pr_info} from open PRs.  Fail-open: returns {} on error."""
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
     from sova.work.pr_state import list_open_prs_with_state
 
     try:
@@ -115,7 +115,7 @@ def _parse_issue_int(raw: str | None) -> int | None:
 
 async def _fetch_agent_map() -> dict[int, dict]:
     """Build {issue_number: agent_info} from running agents.  Fail-open."""
-    from sova.dashboard.services.agent_lifecycle import get_unified_agents
+    from sova.runs.lifecycle import get_unified_agents
 
     try:
         data = await get_unified_agents()
@@ -141,7 +141,7 @@ async def _fetch_agent_map() -> dict[int, dict]:
 
 def _fetch_handoff_map() -> dict[int, dict]:
     """Build {issue_number: handoff_info} from pending handoffs.  Fail-open."""
-    from sova.dashboard.services.handoff_service import get_all_handoffs
+    from sova.runs.handoff_store import get_all_handoffs
 
     try:
         handoffs = get_all_handoffs()

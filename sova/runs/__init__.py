@@ -1,0 +1,13 @@
+"""Run management: spawning agent processes, tracking them, finalizing their runs and chaining the next one.
+
+One module per concern: ``lifecycle`` (start and stop), ``pool`` (the per-project agent registry), ``finalize``
+(what happens when a process exits), ``handoff`` (auto-spawning the next role) over ``handoff_store`` (handoff
+persistence), ``recovery`` (stale-run recovery and issue-state rollback), ``adopt`` (re-attaching agents a
+previous server left running), and their helpers.
+
+Allowed imports: sova.supervisor (its sibling layer) and every layer below it (sova.roles, sova.core, sova.llm,
+  sova.git, sova.ipc, sova.adapters, sova.db, sova.config, sova.utils). Code in the layers above is reached only
+  through the hooks registered in ``sova.runs.hooks``.
+Outside the layers contract (import-linter does not check these): sova.agents, sova.commands, sova.knowledge,
+  sova.monitoring, sova.oversight.
+"""

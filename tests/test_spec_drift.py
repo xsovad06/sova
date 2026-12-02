@@ -32,9 +32,9 @@ def _no_active_agent_on_the_issue():
     """/revise peeks at the process-wide agent registry, which an earlier test's agent can still occupy."""
     from unittest.mock import AsyncMock, patch
 
-    from sova.dashboard.services import control_service
+    from sova.runs import lifecycle as agent_lifecycle
 
-    with patch.object(control_service, "issue_conflict", new=AsyncMock(return_value=None)):
+    with patch.object(agent_lifecycle, "issue_conflict", new=AsyncMock(return_value=None)):
         yield
 
 
@@ -720,18 +720,20 @@ class TestSpecRouterDrift:
         from unittest.mock import AsyncMock
 
         from sova.adapters.base import TaskState
-        from sova.dashboard.services import control_service, handoff_service
+        from sova.runs import approval as agent_approval
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         conflict = {"error": "Issue #42 already has an active agent (run 9)", "existing_run_id": 9}
         with (
             patch("sova.dashboard.routers.spec._issue_state", new=AsyncMock(return_value=TaskState.IN_PROGRESS)),
             patch("sova.dashboard.routers.spec._transition_issue", new=AsyncMock()) as transition,
-            patch.object(control_service, "issue_conflict", new=AsyncMock(return_value=conflict)),
+            patch.object(agent_lifecycle, "issue_conflict", new=AsyncMock(return_value=conflict)),
             patch.object(
-                control_service, "complete_awaiting_approval_by_issue", new=AsyncMock(return_value=None)
+                agent_approval, "complete_awaiting_approval_by_issue", new=AsyncMock(return_value=None)
             ) as complete,
-            patch.object(control_service, "start_agent", new=AsyncMock()) as start,
-            patch.object(handoff_service, "clear_handoff") as clear,
+            patch.object(agent_lifecycle, "start_agent", new=AsyncMock()) as start,
+            patch.object(handoff_store, "clear_handoff") as clear,
         ):
             async with client_factory() as client:
                 resp = await client.post("/api/spec/42/revise")
@@ -747,7 +749,9 @@ class TestSpecRouterDrift:
         from unittest.mock import AsyncMock, call
 
         from sova.adapters.base import TaskState
-        from sova.dashboard.services import control_service, handoff_service
+        from sova.runs import approval as agent_approval
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         conflict = {"error": "Issue #42 already has an active agent (run 9)", "existing_run_id": 9}
         with (
@@ -756,10 +760,10 @@ class TestSpecRouterDrift:
                 new=AsyncMock(side_effect=[TaskState.RESEARCHED, TaskState.TRIAGED]),
             ),
             patch("sova.dashboard.routers.spec._transition_issue", new=AsyncMock()) as transition,
-            patch.object(control_service, "issue_conflict", new=AsyncMock(return_value=None)),
-            patch.object(control_service, "complete_awaiting_approval_by_issue", new=AsyncMock(return_value=None)),
-            patch.object(control_service, "start_agent", new=AsyncMock(return_value=conflict)),
-            patch.object(handoff_service, "clear_handoff") as clear,
+            patch.object(agent_lifecycle, "issue_conflict", new=AsyncMock(return_value=None)),
+            patch.object(agent_approval, "complete_awaiting_approval_by_issue", new=AsyncMock(return_value=None)),
+            patch.object(agent_lifecycle, "start_agent", new=AsyncMock(return_value=conflict)),
+            patch.object(handoff_store, "clear_handoff") as clear,
         ):
             async with client_factory() as client:
                 resp = await client.post("/api/spec/42/revise")
@@ -782,16 +786,18 @@ class TestSpecRouterDrift:
         from unittest.mock import AsyncMock
 
         from sova.adapters.base import TaskState
-        from sova.dashboard.services import control_service, handoff_service
+        from sova.runs import approval as agent_approval
+        from sova.runs import handoff_store
+        from sova.runs import lifecycle as agent_lifecycle
 
         spec = {"issue_number": "42", "status": status, "raw_content": "x"}
         with (
             patch("sova.dashboard.routers.spec._issue_state", new=AsyncMock(return_value=TaskState(prior))),
             patch("sova.dashboard.routers.spec._transition_issue", new=AsyncMock()) as transition,
             patch("sova.dashboard.services.spec_service.read_spec", return_value=spec),
-            patch.object(control_service, "complete_awaiting_approval_by_issue", new=AsyncMock(return_value=None)),
-            patch.object(control_service, "start_agent", new=AsyncMock(return_value={"pid": 1})) as start,
-            patch.object(handoff_service, "clear_handoff"),
+            patch.object(agent_approval, "complete_awaiting_approval_by_issue", new=AsyncMock(return_value=None)),
+            patch.object(agent_lifecycle, "start_agent", new=AsyncMock(return_value={"pid": 1})) as start,
+            patch.object(handoff_store, "clear_handoff"),
         ):
             async with client_factory() as client:
                 resp = await client.post("/api/spec/42/revise")

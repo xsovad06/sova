@@ -542,14 +542,14 @@ class TestSlotGate:
 
 class TestBudgetGate:
     @pytest.mark.asyncio
-    @patch("sova.supervisor.gates.budget._check_issue_budget", new_callable=AsyncMock)
+    @patch("sova.supervisor.gates.budget.check_issue_budget", new_callable=AsyncMock)
     async def test_within_budget_passes(self, mock_budget: AsyncMock) -> None:
         mock_budget.return_value = None
         result = await check_budget_gate(42, Path(tempfile.mkdtemp()))
         assert result is None
 
     @pytest.mark.asyncio
-    @patch("sova.supervisor.gates.budget._check_issue_budget", new_callable=AsyncMock)
+    @patch("sova.supervisor.gates.budget.check_issue_budget", new_callable=AsyncMock)
     async def test_over_budget_blocks(self, mock_budget: AsyncMock) -> None:
         mock_budget.return_value = {"error": "Issue #42 exceeded budget ($5.00 / $3.00)"}
         result = await check_budget_gate(42, Path(tempfile.mkdtemp()))
@@ -1237,7 +1237,7 @@ class TestExecuteDecision:
 
     @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value="test-project")
-    @patch("sova.dashboard.services.agent_lifecycle.start_agent", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     async def test_spawn_researcher_calls_start_agent(self, mock_start: AsyncMock, _slug: MagicMock) -> None:
         mock_start.return_value = {"run_id": 1}
         engine = _make_engine()
@@ -1253,7 +1253,7 @@ class TestExecuteDecision:
 
     @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value="test-project")
-    @patch("sova.dashboard.services.agent_lifecycle.start_agent", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     async def test_spawn_developer_calls_start_agent(self, mock_start: AsyncMock, _slug: MagicMock) -> None:
         mock_start.return_value = {"run_id": 2}
         engine = _make_engine()
@@ -1269,7 +1269,7 @@ class TestExecuteDecision:
 
     @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value="test-project")
-    @patch("sova.dashboard.services.agent_lifecycle.start_command", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_command", new_callable=AsyncMock)
     async def test_spawn_integrate_needs_pr(self, mock_command: AsyncMock, _slug: MagicMock) -> None:
         """Integrate is a Claude Code command, so it must be spawned via start_command().
         start_agent() would pass role="command:integrate-pr" to `sova run --role`, which
@@ -1786,7 +1786,7 @@ class TestExceptionPaths:
     @pytest.mark.asyncio
     async def test_budget_gate_exception_fails_open(self) -> None:
         with patch(
-            "sova.supervisor.gates.budget._check_issue_budget",
+            "sova.supervisor.gates.budget.check_issue_budget",
             new_callable=AsyncMock,
             side_effect=RuntimeError("boom"),
         ):
@@ -2203,7 +2203,7 @@ class TestEvaluateAllTaskQueue:
 class TestExecuteDecisionsRuns:
     @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value="test-project")
-    @patch("sova.dashboard.services.agent_lifecycle.start_agent", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     async def test_execute_decisions_calls_actionable(self, mock_start: AsyncMock, _slug: MagicMock) -> None:
         mock_start.return_value = {"run_id": 1}
         engine = _make_engine()
@@ -3129,7 +3129,7 @@ class TestOwnershipGate:
         assert block is None  # Fail-open on misconfiguration
 
     @pytest.mark.asyncio
-    @patch("sova.dashboard.services.agent_lifecycle.start_agent", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     @patch("sova.config.registry.find_slug_for_path")
     async def test_execute_decision_claims_on_spawn(self, mock_slug: MagicMock, mock_start: AsyncMock) -> None:
         """When respect_ownership=True, adapter.assign() is called on spawn (idempotent)."""
@@ -3152,7 +3152,7 @@ class TestOwnershipGate:
         mock_start.assert_awaited_once()
 
     @pytest.mark.asyncio
-    @patch("sova.dashboard.services.agent_lifecycle.start_agent", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     @patch("sova.config.registry.find_slug_for_path")
     async def test_execute_decision_skips_assignment_when_disabled(
         self, mock_slug: MagicMock, mock_start: AsyncMock
@@ -3177,7 +3177,7 @@ class TestOwnershipGate:
         mock_start.assert_awaited_once()
 
     @pytest.mark.asyncio
-    @patch("sova.dashboard.services.agent_lifecycle.start_agent", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     @patch("sova.config.registry.find_slug_for_path")
     async def test_execute_decision_assignment_failure_proceeds(
         self, mock_slug: MagicMock, mock_start: AsyncMock
@@ -3202,7 +3202,7 @@ class TestOwnershipGate:
         mock_start.assert_awaited_once()
 
     @pytest.mark.asyncio
-    @patch("sova.dashboard.services.agent_lifecycle.start_agent", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     @patch("sova.config.registry.find_slug_for_path")
     async def test_execute_decision_assigns_for_developer(self, mock_slug: MagicMock, mock_start: AsyncMock) -> None:
         """SPAWN_DEVELOPER actions call adapter.assign() when respect_ownership is True."""
@@ -3225,7 +3225,7 @@ class TestOwnershipGate:
         mock_adapter.assign.assert_awaited_once_with("42", "developer")
 
     @pytest.mark.asyncio
-    @patch("sova.dashboard.services.agent_lifecycle.start_command", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_command", new_callable=AsyncMock)
     @patch("sova.config.registry.find_slug_for_path")
     async def test_execute_decision_skips_assign_for_integrate(
         self, mock_slug: MagicMock, mock_start: AsyncMock
@@ -3730,7 +3730,7 @@ class TestRefineInReviewAction:
 class TestExecuteDecisionAddressReview:
     @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value="test-project")
-    @patch("sova.dashboard.services.agent_lifecycle.start_agent", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     async def test_spawn_address_review_passes_pr_number(self, mock_start: AsyncMock, _slug: MagicMock) -> None:
         mock_start.return_value = {"run_id": 99}
         engine = _make_engine()
@@ -3747,7 +3747,7 @@ class TestExecuteDecisionAddressReview:
 
     @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value="test-project")
-    @patch("sova.dashboard.services.agent_lifecycle.start_agent", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     async def test_spawn_address_review_discovers_pr(self, mock_start: AsyncMock, _slug: MagicMock) -> None:
         mock_start.return_value = {"run_id": 100}
         engine = _make_engine()
@@ -3777,7 +3777,7 @@ class TestExecuteDecisionAddressReview:
 
     @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value="test-project")
-    @patch("sova.dashboard.services.agent_lifecycle.start_agent", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     async def test_spawn_address_review_does_not_assign(self, mock_start: AsyncMock, _slug: MagicMock) -> None:
         mock_start.return_value = {"run_id": 101}
         mock_adapter = AsyncMock()
@@ -4711,7 +4711,7 @@ class TestStaleInProgressReset:
         engine._session_factory = MagicMock(return_value=mock_session)
 
         decision = ProgressionDecision(issue_number=10, action=ProgressionAction.RESET_STALE_STATE, reason="stale")
-        import sova.dashboard.services.agent_recovery as _recovery_mod
+        import sova.runs.recovery as _recovery_mod
 
         with (
             patch.object(_recovery_mod, "rollback_issue_state", new_callable=AsyncMock) as mock_rollback,
@@ -5286,7 +5286,7 @@ class TestReviewLoopActionMapping:
 class TestExecuteDecisionReviewLoop:
     @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value="test-project")
-    @patch("sova.dashboard.services.agent_lifecycle.start_agent", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     async def test_spawn_reviewer_passes_pr_number(self, mock_start: AsyncMock, _slug: MagicMock) -> None:
         mock_start.return_value = {"run_id": 7}
         engine = _make_engine()
@@ -5298,7 +5298,7 @@ class TestExecuteDecisionReviewLoop:
 
     @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value="test-project")
-    @patch("sova.dashboard.services.agent_lifecycle.start_command", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_command", new_callable=AsyncMock)
     async def test_spawn_address_pr_runs_the_command(self, mock_command: AsyncMock, _slug: MagicMock) -> None:
         """The command name (not the role string) is passed, so start_command() records
         the run as role "command:address-pr", matching the address-pr pipeline's own
@@ -5314,7 +5314,7 @@ class TestExecuteDecisionReviewLoop:
 
     @pytest.mark.asyncio
     @patch("sova.config.registry.find_slug_for_path", return_value="test-project")
-    @patch("sova.dashboard.services.agent_lifecycle.start_agent", new_callable=AsyncMock)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
     async def test_command_actions_never_reach_start_agent(self, mock_start: AsyncMock, _slug: MagicMock) -> None:
         """Regression guard: start_agent() forwards its role to `sova run --role`, which
         cannot dispatch a command: role. Every command-backed action must bypass it."""
@@ -5323,7 +5323,7 @@ class TestExecuteDecisionReviewLoop:
         engine = _make_engine()
         for action in _ACTION_TO_COMMAND:
             with patch(
-                "sova.dashboard.services.agent_lifecycle.start_command",
+                "sova.runs.lifecycle.start_command",
                 new_callable=AsyncMock,
                 return_value={"run_id": 1},
             ):
@@ -5437,7 +5437,7 @@ class TestResetStuckIssue:
         ],
     )
     async def test_an_agent_started_after_the_blocker_check_is_not_rolled_back(self, late: BlockReason) -> None:
-        import sova.dashboard.services.agent_recovery as recovery
+        import sova.runs.recovery as recovery
 
         engine = self._engine(TaskState.IN_PROGRESS)
         self._with_last_run(engine)
@@ -5456,7 +5456,7 @@ class TestResetStuckIssue:
         emit.assert_not_called()
 
     async def test_a_conversation_reset_writes_no_line_of_its_own(self) -> None:
-        import sova.dashboard.services.agent_recovery as recovery
+        import sova.runs.recovery as recovery
 
         engine = self._engine(TaskState.IN_PROGRESS)
         self._with_last_run(engine)
@@ -5510,7 +5510,7 @@ class TestResetStuckIssue:
 
     @pytest.mark.parametrize(("emit_feed", "emitted"), [(True, 1), (False, 0)])
     async def test_stale_reset_emits_its_own_line_only_when_asked(self, emit_feed: bool, emitted: int) -> None:
-        import sova.dashboard.services.agent_recovery as recovery
+        import sova.runs.recovery as recovery
 
         engine = self._engine(TaskState.IN_PROGRESS)
         self._with_last_run(engine)
@@ -5523,7 +5523,7 @@ class TestResetStuckIssue:
         assert emit.call_count == emitted
 
     async def test_stale_reset_that_did_not_move_the_issue_is_an_error(self) -> None:
-        import sova.dashboard.services.agent_recovery as recovery
+        import sova.runs.recovery as recovery
 
         engine = self._engine(TaskState.IN_PROGRESS)
         self._with_last_run(engine)

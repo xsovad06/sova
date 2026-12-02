@@ -838,7 +838,7 @@ class TestDetectPipeline:
         ],
     )
     def test_detects_variant(self, step: str | None, role: str | None, pr_number: int | None, expected: str) -> None:
-        from sova.dashboard.services.agent_lifecycle import _detect_pipeline
+        from sova.runs.progress import _detect_pipeline
 
         _pipeline, variant = _detect_pipeline(step, role, pr_number)
         assert variant == expected

@@ -35,10 +35,10 @@ def _invalidate_ranking_caches(project_dir: pathlib.Path | None, adapter: TaskAd
     writer's wait in ``set_priority`` must name the same project.
     """
     from sova.config.context import resolve_project_dir
-    from sova.dashboard.services.agent_pool import get_default_project_dir
     from sova.dashboard.services.queue_service import invalidate_queue_cache
     from sova.dashboard.services.work_board_service import refresh_board_snapshots
     from sova.dashboard.services.work_item_service import forget_graph
+    from sova.runs.pool import get_default_project_dir
     from sova.supervisor.dependency_graph import invalidate_graph_cache
 
     resolved = resolve_project_dir(project_dir, default_project_dir=get_default_project_dir())
@@ -108,9 +108,9 @@ async def set_priority(number: Annotated[int, Path(gt=0)], body: PriorityRequest
 async def explain_issue(issue: str | None = None, run_id: int | None = None) -> dict:
     """What SOVA knows about one issue (the read behind the ``sova_explain_issue`` MCP tool). Read-only."""
     from sova.config.context import resolve_project_dir
-    from sova.dashboard.services.agent_pool import get_default_project_dir
     from sova.dashboard.services.mcp_service import ExplainRequestError, RunNotFoundError
     from sova.dashboard.services.mcp_service import explain_issue as explain
+    from sova.runs.pool import get_default_project_dir
 
     project_dir = resolve_project_dir(get_project_dir(), default_project_dir=get_default_project_dir())
     try:

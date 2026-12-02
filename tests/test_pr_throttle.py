@@ -1621,7 +1621,7 @@ class TestFinalizeCancelsPendingEntryOfEndedRun:
     def _agent() -> MagicMock:
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
         agent.last_result_cost = None  # with no runtime model either, no cost record is written
@@ -1638,9 +1638,9 @@ class TestFinalizeCancelsPendingEntryOfEndedRun:
     @pytest.mark.parametrize("run_status", ["running", "failed"])
     async def test_finalize_cancels_every_pending_entry(self, run_status: str) -> None:
         """Both branches: the dashboard sets the status itself, or the subprocess already did."""
-        from sova.dashboard.services.agent_db import _finalize_task_run
         from sova.db.models import TaskRun
         from sova.db.session import get_session
+        from sova.runs.db import _finalize_task_run
 
         run_id = await _create_task_run()
         async with await get_session() as session:
@@ -1660,9 +1660,9 @@ class TestFinalizeCancelsPendingEntryOfEndedRun:
         A failed flush leaves the session needing a rollback, so without a savepoint around the dequeue
         the next statement raises and the whole finalize transaction (handoff included) is lost.
         """
-        from sova.dashboard.services.agent_db import _finalize_task_run
         from sova.db.models import PRCreationQueue, TaskRun
         from sova.db.session import get_session
+        from sova.runs.db import _finalize_task_run
 
         run_id = await _create_task_run()
         await _set_run_status(run_id, "failed")
@@ -1675,7 +1675,7 @@ class TestFinalizeCancelsPendingEntryOfEndedRun:
 
         with (
             patch("sova.supervisor.pr_throttle.dequeue", side_effect=_broken_dequeue),
-            patch("sova.dashboard.services.agent_db._read_file_handoff", return_value=handoff),
+            patch("sova.runs.db._read_file_handoff", return_value=handoff),
         ):
             await _finalize_task_run(run_id, exit_code=1, agent=self._agent())
 
@@ -1685,11 +1685,11 @@ class TestFinalizeCancelsPendingEntryOfEndedRun:
 
     async def test_a_failed_backstop_is_logged_as_a_warning(self) -> None:
         """A backstop that fails silently leaves the loop's own sweep as the only guard: say so, visibly."""
-        from sova.dashboard.services.agent_db import _dequeue_pr_entry
+        from sova.runs.db import _dequeue_pr_entry
 
         with (
             patch("sova.supervisor.pr_throttle.dequeue", new_callable=AsyncMock, side_effect=SQLAlchemyError("locked")),
-            patch("sova.dashboard.services.agent_db.log") as log,
+            patch("sova.runs.db.log") as log,
         ):
             await _dequeue_pr_entry(MagicMock(), 5)
         log.warning.assert_called_once()

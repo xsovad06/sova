@@ -20,16 +20,19 @@ from httpx import ASGITransport, AsyncClient
 
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig, RolesConfig
-from sova.dashboard.services import agent_lifecycle, agent_validation
-from sova.dashboard.services.agent_validation import (
+from sova.dashboard.services.batch_service import start_batch_run
+from sova.runs import approval as agent_approval
+from sova.runs import lifecycle as agent_lifecycle
+from sova.runs import validation as agent_validation
+from sova.runs.lifecycle import start_agent
+from sova.runs.pool import ProjectAgents
+from sova.runs.validation import (
     RolePinUnavailable,
     check_issue_suitability,
     classify_issue_suitability,
     pin_override_role,
     suitability_blocked_detail,
 )
-from sova.dashboard.services.batch_service import start_batch_run
-from sova.dashboard.services.control_service import ProjectAgents, start_agent
 from sova.supervisor.dependency_graph import DependencyGraph
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
@@ -48,9 +51,9 @@ def _no_active_agent_on_the_issue():
     """/revise peeks at the process-wide agent registry, which an earlier test's agent can still occupy."""
     from unittest.mock import AsyncMock, patch
 
-    from sova.dashboard.services import control_service
+    from sova.runs import lifecycle as agent_lifecycle
 
-    with patch.object(control_service, "issue_conflict", new=AsyncMock(return_value=None)):
+    with patch.object(agent_lifecycle, "issue_conflict", new=AsyncMock(return_value=None)):
         yield
 
 
@@ -66,7 +69,7 @@ def _patch_load_config(cfg: object) -> Iterator[MagicMock]:
     Yields the endpoint's mock, so a test can count the loads the endpoint itself makes.
     """
     with (
-        patch("sova.dashboard.services.agent_validation.load_config", return_value=cfg),
+        patch("sova.runs.validation.load_config", return_value=cfg),
         patch("sova.dashboard.services.llm_suggestion_service.load_config", return_value=cfg) as endpoint_load,
     ):
         yield endpoint_load
@@ -94,7 +97,7 @@ def _tracker(
         _patch_load_config(cfg),
         patch("sova.adapters.create_adapter", return_value=adapter),
         patch(
-            "sova.dashboard.services.agent_validation.get_session",
+            "sova.runs.validation.get_session",
             new=AsyncMock(side_effect=lambda **_: _no_session()),
         ),
         patch(
@@ -160,13 +163,13 @@ class TestCheckIssueSuitability:
             assert await check_issue_suitability("7", None, Path("/tmp")) is None
 
     async def test_no_issue_skips_the_check(self) -> None:
-        with patch("sova.dashboard.services.agent_validation.classify_issue_suitability") as classify:
+        with patch("sova.runs.validation.classify_issue_suitability") as classify:
             assert await check_issue_suitability("", "developer", Path("/tmp")) is None
         classify.assert_not_called()
 
     async def test_classification_failure_fails_open_and_logs(self) -> None:
         p1, p2, p3, p4 = _tracker([], fail=True)
-        with p1, p2, p3, p4, patch("sova.dashboard.services.agent_validation.log") as log:
+        with p1, p2, p3, p4, patch("sova.runs.validation.log") as log:
             assert await check_issue_suitability("7", "developer", Path("/tmp")) is None
         assert log.warning.call_args.args[0] == "issue_suitability_check.failed"
         assert log.warning.call_args.kwargs["exc_info"] is True
@@ -186,10 +189,10 @@ class TestCheckIssueSuitability:
             p3,
             p4,
             patch(
-                "sova.dashboard.services.agent_validation.load_config",
+                "sova.runs.validation.load_config",
                 side_effect=[RuntimeError("bad config"), MagicMock(github_repo="o/r")],
             ) as load,
-            patch("sova.dashboard.services.agent_validation.log") as log,
+            patch("sova.runs.validation.log") as log,
         ):
             result = await check_issue_suitability("7", "developer", Path("/tmp"))
         assert result is not None
@@ -252,7 +255,7 @@ class TestCheckIssueSuitability:
             patch.object(agent_validation, "_fetch_launch_task", _slow_fetch),
             patch.object(agent_validation, "_read_issue_suitability", _slow_read),
             patch.object(agent_validation, "log") as log,
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=MagicMock(roles=RolesConfig())),
+            patch("sova.runs.validation.load_config", return_value=MagicMock(roles=RolesConfig())),
         ):
             result = await check_issue_suitability("7", None, Path("/tmp"))
         assert result is None  # unknown fails open
@@ -328,7 +331,7 @@ class TestStartAgentSuitability:
     async def test_override_skips_the_check(self) -> None:
         check = AsyncMock(return_value=_BLOCKED)
         budget = {"error": "over budget", "code": "budget_exceeded"}
-        with patch.object(agent_lifecycle, "_check_issue_budget", new_callable=AsyncMock, return_value=budget):
+        with patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value=budget):
             result, _pa, (_wt, create, _spawn) = await self._run(
                 check, enforce_suitability=True, override_suitability=True
             )
@@ -338,13 +341,13 @@ class TestStartAgentSuitability:
 
     async def test_not_enforced_never_classifies(self) -> None:
         check = AsyncMock(return_value=_BLOCKED)
-        with patch.object(agent_lifecycle, "_check_issue_budget", new_callable=AsyncMock, return_value={"error": "x"}):
+        with patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value={"error": "x"}):
             await self._run(check)
         check.assert_not_called()
 
     async def test_enforced_unblocked_issue_proceeds_to_later_checks(self) -> None:
         check = AsyncMock(return_value=None)
-        with patch.object(agent_lifecycle, "_check_issue_budget", new_callable=AsyncMock, return_value={"error": "x"}):
+        with patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value={"error": "x"}):
             result, *_ = await self._run(check, enforce_suitability=True)
         check.assert_awaited_once()
         assert result == {"error": "x"}
@@ -360,9 +363,9 @@ class TestStartAgentSuitability:
         # before any output reader or finalizer task is started.
         check = AsyncMock(return_value=None)
         with (
-            patch.object(agent_lifecycle, "_check_issue_budget", new_callable=AsyncMock, return_value=None),
+            patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value={}),
-            patch("sova.dashboard.services.agent_context.merge_mcp_env", return_value={}),
+            patch("sova.runs.context.merge_mcp_env", return_value={}),
             patch.object(agent_lifecycle, "_finalize_orphaned_run", new_callable=AsyncMock),
         ):
             pa = ProjectAgents()
@@ -395,9 +398,9 @@ class TestResumeSuitability:
         with (
             patch.object(agent_lifecycle, "_load_suitability_check", new=AsyncMock(return_value=prior)),
             patch.object(agent_lifecycle, "_check_issue_conflict", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_check_issue_budget", new_callable=AsyncMock, return_value=None),
+            patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value={}),
-            patch("sova.dashboard.services.agent_context.merge_mcp_env", return_value={}),
+            patch("sova.runs.context.merge_mcp_env", return_value={}),
             patch.object(agent_lifecycle, "_finalize_orphaned_run", new_callable=AsyncMock),
             ExitStack() as stack,
         ):
@@ -441,9 +444,9 @@ class TestResumeSuitability:
         pa = ProjectAgents()
         with (
             patch.object(agent_lifecycle, "_check_issue_conflict", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_check_issue_budget", new_callable=AsyncMock, return_value=None),
+            patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value={}),
-            patch("sova.dashboard.services.agent_context.merge_mcp_env", return_value={}),
+            patch("sova.runs.context.merge_mcp_env", return_value={}),
             patch.object(agent_lifecycle, "_finalize_orphaned_run", new_callable=AsyncMock),
             ExitStack() as stack,
         ):
@@ -466,9 +469,9 @@ class TestResumeSuitability:
         pa = ProjectAgents()
         with (
             patch.object(agent_lifecycle, "_check_issue_conflict", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_check_issue_budget", new_callable=AsyncMock, return_value=None),
+            patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value={}),
-            patch("sova.dashboard.services.agent_context.merge_mcp_env", return_value={}),
+            patch("sova.runs.context.merge_mcp_env", return_value={}),
             patch.object(agent_lifecycle, "_finalize_orphaned_run", new_callable=AsyncMock),
             ExitStack() as stack,
         ):
@@ -481,8 +484,8 @@ class TestResumeSuitability:
         assert mocks[5].call_args.kwargs["assessment"] is None
 
     async def test_marker_round_trips_through_the_task_run(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.agent_db import _create_task_run, _load_suitability_check
         from sova.db.session import init_db
+        from sova.runs.db import _create_task_run, _load_suitability_check
 
         await init_db(project_dir=tmp_path)
         overridden = await _create_task_run("7", "developer", tmp_path, assessment={"suitability_check": "overridden"})
@@ -540,9 +543,9 @@ class TestOverrideRolePin:
             patch.object(agent_lifecycle, "load_config", return_value=ProjectConfig()),
             patch.object(agent_validation, "load_config", return_value=ProjectConfig()),
             patch.object(agent_lifecycle, "_check_issue_conflict", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_check_issue_budget", new_callable=AsyncMock, return_value=None),
+            patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value={}),
-            patch("sova.dashboard.services.agent_context.merge_mcp_env", return_value={}),
+            patch("sova.runs.context.merge_mcp_env", return_value={}),
             patch.object(agent_lifecycle, "_finalize_orphaned_run", new_callable=AsyncMock),
             ExitStack() as stack,
         ):
@@ -669,7 +672,7 @@ class TestStartAgentDeveloperState:
             ),
             "worktree": patch.object(agent_lifecycle, "_resolve_issue_worktree", new_callable=AsyncMock),
             "branch": patch.object(agent_lifecycle, "_resolve_branch_name", new_callable=AsyncMock, return_value=""),
-            "budget": patch.object(agent_lifecycle, "_check_issue_budget", new_callable=AsyncMock, return_value=None),
+            "budget": patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value=None),
             "memory": patch.object(agent_lifecycle, "check_memory_pressure", return_value=(None, None)),
             "network": patch.object(agent_lifecycle, "check_network_connectivity", return_value=(None, None)),
             "create": patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=5),
@@ -795,7 +798,7 @@ async def client(dashboard_app) -> AsyncIterator[AsyncClient]:
 class TestRouters:
     async def test_agents_start_maps_the_block_to_a_structured_409(self, client: AsyncClient) -> None:
         start = AsyncMock(return_value=_BLOCKED)
-        with patch("sova.dashboard.services.control_service.start_agent", start):
+        with patch("sova.runs.lifecycle.start_agent", start):
             resp = await client.post("/api/agents/start", json={"issue": "7", "role": "researcher"})
         assert resp.status_code == 409
         assert resp.json()["detail"] == suitability_blocked_detail(_BLOCKED)
@@ -804,7 +807,7 @@ class TestRouters:
 
     async def test_agents_start_forwards_the_override(self, client: AsyncClient) -> None:
         start = AsyncMock(return_value={"status": "started", "run_id": 1})
-        with patch("sova.dashboard.services.control_service.start_agent", start):
+        with patch("sova.runs.lifecycle.start_agent", start):
             resp = await client.post(
                 "/api/agents/start", json={"issue": "7", "role": "researcher", "override_suitability": True}
             )
@@ -816,7 +819,7 @@ class TestRouters:
         # The run page's resumeRun() (pages/run_detail/controls.js) sends exactly this body: force does not imply
         # the override.
         start = AsyncMock(return_value=_BLOCKED)
-        with patch("sova.dashboard.services.control_service.start_agent", start):
+        with patch("sova.runs.lifecycle.start_agent", start):
             resp = await client.post(
                 "/api/agents/start", json={"issue": "7", "role": None, "force": True, "resume_run_id": 1}
             )
@@ -828,7 +831,7 @@ class TestRouters:
 
     async def test_agents_start_budget_409_is_structured(self, client: AsyncClient) -> None:
         budget = {"error": "over", "code": "budget_exceeded", "total_cost_usd": "5", "max_issue_budget": "4"}
-        with patch("sova.dashboard.services.control_service.start_agent", AsyncMock(return_value=budget)):
+        with patch("sova.runs.lifecycle.start_agent", AsyncMock(return_value=budget)):
             resp = await client.post("/api/agents/start", json={"issue": "7"})
         assert resp.status_code == 409
         assert resp.json()["detail"] == {
@@ -845,7 +848,7 @@ class TestRouters:
             "state": "triaged",
             "next_role": "researcher",
         }
-        with patch("sova.dashboard.services.control_service.start_agent", AsyncMock(return_value=refused)):
+        with patch("sova.runs.lifecycle.start_agent", AsyncMock(return_value=refused)):
             resp = await client.post("/api/agents/start", json={"issue": "7", "role": "developer"})
 
         assert resp.status_code == 409
@@ -858,14 +861,14 @@ class TestRouters:
 
     async def test_agents_start_without_issue_or_role_is_a_400(self, client: AsyncClient) -> None:
         start = AsyncMock()
-        with patch("sova.dashboard.services.control_service.start_agent", start):
+        with patch("sova.runs.lifecycle.start_agent", start):
             resp = await client.post("/api/agents/start", json={})
         assert resp.status_code == 400
         start.assert_not_called()
 
     async def test_agents_start_other_409_keeps_its_shape(self, client: AsyncClient) -> None:
         start = AsyncMock(return_value={"error": "Issue #7 already has a running agent"})
-        with patch("sova.dashboard.services.control_service.start_agent", start):
+        with patch("sova.runs.lifecycle.start_agent", start):
             resp = await client.post("/api/agents/start", json={"issue": "7"})
         assert resp.status_code == 409
         assert resp.json()["detail"] == "Issue #7 already has a running agent"
@@ -911,7 +914,7 @@ class TestComplexityEndpointSuitability:
     @pytest.mark.parametrize("role", ["triage", "reviewer"])
     async def test_exempt_role_gets_no_warning_and_no_classification(self, client: AsyncClient, role: str) -> None:
         p1, p2, p3, p4 = _tracker(["type: epic"], state=TaskState.TRIAGED)
-        with p1, p2, p3, p4, patch("sova.dashboard.services.agent_validation.classify_issue_suitability") as classify:
+        with p1, p2, p3, p4, patch("sova.runs.validation.classify_issue_suitability") as classify:
             resp = await client.get(f"/api/agents/issue/7/complexity?role={role}")
         assert resp.status_code == 200
         assert resp.json()["suitability"] is None
@@ -1015,7 +1018,7 @@ async def _stored() -> AsyncIterator[MagicMock]:
 class TestBatchRun:
     async def test_blocked_issue_is_a_failed_entry_and_the_rest_continue(self, tmp_path: Path) -> None:
         start = AsyncMock(side_effect=[_BLOCKED, {"status": "started"}])
-        with patch("sova.dashboard.services.control_service.start_agent", start):
+        with patch("sova.runs.lifecycle.start_agent", start):
             result = await start_batch_run(["7", "8", "9"], tmp_path)
         assert result["started"] == "8"
         assert result["remaining"] == ["9"]
@@ -1025,7 +1028,7 @@ class TestBatchRun:
     async def test_ordinary_launch_error_is_failed_and_nothing_is_started(self, tmp_path: Path) -> None:
         budget = {"error": "Issue #8 is over budget", "code": "budget_exceeded"}
         start = AsyncMock(side_effect=[_BLOCKED, budget])
-        with patch("sova.dashboard.services.control_service.start_agent", start):
+        with patch("sova.runs.lifecycle.start_agent", start):
             result = await start_batch_run(["7", "8", "9"], tmp_path)
         assert result["started"] is None
         assert result["remaining"] == ["9"]
@@ -1038,14 +1041,14 @@ class TestBatchRun:
 
     async def test_status_error_without_text_gets_a_fallback_message(self, tmp_path: Path) -> None:
         start = AsyncMock(return_value={"status": "error"})
-        with patch("sova.dashboard.services.control_service.start_agent", start):
+        with patch("sova.runs.lifecycle.start_agent", start):
             result = await start_batch_run(["7"], tmp_path)
         assert result["started"] is None
         assert result["failed"] == [{"issue": "7", "error": "Agent start failed"}]
 
     async def test_every_issue_blocked_starts_nothing(self, tmp_path: Path) -> None:
         start = AsyncMock(return_value=_BLOCKED)
-        with patch("sova.dashboard.services.control_service.start_agent", start):
+        with patch("sova.runs.lifecycle.start_agent", start):
             result = await start_batch_run(["7", "8"], tmp_path)
         assert result["started"] is None
         assert [f["issue"] for f in result["failed"]] == ["7", "8"]
@@ -1078,7 +1081,7 @@ class TestRunCli:
     async def test_typed_issue_that_is_blocked_exits_1_without_dispatch(self, tmp_path: Path) -> None:
         check = AsyncMock(return_value=_BLOCKED)
         dispatch = AsyncMock()
-        with patch("sova.dashboard.services.agent_validation.check_issue_suitability", check):
+        with patch("sova.runs.validation.check_issue_suitability", check):
             with pytest.raises(typer.Exit) as exc:
                 await self._run(tmp_path, dispatch=dispatch)
         assert exc.value.exit_code == 1
@@ -1087,20 +1090,20 @@ class TestRunCli:
 
     async def test_no_role_reaches_the_check_as_none_not_the_configured_default(self, tmp_path: Path) -> None:
         check = AsyncMock(return_value=None)
-        with patch("sova.dashboard.services.agent_validation.check_issue_suitability", check):
+        with patch("sova.runs.validation.check_issue_suitability", check):
             await self._run(tmp_path, role_name=None)
         assert check.call_args.args[:2] == ("7", None)
 
     async def test_roleless_override_dispatches_with_a_pinned_role(self, tmp_path: Path) -> None:
         pin = AsyncMock(return_value="developer")
-        with patch("sova.dashboard.services.agent_validation.pin_override_role", pin):
+        with patch("sova.runs.validation.pin_override_role", pin):
             dispatch = await self._run(tmp_path, role_name=None, override_suitability=True)
         assert dispatch.call_args.kwargs["role_name"] == "developer"
 
     async def test_roleless_override_with_an_unreadable_state_exits_1_without_dispatch(self, tmp_path: Path) -> None:
         pin = AsyncMock(side_effect=RolePinUnavailable("Pick an explicit role and launch again."))
         dispatch = AsyncMock()
-        with patch("sova.dashboard.services.agent_validation.pin_override_role", pin):
+        with patch("sova.runs.validation.pin_override_role", pin):
             with pytest.raises(typer.Exit) as exc:
                 await self._run(tmp_path, dispatch=dispatch, role_name=None, override_suitability=True)
         assert exc.value.exit_code == 1
@@ -1108,7 +1111,7 @@ class TestRunCli:
 
     async def test_override_flag_skips_the_check(self, tmp_path: Path) -> None:
         check = AsyncMock(return_value=_BLOCKED)
-        with patch("sova.dashboard.services.agent_validation.check_issue_suitability", check):
+        with patch("sova.runs.validation.check_issue_suitability", check):
             dispatch = await self._run(tmp_path, override_suitability=True)
         check.assert_not_called()
         dispatch.assert_awaited_once()
@@ -1129,7 +1132,7 @@ class TestRunCli:
         from sova.cli.commands.run import _refuse_unsuitable_issue
 
         check = AsyncMock(return_value=_BLOCKED)
-        with patch("sova.dashboard.services.agent_validation.check_issue_suitability", check):
+        with patch("sova.runs.validation.check_issue_suitability", check):
             await _refuse_unsuitable_issue("", "planner", tmp_path)
         check.assert_not_called()
 
@@ -1139,7 +1142,7 @@ class TestRunCli:
     ) -> None:
         check = AsyncMock(return_value=_BLOCKED)
         with (
-            patch("sova.dashboard.services.agent_validation.check_issue_suitability", check),
+            patch("sova.runs.validation.check_issue_suitability", check),
             patch("sova.cli.commands.run._load_checkpoint", new=AsyncMock(return_value={})),
         ):
             await self._run(tmp_path, **kwargs)
@@ -1266,7 +1269,7 @@ class TestHumanOnlyOverrideConfirmText:
 class TestNonEnforcingCallers:
     @pytest.mark.parametrize("caller", _NON_ENFORCING_CALLERS)
     async def test_router_callers_do_not_enforce(self, client: AsyncClient, caller: str) -> None:
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         start = AsyncMock(return_value={"status": "started", "run_id": 1})
         handoff = {
@@ -1282,11 +1285,11 @@ class TestNonEnforcingCallers:
         }
         method, url, body = paths[caller]
         with (
-            patch.object(cs, "start_agent", start),
-            patch.object(cs, "complete_awaiting_approval_by_issue", new=AsyncMock(return_value=None)),
-            patch("sova.dashboard.routers.handoff.handoff_service.get_all_handoffs", return_value=[handoff]),
-            patch("sova.dashboard.routers.handoff.handoff_service.clear_handoff"),
-            patch("sova.dashboard.routers.spec.handoff_service.clear_handoff"),
+            patch.object(agent_lifecycle, "start_agent", start),
+            patch.object(agent_approval, "complete_awaiting_approval_by_issue", new=AsyncMock(return_value=None)),
+            patch("sova.dashboard.routers.handoff.handoff_store.get_all_handoffs", return_value=[handoff]),
+            patch("sova.dashboard.routers.handoff.handoff_store.clear_handoff"),
+            patch("sova.dashboard.routers.spec.handoff_store.clear_handoff"),
             patch("sova.dashboard.routers.spec.spec_service.approve_spec", return_value={"status": "approved"}),
             patch("sova.dashboard.routers.spec._transition_issue", new=AsyncMock(return_value=True)) as transition,
             patch("sova.dashboard.routers.spec._issue_state", new=AsyncMock(return_value=TaskState.RESEARCHED)),
@@ -1302,12 +1305,12 @@ class TestNonEnforcingCallers:
         assert [c.args for c in transition.await_args_list] == expected
 
     async def test_revise_of_an_already_triaged_issue_does_not_transition_it(self, client: AsyncClient) -> None:
-        from sova.dashboard.services import control_service as cs
+        from sova.runs import lifecycle as agent_lifecycle
 
         with (
-            patch.object(cs, "start_agent", AsyncMock(return_value={"status": "started", "run_id": 1})),
-            patch.object(cs, "complete_awaiting_approval_by_issue", new=AsyncMock(return_value=None)),
-            patch("sova.dashboard.routers.spec.handoff_service.clear_handoff"),
+            patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value={"status": "started", "run_id": 1})),
+            patch.object(agent_approval, "complete_awaiting_approval_by_issue", new=AsyncMock(return_value=None)),
+            patch("sova.dashboard.routers.spec.handoff_store.clear_handoff"),
             patch("sova.dashboard.routers.spec._transition_issue", new=AsyncMock()) as transition,
             patch("sova.dashboard.routers.spec._issue_state", new=AsyncMock(return_value=TaskState.TRIAGED)),
         ):
@@ -1316,8 +1319,8 @@ class TestNonEnforcingCallers:
         transition.assert_not_awaited()
 
     async def test_auto_handoff_does_not_enforce(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.agent_handoff import _process_auto_handoff
         from sova.ipc.handoff import DashboardHandoff, HandoffAction, write_handoff_file
+        from sova.runs.handoff import _process_auto_handoff
 
         agent = type("AgentState", (), {"run_id": 1, "issue": "7", "project_dir": tmp_path, "pr_number": None})()
         write_handoff_file(
@@ -1340,28 +1343,27 @@ class TestNonEnforcingCallers:
         )
         start = AsyncMock(return_value={"run_id": 2})
         with (
-            patch("sova.dashboard.services.agent_lifecycle.start_agent", start),
-            patch("sova.dashboard.services.agent_handoff.check_memory_pressure", return_value=(None, None)),
+            patch("sova.runs.lifecycle.start_agent", start),
+            patch("sova.runs.handoff.check_memory_pressure", return_value=(None, None)),
         ):
             await _process_auto_handoff(agent)
         _assert_not_enforced(start)
 
     async def test_resume_from_approval_does_not_enforce(self) -> None:
-        from sova.dashboard.services import agent_approval
 
         run = {"issue_number": "7", "role": "researcher", "pr_number": None}
         start = AsyncMock(return_value={"run_id": 2})
         with (
             patch.object(agent_approval, "_claim_awaiting_approval", new=AsyncMock(return_value=(run, None))),
             patch.object(agent_approval, "_clear_handoff_for_issue"),
-            patch("sova.dashboard.services.agent_lifecycle.start_agent", start),
+            patch("sova.runs.lifecycle.start_agent", start),
         ):
             result = await agent_approval.resume_from_approval(5)
         assert result["resumed_from"] == 5
         _assert_not_enforced(start)
 
     async def test_self_heal_resume_does_not_enforce(self) -> None:
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         candidate = {
             "issue": "7",
@@ -1372,7 +1374,7 @@ class TestNonEnforcingCallers:
         }
         start = AsyncMock(return_value={"run_id": 4})
         with (
-            patch("sova.dashboard.services.agent_lifecycle.start_agent", start),
+            patch("sova.runs.lifecycle.start_agent", start),
             patch("sova.config.registry.find_slug_for_path", return_value=None),
             patch.object(agent_recovery, "_emit_self_heal_event"),
         ):
@@ -1389,6 +1391,6 @@ class TestNonEnforcingCallers:
         )
         decision = ProgressionDecision(issue_number=7, action=ProgressionAction.SPAWN_DEVELOPER, role="developer")
         start = AsyncMock(return_value={"run_id": 9})
-        with patch("sova.dashboard.services.agent_lifecycle.start_agent", start):
+        with patch("sova.runs.lifecycle.start_agent", start):
             await engine.execute_decision(decision)
         _assert_not_enforced(start)

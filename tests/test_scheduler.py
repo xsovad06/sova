@@ -2091,7 +2091,7 @@ class TestSOVAServerEdgeCases:
         server = SOVAServer(config=config)
         app = server.create_app()
 
-        with patch("sova.dashboard.services.control_service._projects", side_effect=RuntimeError):
+        with patch("sova.runs.pool._projects", side_effect=RuntimeError):
             async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 resp = await client.get("/api/health")
                 data = resp.json()

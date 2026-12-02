@@ -2125,7 +2125,7 @@ class TestRunWorkflowOutcome:
 
         with (
             patch("sova.cli.commands.run.load_config", return_value=ProjectConfig()),
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=ProjectConfig()),
+            patch("sova.runs.validation.load_config", return_value=ProjectConfig()),
             patch("sova.adapters.create_adapter", return_value=MagicMock()),
             patch("sova.db.session.init_db", new=AsyncMock()),
             patch("sova.utils.logging.setup_logging"),
@@ -2213,7 +2213,7 @@ class TestRunWorkflowLease:
 
         with (
             patch("sova.cli.commands.run.load_config", return_value=ProjectConfig()),
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=ProjectConfig()),
+            patch("sova.runs.validation.load_config", return_value=ProjectConfig()),
             patch("sova.adapters.create_adapter", return_value=MagicMock()),
             patch("sova.db.session.init_db", new=AsyncMock()),
             patch("sova.utils.logging.setup_logging"),
@@ -2264,7 +2264,7 @@ class TestRunWorkflowLease:
         config = ProjectConfig(max_parallel_agents=3)
         with (
             patch("sova.cli.commands.run.load_config", return_value=config),
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=config),
+            patch("sova.runs.validation.load_config", return_value=config),
             patch("sova.adapters.create_adapter", return_value=MagicMock()),
             patch("sova.db.session.init_db", new=AsyncMock()),
             patch("sova.roles.dispatcher.dispatch", new=dispatch),
@@ -2300,7 +2300,7 @@ class TestRunWorkflowLease:
         adapter.list_tasks = AsyncMock(side_effect=[[task], KeyboardInterrupt()])
         with (
             patch("sova.cli.commands.run.load_config", return_value=config),
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=config),
+            patch("sova.runs.validation.load_config", return_value=config),
             patch("sova.adapters.create_adapter", return_value=adapter),
             patch("sova.db.session.init_db", new=AsyncMock()),
             patch("sova.roles.dispatcher.dispatch", new=dispatch),
@@ -2346,7 +2346,7 @@ class TestRunWorkflowPersistsRoleCost:
     def _patch_run_deps(dispatch_mock: AsyncMock) -> Iterator[None]:
         with (
             patch("sova.cli.commands.run.load_config", return_value=ProjectConfig()),
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=ProjectConfig()),
+            patch("sova.runs.validation.load_config", return_value=ProjectConfig()),
             patch("sova.adapters.create_adapter", return_value=MagicMock()),
             patch("sova.db.session.init_db", new=AsyncMock()),
             patch("sova.utils.logging.setup_logging"),
@@ -2733,7 +2733,7 @@ class TestRunWorkflowCancellation:
         with (
             # A real config, not a MagicMock: see TestRunWorkflowOutcome._patch_run_deps.
             patch("sova.cli.commands.run.load_config", return_value=ProjectConfig()),
-            patch("sova.dashboard.services.agent_validation.load_config", return_value=ProjectConfig()),
+            patch("sova.runs.validation.load_config", return_value=ProjectConfig()),
             patch("sova.adapters.create_adapter", return_value=MagicMock()),
             patch("sova.db.session.init_db", new=AsyncMock()),
             patch("sova.utils.logging.setup_logging"),

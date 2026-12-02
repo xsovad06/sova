@@ -18,15 +18,15 @@ from sqlalchemy.exc import SQLAlchemyError
 from sova.adapters.base import TaskState
 from sova.config.loader import load_config
 from sova.core.state import TaskStatus
-from sova.dashboard.services.agent_context import jira_credential_error
-from sova.dashboard.services.agent_pool import AgentState
 from sova.db.session import get_session
 from sova.ipc.control import EXIT_OUTCOME_UNKNOWN, normalize_signal_exit
 from sova.llm.phase_usage import PhaseTally
+from sova.runs import hooks
+from sova.runs.context import jira_credential_error
+from sova.runs.pool import AgentState
 from sova.utils.formatting import format_cost_usd
 from sova.utils.logging import get_logger
 from sova.utils.review_markers import SOVA_ADDRESSED_MARKER_RE, SOVA_VERDICT_MARKER_RE
-from sova.work.feed import FeedEventSeverity, emit_safe
 
 if TYPE_CHECKING:
     from sova.core.pr_diff_guard import PinDowngrade
@@ -293,18 +293,18 @@ def _emit_finalize_event(
     label = f"#{issue}" if issue else "Agent"
     role_label = (agent.role or "agent").capitalize()
     if status in ("failed", "interrupted"):
-        sev = FeedEventSeverity.error
+        sev = "error"
     elif status == "stopped":
-        sev = FeedEventSeverity.warning
+        sev = "warning"
     else:
-        sev = FeedEventSeverity.success
+        sev = "success"
     if outcome_error is not None:
         detail = outcome_error
     elif exit_code == EXIT_OUTCOME_UNKNOWN:
         detail = "Outcome unknown (adopted run)"
     else:
         detail = f"Exit code: {exit_code}" if exit_code != 0 else None
-    emit_safe(
+    hooks.emit_feed(
         f"{label} {role_label} {status}",
         severity=sev,
         detail=detail,
@@ -475,7 +475,7 @@ async def _finalize_task_run(
         # A lost triage exit or an unverified update does not prove the run owns the current labels.
         triage_unverified = agent.role == "triage" and (outcome_error is not None or exit_code == EXIT_OUTCOME_UNKNOWN)
         if status in ("failed", "interrupted", "stopped") and not triage_unverified:
-            from sova.dashboard.services.agent_recovery import rollback_issue_state
+            from sova.runs.recovery import rollback_issue_state
 
             try:
                 await rollback_issue_state(run_id, agent.project_dir)
@@ -1422,7 +1422,7 @@ async def _downgrade_to_failed(run_id: int, reason: str, project_dir: Path, *, s
                     task_run.error_message = reason
                     log.warning("task_run.downgraded", run_id=run_id, reason=reason, status=status)
 
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         try:
             await rollback_issue_state(run_id, project_dir)

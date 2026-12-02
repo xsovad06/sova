@@ -57,7 +57,7 @@ from sova.work.verdict import fetch_sova_verdicts
 
 if TYPE_CHECKING:
     from sova.config.models import ProjectConfig
-    from sova.dashboard.services.agent_pool import ProjectAgents
+    from sova.runs.pool import ProjectAgents
     from sova.supervisor.dependency_graph import DependencyGraph
 
 log = get_logger(component="dashboard.work_item")
@@ -202,7 +202,7 @@ def _graph_key(project_dir: Path | None) -> str:
     and keep two previous graphs that refresh at different times.
     """
     from sova.config.context import resolve_project_dir
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
 
     return str(resolve_project_dir(project_dir, default_project_dir=get_default_project_dir()))
 
@@ -926,7 +926,7 @@ async def get_work_items(project_dir: Path | None = None) -> dict:
     or {status: "rate_limited", detail, cooldown_seconds, hits}
     """
     from sova.config.context import resolve_project_dir
-    from sova.dashboard.services.agent_pool import _get_project_agents, get_default_project_dir
+    from sova.runs.pool import _get_project_agents, get_default_project_dir
 
     project_dir = resolve_project_dir(project_dir, default_project_dir=get_default_project_dir())
 
@@ -1231,7 +1231,7 @@ async def board_exclusions(project_dir: Path | None) -> tuple[set[int], set[int]
     set and that map from disagreeing within one board build.
     """
     from sova.config.context import resolve_project_dir
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
 
     project_dir = resolve_project_dir(project_dir, default_project_dir=get_default_project_dir())
     slug = project_dir.name
@@ -1294,7 +1294,7 @@ async def _safe_prs(project_dir: Path | None) -> list[dict] | None:
     ``None`` keeps a failed fetch apart from "no open PRs", so a caller never reads an outage as
     every PR having been merged. Callers that only need the PRs treat ``None`` as no PRs.
     """
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
     from sova.work.pr_state import list_open_prs_with_state
 
     try:
@@ -1308,7 +1308,7 @@ async def _safe_prs(project_dir: Path | None) -> list[dict] | None:
 
 async def _safe_agents(slug: str | None) -> dict:
     """Running and completed agents; an unavailable source degrades to none."""
-    from sova.dashboard.services.agent_lifecycle import get_unified_agents
+    from sova.runs.lifecycle import get_unified_agents
 
     try:
         return await get_unified_agents(slug)
@@ -1324,8 +1324,8 @@ async def _fetch_all_sources(
     cfg: "ProjectConfig | None" = None,
 ) -> tuple[list[dict], list[dict] | None, list[dict], dict]:
     """Fetch queue, PRs (``None`` when unavailable), handoffs, and running agents concurrently."""
-    from sova.dashboard.services.handoff_service import get_all_handoffs
     from sova.dashboard.services.queue_service import get_priority_queue
+    from sova.runs.handoff_store import get_all_handoffs
 
     async def safe_queue() -> list[dict]:
         try:

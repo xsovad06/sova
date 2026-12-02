@@ -169,7 +169,7 @@ async def start_batch_run(
     does not stop the rest. Any other launch error (budget, conflict, capacity) is reported in ``failed``
     too, but stops the batch with ``started`` left None: the next issue would most likely hit it as well.
     """
-    from sova.dashboard.services.control_service import start_agent
+    from sova.runs.lifecycle import start_agent
 
     if not issue_ids:
         return {"error": "No issues provided"}

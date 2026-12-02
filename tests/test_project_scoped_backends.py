@@ -14,10 +14,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from sova.config.models import CodexConfig, LLMConfig, ProjectConfig
-from sova.dashboard.services.agent_pool import set_server_project_dir
 from sova.ipc import runtime as runtime_mod
 from sova.llm import client
 from sova.llm.models import LLMResult
+from sova.runs.pool import set_server_project_dir
 
 
 def _project(tmp_path: Path, name: str) -> Path:
@@ -131,7 +131,7 @@ class TestRuntimeFor:
 
 class TestDashboardSpawnRuntime:
     def test_command_spawn_uses_the_projects_runtime_when_scoped(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         rbac = _project(tmp_path, "rbac")
         project_runtime, hub = MagicMock(name="codex"), MagicMock(name="claude")
@@ -144,7 +144,7 @@ class TestDashboardSpawnRuntime:
         resolve.assert_called_once_with(rbac)
 
     def test_command_spawn_uses_the_global_runtime_when_not_scoped(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         hub = MagicMock(name="claude")
         with patch.object(agent_lifecycle, "get_runtime", return_value=hub):
@@ -283,7 +283,7 @@ class TestOffTheEventLoop:
         """A settings save empties the cache; the next spawn's config read must not run on the loop."""
         import threading
 
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         rbac = _project(tmp_path, "rbac")
         loop_thread = threading.get_ident()
@@ -305,7 +305,7 @@ class TestOffTheEventLoop:
         assert loop_thread not in loaded_on
 
     async def test_unscoped_runtime_reads_no_config(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import agent_lifecycle
+        from sova.runs import lifecycle as agent_lifecycle
 
         hub = MagicMock(name="claude")
         with (
@@ -360,7 +360,8 @@ class TestOffTheEventLoop:
 
 class TestAdoptionUsesTheSpawnResolver:
     def test_adopt_and_spawn_resolve_the_same_runtime(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import agent_adopt, agent_lifecycle
+        from sova.runs import adopt as agent_adopt
+        from sova.runs import lifecycle as agent_lifecycle
 
         rbac = _project(tmp_path, "rbac")
         spawned = MagicMock(name="codex")

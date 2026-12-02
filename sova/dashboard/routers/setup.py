@@ -16,9 +16,9 @@ from sova.config.models import DashboardConfig
 from sova.config.registry import register_project
 from sova.dashboard.config_errors import load_config_or_http
 from sova.dashboard.services import setup_service
-from sova.dashboard.services.agent_pool import get_default_project_dir
 from sova.dashboard.services.model_profile_service import apply_model_profile, keep_stored_model_settings
 from sova.db.session import get_session
+from sova.runs.pool import get_default_project_dir
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.setup")

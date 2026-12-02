@@ -20,19 +20,8 @@ from sova.config.context import set_project_context
 from sova.config.models import RUNTIME_MODEL_PIN_ROLES
 from sova.core.state import TASK_RUN_TERMINAL
 from sova.dashboard.security import validate_websocket_origin
-from sova.dashboard.services import control_service, llm_suggestion_service, planner_issue_service, work_service
+from sova.dashboard.services import llm_suggestion_service, planner_issue_service, work_service
 from sova.dashboard.services.action_registry import tracked_action
-from sova.dashboard.services.agent_lifecycle import (
-    COMMAND_INPUT_ERRORS,
-    LLM_MODEL_OVERRIDE_ROLES,
-    NO_FREE_SLOT,
-    command_request_rejection,
-)
-from sova.dashboard.services.agent_validation import (
-    STATE_NOT_READY,
-    suitability_blocked_detail,
-)
-from sova.dashboard.services.output_stream_service import get_output_stream_service
 from sova.dashboard.services.snapshot_service import (
     get_snapshot,
     refresh_snapshot,
@@ -49,6 +38,21 @@ from sova.dashboard.services.work_refresh_service import (
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.llm.backends import TIER_NAMES
+from sova.runs import approval as agent_approval
+from sova.runs import lifecycle as agent_lifecycle
+from sova.runs import output as agent_output
+from sova.runs import progress as agent_progress
+from sova.runs.lifecycle import (
+    COMMAND_INPUT_ERRORS,
+    LLM_MODEL_OVERRIDE_ROLES,
+    NO_FREE_SLOT,
+    command_request_rejection,
+)
+from sova.runs.output_stream import get_output_stream_service
+from sova.runs.validation import (
+    STATE_NOT_READY,
+    suitability_blocked_detail,
+)
 from sova.utils.formatting import iso_utc
 from sova.utils.logging import get_logger
 from sova.work.feed import get_feed_service
@@ -237,7 +241,7 @@ class _ConnectionManager:
 
     async def _produce_loop(self, project_dir: Path | None) -> None:
         """Single producer per project: fetch statuses, broadcast, and push changed activity and handoff."""
-        from sova.dashboard.services.agent_status import (
+        from sova.runs.status import (
             format_status_update,
             get_all_agent_statuses,
         )
@@ -359,7 +363,7 @@ class _ConnectionManager:
 def _resolve_group_project(project_dir: Path | None) -> Path:
     """A socket group's project: its own key, else the default project (the ``None`` group has no other)."""
     from sova.config.context import resolve_project_dir
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
 
     return resolve_project_dir(project_dir, default_project_dir=get_default_project_dir())
 
@@ -457,7 +461,7 @@ async def _build_activity_message() -> dict:
 
 
 async def _build_handoff_message() -> dict:
-    from sova.dashboard.services.handoff_service import build_handoff_snapshot
+    from sova.dashboard.services.handoff_snapshot import build_handoff_snapshot
 
     # A fresh build, not the served snapshot: this is the producer that keeps the snapshot warm.
     return {"type": "handoff", "data": await build_handoff_snapshot()}
@@ -498,7 +502,7 @@ async def _broadcast_work_items_changed(project_dir: Path | None) -> None:
     the resolved default project, or under ``None`` when no default is set (``agents_status_websocket()``).
     """
     from sova.config.context import resolve_project_dir_or_none
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
 
     await _ws_manager.broadcast_event("work_items_changed", project_dir)
     if project_dir is None:
@@ -690,13 +694,13 @@ async def get_next_tasks(limit: Annotated[int, Query(ge=1, le=50)] = 5) -> dict:
 @router.get("/active")
 async def get_active_agents() -> dict:
     """Get all running + recently completed agents (dashboard + external)."""
-    return await control_service.get_unified_agents()
+    return await agent_lifecycle.get_unified_agents()
 
 
 @router.get("/interrupted")
 async def interrupted_runs() -> dict:
     """Get recently interrupted runs (from dashboard crash/restart)."""
-    from sova.dashboard.services.agent_recovery import get_interrupted_runs_and_total
+    from sova.dashboard.services.run_service import get_interrupted_runs_and_total
 
     runs, total = await get_interrupted_runs_and_total()
     return {"interrupted": runs, "total": total}
@@ -705,7 +709,7 @@ async def interrupted_runs() -> dict:
 @router.post("/interrupted/dismiss")
 async def dismiss_interrupted(req: DismissInterruptedRequest) -> dict:
     """Mark the given interrupted runs as failed so they no longer show in the banner."""
-    from sova.dashboard.services.agent_recovery import dismiss_interrupted_runs
+    from sova.runs.recovery import dismiss_interrupted_runs
 
     count = await dismiss_interrupted_runs(req.run_ids, preserve_diagnostic=req.superseded_by_relaunch)
     if count < 0:
@@ -716,7 +720,7 @@ async def dismiss_interrupted(req: DismissInterruptedRequest) -> dict:
 @router.get("/pipeline")
 async def get_pipeline() -> dict:
     """Get the developer pipeline step names."""
-    return {"steps": control_service.DEVELOPER_PIPELINE}
+    return {"steps": agent_progress.DEVELOPER_PIPELINE}
 
 
 @router.get("/{run_id}/output")
@@ -734,8 +738,8 @@ async def get_agent_output(run_id: int, since: int = 0) -> dict:
     ``times`` is parallel to ``lines``: each line's write time as ISO 8601 UTC, or ``null`` for a line with
     no recorded time (a legacy log file).
     """
-    seq = control_service.get_output_seq(run_id=run_id)
-    lines, times = await control_service.get_output(since, run_id=run_id)
+    seq = agent_output.get_output_seq(run_id=run_id)
+    lines, times = await agent_output.get_output(since, run_id=run_id)
     # The deque holds only the tail of a long run, so ``since + len(lines)`` is not the next lifetime line number once
     # it evicted: the lines read end at ``seq`` (read with no await before get_output()).
     total = seq if seq is not None and lines else since + len(lines)
@@ -753,7 +757,7 @@ async def stream_agent_output(run_id: int, request: Request) -> StreamingRespons
     oss = get_output_stream_service()
     sub_id, queue = oss.subscribe(run_id)
     # Read with no await after the subscribe: every line numbered from here on is pushed to this stream.
-    seq = control_service.get_output_seq(run_id=run_id)
+    seq = agent_output.get_output_seq(run_id=run_id)
     connected = json.dumps({} if seq is None else {"seq": seq})
 
     async def event_generator() -> AsyncGenerator[str, None]:
@@ -812,7 +816,7 @@ async def _check_run_terminal(run_id: int) -> bool:
 async def start_agent(req: StartAgentRequest) -> dict:
     """Start a new agent process.
 
-    Every request here is a user's click (internal continuations call ``control_service.start_agent`` directly),
+    Every request here is a user's click (internal continuations call ``agent_lifecycle.start_agent`` directly),
     so it is checked for suitability, a resume from the run page included: an epic or human-only issue returns
     the structured 409 whose message the page shows in a toast, and only ``override_suitability`` lets it start.
     """
@@ -825,7 +829,7 @@ async def start_agent(req: StartAgentRequest) -> dict:
         issue=_issue_number(req.issue),
         pr=req.pr_number,
     ) as action:
-        result = await control_service.start_agent(
+        result = await agent_lifecycle.start_agent(
             req.issue,
             role=req.role,
             force=req.force,
@@ -908,7 +912,7 @@ async def stop_agent(run_id: int) -> dict:
     """
     issue, pr = await _run_issue_and_pr(run_id)
     async with tracked_action(_action_project_dir(), kind="stop", label="Stopping", issue=issue, pr=pr) as action:
-        result = await control_service.stop_agent(run_id=run_id)
+        result = await agent_lifecycle.stop_agent(run_id=run_id)
         if result.get("status") == "not_found":
             raise HTTPException(status_code=409, detail=await _unstoppable_reason(run_id))
         action.message = "Stopped"
@@ -960,7 +964,7 @@ async def resume_from_approval(run_id: int) -> dict:
     async with tracked_action(
         _action_project_dir(), kind="approve", label="Approving and starting", issue=issue, pr=pr
     ) as action:
-        result = await control_service.resume_from_approval(run_id)
+        result = await agent_approval.resume_from_approval(run_id)
         if result.get("error") == "not_found":
             raise HTTPException(status_code=404, detail=result["detail"])
         if result.get("error") == "conflict":
@@ -974,7 +978,7 @@ async def resume_from_approval(run_id: int) -> dict:
 @router.get("/issue/{issue_number}/pr-status")
 async def get_issue_pr_status(issue_number: str) -> dict:
     """Get PR status for an issue: approval state, CI, mergeability."""
-    from sova.dashboard.services.agent_recovery import get_pr_status_for_issue
+    from sova.runs.recovery import get_pr_status_for_issue
 
     return await get_pr_status_for_issue(issue_number)
 
@@ -1010,7 +1014,7 @@ async def run_command(req: RunCommandRequest) -> dict:
         issue=_issue_number(args.get("issue")),
         pr=pr,
     ) as action:
-        result = await control_service.start_command(req.command, args)
+        result = await agent_lifecycle.start_command(req.command, args)
         if isinstance(result, dict) and result.get("code") in COMMAND_INPUT_ERRORS:
             raise HTTPException(status_code=400, detail=result["error"])
         if isinstance(result, dict) and ("error" in result or result.get("status") == "error"):
@@ -1059,7 +1063,7 @@ async def ws_agent_status(websocket: WebSocket) -> None:
     client count.
     """
     from sova.config.context import resolve_project_dir_or_none
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
 
     if not validate_websocket_origin(websocket):
         # Any page a dashboard user visits can open sockets in a loop, so a refused handshake never

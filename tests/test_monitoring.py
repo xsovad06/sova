@@ -1237,7 +1237,7 @@ class TestResourceOrmModels:
 
 class TestLifecycleResourceIntegration:
     def test_agent_state_has_resource_fields(self) -> None:
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
 
         agent = AgentState.__dataclass_fields__
         assert "resource_collector" in agent
@@ -1249,14 +1249,14 @@ class TestLifecycleResourceIntegration:
         """When monitoring is disabled, no collector is started."""
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_lifecycle import _start_resource_monitoring
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
+        from sova.runs.resource import _start_resource_monitoring
 
         mock_process = MagicMock()
         mock_process.pid = 999
         agent = AgentState(run_id=1, issue="1", role="developer", process=mock_process)
 
-        with patch("sova.dashboard.services.agent_resource.load_config") as mock_cfg:
+        with patch("sova.runs.resource.load_config") as mock_cfg:
             mock_cfg.return_value.monitoring.enabled = False
             _start_resource_monitoring(agent, tmp_path, 999)
 
@@ -1268,8 +1268,8 @@ class TestLifecycleResourceIntegration:
         """Finalizing with no collector is a no-op."""
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_lifecycle import _finalize_resource_monitoring
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
+        from sova.runs.resource import _finalize_resource_monitoring
 
         mock_process = MagicMock()
         mock_process.pid = 999
@@ -1284,9 +1284,9 @@ class TestLifecycleResourceIntegration:
         """Finalize stops collector, flushes, writes summary."""
         from unittest.mock import AsyncMock, MagicMock
 
-        from sova.dashboard.services.agent_lifecycle import _finalize_resource_monitoring
-        from sova.dashboard.services.agent_pool import AgentState
         from sova.monitoring.writer import ResourceWriter
+        from sova.runs.pool import AgentState
+        from sova.runs.resource import _finalize_resource_monitoring
 
         await _create_run(session, 30)
 
@@ -1335,8 +1335,8 @@ class TestLifecycleResourceIntegration:
         """Finalize cancels and awaits the flush task, catching its CancelledError."""
         from unittest.mock import MagicMock
 
-        from sova.dashboard.services.agent_lifecycle import _finalize_resource_monitoring
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
+        from sova.runs.resource import _finalize_resource_monitoring
 
         mock_process = MagicMock()
         mock_process.pid = 999
@@ -1357,8 +1357,8 @@ class TestLifecycleResourceIntegration:
     @pytest.mark.asyncio
     async def test_resource_flush_loop_reraises_cancelled(self) -> None:
         """_resource_flush_loop re-raises CancelledError for proper task cleanup."""
-        from sova.dashboard.services.agent_lifecycle import _resource_flush_loop
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
+        from sova.runs.resource import _resource_flush_loop
 
         mock_process = MagicMock()
         mock_process.pid = 999
@@ -1375,8 +1375,8 @@ class TestLifecycleResourceIntegration:
         """_resource_flush_loop catches non-cancellation exceptions gracefully."""
         from unittest.mock import AsyncMock, MagicMock
 
-        from sova.dashboard.services.agent_lifecycle import _resource_flush_loop
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
+        from sova.runs.resource import _resource_flush_loop
 
         mock_process = MagicMock()
         mock_process.pid = 999
@@ -1393,7 +1393,7 @@ class TestLifecycleResourceIntegration:
         async def _sleep_then_raise(_delay: float) -> None:
             raise RuntimeError("boom")
 
-        with patch("sova.dashboard.services.agent_lifecycle.asyncio.sleep", side_effect=_sleep_then_raise):
+        with patch("sova.runs.lifecycle.asyncio.sleep", side_effect=_sleep_then_raise):
             with capture_logs() as logs:
                 await _resource_flush_loop(agent)
 
@@ -1404,8 +1404,8 @@ class TestLifecycleResourceIntegration:
         """When monitoring is enabled, collector, writer, and flush task are created."""
         from collections import deque
 
-        from sova.dashboard.services.agent_lifecycle import _start_resource_monitoring
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
+        from sova.runs.resource import _start_resource_monitoring
 
         mock_process = MagicMock()
         mock_process.pid = 999
@@ -1416,7 +1416,7 @@ class TestLifecycleResourceIntegration:
         mock_writer = MagicMock()
 
         with (
-            patch("sova.dashboard.services.agent_resource.load_config") as mock_cfg,
+            patch("sova.runs.resource.load_config") as mock_cfg,
             patch(
                 "sova.monitoring.writer.ResourceWriter",
                 return_value=mock_writer,
@@ -1441,15 +1441,15 @@ class TestLifecycleResourceIntegration:
     @pytest.mark.asyncio
     async def test_start_resource_monitoring_import_error(self, tmp_path: Path) -> None:
         """When collector import fails, no collector is created (graceful degradation)."""
-        from sova.dashboard.services.agent_lifecycle import _start_resource_monitoring
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
+        from sova.runs.resource import _start_resource_monitoring
 
         mock_process = MagicMock()
         mock_process.pid = 999
         agent = AgentState(run_id=1, issue="1", role="developer", process=mock_process)
 
         with (
-            patch("sova.dashboard.services.agent_resource.load_config") as mock_cfg,
+            patch("sova.runs.resource.load_config") as mock_cfg,
             patch(
                 "sova.monitoring.collector.ResourceCollector",
                 side_effect=ImportError("no psutil"),
@@ -1467,9 +1467,9 @@ class TestLifecycleResourceIntegration:
         from collections import deque
         from unittest.mock import AsyncMock, MagicMock
 
-        from sova.dashboard.services.agent_lifecycle import _finalize_resource_monitoring
-        from sova.dashboard.services.agent_pool import AgentState
         from sova.monitoring.writer import ResourceWriter
+        from sova.runs.pool import AgentState
+        from sova.runs.resource import _finalize_resource_monitoring
 
         await _create_run(session, 31)
 
@@ -1516,8 +1516,8 @@ class TestLifecycleResourceIntegration:
         """Finalize catches exceptions and does not propagate them."""
         from unittest.mock import AsyncMock, MagicMock
 
-        from sova.dashboard.services.agent_lifecycle import _finalize_resource_monitoring
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
+        from sova.runs.resource import _finalize_resource_monitoring
 
         mock_process = MagicMock()
         mock_process.pid = 999
@@ -1540,8 +1540,8 @@ class TestLifecycleResourceIntegration:
         from collections import deque
         from unittest.mock import AsyncMock, MagicMock
 
-        from sova.dashboard.services.agent_lifecycle import _resource_flush_loop
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
+        from sova.runs.resource import _resource_flush_loop
 
         mock_process = MagicMock()
         mock_process.pid = 999
@@ -1575,7 +1575,7 @@ class TestLifecycleResourceIntegration:
                 # Exit the loop after first flush by setting collector to None
                 agent.resource_collector = None
 
-        with patch("sova.dashboard.services.agent_lifecycle.asyncio.sleep", side_effect=_controlled_sleep):
+        with patch("sova.runs.lifecycle.asyncio.sleep", side_effect=_controlled_sleep):
             await _resource_flush_loop(agent)
 
         mock_writer.add_sample.assert_called_once_with(sample)

@@ -21,8 +21,8 @@ from tests.conftest import csrf_request_headers as _csrf_request_headers
 async def startup_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[AsyncClient]:
     from sova.config.loader import invalidate_config_cache
     from sova.dashboard.app import create_app
-    from sova.dashboard.services import agent_pool
     from sova.db.session import close_db, init_db_for_project
+    from sova.runs import pool as agent_pool
 
     startup = tmp_path / "startup-project"
     elsewhere = tmp_path / "elsewhere"

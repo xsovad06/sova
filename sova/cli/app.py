@@ -157,6 +157,11 @@ def main(
     ] = None,
 ) -> None:
     """SOVA: an autonomous AI development crew."""
+    from sova.dashboard.run_hooks import register_dashboard_run_hooks
+
+    # Every command may host runs (a standalone supervisor, a custom role's DAG), and run code announces what it
+    # did through hooks the dashboard provides.
+    register_dashboard_run_hooks()
     if ctx.invoked_subcommand in _LLM_FREE_COMMANDS:
         return
     try:

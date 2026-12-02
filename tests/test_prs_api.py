@@ -107,15 +107,15 @@ class TestResolveIssueFromPr:
     ) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_lifecycle import _resolve_issue_from_pr
+        from sova.runs.context import _resolve_issue_from_pr
 
         mock_result = AsyncMock()
         mock_result.return_value.success = True
         mock_result.return_value.stdout = json.dumps(
             {"body": pr_body, "headRefName": branch, "closingIssuesReferences": refs}
         )
-        monkeypatch.setattr("sova.dashboard.services.agent_context.run_shell", mock_result)
-        monkeypatch.setattr("sova.dashboard.services.agent_context._is_issue", AsyncMock(return_value=is_issue))
+        monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
+        monkeypatch.setattr("sova.runs.context._is_issue", AsyncMock(return_value=is_issue))
 
         result = await _resolve_issue_from_pr(pr_number, tmp_path)
         assert result == expected
@@ -125,7 +125,7 @@ class TestResolveIssueFromPr:
         """A failed _is_issue on the branch's issue must not file the run under the stray listed one."""
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_lifecycle import _resolve_issue_from_pr
+        from sova.runs.context import _resolve_issue_from_pr
 
         mock_result = AsyncMock()
         mock_result.return_value.success = True
@@ -136,9 +136,9 @@ class TestResolveIssueFromPr:
                 "closingIssuesReferences": [{"number": 42}],
             }
         )
-        monkeypatch.setattr("sova.dashboard.services.agent_context.run_shell", mock_result)
+        monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
         monkeypatch.setattr(
-            "sova.dashboard.services.agent_context._is_issue",
+            "sova.runs.context._is_issue",
             AsyncMock(side_effect=lambda number, _dir: number == "42"),
         )
 
@@ -151,7 +151,7 @@ class TestResolveIssueFromPr:
         """GitHub vouches for a listed primary, so a failed _is_issue never falls back to another listed ref."""
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_lifecycle import _resolve_issue_from_pr
+        from sova.runs.context import _resolve_issue_from_pr
 
         mock_result = AsyncMock()
         mock_result.return_value.success = True
@@ -162,9 +162,9 @@ class TestResolveIssueFromPr:
                 "closingIssuesReferences": [{"number": 12}, {"number": 1354}],
             }
         )
-        monkeypatch.setattr("sova.dashboard.services.agent_context.run_shell", mock_result)
+        monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
         is_issue = AsyncMock(side_effect=lambda number, _dir: number == "12")
-        monkeypatch.setattr("sova.dashboard.services.agent_context._is_issue", is_issue)
+        monkeypatch.setattr("sova.runs.context._is_issue", is_issue)
 
         assert await _resolve_issue_from_pr(99, tmp_path) == "1354"
         is_issue.assert_not_called()
@@ -174,7 +174,7 @@ class TestResolveIssueFromPr:
     async def test_jira_key_in_title_is_not_a_github_issue(self, tmp_path, monkeypatch, title: str) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_lifecycle import _resolve_issue_from_pr
+        from sova.runs.context import _resolve_issue_from_pr
 
         mock_result = AsyncMock()
         mock_result.return_value.success = True
@@ -182,8 +182,8 @@ class TestResolveIssueFromPr:
             {"body": "", "title": title, "headRefName": "feat/PROJ-42-thing", "closingIssuesReferences": []}
         )
         is_issue = AsyncMock(return_value=True)
-        monkeypatch.setattr("sova.dashboard.services.agent_context.run_shell", mock_result)
-        monkeypatch.setattr("sova.dashboard.services.agent_context._is_issue", is_issue)
+        monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
+        monkeypatch.setattr("sova.runs.context._is_issue", is_issue)
 
         assert await _resolve_issue_from_pr(99, tmp_path) == ""
         is_issue.assert_not_called()
@@ -193,14 +193,14 @@ class TestResolveIssueFromPr:
         """When the first reference is a PR, evaluate subsequent matches and return the first valid issue."""
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_lifecycle import _resolve_issue_from_pr
+        from sova.runs.context import _resolve_issue_from_pr
 
         mock_result = AsyncMock()
         mock_result.return_value.success = True
         mock_result.return_value.stdout = json.dumps({"body": "Closes #339 and Fixes #42"})
-        monkeypatch.setattr("sova.dashboard.services.agent_context.run_shell", mock_result)
+        monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
         is_issue = AsyncMock(side_effect=lambda n, _d: n == "42")
-        monkeypatch.setattr("sova.dashboard.services.agent_context._is_issue", is_issue)
+        monkeypatch.setattr("sova.runs.context._is_issue", is_issue)
 
         result = await _resolve_issue_from_pr(341, tmp_path)
         assert result == "42"
@@ -211,15 +211,15 @@ class TestResolveIssueFromPr:
     ) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_lifecycle import _resolve_issue_from_pr
+        from sova.runs.context import _resolve_issue_from_pr
 
         mock_result = AsyncMock()
         mock_result.return_value.success = True
         mock_result.return_value.stdout = json.dumps(
             {"body": "", "title": "fix(core): tidy (#31)", "headRefName": "feat/tidy", "closingIssuesReferences": []}
         )
-        monkeypatch.setattr("sova.dashboard.services.agent_context.run_shell", mock_result)
-        monkeypatch.setattr("sova.dashboard.services.agent_context._is_issue", AsyncMock(return_value=True))
+        monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
+        monkeypatch.setattr("sova.runs.context._is_issue", AsyncMock(return_value=True))
 
         assert await _resolve_issue_from_pr(99, tmp_path) == "31"
 
@@ -227,12 +227,12 @@ class TestResolveIssueFromPr:
     async def test_returns_empty_when_no_match(self, tmp_path, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_lifecycle import _resolve_issue_from_pr
+        from sova.runs.context import _resolve_issue_from_pr
 
         mock_result = AsyncMock()
         mock_result.return_value.success = True
         mock_result.return_value.stdout = json.dumps({"body": "Just a regular PR body"})
-        monkeypatch.setattr("sova.dashboard.services.agent_context.run_shell", mock_result)
+        monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
 
         result = await _resolve_issue_from_pr(99, tmp_path)
         assert result == ""
@@ -244,12 +244,12 @@ class TestResolveIssueFromPr:
     ) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_lifecycle import _resolve_issue_from_pr
+        from sova.runs.context import _resolve_issue_from_pr
 
         mock_result = AsyncMock()
         mock_result.return_value.success = True
         mock_result.return_value.stdout = stdout
-        monkeypatch.setattr("sova.dashboard.services.agent_context.run_shell", mock_result)
+        monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
 
         assert await _resolve_issue_from_pr(99, tmp_path) == ""
 
@@ -257,12 +257,12 @@ class TestResolveIssueFromPr:
     async def test_returns_empty_on_failure(self, tmp_path, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_lifecycle import _resolve_issue_from_pr
+        from sova.runs.context import _resolve_issue_from_pr
 
         mock_result = AsyncMock()
         mock_result.return_value.success = False
         mock_result.return_value.stdout = ""
-        monkeypatch.setattr("sova.dashboard.services.agent_context.run_shell", mock_result)
+        monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
 
         result = await _resolve_issue_from_pr(99, tmp_path)
         assert result == ""
@@ -271,10 +271,10 @@ class TestResolveIssueFromPr:
     async def test_returns_empty_on_exception(self, tmp_path, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_lifecycle import _resolve_issue_from_pr
+        from sova.runs.context import _resolve_issue_from_pr
 
         monkeypatch.setattr(
-            "sova.dashboard.services.agent_context.run_shell",
+            "sova.runs.context.run_shell",
             AsyncMock(side_effect=OSError("nope")),
         )
 

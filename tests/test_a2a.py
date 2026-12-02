@@ -9,16 +9,16 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from sova.dashboard.services import mcp_service
 from sova.db.models import TaskRun
 from sova.db.session import get_session
+from sova.runs import mcp_token
 
 
 def _cancel_auth_headers(project_dir, run_id: int) -> dict[str, str]:
     """Bearer token for POST /a2a/tasks/{task_id}/cancel: the same run-scoped
-    HMAC scheme sova.dashboard.services.mcp_service issues for /mcp (#1204)."""
-    secret = mcp_service.get_or_generate_secret(project_dir)
-    token = mcp_service.generate_mcp_token(run_id, secret)
+    HMAC scheme sova.runs.mcp_token issues for /mcp (#1204)."""
+    secret = mcp_token.get_or_generate_secret(project_dir)
+    token = mcp_token.generate_mcp_token(run_id, secret)
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -382,7 +382,7 @@ class TestA2ARouter:
             run_id = run.id
 
         with patch(
-            "sova.dashboard.services.control_service.stop_agent",
+            "sova.runs.lifecycle.stop_agent",
             new_callable=AsyncMock,
         ) as mock_stop:
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -442,7 +442,7 @@ class TestA2ARouter:
             run_id = run.id
 
         with patch(
-            "sova.dashboard.services.control_service.stop_agent",
+            "sova.runs.lifecycle.stop_agent",
             new_callable=AsyncMock,
             side_effect=RuntimeError("process already dead"),
         ):

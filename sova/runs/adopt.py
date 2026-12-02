@@ -22,9 +22,9 @@ from sova.ipc.handoff import read_all_handoff_files
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from sova.dashboard.services.agent_pool import ProjectAgents
     from sova.db.models import TaskRun
     from sova.ipc.runtime import AgentRuntime
+    from sova.runs.pool import ProjectAgents
 
 log = get_logger(component="dashboard.adopt")
 
@@ -32,7 +32,7 @@ log = get_logger(component="dashboard.adopt")
 def _pool_for(project_dir: Path | None) -> ProjectAgents:
     """The agent pool that owns *project_dir*, falling back to the default pool."""
     from sova.config.registry import find_slug_for_path
-    from sova.dashboard.services.agent_pool import _get_project_agents, list_all_pools
+    from sova.runs.pool import _get_project_agents, list_all_pools
 
     if project_dir is not None:
         resolved = project_dir.resolve()
@@ -125,14 +125,14 @@ def _project_runtime(project_dir: Path | None) -> AgentRuntime:
     Delegates to the spawn path's resolver so a run and its adoption cannot pick different runtimes (and
     parsers). It may read the project's config, so it is only called from a worker thread.
     """
-    from sova.dashboard.services.agent_lifecycle import _project_runtime as spawn_runtime
+    from sova.runs.lifecycle import _project_runtime as spawn_runtime
 
     return spawn_runtime(project_dir)
 
 
 def _fresh_stream_parser(role: str, project_dir: Path | None = None) -> object | None:
     """A new per-process stream parser for *role*'s runtime, or None (direct spawn, Claude, or a failure)."""
-    from sova.dashboard.services.agent_lifecycle import _DIRECT_SPAWN_ROLES
+    from sova.runs.lifecycle import _DIRECT_SPAWN_ROLES
 
     if role in _DIRECT_SPAWN_ROLES:
         return None
@@ -175,7 +175,7 @@ def _is_adopted_alive(pid: int, started_at: datetime | None) -> bool:
     and ``AdoptedProcess.wait()`` would never return. An untracked child of this dashboard is reaped
     here (asyncio's child watcher only reaps the PIDs it spawned itself).
     """
-    from sova.dashboard.services.agent_recovery import _is_zombie_process
+    from sova.runs.recovery import _is_zombie_process
 
     if started_at is None:
         return False  # no creation time to match: the PID cannot be told from a recycled one, so it is never signalled
@@ -220,8 +220,8 @@ async def _derive_exit_code(
     row is still non-terminal). With none of them the outcome is unknown, which is
     ``EXIT_OUTCOME_UNKNOWN`` and not a failure: finalize records such a run as interrupted.
     """
-    from sova.dashboard.services.agent_db import _get_task_run_status
-    from sova.dashboard.services.agent_recovery import _find_completion_handoff
+    from sova.runs.db import _get_task_run_status
+    from sova.runs.recovery import _find_completion_handoff
 
     status = await _get_task_run_status(run_id, project_dir)
     if status in _NON_FAILURE_TERMINAL:
@@ -236,7 +236,7 @@ async def _derive_exit_code(
             return 0
     elif await asyncio.to_thread(_find_pr_completion_handoff, project_dir, pr_number, started_at):
         return 0
-    from sova.dashboard.services.agent_db import _COMMAND_ROLE_PREFIX
+    from sova.runs.db import _COMMAND_ROLE_PREFIX
 
     # Only a command run's stdout is stream-json; a pipeline run's holds CLI output, which proves nothing
     # (the same rule as ``_derive_finished_outcome``, so a run gets one answer whenever it ended).
@@ -257,7 +257,7 @@ def _runtime_stream_setup(
     configured now: a config switched between the spawn and the restart would parse with the wrong one,
     which is why a parser that cannot be built is logged and left as the inline Claude parser.
     """
-    from sova.dashboard.services.agent_lifecycle import _DIRECT_SPAWN_ROLES
+    from sova.runs.lifecycle import _DIRECT_SPAWN_ROLES
 
     if role in _DIRECT_SPAWN_ROLES:
         return None, None, None
@@ -292,8 +292,8 @@ async def _resolve_adopted_worktree(run: TaskRun, root: Path, role: str) -> Path
     ``adopt.diff_guard_baseline_unavailable`` records that the check was skipped. The worktree is still
     resolved so the push-verification tiers run against the run's own checkout, not the primary one.
     """
-    from sova.dashboard.services.agent_db import _COMMAND_ROLE_PREFIX
     from sova.git.worktree import find_worktree_by_branch
+    from sova.runs.db import _COMMAND_ROLE_PREFIX
 
     if not role.startswith(_COMMAND_ROLE_PREFIX) or not run.pr_number:
         return None
@@ -395,11 +395,11 @@ async def adopt_orphaned_run(run: TaskRun, project_dir: Path | None) -> bool:
     cannot be told from a recycled one) is left alone and reported as not adopted. Any failure is logged and
     leaves the run untouched and unmanaged.
     """
-    from sova.dashboard.services.agent_finalize import _wait_and_finalize
-    from sova.dashboard.services.agent_lifecycle import make_output_writer
-    from sova.dashboard.services.agent_output import _read_output, _read_stderr
-    from sova.dashboard.services.agent_pool import AgentState
-    from sova.dashboard.services.agent_resource import _background_tasks, _start_resource_monitoring
+    from sova.runs.finalize import _wait_and_finalize
+    from sova.runs.lifecycle import make_output_writer
+    from sova.runs.output import _read_output, _read_stderr
+    from sova.runs.pool import AgentState
+    from sova.runs.resource import _background_tasks, _start_resource_monitoring
 
     claimed = False
     root = project_dir

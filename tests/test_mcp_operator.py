@@ -389,7 +389,7 @@ class TestToolRegistration:
             elif isinstance(node, ast.ImportFrom):
                 imported.add(node.module or "")
                 imported.update(alias.name for alias in node.names)
-        assert not [name for name in imported if "control_service" in name or "invoke_command" in name]
+        assert not [name for name in imported if name.startswith("sova.runs") or "invoke_command" in name]
 
 
 class TestStatusTool:
@@ -801,16 +801,17 @@ class TestProjectDirValidation:
 @pytest.fixture
 def served_app(dashboard_app: Any, project: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """The shared dashboard app, serving ``project`` as its single project."""
-    from sova.dashboard.services import agent_pool, control_service, handoff_service
+    from sova.runs import handoff_store
+    from sova.runs import pool as agent_pool
 
     # Record the module-level project dirs first, so monkeypatch puts them back after the test.
     monkeypatch.setattr(agent_pool, "_default_project_dir", agent_pool._default_project_dir)
-    monkeypatch.setattr(handoff_service, "_default_project_dir", handoff_service._default_project_dir)
+    monkeypatch.setattr(handoff_store, "_default_project_dir", handoff_store._default_project_dir)
     pool = agent_pool._get_project_agents(agent_pool._DEFAULT_SLUG)
     monkeypatch.setattr(pool, "project_dir", pool.project_dir)
     monkeypatch.chdir(project)
-    control_service.set_project_dir(project.resolve())
-    handoff_service.set_project_dir(project.resolve())
+    agent_pool.set_project_dir(project.resolve())
+    handoff_store.set_project_dir(project.resolve())
     return dashboard_app
 
 
@@ -848,12 +849,12 @@ class TestAgainstDashboardApp:
     async def test_start_returns_the_run_id_the_real_route_answers_with(
         self, served_app: Any, project: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from sova.dashboard.services import control_service
+        from sova.runs import lifecycle as agent_lifecycle
 
         async def started(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
             return {"status": "started", "pid": 4242, "run_id": 321}
 
-        monkeypatch.setattr(control_service, "start_agent", started)
+        monkeypatch.setattr(agent_lifecycle, "start_agent", started)
         result = await _real_tools(served_app, project).call_tool("sova_start_run", {"issue": 42})
         assert result.structured_content["run_id"] == 321
 
@@ -889,7 +890,7 @@ class TestAgainstDashboardApp:
     async def test_stop_of_a_held_run_reports_stopped(self, served_app: Any, project: Path) -> None:
         from types import SimpleNamespace
 
-        from sova.dashboard.services.agent_pool import _get_project_agents
+        from sova.runs.pool import _get_project_agents
 
         async def stop(**_kwargs: Any) -> None:
             return None
@@ -1567,11 +1568,12 @@ class TestExplainIssue:
     async def test_a_credential_in_the_handoff_summary_is_redacted(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from sova.dashboard.services import handoff_service, mcp_service
+        from sova.dashboard.services import mcp_service
+        from sova.runs import handoff_store
 
         token = "ghp_" + "c" * 36
         monkeypatch.setattr(
-            handoff_service, "get_handoff", lambda *_a, **_kw: {"summary": f"used {token}", "next_actions": []}
+            handoff_store, "get_handoff", lambda *_a, **_kw: {"summary": f"used {token}", "next_actions": []}
         )
         result = await mcp_service.explain_issue("18", None, tmp_path)
 

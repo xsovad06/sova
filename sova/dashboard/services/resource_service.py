@@ -22,8 +22,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.config.loader import load_config
-from sova.dashboard.services.agent_pool import _get_project_agents
 from sova.db.models import ResourceSampleRecord, ResourceSummaryRecord, TaskRun
+from sova.runs.pool import _get_project_agents
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.resources")

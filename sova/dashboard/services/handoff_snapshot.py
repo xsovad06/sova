@@ -1,0 +1,50 @@
+"""The project-wide handoff snapshot ``GET /handoff`` answers from, built from ``sova.runs.handoff_store``.
+
+The synthesized handoff can wait on GitHub, so the project-wide read never builds on the request path: it answers
+from the last build and rebuilds a stale one in the background. Run code drops the snapshot after a handoff write
+through ``sova.runs.hooks.handoff_changed()``.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from sova.config.context import get_project_dir
+from sova.dashboard.services.snapshot_service import get_snapshot, invalidate_snapshot, refresh_snapshot
+from sova.runs.handoff_store import read_handoff
+
+
+def _snapshot_project_dir() -> Path | None:
+    return get_project_dir()
+
+
+async def _build_project_handoff() -> dict:
+    return await read_handoff(None)
+
+
+async def get_handoff_snapshot() -> dict:
+    """Return the project-wide handoff from the last build; a stale one is rebuilt in the background.
+
+    The synthesized handoff can wait on GitHub, so the project-wide read never builds on the request path.
+    """
+    return (await get_snapshot("handoff", _snapshot_project_dir(), _build_project_handoff)).payload
+
+
+async def build_handoff_snapshot() -> dict:
+    """Rebuild the project-wide handoff snapshot now and return it; raises when the rebuild failed.
+
+    The status socket's producer calls this, so the snapshot ``GET /handoff`` answers from stays warm. A failed
+    rebuild raises rather than returning the previous payload: the producer then reports ``handoff_unavailable``
+    instead of passing old data off as current.
+    """
+    project_dir = _snapshot_project_dir()
+    await refresh_snapshot("handoff", project_dir, _build_project_handoff)
+    snapshot = await get_snapshot("handoff", project_dir, _build_project_handoff)
+    if snapshot.failed_at is not None:
+        raise RuntimeError(f"handoff rebuild failed: {snapshot.last_error}")
+    return snapshot.payload
+
+
+def invalidate_handoff_snapshot() -> None:
+    """Drop the project-wide snapshot after a handoff write, so the next read is built fresh."""
+    invalidate_snapshot("handoff", _snapshot_project_dir())

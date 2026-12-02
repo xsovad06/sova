@@ -26,7 +26,7 @@ import httpx
 
 from sova.config import loader
 from sova.config.context import resolve_project_dir_or_none
-from sova.dashboard.services.agent_pool import get_default_project_dir
+from sova.runs.pool import get_default_project_dir
 from sova.utils.dedup_log import FileVersion, forget_under, warn_once_per_version
 from sova.utils.logging import get_logger
 

@@ -39,7 +39,7 @@ def test_the_guard_wraps_the_module_scope_bindings() -> None:
 
 def test_every_sova_module_is_imported_and_wrapped_before_the_first_test() -> None:
     """Coverage must not depend on which test imports a module first: under xdist that order follows the sharding."""
-    assert "sova.dashboard.services.agent_handoff" in sys.modules
+    assert "sova.runs.handoff" in sys.modules
     module = sys.modules["sova.dashboard.services.queue_service"]
     assert guard._wrappers[("sova.dashboard.services.queue_service", "load_config")] is module.load_config
     assert not any(name.endswith(".__main__") for name in sys.modules if name.startswith("sova."))

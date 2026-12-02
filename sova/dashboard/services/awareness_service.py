@@ -16,7 +16,7 @@ from sova.awareness.base import AwarenessItem, AwarenessProvider
 from sova.awareness.briefing import BriefingService
 from sova.awareness.rendering.models import Briefing
 from sova.config.loader import load_config
-from sova.dashboard.services.agent_pool import get_default_project_dir
+from sova.runs.pool import get_default_project_dir
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.awareness")

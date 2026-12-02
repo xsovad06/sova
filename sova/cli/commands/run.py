@@ -119,7 +119,7 @@ async def _run_workflow(
     if override_suitability and resume_run_id is None and task_run_id is None:
         # dispatch() has no role for a human-only issue, so an override without --role would fail after this point.
         # A dashboard-spawned run (--run-id) was already pinned by start_agent(), so it skips the second tracker read.
-        from sova.dashboard.services.agent_validation import RolePinUnavailable, pin_override_role
+        from sova.runs.validation import RolePinUnavailable, pin_override_role
 
         try:
             role_name = await pin_override_role(issue.lstrip("#").strip(), role_name, resolved_dir)
@@ -251,7 +251,7 @@ async def _refuse_unsuitable_issue(issue: str, role: str | None, project_dir: Pa
     """
     if not issue:
         return
-    from sova.dashboard.services.agent_validation import check_issue_suitability
+    from sova.runs.validation import check_issue_suitability
 
     blocked = await check_issue_suitability(issue.lstrip("#").strip(), role, project_dir)
     if blocked:

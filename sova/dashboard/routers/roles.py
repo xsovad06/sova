@@ -10,8 +10,8 @@ from pydantic import BaseModel
 from sova.config.context import resolve_project_dir_or_none
 from sova.core.dag import validate_dag
 from sova.dashboard.services import role_service
-from sova.dashboard.services.agent_pool import get_default_project_dir
 from sova.db.session import get_session
+from sova.runs.pool import get_default_project_dir
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.api.roles")

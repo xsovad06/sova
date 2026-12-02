@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from sova.config.context import resolve_project_dir
 from sova.dashboard.security import require_same_origin_csrf
 from sova.dashboard.services import setup_service
-from sova.dashboard.services.agent_pool import get_default_project_dir
+from sova.runs.pool import get_default_project_dir
 from sova.utils.logging import get_logger
 
 router = APIRouter(prefix="/auth", tags=["auth"])

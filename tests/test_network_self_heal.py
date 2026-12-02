@@ -14,10 +14,10 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from sova.dashboard.services import agent_recovery
-from sova.dashboard.services.agent_recovery import attempt_network_self_heal
 from sova.db.models import StepExecution, TaskRun
 from sova.db.session import get_session
+from sova.runs import recovery as agent_recovery
+from sova.runs.recovery import attempt_network_self_heal
 
 NOW = datetime.now(timezone.utc)
 
@@ -50,7 +50,7 @@ def guard_config():
     from sova.config.models import NetworkGuardConfig
 
     cfg = type("Cfg", (), {"network_guard": NetworkGuardConfig()})()
-    with patch("sova.dashboard.services.agent_recovery.load_config", return_value=cfg):
+    with patch("sova.runs.recovery.load_config", return_value=cfg):
         yield cfg
 
 
@@ -60,7 +60,7 @@ def spawner():
         agent_recovery, "attempt_network_self_heal", wraps=attempt_network_self_heal
     ):  # keep the real function
         with patch(
-            "sova.dashboard.services.agent_lifecycle.start_agent",
+            "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
             return_value={"run_id": 9999},
         ) as mock_start:
@@ -342,7 +342,7 @@ class TestGuards:
 
         await _add(_run(issue="664", status="failed"))
         cfg = type("Cfg", (), {"network_guard": NetworkGuardConfig(auto_resume=False)})()
-        with patch("sova.dashboard.services.agent_recovery.load_config", return_value=cfg):
+        with patch("sova.runs.recovery.load_config", return_value=cfg):
             assert await attempt_network_self_heal(tmp_path / "project") == []
 
     async def test_a_rejected_spawn_is_not_reported_as_resumed(
@@ -352,7 +352,7 @@ class TestGuards:
         # apply; a rejection must not be recorded as a successful resume.
         await _add(_run(issue="665", status="failed"))
         with patch(
-            "sova.dashboard.services.agent_lifecycle.start_agent",
+            "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
             return_value={"error": "Maximum concurrent agents reached (3)"},
         ):
@@ -360,7 +360,7 @@ class TestGuards:
 
     async def test_db_failure_fails_open(self, healthy_network, guard_config, tmp_path: Path) -> None:
         with patch(
-            "sova.dashboard.services.agent_recovery._find_self_heal_candidates",
+            "sova.runs.recovery._find_self_heal_candidates",
             new_callable=AsyncMock,
             side_effect=RuntimeError("db down"),
         ):

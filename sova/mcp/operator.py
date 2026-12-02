@@ -5,7 +5,7 @@ in the MCP process, so they cannot see or steer the agents a running server alre
 The tools registered here are the other direction (a conversation turn gets only the three read tools and
 ``sova_propose_action``, bound to its own conversation): each is a thin loopback HTTP client of the server's own
 dashboard routes, so every check those routes make (CSRF, suitability, duplicate and budget guards) keeps applying.
-This module never imports ``control_service`` or ``invoke_command``: an in-process call would bypass the running
+This module never imports ``sova.runs`` or ``invoke_command``: an in-process call would bypass the running
 server's agent pool and its in-memory duplicate state.
 
 Safety properties, all enforced before or around the request:

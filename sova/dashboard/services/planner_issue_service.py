@@ -72,7 +72,7 @@ async def create_planner_issues(tasks: Sequence[PlannedTask]) -> list[dict]:
     """
     from sova.adapters import create_adapter
     from sova.config.context import resolve_project_dir_or_none
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
 
     if not tasks:
         return []

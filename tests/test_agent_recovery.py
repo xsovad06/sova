@@ -1,4 +1,4 @@
-"""Tests for sova.dashboard.services.agent_recovery."""
+"""Tests for sova.runs.recovery."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from sova.db.models import TaskRun
 from sova.db.session import get_session
 
 # agent_recovery.py imports `get_session` and `load_config` at module scope, so a test
-# patches them in its namespace ("sova.dashboard.services.agent_recovery.get_session"),
+# patches them in its namespace ("sova.runs.recovery.get_session"),
 # never at their definition modules, where the patch would not reach this code.
 
 
@@ -26,7 +26,7 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 class TestControlServiceRecovery:
     async def test_recover_stale_runs_marks_dead_processes(self) -> None:
         """Runs with dead PIDs should be marked as interrupted."""
-        from sova.dashboard.services.control_service import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         # Use get_session so data and recovery share the same connection
         session = await get_session()
@@ -56,7 +56,7 @@ class TestControlServiceRecovery:
 
     async def test_recover_stale_runs_no_stale(self) -> None:
         """No running TaskRuns means nothing to recover."""
-        from sova.dashboard.services.control_service import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         session = await get_session()
         async with session.begin():
@@ -67,7 +67,7 @@ class TestControlServiceRecovery:
 
     async def test_recover_stale_runs_no_pid(self) -> None:
         """Runs without a PID (legacy) should also be marked interrupted."""
-        from sova.dashboard.services.control_service import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         session = await get_session()
         async with session.begin():
@@ -87,7 +87,7 @@ class TestControlServiceRecovery:
 
     async def test_recover_stale_runs_skips_paused(self) -> None:
         """Paused runs (gate failures) must not be clobbered to interrupted."""
-        from sova.dashboard.services.control_service import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         session = await get_session()
         async with session.begin():
@@ -113,7 +113,7 @@ class TestControlServiceRecovery:
         """Process liveness check should work for known PIDs."""
         import os
 
-        from sova.dashboard.services.control_service import _is_process_alive
+        from sova.runs.recovery import _is_process_alive
 
         # Current process is alive
         assert _is_process_alive(os.getpid()) is True
@@ -122,7 +122,7 @@ class TestControlServiceRecovery:
 
     async def test_recover_stale_runs_catches_pending_status(self) -> None:
         """recover_stale_runs should catch runs stuck in non-running non-terminal states."""
-        from sova.dashboard.services.agent_recovery import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         session = await get_session()
         async with session.begin():
@@ -148,7 +148,7 @@ class TestRecoveryMergeCheck:
         """Merge-role runs should be marked 'done' if PR was actually merged."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.control_service import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         session = await get_session()
         async with session.begin():
@@ -164,7 +164,7 @@ class TestRecoveryMergeCheck:
             run_id = run.id
 
         with patch(
-            "sova.dashboard.services.agent_lifecycle._check_pr_merged_on_failure",
+            "sova.runs.validation._check_pr_merged_on_failure",
             new_callable=AsyncMock,
             return_value=True,
         ):
@@ -182,7 +182,7 @@ class TestRecoveryMergeCheck:
         """Merge-role runs where PR was NOT merged stay interrupted."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.control_service import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         session = await get_session()
         async with session.begin():
@@ -204,7 +204,7 @@ class TestRecoveryMergeCheck:
 
         with (
             patch(
-                "sova.dashboard.services.agent_lifecycle._check_pr_merged_on_failure",
+                "sova.runs.validation._check_pr_merged_on_failure",
                 new_callable=AsyncMock,
                 return_value=False,
             ),
@@ -226,7 +226,7 @@ class TestRecoveryMergeCheck:
 
     async def test_recover_non_merge_role_ignores_pr(self) -> None:
         """Non-merge roles should not check PR status even if pr_number is set."""
-        from sova.dashboard.services.control_service import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         session = await get_session()
         async with session.begin():
@@ -258,7 +258,7 @@ class TestZombieProcessIdentity:
         """Process created before the run started is treated as the expected agent."""
         from unittest.mock import MagicMock, patch
 
-        from sova.dashboard.services.agent_recovery import _is_zombie_process
+        from sova.runs.recovery import _is_zombie_process
 
         run_start = datetime.now(timezone.utc)
         mock_proc = MagicMock()
@@ -271,7 +271,7 @@ class TestZombieProcessIdentity:
         """Process created well after the run started indicates PID reuse."""
         from unittest.mock import MagicMock, patch
 
-        from sova.dashboard.services.agent_recovery import _is_zombie_process
+        from sova.runs.recovery import _is_zombie_process
 
         run_start = datetime.now(timezone.utc) - timedelta(hours=2)
         mock_proc = MagicMock()
@@ -284,17 +284,17 @@ class TestZombieProcessIdentity:
         """When psutil fails, fall back to basic liveness check."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import _is_zombie_process
+        from sova.runs.recovery import _is_zombie_process
 
         with patch("psutil.Process", side_effect=Exception("no psutil")):
-            with patch("sova.dashboard.services.agent_recovery._is_process_alive", return_value=True):
+            with patch("sova.runs.recovery._is_process_alive", return_value=True):
                 assert _is_zombie_process(12345, datetime.now(timezone.utc)) is True
 
     def test_is_zombie_process_detects_a_process_far_older_than_the_run(self) -> None:
         """A process created long before the run cannot be its agent: the PID was reused the other way round."""
         from unittest.mock import MagicMock, patch
 
-        from sova.dashboard.services.agent_recovery import _is_zombie_process
+        from sova.runs.recovery import _is_zombie_process
 
         run_start = datetime.now(timezone.utc)
         mock_proc = MagicMock()
@@ -306,7 +306,7 @@ class TestZombieProcessIdentity:
     def test_is_in_process_host_only_for_a_process_far_older_than_the_run(self) -> None:
         from unittest.mock import MagicMock, patch
 
-        from sova.dashboard.services.agent_recovery import _is_in_process_host
+        from sova.runs.recovery import _is_in_process_host
 
         run_start = datetime.now(timezone.utc)
         older, matching, newer = MagicMock(), MagicMock(), MagicMock()
@@ -325,7 +325,7 @@ class TestZombieProcessIdentity:
         """When started_at is None, skip time comparison and return True for alive PIDs."""
         from unittest.mock import MagicMock, patch
 
-        from sova.dashboard.services.agent_recovery import _is_zombie_process
+        from sova.runs.recovery import _is_zombie_process
 
         mock_proc = MagicMock()
         mock_proc.create_time.return_value = 1000000.0
@@ -337,7 +337,7 @@ class TestZombieProcessIdentity:
         """Verify the SIGTERM -> sleep -> SIGKILL escalation."""
         from unittest.mock import call, patch
 
-        from sova.dashboard.services.agent_recovery import _kill_process
+        from sova.runs.recovery import _kill_process
 
         with (
             patch("os.kill") as mock_kill,
@@ -357,7 +357,7 @@ class TestZombieProcessIdentity:
         import signal
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import _kill_process
+        from sova.runs.recovery import _kill_process
 
         with (
             patch("os.kill", side_effect=OSError("no such process")) as mock_kill,
@@ -376,7 +376,7 @@ class TestTerminalZombieRecovery:
         """Terminal runs with alive PIDs should be killed."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_recovery import _kill_terminal_zombies
+        from sova.runs.recovery import _kill_terminal_zombies
 
         session = await get_session()
         async with session.begin():
@@ -384,8 +384,8 @@ class TestTerminalZombieRecovery:
             session.add(run)
 
         with (
-            patch("sova.dashboard.services.agent_recovery._is_zombie_process", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._kill_process", new_callable=AsyncMock) as mock_kill,
+            patch("sova.runs.recovery._is_zombie_process", return_value=True),
+            patch("sova.runs.recovery._kill_process", new_callable=AsyncMock) as mock_kill,
         ):
             killed = await _kill_terminal_zombies()
 
@@ -396,7 +396,7 @@ class TestTerminalZombieRecovery:
         """Terminal runs with dead PIDs should not be killed."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_recovery import _kill_terminal_zombies
+        from sova.runs.recovery import _kill_terminal_zombies
 
         session = await get_session()
         async with session.begin():
@@ -404,8 +404,8 @@ class TestTerminalZombieRecovery:
             session.add(run)
 
         with (
-            patch("sova.dashboard.services.agent_recovery._is_zombie_process", return_value=False),
-            patch("sova.dashboard.services.agent_recovery._kill_process", new_callable=AsyncMock) as mock_kill,
+            patch("sova.runs.recovery._is_zombie_process", return_value=False),
+            patch("sova.runs.recovery._kill_process", new_callable=AsyncMock) as mock_kill,
         ):
             await _kill_terminal_zombies()
 
@@ -415,8 +415,8 @@ class TestTerminalZombieRecovery:
         """Terminal runs that are managed by the current dashboard should be skipped."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_pool import _projects
-        from sova.dashboard.services.agent_recovery import _kill_terminal_zombies
+        from sova.runs.pool import _projects
+        from sova.runs.recovery import _kill_terminal_zombies
 
         session = await get_session()
         async with session.begin():
@@ -430,8 +430,8 @@ class TestTerminalZombieRecovery:
         _projects["__test__"] = mock_pa
         try:
             with (
-                patch("sova.dashboard.services.agent_recovery._is_zombie_process", return_value=True),
-                patch("sova.dashboard.services.agent_recovery._kill_process", new_callable=AsyncMock) as mock_kill,
+                patch("sova.runs.recovery._is_zombie_process", return_value=True),
+                patch("sova.runs.recovery._kill_process", new_callable=AsyncMock) as mock_kill,
             ):
                 await _kill_terminal_zombies()
             assert 999999 not in [c.args[0] for c in mock_kill.call_args_list]
@@ -442,7 +442,7 @@ class TestTerminalZombieRecovery:
         """Alive processes not managed by current dashboard should be killed."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_recovery import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         session = await get_session()
         async with session.begin():
@@ -452,10 +452,10 @@ class TestTerminalZombieRecovery:
             run_id = run.id
 
         with (
-            patch("sova.dashboard.services.agent_recovery._is_zombie_process", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._is_orphaned_process", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._recovery_kill_orphans", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._kill_process", new_callable=AsyncMock) as mock_kill,
+            patch("sova.runs.recovery._is_zombie_process", return_value=True),
+            patch("sova.runs.recovery._is_orphaned_process", return_value=True),
+            patch("sova.runs.recovery._recovery_kill_orphans", return_value=True),
+            patch("sova.runs.recovery._kill_process", new_callable=AsyncMock) as mock_kill,
         ):
             interrupted = await recover_stale_runs()
 
@@ -466,7 +466,7 @@ class TestTerminalZombieRecovery:
         """A terminal ``sova run`` sharing the DB has a live parent: not an orphan, at startup or in the sweep."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_recovery import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         session = await get_session()
         async with session.begin():
@@ -476,9 +476,9 @@ class TestTerminalZombieRecovery:
             run_id = run.id
 
         with (
-            patch("sova.dashboard.services.agent_recovery._is_zombie_process", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._is_orphaned_process", return_value=False),
-            patch("sova.dashboard.services.agent_recovery._kill_process", new_callable=AsyncMock) as mock_kill,
+            patch("sova.runs.recovery._is_zombie_process", return_value=True),
+            patch("sova.runs.recovery._is_orphaned_process", return_value=False),
+            patch("sova.runs.recovery._kill_process", new_callable=AsyncMock) as mock_kill,
         ):
             interrupted = await recover_stale_runs()
 
@@ -503,15 +503,15 @@ class TestOrphanAdoption:
     async def test_a_live_orphan_is_adopted_and_left_running(self) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_recovery import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         run_id = await self._make_run()
         with (
-            patch("sova.dashboard.services.agent_recovery._is_zombie_process", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._is_orphaned_process", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._recovery_kill_orphans", return_value=False),
-            patch("sova.dashboard.services.agent_recovery._kill_process", new_callable=AsyncMock) as mock_kill,
-            patch("sova.dashboard.services.agent_recovery.adopt_orphaned_run", new_callable=AsyncMock) as mock_adopt,
+            patch("sova.runs.recovery._is_zombie_process", return_value=True),
+            patch("sova.runs.recovery._is_orphaned_process", return_value=True),
+            patch("sova.runs.recovery._recovery_kill_orphans", return_value=False),
+            patch("sova.runs.recovery._kill_process", new_callable=AsyncMock) as mock_kill,
+            patch("sova.runs.recovery.adopt_orphaned_run", new_callable=AsyncMock) as mock_adopt,
         ):
             interrupted = await recover_stale_runs()
 
@@ -528,9 +528,9 @@ class TestOrphanAdoption:
         import sys
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services import agent_adopt
-        from sova.dashboard.services.agent_pool import ProjectAgents
-        from sova.dashboard.services.agent_recovery import recover_stale_runs
+        from sova.runs import adopt as agent_adopt
+        from sova.runs.pool import ProjectAgents
+        from sova.runs.recovery import recover_stale_runs
 
         pa = ProjectAgents(project_dir=tmp_path)
         proc = subprocess.Popen(  # noqa: S603 (fixed argv: the current interpreter running a sleep)
@@ -553,12 +553,12 @@ class TestOrphanAdoption:
                 run_id = run.id
 
             with (
-                patch("sova.dashboard.services.agent_recovery._recovery_kill_orphans", return_value=False),
+                patch("sova.runs.recovery._recovery_kill_orphans", return_value=False),
                 patch.object(agent_adopt, "_pool_for", return_value=pa),
-                patch("sova.dashboard.services.agent_output._read_output", new=AsyncMock()),
-                patch("sova.dashboard.services.agent_output._read_stderr", new=AsyncMock()),
-                patch("sova.dashboard.services.agent_finalize._wait_and_finalize", new=AsyncMock()),
-                patch("sova.dashboard.services.agent_resource._start_resource_monitoring"),
+                patch("sova.runs.output._read_output", new=AsyncMock()),
+                patch("sova.runs.output._read_stderr", new=AsyncMock()),
+                patch("sova.runs.finalize._wait_and_finalize", new=AsyncMock()),
+                patch("sova.runs.resource._start_resource_monitoring"),
             ):
                 interrupted = await recover_stale_runs()
 
@@ -575,15 +575,15 @@ class TestOrphanAdoption:
     async def test_kill_orphans_opt_in_kills_instead_of_adopting(self) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_recovery import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         run_id = await self._make_run()
         with (
-            patch("sova.dashboard.services.agent_recovery._is_zombie_process", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._is_orphaned_process", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._recovery_kill_orphans", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._kill_process", new_callable=AsyncMock) as mock_kill,
-            patch("sova.dashboard.services.agent_recovery.adopt_orphaned_run", new_callable=AsyncMock) as mock_adopt,
+            patch("sova.runs.recovery._is_zombie_process", return_value=True),
+            patch("sova.runs.recovery._is_orphaned_process", return_value=True),
+            patch("sova.runs.recovery._recovery_kill_orphans", return_value=True),
+            patch("sova.runs.recovery._kill_process", new_callable=AsyncMock) as mock_kill,
+            patch("sova.runs.recovery.adopt_orphaned_run", new_callable=AsyncMock) as mock_adopt,
         ):
             interrupted = await recover_stale_runs()
 
@@ -594,15 +594,15 @@ class TestOrphanAdoption:
     async def test_a_recycled_pid_is_marked_interrupted_without_any_signal(self) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_recovery import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         run_id = await self._make_run()
         with (
-            patch("sova.dashboard.services.agent_recovery._is_zombie_process", return_value=False),
-            patch("sova.dashboard.services.agent_recovery._recovery_kill_orphans", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._kill_process", new_callable=AsyncMock) as mock_kill,
+            patch("sova.runs.recovery._is_zombie_process", return_value=False),
+            patch("sova.runs.recovery._recovery_kill_orphans", return_value=True),
+            patch("sova.runs.recovery._kill_process", new_callable=AsyncMock) as mock_kill,
             patch("os.kill") as os_kill,
-            patch("sova.dashboard.services.agent_recovery.adopt_orphaned_run", new_callable=AsyncMock) as mock_adopt,
+            patch("sova.runs.recovery.adopt_orphaned_run", new_callable=AsyncMock) as mock_adopt,
         ):
             interrupted = await recover_stale_runs()
 
@@ -615,14 +615,14 @@ class TestOrphanAdoption:
         """A `sova watch` or `sova server` older than the run, holding its own PID on it, is live: never interrupted."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_recovery import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         run_id = await self._make_run()
         with (
-            patch("sova.dashboard.services.agent_recovery._is_zombie_process", return_value=False),
-            patch("sova.dashboard.services.agent_recovery._is_in_process_host", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._kill_process", new_callable=AsyncMock) as mock_kill,
-            patch("sova.dashboard.services.agent_recovery.adopt_orphaned_run", new_callable=AsyncMock) as mock_adopt,
+            patch("sova.runs.recovery._is_zombie_process", return_value=False),
+            patch("sova.runs.recovery._is_in_process_host", return_value=True),
+            patch("sova.runs.recovery._kill_process", new_callable=AsyncMock) as mock_kill,
+            patch("sova.runs.recovery.adopt_orphaned_run", new_callable=AsyncMock) as mock_adopt,
         ):
             interrupted = await recover_stale_runs()
 
@@ -635,16 +635,16 @@ class TestOrphanAdoption:
     async def test_unknown_pool_state_neither_adopts_nor_kills(self) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_recovery import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         run_id = await self._make_run()
         with (
-            patch("sova.dashboard.services.agent_recovery._is_zombie_process", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._is_orphaned_process", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._recovery_kill_orphans", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._get_managed_run_ids", return_value=(set(), False)),
-            patch("sova.dashboard.services.agent_recovery._kill_process", new_callable=AsyncMock) as mock_kill,
-            patch("sova.dashboard.services.agent_recovery.adopt_orphaned_run", new_callable=AsyncMock) as mock_adopt,
+            patch("sova.runs.recovery._is_zombie_process", return_value=True),
+            patch("sova.runs.recovery._is_orphaned_process", return_value=True),
+            patch("sova.runs.recovery._recovery_kill_orphans", return_value=True),
+            patch("sova.runs.recovery._get_managed_run_ids", return_value=(set(), False)),
+            patch("sova.runs.recovery._kill_process", new_callable=AsyncMock) as mock_kill,
+            patch("sova.runs.recovery.adopt_orphaned_run", new_callable=AsyncMock) as mock_adopt,
         ):
             interrupted = await recover_stale_runs()
 
@@ -655,14 +655,14 @@ class TestOrphanAdoption:
     async def test_a_run_the_pool_already_manages_is_not_adopted_again(self) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.agent_recovery import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         run_id = await self._make_run()
         with (
-            patch("sova.dashboard.services.agent_recovery._is_zombie_process", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._is_orphaned_process", return_value=True),
-            patch("sova.dashboard.services.agent_recovery._get_managed_run_ids", return_value=({run_id}, True)),
-            patch("sova.dashboard.services.agent_recovery.adopt_orphaned_run", new_callable=AsyncMock) as mock_adopt,
+            patch("sova.runs.recovery._is_zombie_process", return_value=True),
+            patch("sova.runs.recovery._is_orphaned_process", return_value=True),
+            patch("sova.runs.recovery._get_managed_run_ids", return_value=({run_id}, True)),
+            patch("sova.runs.recovery.adopt_orphaned_run", new_callable=AsyncMock) as mock_adopt,
         ):
             await recover_stale_runs()
 
@@ -672,10 +672,10 @@ class TestOrphanAdoption:
         from unittest.mock import patch
 
         from sova.config.models import ProjectConfig
-        from sova.dashboard.services.agent_recovery import _recovery_kill_orphans
+        from sova.runs.recovery import _recovery_kill_orphans
 
         assert ProjectConfig().recovery.kill_orphans is False
-        with patch("sova.dashboard.services.agent_recovery.load_config", side_effect=ValueError("bad")):
+        with patch("sova.runs.recovery.load_config", side_effect=ValueError("bad")):
             assert _recovery_kill_orphans(None) is False
 
 
@@ -693,13 +693,13 @@ class TestFinishedWhileNoServerRan:
     async def _recover(self, result_is_error: bool | None):
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         with (
-            patch("sova.dashboard.services.agent_recovery._is_zombie_process", return_value=False),
-            patch("sova.dashboard.services.agent_recovery._is_in_process_host", return_value=False),
-            patch("sova.dashboard.services.agent_recovery._read_result_is_error", return_value=result_is_error),
-            patch("sova.dashboard.services.agent_recovery._find_pr_completion_handoff", return_value=False),
+            patch("sova.runs.recovery._is_zombie_process", return_value=False),
+            patch("sova.runs.recovery._is_in_process_host", return_value=False),
+            patch("sova.runs.recovery._read_result_is_error", return_value=result_is_error),
+            patch("sova.runs.recovery._find_pr_completion_handoff", return_value=False),
         ):
             return await recover_stale_runs()
 
@@ -731,13 +731,13 @@ class TestFinishedWhileNoServerRan:
     async def test_a_pr_handoff_finishes_an_issue_less_run(self) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import recover_stale_runs
+        from sova.runs.recovery import recover_stale_runs
 
         run_id = await self._make_command_run()
         with (
-            patch("sova.dashboard.services.agent_recovery._is_zombie_process", return_value=False),
-            patch("sova.dashboard.services.agent_recovery._is_in_process_host", return_value=False),
-            patch("sova.dashboard.services.agent_recovery._find_pr_completion_handoff", return_value=True),
+            patch("sova.runs.recovery._is_zombie_process", return_value=False),
+            patch("sova.runs.recovery._is_in_process_host", return_value=False),
+            patch("sova.runs.recovery._find_pr_completion_handoff", return_value=True),
         ):
             await recover_stale_runs()
 
@@ -749,7 +749,7 @@ class TestFinishedWhileNoServerRan:
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import _derive_finished_outcome
+        from sova.runs.recovery import _derive_finished_outcome
 
         out = tmp_path / ".claude" / "agent-output"
         out.mkdir(parents=True)
@@ -757,13 +757,13 @@ class TestFinishedWhileNoServerRan:
             '{"type":"assistant"}\n{"type":"result","is_error":false,"result":"ok"}\n', encoding="utf-8"
         )
         run = SimpleNamespace(id=5, issue_number=None, pr_number=None, role="command:/review-pr", started_at=None)
-        with patch("sova.dashboard.services.agent_adopt._fresh_stream_parser", return_value=None):
+        with patch("sova.runs.adopt._fresh_stream_parser", return_value=None):
             assert await _derive_finished_outcome(run, tmp_path) is True
 
     async def test_a_pipeline_runs_stdout_is_not_trusted(self, tmp_path: Path) -> None:
         from types import SimpleNamespace
 
-        from sova.dashboard.services.agent_recovery import _derive_finished_outcome
+        from sova.runs.recovery import _derive_finished_outcome
 
         out = tmp_path / ".claude" / "agent-output"
         out.mkdir(parents=True)
@@ -790,7 +790,7 @@ class TestIsOrphanedProcess:
     def test_marked_agent_under_init_or_this_dashboard_is_an_orphan(self, ppid: int | str) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import _is_orphaned_process
+        from sova.runs.recovery import _is_orphaned_process
 
         real_ppid = os.getpid() if ppid == "dashboard" else ppid
         with patch("psutil.Process", side_effect=self._procs(env={"SOVA_AGENT_RUN": "1"}, ppid=real_ppid)):
@@ -800,7 +800,7 @@ class TestIsOrphanedProcess:
         """A `nohup sova run N &` or a service-run `sova watch` is reparented to init but is not an agent."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import _is_orphaned_process
+        from sova.runs.recovery import _is_orphaned_process
 
         with patch("psutil.Process", side_effect=self._procs(env={}, ppid=1)):
             assert _is_orphaned_process(777) is False
@@ -809,7 +809,7 @@ class TestIsOrphanedProcess:
         """`sova server` runs the watch loop in-process, so a TaskRun's pid can be the dashboard's own."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import _is_orphaned_process
+        from sova.runs.recovery import _is_orphaned_process
 
         with patch("psutil.Process", side_effect=AssertionError("must not probe itself")):
             assert _is_orphaned_process(os.getpid()) is False
@@ -817,7 +817,7 @@ class TestIsOrphanedProcess:
     def test_marked_agent_reparented_to_a_subreaper_is_an_orphan(self) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import _is_orphaned_process
+        from sova.runs.recovery import _is_orphaned_process
 
         procs = self._procs(env={"SOVA_AGENT_RUN": "1"}, ppid=4242, parent_cmdline=["systemd", "--user"])
         with patch("psutil.Process", side_effect=procs):
@@ -826,7 +826,7 @@ class TestIsOrphanedProcess:
     def test_marked_agent_under_a_live_sova_run_is_left_alone(self) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import _is_orphaned_process
+        from sova.runs.recovery import _is_orphaned_process
 
         procs = self._procs(env={"SOVA_AGENT_RUN": "1"}, ppid=4242, parent_cmdline=["python", "-m", "sova", "run", "7"])
         with patch("psutil.Process", side_effect=procs):
@@ -843,7 +843,7 @@ class TestIsOrphanedProcess:
     def test_a_parent_whose_path_merely_contains_sova_is_not_a_sova_launcher(self, cmdline: list[str]) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import _is_orphaned_process
+        from sova.runs.recovery import _is_orphaned_process
 
         procs = self._procs(env={"SOVA_AGENT_RUN": "1"}, ppid=4242, parent_cmdline=cmdline)
         with patch("psutil.Process", side_effect=procs):
@@ -860,7 +860,7 @@ class TestIsOrphanedProcess:
     def test_a_parent_running_the_sova_program_is_a_live_launcher(self, cmdline: list[str]) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import _is_orphaned_process
+        from sova.runs.recovery import _is_orphaned_process
 
         procs = self._procs(env={"SOVA_AGENT_RUN": "1"}, ppid=4242, parent_cmdline=cmdline)
         with patch("psutil.Process", side_effect=procs):
@@ -869,14 +869,14 @@ class TestIsOrphanedProcess:
     def test_unverifiable_process_is_left_alone(self) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import _is_orphaned_process
+        from sova.runs.recovery import _is_orphaned_process
 
         with patch("psutil.Process", side_effect=OSError("no such process")):
             assert _is_orphaned_process(777) is False
 
     def test_marker_name_matches_the_spawn_side(self) -> None:
-        from sova.dashboard.services.agent_recovery import _AGENT_MARKER_ENV
         from sova.ipc.runtime import _SOVA_AGENT_ENV_KEY
+        from sova.runs.recovery import _AGENT_MARKER_ENV
 
         assert _AGENT_MARKER_ENV == _SOVA_AGENT_ENV_KEY
 
@@ -887,8 +887,8 @@ class TestSynthesizePrActions:
         """Set up common mocks for synthesize_pr_actions tests."""
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import agent_recovery
         from sova.git.pr import PRInfo
+        from sova.runs import recovery as agent_recovery
 
         agent_recovery._synthesis_cache.clear()
         agent_recovery._issue_pr_cache.clear()
@@ -903,7 +903,7 @@ class TestSynthesizePrActions:
                 "task_source": type("TS", (), {"type": "github", "github_project_number": 0})(),
             },
         )()
-        monkeypatch.setattr("sova.dashboard.services.agent_recovery.load_config", lambda _: mock_cfg)
+        monkeypatch.setattr("sova.runs.recovery.load_config", lambda _: mock_cfg)
         monkeypatch.setattr(
             "sova.git.operations.find_pr_for_issue",
             AsyncMock(return_value=PRInfo(number=99, url="https://github.com/user/repo/pull/99")),
@@ -914,7 +914,7 @@ class TestSynthesizePrActions:
 
     async def test_returns_address_review_on_changes_requested(self) -> None:
         from sova.adapters.base import PRReview
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         self.mock_adapter.get_pr_reviews.return_value = [
             PRReview(
@@ -966,7 +966,7 @@ class TestSynthesizePrActions:
         self, reviews: list[tuple[str, str, str, str, bool]], expected_id: str
     ) -> None:
         from sova.adapters.base import PRReview
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         self.mock_adapter.get_pr_reviews.return_value = [
             PRReview(reviewer=r, state=st, body=b, submitted_at=at, is_bot=bot) for r, st, b, at, bot in reviews
@@ -989,7 +989,7 @@ class TestSynthesizePrActions:
     )
     async def test_returns_none_for_reviews(self, review: tuple[str, str, str, str, bool]) -> None:
         from sova.adapters.base import PRReview
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         reviewer, state, body, submitted_at, is_bot = review
         self.mock_adapter.get_pr_reviews.return_value = [
@@ -1002,7 +1002,7 @@ class TestSynthesizePrActions:
     async def test_returns_none_when_no_pr(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         monkeypatch.setattr(
             "sova.git.operations.find_pr_for_issue",
@@ -1015,18 +1015,18 @@ class TestSynthesizePrActions:
 
 class TestSummarizeCiChecks:
     def test_returns_unknown_for_none(self) -> None:
-        from sova.dashboard.services.agent_recovery import _summarize_ci_checks
+        from sova.runs.recovery import _summarize_ci_checks
 
         assert _summarize_ci_checks(None) == "unknown"
 
     def test_returns_none_for_empty(self) -> None:
-        from sova.dashboard.services.agent_recovery import _summarize_ci_checks
+        from sova.runs.recovery import _summarize_ci_checks
 
         assert _summarize_ci_checks([]) == "none"
 
     def test_returns_passed_when_all_success(self) -> None:
-        from sova.dashboard.services.agent_recovery import _summarize_ci_checks
         from sova.git.operations import CheckConclusion, CheckStatus, CICheck
+        from sova.runs.recovery import _summarize_ci_checks
 
         checks = [
             CICheck(name="test", status=CheckStatus.COMPLETED, conclusion=CheckConclusion.SUCCESS, details_url=""),
@@ -1035,8 +1035,8 @@ class TestSummarizeCiChecks:
         assert _summarize_ci_checks(checks) == "passed"
 
     def test_returns_failed_when_any_failure(self) -> None:
-        from sova.dashboard.services.agent_recovery import _summarize_ci_checks
         from sova.git.operations import CheckConclusion, CheckStatus, CICheck
+        from sova.runs.recovery import _summarize_ci_checks
 
         checks = [
             CICheck(name="test", status=CheckStatus.COMPLETED, conclusion=CheckConclusion.SUCCESS, details_url=""),
@@ -1045,8 +1045,8 @@ class TestSummarizeCiChecks:
         assert _summarize_ci_checks(checks) == "failed"
 
     def test_returns_pending_when_in_progress(self) -> None:
-        from sova.dashboard.services.agent_recovery import _summarize_ci_checks
         from sova.git.operations import CheckStatus, CICheck
+        from sova.runs.recovery import _summarize_ci_checks
 
         checks = [
             CICheck(name="test", status=CheckStatus.IN_PROGRESS, conclusion=None, details_url=""),
@@ -1055,8 +1055,8 @@ class TestSummarizeCiChecks:
 
     def test_returns_passed_for_completed_non_failure_non_success(self) -> None:
         """Completed checks with non-failure, non-success conclusion fall through to 'passed'."""
-        from sova.dashboard.services.agent_recovery import _summarize_ci_checks
         from sova.git.operations import CheckConclusion, CheckStatus, CICheck
+        from sova.runs.recovery import _summarize_ci_checks
 
         checks = [
             CICheck(name="lint", status=CheckStatus.COMPLETED, conclusion=CheckConclusion.NEUTRAL, details_url=""),
@@ -1067,8 +1067,8 @@ class TestSummarizeCiChecks:
         """ACTION_REQUIRED and TIMED_OUT are merge-blocking (CICheck.is_failed treats
         them as such), so this classifier must agree rather than fall through to
         'passed' via a conclusion-only comparison (#1175 CodeRabbit review: finding 1)."""
-        from sova.dashboard.services.agent_recovery import _summarize_ci_checks
         from sova.git.operations import CheckConclusion, CheckStatus, CICheck
+        from sova.runs.recovery import _summarize_ci_checks
 
         checks = [
             CICheck(
@@ -1081,8 +1081,8 @@ class TestSummarizeCiChecks:
         assert _summarize_ci_checks(checks) == "failed"
 
     def test_returns_failed_for_timed_out(self) -> None:
-        from sova.dashboard.services.agent_recovery import _summarize_ci_checks
         from sova.git.operations import CheckConclusion, CheckStatus, CICheck
+        from sova.runs.recovery import _summarize_ci_checks
 
         checks = [
             CICheck(
@@ -1097,8 +1097,8 @@ class TestSummarizeCiChecks:
         as a failure, and this classifier feeds PRFacts.ci_status, which can
         otherwise unlock Integrate for a run that never actually passed CI
         (#1175 CodeRabbit review round 4, finding 1)."""
-        from sova.dashboard.services.agent_recovery import _summarize_ci_checks
         from sova.git.operations import CheckConclusion, CheckStatus, CICheck
+        from sova.runs.recovery import _summarize_ci_checks
 
         checks = [
             CICheck(name="CI", status=CheckStatus.COMPLETED, conclusion=CheckConclusion.CANCELLED, details_url=""),
@@ -1108,8 +1108,8 @@ class TestSummarizeCiChecks:
     def test_returns_passed_for_cancelled_plus_success(self) -> None:
         """A CANCELLED run alongside a genuine SUCCESS still passes: the
         carve-out only applies when nothing passed at all."""
-        from sova.dashboard.services.agent_recovery import _summarize_ci_checks
         from sova.git.operations import CheckConclusion, CheckStatus, CICheck
+        from sova.runs.recovery import _summarize_ci_checks
 
         checks = [
             CICheck(name="flaky", status=CheckStatus.COMPLETED, conclusion=CheckConclusion.CANCELLED, details_url=""),
@@ -1122,7 +1122,7 @@ class TestLoadRepoConfig:
     def test_load_repo_config_no_project_dir(self) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import _load_repo_config
+        from sova.runs.recovery import _load_repo_config
 
         with patch("sova.config.context.get_project_dir", return_value=None):
             assert _load_repo_config() is None
@@ -1130,12 +1130,12 @@ class TestLoadRepoConfig:
     def test_load_repo_config_exception(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.agent_recovery import _load_repo_config
+        from sova.runs.recovery import _load_repo_config
 
         with (
             patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch(
-                "sova.dashboard.services.agent_recovery.load_config",
+                "sova.runs.recovery.load_config",
                 side_effect=RuntimeError("bad config"),
             ),
         ):
@@ -1144,14 +1144,14 @@ class TestLoadRepoConfig:
     def test_load_repo_config_no_github_repo(self, tmp_path: Path) -> None:
         from unittest.mock import MagicMock, patch
 
-        from sova.dashboard.services.agent_recovery import _load_repo_config
+        from sova.runs.recovery import _load_repo_config
 
         mock_cfg = MagicMock()
         mock_cfg.github_repo = ""
         with (
             patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch(
-                "sova.dashboard.services.agent_recovery.load_config",
+                "sova.runs.recovery.load_config",
                 return_value=mock_cfg,
             ),
         ):
@@ -1163,12 +1163,12 @@ class TestGetPrStatusForIssue:
         """get_pr_status_for_issue returns error dict when get_pr_status raises."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_recovery import get_pr_status_for_issue
+        from sova.runs.recovery import get_pr_status_for_issue
 
         mock_pr = MagicMock(number=10)
         with (
             patch(
-                "sova.dashboard.services.agent_recovery._load_repo_config",
+                "sova.runs.recovery._load_repo_config",
                 return_value=("owner/repo", "user"),
             ),
             patch(
@@ -1191,7 +1191,7 @@ class TestGetPrStatusForIssue:
         """get_pr_status_for_issue handles CI check failures gracefully."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_recovery import get_pr_status_for_issue
+        from sova.runs.recovery import get_pr_status_for_issue
 
         mock_pr = MagicMock(number=10)
         mock_status = MagicMock(
@@ -1206,7 +1206,7 @@ class TestGetPrStatusForIssue:
         )
         with (
             patch(
-                "sova.dashboard.services.agent_recovery._load_repo_config",
+                "sova.runs.recovery._load_repo_config",
                 return_value=("owner/repo", "user"),
             ),
             patch(
@@ -1245,7 +1245,7 @@ class TestGetPrStatusForIssue:
         must report "pending" instead."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_recovery import get_pr_status_for_issue
+        from sova.runs.recovery import get_pr_status_for_issue
 
         mock_pr = MagicMock(number=10)
         mock_status = MagicMock(
@@ -1260,7 +1260,7 @@ class TestGetPrStatusForIssue:
         )
         with (
             patch(
-                "sova.dashboard.services.agent_recovery._load_repo_config",
+                "sova.runs.recovery._load_repo_config",
                 return_value=("owner/repo", "user"),
             ),
             patch(
@@ -1303,7 +1303,7 @@ class TestGetPrStatusForIssue:
         run for the head SHA is genuine "no CI", so "none" still stands."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.dashboard.services.agent_recovery import get_pr_status_for_issue
+        from sova.runs.recovery import get_pr_status_for_issue
 
         mock_pr = MagicMock(number=10)
         mock_status = MagicMock(
@@ -1318,7 +1318,7 @@ class TestGetPrStatusForIssue:
         )
         with (
             patch(
-                "sova.dashboard.services.agent_recovery._load_repo_config",
+                "sova.runs.recovery._load_repo_config",
                 return_value=("owner/repo", "user"),
             ),
             patch(
@@ -1359,7 +1359,7 @@ class TestGetPrStatusForIssue:
 class TestTTLCache:
     @pytest.fixture(autouse=True)
     def _clear_caches(self):
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         agent_recovery._issue_pr_cache.clear()
         agent_recovery._synthesis_cache.clear()
@@ -1368,7 +1368,7 @@ class TestTTLCache:
         agent_recovery._synthesis_cache.clear()
 
     def test_issue_cache_miss(self) -> None:
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         resolved, pr, result = agent_recovery._check_issue_cache("99")
         assert not resolved
@@ -1376,7 +1376,7 @@ class TestTTLCache:
         assert result is None
 
     def test_issue_cache_sentinel_no_pr(self) -> None:
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         agent_recovery._issue_pr_cache["99"] = agent_recovery._SENTINEL_NO_PR
         resolved, pr, result = agent_recovery._check_issue_cache("99")
@@ -1385,7 +1385,7 @@ class TestTTLCache:
         assert result is None
 
     def test_issue_cache_pr_known_synthesis_cached(self) -> None:
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         agent_recovery._issue_pr_cache["99"] = 42
         agent_recovery._synthesis_cache[("99", 42)] = [{"id": "test"}]
@@ -1395,7 +1395,7 @@ class TestTTLCache:
         assert result == [{"id": "test"}]
 
     def test_issue_cache_pr_known_synthesis_not_cached(self) -> None:
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         agent_recovery._issue_pr_cache["99"] = 42
         resolved, pr, result = agent_recovery._check_issue_cache("99")
@@ -1405,7 +1405,7 @@ class TestTTLCache:
 
     def test_issue_cache_pr_none_value(self) -> None:
         """When cached_pr is None (not sentinel), return miss."""
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         agent_recovery._issue_pr_cache["99"] = None
         resolved, pr, result = agent_recovery._check_issue_cache("99")
@@ -1417,7 +1417,7 @@ class TestTTLCache:
 class TestDeduplicateReviews:
     def test_fallback_string_comparison(self) -> None:
         """When timestamp parsing fails, fall back to string comparison."""
-        from sova.dashboard.services.agent_recovery import _deduplicate_reviews
+        from sova.runs.recovery import _deduplicate_reviews
 
         r1 = type("R", (), {"reviewer": "alice", "state": "APPROVED", "submitted_at": "bad-ts-1", "is_bot": False})()
         attrs = {"reviewer": "alice", "state": "CHANGES_REQUESTED", "submitted_at": "bad-ts-2", "is_bot": False}
@@ -1430,7 +1430,7 @@ class TestDeduplicateReviews:
 
 class TestInvalidateSynthesisCache:
     def test_clears_both_caches(self) -> None:
-        from sova.dashboard.services.agent_recovery import (
+        from sova.runs.recovery import (
             _issue_pr_cache,
             _synthesis_cache,
             invalidate_synthesis_cache,
@@ -1448,7 +1448,7 @@ class TestInvalidateSynthesisCache:
 class TestFetchAndInterpretReviews:
     @pytest.fixture(autouse=True)
     def _setup(self, monkeypatch, tmp_path):
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         agent_recovery._synthesis_cache.clear()
         agent_recovery._issue_pr_cache.clear()
@@ -1463,10 +1463,10 @@ class TestFetchAndInterpretReviews:
                 "task_source": type("TS", (), {"type": "github", "github_project_number": 0})(),
             },
         )()
-        monkeypatch.setattr("sova.dashboard.services.agent_recovery.load_config", lambda _: mock_cfg)
+        monkeypatch.setattr("sova.runs.recovery.load_config", lambda _: mock_cfg)
 
     async def test_caches_none_on_adapter_exception(self, monkeypatch) -> None:
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         monkeypatch.setattr("sova.adapters.create_adapter", lambda _: (_ for _ in ()).throw(RuntimeError("boom")))
 
@@ -1477,7 +1477,7 @@ class TestFetchAndInterpretReviews:
     async def test_caches_none_on_empty_reviews(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         mock_adapter = AsyncMock()
         mock_adapter.get_pr_reviews.return_value = []
@@ -1491,7 +1491,7 @@ class TestFetchAndInterpretReviews:
 class TestSynthesizePrActionsCachePaths:
     @pytest.fixture(autouse=True)
     def _setup(self, monkeypatch, tmp_path):
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         agent_recovery._synthesis_cache.clear()
         agent_recovery._issue_pr_cache.clear()
@@ -1506,10 +1506,10 @@ class TestSynthesizePrActionsCachePaths:
                 "task_source": type("TS", (), {"type": "github", "github_project_number": 0})(),
             },
         )()
-        monkeypatch.setattr("sova.dashboard.services.agent_recovery.load_config", lambda _: mock_cfg)
+        monkeypatch.setattr("sova.runs.recovery.load_config", lambda _: mock_cfg)
 
     async def test_returns_none_when_no_repo_config(self, monkeypatch) -> None:
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         monkeypatch.setattr("sova.config.context.get_project_dir", lambda: None)
 
@@ -1519,7 +1519,7 @@ class TestSynthesizePrActionsCachePaths:
     async def test_uses_cached_pr_number(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         agent_recovery._issue_pr_cache["42"] = 99
 
@@ -1535,7 +1535,7 @@ class TestSynthesizePrActionsCachePaths:
         mock_find.assert_not_awaited()
 
     async def test_returns_cached_synthesis_result(self, monkeypatch) -> None:
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         agent_recovery._issue_pr_cache["42"] = 99
         agent_recovery._synthesis_cache[("42", 99)] = [{"id": "cached_action"}]
@@ -1546,15 +1546,15 @@ class TestSynthesizePrActionsCachePaths:
     async def test_skips_synthesis_when_active_run(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import agent_recovery
         from sova.git.pr import PRInfo
+        from sova.runs import recovery as agent_recovery
 
         monkeypatch.setattr(
             "sova.git.operations.find_pr_for_issue",
             AsyncMock(return_value=PRInfo(number=99, url="https://github.com/user/repo/pull/99")),
         )
         monkeypatch.setattr(
-            "sova.dashboard.services.agent_recovery._has_active_run",
+            "sova.runs.recovery._has_active_run",
             AsyncMock(return_value=True),
         )
 
@@ -1565,15 +1565,15 @@ class TestSynthesizePrActionsCachePaths:
         from unittest.mock import AsyncMock
 
         from sova.adapters.base import PRReview
-        from sova.dashboard.services import agent_recovery
         from sova.git.pr import PRInfo
+        from sova.runs import recovery as agent_recovery
 
         monkeypatch.setattr(
             "sova.git.operations.find_pr_for_issue",
             AsyncMock(return_value=PRInfo(number=99, url="https://github.com/user/repo/pull/99")),
         )
         monkeypatch.setattr(
-            "sova.dashboard.services.agent_recovery._has_active_run",
+            "sova.runs.recovery._has_active_run",
             AsyncMock(side_effect=RuntimeError("db error")),
         )
 
@@ -1590,8 +1590,8 @@ class TestSynthesizePrActionsCachePaths:
     async def test_synthesis_cache_hit_after_pr_lookup(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import agent_recovery
         from sova.git.pr import PRInfo
+        from sova.runs import recovery as agent_recovery
 
         monkeypatch.setattr(
             "sova.git.operations.find_pr_for_issue",
@@ -1606,8 +1606,8 @@ class TestSynthesizePrActionsCachePaths:
     async def test_strips_hash_from_issue_number(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import agent_recovery
         from sova.git.pr import PRInfo
+        from sova.runs import recovery as agent_recovery
 
         mock_find = AsyncMock(return_value=PRInfo(number=99, url="https://github.com/user/repo/pull/99"))
         monkeypatch.setattr("sova.git.operations.find_pr_for_issue", mock_find)
@@ -1644,12 +1644,12 @@ class TestGetSynthesizedHandoff:
         async def get_session():
             return fake_session()
 
-        monkeypatch.setattr("sova.dashboard.services.agent_recovery.get_session", get_session)
+        monkeypatch.setattr("sova.runs.recovery.get_session", get_session)
 
     async def test_returns_handoff_for_recent_done_run(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         agent_recovery._synthesis_cache.clear()
         agent_recovery._issue_pr_cache.clear()
@@ -1669,7 +1669,7 @@ class TestGetSynthesizedHandoff:
 
         mock_actions = [{"id": "integrate", "label": "Integrate PR"}]
         monkeypatch.setattr(
-            "sova.dashboard.services.agent_recovery.synthesize_pr_actions",
+            "sova.runs.recovery.synthesize_pr_actions",
             AsyncMock(return_value=mock_actions),
         )
 
@@ -1680,7 +1680,7 @@ class TestGetSynthesizedHandoff:
         assert result["pr_number"] == 99
 
     async def test_returns_none_when_no_runs(self, monkeypatch) -> None:
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         self._mock_session_with_runs([], monkeypatch)
 
@@ -1688,18 +1688,16 @@ class TestGetSynthesizedHandoff:
         assert result is None
 
     async def test_returns_none_on_exception(self, monkeypatch) -> None:
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
-        monkeypatch.setattr(
-            "sova.dashboard.services.agent_recovery.get_session", lambda: (_ for _ in ()).throw(RuntimeError("db down"))
-        )
+        monkeypatch.setattr("sova.runs.recovery.get_session", lambda: (_ for _ in ()).throw(RuntimeError("db down")))
 
         result = await agent_recovery.get_synthesized_handoff()
         assert result is None
 
     async def test_skips_runs_without_issue_number(self, monkeypatch) -> None:
 
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         mock_run = type(
             "Run",
@@ -1729,26 +1727,24 @@ class TestGetRecoveryConfig:
     def test_reads_repo_and_user(
         self, monkeypatch, repo: str | None, user: str | None, expected: tuple[str, str]
     ) -> None:
-        from sova.dashboard.services.agent_recovery import _get_recovery_config
+        from sova.runs.recovery import _get_recovery_config
 
         mock_cfg = type("Cfg", (), {"github_repo": repo, "github_user": user})()
-        monkeypatch.setattr("sova.dashboard.services.agent_recovery.load_config", lambda _: mock_cfg)
+        monkeypatch.setattr("sova.runs.recovery.load_config", lambda _: mock_cfg)
 
         assert _get_recovery_config(None) == expected
 
     def test_load_config_exception_returns_empty_tuple(self, monkeypatch) -> None:
-        from sova.dashboard.services.agent_recovery import _get_recovery_config
+        from sova.runs.recovery import _get_recovery_config
 
-        monkeypatch.setattr(
-            "sova.dashboard.services.agent_recovery.load_config", lambda _: (_ for _ in ()).throw(RuntimeError("boom"))
-        )
+        monkeypatch.setattr("sova.runs.recovery.load_config", lambda _: (_ for _ in ()).throw(RuntimeError("boom")))
 
         assert _get_recovery_config(None) == ("", "")
 
 
 class TestGetPrBranchForRecovery:
     async def test_no_repo_returns_empty_string(self) -> None:
-        from sova.dashboard.services.agent_recovery import _get_pr_branch_for_recovery
+        from sova.runs.recovery import _get_pr_branch_for_recovery
 
         result = await _get_pr_branch_for_recovery(1, "", None)
         assert result == ""
@@ -1763,7 +1759,7 @@ class TestGetPrBranchForRecovery:
     async def test_gh_command_result(self, monkeypatch, success: bool, stdout: str, expected: str) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         monkeypatch.setattr(agent_recovery, "_get_recovery_config", lambda _: ("user/repo", "alice"))
         monkeypatch.setattr("sova.utils.gh.resolve_gh_env", AsyncMock(return_value={}))
@@ -1778,7 +1774,7 @@ class TestGetPrBranchForRecovery:
     async def test_returns_empty_string_on_exception(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services import agent_recovery
+        from sova.runs import recovery as agent_recovery
 
         monkeypatch.setattr(agent_recovery, "_get_recovery_config", lambda _: ("user/repo", "alice"))
         monkeypatch.setattr("sova.utils.gh.resolve_gh_env", AsyncMock(side_effect=RuntimeError("network error")))
@@ -1789,8 +1785,8 @@ class TestGetPrBranchForRecovery:
 
 class TestGetManagedRunIds:
     def test_returns_run_ids_from_all_projects(self, monkeypatch) -> None:
-        from sova.dashboard.services import agent_pool
-        from sova.dashboard.services.agent_recovery import _get_managed_run_ids
+        from sova.runs import pool as agent_pool
+        from sova.runs.recovery import _get_managed_run_ids
 
         pa1 = agent_pool.ProjectAgents()
         pa1.agents[1] = object()
@@ -1805,8 +1801,8 @@ class TestGetManagedRunIds:
         assert ids == {1, 2, 3}
 
     def test_returns_empty_and_not_loaded_on_exception(self, monkeypatch) -> None:
-        from sova.dashboard.services import agent_pool
-        from sova.dashboard.services.agent_recovery import _get_managed_run_ids
+        from sova.runs import pool as agent_pool
+        from sova.runs.recovery import _get_managed_run_ids
 
         class BadDict(dict):
             def values(self):
@@ -1821,7 +1817,7 @@ class TestGetManagedRunIds:
 
 class TestGetInterruptedRunsAndTotal:
     async def test_returns_interrupted_runs(self) -> None:
-        from sova.dashboard.services.agent_recovery import get_interrupted_runs_and_total
+        from sova.dashboard.services.run_service import get_interrupted_runs_and_total
 
         session = await get_session()
         async with session.begin():
@@ -1834,7 +1830,7 @@ class TestGetInterruptedRunsAndTotal:
         assert total == 1
 
     async def test_respects_limit_but_total_counts_all(self) -> None:
-        from sova.dashboard.services.agent_recovery import get_interrupted_runs_and_total
+        from sova.dashboard.services.run_service import get_interrupted_runs_and_total
 
         session = await get_session()
         async with session.begin():
@@ -1847,7 +1843,7 @@ class TestGetInterruptedRunsAndTotal:
 
     async def test_excludes_runs_outside_recency_window(self) -> None:
         """A run interrupted long ago must not keep the banner permanently stuck."""
-        from sova.dashboard.services.agent_recovery import get_interrupted_runs_and_total
+        from sova.dashboard.services.run_service import get_interrupted_runs_and_total
 
         stale = datetime.now(timezone.utc) - timedelta(days=30)
         session = await get_session()
@@ -1863,7 +1859,7 @@ class TestGetInterruptedRunsAndTotal:
     async def test_includes_run_ended_recently_even_if_started_long_ago(self) -> None:
         """Recovery can mark a long-running run interrupted; the window keys on when
         it ended (recovery time), not when it started, or the banner never shows it."""
-        from sova.dashboard.services.agent_recovery import get_interrupted_runs_and_total
+        from sova.dashboard.services.run_service import get_interrupted_runs_and_total
 
         old_start = datetime.now(timezone.utc) - timedelta(hours=30)
         recent_end = datetime.now(timezone.utc)
@@ -1886,7 +1882,7 @@ class TestGetInterruptedRunsAndTotal:
 
     async def test_returns_empty_on_exception(self, monkeypatch) -> None:
         from sova.dashboard.services import run_service
-        from sova.dashboard.services.agent_recovery import get_interrupted_runs_and_total
+        from sova.dashboard.services.run_service import get_interrupted_runs_and_total
 
         async def _boom(*a, **kw):
             raise RuntimeError("boom")
@@ -1902,7 +1898,7 @@ class TestGetInterruptedRunsAndTotal:
         first: the window and total both key on coalesce(ended_at, started_at), so
         the list order must use the same column or the newest interruption can be
         the row `limit` cuts off."""
-        from sova.dashboard.services.agent_recovery import get_interrupted_runs_and_total
+        from sova.dashboard.services.run_service import get_interrupted_runs_and_total
 
         now = datetime.now(timezone.utc)
         session = await get_session()
@@ -1938,7 +1934,7 @@ class TestDismissInterruptedRuns:
     async def test_preserve_diagnostic_keeps_original_error_message(self) -> None:
         """A relaunch-triggered dismiss must not overwrite the interruption cause
         get_failure_taxonomy() classifies on."""
-        from sova.dashboard.services.agent_recovery import dismiss_interrupted_runs
+        from sova.runs.recovery import dismiss_interrupted_runs
 
         session = await get_session()
         async with session.begin():
@@ -1962,7 +1958,7 @@ class TestDismissInterruptedRuns:
             assert refreshed.error_message == "Stale run recovered on startup (was 'developing')"
 
     async def test_default_overwrites_error_message(self) -> None:
-        from sova.dashboard.services.agent_recovery import dismiss_interrupted_runs
+        from sova.runs.recovery import dismiss_interrupted_runs
 
         session = await get_session()
         async with session.begin():
@@ -1982,8 +1978,8 @@ class TestDismissInterruptedRuns:
     async def test_returns_negative_one_on_exception(self, monkeypatch) -> None:
         """0 is a legitimate 'nothing matched' result, so a swallowed DB error must
         use a sentinel outside that range rather than looking like a no-op success."""
-        from sova.dashboard.services import agent_recovery
-        from sova.dashboard.services.agent_recovery import dismiss_interrupted_runs
+        from sova.runs import recovery as agent_recovery
+        from sova.runs.recovery import dismiss_interrupted_runs
 
         async def _boom():
             raise RuntimeError("boom")
@@ -1997,7 +1993,7 @@ class TestDismissInterruptedRuns:
 class TestInterpretReviews:
     def test_ignores_dismissed_and_bot_reviews(self) -> None:
         from sova.adapters.base import PRReview
-        from sova.dashboard.services.agent_recovery import _interpret_reviews
+        from sova.runs.recovery import _interpret_reviews
 
         reviews = {
             "alice": PRReview(reviewer="alice", state="DISMISSED", body="", submitted_at="t", is_bot=False),
@@ -2013,7 +2009,7 @@ class TestInterpretReviews:
 
     def test_counts_changes_requested_and_approvals(self) -> None:
         from sova.adapters.base import PRReview
-        from sova.dashboard.services.agent_recovery import _interpret_reviews
+        from sova.runs.recovery import _interpret_reviews
 
         reviews = {
             "alice": PRReview(reviewer="alice", state="CHANGES_REQUESTED", body="", submitted_at="t", is_bot=False),
@@ -2029,7 +2025,7 @@ class TestInterpretReviews:
 
 class TestBuildReviewActions:
     def test_build_address_review_action_shape(self) -> None:
-        from sova.dashboard.services.agent_recovery import _build_address_review_action
+        from sova.runs.recovery import _build_address_review_action
 
         actions = _build_address_review_action("42", 99)
         assert len(actions) == 1
@@ -2040,7 +2036,7 @@ class TestBuildReviewActions:
         assert action["args"] == {"issue": "42", "pr": 99, "role": "developer"}
 
     def test_build_integrate_actions_shape(self) -> None:
-        from sova.dashboard.services.agent_recovery import _build_integrate_actions
+        from sova.runs.recovery import _build_integrate_actions
 
         actions = _build_integrate_actions("42", 99)
         assert len(actions) == 1
@@ -2053,7 +2049,7 @@ class TestBuildReviewActions:
 
 class TestRollbackIssueState:
     async def test_missing_run_returns_without_error(self) -> None:
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         with capture_logs() as logs:
             await rollback_issue_state(999999)
@@ -2063,7 +2059,7 @@ class TestRollbackIssueState:
     async def test_missing_issue_number_skips_rollback(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         session = await get_session()
         async with session.begin():
@@ -2081,7 +2077,7 @@ class TestRollbackIssueState:
     async def test_skips_when_concurrent_run_exists(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         session = await get_session()
         async with session.begin():
@@ -2101,7 +2097,7 @@ class TestRollbackIssueState:
         from unittest.mock import AsyncMock
 
         from sova.adapters.base import Task
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         session = await get_session()
         async with session.begin():
@@ -2114,7 +2110,7 @@ class TestRollbackIssueState:
         mock_adapter.get_task.return_value = Task(
             id="71", title="t", labels=["agent:triaged", "type:bug", "agent:in-progress"]
         )
-        monkeypatch.setattr("sova.dashboard.services.agent_recovery.load_config", lambda _: object())
+        monkeypatch.setattr("sova.runs.recovery.load_config", lambda _: object())
         monkeypatch.setattr("sova.adapters.create_adapter", lambda _: mock_adapter)
 
         await rollback_issue_state(run_id)
@@ -2128,7 +2124,7 @@ class TestRollbackIssueState:
         from unittest.mock import AsyncMock
 
         from sova.adapters.base import TaskState
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         session = await get_session()
         async with session.begin():
@@ -2138,7 +2134,7 @@ class TestRollbackIssueState:
             run_id = run.id
 
         mock_adapter = AsyncMock()
-        monkeypatch.setattr("sova.dashboard.services.agent_recovery.load_config", lambda _: object())
+        monkeypatch.setattr("sova.runs.recovery.load_config", lambda _: object())
         monkeypatch.setattr("sova.adapters.create_adapter", lambda _: mock_adapter)
 
         await rollback_issue_state(run_id)
@@ -2149,7 +2145,7 @@ class TestRollbackIssueState:
         from unittest.mock import AsyncMock, MagicMock
 
         from sova.adapters.base import TaskState
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         session = await get_session()
         async with session.begin():
@@ -2162,7 +2158,7 @@ class TestRollbackIssueState:
 
         mock_adapter = AsyncMock()
         mock_adapter.get_task.return_value = MagicMock(state=TaskState.IN_PROGRESS)
-        monkeypatch.setattr("sova.dashboard.services.agent_recovery.load_config", lambda _: object())
+        monkeypatch.setattr("sova.runs.recovery.load_config", lambda _: object())
         monkeypatch.setattr("sova.adapters.create_adapter", lambda _: mock_adapter)
 
         await rollback_issue_state(run_id)
@@ -2173,7 +2169,7 @@ class TestRollbackIssueState:
         from unittest.mock import AsyncMock
 
         from sova.adapters.base import TaskState
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         session = await get_session()
         async with session.begin():
@@ -2183,7 +2179,7 @@ class TestRollbackIssueState:
             run_id = run.id
 
         mock_adapter = AsyncMock()
-        monkeypatch.setattr("sova.dashboard.services.agent_recovery.load_config", lambda _: object())
+        monkeypatch.setattr("sova.runs.recovery.load_config", lambda _: object())
         monkeypatch.setattr("sova.adapters.create_adapter", lambda _: mock_adapter)
 
         await rollback_issue_state(run_id)
@@ -2193,7 +2189,7 @@ class TestRollbackIssueState:
     async def test_unknown_role_does_not_transition(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         session = await get_session()
         async with session.begin():
@@ -2203,7 +2199,7 @@ class TestRollbackIssueState:
             run_id = run.id
 
         mock_adapter = AsyncMock()
-        monkeypatch.setattr("sova.dashboard.services.agent_recovery.load_config", lambda _: object())
+        monkeypatch.setattr("sova.runs.recovery.load_config", lambda _: object())
         monkeypatch.setattr("sova.adapters.create_adapter", lambda _: mock_adapter)
 
         await rollback_issue_state(run_id)
@@ -2211,7 +2207,7 @@ class TestRollbackIssueState:
         mock_adapter.transition_state.assert_not_called()
 
     async def test_adapter_exception_is_swallowed(self, monkeypatch) -> None:
-        from sova.dashboard.services.agent_recovery import rollback_issue_state
+        from sova.runs.recovery import rollback_issue_state
 
         session = await get_session()
         async with session.begin():
@@ -2220,9 +2216,7 @@ class TestRollbackIssueState:
             await session.flush()
             run_id = run.id
 
-        monkeypatch.setattr(
-            "sova.dashboard.services.agent_recovery.load_config", lambda _: (_ for _ in ()).throw(RuntimeError("boom"))
-        )
+        monkeypatch.setattr("sova.runs.recovery.load_config", lambda _: (_ for _ in ()).throw(RuntimeError("boom")))
 
         with capture_logs() as logs:
             await rollback_issue_state(run_id)

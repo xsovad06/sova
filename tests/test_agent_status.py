@@ -1,4 +1,4 @@
-"""Tests for sova.dashboard.services.agent_status: agent status aggregator."""
+"""Tests for sova.runs.status: agent status aggregator."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ NOW = datetime.now(timezone.utc)
 
 async def _status_for(run_id: int, **kwargs: object) -> object | None:
     """The get_all_agent_statuses() entry for *run_id*, or None if the run is not listed."""
-    from sova.dashboard.services.agent_status import get_all_agent_statuses
+    from sova.runs.status import get_all_agent_statuses
 
     return next((s for s in await get_all_agent_statuses(**kwargs) if s.run_id == run_id), None)
 
@@ -379,7 +379,7 @@ async def test_a_failed_averages_query_costs_the_estimate_not_the_run(session: A
     await session.commit()
 
     failing = AsyncMock(side_effect=OperationalError("select", {}, Exception("db is locked")))
-    with patch("sova.dashboard.services.agent_status._fetch_step_averages", failing):
+    with patch("sova.runs.status._fetch_step_averages", failing):
         status = await _status_for(run.id)
 
     assert status is not None
@@ -528,7 +528,7 @@ async def test_unknown_step(session: AsyncSession):
 async def test_terminal_runs_are_excluded(session: AsyncSession, status: str):
     """A terminal run is never listed, however long ago its in-progress step started,
     so it can never be reported as stuck."""
-    from sova.dashboard.services.agent_db import _TERMINAL_STATUSES
+    from sova.runs.db import _TERMINAL_STATUSES
 
     assert status in _TERMINAL_STATUSES
     run = TaskRun(
@@ -557,7 +557,7 @@ async def test_terminal_runs_are_excluded(session: AsyncSession, status: str):
 @pytest.mark.asyncio
 async def test_bulk_fetch(session: AsyncSession):
     """get_all_agent_statuses returns statuses for non-terminal runs only."""
-    from sova.dashboard.services.agent_status import get_all_agent_statuses
+    from sova.runs.status import get_all_agent_statuses
 
     # Non-terminal runs
     r1 = TaskRun(
@@ -604,7 +604,7 @@ async def test_bulk_fetch(session: AsyncSession):
 @pytest.mark.asyncio
 async def test_bulk_fetch_empty(session: AsyncSession):
     """get_all_agent_statuses returns empty list when no active runs."""
-    from sova.dashboard.services.agent_status import get_all_agent_statuses
+    from sova.runs.status import get_all_agent_statuses
 
     # Only terminal runs
     r1 = TaskRun(
@@ -725,7 +725,7 @@ async def test_newest_output_query_is_index_backed(session: AsyncSession):
     """The per-push lookup probes ix_output_lines_run_lineno instead of scanning a run's stored lines."""
     from sqlalchemy import text
 
-    from sova.dashboard.services.agent_status import _newest_output_time_stmt
+    from sova.runs.status import _newest_output_time_stmt
 
     compiled = _newest_output_time_stmt([1, 2]).compile(
         dialect=session.get_bind().dialect, compile_kwargs={"literal_binds": True}
@@ -746,7 +746,7 @@ async def test_newest_output_query_is_index_backed(session: AsyncSession):
 @pytest.mark.asyncio
 async def test_rest_parity_fields_from_task_run(session: AsyncSession, monkeypatch):
     """issue/pid/elapsed_seconds/cost_usd/pr_number come straight from TaskRun."""
-    monkeypatch.setattr("sova.dashboard.services.agent_pool.list_all_pools", lambda: {})
+    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
 
     run = TaskRun(
         issue_number="70",
@@ -772,7 +772,7 @@ async def test_rest_parity_fields_from_task_run(session: AsyncSession, monkeypat
 @pytest.mark.asyncio
 async def test_rest_parity_defaults_with_no_live_process(session: AsyncSession, monkeypatch):
     """No matching pool entry and no alive pid: resource fields absent, source defaults to dashboard."""
-    monkeypatch.setattr("sova.dashboard.services.agent_pool.list_all_pools", lambda: {})
+    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
 
     run = TaskRun(
         issue_number="71",
@@ -813,9 +813,9 @@ async def test_null_cost_db_row_serializes_at_full_precision(session: AsyncSessi
     disagreeing with the "0.000000" every other source produces; format_cost_usd() must be
     used at every cost site instead.
     """
-    from sova.dashboard.services.agent_status import get_all_agent_statuses
+    from sova.runs.status import get_all_agent_statuses
 
-    monkeypatch.setattr("sova.dashboard.services.agent_pool.list_all_pools", lambda: {})
+    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
 
     run = TaskRun(
         issue_number="73",
@@ -859,7 +859,7 @@ async def test_rest_parity_dashboard_pool_resource_sample(session: AsyncSession,
             )
         },
     )
-    monkeypatch.setattr("sova.dashboard.services.agent_pool.list_all_pools", lambda: {"p": fake_pool})
+    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {"p": fake_pool})
 
     status = await _status_for(run.id, project_dir=project_dir)
     assert status is not None
@@ -872,7 +872,7 @@ async def test_rest_parity_dashboard_pool_resource_sample(session: AsyncSession,
 @pytest.mark.asyncio
 async def test_rest_parity_external_source_for_alive_untracked_pid(session: AsyncSession, monkeypatch):
     """A run with a live PID the dashboard pool doesn't know about is CLI/externally-spawned."""
-    monkeypatch.setattr("sova.dashboard.services.agent_pool.list_all_pools", lambda: {})
+    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
     monkeypatch.setattr("sova.utils.process.is_process_alive", lambda pid: True)
 
     run = TaskRun(
@@ -896,9 +896,9 @@ async def test_rest_parity_external_source_for_alive_untracked_pid(session: Asyn
 @pytest.mark.asyncio
 async def test_bulk_fetch_groups_steps_by_run(session: AsyncSession, monkeypatch):
     """get_all_agent_statuses groups StepExecutions by run_id before computing status."""
-    from sova.dashboard.services.agent_status import get_all_agent_statuses
+    from sova.runs.status import get_all_agent_statuses
 
-    monkeypatch.setattr("sova.dashboard.services.agent_pool.list_all_pools", lambda: {})
+    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
 
     r1 = TaskRun(
         issue_number="80",
@@ -946,9 +946,9 @@ async def test_bulk_fetch_groups_steps_by_run(session: AsyncSession, monkeypatch
 @pytest.mark.asyncio
 async def test_get_all_agent_statuses_skips_run_that_raises(session: AsyncSession, monkeypatch):
     """One run's status computation raising does not abort the whole listing."""
-    from sova.dashboard.services.agent_status import get_all_agent_statuses
+    from sova.runs.status import get_all_agent_statuses
 
-    monkeypatch.setattr("sova.dashboard.services.agent_pool.list_all_pools", lambda: {})
+    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
 
     good = TaskRun(
         issue_number="91",
@@ -967,9 +967,9 @@ async def test_get_all_agent_statuses_skips_run_that_raises(session: AsyncSessio
     session.add_all([good, bad])
     await session.commit()
 
-    from sova.dashboard.services import agent_lifecycle as agent_lifecycle_module
+    from sova.runs import progress as agent_progress
 
-    real_get_step_progress = agent_lifecycle_module.get_step_progress
+    real_get_step_progress = agent_progress.get_step_progress
     call_count = {"n": 0}
 
     async def side_effect(current_step, *, role, pr_number, project_dir=None):
@@ -978,7 +978,7 @@ async def test_get_all_agent_statuses_skips_run_that_raises(session: AsyncSessio
             raise ValueError("boom")
         return await real_get_step_progress(current_step, role=role, pr_number=pr_number, project_dir=project_dir)
 
-    monkeypatch.setattr(agent_lifecycle_module, "get_step_progress", side_effect)
+    monkeypatch.setattr(agent_progress, "get_step_progress", side_effect)
 
     statuses = await get_all_agent_statuses()
     # Exactly one run failed and was skipped; the other succeeded.
@@ -995,11 +995,11 @@ async def test_get_unified_agents_is_strict_subset_of_agent_status(session: Asyn
     """
     from dataclasses import asdict
 
-    from sova.dashboard.services.agent_lifecycle import get_unified_agents
+    from sova.runs.lifecycle import get_unified_agents
 
-    monkeypatch.setattr("sova.dashboard.services.agent_pool.list_all_pools", lambda: {})
+    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
     monkeypatch.setattr("sova.utils.process.is_process_alive", lambda pid: True)
-    monkeypatch.setattr("sova.dashboard.services.agent_recovery._is_process_alive", lambda pid: True)
+    monkeypatch.setattr("sova.runs.recovery._is_process_alive", lambda pid: True)
 
     run = TaskRun(
         issue_number="110",
@@ -1053,8 +1053,8 @@ async def test_get_unified_agents_dashboard_pool_branch_is_strict_subset_of_agen
     from collections import deque
     from dataclasses import asdict
 
-    from sova.dashboard.services.agent_lifecycle import get_unified_agents
-    from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+    from sova.runs.lifecycle import get_unified_agents
+    from sova.runs.pool import AgentState, ProjectAgents
 
     project_dir = tmp_path / "sova-test-project-1051-pool"
     fake_pid = 54322
@@ -1092,8 +1092,8 @@ async def test_get_unified_agents_dashboard_pool_branch_is_strict_subset_of_agen
     pa = ProjectAgents(project_dir=project_dir, max_concurrent=2)
     pa.agents[run.id] = agent_state
 
-    monkeypatch.setattr("sova.dashboard.services.agent_lifecycle._get_project_agents", lambda slug=None: pa)
-    monkeypatch.setattr("sova.dashboard.services.agent_pool.list_all_pools", lambda: {"fake": pa})
+    monkeypatch.setattr("sova.runs.lifecycle._get_project_agents", lambda slug=None: pa)
+    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {"fake": pa})
 
     unified = await get_unified_agents()
     matches = [a for a in unified["agents"] if a["run_id"] == run.id]
@@ -1123,7 +1123,7 @@ async def test_normalizes_null_current_step(session: AsyncSession, monkeypatch):
     REST paths agree on what a null step means instead of one sending ``None`` and the other
     ``"agent"``.
     """
-    monkeypatch.setattr("sova.dashboard.services.agent_pool.list_all_pools", lambda: {})
+    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
 
     run = TaskRun(
         issue_number="76",
@@ -1170,7 +1170,7 @@ async def test_resolve_live_pool_agents_skips_mismatched_project_dir(
             )
         },
     )
-    monkeypatch.setattr("sova.dashboard.services.agent_pool.list_all_pools", lambda: {"other": other_pool})
+    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {"other": other_pool})
 
     status = await _status_for(run.id, project_dir=tmp_path / "sova-test-target-project-1051")
     assert status is not None
@@ -1181,7 +1181,7 @@ async def test_resolve_live_pool_agents_skips_mismatched_project_dir(
 
 def test_compute_live_fields_null_resource_collector():
     """A pool entry with no resource collector yet still reports dashboard-sourced output_lines."""
-    from sova.dashboard.services.agent_status import _compute_live_fields
+    from sova.runs.status import _compute_live_fields
 
     run = SimpleNamespace(id=1, pid=None)
     state = SimpleNamespace(resource_collector=None, output_lines=["a", "b"])
@@ -1193,7 +1193,7 @@ def test_compute_live_fields_empty_samples():
     """A pool entry whose collector has not taken a sample yet (the normal state for the first
     seconds of every dashboard-spawned run) reports no resource fields rather than raising.
     """
-    from sova.dashboard.services.agent_status import _compute_live_fields
+    from sova.runs.status import _compute_live_fields
 
     run = SimpleNamespace(id=2, pid=None)
     state = SimpleNamespace(resource_collector=SimpleNamespace(samples=[]), output_lines=[])
@@ -1206,7 +1206,7 @@ def test_compute_live_fields_empty_samples():
 
 def test_as_utc_preserves_aware_datetime():
     """A datetime that already carries tzinfo is returned unchanged."""
-    from sova.dashboard.services.agent_status import _as_utc
+    from sova.runs.status import _as_utc
 
     aware = NOW.astimezone(timezone.utc)
     assert _as_utc(aware) is aware
@@ -1214,7 +1214,7 @@ def test_as_utc_preserves_aware_datetime():
 
 def test_compute_elapsed_seconds_no_started_at():
     """A TaskRun with no recorded start time has 0 elapsed seconds."""
-    from sova.dashboard.services.agent_status import _compute_elapsed_seconds
+    from sova.runs.status import _compute_elapsed_seconds
 
     run = TaskRun(issue_number="100", role="developer", status="running", started_at=None)
     assert _compute_elapsed_seconds(run, NOW) == 0
@@ -1222,14 +1222,14 @@ def test_compute_elapsed_seconds_no_started_at():
 
 def test_compute_progress_pct_zero_total_steps():
     """Zero total_steps (not the step_index==0/completed_count==0 case) yields 0%."""
-    from sova.dashboard.services.agent_status import _compute_progress_pct
+    from sova.runs.status import _compute_progress_pct
 
     assert _compute_progress_pct(step_index=1, total_steps=0, completed_count=0) == 0.0
 
 
 def test_compute_time_in_step_no_steps_no_started_at():
     """No in-progress steps and no TaskRun.started_at falls through to (0, not authoritative)."""
-    from sova.dashboard.services.agent_status import _compute_time_in_step
+    from sova.runs.status import _compute_time_in_step
 
     run = TaskRun(issue_number="101", role="developer", status="running", started_at=None)
     assert _compute_time_in_step(run, []) == (0, False)
@@ -1240,7 +1240,7 @@ def test_compute_time_in_step_run_started_at_fallback_not_authoritative():
     duration but is flagged as not authoritative, since it measures run elapsed time rather than
     time in the current step.
     """
-    from sova.dashboard.services.agent_status import _compute_time_in_step
+    from sova.runs.status import _compute_time_in_step
 
     run = TaskRun(issue_number="103", role="developer", status="running", started_at=NOW - timedelta(seconds=30))
     ms, known = _compute_time_in_step(run, [])
@@ -1251,7 +1251,7 @@ def test_compute_time_in_step_run_started_at_fallback_not_authoritative():
 @pytest.mark.asyncio
 async def test_fetch_step_averages_empty_pipeline_steps(session: AsyncSession):
     """No pipeline steps to average means an empty result, no query issued."""
-    from sova.dashboard.services.agent_status import _fetch_step_averages
+    from sova.runs.status import _fetch_step_averages
 
     assert await _fetch_step_averages([]) == {}
 
@@ -1259,7 +1259,7 @@ async def test_fetch_step_averages_empty_pipeline_steps(session: AsyncSession):
 @pytest.mark.asyncio
 async def test_fetch_step_averages_no_positive_duration_rows(session: AsyncSession):
     """Enough qualifying historical runs exist, but all matching durations are 0."""
-    from sova.dashboard.services.agent_status import _fetch_step_averages
+    from sova.runs.status import _fetch_step_averages
 
     pipeline_steps = ["fetch_task", "research", "spec", "extract_memory"]
 
@@ -1292,7 +1292,7 @@ async def test_fetch_step_averages_no_positive_duration_rows(session: AsyncSessi
 
 def test_compute_estimation_no_remaining_steps():
     """All pipeline steps already completed: zero remaining time, not None."""
-    from sova.dashboard.services.agent_status import _compute_estimation
+    from sova.runs.status import _compute_estimation
 
     result = _compute_estimation({"a": 100.0}, ["a", "b"], ["a", "b"])
     assert result == 0
@@ -1300,7 +1300,7 @@ def test_compute_estimation_no_remaining_steps():
 
 def test_compute_estimation_missing_average_for_remaining_step():
     """A remaining step with no historical average makes the whole estimate unreliable."""
-    from sova.dashboard.services.agent_status import _compute_estimation
+    from sova.runs.status import _compute_estimation
 
     result = _compute_estimation({"a": 100.0}, ["a", "b"], [])
     assert result is None
@@ -1308,7 +1308,7 @@ def test_compute_estimation_missing_average_for_remaining_step():
 
 def test_format_status_update():
     """format_status_update wraps a list of AgentStatus into the WS payload shape."""
-    from sova.dashboard.services.agent_status import AgentStatus, format_status_update
+    from sova.runs.status import AgentStatus, format_status_update
 
     status = AgentStatus(
         run_id=1,
@@ -1360,3 +1360,11 @@ def test_format_status_update():
             "source": "dashboard",
         }
     ]
+
+
+def test_run_management_finishes_a_run_on_the_same_terminal_set_as_core() -> None:
+    """``sova.runs.db`` keeps its own literal; recovery, lifecycle and adopt use ``TASK_RUN_TERMINAL``. One set."""
+    from sova.core.state import TASK_RUN_TERMINAL
+    from sova.runs.db import _TERMINAL_STATUSES
+
+    assert _TERMINAL_STATUSES == TASK_RUN_TERMINAL

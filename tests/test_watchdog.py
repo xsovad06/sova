@@ -365,7 +365,7 @@ class TestExecuteFinding:
         mock_session.__aexit__ = AsyncMock(return_value=None)
         mock_get_session.return_value = mock_session
 
-        with patch("sova.dashboard.services.agent_lifecycle.stop_agent", new_callable=AsyncMock) as mock_stop:
+        with patch("sova.runs.lifecycle.stop_agent", new_callable=AsyncMock) as mock_stop:
             await wd._execute_finding(finding)
             mock_stop.assert_not_called()  # should skip because status is terminal
 
@@ -395,7 +395,7 @@ class TestExecuteFinding:
         mock_session.__aexit__ = AsyncMock(return_value=None)
         mock_get_session.return_value = mock_session
 
-        with patch("sova.dashboard.services.agent_lifecycle.stop_agent", new_callable=AsyncMock) as mock_stop:
+        with patch("sova.runs.lifecycle.stop_agent", new_callable=AsyncMock) as mock_stop:
             await wd._execute_finding(finding)
             mock_stop.assert_called_once_with(slug, run_id=1, cause="pipeline_not_adopted", requester="watchdog")
         # The status re-query is scoped to the watchdog's own project directory in both modes (the single-project
@@ -506,7 +506,7 @@ class TestScanOnce:
 
         with (
             patch("sova.supervisor.watchdog.psutil") as mock_psutil,
-            patch("sova.dashboard.services.agent_lifecycle.stop_agent", new_callable=AsyncMock) as mock_stop,
+            patch("sova.runs.lifecycle.stop_agent", new_callable=AsyncMock) as mock_stop,
         ):
             mock_psutil.virtual_memory.return_value = _mock_virtual_memory(0.5)
             findings = await wd._scan_once()
@@ -640,7 +640,7 @@ class TestKillAgentEdgeCases:
         mock_session.__aexit__ = AsyncMock(return_value=None)
         mock_get_session.return_value = mock_session
 
-        with patch("sova.dashboard.services.agent_lifecycle.stop_agent", new_callable=AsyncMock) as mock_stop:
+        with patch("sova.runs.lifecycle.stop_agent", new_callable=AsyncMock) as mock_stop:
             await wd._execute_finding(finding)
             mock_stop.assert_not_called()
 
@@ -669,7 +669,7 @@ class TestKillAgentEdgeCases:
         with (
             capture_logs() as logs,
             patch(
-                "sova.dashboard.services.agent_lifecycle.stop_agent",
+                "sova.runs.lifecycle.stop_agent",
                 new_callable=AsyncMock,
                 side_effect=RuntimeError("stop failed"),
             ) as mock_stop,

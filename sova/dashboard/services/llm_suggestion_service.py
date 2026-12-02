@@ -15,9 +15,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.config.loader import load_config
-from sova.dashboard.services.agent_validation import classify_for_launch
 from sova.dashboard.services.work_item_service import load_classification_graph
 from sova.db.session import get_session
+from sova.runs.validation import classify_for_launch
 from sova.supervisor.suitability import AGENT_ELIGIBLE_MODES, Suitability
 from sova.utils.logging import get_logger
 
@@ -94,10 +94,10 @@ async def get_issue_complexity(issue_number: str, role: str | None = None) -> di
     (or a nickname of them, or no role on an issue the dispatcher would route to one) ``suitability`` is null.
     """
     from sova.config.context import resolve_project_dir_or_none
-    from sova.dashboard.services.agent_pool import get_default_project_dir
     from sova.db.models import TaskAssessmentRecord
     from sova.llm.complexity import ComplexityTier, assess_complexity
     from sova.llm.routing import route_model
+    from sova.runs.pool import get_default_project_dir
 
     # The single-project default counts: a dashboard started for a project elsewhere must read that project.
     project_dir = resolve_project_dir_or_none(default_project_dir=get_default_project_dir())
@@ -203,8 +203,8 @@ async def validate_llm_model_override(role: str | None, model_id: str) -> None:
     """
     from sova.config.context import resolve_project_dir
     from sova.dashboard.services import models_service
-    from sova.dashboard.services.agent_lifecycle import llm_model_override_role_error
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.lifecycle import llm_model_override_role_error
+    from sova.runs.pool import get_default_project_dir
 
     role_error = llm_model_override_role_error(role)
     if role_error:
@@ -249,7 +249,7 @@ async def validate_runtime_model(model_id: str) -> None:
     """
     from sova.config.context import resolve_project_dir
     from sova.dashboard.services import models_service
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
 
     try:
         available = await models_service.get_available_models(

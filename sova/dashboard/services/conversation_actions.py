@@ -11,7 +11,7 @@ budget, suitability, the cleanup safety checks), and no kind has a force option 
 The caller owns the proposal's storage and its one-confirm-one-execution compare-and-set (pending to executing),
 and passes ``project_dir``, the configured ``github_user`` and (when the dashboard knows one) the confirming user in
 an ``ActionContext``, never through an ambient contextvar or the working directory. The start, stop, resume,
-mark-step-done-and-resume and handoff kinds call ``control_service`` and ``handoff_service.execute_action()``, which
+mark-step-done-and-resume and handoff kinds call ``sova.runs`` and ``handoff_store.execute_action()``, which
 resolve their agent pool from the request's project context, so the caller must confirm inside the request scoped to
 ``ctx.project_dir`` (as every dashboard route already runs) and never from deferred work. Those kinds check that
 the request's project is ``ctx.project_dir`` before executing and fail otherwise, so a preview of one project never
@@ -325,7 +325,7 @@ def _validate_mark_step(params: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _preview_mark_step(proposal: Proposal, ctx: ActionContext) -> _Draft:
-    from sova.dashboard.services.agent_db import find_failed_step
+    from sova.runs.db import find_failed_step
 
     run_id, step = proposal.params["run_id"], proposal.params["step"]
     found = await find_failed_step(run_id, project_dir=ctx.project_dir)
@@ -363,8 +363,8 @@ async def _preview_mark_step(proposal: Proposal, ctx: ActionContext) -> _Draft:
 
 
 async def _execute_mark_step(proposal: Proposal, ctx: ActionContext, draft: _Draft) -> dict[str, Any]:
-    from sova.dashboard.services import control_service
-    from sova.dashboard.services.agent_db import mark_failed_step_done
+    from sova.runs import lifecycle as agent_lifecycle
+    from sova.runs.db import mark_failed_step_done
 
     _require_request_project(ctx)
     run_id, step = proposal.params["run_id"], proposal.params["step"]
@@ -379,7 +379,7 @@ async def _execute_mark_step(proposal: Proposal, ctx: ActionContext, draft: _Dra
         if refusal:
             raise ActionFailed(refusal)
     try:
-        started = await control_service.start_agent(
+        started = await agent_lifecycle.start_agent(
             draft.facts["issue"], role=draft.facts["role"], resume_run_id=run_id, enforce_suitability=True
         )
     except Exception as exc:  # noqa: BLE001 (the step is already marked done and the card must say so)
@@ -462,10 +462,10 @@ async def _preview_start(proposal: Proposal, ctx: ActionContext) -> _Draft:
 
 
 async def _execute_start(proposal: Proposal, ctx: ActionContext, draft: _Draft) -> dict[str, Any]:
-    from sova.dashboard.services import control_service
+    from sova.runs import lifecycle as agent_lifecycle
 
     _require_request_project(ctx)
-    started = await control_service.start_agent(
+    started = await agent_lifecycle.start_agent(
         str(proposal.params["issue"]), role=proposal.params["role"], enforce_suitability=True
     )
     if error := _start_error(started):
@@ -479,7 +479,7 @@ def _validate_run_id(params: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _run_status(run_id: int, ctx: ActionContext) -> str:
-    from sova.dashboard.services.agent_db import find_failed_step
+    from sova.runs.db import find_failed_step
 
     found = await find_failed_step(run_id, project_dir=ctx.project_dir)
     if found is None:
@@ -497,10 +497,10 @@ async def _preview_stop(proposal: Proposal, ctx: ActionContext) -> _Draft:
 
 
 async def _execute_stop(proposal: Proposal, ctx: ActionContext, draft: _Draft) -> dict[str, Any]:
-    from sova.dashboard.services import control_service
+    from sova.runs import lifecycle as agent_lifecycle
 
     _require_request_project(ctx)
-    result = await control_service.stop_agent(run_id=proposal.params["run_id"])
+    result = await agent_lifecycle.stop_agent(run_id=proposal.params["run_id"])
     if result.get("status") != "stopped":
         raise ActionFailed(str(result.get("message") or "The run was not stopped"))
     return result
@@ -515,10 +515,10 @@ async def _preview_resume(proposal: Proposal, ctx: ActionContext) -> _Draft:
 
 
 async def _execute_resume(proposal: Proposal, ctx: ActionContext, draft: _Draft) -> dict[str, Any]:
-    from sova.dashboard.services import control_service
+    from sova.runs import approval as agent_approval
 
     _require_request_project(ctx)
-    result = await control_service.resume_from_approval(proposal.params["run_id"])
+    result = await agent_approval.resume_from_approval(proposal.params["run_id"])
     if error := _start_error(result):
         raise ActionFailed(error)
     return result
@@ -551,12 +551,12 @@ def _action_names(action: dict) -> set[str]:
 
 
 def _handoff_action_ids(handoff: dict | None) -> list[str]:
-    """Every name ``handoff_service.execute_action()`` matches an action by (id, action, command, label)."""
+    """Every name ``handoff_store.execute_action()`` matches an action by (id, action, command, label)."""
     return sorted({name for a in _handoff_actions(handoff) for name in _action_names(a)})
 
 
 def _selected_handoff_action(handoff: dict | None, action_id: str) -> dict | None:
-    """The action ``handoff_service.execute_action()`` would run: the first whose id, action, command or label match."""
+    """The action ``handoff_store.execute_action()`` would run: the first whose id, action, command or label match."""
     return next((a for a in _handoff_actions(handoff) if action_id in _action_names(a)), None)
 
 
@@ -565,7 +565,7 @@ def _handoff_digest(handoff: dict | None) -> str:
 
 
 async def _read_handoff(ctx: ActionContext, issue: str) -> dict | None:
-    from sova.dashboard.services.handoff_service import get_handoff
+    from sova.runs.handoff_store import get_handoff
 
     return await asyncio.to_thread(get_handoff, ctx.project_dir, issue)
 
@@ -585,15 +585,15 @@ async def _preview_handoff(proposal: Proposal, ctx: ActionContext) -> _Draft:
 
 
 async def _execute_handoff(proposal: Proposal, ctx: ActionContext, draft: _Draft) -> dict[str, Any]:
-    from sova.dashboard.services import handoff_service
+    from sova.runs import handoff_store
 
     _require_request_project(ctx, handoffs=True)
     # execute_action() re-reads the handoff file, so confirm it still holds the action the user was shown.
     current = _selected_handoff_action(await _read_handoff(ctx, proposal.params["issue"]), proposal.params["action_id"])
     if current != draft.facts["selected"]:
         raise ActionFailed("The handoff action changed; nothing was run")
-    result = await handoff_service.execute_action(proposal.params["action_id"], proposal.params["issue"])
-    if result.outcome is not handoff_service.ActionOutcome.STARTED:
+    result = await handoff_store.execute_action(proposal.params["action_id"], proposal.params["issue"])
+    if result.outcome is not handoff_store.ActionOutcome.STARTED:
         raise ActionFailed(result.detail or f"The handoff action did not start ({result.outcome.value})")
     return result.payload
 
@@ -610,16 +610,17 @@ async def _preview_handoff_dismiss(proposal: Proposal, ctx: ActionContext) -> _D
 
 
 async def _execute_handoff_dismiss(proposal: Proposal, ctx: ActionContext, draft: _Draft) -> dict[str, Any]:
-    from sova.dashboard.services import handoff_service
+    from sova.dashboard.services import handoff_snapshot
+    from sova.runs import handoff_store
 
     issue = proposal.params["issue"]
     handoff = await _read_handoff(ctx, issue)
     if handoff is None or _handoff_digest(handoff) != draft.facts["handoff"]:
         raise ActionFailed("The handoff changed or is gone; nothing was cleared")
-    cleared = await asyncio.to_thread(handoff_service.clear_handoff, ctx.project_dir, issue, expected=handoff)
+    cleared = await asyncio.to_thread(handoff_store.clear_handoff, ctx.project_dir, issue, expected=handoff)
     if not cleared:
         raise ActionFailed("The handoff changed or is gone; nothing was cleared")
-    handoff_service.invalidate_handoff_snapshot()
+    handoff_snapshot.invalidate_handoff_snapshot()
     return {"cleared": True}
 
 
@@ -777,12 +778,13 @@ def _loggable(params: dict[str, Any]) -> dict[str, Any]:
 def _require_request_project(ctx: ActionContext, *, handoffs: bool = False) -> None:
     """Refuse to execute when the request's agent pool (or handoff store) belongs to another project than
     ``ctx.project_dir``: those services resolve their project from the request, not from ``ctx``."""
-    from sova.dashboard.services import agent_pool, handoff_service
+    from sova.runs import handoff_store
+    from sova.runs import pool as agent_pool
 
     want = ctx.project_dir.resolve()
     resolved = [agent_pool.current_project_dir()]
     if handoffs:
-        resolved.append(handoff_service.current_project_dir())
+        resolved.append(handoff_store.current_project_dir())
     if any(Path(path).resolve() != want for path in resolved):
         log.warning("conversation_actions.project_mismatch", project_dir=str(want), resolved=[str(p) for p in resolved])
         raise ActionFailed("This request is scoped to another project than the proposal's; nothing was run")

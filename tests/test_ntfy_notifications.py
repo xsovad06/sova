@@ -668,7 +668,7 @@ class TestExecutionContextNotificationItem:
 
 class TestBudgetExhaustedNotification:
     def _agent(self, tmp_path: Path, **overrides: object):
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.pool import AgentState
 
         values: dict[str, object] = {
             "run_id": 11,
@@ -682,12 +682,10 @@ class TestBudgetExhaustedNotification:
         return AgentState(**values)
 
     def test_notify_budget_exhausted_sends_needs_human_with_item(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.agent_handoff import _notify_budget_exhausted
+        from sova.runs.handoff import _notify_budget_exhausted
 
         with (
-            patch(
-                "sova.dashboard.services.agent_handoff.load_config", return_value=MagicMock(notification=_ntfy_config())
-            ),
+            patch("sova.runs.handoff.load_config", return_value=MagicMock(notification=_ntfy_config())),
             patch("sova.ipc.notifications.notify") as mock_notify,
         ):
             _notify_budget_exhausted(self._agent(tmp_path), "42", "budget spent", headline="review budget exhausted")
@@ -700,12 +698,10 @@ class TestBudgetExhaustedNotification:
         assert kwargs["project_dir"] == tmp_path
 
     def test_notify_budget_exhausted_without_issue_uses_generic_group(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.agent_handoff import _notify_budget_exhausted
+        from sova.runs.handoff import _notify_budget_exhausted
 
         with (
-            patch(
-                "sova.dashboard.services.agent_handoff.load_config", return_value=MagicMock(notification=_ntfy_config())
-            ),
+            patch("sova.runs.handoff.load_config", return_value=MagicMock(notification=_ntfy_config())),
             patch("sova.ipc.notifications.notify") as mock_notify,
         ):
             _notify_budget_exhausted(self._agent(tmp_path, issue=""), "", "budget spent", headline="budget unknown")
@@ -716,10 +712,10 @@ class TestBudgetExhaustedNotification:
         assert kwargs["subtitle"] == "Budget unknown Agent"
 
     def test_notify_budget_exhausted_swallows_config_load_failure(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.agent_handoff import _notify_budget_exhausted
+        from sova.runs.handoff import _notify_budget_exhausted
 
         with (
-            patch("sova.dashboard.services.agent_handoff.load_config", side_effect=RuntimeError("db locked")),
+            patch("sova.runs.handoff.load_config", side_effect=RuntimeError("db locked")),
             patch("sova.ipc.notifications.notify") as mock_notify,
         ):
             _notify_budget_exhausted(self._agent(tmp_path), "42", "budget spent", headline="budget exhausted")
@@ -742,8 +738,8 @@ class TestFinalizeNotificationKind:
         failure_reason: str = "",
         engine_announced: bool | Exception = False,
     ) -> MagicMock:
-        from sova.dashboard.services import agent_finalize
-        from sova.dashboard.services.agent_pool import AgentState, ProjectAgents
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
 
         agent = AgentState(run_id=5, issue="77", role="developer", process=MagicMock(), project_dir=tmp_path)
         pa = ProjectAgents(project_dir=tmp_path)
@@ -764,17 +760,21 @@ class TestFinalizeNotificationKind:
             ),
             patch.object(agent_finalize, "_validate_pipeline_outcome", new=AsyncMock(return_value="")),
             patch.object(agent_finalize, "_downgrade_to_failed", new=AsyncMock()),
-            patch("sova.dashboard.services.agent_resource._finalize_resource_monitoring", new=AsyncMock()),
+            patch("sova.runs.resource._finalize_resource_monitoring", new=AsyncMock()),
             patch.object(agent_finalize, "_get_task_run_status", new=AsyncMock(return_value=db_status)),
             patch.object(agent_finalize, "_engine_announced_failure", new=marker_lookup),
             patch.object(agent_finalize, "_announce_agent_finished", new=AsyncMock()),
-            patch("sova.dashboard.services.agent_approval._finalize_lifecycle_phase", new=AsyncMock()),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new=AsyncMock()),
             patch(
-                "sova.dashboard.services.agent_finalize.load_config",
+                "sova.runs.finalize.load_config",
+                return_value=MagicMock(notification=_ntfy_config()),
+            ),
+            patch(
+                "sova.dashboard.services.work_refresh_service.load_config",
                 return_value=MagicMock(notification=_ntfy_config()),
             ),
             patch("sova.ipc.notifications.notify", side_effect=notify_side_effect) as mock_notify,
-            patch("sova.dashboard.services.agent_handoff._process_auto_handoff", new=AsyncMock()),
+            patch("sova.runs.handoff._process_auto_handoff", new=AsyncMock()),
         ):
             await asyncio.wait_for(agent_finalize._wait_and_finalize(pa, agent), timeout=10)
         return mock_notify
@@ -995,7 +995,7 @@ class TestWorkflowEngineKinds:
         mock_finalize.assert_not_awaited()
 
     async def test_step_failure_leaves_the_announced_marker_the_dashboard_reads(self, engine_parts) -> None:
-        from sova.dashboard.services.agent_db import _engine_announced_failure
+        from sova.runs.db import _engine_announced_failure
 
         ctx, tmp_path = engine_parts
         step = _OutcomeStep.make("boom", {"success": False, "error": "it broke"})
@@ -1007,7 +1007,7 @@ class TestWorkflowEngineKinds:
 
     async def test_failure_recorded_without_a_push_has_no_marker(self, engine_parts) -> None:
         """A worktree deleted mid-run marks the run failed with no engine notice, so the dashboard must announce it."""
-        from sova.dashboard.services.agent_db import _engine_announced_failure
+        from sova.runs.db import _engine_announced_failure
 
         ctx, tmp_path = engine_parts
         ctx.worktree_dir = tmp_path / "gone"
@@ -1022,7 +1022,7 @@ class TestWorkflowEngineKinds:
     async def test_gate_failure_ends_paused_and_leaves_no_marker(self, engine_parts) -> None:
         """A gate failure is announced but ends "paused", so it must not read as an announced failed run."""
         from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
-        from sova.dashboard.services.agent_db import _engine_announced_failure
+        from sova.runs.db import _engine_announced_failure
 
         ctx, tmp_path = engine_parts
 
@@ -1042,9 +1042,9 @@ class TestWorkflowEngineKinds:
 
     async def test_only_the_newest_failure_record_counts(self, engine_parts) -> None:
         """An announced failure followed by a later unannounced one: the run's last failure was never pushed."""
-        from sova.dashboard.services.agent_db import _engine_announced_failure
         from sova.db.models import FailureRecord
         from sova.db.session import get_session
+        from sova.runs.db import _engine_announced_failure
 
         ctx, tmp_path = engine_parts
         step = _OutcomeStep.make("boom", {"success": False, "error": "it broke"})
@@ -1064,7 +1064,7 @@ class TestWorkflowEngineKinds:
     async def test_adopting_a_run_for_resume_clears_the_stale_marker(self, engine_parts) -> None:
         """Announced failure, then the same run is resumed and crashes without a push: it must read as unannounced."""
         from sova.core.workflow import WorkflowEngine
-        from sova.dashboard.services.agent_db import _engine_announced_failure
+        from sova.runs.db import _engine_announced_failure
 
         ctx, tmp_path = engine_parts
         step = _OutcomeStep.make("boom", {"success": False, "error": "it broke"})
@@ -1080,7 +1080,7 @@ class TestWorkflowEngineKinds:
         assert await _engine_announced_failure(result.task_run_id, tmp_path) is False
 
     async def test_unknown_run_has_no_marker(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.agent_db import _engine_announced_failure
+        from sova.runs.db import _engine_announced_failure
 
         assert await _engine_announced_failure(999, tmp_path) is False
 

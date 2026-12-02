@@ -37,7 +37,7 @@ convenience parser is shared by every concurrent Codex agent, so their
 thread IDs and terminal latches would interleave. ``AgentRuntime`` instead
 exposes ``create_stream_parser()``, which ``CodexRuntime`` overrides to
 return a brand-new ``CodexStreamParser`` on every call. The dashboard's
-stream tailer (``sova/dashboard/services/agent_output.py``) calls it once
+stream tailer (``sova/runs/output.py``) calls it once
 per spawned process and keeps the result on that process's own
 ``AgentState``, so each agent's thread id, model, cost-source provenance,
 last message, and terminal latch all stay isolated from every other

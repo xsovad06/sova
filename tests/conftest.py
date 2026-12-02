@@ -262,9 +262,9 @@ def _reset_project_scoped_backends() -> Iterator[None]:
     xdist worker that injects a provider or runtime would otherwise be bypassed for a per-project one.
     """
     yield
-    from sova.dashboard.services.agent_pool import set_server_project_dir
     from sova.ipc.runtime import enable_project_scoped_runtimes
     from sova.llm.client import enable_project_scoped_providers
+    from sova.runs.pool import set_server_project_dir
 
     enable_project_scoped_providers(False)
     enable_project_scoped_runtimes(False)
@@ -641,7 +641,7 @@ def no_pr_head_gh(monkeypatch: pytest.MonkeyPatch) -> None:
 
     A start tolerates it: the PR head baseline stays unrecorded.
     """
-    monkeypatch.setattr("sova.dashboard.services.agent_db._fetch_pr_fields", AsyncMock(return_value=(None, False)))
+    monkeypatch.setattr("sova.runs.db._fetch_pr_fields", AsyncMock(return_value=(None, False)))
 
 
 @pytest.fixture
@@ -651,7 +651,7 @@ def no_launch_gh(no_pr_head_gh: None, monkeypatch: pytest.MonkeyPatch) -> None:
     A start tolerates both: the launch role stays unknown. A test that needs the issue patches
     ``agent_validation._fetch_launch_task`` itself.
     """
-    monkeypatch.setattr("sova.dashboard.services.agent_validation._fetch_launch_task", AsyncMock(return_value=None))
+    monkeypatch.setattr("sova.runs.validation._fetch_launch_task", AsyncMock(return_value=None))
 
 
 @pytest.fixture
@@ -660,7 +660,21 @@ def no_tracker_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
 
     Reaching the real one from a test relabels live GitHub issues (#1425).
     """
-    monkeypatch.setattr("sova.dashboard.services.agent_recovery.rollback_issue_state", AsyncMock(return_value=None))
+    monkeypatch.setattr("sova.runs.recovery.rollback_issue_state", AsyncMock(return_value=None))
+
+
+@pytest.fixture(autouse=True)
+def _dashboard_run_hooks() -> Iterator[None]:
+    """Give run code the dashboard's hooks, as every server and CLI process has, and drop any a test installed.
+
+    Without them a test calling ``sova.runs`` directly would see no feed line, socket event or verdict read.
+    """
+    from sova.dashboard.run_hooks import register_dashboard_run_hooks
+    from sova.runs.hooks import clear_run_hooks
+
+    register_dashboard_run_hooks()
+    yield
+    clear_run_hooks()
 
 
 @pytest.fixture(autouse=True)
@@ -1466,7 +1480,8 @@ def dashboard_app(_module_dashboard_app: tuple[Any, dict[str, Any]]) -> Iterator
     an explicit ``project_dir``, multi-project mode) calls ``create_app()`` itself.
     """
     from sova.dashboard.rate_limit import API_RATE_LIMITER_STATE
-    from sova.dashboard.services import control_service, handoff_service
+    from sova.runs import handoff_store
+    from sova.runs import pool as agent_pool
 
     app, initial_state = _module_dashboard_app
 
@@ -1480,8 +1495,8 @@ def dashboard_app(_module_dashboard_app: tuple[Any, dict[str, Any]]) -> Iterator
             api_limiter.reset()
 
     reset()
-    control_service.set_project_dir(Path.cwd().resolve())
-    handoff_service.set_project_dir(Path.cwd().resolve())
+    agent_pool.set_project_dir(Path.cwd().resolve())
+    handoff_store.set_project_dir(Path.cwd().resolve())
     yield app
     reset()
 
@@ -1715,14 +1730,14 @@ async def project_agents(git_project: Path, fake_runtime: Any, fake_gh: Any, mon
     ``fake_runtime`` first makes its processes outlive the teardown here, which cancels the background tasks
     the start left running so no finalizer runs against a finished test.
     """
-    from sova.dashboard.services import agent_pool, control_service
-    from sova.dashboard.services.agent_lifecycle import cancel_background_tasks
+    from sova.runs import pool as agent_pool
+    from sova.runs.resource import cancel_background_tasks
 
     pool = agent_pool.ProjectAgents(project_dir=git_project.resolve())
     monkeypatch.setitem(agent_pool._projects, agent_pool._DEFAULT_SLUG, pool)
     # Restored on teardown, so a later test on this worker does not resolve a deleted tmp project.
     monkeypatch.setattr(agent_pool, "_default_project_dir", agent_pool._default_project_dir)
-    control_service.set_project_dir(git_project)
+    agent_pool.set_project_dir(git_project)
     yield pool
     await cancel_background_tasks()
 
@@ -1920,12 +1935,12 @@ def stub_collision_cleanup() -> Iterator[None]:
         patch("sova.git.branch.clear_conflicting_runtime_files", new_callable=AsyncMock),
         patch("sova.git.branch.set_aside_conflicting_specs", new_callable=AsyncMock),
         patch("sova.git.rebase.clear_conflicting_runtime_files", new_callable=AsyncMock),
-        patch("sova.dashboard.services.agent_context.clear_conflicting_runtime_files", new_callable=AsyncMock),
-        patch("sova.dashboard.services.agent_context.set_aside_conflicting_specs", new_callable=AsyncMock),
+        patch("sova.runs.context.clear_conflicting_runtime_files", new_callable=AsyncMock),
+        patch("sova.runs.context.set_aside_conflicting_specs", new_callable=AsyncMock),
         patch("sova.git.branch.runtime_stash_pathspecs", AsyncMock(side_effect=full_stash_pathspecs)),
         patch("sova.git.rebase.runtime_stash_pathspecs", AsyncMock(side_effect=full_stash_pathspecs)),
         patch(
-            "sova.dashboard.services.agent_context.runtime_stash_pathspecs",
+            "sova.runs.context.runtime_stash_pathspecs",
             AsyncMock(side_effect=full_stash_pathspecs),
         ),
     ):

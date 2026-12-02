@@ -52,7 +52,7 @@ _ALLOWED_HTTP_IMPORT_USERS: dict[str, frozenset[Path]] = {
             SOVA_ROOT / "dashboard" / "routers" / "setup.py",
             SOVA_ROOT / "dashboard" / "services" / "dependency_health_service.py",
             SOVA_ROOT / "dashboard" / "services" / "setup_service.py",
-            SOVA_ROOT / "dashboard" / "services" / "telemetry_push.py",
+            SOVA_ROOT / "runs" / "telemetry_push.py",
             SOVA_ROOT / "ipc" / "notifications.py",
             SOVA_ROOT / "mcp" / "operator.py",
         }

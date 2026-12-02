@@ -93,7 +93,7 @@ _DISMISS_DOCS: dict[int | str, dict] = {404: _PROPOSAL_404, 409: _PROPOSAL_409}
 
 
 def _project() -> Path:
-    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.runs.pool import get_default_project_dir
 
     return resolve_project_dir(get_project_dir(), default_project_dir=get_default_project_dir())
 

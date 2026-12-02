@@ -1453,7 +1453,7 @@ class TestWebSocketAgentStatus:
         client = TestClient(app)
         with (
             patch(
-                "sova.dashboard.services.agent_status.get_all_agent_statuses",
+                "sova.runs.status.get_all_agent_statuses",
                 new_callable=AsyncMock,
                 side_effect=RuntimeError("DB failure"),
             ),
@@ -1609,8 +1609,8 @@ class TestWebSocketAgentStatus:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.dashboard.routers.agents import _ConnectionManager
-        from sova.dashboard.services.agent_finalize import _announce_agent_finished
-        from sova.dashboard.services.agent_pool import AgentState
+        from sova.runs.finalize import _announce_agent_finished
+        from sova.runs.pool import AgentState
 
         mgr = _ConnectionManager()
         resolved_dir = (tmp_path / "sova-test-project-1051-ws").resolve()

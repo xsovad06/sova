@@ -11,9 +11,9 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sova.dashboard.services.mcp_service import generate_mcp_token
 from sova.db.models import TaskRun
 from sova.db.session import get_session
+from sova.runs.mcp_token import generate_mcp_token
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).

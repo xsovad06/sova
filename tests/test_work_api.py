@@ -244,7 +244,7 @@ class TestWorkAPI:
         await session.flush()
         run_id = run.id
 
-        with patch("sova.dashboard.services.control_service.stop_agent", new_callable=AsyncMock) as mock_stop:
+        with patch("sova.runs.lifecycle.stop_agent", new_callable=AsyncMock) as mock_stop:
             mock_stop.return_value = {"status": "not_found"}
             resp = await client.post(f"/api/work/{run_id}/mark-failed")
 
@@ -265,7 +265,7 @@ class TestWorkAPI:
         run_id = run.id
 
         moved = await client.post(f"/api/runs/{run_id}/mark-failed", json={"reason": "x"}, follow_redirects=False)
-        with patch("sova.dashboard.services.control_service.stop_agent", new_callable=AsyncMock):
+        with patch("sova.runs.lifecycle.stop_agent", new_callable=AsyncMock):
             followed = await client.post(
                 f"/api/runs/{run_id}/mark-failed", json={"reason": "abandoned by script"}, follow_redirects=True
             )

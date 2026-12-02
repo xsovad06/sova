@@ -88,8 +88,8 @@ class PRMetricsService:
 
     async def _load_events(self, days: int) -> list[Any]:
         from sova.config.context import resolve_project_dir
-        from sova.dashboard.services.agent_pool import get_default_project_dir
         from sova.db.models import PREvent
+        from sova.runs.pool import get_default_project_dir
 
         project_dir = resolve_project_dir(default_project_dir=get_default_project_dir())
         cutoff = datetime.now(timezone.utc) - timedelta(days=days)
@@ -392,8 +392,8 @@ async def backfill_pr_events(*, repo: str, days: int = 90, github_user: str = ""
     Returns the number of events created.
     """
     from sova.config.context import resolve_project_dir
-    from sova.dashboard.services.agent_pool import get_default_project_dir
     from sova.db.models import PREvent
+    from sova.runs.pool import get_default_project_dir
     from sova.utils.gh import resolve_gh_env
     from sova.utils.shell import run
 

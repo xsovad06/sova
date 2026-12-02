@@ -181,7 +181,7 @@ class TestColumns:
     async def test_default_project_is_used_for_every_board_source(self) -> None:
         project = Path("/tmp/configured-checkout")
         with (
-            patch("sova.dashboard.services.agent_pool.get_default_project_dir", return_value=project),
+            patch("sova.runs.pool.get_default_project_dir", return_value=project),
             _sources() as sources,
         ):
             result = await board.build_board(None)

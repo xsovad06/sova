@@ -15,10 +15,10 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
 
-from sova.config.context import get_project_dir, resolve_project_dir
-from sova.dashboard.services.agent_recovery import get_synthesized_handoff, invalidate_synthesis_cache
-from sova.dashboard.services.snapshot_service import get_snapshot, invalidate_snapshot, refresh_snapshot
+from sova.config.context import resolve_project_dir
 from sova.ipc.handoff import is_schema_valid, prune_unreadable_warnings, read_handoff_json
+from sova.runs import hooks
+from sova.runs.recovery import get_synthesized_handoff, invalidate_synthesis_cache
 from sova.utils.files import remove_stale_temp_files
 from sova.utils.logging import get_logger
 
@@ -375,7 +375,7 @@ def command_name(raw: str | None) -> str:
 def build_action_command(action: dict) -> dict:
     """Map a handoff action to execution parameters.
 
-    Returns a dict with fields needed by control_service to start
+    Returns a dict with fields needed by ``lifecycle`` to start
     the appropriate agent or command.
     """
     mode = action.get("mode", "")
@@ -442,8 +442,8 @@ def start_succeeded(result: object) -> bool:
 
 def _refusal_codes() -> frozenset[str]:
     """Codes of a start refused by a conflict with current state, which a later retry of the same action can pass."""
-    from sova.dashboard.services.agent_lifecycle import NO_FREE_SLOT
-    from sova.dashboard.services.agent_validation import (
+    from sova.runs.lifecycle import NO_FREE_SLOT
+    from sova.runs.validation import (
         GH_LOGIN_MISMATCH,
         ISSUE_CONFLICT,
         MEMORY_PRESSURE,
@@ -476,7 +476,7 @@ def _failure_outcome(result: dict) -> ActionResult:
     record or spawn, a worktree that could not be resolved, an unsupported model) would fail again the same way.
     INVALID_INPUT (HTTP 400) is the same refusal ``POST /agents/command`` answers with 400 for the same input.
     """
-    from sova.dashboard.services.agent_lifecycle import COMMAND_INPUT_ERRORS
+    from sova.runs.lifecycle import COMMAND_INPUT_ERRORS
 
     code = result.get("code")
     if code in COMMAND_INPUT_ERRORS:
@@ -510,15 +510,15 @@ async def find_awaiting_approval_run(issue: str) -> int | None:
 
 async def _execute_spec_action(action_id: str, issue: str) -> ActionResult | None:
     """Approve or reject the spec of an awaiting_approval run of *issue*; ``None`` when there is no such run."""
-    from sova.dashboard.services import control_service
+    from sova.runs import approval as agent_approval
 
     run_id = await find_awaiting_approval_run(issue)
     if run_id is None:
         return None
     if action_id == "approve-spec":
-        result = await control_service.resume_from_approval(run_id)
+        result = await agent_approval.resume_from_approval(run_id)
     else:
-        result = await control_service.reject_spec(run_id)
+        result = await agent_approval.reject_spec(run_id)
     if result.get("error") == "not_found":
         return ActionResult(ActionOutcome.NOT_FOUND, detail=result["detail"])
     if result.get("error") == "conflict":
@@ -549,7 +549,7 @@ def _clear_executed_handoff(handoff: dict) -> None:
             clear_issueless_handoff(expected=handoff)
     except Exception:  # noqa: BLE001 (best effort; the action already started so a failed clear must not fail it)
         log.warning("handoff.clear_after_start_failed", issue=issue, exc_info=True)
-    invalidate_handoff_snapshot()
+    hooks.handoff_changed()
 
 
 def _parse_ref(issue: str | None) -> tuple[str, str] | None:
@@ -584,19 +584,19 @@ async def _select_action(action_id: str, norm_issue: str, norm_pr: str) -> tuple
 
 async def _start_action(action: dict) -> object:
     """Start *action* without clearing its handoff; an ``ActionResult`` for a mode the dashboard cannot run."""
-    from sova.dashboard.services import control_service
+    from sova.runs import lifecycle as agent_lifecycle
 
     # The start functions would clear the handoff before their spawn, which can still fail: the caller clears it after.
     exec_params = build_action_command(action)
     if exec_params["type"] == "agent":
-        return await control_service.start_agent(
+        return await agent_lifecycle.start_agent(
             exec_params.get("issue") or "",
             role=exec_params.get("role"),
             pr_number=exec_params.get("pr_number"),
             _skip_handoff_clear=True,
         )
     if exec_params["type"] == "claude-command":
-        return await control_service.start_command(
+        return await agent_lifecycle.start_command(
             exec_params["command"], exec_params.get("args", {}), _skip_handoff_clear=True
         )
     if exec_params["type"] == "shell":
@@ -700,39 +700,3 @@ async def read_handoff(issue: str | None) -> dict:
     if synthesized is not None:
         return {"has_handoff": True, "handoff": synthesized, "handoffs": [synthesized], **problems}
     return {"has_handoff": False, "handoffs": [], **problems}
-
-
-def _snapshot_project_dir() -> Path | None:
-    return get_project_dir()
-
-
-async def _build_project_handoff() -> dict:
-    return await read_handoff(None)
-
-
-async def get_handoff_snapshot() -> dict:
-    """Return the project-wide handoff from the last build; a stale one is rebuilt in the background.
-
-    The synthesized handoff can wait on GitHub, so the project-wide read never builds on the request path.
-    """
-    return (await get_snapshot("handoff", _snapshot_project_dir(), _build_project_handoff)).payload
-
-
-async def build_handoff_snapshot() -> dict:
-    """Rebuild the project-wide handoff snapshot now and return it; raises when the rebuild failed.
-
-    The status socket's producer calls this, so the snapshot ``GET /handoff`` answers from stays warm. A failed
-    rebuild raises rather than returning the previous payload: the producer then reports ``handoff_unavailable``
-    instead of passing old data off as current.
-    """
-    project_dir = _snapshot_project_dir()
-    await refresh_snapshot("handoff", project_dir, _build_project_handoff)
-    snapshot = await get_snapshot("handoff", project_dir, _build_project_handoff)
-    if snapshot.failed_at is not None:
-        raise RuntimeError(f"handoff rebuild failed: {snapshot.last_error}")
-    return snapshot.payload
-
-
-def invalidate_handoff_snapshot() -> None:
-    """Drop the project-wide snapshot after a handoff write, so the next read is built fresh."""
-    invalidate_snapshot("handoff", _snapshot_project_dir())

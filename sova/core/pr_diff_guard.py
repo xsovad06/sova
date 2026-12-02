@@ -37,7 +37,7 @@ class GuardResult:
     returns ``ok=False``, but with ``inconclusive=True``: per the project's
     established "could not verify" vs "verified bad" distinction, the
     caller must not record this the same way as a confirmed revert (see
-    `agent_db.py::_check_pr_diff_guard`, which maps it to the run's
+    `sova/runs/db.py::_check_pr_diff_guard`, which maps it to the run's
     ``network_blocked``/"interrupted" outcome instead of "failed").
     """
 
