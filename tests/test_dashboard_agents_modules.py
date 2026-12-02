@@ -168,13 +168,20 @@ class TestDashboardScriptsParse:
                 "does not exist",
                 id="missing-classic-script",
             ),
+            pytest.param(
+                "templates/broken.html",
+                "<p>{{ title }}</p>\n<script>\nconst x = {{ x|tojson }};\nfunction (\n</script>\n",
+                "syntax error",
+                id="inline-template-script",
+            ),
         ],
     )
     def test_make_lint_js_fails_on_a_syntax_error(self, tmp_path: Path, rel: str, content: str, message: str) -> None:
         """The target itself, run against a throwaway tree, exits non-zero for a bad script or module.
 
         The clean tree also proves the split: its module uses `export`, which a script check would reject, and the
-        template-loaded file is checked as a script, so `export` in it fails."""
+        template-loaded file is checked as a script, so `export` in it fails.
+        A template's inline script is checked too."""
         _require_node("node is required to run make lint-js")
         if shutil.which("make") is None:
             pytest.skip("make is required to run make lint-js")
@@ -189,7 +196,13 @@ class TestDashboardScriptsParse:
         (dashboard / "templates" / "_core_scripts.html").write_text(
             '<script src="/static/js/core/ok.js"></script>\n', encoding="utf-8"
         )
-        shutil.copy(DASHBOARD_DIR.parents[1] / "Makefile", tmp_path / "Makefile")
+        (dashboard / "templates" / "ok.html").write_text(
+            "<script>\nvar ok = {{ ok|tojson }};\n</script>\n", encoding="utf-8"
+        )
+        repo_root = DASHBOARD_DIR.parents[1]
+        shutil.copy(repo_root / "Makefile", tmp_path / "Makefile")
+        (tmp_path / ".github" / "scripts").mkdir(parents=True)
+        shutil.copy(repo_root / ".github" / "scripts" / "lint_inline_js.py", tmp_path / ".github" / "scripts")
 
         clean = subprocess.run(
             ["make", "lint-js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False

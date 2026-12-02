@@ -74,8 +74,8 @@ reviews:
         Pytest suite with pytest-asyncio (asyncio_mode=auto). Verify mocks target the
         correct module path (patch at import site, not definition site). Check for proper
         async test patterns. Type hints are required on test signatures too (`-> None`),
-        as AGENTS.md requires them on all signatures. A test carrying a runtime, stress,
-        chaos, or evaluation marker must also gate itself with its own skipif:
+        as AGENTS.md requires them on all signatures. A test carrying a runtime or
+        evaluation marker must also gate itself with its own skipif:
         `make test-ci`, which CI runs, does not deselect those markers.
     - path: "sova/commands/data/commands/*.md"
       instructions: |
