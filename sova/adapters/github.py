@@ -5,10 +5,20 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from urllib.parse import quote
 
-from sova.adapters.base import AdapterError, Milestone, PRReview, Task, TaskAdapter, TaskFilters, TaskState
+from sova.adapters.base import (
+    AdapterError,
+    Milestone,
+    NativeRelationships,
+    PRReview,
+    Task,
+    TaskAdapter,
+    TaskFilters,
+    TaskState,
+)
 from sova.adapters.label_catalog import LABEL_CATALOG, REQUIRED_LABELS
 from sova.adapters.priority import Priority
 from sova.utils.gh import resolve_gh_env
@@ -65,6 +75,25 @@ _STATE_TO_BOARD_NAMES: dict[TaskState, list[str]] = {
 # can therefore resolve to a merged PR even though ``gh issue list`` correctly
 # excludes PRs.  Both tracker states are terminal from SOVA's perspective.
 _TERMINAL_TASK_STATES = {"CLOSED", "MERGED"}
+
+# Issues per native relationship query (one GraphQL alias each), and relationships read per issue and kind.
+# A longer relationship list is not paged: its issue is reported unverified rather than cut to one page.
+_NATIVE_RELATIONSHIP_CHUNK = 25
+_NATIVE_RELATIONSHIP_PAGE = 100
+# Chunks read at once, so a repository with many open issues does not pay one round trip per chunk in series.
+_NATIVE_RELATIONSHIP_CONCURRENCY = 4
+# The issue's own relationship lists the query reads: the issues blocking it, and its sub-issues (an open
+# child blocks its parent).
+_NATIVE_RELATIONSHIP_FIELDS = ("blockedBy", "subIssues")
+# An epic is a tracking container whose children list it under `## Dependencies` (child depends on epic), so
+# its sub-issues are not blockers: the reverse edge would form a cycle. Its `blockedBy` edges are kept.
+# A deliberate departure from the #1347 spec, which kept epic sub-issue edges for `validate()` to report.
+# Mirrors `is_epic()` in sova/supervisor/labels.py, which this layer cannot import; `_is_epic_label()` uses
+# the same matching rule, and tests/test_adapters.py pins the two together.
+_EPIC_LABEL = "type: epic"
+_NATIVE_LABEL_PAGE = 100
+# One issue's open native blockers: those in this repository by number, those elsewhere as `owner/repo#N`.
+_NativeBlockers = tuple[frozenset[int], frozenset[str]]
 
 
 @dataclass
@@ -193,6 +222,87 @@ class GitHubAdapter(TaskAdapter):
             log.warning("get_task.bad_json", issue=task_id, stdout=result.stdout[:200])
             raise RuntimeError(f"Failed to parse issue #{task_id} from {self.repo}: {e}") from e
         return _parse_issue(issue)
+
+    async def get_native_relationships(
+        self,
+        issue_ids: Collection[int],
+        *,
+        should_skip: Callable[[], bool] | None = None,
+    ) -> NativeRelationships:
+        """Read the open ``blocked_by`` issues and open sub-issues of *issue_ids*, one GraphQL query per chunk.
+
+        Every issue comes back either in ``blockers`` or in ``unverified``: a failed, rate-limited,
+        partial or truncated answer for an issue makes it unverified, never an issue without blockers.
+        """
+        ids = sorted({int(i) for i in issue_ids})
+        chunks = [
+            ids[start : start + _NATIVE_RELATIONSHIP_CHUNK] for start in range(0, len(ids), _NATIVE_RELATIONSHIP_CHUNK)
+        ]
+        semaphore = asyncio.Semaphore(_NATIVE_RELATIONSHIP_CONCURRENCY)
+
+        async def read_chunk(chunk: list[int]) -> dict[int, _NativeBlockers]:
+            async with semaphore:
+                # Checked as each chunk starts, so a cooldown beginning mid-build holds every chunk not yet sent.
+                if should_skip is not None and should_skip():
+                    log.warning("native_relationships.skipped", reason="github_cooldown", issues=len(chunk))
+                    return {}
+                try:
+                    return await self._read_native_relationship_chunk(chunk)
+                except Exception:  # noqa: BLE001 (a failed chunk holds only its own issues, other chunks keep theirs)
+                    log.warning("native_relationships.chunk_failed", issues=len(chunk), exc_info=True)
+                    return {}
+
+        reads = await asyncio.gather(*(read_chunk(chunk) for chunk in chunks))
+        blockers: dict[int, frozenset[int]] = {}
+        external: dict[int, frozenset[str]] = {}
+        unverified: set[int] = set()
+        for chunk, read in zip(chunks, reads, strict=True):
+            for issue, (local, remote) in read.items():
+                blockers[issue] = local
+                if remote:
+                    external[issue] = remote
+            unverified.update(issue for issue in chunk if issue not in read)
+        return NativeRelationships(blockers=blockers, unverified=frozenset(unverified), external=external)
+
+    async def _read_native_relationship_chunk(self, chunk: list[int]) -> dict[int, _NativeBlockers]:
+        """Open blockers per issue of *chunk*; an issue missing from the result could not be read."""
+        owner, name = self.repo.split("/", 1) if "/" in self.repo else (self.github_user, self.repo)
+        page = (
+            f"(first: {_NATIVE_RELATIONSHIP_PAGE}) "
+            "{ pageInfo { hasNextPage } nodes { number state repository { nameWithOwner } } }"
+        )
+        labels = f"labels(first: {_NATIVE_LABEL_PAGE}) {{ pageInfo {{ hasNextPage }} nodes {{ name }} }}"
+        fields = " ".join(f + page for f in _NATIVE_RELATIONSHIP_FIELDS)
+        aliases = " ".join(f"i{issue}: issue(number: {issue}) {{ {labels} {fields} }}" for issue in chunk)
+        query = f"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {aliases} }} }}"
+        # Compared against each blocker's repository, so a bare configured repo name still matches its own issues.
+        repo_name = f"{owner}/{name}"
+        result = await self._gh("api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}")
+        if result.is_rate_limited:
+            log.warning("native_relationships.rate_limited", issues=len(chunk))
+            return {}
+        # A partial answer (one alias not found) exits non-zero but still prints the data for the other aliases.
+        try:
+            data = json.loads(result.stdout)
+        except (json.JSONDecodeError, TypeError):
+            data = None
+        repository = (data.get("data") or {}).get("repository") if isinstance(data, dict) else None
+        if not isinstance(repository, dict):
+            log.warning("native_relationships.failed", issues=len(chunk), stderr=(result.stderr or "")[:200])
+            return {}
+        errored = _errored_aliases(data.get("errors"))
+        if errored is None:
+            log.warning("native_relationships.unattributed_error", issues=len(chunk), errors=str(data["errors"])[:200])
+            return {}
+        read: dict[int, _NativeBlockers] = {}
+        for issue in chunk:
+            alias = f"i{issue}"
+            found = None if alias in errored else _open_native_blockers(issue, repository.get(alias), repo_name)
+            if found is None:
+                log.warning("native_relationships.issue_unverified", issue=issue)
+            else:
+                read[issue] = found
+        return read
 
     async def transition_state(self, task_id: str, new_state: TaskState) -> None:
         log.info("transition_state", issue=task_id, new_state=str(new_state), repo=self.repo)
@@ -1048,6 +1158,107 @@ class GitHubAdapter(TaskAdapter):
             if option_id:
                 return option_id
         return None
+
+
+def _open_native_blockers(issue: int, node: object, repo: str) -> _NativeBlockers | None:
+    """The open issues blocking *issue* in one alias's answer, or None if it is unreadable.
+
+    Returns the blockers in *repo* by number, and those in another repository as ``owner/repo#N``.
+    """
+    if not isinstance(node, dict):
+        return None
+    epic = _is_epic_node(issue, node.get("labels"))
+    if epic is None:
+        return None
+    relationships = ("blockedBy",) if epic else _NATIVE_RELATIONSHIP_FIELDS
+    blockers: set[int] = set()
+    external: set[str] = set()
+    for relationship in relationships:
+        related_nodes = _complete_connection_nodes(issue, relationship, node.get(relationship))
+        found = None if related_nodes is None else _open_related_issues(issue, related_nodes, repo)
+        if found is None:
+            return None
+        blockers.update(found[0])
+        external.update(found[1])
+    return frozenset(blockers), frozenset(external)
+
+
+def _complete_connection_nodes(issue: int, relationship: str, connection: object) -> list | None:
+    """One relationship connection's ``nodes``, or None if the answer is unreadable or truncated."""
+    if not isinstance(connection, dict) or not isinstance(connection.get("nodes"), list):
+        return None
+    if (connection.get("pageInfo") or {}).get("hasNextPage") is not False:
+        log.warning("native_relationships.truncated", issue=issue, relationship=relationship)
+        return None
+    return connection["nodes"]
+
+
+def _open_related_issues(issue: int, related_nodes: list, repo: str) -> _NativeBlockers | None:
+    """The open issues among one connection's *related_nodes*, or None if any node is unreadable.
+
+    Closed issues and *issue* itself are dropped; split as in :func:`_open_native_blockers`.
+    """
+    blockers: set[int] = set()
+    external: set[str] = set()
+    for related in related_nodes:
+        if not isinstance(related, dict) or not isinstance(related.get("number"), int):
+            return None
+        if related.get("state") == "CLOSED":
+            continue
+        related_repo = (related.get("repository") or {}).get("nameWithOwner")
+        if not isinstance(related_repo, str) or not related_repo:
+            return None
+        if related_repo.lower() == repo.lower():
+            # Only a same-repository node can be *issue* itself: another repository's #N is a real blocker.
+            if related["number"] != issue:
+                blockers.add(related["number"])
+            continue
+        # No node in this repository's graph can stand for it, but it is known to be open: it still holds.
+        log.info(
+            "native_relationships.cross_repo_blocker",
+            issue=issue,
+            related=related["number"],
+            related_repo=related_repo,
+        )
+        external.add(f"{related_repo}#{related['number']}")
+    return frozenset(blockers), frozenset(external)
+
+
+def _is_epic_node(issue: int, labels: object) -> bool | None:
+    """Whether one alias's ``labels`` answer carries the epic label, or None if it is unreadable or truncated."""
+    if not isinstance(labels, dict) or not isinstance(labels.get("nodes"), list):
+        return None
+    if (labels.get("pageInfo") or {}).get("hasNextPage") is not False:
+        log.warning("native_relationships.labels_truncated", issue=issue)
+        return None
+    epic = False
+    for label in labels["nodes"]:
+        name = label.get("name") if isinstance(label, dict) else None
+        if not isinstance(name, str):
+            return None
+        epic = epic or _is_epic_label(name)
+    return epic
+
+
+def _is_epic_label(name: str) -> bool:
+    """Whether one label name is the epic label, by the rule `is_epic()` in sova/supervisor/labels.py uses."""
+    return name.lower().strip() == _EPIC_LABEL
+
+
+def _errored_aliases(errors: object) -> set[str] | None:
+    """The query aliases a GraphQL ``errors`` list names, or None when an error names no alias."""
+    if errors is None:
+        return set()
+    if not isinstance(errors, list):
+        # An error the response signalled in a shape that names no alias: the whole chunk is held.
+        return None
+    aliases: set[str] = set()
+    for error in errors:
+        path = error.get("path") if isinstance(error, dict) else None
+        if not isinstance(path, list) or len(path) < 2 or not isinstance(path[1], str):
+            return None
+        aliases.add(path[1])
+    return aliases
 
 
 def _parse_issue(data: dict) -> Task:
