@@ -37,6 +37,13 @@ _LOCAL_READY = SUITABILITY_SHORTHANDS["ready"]
 _LOCAL_INTERACTIVE = SUITABILITY_SHORTHANDS["interactive"]
 _LOCAL_HUMAN_ONLY = SUITABILITY_SHORTHANDS["human-only"]
 
+# The `graph` reason for an issue whose native tracker relationships (GitHub `blocked_by`, sub-issues)
+# could not be read: its blockers are unknown, which holds it like an open dependency would.
+RELATIONSHIPS_UNVERIFIED = "native relationships unverified"
+# Prefix of the `graph` reason for an open native blocker in another repository, followed by `owner/repo#N`:
+# no graph node stands for it, but it is known to be open, so it holds the issue.
+CROSS_REPO_BLOCKER = "cross-repo blocker"
+
 
 class SuitabilityMode(StrEnum):
     """How an issue may (or may not) be picked up for autonomous agent work."""
@@ -100,6 +107,27 @@ def _unsatisfied_dependencies(task: Task, graph: DependencyGraph | None) -> list
     return unsatisfied_dependencies(tid, graph)
 
 
+def _dependency_block(task: Task, graph: DependencyGraph | None) -> Suitability | None:
+    """The `blocked` classification `task`'s dependencies impose, or None when nothing holds it.
+
+    Unavailable dependency data, an open dependency, unverified native relationships
+    and an open cross-repository blocker each hold the issue (see `assess_suitability()`).
+    """
+    blocked_by = _unsatisfied_dependencies(task, graph)
+    if blocked_by is None:
+        return Suitability(mode=SuitabilityMode.BLOCKED, reasons=[{"source": "graph", "value": "unavailable"}])
+    reasons: list[dict] = [{"source": "dependency", "value": dep} for dep in blocked_by]
+    if graph is not None:
+        if graph.relationships_unverified(int(task.id)):
+            reasons.append({"source": "graph", "value": RELATIONSHIPS_UNVERIFIED})
+        reasons.extend(
+            {"source": "graph", "value": f"{CROSS_REPO_BLOCKER} {ref}"} for ref in graph.external_blockers(int(task.id))
+        )
+    if not reasons:
+        return None
+    return Suitability(mode=SuitabilityMode.BLOCKED, reasons=reasons, blocked_by=blocked_by)
+
+
 def assess_suitability(
     task: Task,
     graph: DependencyGraph | None = None,
@@ -116,7 +144,12 @@ def assess_suitability(
     and `agent:interactive-recommended` and is read even with
     `consider_dependencies=False`) and an open dependency. Only the dependency
     cause is live: it is derived from the graph, so it clears when the blocker
-    closes, whereas the label stays until a human removes it.
+    closes, whereas the label stays until a human removes it. A dependency is
+    a `## Dependencies` reference or a native tracker relationship; when the
+    graph could not read the latter (`relationships_unverified()`), the issue
+    is blocked with a `RELATIONSHIPS_UNVERIFIED` reason, never read as free.
+    An open native blocker in another repository (`external_blockers()`) blocks
+    it too, with a `CROSS_REPO_BLOCKER` reason naming it.
 
     A tracker label always wins over a conflicting `local_assessment` for
     `agent:ready`/`agent:human-only`/`type: epic`: `agent:ready` clears a
@@ -155,15 +188,9 @@ def assess_suitability(
         return Suitability(mode=SuitabilityMode.BLOCKED, reasons=[{"source": "label", "value": "agent:on-hold"}])
 
     if consider_dependencies:
-        blocked_by = _unsatisfied_dependencies(task, graph)
-        if blocked_by is None:
-            return Suitability(mode=SuitabilityMode.BLOCKED, reasons=[{"source": "graph", "value": "unavailable"}])
-        if blocked_by:
-            return Suitability(
-                mode=SuitabilityMode.BLOCKED,
-                reasons=[{"source": "dependency", "value": dep} for dep in blocked_by],
-                blocked_by=blocked_by,
-            )
+        dependency_block = _dependency_block(task, graph)
+        if dependency_block is not None:
+            return dependency_block
 
     if is_interactive_recommended(labels):
         return Suitability(

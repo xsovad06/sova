@@ -6,11 +6,12 @@ import asyncio
 import re
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from sova.adapters.base import AdapterError, Task, TaskAdapter, TaskFilters, TaskState
+from sova.adapters.base import AdapterError, NativeRelationships, Task, TaskAdapter, TaskFilters, TaskState
+from sova.supervisor.github_quota import get_github_quota_tracker
 
 # is_ready: used by callers importing it from here rather than from its
 # canonical home in sova.supervisor.labels (kept for backward compatibility).
@@ -161,12 +162,26 @@ class ParallelGroup:
 class DependencyGraph:
     """DAG of issue dependencies with readiness checks and traversal.
 
-    Built from issue bodies via the adapter layer.  No DB tables. Graphs are
+    Built from issue bodies via the adapter layer, plus the tracker's native blocking relationships
+    (*native_blockers*) where the tracker has them.  No DB tables. Graphs are
     cached per-repo for ``_GRAPH_CACHE_TTL`` seconds (180s) and invalidated
     on agent spawn or epic close. Milestone-filtered builds bypass the cache.
+
+    *unverified* names the issues whose native relationships could not be read: their blockers are
+    unknown, so `assess_suitability()` and `check_dependency_gate()` hold them as blocked.
+    *external_blockers* maps an issue to its open native blockers in another repository (``owner/repo#N``):
+    no node stands for them, yet they hold the issue the same way.
     """
 
-    def __init__(self, tasks: list[Task], *, requested: Iterable[int] | None = None) -> None:
+    def __init__(
+        self,
+        tasks: list[Task],
+        *,
+        requested: Iterable[int] | None = None,
+        native_blockers: Mapping[int, Iterable[int]] | None = None,
+        unverified: Iterable[int] = (),
+        external_blockers: Mapping[int, Iterable[str]] | None = None,
+    ) -> None:
         self._tasks: dict[int, Task] = {int(t.id): t for t in tasks}
         # When this graph was fetched (time.monotonic()), so a holder of a cached graph can say how old it is.
         self.fetched_at: float = time.monotonic()
@@ -178,9 +193,15 @@ class DependencyGraph:
         # reverse: rdeps[B] = {A} means A depends on B
         self._rdeps: dict[int, set[int]] = defaultdict(set)
 
+        self._unverified: frozenset[int] = frozenset(unverified)
+        self._external: dict[int, tuple[str, ...]] = {
+            int(issue): tuple(sorted(refs)) for issue, refs in (external_blockers or {}).items() if refs
+        }
+
         for task in tasks:
             tid = int(task.id)
             deps = parse_dependencies(task.body, exclude_self=tid)
+            deps |= {dep for dep in (native_blockers or {}).get(tid, ()) if dep != tid}
             self._deps[tid] = deps
             for dep in deps:
                 self._rdeps[dep].add(tid)
@@ -229,6 +250,14 @@ class DependencyGraph:
     def get_dependents(self, issue: int) -> set[int]:
         """Issues that directly depend on the given issue."""
         return set(self._rdeps.get(issue, set()))
+
+    def relationships_unverified(self, issue: int) -> bool:
+        """True when the issue's native tracker relationships could not be read, so its blockers are unknown."""
+        return issue in self._unverified
+
+    def external_blockers(self, issue: int) -> list[str]:
+        """The issue's open native blockers in another repository, as sorted ``owner/repo#N`` references."""
+        return list(self._external.get(issue, ()))
 
     def validate(self) -> ValidationResult:
         """Validate the DAG: detect cycles and missing references.
@@ -607,6 +636,54 @@ async def _with_every_open_issue(adapter: TaskAdapter, window: list[Task], miles
     return [*window, *older_open]
 
 
+async def _read_native_relationships(adapter: TaskAdapter, issue_ids: list[int]) -> NativeRelationships | None:
+    """The tracker's native blockers of *issue_ids*, or None when the tracker reads none.
+
+    The read is withheld while the GitHub API cooldown is active, and a raised error is no answer: either
+    way the issues it covers come back unverified. Every requested issue the adapter neither answered nor
+    marked is unverified too, so only an explicit empty answer reads as "no native blockers".
+    """
+    # An adapter without the method (a duck-typed one) has nothing to read, like the TaskAdapter default.
+    read = getattr(adapter, "get_native_relationships", None)
+    if not issue_ids or read is None:
+        return None
+    identity = getattr(adapter, "github_user", "")
+    try:
+        native = await read(issue_ids, should_skip=lambda: get_github_quota_tracker(identity).should_skip())
+    except Exception:  # noqa: BLE001 (an optional read whose issues stay unverified while the graph builds)
+        log.warning("build_dependency_graph.native_relationships_failed", issues=len(issue_ids), exc_info=True)
+        return NativeRelationships(unverified=frozenset(issue_ids))
+    # None is the adapter's "not supported"; anything else that is not a result (a test double) is treated alike.
+    if not isinstance(native, NativeRelationships):
+        return None
+    requested = set(issue_ids)
+    unverified = (native.unverified & requested) | (requested - set(native.blockers))
+    # An answer for an issue not asked about is dropped: each read speaks only for the issues it covers.
+    blockers = {
+        issue: deps for issue, deps in native.blockers.items() if issue in requested and issue not in unverified
+    }
+    external = {issue: refs for issue, refs in native.external.items() if issue in blockers and refs}
+    log.info(
+        "build_dependency_graph.native_relationships",
+        issues=len(issue_ids),
+        blocked=sum(1 for issue, deps in blockers.items() if deps or issue in external),
+        cross_repo=len(external),
+        unverified=len(unverified),
+    )
+    return NativeRelationships(blockers=blockers, unverified=frozenset(unverified), external=external)
+
+
+def _merge_native(first: NativeRelationships | None, second: NativeRelationships | None) -> NativeRelationships | None:
+    """Two native reads over disjoint issues as one; None only when neither tracker read answered."""
+    if first is None or second is None:
+        return first or second
+    return NativeRelationships(
+        blockers={**first.blockers, **second.blockers},
+        unverified=first.unverified | second.unverified,
+        external={**first.external, **second.external},
+    )
+
+
 async def build_dependency_graph(
     adapter: TaskAdapter,
     *,
@@ -624,6 +701,12 @@ async def build_dependency_graph(
     When *milestone* is provided, only tasks in that milestone are fetched.
     Dependencies outside the filtered set are fetched individually, and the graph's
     ``requested_issues`` names only the ones the milestone fetch returned.
+
+    The tracker's native blocking relationships (GitHub ``blocked_by`` and sub-issues) of the open
+    issues are read once per build and added as edges; a blocker they name outside the fetched set is
+    fetched individually like a body dependency. An issue whose relationships could not be read is
+    marked unverified on the graph. Only the listed open issues are read: every open issue is listed
+    unless *milestone* narrows the build, and a closed issue is never a candidate to hold.
 
     Results are cached per-repo for ``_GRAPH_CACHE_TTL`` seconds. Milestone-
     filtered builds bypass the cache (rare, manual-only path).
@@ -680,6 +763,23 @@ async def build_dependency_graph(
         deps = parse_dependencies(task.body, exclude_self=tid)
         all_dep_ids |= deps
 
+    native = await _read_native_relationships(
+        adapter, sorted(tid for tid, task in task_map.items() if task.state != TaskState.DONE)
+    )
+    native_ids: set[int] = set()
+    for native_deps in (native.blockers if native else {}).values():
+        native_ids |= native_deps
+    all_dep_ids |= native_ids
+    # The native read reports only open blockers, so one the listing had as DONE reopened in between:
+    # fetch it again rather than let its stale DONE satisfy the dependency. This relies on the adapter
+    # mapping only a closed issue to DONE (GitHub's does); the log makes a steady refetch visible.
+    stale_done = {dep for dep in native_ids if dep in task_map and task_map[dep].state == TaskState.DONE}
+    if stale_done:
+        log.info("build_dependency_graph.native_refetch_done", issues=sorted(stale_done))
+    for dep in stale_done:
+        # Dropped first, so a failed refetch leaves a missing reference, which blocks, never a satisfied one.
+        del task_map[dep]
+
     missing_ids = all_dep_ids - set(task_map.keys())
     if missing_ids:
 
@@ -691,11 +791,22 @@ async def build_dependency_graph(
                 return None
 
         results = await asyncio.gather(*[_fetch(mid) for mid in missing_ids])
-        for dep_task in results:
-            if dep_task is not None:
-                task_map[int(dep_task.id)] = dep_task
+        fetched = [dep_task for dep_task in results if dep_task is not None]
+        for dep_task in fetched:
+            task_map[int(dep_task.id)] = dep_task
+        # An open node fetched here was outside the first read: read its native blockers too, so it is never
+        # reported as having none. A blocker this second read names is not fetched again: it stays a missing
+        # reference, which blocks.
+        fetched_open = sorted(int(t.id) for t in fetched if t.state != TaskState.DONE)
+        native = _merge_native(native, await _read_native_relationships(adapter, fetched_open))
 
-    graph = DependencyGraph(list(task_map.values()), requested=requested)
+    graph = DependencyGraph(
+        list(task_map.values()),
+        requested=requested,
+        native_blockers=native.blockers if native else None,
+        unverified=native.unverified if native else (),
+        external_blockers=native.external if native else None,
+    )
     # Still returned when an invalidation raced it: this caller asked before it, only the cache must not keep it.
     if cacheable and _graph_cache_generation.get(repo_key, 0) == generation:
         _graph_cache[repo_key] = (time.monotonic(), graph)
