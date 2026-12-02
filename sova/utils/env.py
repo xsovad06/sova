@@ -358,6 +358,22 @@ _PASSTHROUGH_INELIGIBLE: frozenset[str] = CODEX_CREDENTIAL_VARS | OPENAI_CREDENT
 # remove these on a per-spawn basis without touching the shared default.
 ANTHROPIC_CREDENTIAL_VARS: frozenset[str] = frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"})
 
+# Variables that make git read a repository other than the one at ``cwd`` (a git hook exports GIT_DIR). Not in
+# ``SCRUBBED_VARS``: an agent working in a worktree may legitimately need them. A caller that must keep a child
+# off whatever repository launched SOVA passes them as ``extra_scrub``, or filters them out itself.
+GIT_LOCATION_VARS: frozenset[str] = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+    }
+)
+
 
 def configured_passthrough() -> tuple[str, ...]:
     """Read ``agent.env_passthrough`` without making config load fatal.
