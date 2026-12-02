@@ -1198,6 +1198,8 @@ def _isolate_home_config(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pyte
 
 def _redirect_home(monkeypatch: pytest.MonkeyPatch, fake_home: Path) -> None:
     monkeypatch.setattr(Path, "home", lambda: fake_home)
+    # The isolated Claude CLI directory resolves under $XDG_CACHE_HOME first; unset, it falls back to the fake home.
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     fake_config_dir = fake_home / ".config" / "sova"
 
     from sova.config import registry

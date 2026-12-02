@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -17,10 +18,10 @@ from sova.llm.cli_args import write_system_prompt_file
 from sova.llm.cli_output_parsing import extract_claude_cli_failure_detail
 from sova.llm.client import cached_enumeration, get_availability_cache
 from sova.llm.egress import scan_and_redact
-from sova.llm.errors import LLMInvocationError, classify_error
+from sova.llm.errors import ConfigurationError, LLMInvocationError, classify_error
 from sova.llm.models import CURATED_MODELS, LLMResult, ModelInfo, StreamEvent, build_claude_cli_result
 from sova.llm.provider import LLMProvider, ProviderCapabilities
-from sova.utils.env import configured_passthrough, scrub_agent_env
+from sova.utils.env import GIT_LOCATION_VARS, configured_passthrough, scrub_agent_env
 from sova.utils.logging import get_logger
 from sova.utils.shell import ShellResult, run, write_stdin_and_close
 
@@ -80,6 +81,7 @@ class ClaudeCodeProvider(LLMProvider):
         max_tokens: int | None = None,
         isolated: bool = False,
     ) -> LLMResult:
+        spawn_cwd = await asyncio.to_thread(_isolated_cwd) if isolated else cwd
         system_prompt_path = write_system_prompt_file(system_prompt) if system_prompt else None
         try:
             args = _build_args(
@@ -91,13 +93,13 @@ class ClaudeCodeProvider(LLMProvider):
                 isolated=isolated,
             )
 
-            log.info("llm.invoke", model=model, prompt_len=len(prompt))
+            log.info("llm.invoke", model=model, prompt_len=len(prompt), isolated=isolated)
 
             result = await run(
                 *args,
-                cwd=cwd,
+                cwd=spawn_cwd,
                 timeout=timeout,
-                env=scrub_agent_env(passthrough=configured_passthrough()),
+                env=_cli_env(isolated=isolated),
                 stdin=prompt,
             )
         finally:
@@ -342,7 +344,7 @@ def _claude_code_enumeration_identity(auth: dict) -> str:
     return f"claude-code:{email or 'unknown'}"
 
 
-async def _probe_model(model_id: str) -> bool:
+async def _probe_model(model_id: str, cwd: Path) -> bool:
     """Run a minimal claude -p turn with *model_id* and report whether it worked.
 
     A timeout (run() returns ShellResult(timed_out=True) rather than raising)
@@ -365,13 +367,16 @@ async def _probe_model(model_id: str) -> bool:
     a fork PR's contributor-controlled worktree) could execute commands with
     the authenticated user's privileges merely by being probed for model
     availability, since bypassPermissions mode otherwise loads whatever
-    project hooks and MCP config sit in the inherited cwd.
+    project hooks and MCP config sit in the inherited cwd. It also runs in
+    *cwd*, the _isolated_cwd() its caller resolved once for the whole pass,
+    like an isolated invoke(), so it never starts inside a worktree at all.
     """
     try:
         result = await run(
             *_build_args(model=model_id, output_format="json", isolated=True),
+            cwd=cwd,
             timeout=_MODEL_PROBE_TIMEOUT,
-            env=scrub_agent_env(passthrough=configured_passthrough()),
+            env=_cli_env(isolated=True),
             stdin="hi",
         )
     except OSError:
@@ -393,17 +398,96 @@ async def _probe_curated_models(identity: str) -> list[ModelInfo] | None:
     caller with an empty model list for the full enumeration TTL.
     ``cached_enumeration()`` turns ``None`` into the curated fallback without
     caching it, matching _enumerate_all_backends()'s handling of the same case.
+
+    The isolated directory is resolved once, before the first uncached probe.
+    When it is unusable (``ConfigurationError`` from _isolated_cwd()) no probe
+    can run: that local setup fault says nothing about any model, so this logs
+    it once and returns ``None`` (curated served, nothing cached), and the next
+    enumeration probes again once the directory is fixed.
     """
     cache = get_availability_cache()
     working: list[ModelInfo] = []
+    probe_cwd: Path | None = None
     for candidate in CURATED_MODELS:
         outcome = cache.get_probe_outcome(identity, candidate.id)
         if outcome is None:
-            outcome = await _probe_model(candidate.id)
+            if probe_cwd is None:
+                try:
+                    probe_cwd = await asyncio.to_thread(_isolated_cwd)
+                except ConfigurationError:
+                    log.warning("llm.model_probe.not_run", identity=identity, exc_info=True)
+                    return None
+            outcome = await _probe_model(candidate.id, probe_cwd)
             cache.set_probe_outcome(identity, candidate.id, outcome)
         if outcome:
             working.append(replace(candidate, source="probed"))
     return working or None
+
+
+def _cli_env(*, isolated: bool) -> dict[str, str]:
+    """Return the scrubbed environment for a Claude CLI child.
+
+    An isolated call also drops ``GIT_LOCATION_VARS``: a ``GIT_DIR`` or
+    ``GIT_WORK_TREE`` inherited from a git hook that launched SOVA would point
+    the CLI back at that repository from inside the empty _isolated_cwd(),
+    reopening the #1549 leak.
+    """
+    return scrub_agent_env(
+        passthrough=configured_passthrough(),
+        extra_scrub=GIT_LOCATION_VARS if isolated else (),
+    )
+
+
+def _isolated_cwd() -> Path:
+    """Return the one fixed, empty, non-git directory isolated CLI calls run in, creating it if needed.
+
+    Spawned from the caller's cwd, a tool-free call told the model that
+    checkout's path and repository state (#1549): a reviewer's cwd is the
+    primary checkout on ``main``, not the PR branch it reviews. An empty
+    non-git directory reports neither. Config is still resolved from the
+    caller's cwd in ``sova.llm.client``; only the subprocess cwd moves.
+
+    It lives in the user cache directory, ``$XDG_CACHE_HOME/sova/isolated-cwd``
+    (``~/.cache`` when that is unset or not absolute, per the XDG spec), not
+    under ``~/.config``, which dotfile setups often keep under Git. Pointing
+    ``XDG_CACHE_HOME`` elsewhere is the override for a cache that is in Git too.
+
+    The directory is fixed rather than fresh per call because the CLI files
+    each session under ``~/.claude/projects/<cwd slug>/``, and those
+    transcripts are the only record of what an isolated call sent and
+    returned.
+
+    ``mkdir(exist_ok=True)`` is idempotent, so concurrent isolated calls (the
+    panel's review chunks) need no lock. A directory that cannot be created
+    raises ``ConfigurationError`` instead of falling back to the caller's cwd:
+    a silent fallback would reopen the leak while looking like success. So
+    does one inside a Git worktree, since the CLI would then report that
+    repository's state, and one whose Git ancestry cannot be checked.
+
+    Synchronous filesystem work: async callers run it through
+    ``asyncio.to_thread()`` so a slow (network-mounted) home never blocks the
+    event loop.
+    """
+    cache_home = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(cache_home) if cache_home and Path(cache_home).is_absolute() else Path.home() / ".cache"
+    path = base / "sova" / "isolated-cwd"
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ConfigurationError(f"Cannot create the isolated Claude CLI working directory {path}: {exc}") from exc
+    try:
+        resolved = path.resolve()
+        git_owner = next((d for d in (resolved, *resolved.parents) if (d / ".git").exists()), None)
+    except OSError as exc:
+        raise ConfigurationError(
+            f"Cannot check whether the isolated Claude CLI working directory {path} is inside a Git worktree: {exc}"
+        ) from exc
+    if git_owner is not None:
+        raise ConfigurationError(
+            f"The isolated Claude CLI working directory {path} is inside the Git worktree {git_owner};"
+            " set XDG_CACHE_HOME to a directory outside any Git worktree"
+        )
+    return path
 
 
 def _partial_success_payload(result: ShellResult) -> dict | None:
