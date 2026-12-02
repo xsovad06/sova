@@ -158,12 +158,10 @@ Jinja2's `{{ var }}` uses HTML escaping, not JavaScript string escaping. A value
 <button data-slug="{{ slug | e }}" onclick="doThing(this.dataset.slug)">
 ```
 
-Inside a `<script>` block, write the value with `tojson`, which emits a complete, JS-safe string literal (`supervisor.html`'s `githubRepo`, `spec.html`'s `_issueNumber`). Never wrap `{{ var }}` in quotes by hand: a trailing backslash escapes the closing quote.
+A page's script gets server values from its one `<script type="application/json" id="page-data">` block, written with `tojson` (which escapes `<`, `>`, `&` and quotes, so the value cannot close the block) and read with `readPageData()` (`static/js/core/page.js`), never from Jinja interpolated into JavaScript. A template that has not moved its script yet (`_NOT_YET_MOVED` in `tests/test_template_inline_script.py`) still writes a value inside its `<script>` with `tojson` (`spec.html`'s `_issueNumber`). Never wrap `{{ var }}` in quotes by hand: a trailing backslash escapes the closing quote.
 
 ```html
-<script>
-var issueNumber = {{ issue_number | tojson }};
-</script>
+<script type="application/json" id="page-data">{{ {"issueNumber": issue_number}|tojson }}</script>
 ```
 
 ### Rendered Markdown
