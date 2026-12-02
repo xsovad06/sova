@@ -2,8 +2,8 @@
 
 ``POST /agents/planner/create-issues`` and ``POST /supervisor/plan/approve`` answer a partial failure with a 502
 whose ``detail`` is ``{message, results}``. These tests run the shipped JavaScript (``agent-cards.js`` as an ES
-module with its sibling modules stubbed, and ``_approvalFailure()`` cut out of ``supervisor.html``) against a fake
-DOM and fetch, so they check what the page does, not how its source is written.
+module with its sibling modules stubbed, and ``_approvalFailure()`` cut out of ``pages/supervisor/plan.js``) against a
+fake DOM and fetch, so they check what the page does, not how its source is written.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import pytest
 
 _DASHBOARD = Path(__file__).parent.parent / "sova" / "dashboard"
 _CARDS_JS = _DASHBOARD / "static" / "js" / "pages" / "agents" / "agent-cards.js"
-_SUPERVISOR_HTML = _DASHBOARD / "templates" / "supervisor.html"
+_SUPERVISOR_PLAN_JS = _DASHBOARD / "static" / "js" / "pages" / "supervisor" / "plan.js"
 _SETTINGS_WIDGETS_JS = _DASHBOARD / "static" / "js" / "pages" / "settings" / "widgets.js"
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is a dev requirement for dashboard JS tests")
@@ -186,9 +186,9 @@ class TestSupervisorApprovalFailure:
 
     @staticmethod
     def _function_source() -> str:
-        source = _SUPERVISOR_HTML.read_text(encoding="utf-8")
+        source = _SUPERVISOR_PLAN_JS.read_text(encoding="utf-8")
         match = re.search(r"async function _approvalFailure\(res\) \{.*?\n\}\n", source, re.DOTALL)
-        assert match, "_approvalFailure() not found in supervisor.html"
+        assert match, "_approvalFailure() not found in pages/supervisor/plan.js"
         return match.group(0)
 
     @pytest.mark.parametrize(

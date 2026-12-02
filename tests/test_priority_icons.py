@@ -10,7 +10,7 @@ from httpx import ASGITransport, AsyncClient
 
 from sova.adapters.priority import Priority
 from sova.dashboard.app import priorities_json, priority_icon
-from tests.conftest import agents_page_source
+from tests.conftest import agents_page_source, page_source
 from tests.core_js import core_js
 
 # Derived from the registry, so a new Priority level fails these tests until its icon ships.
@@ -21,6 +21,8 @@ def _template_source(template: str) -> str:
     """A dashboard template's source; the Agents page's JS lives in its ES modules, not the template."""
     if template == "agents.html":
         return agents_page_source()
+    if template == "supervisor.html":
+        return page_source("supervisor")
     return (Path(__file__).parent.parent / "sova" / "dashboard" / "templates" / template).read_text(encoding="utf-8")
 
 
@@ -181,10 +183,9 @@ class TestUndefinedPriorityRendering:
     """Verify undefined.svg is rendered when priority is missing in JS templates."""
 
     def test_supervisor_graph_renders_icon_without_priority(self) -> None:
-        path = Path(__file__).parent.parent / "sova" / "dashboard" / "templates" / "supervisor.html"
-        content = path.read_text()
+        content = page_source("supervisor")
         idx = content.find("Priority icon at bottom-left")
-        assert idx != -1, "Priority icon comment not found in supervisor.html"
+        assert idx != -1, "Priority icon comment not found in the supervisor page"
         block = content[idx : idx + 400]
         assert "if (n.priority)" not in block, "Supervisor graph still guards icon rendering behind if(n.priority)"
 

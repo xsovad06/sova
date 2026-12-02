@@ -242,17 +242,17 @@ class TestNoStragglerPriorityTables:
         assert not offenders, f"Straggler priority table(s) found outside the registry: {offenders}"
 
     def test_supervisor_priority_config_keys_subset_of_registry(self) -> None:
-        """supervisor.html's hand-kept PRIORITY_CONFIG color table must never
+        """The supervisor page's hand-kept PRIORITY_CONFIG color table must never
         name a level the shared registry doesn't have, so a level rename or
         removal in Priority is caught here instead of silently leaving a
         dead or colorless key.
         """
         repo_root = Path(__file__).parent.parent
-        path = repo_root / "sova" / "dashboard" / "templates" / "supervisor.html"
+        path = repo_root / "sova" / "dashboard" / "static" / "js" / "pages" / "supervisor" / "graph-model.js"
         text = read_text_or_none(path)
         assert text is not None
         match = re.search(r"const PRIORITY_CONFIG\s*=\s*\{(.*?)\n\};", text, re.DOTALL)
-        assert match, "PRIORITY_CONFIG not found in supervisor.html"
+        assert match, "PRIORITY_CONFIG not found in pages/supervisor/graph-model.js"
         keys = set(re.findall(r"(\w+)\s*:\s*\{", match.group(1)))
         assert keys, "no keys parsed out of PRIORITY_CONFIG"
         assert keys <= {p.value for p in Priority}

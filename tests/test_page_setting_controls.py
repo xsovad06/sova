@@ -17,6 +17,7 @@ from httpx import ASGITransport, AsyncClient
 
 from sova.dashboard.settings_meta import get_meta
 from tests.conftest import csrf_request_headers as _csrf_request_headers
+from tests.conftest import page_source
 
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
@@ -79,12 +80,12 @@ class TestSupervisorPage:
 
     async def test_on_off_saves_through_the_settings_path_only(self, client: AsyncClient) -> None:
         """The save starts or stops the daemon itself; separate start/stop calls would race it."""
-        html = (await client.get("/supervisor")).text
+        source = page_source("supervisor")
 
-        assert "mountSettingControls(document" in html
-        assert "/supervisor/start" not in html
-        assert "/supervisor/stop" not in html
-        assert "toggleSupervisor" not in html
+        assert "mountSettingControls(document" in source
+        assert "/supervisor/start" not in source
+        assert "/supervisor/stop" not in source
+        assert "toggleSupervisor" not in source
 
 
 class TestWorkPage:
@@ -153,10 +154,10 @@ class TestCodeRabbitAvailableWording:
     def test_work_supervisor_and_home_share_the_unlimited_and_available_wording(self) -> None:
         """One phrase for no limit ("No limit") and one for the figure ("N of M available") on every display."""
         header = _HEADER_JS.read_text(encoding="utf-8")
-        supervisor = (_TEMPLATES / "supervisor.html").read_text(encoding="utf-8")
+        supervisor = page_source("supervisor")
         home = (_TEMPLATES / "home.html").read_text(encoding="utf-8")
 
-        for name, text in (("header.js", header), ("supervisor.html", supervisor), ("home.html", home)):
+        for name, text in (("header.js", header), ("supervisor", supervisor), ("home.html", home)):
             assert "'No limit'" in text, f"{name} words an unlimited quota as No limit"
             assert "Unlimited" not in text, f"{name}: Unlimited would differ from the other displays"
         assert "' available'" in home, "home words the figure as available"
@@ -348,11 +349,7 @@ class TestStatusPollsDoNotOverwriteASave:
     async def test_the_poll_compares_the_save_count_before_pushing_its_value(
         self, client: AsyncClient, page: str, setter: str
     ) -> None:
-        from pathlib import Path
-
-        source = (Path(__file__).parent.parent / "sova" / "dashboard" / "templates" / f"{page}.html").read_text(
-            encoding="utf-8"
-        )
+        source = page_source(page)
 
         assert re.search(r"(const|var) savesBefore = settingSaveCount\(\);", source)
         assert re.search(r"settingSaveCount\(\) === savesBefore\)\s*" + setter, source)
