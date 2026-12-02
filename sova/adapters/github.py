@@ -248,7 +248,7 @@ class GitHubAdapter(TaskAdapter):
                     return {}
                 try:
                     return await self._read_native_relationship_chunk(chunk)
-                except Exception:  # noqa: BLE001 (a failed chunk holds only its own issues, other chunks keep theirs)
+                except Exception:  # noqa: BLE001 (a failed chunk holds only its own issues; other chunks keep theirs)
                     log.warning("native_relationships.chunk_failed", issues=len(chunk), exc_info=True)
                     return {}
 
