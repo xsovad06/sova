@@ -39,6 +39,22 @@ class TestPageScript:
         for name in set(re.findall(r"\b(_[A-Za-z]\w*)\b", handler)):
             assert re.search(rf"\b(?:let|const|var|function)\s+{name}\b", script), f"{name} is never declared"
 
+    def test_a_next_up_chip_calls_only_functions_in_module_scope(self) -> None:
+        """scrollToGraphNode() called applyHighlight(), which exists only inside renderGraph(), so a Next up chip
+        threw a ReferenceError and never selected its node. Every bare call in it must resolve at module scope."""
+        graph = (DASHBOARD_DIR / "static" / "js" / "pages" / "supervisor" / "graph.js").read_text(encoding="utf-8")
+        start = graph.index("export function scrollToGraphNode(")
+        body = graph[start : graph.index("\n}\n", start)]
+        imported = {n.strip() for m in re.findall(r"import \{([^}]*)\}", graph) for n in m.split(",")}
+        core_globals = {"showToast"}
+        for name in set(re.findall(r"(?<![\w.$])([A-Za-z_$][\w$]*)\(", body)) - {"if", "scrollToGraphNode"}:
+            declared = re.search(
+                rf"^(?:export )?(?:async )?function {re.escape(name)}\(|^(?:let|const|var) {re.escape(name)}\b",
+                graph,
+                re.M,
+            )
+            assert declared or name in imported or name in core_globals, f"{name}() is not in module scope"
+
     async def test_the_page_renders(self, client: AsyncClient) -> None:
         response = await client.get("/supervisor")
         assert response.status_code == 200
