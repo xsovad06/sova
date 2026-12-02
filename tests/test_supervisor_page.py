@@ -1,4 +1,4 @@
-"""The Supervisor page (templates/supervisor.html): its page script and its layout on the phone.
+"""The Supervisor page (templates/supervisor.html, static/js/pages/supervisor/): its script and its phone layout.
 
 There is no browser here, so the markup is asserted on the rendered page and the layout contract on the shipped
 stylesheet; the measured layout at 390 and 1440 px is checked by driving a real browser before merge.
@@ -16,27 +16,25 @@ from pathlib import Path
 import pytest
 from httpx import AsyncClient
 
-from tests.conftest import DASHBOARD_DIR
+from tests.conftest import DASHBOARD_DIR, page_source
 from tests.dashboard_helpers import css_rule as _rule
 from tests.dashboard_helpers import phone_css_block as _phone_block
 
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
-_TEMPLATE = (DASHBOARD_DIR / "templates" / "supervisor.html").read_text(encoding="utf-8")
+_STATUS_JS = (DASHBOARD_DIR / "static" / "js" / "pages" / "supervisor" / "status.js").read_text(encoding="utf-8")
 
 
 def _page_script() -> str:
-    """The page's own classic script block."""
-    scripts = _TEMPLATE[_TEMPLATE.index("{% block scripts %}") :]
-    start = scripts.index("<script>")
-    return scripts[start : scripts.index("</script>", start)]
+    """The page's ES modules (static/js/pages/supervisor/), after its template."""
+    return page_source("supervisor")
 
 
 class TestPageScript:
     def test_every_variable_the_unload_handler_reads_is_declared(self) -> None:
         """The page left its own socket for the shared one (subscribeSovaSocket); a handler still closing the old
         one threw a ReferenceError on every navigation away from the page."""
-        script = _page_script()
+        script = _STATUS_JS
         handler = script[script.index("addEventListener('beforeunload'") :]
         for name in set(re.findall(r"\b(_[A-Za-z]\w*)\b", handler)):
             assert re.search(rf"\b(?:let|const|var|function)\s+{name}\b", script), f"{name} is never declared"
@@ -73,7 +71,8 @@ class TestPhoneMarkup:
         assert 'class="sova-side-panel sova-graph-sheet"' in sheet
         assert "data-panel-close" in sheet
         assert 'id="graph-sheet-slot"' in sheet
-        assert "import { init } from '/static/js/pages/supervisor/graph-sheet.js';" in html
+        assert '<script type="module" src="/static/js/pages/supervisor/index.js">' in html
+        assert "from './graph-sheet.js';" in page_source("supervisor")
 
     async def test_the_switches_are_one_column_below_768_px(self, client: AsyncClient) -> None:
         html = (await client.get("/supervisor")).text

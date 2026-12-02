@@ -24,7 +24,7 @@ from sova.adapters.base import Task, TaskState
 from sova.dashboard.services import pr_service, work_state
 from sova.dashboard.services.work_state import WorkItemState, state_color, state_label
 from sova.supervisor.dependency_graph import DependencyGraph
-from tests.conftest import AGENTS_PAGE_JS_DIR, DASHBOARD_DIR, WORK_PAGE_JS_DIR
+from tests.conftest import AGENTS_PAGE_JS_DIR, DASHBOARD_DIR, WORK_PAGE_JS_DIR, page_source
 from tests.core_js import CORE_JS_DIR, NODE_CORE_JS_READER, core_js, core_js_paths, core_js_source, is_core_js
 
 _STATIC = DASHBOARD_DIR / "static"
@@ -2530,7 +2530,7 @@ class TestStateDisplayHasOneSource:
     def test_client_keeps_no_state_color_tables(self) -> None:
         for name in ("PR_STATE_COLORS", "ISSUE_STATE_COLORS", "prStateBadgeColor", "issueStateColor"):
             assert name not in _CORE_JS
-        supervisor = (_TEMPLATES / "supervisor.html").read_text(encoding="utf-8")
+        supervisor = page_source("supervisor")
         assert "function stateColor(" not in supervisor
         assert "function prStateColor(" not in supervisor
         assert "stateLabels" not in (_TEMPLATES / "queue.html").read_text(encoding="utf-8")
@@ -2814,7 +2814,7 @@ class TestOneStepLabelTable:
 class TestSupervisorGraphLegend:
     """The graph legend is built from the labels and tokens the API attaches to nodes, not a second palette."""
 
-    _SOURCE = (_TEMPLATES / "supervisor.html").read_text(encoding="utf-8")
+    _SOURCE = page_source("supervisor")
 
     def _legend_block(self) -> str:
         start = self._SOURCE.index("Dependency Graph <span")
@@ -2855,17 +2855,23 @@ class TestSupervisorGraphLegend:
 
     @staticmethod
     def _run_template_functions(names: list[str], expression: str) -> object:
-        """Evaluate `expression` in node against the named top-level functions of supervisor.html."""
+        """Evaluate `expression` in node against the named top-level functions of the supervisor page modules."""
         _require_node("node is required to run the graph functions")
         src = TestSupervisorGraphLegend._SOURCE
         parts = []
         for name in names:
             start = src.index(f"function {name}(")
             parts.append(src[start : src.index("\n}\n", start) + 2])
-        const = src[src.index("const GRAPH_DIM_OPACITY") : src.index("function nodeMode(")]
+        # The constants are exports of graph-model.js; node runs them as a plain script.
+        const = src[src.index("const GRAPH_DIM_OPACITY") : src.index("function nodeMode(")].replace("export ", "")
         badges_start = src.index("const DRAWER_MODE_BADGES")
         badges = src[badges_start : src.index("};\n", badges_start) + 3]
         esc = "const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n"
+        # The queue button names its handler through the shared dispatcher (pages/agents/actions.js).
+        esc += (
+            "const actionAttrs = (name, args) => ' data-action=\"' + name + '\" data-args=\"' + JSON.stringify(args)"
+            " + '\"';\n"
+        )
         # The drawer badges go through the core badge component, so the real one is evaluated with them.
         badge_start = _CORE_JS.index("var STATE_BADGE_CLASSES = {")
         badge_src = _CORE_JS[badge_start : _CORE_JS.index("\n};\n", badge_start) + 4]

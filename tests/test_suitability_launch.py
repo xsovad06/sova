@@ -1251,7 +1251,10 @@ class TestHumanOnlyOverrideConfirmText:
 
     @pytest.mark.parametrize(
         "path",
-        ["sova/dashboard/static/js/pages/agents/launch-modal.js", "sova/dashboard/templates/supervisor.html"],
+        [
+            "sova/dashboard/static/js/pages/agents/launch-modal.js",
+            "sova/dashboard/static/js/pages/supervisor/drawer.js",
+        ],
     )
     def test_confirm_warns_that_the_human_only_label_is_replaced(self, path: str) -> None:
         text = (Path(__file__).resolve().parent.parent / path).read_text(encoding="utf-8")

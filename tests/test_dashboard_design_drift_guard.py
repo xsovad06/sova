@@ -138,7 +138,8 @@ BASELINE: dict[str, dict[str, int]] = {
     },
     "hex_color": {
         "static/js/pages/settings/page.js": 1,
-        "templates/supervisor.html": 21,  # the milestone PALETTE bg/border tints (20) and the blocker orange-red
+        "static/js/pages/supervisor/graph.js": 20,  # the milestone PALETTE bg/border tints
+        "static/js/pages/supervisor/graph-model.js": 1,  # the blocker orange-red
         "templates/run_detail.html": 4,
         "templates/spec.html": 8,
     },

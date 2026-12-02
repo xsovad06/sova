@@ -1749,6 +1749,20 @@ def agents_page_source() -> str:
     return "\n".join(parts)
 
 
+def page_source(page: str) -> str:
+    """A page's template followed by every ES module in its `static/js/pages/<page>/` folder, as one string.
+
+    A moved page's script lives in its modules, not inline in `<page>.html` (#1278), so a source-level assertion
+    about its JS searches this. A function is still found by its `function name(` text, and each module keeps a
+    function's related constants beside it. Assert on markup against the rendered response instead.
+    """
+    parts = [(DASHBOARD_DIR / "templates" / f"{page}.html").read_text(encoding="utf-8")]
+    parts += [
+        p.read_text(encoding="utf-8") for p in sorted((DASHBOARD_DIR / "static" / "js" / "pages" / page).glob("*.js"))
+    ]
+    return "\n".join(parts)
+
+
 # Default date for commits that stand for settled history, well outside any
 # recency window an invariant applies.
 INVARIANT_REPO_EPOCH = "2020-01-01T12:00:00+00:00"

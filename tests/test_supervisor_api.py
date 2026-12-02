@@ -280,8 +280,11 @@ class TestSupervisorRouter:
             resp = await client.get("/supervisor")
             assert resp.status_code == 200
             assert "Supervisor" in resp.text
-            assert "let _hideDone = _lsGet('sova-graph-hide-done') !== '0';" in resp.text
-            assert "visibleNodes.forEach" in resp.text
+            assert '<script type="module" src="/static/js/pages/supervisor/index.js">' in resp.text
+            graph = await client.get("/static/js/pages/supervisor/graph.js")
+            assert graph.status_code == 200
+            assert "let _hideDone = _lsGet('sova-graph-hide-done') !== '0';" in graph.text
+            assert "visibleNodes.forEach" in graph.text
 
     async def test_get_status_with_daemon(self, app) -> None:
         from sova.dashboard.services.daemon_registry import set_daemon_registry
