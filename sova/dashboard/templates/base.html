@@ -313,8 +313,8 @@
         <span>Enable notifications to get alerts when agents finish work</span>
       </div>
       <div class="flex items-center gap-2">
-        <button type="button" onclick="requestNotificationPermission()" class="sova-btn sova-btn-primary sova-btn-xs">Enable</button>
-        <button type="button" onclick="dismissPermissionBanner()" class="sova-btn sova-btn-ghost sova-btn-xs">Dismiss</button>
+        <button type="button" id="notif-permission-enable" class="sova-btn sova-btn-primary sova-btn-xs">Enable</button>
+        <button type="button" id="notif-permission-dismiss" class="sova-btn sova-btn-ghost sova-btn-xs">Dismiss</button>
       </div>
     </div>
     {% block content %}{% endblock %}
@@ -333,7 +333,7 @@
           </div>
           <span id="global-batch-progress-text" class="text-xs text-gray-400 whitespace-nowrap"></span>
         </div>
-        <button type="button" id="global-batch-cancel-btn" onclick="cancelGlobalBatch()" class="sova-btn sova-btn-danger sova-btn-xs">
+        <button type="button" id="global-batch-cancel-btn" class="sova-btn sova-btn-danger sova-btn-xs">
           Cancel
         </button>
       </div>

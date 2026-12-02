@@ -1,8 +1,8 @@
 // The dependency graph: loading and drawing it, its legend, zoom and Show/Hide Done, and centring a node.
 // The graph state (zoom, selection, the last payload) is private here; other modules call the exported functions.
 
-import { registerActions } from '../agents/actions.js';
-import { apiBase, prefix } from './context.js';
+import { registerActions } from '../../components/actions.js';
+import { prefix } from './context.js';
 import { hideDrawer, showDrawer } from './drawer.js';
 import {
   GRAPH_DIM_OPACITY, GRAPH_DIMMED_MODES, GRAPH_MODE_BADGES, _computeGraphKey, isDoneState, nodeMode, priorityColor,
@@ -17,6 +17,8 @@ let _selectedNodeId = null;
 let _fitTransform = null;
 let _savedTransform = null;  // user's current pan/zoom, preserved across re-renders
 let _lastGraphData = null;
+// The socket, its reconnect, Poll Now and the poll can each start a load: only the latest one may draw (as next-up.js).
+let _graphSeq = 0;
 // The drawn graph's highlight pass, kept so a Next up chip can select a node without a redraw.
 let _applyHighlight = () => {};
 
@@ -49,15 +51,26 @@ function _updateHideDoneBtn() {
   if (btn) btn.textContent = _hideDone ? 'Show Done' : 'Hide Done';
 }
 
+// A message (an error, no nodes) replaces the graph: drop the payload and the drawing, so Show/Hide Done cannot redraw
+// a stale graph beside it and the next good payload redraws even if it matches the last one drawn.
+function _dropGraph() {
+  _graphKey = null;
+  _lastGraphData = null;
+  d3.select('#graph-svg').selectAll('*').remove();
+}
+
 export async function loadGraph() {
+  const seq = ++_graphSeq;
   const nextUpDue = isNextUpDue();
   if (nextUpDue) loadNextUp();
   const loading = document.getElementById('graph-loading');
   const errorEl = document.getElementById('graph-error');
 
   try {
-    const res = await fetch(`${apiBase}/dependencies/graph`);
+    const res = await fetch(apiUrl(`/dependencies/graph`));
+    if (seq !== _graphSeq) return;
     if (!res.ok) {
+      _dropGraph();
       loading.classList.add('hidden');
       errorEl.classList.remove('hidden');
       if (res.status === 503) {
@@ -85,9 +98,11 @@ export async function loadGraph() {
       return;
     }
     const data = await res.json();
+    if (seq !== _graphSeq) return;
     loading.classList.add('hidden');
 
     if (!data.nodes || data.nodes.length === 0) {
+      _dropGraph();
       renderStateLegend([]);
       errorEl.classList.remove('hidden');
       errorEl.innerHTML = emptyStateHtml('No issues with dependencies found');
@@ -106,9 +121,11 @@ export async function loadGraph() {
     _lastGraphData = data;
     renderGraph(data);
   } catch (e) {
+    if (seq !== _graphSeq) return;
+    _dropGraph();
     loading.classList.add('hidden');
     errorEl.classList.remove('hidden');
-    errorEl.innerHTML = `<p class="text-sm text-gray-500">Failed to load graph: ${e.message}</p>`;
+    errorEl.innerHTML = `<p class="text-sm text-gray-500">Failed to load graph: ${esc(e.message)}</p>`;
   }
 }
 
@@ -116,7 +133,10 @@ export async function loadGraph() {
 // lists exactly the colors the graph draws and cannot drift from them (work_state.py owns both).
 function renderStateLegend(nodes) {
   document.querySelectorAll('[data-mode-badge]').forEach(pill => {
-    const hex = stateHex(GRAPH_MODE_BADGES[pill.dataset.modeBadge].token);
+    // A pill the table does not know is left unstyled rather than stopping the legend and the graph after it.
+    const badge = GRAPH_MODE_BADGES[pill.dataset.modeBadge];
+    if (!badge) return;
+    const hex = stateHex(badge.token);
     pill.style.borderColor = hex;
     pill.style.backgroundColor = `color-mix(in srgb, ${hex} 20%, transparent)`;
   });
@@ -174,10 +194,10 @@ function renderGraph(data) {
     msMap.get(m).push(n);
   });
   // Sort within each group by (global tier, priority, id) so high-priority items appear first.
+  const order = _priorityRankMap();  // core/priority.js
   msMap.forEach(nodes => nodes.sort((a, b) => {
     const td = (tierMap[a.id] ?? 0) - (tierMap[b.id] ?? 0);
     if (td !== 0) return td;
-    const order = _priorityRankMap();
     const pa = order[a.priority || ''] ?? 99;
     const pb = order[b.priority || ''] ?? 99;
     const pd = pa - pb;

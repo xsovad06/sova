@@ -1,8 +1,7 @@
 // The header (the supervisor switch and Poll Now) and the side panels: status, CodeRabbit quota, CI budget and
 // planner health.
 
-import { registerActions } from '../agents/actions.js';
-import { apiBase } from './context.js';
+import { registerActions } from '../../components/actions.js';
 import { loadDecisions } from './decisions.js';
 import { invalidateGraph, loadGraph } from './graph.js';
 import { loadPlan } from './plan.js';
@@ -21,7 +20,7 @@ function _confirmRunning() {
   let attempts = 0;
   _confirmPoll = setInterval(async () => {
     attempts++;
-    const res = await fetch(`${apiBase}/supervisor/status`).catch(() => null);
+    const res = await fetch(apiUrl(`/supervisor/status`)).catch(() => null);
     const data = res && res.ok ? await res.json().catch(() => ({})) : {};
     if (data.running || attempts >= 5) {
       _stopConfirmPoll();
@@ -37,7 +36,9 @@ export async function loadStatus() {
   try {
     // A save that completes while this request is in flight makes its answer stale for the header switch.
     const savesBefore = settingSaveCount();
-    const res = await fetch(`${apiBase}/supervisor/status`);
+    const res = await fetch(apiUrl(`/supervisor/status`));
+    // A failed request keeps the last known state: an error body has no `enabled`, which would read as disabled.
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     const label = document.getElementById('supervisor-toggle-label');
     const pollBtn = document.getElementById('poll-btn');
@@ -81,7 +82,7 @@ export async function loadStatus() {
 // Quota
 export async function loadQuota() {
   try {
-    const res = await fetch(`${apiBase}/quota/coderabbit`);
+    const res = await fetch(apiUrl(`/quota/coderabbit`));
     if (!res.ok) {
       document.getElementById('quota-panel').innerHTML = '<p class="text-xs text-gray-500">CodeRabbit quota tracking not configured</p>';
       return;
@@ -110,7 +111,7 @@ export async function loadQuota() {
 // CI Budget
 export async function loadCIBudget() {
   try {
-    const res = await fetch(`${apiBase}/supervisor/ci-budget`);
+    const res = await fetch(apiUrl(`/supervisor/ci-budget`));
     if (!res.ok) {
       document.getElementById('ci-budget-panel').innerHTML = '<p class="text-xs text-gray-500">CI budget data unavailable</p>';
       return;
@@ -157,7 +158,7 @@ let _plannerHealthAutoPolled = false;
 export async function loadPlannerHealth() {
   const panel = document.getElementById('planner-health-panel');
   try {
-    const res = await fetch(`${apiBase}/supervisor/planner-health`);
+    const res = await fetch(apiUrl(`/supervisor/planner-health`));
     if (!res.ok) {
       panel.innerHTML = '<p class="text-xs text-gray-500">Planner health data unavailable</p>';
       return;
@@ -173,7 +174,7 @@ export async function loadPlannerHealth() {
       // planning genuinely disabled just gets one harmless extra poll call.
       if (!_plannerHealthAutoPolled) {
         _plannerHealthAutoPolled = true;
-        fetch(`${apiBase}/supervisor/poll`, { method: 'POST' })
+        fetch(apiUrl(`/supervisor/poll`), { method: 'POST' })
           .then(() => setTimeout(loadPlannerHealth, 3000))
           .catch(() => {});
       }
@@ -198,7 +199,13 @@ async function triggerPoll() {
   btn.disabled = true;
   btn.textContent = 'Polling...';
   try {
-    await fetch(`${apiBase}/supervisor/poll`, { method: 'POST' });
+    const res = await fetch(apiUrl(`/supervisor/poll`), { method: 'POST' });
+    if (!res.ok) {
+      showToast(await getErrorDetail(res, 'Poll failed'), 'error');
+      btn.disabled = false;
+      btn.textContent = 'Poll Now';
+      return;
+    }
     setTimeout(() => {
       loadDecisions(); loadQuota(); loadCIBudget();
       invalidateGraph(); // force graph refresh after manual poll
@@ -225,7 +232,5 @@ export function init() {
     },
   });
   registerActions({ 'supervisor-poll': triggerPoll });
-  window.addEventListener('beforeunload', () => {
-    if (_confirmPoll) { clearInterval(_confirmPoll); _confirmPoll = null; }
-  });
+  window.addEventListener('beforeunload', _stopConfirmPoll);
 }

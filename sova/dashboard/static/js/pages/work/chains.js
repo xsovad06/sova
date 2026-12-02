@@ -1,4 +1,4 @@
-import { actionAttrs } from '../agents/actions.js';
+import { actionAttrs } from '../../components/actions.js';
 import { getBoard, iconHtml, onBoard } from './board.js';
 import { onSelectionChange, relationClass } from './selection.js';
 

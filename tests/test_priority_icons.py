@@ -10,7 +10,7 @@ from httpx import ASGITransport, AsyncClient
 
 from sova.adapters.priority import Priority
 from sova.dashboard.app import priorities_json, priority_icon
-from tests.conftest import agents_page_source, page_source
+from tests.conftest import DASHBOARD_DIR, agents_page_source, page_source
 from tests.core_js import core_js
 
 # Derived from the registry, so a new Priority level fails these tests until its icon ships.
@@ -18,12 +18,17 @@ _ICON_NAMES = [p.icon for p in Priority]
 
 
 def _template_source(template: str) -> str:
-    """A dashboard template's source; the Agents page's JS lives in its ES modules, not the template."""
+    """A page's template plus its ES modules, so a check on a moved page still reads the page's JS.
+
+    "agents.html" stands for the Work page, whose modules span pages/agents/ and pages/work/. Any other page with a
+    `static/js/pages/<page>/` folder reads through page_source(), so a page moved later needs no edit here.
+    """
     if template == "agents.html":
         return agents_page_source()
-    if template in ("supervisor.html", "queue.html"):
-        return page_source(template.removesuffix(".html"))
-    return (Path(__file__).parent.parent / "sova" / "dashboard" / "templates" / template).read_text(encoding="utf-8")
+    stem = template.removesuffix(".html")
+    if (DASHBOARD_DIR / "static" / "js" / "pages" / stem).is_dir():
+        return page_source(stem)
+    return (DASHBOARD_DIR / "templates" / template).read_text(encoding="utf-8")
 
 
 # Uses the shared per-worker in-memory DB, emptied before each test

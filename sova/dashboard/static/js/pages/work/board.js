@@ -1,4 +1,4 @@
-import { actionAttrs } from '../agents/actions.js';
+import { actionAttrs } from '../../components/actions.js';
 import { _updateApiHealthBanner } from '../agents/live-status.js';
 import { diffSizeColor, diffSizeLabel, formatAgeBadge, humanStep, stepProgress } from '../agents/render-utils.js';
 import { renderHeader } from './header.js';

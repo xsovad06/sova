@@ -206,6 +206,7 @@
   <div class="flex items-center justify-between mb-3">
     <h3 class="text-sm font-medium text-gray-300">Activity Stream</h3>
     <div class="flex items-center gap-2">
+      {#- Both filters reload the stream on change: pages/supervisor/decisions.js binds them. -#}
       <select id="filter-component" class="text-xs bg-surface border border-gray-700/50 rounded px-2 py-1 text-gray-400">
         <option value="">All components</option>
         <option value="progression">Progression</option>

@@ -1,7 +1,7 @@
 // The queue list: the issues grouped by state and phase, each card's badges and Start button, and the selection
 // the bulk bar acts on. The loaded issues and the selection are private here; other modules use the functions below.
 
-import { registerActions } from '../agents/actions.js';
+import { registerActions } from '../../components/actions.js';
 import { getFilteredItems, hasActiveFilters, populateFilterDropdowns } from './filters.js';
 
 var milestoneStyles = {
@@ -73,12 +73,11 @@ function renderRunStatusBadge(item) {
     return '<a href="' + prefix + '/work" class="flex items-center gap-1 px-2 py-1 rounded text-xs bg-accent-green/15 text-accent-green">' +
       '<span class="w-1.5 h-1.5 rounded-full bg-accent-green animate-pulse"></span>Running</a>';
   }
+  var ago = run.ended_at ? timeAgo(run.ended_at) : '';
   if (run.status === 'done') {
-    var ago = run.ended_at ? timeAgo(run.ended_at) : '';
     return badgeHtml('Done ' + ago, {color: 'green'});
   }
   if (run.status === 'failed') {
-    var ago = run.ended_at ? timeAgo(run.ended_at) : '';
     return badgeHtml('Failed ' + ago, {color: 'red'});
   }
   if (run.status === 'interrupted') {
@@ -122,6 +121,7 @@ function renderStartButton(item) {
   return sovaBtn(label, {
     variant: 'primary',
     tooltip: tooltip,
+    // sovaBtn() escapes every attrs value (core/components.js _attrsHtml), so the JSON's quotes stay inside it.
     attrs: {
       'data-action': 'queue-start',
       'data-args': JSON.stringify([String(item.issue), role]),
@@ -289,7 +289,7 @@ export function updateSelectionUI() {
   }
 
   bar.classList.remove('hidden');
-  bar.style.bottom = _globalBatchId ? '48px' : '0';
+  bar.style.bottom = globalBatchRunning() ? '48px' : '0';
   countEl.textContent = count + ' selected';
 
   var states = Object.values(selectedItems).map(function(v) { return v.state; });
@@ -302,7 +302,7 @@ export function updateSelectionUI() {
   var hardenBtn = document.getElementById('bulk-harden-btn');
   var runBtn = document.getElementById('bulk-run-btn');
 
-  var batchRunning = !!_globalBatchId;
+  var batchRunning = globalBatchRunning();
   triageBtn.disabled = triageCount === 0 || batchRunning;
   triageBtn.textContent = triageCount > 0 ? 'Triage (' + triageCount + ')' : 'Triage';
 
@@ -425,4 +425,6 @@ export function init() {
     if (cb) toggleSelection(cb.dataset.selectIssue, cb.dataset.selectState);
   });
   registerActions({ 'queue-deselect': function() { deselectAll(); } });
+  // A batch started or cleared (here, or found running on the server) moves the bulk bar and toggles its buttons.
+  document.addEventListener('sova:batch-change', function() { updateSelectionUI(); });
 }

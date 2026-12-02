@@ -452,8 +452,9 @@ class TestColorTable:
             if path.name == "colors.js":
                 names |= set(re.findall(r"'[\w-]+':\s*'(\w+)'", _slice("var _STATE_HEX_KEYS", "};")))
             if names:
-                used[path.name] = names
-        assert "graph.js" in used, "the supervisor graph passes literal color names"
+                # Keyed by the path, not the name: several page folders share an index.js or a context.js.
+                used[path.relative_to(DASHBOARD_DIR).as_posix()] = names
+        assert "static/js/pages/supervisor/graph.js" in used, "the supervisor graph passes literal color names"
         unknown = {file: sorted(names - known) for file, names in used.items() if names - known}
         assert unknown == {}
 

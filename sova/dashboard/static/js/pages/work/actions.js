@@ -1,4 +1,4 @@
-import { registerActions } from '../agents/actions.js';
+import { registerActions } from '../../components/actions.js';
 import { openLog } from '../agents/log-viewer.js';
 import { loadBoard, setDragging, showStage, toggleGroup, toggleHidden } from './board.js';
 import { isSelected, select } from './selection.js';

@@ -1,15 +1,17 @@
 // The step list: one row per step, expandable, with the agent output pane on the step that failed or ran last, and
 // the rows a live patch inserts or brings up to date. The output pane and its stream are private here.
 
-import { actionAttrs, registerActions } from '../agents/actions.js';
+import { actionAttrs, registerActions } from '../../components/actions.js';
 import { safeStepId } from './context.js';
 
 var _outputTargetStep = null;
 // The agent output pane and its stream (core/output.js, shared with the Work page log viewer). The renderer keeps the lines, so
 // renderStepList() can draw them into a rebuilt pane without reopening the stream (a paused or awaiting_approval
-// run still streams: sovaOutputFinished() is the one "finished" rule).
-var _outputRenderer = sovaOutputRenderer();
-var _outputStream = sovaOutputStream(_outputRenderer);
+// run still streams: sovaOutputFinished() is the one "finished" rule). Both are created in init(), not at import, so a
+// failure there is caught and named by initPageModules(). Every use checks they exist, so the step list, the run
+// header, resources and history still render without an output pane.
+var _outputRenderer = null;
+var _outputStream = null;
 
 // Step-row status colors, read by _stepRowHtml() so a patched row matches a rendered one.
 function _stepStatusClasses(status) {
@@ -169,6 +171,7 @@ function _showOutput(run, targetId, scrollState) {
   }
   _outputPane = pane;
   _outputPaneRun = run.id;
+  if (!_outputStream) return;
   _outputRenderer.setTarget(pane);
   _outputStream.ensure(run.id, run.status);
 }
@@ -215,6 +218,7 @@ export function renderStepList(steps, run) {
   } else {
     _outputPane = null;
     _outputPaneRun = null;
+    if (!_outputStream) return;
     _outputRenderer.setTarget(null);
     _outputStream.stop();
     _outputRenderer.clear();
@@ -276,7 +280,7 @@ export function scrollToStep(stepName) {
 
 // Tells the attached pane's stream the run's status (see patchRunHeader()); a page with no pane has no stream.
 export function ensureOutputStream(run) {
-  if (_outputPane !== null) _outputStream.ensure(run.id, run.status);
+  if (_outputPane !== null && _outputStream) _outputStream.ensure(run.id, run.status);
 }
 
 export function init() {
@@ -285,4 +289,7 @@ export function init() {
     'steps-expand-all': expandAllSteps,
     'steps-collapse-all': collapseAllSteps,
   });
+  // The uses check _outputStream, which is set last: a renderer without its stream is never attached to a pane.
+  _outputRenderer = sovaOutputRenderer();
+  _outputStream = sovaOutputStream(_outputRenderer);
 }

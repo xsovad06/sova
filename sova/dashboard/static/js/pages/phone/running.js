@@ -7,7 +7,7 @@
 // run id, so one tap cannot be sent twice. A run the dashboard did not start (`sova run` in a terminal) answers 409
 // with a reason, which the row shows until dismissed.
 
-import { registerActions } from '../agents/actions.js';
+import { registerActions } from '../../components/actions.js';
 import { humanStep, stepProgress } from '../agents/render-utils.js';
 import { iconHtml, postJson, setSectionError, setSectionHtml } from './api.js';
 import { onTitles, titleOf } from './summary.js';
