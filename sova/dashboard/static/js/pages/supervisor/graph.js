@@ -17,6 +17,8 @@ let _selectedNodeId = null;
 let _fitTransform = null;
 let _savedTransform = null;  // user's current pan/zoom, preserved across re-renders
 let _lastGraphData = null;
+// The drawn graph's highlight pass, kept so a Next up chip can select a node without a redraw.
+let _applyHighlight = () => {};
 
 function _lsGet(key) {
   try { return localStorage.getItem(key); } catch { return null; }
@@ -450,6 +452,7 @@ function renderGraph(data) {
     return visited;
   }
 
+  _applyHighlight = applyHighlight;
   function applyHighlight() {
     const id = _selectedNodeId;
     const ancestors   = id != null ? bfsSet(id, adjDeps)       : new Set();
@@ -840,7 +843,7 @@ export function scrollToGraphNode(issueNum) {
   const nodeEl = document.querySelector(`.dep-node[data-issue="${issueNum}"]`);
   if (!nodeEl) return;
   _selectedNodeId = issueNum;
-  applyHighlight();
+  _applyHighlight();
 
   const nodeRect = nodeEl.querySelector('rect.node-bg');
   if (nodeRect) {
