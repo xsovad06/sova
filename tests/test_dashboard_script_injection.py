@@ -94,6 +94,16 @@ def _render_questions_source() -> str:
     return source[start : source.index("\n}\n", start) + 2]
 
 
+def _page_value(html: str, name: str) -> object:
+    """A server value written into a page: a key of its page-data block, or a `var` a page not moved yet declares."""
+    block = re.search(r'<script type="application/json" id="page-data">(.*?)</script>', html, re.DOTALL)
+    data = json.loads(block.group(1)) if block else {}
+    if name in data:
+        return data[name]
+    line = next(line for line in html.splitlines() if f"var {name} = " in line)
+    return json.loads(line.split(" = ", 1)[1].strip().removesuffix(";"))
+
+
 def _run(tmp_path: Path, *, marked: bool, purify: bool, calls: list[list[object]]) -> dict:
     if shutil.which("node") is None:
         pytest.skip("node is required to run the dashboard template scripts")
@@ -214,14 +224,13 @@ class TestNumericPagePathLiterals:
     """
 
     @pytest.mark.parametrize(
-        ("path", "var"), [("/lifecycle/42", "_ISSUE_NUMBER"), ("/work/7", "_RUN_ID")], ids=["lifecycle", "run"]
+        ("path", "name"), [("/lifecycle/42", "_ISSUE_NUMBER"), ("/work/7", "runId")], ids=["lifecycle", "run"]
     )
-    async def test_the_value_is_a_number_literal(self, dashboard_app, path: str, var: str) -> None:
+    async def test_the_value_is_a_number_literal(self, dashboard_app, path: str, name: str) -> None:
         async with AsyncClient(transport=ASGITransport(app=dashboard_app), base_url="http://test") as client:
             resp = await client.get(path)
         assert resp.status_code == 200
-        line = next(line for line in resp.text.splitlines() if f"var {var} = " in line)
-        assert isinstance(json.loads(line.split(" = ", 1)[1].strip().removesuffix(";")), int)
+        assert isinstance(_page_value(resp.text, name), int)
 
     @pytest.mark.parametrize("prefix", ["/lifecycle/", "/work/"])
     async def test_a_markup_path_segment_renders_no_page(self, dashboard_app, prefix: str) -> None:

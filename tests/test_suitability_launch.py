@@ -813,7 +813,8 @@ class TestRouters:
         assert start.call_args.kwargs["role"] == "researcher"
 
     async def test_agents_start_enforces_on_a_resume_from_the_run_page(self, client: AsyncClient) -> None:
-        # run_detail.html's resumeRun() sends exactly this body: force does not imply the override.
+        # The run page's resumeRun() (pages/run_detail/controls.js) sends exactly this body: force does not imply
+        # the override.
         start = AsyncMock(return_value=_BLOCKED)
         with patch("sova.dashboard.services.control_service.start_agent", start):
             resp = await client.post(

@@ -20,6 +20,7 @@ from structlog.testing import capture_logs
 
 from sova.db.models import ResourceSampleRecord, ResourceSummaryRecord, TaskRun
 from sova.db.session import get_session
+from tests.conftest import page_source
 from tests.core_js import core_js_bundle
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -1612,7 +1613,7 @@ class TestCpuRenderingInTheClient:
 
     def test_the_pages_format_cpu_through_the_shared_helpers(self) -> None:
         widget = (self._STATIC / "js" / "components" / "resource-widget.js").read_text(encoding="utf-8")
-        run_detail = (self._TEMPLATES / "run_detail.html").read_text(encoding="utf-8")
+        run_detail = page_source("run_detail")
         assert "formatCpuPercent(sys.cpu_percent)" in widget
         assert widget.count("formatCpuPercent(") == 1
         assert "formatCpuCores(a.cpu_percent)" in widget
@@ -1624,6 +1625,6 @@ class TestCpuRenderingInTheClient:
         assert not re.search(r"Math\.min\([^)]*cpu[^)]*100", widget + run_detail)
 
     def test_the_run_chart_skips_a_null_sample_instead_of_plotting_nan(self) -> None:
-        run_detail = (self._TEMPLATES / "run_detail.html").read_text(encoding="utf-8")
+        run_detail = page_source("run_detail")
         assert "s.cpu_percent != null ? parseFloat(s.cpu_percent) / 100 : null" in run_detail
         assert "if (vals[j] === null)" in run_detail

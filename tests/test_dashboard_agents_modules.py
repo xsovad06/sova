@@ -2806,7 +2806,7 @@ class TestOneStepLabelTable:
         ]
 
     def test_the_run_page_names_its_steps_from_the_table(self) -> None:
-        run_detail = (_TEMPLATES / "run_detail.html").read_text(encoding="utf-8")
+        run_detail = page_source("run_detail")
         assert "stepShortLabel(s.step_name)" in run_detail
         assert "STEP_LABELS" not in run_detail
 
@@ -3842,11 +3842,11 @@ const container = {{
   querySelectorAll: () => [seg],
 }};
 const scrolled = [];
-const scrollToStep = (s) => scrolled.push(s);
+const onStep = (s) => scrolled.push(s);
 {fn}
-initInteractivePipeline(container);
-initInteractivePipeline(container);
-initInteractivePipeline(container);
+initInteractivePipeline(container, onStep);
+initInteractivePipeline(container, onStep);
+initInteractivePipeline(container, onStep);
 const click = {{ target: {{ closest: () => seg }} }};
 handlers.forEach((h) => h(click));
 console.log(JSON.stringify({{ handlers: handlers.size, scrolled }}));
@@ -3859,7 +3859,7 @@ console.log(JSON.stringify({{ handlers: handlers.size, scrolled }}));
 class TestLiveRunDetailAndQueueRendering:
     """Source guards for the pages that patch in place instead of rebuilding on every update."""
 
-    _RUN_DETAIL = (_TEMPLATES / "run_detail.html").read_text(encoding="utf-8")
+    _RUN_DETAIL = page_source("run_detail")
     _QUEUE = (_TEMPLATES / "queue.html").read_text(encoding="utf-8")
 
     @staticmethod
@@ -4094,6 +4094,7 @@ console.log(JSON.stringify({{ initial, seeded, unchanged, withPr, final,
         insert = self._function(self._RUN_DETAIL, "_insertStepRow")
         sync = self._function(self._RUN_DETAIL, "_syncStepRow")
         element = self._function(self._RUN_DETAIL, "_stepRowElement")
+        ensure = self._function(self._RUN_DETAIL, "ensureOutputStream")
         script = f"""
 const order = [];
 const rows = {{}};
@@ -4130,6 +4131,7 @@ const _outputStream = {{ ensure: (id, status) => ensured.push([id, status]) }};
 {element}
 {insert}
 {sync}
+{ensure}
 {patch_fn}
 const run = {{ id: 7, status: 'running' }};
 patchRunHeader(run, [{{ step_name: 'sync', status: 'running' }}]);
@@ -4313,6 +4315,7 @@ const _startRunStatusChannel = () => {};
 const loadResources = () => {};
 const loadRunChain = () => {};
 const initInteractivePipeline = () => {};
+const scrollToStep = () => {};
 const issueOrPrLink = () => '';
 const roleColor = () => ({ bg: '', text: '' });
 const formatRole = (r) => r;
@@ -4352,7 +4355,7 @@ __FUNCTIONS__
             "_isLive _renderRunInfo _setRunStatusAndCost _renderPipelineBar _applyActionButtons _stepStatusClasses "
             "_stepRowElement _insertStepRow _syncStepRow patchRunHeader renderRunDetail _stopRunStatusChannel "
             "_runRefreshBackoff _refreshRun _checkWaitingRun "
-            "_handleRunStatusMessage"
+            "_handleRunStatusMessage ensureOutputStream"
         ).split()
         funcs = "\n".join(self._fn_src(self._RUN_DETAIL, n) for n in names)
         page = self._RUN_PAGE.replace("__TERMINAL__", self._terminal_decl()).replace("__FUNCTIONS__", funcs)

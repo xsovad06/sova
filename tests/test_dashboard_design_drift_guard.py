@@ -140,7 +140,7 @@ BASELINE: dict[str, dict[str, int]] = {
         "static/js/pages/settings/page.js": 1,
         "static/js/pages/supervisor/graph.js": 20,  # the milestone PALETTE bg/border tints
         "static/js/pages/supervisor/graph-model.js": 1,  # the blocker orange-red
-        "templates/run_detail.html": 4,
+        "static/js/pages/run_detail/resources.js": 4,
         "templates/spec.html": 8,
     },
     "modal_shell": {},

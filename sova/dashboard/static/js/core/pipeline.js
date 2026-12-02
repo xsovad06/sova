@@ -120,7 +120,9 @@ function renderStepPipeline(currentStep, role, compact, pipelineVariant, opts) {
   return barHtml;
 }
 
-function initInteractivePipeline(container) {
+// A click on a step segment marks it active and passes its step name to onStep (the run page scrolls to that
+// step's row).
+function initInteractivePipeline(container, onStep) {
   if (container._sovaPipelineHandler) {
     container.removeEventListener('click', container._sovaPipelineHandler);
   }
@@ -135,9 +137,7 @@ function initInteractivePipeline(container) {
     segs.forEach(function(s) { s.classList.remove('sova-step-active'); });
     seg.classList.add('sova-step-active');
 
-    if (typeof scrollToStep === 'function') {
-      scrollToStep(step);
-    }
+    if (typeof onStep === 'function') onStep(step);
   };
 
   container.addEventListener('click', container._sovaPipelineHandler);
