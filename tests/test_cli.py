@@ -878,6 +878,91 @@ class TestProjectCommands:
 
         mock_up_sk.assert_called_once()
 
+    async def test_install_update_prunes_and_reports_retired_commands_and_guidelines(self, tmp_path: Path) -> None:
+        """Install update path opts into pruning and prints what was retired upstream."""
+        from sova.cli.commands.project import _install
+
+        _scaffold_install_artifacts(tmp_path)
+
+        with (
+            patch("sova.db.session.init_db", new_callable=AsyncMock),
+            patch("sova.commands.distribution.update_commands") as mock_up_cmds,
+            patch("sova.commands.distribution.update_guidelines") as mock_up_guides,
+            patch("sova.commands.distribution.update_skills") as mock_up_sk,
+            patch("sova.commands.catalog.get_canonical_dir", return_value=tmp_path),
+            patch("sova.commands.catalog.get_guidelines_dir", return_value=tmp_path),
+            patch("sova.commands.catalog.get_skills_dir", return_value=tmp_path),
+            patch("sova.cli.commands.project.load_config", return_value=ProjectConfig()),
+            patch("sova.cli.commands.project.console") as mock_console,
+        ):
+            mock_up_cmds.return_value = MagicMock(updated=0, skipped=0, conflicts=[], removed=["old.md", "gone.md"])
+            mock_up_guides.return_value = MagicMock(updated=0, skipped=0, conflicts=[], removed=["legacy.md"])
+            mock_up_sk.return_value = MagicMock(updated=0, skipped=0, conflicts=[])
+            await _install(path=tmp_path, no_dashboard=True, update=True)
+
+        assert mock_up_cmds.call_args.kwargs["prune_stale"] is True
+        assert mock_up_guides.call_args.kwargs["prune_stale"] is True
+        printed = _printed(mock_console)
+        assert "Commands removed (retired upstream): old.md, gone.md" in printed
+        assert "Guidelines removed (retired upstream): legacy.md" in printed
+
+    async def test_install_update_prints_no_removed_line_when_nothing_retired(self, tmp_path: Path) -> None:
+        """Install update path stays quiet about removals when no entry was retired."""
+        from sova.cli.commands.project import _install
+
+        _scaffold_install_artifacts(tmp_path)
+
+        with (
+            patch("sova.db.session.init_db", new_callable=AsyncMock),
+            patch("sova.commands.distribution.update_commands") as mock_up_cmds,
+            patch("sova.commands.distribution.update_guidelines") as mock_up_guides,
+            patch("sova.commands.distribution.update_skills") as mock_up_sk,
+            patch("sova.commands.catalog.get_canonical_dir", return_value=tmp_path),
+            patch("sova.commands.catalog.get_guidelines_dir", return_value=tmp_path),
+            patch("sova.commands.catalog.get_skills_dir", return_value=tmp_path),
+            patch("sova.cli.commands.project.load_config", return_value=ProjectConfig()),
+            patch("sova.cli.commands.project.console") as mock_console,
+        ):
+            mock_up_cmds.return_value = MagicMock(updated=1, skipped=0, conflicts=[], removed=[])
+            mock_up_guides.return_value = MagicMock(updated=1, skipped=0, conflicts=[], removed=[])
+            mock_up_sk.return_value = MagicMock(updated=0, skipped=0, conflicts=[])
+            await _install(path=tmp_path, no_dashboard=True, update=True)
+
+        assert "retired upstream" not in _printed(mock_console)
+
+    async def test_install_update_labels_a_retired_conflict_and_keeps_a_current_one_plain(self, tmp_path: Path) -> None:
+        """A locally edited retired file is told to be deleted; a current one is just skipped."""
+        from sova.cli.commands.project import _install
+
+        _scaffold_install_artifacts(tmp_path)
+        (tmp_path / "current.md").write_text("---\nname: current\ndescription: Current.\n---\n\nBody.\n")
+
+        with (
+            patch("sova.db.session.init_db", new_callable=AsyncMock),
+            patch("sova.commands.distribution.update_commands") as mock_up_cmds,
+            patch("sova.commands.distribution.update_guidelines") as mock_up_guides,
+            patch("sova.commands.distribution.update_skills") as mock_up_sk,
+            patch("sova.commands.catalog.get_canonical_dir", return_value=tmp_path),
+            patch("sova.commands.catalog.get_guidelines_dir", return_value=tmp_path),
+            patch("sova.commands.catalog.get_skills_dir", return_value=tmp_path),
+            patch("sova.cli.commands.project.load_config", return_value=ProjectConfig()),
+            patch("sova.cli.commands.project.console") as mock_console,
+        ):
+            mock_up_cmds.return_value = MagicMock(
+                updated=0, skipped=0, conflicts=["current.md", "retired.md"], removed=[]
+            )
+            mock_up_guides.return_value = MagicMock(updated=0, skipped=0, conflicts=["old-rule.md"], removed=[])
+            mock_up_sk.return_value = MagicMock(updated=0, skipped=0, conflicts=[])
+            await _install(path=tmp_path, no_dashboard=True, update=True)
+
+        printed = _printed(mock_console)
+        assert "! current.md: locally modified, skipped" in printed
+        assert (
+            "! retired.md: locally modified, retired upstream (delete it, or run 'sova commands update --force')"
+            in printed
+        )
+        assert "! old-rule.md: locally modified, retired upstream" in printed
+
     def test_verify_install_all_present(self, tmp_path: Path) -> None:
         """Verification passes when all artifacts exist."""
         from sova.cli.commands.project import _verify_install

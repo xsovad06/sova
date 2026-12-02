@@ -1074,3 +1074,111 @@ class TestInstallationAPI:
         data = resp.json()
         assert data["commands"]["updated"] == 1
         assert data["guidelines"]["updated"] == 0
+
+    async def test_selective_sync_drops_retired_file_less_entries(
+        self, install_client: AsyncClient, tmp_path: Path
+    ) -> None:
+        """A retired entry whose file is gone leaves the diff after a sync of any other file (issue #1350)."""
+        from sova.commands.manifest import ManifestEntry, read_manifest, write_manifest
+
+        for subdir in ("commands", "rules"):
+            target = tmp_path / "myproject" / ".claude" / subdir
+            manifest = read_manifest(target)
+            assert manifest is not None
+            manifest.commands["retired.md"] = ManifestEntry(hash="gone", managed=True)
+            write_manifest(target, manifest)
+
+        def removed_rows(files: list[dict]) -> set[tuple[str, str]]:
+            return {(f["category"], f["filename"]) for f in files if f["status"] == "removed"}
+
+        before = await install_client.get("/api/settings/installation/diff")
+        assert removed_rows(before.json()["files"]) == {("command", "retired.md"), ("guideline", "retired.md")}
+
+        resp = await install_client.post(
+            "/api/setup/commands/sync", json={"filenames": ["standup.md"], "guideline_filenames": ["security.md"]}
+        )
+        assert resp.status_code == 200
+
+        after = await install_client.get("/api/settings/installation/diff")
+        assert removed_rows(after.json()["files"]) == set()
+
+    async def test_full_sync_removes_retired_entries_and_reports_them(
+        self, install_client: AsyncClient, tmp_path: Path
+    ) -> None:
+        """A no-body sync drops a file-less retired entry and deletes an unedited retired file (issue #1350)."""
+        from sova.commands.manifest import ManifestEntry, file_hash, read_manifest, write_manifest
+
+        claude_dir = tmp_path / "myproject" / ".claude"
+        commands = read_manifest(claude_dir / "commands")
+        assert commands is not None
+        commands.commands["gone.md"] = ManifestEntry(hash="gone", managed=True)
+        write_manifest(claude_dir / "commands", commands)
+        rules = read_manifest(claude_dir / "rules")
+        assert rules is not None
+        (claude_dir / "rules" / "retired.md").write_text("Old rule.\n", encoding="utf-8")
+        rules.commands["retired.md"] = ManifestEntry(hash=file_hash("Old rule.\n"), managed=True)
+        write_manifest(claude_dir / "rules", rules)
+
+        resp = await install_client.post("/api/setup/commands/sync")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["commands"]["removed"] == ["gone.md"]
+        assert data["guidelines"]["removed"] == ["retired.md"]
+        assert not (claude_dir / "rules" / "retired.md").exists()
+        for subdir, gone in (("commands", "gone.md"), ("rules", "retired.md")):
+            manifest = read_manifest(claude_dir / subdir)
+            assert manifest is not None
+            assert gone not in manifest.commands
+        diff = await install_client.get("/api/settings/installation/diff")
+        assert [f["filename"] for f in diff.json()["files"] if f["status"] == "removed"] == []
+
+    async def test_full_sync_keeps_a_locally_edited_retired_file_and_reports_it(
+        self, install_client: AsyncClient, tmp_path: Path
+    ) -> None:
+        """The bulk dashboard sync keeps an edited retired file on disk and reports it as a conflict (issue #1350)."""
+        from sova.commands.manifest import ManifestEntry, file_hash, read_manifest, write_manifest
+
+        claude_dir = tmp_path / "myproject" / ".claude"
+        manifest = read_manifest(claude_dir / "commands")
+        assert manifest is not None
+        manifest.commands["retired.md"] = ManifestEntry(hash=file_hash("Old.\n"), managed=True)
+        write_manifest(claude_dir / "commands", manifest)
+        (claude_dir / "commands" / "retired.md").write_text("Edited locally.\n", encoding="utf-8")
+
+        resp = await install_client.post("/api/setup/commands/sync")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "retired.md" in data["commands"]["conflicts"]
+        assert data["commands"]["removed"] == []
+        assert (claude_dir / "commands" / "retired.md").read_text(encoding="utf-8") == "Edited locally.\n"
+
+    async def test_selective_sync_never_deletes_an_unedited_retired_file(
+        self, install_client: AsyncClient, tmp_path: Path
+    ) -> None:
+        """A sync with a selection only drops file-less entries; a tracked retired file survives (issue #1350)."""
+        from sova.commands.manifest import ManifestEntry, file_hash, read_manifest, write_manifest
+
+        claude_dir = tmp_path / "myproject" / ".claude"
+        for subdir in ("commands", "rules"):
+            target = claude_dir / subdir
+            manifest = read_manifest(target)
+            assert manifest is not None
+            (target / "retired.md").write_text("Old.\n", encoding="utf-8")
+            manifest.commands["retired.md"] = ManifestEntry(hash=file_hash("Old.\n"), managed=True)
+            write_manifest(target, manifest)
+
+        resp = await install_client.post(
+            "/api/setup/commands/sync", json={"filenames": ["standup.md"], "guideline_filenames": ["security.md"]}
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["commands"]["removed"] == []
+        assert data["guidelines"]["removed"] == []
+        for subdir in ("commands", "rules"):
+            assert (claude_dir / subdir / "retired.md").read_text(encoding="utf-8") == "Old.\n"
+            manifest = read_manifest(claude_dir / subdir)
+            assert manifest is not None
+            assert "retired.md" in manifest.commands
