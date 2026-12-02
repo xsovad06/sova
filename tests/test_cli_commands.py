@@ -17,6 +17,7 @@ import pytest
 from typer.testing import CliRunner
 
 from sova.cli.app import app
+from sova.commands.manifest import file_hash
 from sova.config.registry import register_project
 
 pytestmark = pytest.mark.usefixtures("no_cli_provider_init", "quiet_logs")
@@ -138,6 +139,28 @@ class TestUpdateAndDiff:
         assert "! develop.md: locally modified, source also changed" in result.stderr
         assert "Use --force to overwrite, or manually merge." in result.stderr
         assert "local note" in develop.read_text(encoding="utf-8")
+
+    def test_update_deletes_an_unedited_retired_command_and_keeps_an_edited_one(self, project: Path) -> None:
+        _commands("update", project=project)
+        commands = project / ".claude" / "commands"
+        manifest = commands / ".sova-manifest.json"
+        entries = json.loads(manifest.read_text(encoding="utf-8"))
+        for name in ("retired.md", "edited.md"):
+            text = f"Retired {name}.\n"
+            (commands / name).write_text(text, encoding="utf-8")
+            entries["commands"][name] = {"hash": file_hash(text), "managed": True}
+        manifest.write_text(json.dumps(entries), encoding="utf-8")
+        (commands / "edited.md").write_text("local note\n", encoding="utf-8")
+
+        result = _commands("update", project=project)
+
+        assert "Removed (retired upstream): retired.md" in result.stderr
+        assert not (commands / "retired.md").exists()
+        assert "! edited.md: locally modified, retired upstream (--force deletes it)" in result.stderr
+        assert (commands / "edited.md").read_text(encoding="utf-8") == "local note\n"
+        kept = json.loads(manifest.read_text(encoding="utf-8"))["commands"]
+        assert "retired.md" not in kept
+        assert kept["edited.md"]["managed"] is True
 
     def test_a_locally_edited_command_is_kept_without_force_and_restored_with_it(self, project: Path) -> None:
         _commands("update", project=project)
@@ -310,6 +333,48 @@ class TestSync:
         assert "across 3 project(s)" in result.stderr
         assert "develop.md" in _installed(first)
         assert "develop.md" in _installed(second)
+
+    def test_sync_reports_and_deletes_an_unedited_retired_command_per_project(self, tmp_path: Path) -> None:
+        site = tmp_path / "site"
+        site.mkdir()
+        register_project(site)
+        runner.invoke(app, ["commands", "sync"])
+        commands = site / ".claude" / "commands"
+        manifest = commands / ".sova-manifest.json"
+        entries = json.loads(manifest.read_text(encoding="utf-8"))
+        text = "Retired command.\n"
+        (commands / "retired.md").write_text(text, encoding="utf-8")
+        entries["commands"]["retired.md"] = {"hash": file_hash(text), "managed": True}
+        manifest.write_text(json.dumps(entries), encoding="utf-8")
+
+        result = runner.invoke(app, ["commands", "sync"])
+
+        assert result.exit_code == 0
+        assert "site: removed (retired upstream): retired.md" in result.stderr
+        assert not (commands / "retired.md").exists()
+        assert "retired.md" not in json.loads(manifest.read_text(encoding="utf-8"))["commands"]
+
+    @pytest.mark.parametrize("force", [False, True], ids=["plain", "force"])
+    def test_sync_reports_an_edited_retired_command_and_never_deletes_it(self, tmp_path: Path, force: bool) -> None:
+        """Even ``--force`` keeps an edited retired command in the bulk sync and names it as retired."""
+        site = tmp_path / "site"
+        site.mkdir()
+        register_project(site)
+        runner.invoke(app, ["commands", "sync"])
+        commands = site / ".claude" / "commands"
+        manifest = commands / ".sova-manifest.json"
+        entries = json.loads(manifest.read_text(encoding="utf-8"))
+        text = "Retired command.\n"
+        (commands / "edited.md").write_text("local note\n", encoding="utf-8")
+        entries["commands"]["edited.md"] = {"hash": file_hash(text), "managed": True}
+        manifest.write_text(json.dumps(entries), encoding="utf-8")
+
+        result = runner.invoke(app, ["commands", "sync", *(["--force"] if force else [])])
+
+        assert result.exit_code == 0
+        assert "Conflicts (1):" in result.stderr
+        assert "! site/edited.md: locally modified, retired upstream" in result.stderr
+        assert (commands / "edited.md").read_text(encoding="utf-8") == "local note\n"
 
     def test_skills_sync_installs_skills_in_every_registered_project(self, tmp_path: Path) -> None:
         first, second = tmp_path / "first", tmp_path / "second"

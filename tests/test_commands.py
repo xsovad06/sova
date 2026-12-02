@@ -1272,6 +1272,302 @@ class TestUpdateFilenamesAllowList:
         assert "Updated testing" not in (rules_dir / "testing.md").read_text()
 
 
+def _track_retired(target: Path, filename: str, content: str | None, *, managed: bool = True) -> None:
+    """Record ``filename`` in ``target``'s manifest as installed from a source that no longer exists.
+
+    ``content`` is written to disk and its hash recorded; ``None`` leaves the
+    file absent, recording a placeholder hash.
+    """
+    from sova.commands.manifest import Manifest, ManifestEntry, file_hash, read_manifest, write_manifest
+
+    manifest = read_manifest(target) or Manifest()
+    if content is not None:
+        (target / filename).write_text(content)
+    recorded = file_hash(content) if content is not None else "gone"
+    manifest.commands[filename] = ManifestEntry(hash=recorded, managed=managed)
+    write_manifest(target, manifest)
+
+
+def _manifest_names(target: Path) -> set[str]:
+    from sova.commands.manifest import read_manifest
+
+    manifest = read_manifest(target)
+    assert manifest is not None
+    return set(manifest.commands)
+
+
+class TestRetiredManifestEntries:
+    """Issue #1350: entries for files retired from the canonical source are cleared by a sync."""
+
+    @pytest.mark.parametrize(
+        ("filenames", "prune_stale"),
+        [(["develop.md"], False), (["unknown.md"], False), (None, False), (None, True)],
+        ids=["selective", "selective-matching-nothing", "full", "full-prune"],
+    )
+    def test_file_less_retired_entry_is_dropped(
+        self, canonical_dir: Path, target_dir: Path, filenames: list[str] | None, prune_stale: bool
+    ) -> None:
+        from sova.commands.distribution import diff_commands, install_commands, update_commands
+        from sova.config.models import ProjectConfig
+
+        cfg = ProjectConfig()
+        install_commands(canonical_dir, target_dir, cfg)
+        _track_retired(target_dir, "retired.md", None)
+        assert diff_commands(canonical_dir, target_dir, cfg).removed == ["retired.md"]
+
+        result = update_commands(canonical_dir, target_dir, cfg, filenames=filenames, prune_stale=prune_stale)
+
+        assert result.removed == ["retired.md"]
+        assert result.conflicts == []
+        assert "retired.md" not in _manifest_names(target_dir)
+        assert diff_commands(canonical_dir, target_dir, cfg).removed == []
+
+    def test_explicit_empty_selection_drops_nothing(self, canonical_dir: Path, target_dir: Path) -> None:
+        from sova.commands.distribution import install_commands, update_commands
+        from sova.config.models import ProjectConfig
+
+        cfg = ProjectConfig()
+        install_commands(canonical_dir, target_dir, cfg)
+        _track_retired(target_dir, "retired.md", None)
+
+        result = update_commands(canonical_dir, target_dir, cfg, filenames=[])
+
+        assert result.removed == []
+        assert "retired.md" in _manifest_names(target_dir)
+
+    @pytest.mark.parametrize(
+        ("filenames", "prune_stale", "deleted"),
+        [(None, True, True), (None, False, False), (["develop.md"], True, False)],
+        ids=["full-prune", "full-without-prune", "selective"],
+    )
+    def test_unmodified_retired_file_is_deleted_only_by_a_pruning_full_sync(
+        self,
+        canonical_dir: Path,
+        target_dir: Path,
+        filenames: list[str] | None,
+        prune_stale: bool,
+        deleted: bool,
+    ) -> None:
+        from sova.commands.distribution import install_commands, update_commands
+        from sova.config.models import ProjectConfig
+
+        cfg = ProjectConfig()
+        install_commands(canonical_dir, target_dir, cfg)
+        _track_retired(target_dir, "retired.md", "Old command.\n")
+
+        result = update_commands(canonical_dir, target_dir, cfg, filenames=filenames, prune_stale=prune_stale)
+
+        assert (target_dir / "retired.md").exists() is not deleted
+        assert ("retired.md" in _manifest_names(target_dir)) is not deleted
+        assert result.removed == (["retired.md"] if deleted else [])
+
+    def test_locally_modified_retired_file_is_a_conflict_and_kept(self, canonical_dir: Path, target_dir: Path) -> None:
+        from sova.commands.distribution import install_commands, update_commands
+        from sova.config.models import ProjectConfig
+
+        cfg = ProjectConfig()
+        install_commands(canonical_dir, target_dir, cfg)
+        _track_retired(target_dir, "retired.md", "Old command.\n")
+        (target_dir / "retired.md").write_text("Edited locally.\n")
+
+        result = update_commands(canonical_dir, target_dir, cfg, prune_stale=True)
+
+        assert result.conflicts == ["retired.md"]
+        assert result.removed == []
+        assert (target_dir / "retired.md").read_text() == "Edited locally.\n"
+        assert "retired.md" in _manifest_names(target_dir)
+
+    def test_sync_without_autonomous_keeps_installed_autonomous_commands(
+        self, canonical_dir: Path, target_dir: Path
+    ) -> None:
+        from sova.commands.distribution import install_commands, update_commands
+        from sova.config.models import ProjectConfig
+
+        cfg = ProjectConfig()
+        install_commands(canonical_dir, target_dir, cfg)
+        (target_dir / "review-pr.md").unlink()
+
+        result = update_commands(canonical_dir, target_dir, cfg, include_autonomous=False, prune_stale=True)
+
+        assert result.removed == []
+        assert "review-pr.md" in _manifest_names(target_dir)
+
+    def test_sync_without_autonomous_never_deletes_an_installed_unedited_autonomous_command(
+        self, canonical_dir: Path, target_dir: Path
+    ) -> None:
+        """The hash-matching prune path must use the un-narrowed canonical set, not the autonomous-filtered one."""
+        from sova.commands.distribution import install_commands, update_commands
+        from sova.config.models import ProjectConfig
+
+        cfg = ProjectConfig()
+        install_commands(canonical_dir, target_dir, cfg)
+        assert (target_dir / "review-pr.md").is_file()
+
+        result = update_commands(canonical_dir, target_dir, cfg, include_autonomous=False, prune_stale=True)
+
+        assert result.removed == []
+        assert (target_dir / "review-pr.md").is_file()
+        assert "review-pr.md" in _manifest_names(target_dir)
+
+    def test_command_unsupported_by_the_runtime_is_pruned(self, canonical_dir: Path, target_dir: Path) -> None:
+        from sova.agents.claude_code import ClaudeCodeAdapter
+        from sova.commands.distribution import install_commands, update_commands
+        from sova.config.models import ProjectConfig
+
+        cfg = ProjectConfig()
+        install_commands(canonical_dir, target_dir, cfg)
+        (canonical_dir / "standup.md").write_text(
+            "---\nname: standup\ndescription: Codex only.\nuser-invocable: true\ncategory: management\n"
+            "runtimes: [codex]\n---\n\nShow standup.\n"
+        )
+
+        result = update_commands(canonical_dir, target_dir, cfg, adapter=ClaudeCodeAdapter(), prune_stale=True)
+
+        assert result.removed == ["standup.md"]
+        assert not (target_dir / "standup.md").exists()
+
+    def test_empty_canonical_source_prunes_and_drops_nothing(self, tmp_path: Path, target_dir: Path) -> None:
+        from sova.commands.distribution import update_commands
+        from sova.config.models import ProjectConfig
+
+        _track_retired(target_dir, "develop.md", "Installed.\n")
+        _track_retired(target_dir, "retired.md", None)
+        empty = tmp_path / "empty"
+        empty.mkdir()
+
+        result = update_commands(empty, target_dir, ProjectConfig(), prune_stale=True)
+
+        assert result.removed == []
+        assert (target_dir / "develop.md").exists()
+        assert _manifest_names(target_dir) == {"develop.md", "retired.md"}
+
+    def test_no_runtime_supported_command_prunes_and_drops_nothing(self, canonical_dir: Path, target_dir: Path) -> None:
+        """Every canonical command targeting another runtime must not read as "everything was retired"."""
+        from sova.agents.claude_code import ClaudeCodeAdapter
+        from sova.commands.distribution import canonical_command_names, install_commands, update_commands
+        from sova.config.models import ProjectConfig
+
+        cfg = ProjectConfig()
+        install_commands(canonical_dir, target_dir, cfg)
+        _track_retired(target_dir, "retired.md", None)
+        installed = _manifest_names(target_dir)
+        for path in canonical_dir.glob("*.md"):
+            text = path.read_text()
+            retargeted = text.replace("\n---\n", "\nruntimes: [codex]\n---\n", 1)
+            assert retargeted != text, f"{path.name} has no frontmatter to retarget"
+            path.write_text(retargeted)
+        assert canonical_command_names(canonical_dir, ClaudeCodeAdapter()) == set()
+
+        result = update_commands(canonical_dir, target_dir, cfg, adapter=ClaudeCodeAdapter(), prune_stale=True)
+
+        assert result.removed == []
+        assert _manifest_names(target_dir) == installed
+        assert all((target_dir / name).exists() for name in installed - {"retired.md"})
+
+    @pytest.mark.parametrize("prune_stale", [True, False], ids=["full-prune", "drop-only"])
+    def test_manifest_key_outside_target_dir_is_never_touched(
+        self, canonical_dir: Path, target_dir: Path, prune_stale: bool
+    ) -> None:
+        """A committed manifest naming ``../outside.md`` with that file's hash must not delete it."""
+        from sova.commands.distribution import install_commands, update_commands
+        from sova.commands.manifest import ManifestEntry, file_hash, read_manifest, write_manifest
+        from sova.config.models import ProjectConfig
+
+        cfg = ProjectConfig()
+        install_commands(canonical_dir, target_dir, cfg)
+        outside = target_dir.parent / "outside.md"
+        outside.write_text("Not SOVA's.\n")
+        manifest = read_manifest(target_dir)
+        assert manifest is not None
+        manifest.commands["../outside.md"] = ManifestEntry(hash=file_hash("Not SOVA's.\n"), managed=True)
+        manifest.commands["../missing.md"] = ManifestEntry(hash="gone", managed=True)
+        write_manifest(target_dir, manifest)
+
+        result = update_commands(canonical_dir, target_dir, cfg, prune_stale=prune_stale, force=True)
+
+        assert outside.read_text() == "Not SOVA's.\n"
+        assert result.removed == []
+        assert {"../outside.md", "../missing.md"} <= _manifest_names(target_dir)
+
+    def test_prune_force_false_keeps_an_edited_retired_file_under_force(
+        self, canonical_dir: Path, target_dir: Path
+    ) -> None:
+        """The bulk sync forces current files but only reports an edited retired one."""
+        from sova.commands.distribution import install_commands, update_commands
+        from sova.config.models import ProjectConfig
+
+        cfg = ProjectConfig()
+        install_commands(canonical_dir, target_dir, cfg)
+        _track_retired(target_dir, "retired.md", "Old command.\n")
+        _track_retired(target_dir, "edited.md", "Old command.\n")
+        (target_dir / "edited.md").write_text("Edited locally.\n")
+
+        result = update_commands(canonical_dir, target_dir, cfg, force=True, prune_stale=True, prune_force=False)
+
+        assert result.removed == ["retired.md"]
+        assert result.conflicts == ["edited.md"]
+        assert (target_dir / "edited.md").read_text() == "Edited locally.\n"
+
+    def test_selection_matching_nothing_without_canonical_names_never_reads_the_manifest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without ``canonical_names`` (the skills path) the pre-#1350 early return still holds."""
+        from sova.commands import distribution
+
+        source = tmp_path / "alpha.md"
+        source.write_text("# Alpha\n")
+        target = tmp_path / "target"
+        target.mkdir()
+        reads: list[Path] = []
+        monkeypatch.setattr(distribution, "read_manifest", lambda path: reads.append(path))
+
+        result = distribution._update_files([("alpha.md", source)], target, {}, filenames=["nope.md"])
+
+        assert reads == []
+        assert result.removed == []
+        assert result.updated == 0
+
+    def test_unmanaged_entries_are_never_touched(self, canonical_dir: Path, target_dir: Path) -> None:
+        from sova.commands.distribution import install_commands, update_commands
+        from sova.config.models import ProjectConfig
+
+        cfg = ProjectConfig()
+        install_commands(canonical_dir, target_dir, cfg)
+        _track_retired(target_dir, "local-gone.md", None, managed=False)
+        _track_retired(target_dir, "local.md", "Mine.\n", managed=False)
+
+        result = update_commands(canonical_dir, target_dir, cfg, prune_stale=True)
+
+        assert result.removed == []
+        assert result.conflicts == []
+        assert (target_dir / "local.md").exists()
+        assert {"local-gone.md", "local.md"} <= _manifest_names(target_dir)
+
+    def test_guidelines_drop_on_selective_sync_and_prune_on_full_sync(
+        self, guidelines_dir: Path, rules_dir: Path
+    ) -> None:
+        from sova.commands.distribution import diff_guidelines, install_guidelines, update_guidelines
+        from sova.config.models import ProjectConfig
+
+        cfg = ProjectConfig()
+        install_guidelines(guidelines_dir, rules_dir, cfg)
+        _track_retired(rules_dir, "gone.md", None)
+        _track_retired(rules_dir, "retired.md", "Old rule.\n")
+        _track_retired(rules_dir, "edited.md", "Old rule.\n")
+        (rules_dir / "edited.md").write_text("Edited locally.\n")
+
+        selective = update_guidelines(guidelines_dir, rules_dir, cfg, filenames=["security.md"], prune_stale=True)
+        assert selective.removed == ["gone.md"]
+        assert (rules_dir / "retired.md").exists()
+
+        full = update_guidelines(guidelines_dir, rules_dir, cfg, prune_stale=True)
+        assert full.removed == ["retired.md"]
+        assert full.conflicts == ["edited.md"]
+        assert not (rules_dir / "retired.md").exists()
+        assert (rules_dir / "edited.md").exists()
+        assert diff_guidelines(guidelines_dir, rules_dir, cfg).removed == ["edited.md"]
+
+
 # ---------------------------------------------------------------------------
 # CLI integration (sova commands list/diff/update)
 # ---------------------------------------------------------------------------
