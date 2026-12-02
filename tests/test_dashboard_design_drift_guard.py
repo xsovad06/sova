@@ -104,10 +104,10 @@ EXEMPT_BLOCKS: dict[tuple[str, str], tuple[str, str, str]] = {
 
 # pattern -> spans blanked before that pattern is matched, so only the span is exempt and the rest of its line and
 # file still counts. A page heading's opening tag (`<h1 class="text-2xl font-bold">Fleet</h1>`) and the markdown
-# renderer's heading-class literal (`token.depth === 1 ? 'text-xl font-bold ...'` in _head.html) share the stat number's
-# classes. Only a heading whose content is literal words is exempt: one holding an expression, a JS concatenation or
-# nothing for a script to fill (`<h3 class="text-2xl font-bold">{{ total }}</h3>`), or one carrying a `sova-stat`
-# class, is a stat value written as a heading, and still counts.
+# renderer's heading-class literal (`token.depth === 1 ? 'text-xl font-bold ...'` in core/markdown.js) share the stat
+# number's classes. Only a heading whose content is literal words is exempt: one holding an expression, a JS
+# concatenation or nothing for a script to fill (`<h3 class="text-2xl font-bold">{{ total }}</h3>`), or one carrying a
+# `sova-stat` class, is a stat value written as a heading, and still counts.
 # A heading must close at its own level, and a `Loading...` placeholder a script replaces is not literal words.
 # The renderer literal is exempt only while it holds classes and no markup.
 # For `title_attr`, an `<iframe>` or `<svg>` opening tag is blanked: its `title` is the accessible name, not a

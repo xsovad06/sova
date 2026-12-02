@@ -1,7 +1,7 @@
 """Untrusted text must reach the dashboard's pages as text, never as markup or code.
 
 Markdown first. marked passes raw inline HTML through untouched, so its output is only
-safe to assign to innerHTML after DOMPurify sanitizes it. `_head.html` owns that rule in
+safe to assign to innerHTML after DOMPurify sanitizes it. `core/markdown.js` owns that rule in
 two shared helpers, `renderMarkdown()` and `renderMarkdownInline()`, both of which fall
 back to escaping the text when either library failed to load from its CDN.
 
@@ -31,13 +31,13 @@ from httpx import ASGITransport, AsyncClient
 from tests.core_js import core_js
 
 _DASHBOARD = Path(__file__).resolve().parents[1] / "sova" / "dashboard"
-_HEAD = _DASHBOARD / "templates" / "_head.html"
+_MARKDOWN_JS = _DASHBOARD / "static" / "js" / "core" / "markdown.js"
 _SPEC = _DASHBOARD / "templates" / "spec.html"
 
 _PAYLOAD = "<img src=x onerror=alert(1)>"
 _QUESTION = "Should `retry` cover this? " + _PAYLOAD
 
-# Runs _head.html's inline script and spec.html's renderQuestions() in a vm sandbox.
+# Runs core/markdown.js and spec.html's renderQuestions() in a vm sandbox.
 # The stand-in marked passes inline HTML through as the real one does; the stand-in
 # DOMPurify records what it was given and strips <img> tags.
 _HARNESS = r"""
@@ -75,13 +75,13 @@ process.stdout.write(JSON.stringify({
 """
 
 
-def _head_script() -> str:
-    """The inline script of _head.html (the CDN tags carry a src and no body)."""
-    return re.search(r"<script>(.*?)</script>", _HEAD.read_text(encoding="utf-8"), re.DOTALL).group(1)
+def _markdown_script() -> str:
+    """The shared markdown helpers (core/markdown.js)."""
+    return core_js("markdown.js")
 
 
 def _escape_html_source() -> str:
-    """escapeHtml() from core/format.js: _head.html's renderers call it, and base.html loads the core after the head."""
+    """escapeHtml() from core/format.js, which the markdown helpers call (format.js loads ahead of markdown.js)."""
     source = core_js("format.js")
     start = source.index("function escapeHtml(")
     return source[start : source.index("\n}\n", start) + 2]
@@ -100,7 +100,7 @@ def _run(tmp_path: Path, *, marked: bool, purify: bool, calls: list[list[object]
     harness = tmp_path / "harness.js"
     harness.write_text(_HARNESS, encoding="utf-8")
     scenario = {
-        "head": _escape_html_source() + "\n" + _head_script(),
+        "head": _escape_html_source() + "\n" + _markdown_script(),
         "page": _render_questions_source(),
         "marked": marked,
         "purify": purify,
@@ -182,13 +182,13 @@ class TestMarkedCallSites:
             for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
                 if not call.search(line):
                     continue
-                if path == _HEAD:
+                if path == _MARKDOWN_JS:
                     head_calls += 1
                 else:
                     offenders.append(f"{path.relative_to(_DASHBOARD)}:{lineno}")
 
         assert offenders == [], f"call renderMarkdown()/renderMarkdownInline() instead: {offenders}"
-        assert head_calls == 2, "expected exactly the two shared helpers in _head.html to call marked"
+        assert head_calls == 2, "expected exactly the two shared helpers in core/markdown.js to call marked"
 
 
 class TestSpecIssueNumberLiteral:

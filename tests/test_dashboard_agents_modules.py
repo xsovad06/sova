@@ -1164,8 +1164,8 @@ out.slowChain = {
   gaps: (slow.pane.html.match(/out-gap/g) || []).length,
 };
 
-// The real _head.html renderMarkdown(), with a stand-in marked that passes inline HTML through as the real one does
-// and a stand-in DOMPurify that records its input and strips what the real one strips: agent prose carrying an
+// The real core/markdown.js renderMarkdown(), with a stand-in marked that passes inline HTML through as the real one
+// does and a stand-in DOMPurify that records its input and strips what the real one strips: agent prose carrying an
 // onerror handler or a script reaches the pane only through the sanitizer.
 const purified = [];
 const purifyConfigs = [];
@@ -1202,8 +1202,7 @@ globalThis.DOMPurify = {
     return clean;
   },
 };
-const headSrc = fs.readFileSync(path.join(staticDir, '..', 'templates', '_head.html'), 'utf8');
-(0, eval)(/<script>([\s\S]*?)<\/script>/.exec(headSrc)[1]);
+(0, eval)(fs.readFileSync(path.join(staticDir, 'js', 'core', 'markdown.js'), 'utf8'));
 const xss = rowPane();
 xss.r.append('Run `x` <b onmouseover=alert(1)>hi</b> <img src=x onerror=alert(3)> <script>alert(2)</script>', iso(0));
 const xssHtml = xss.pane.html;
@@ -2751,8 +2750,7 @@ class TestSharedHelpersHaveOneDefinition:
     def test_no_inline_script_uses_a_core_helper_before_the_core_runs(self, path: Path) -> None:
         """escapeHtml and friends live in the core scripts, which load last: an inline script ahead of them would
         call an undefined function (a page extending base.html is safe only inside its scripts block).
-        Partials are skipped: `_head.html` only references escapeHtml inside a function body that runs
-        after every script has loaded."""
+        Partials are skipped: none holds an inline script that runs on load."""
         source = path.read_text(encoding="utf-8")
         if "{% extends" in source:
             marker = source.find("{% block scripts %}")
