@@ -4570,7 +4570,7 @@ class TestStaleInProgressReset:
             pr_number=55,
         )
         with (
-            patch("sova.dashboard.services.feed_service.emit_safe") as mock_emit,
+            patch("sova.work.feed.emit_safe") as mock_emit,
             patch("sova.supervisor.progression.check_already_running", new_callable=AsyncMock, return_value=None),
             patch(
                 "sova.supervisor.progression.check_human_involvement_gate", new_callable=AsyncMock, return_value=None
@@ -4715,7 +4715,7 @@ class TestStaleInProgressReset:
 
         with (
             patch.object(_recovery_mod, "rollback_issue_state", new_callable=AsyncMock) as mock_rollback,
-            patch("sova.dashboard.services.feed_service.emit_safe"),
+            patch("sova.work.feed.emit_safe"),
         ):
             result = await engine.execute_decision(decision)
         assert result["reset"] is True
@@ -4740,7 +4740,7 @@ class TestStaleInProgressReset:
             patch(
                 "sova.supervisor.progression.check_human_involvement_gate", new_callable=AsyncMock, return_value=None
             ),
-            patch("sova.dashboard.services.feed_service.emit_safe"),
+            patch("sova.work.feed.emit_safe"),
         ):
             result = await engine.execute_decision(decision)
         assert result["reset"] is True
@@ -5001,19 +5001,21 @@ class TestFetchEnrichedPr:
             {"number": 200, "state": "OPEN"},
         ]
         with patch(
-            "sova.dashboard.services.pr_service.list_open_prs_with_state",
+            "sova.work.pr_state.list_open_prs_with_state",
             new_callable=AsyncMock,
             return_value=prs,
-        ):
+        ) as listing:
             result = await engine._fetch_enriched_pr(100)
         assert result == {"number": 100, "review_decision": "APPROVED"}
+        # The supervisor names its own project: it has no dashboard startup default to fall back on.
+        listing.assert_awaited_once_with(engine._project_dir)
 
     @pytest.mark.asyncio
     async def test_returns_none_when_not_found(self) -> None:
         engine = _make_engine(SupervisorConfig())
         prs = [{"number": 200, "state": "OPEN"}]
         with patch(
-            "sova.dashboard.services.pr_service.list_open_prs_with_state",
+            "sova.work.pr_state.list_open_prs_with_state",
             new_callable=AsyncMock,
             return_value=prs,
         ):
@@ -5024,7 +5026,7 @@ class TestFetchEnrichedPr:
     async def test_returns_none_on_error(self) -> None:
         engine = _make_engine(SupervisorConfig())
         with patch(
-            "sova.dashboard.services.pr_service.list_open_prs_with_state",
+            "sova.work.pr_state.list_open_prs_with_state",
             new_callable=AsyncMock,
             side_effect=Exception("network error"),
         ):
@@ -5444,7 +5446,7 @@ class TestResetStuckIssue:
             patch("sova.supervisor.progression.check_already_running", alive),
             patch("sova.supervisor.progression.find_pr_for_issue_checked", new_callable=AsyncMock, return_value=None),
             patch.object(recovery, "rollback_issue_state", new_callable=AsyncMock, return_value=True) as rollback,
-            patch("sova.dashboard.services.feed_service.emit_safe") as emit,
+            patch("sova.work.feed.emit_safe") as emit,
         ):
             result = await engine.reset_stuck_issue(42, emit_feed=False)
         rollback.assert_not_awaited()
@@ -5462,7 +5464,7 @@ class TestResetStuckIssue:
             patch("sova.supervisor.progression.check_already_running", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.find_pr_for_issue_checked", new_callable=AsyncMock, return_value=None),
             patch.object(recovery, "rollback_issue_state", new_callable=AsyncMock, return_value=True),
-            patch("sova.dashboard.services.feed_service.emit_safe") as emit,
+            patch("sova.work.feed.emit_safe") as emit,
         ):
             result = await engine.reset_stuck_issue(42, emit_feed=False)
         assert result == {"reset": True, "issue": 42}
@@ -5514,7 +5516,7 @@ class TestResetStuckIssue:
         self._with_last_run(engine)
         with (
             patch.object(recovery, "rollback_issue_state", new_callable=AsyncMock, return_value=True),
-            patch("sova.dashboard.services.feed_service.emit_safe") as emit,
+            patch("sova.work.feed.emit_safe") as emit,
         ):
             result = await engine._execute_stale_reset(42, emit_feed=emit_feed)
         assert result == {"reset": True, "issue": 42}
@@ -5527,7 +5529,7 @@ class TestResetStuckIssue:
         self._with_last_run(engine)
         with (
             patch.object(recovery, "rollback_issue_state", new_callable=AsyncMock, return_value=False),
-            patch("sova.dashboard.services.feed_service.emit_safe") as emit,
+            patch("sova.work.feed.emit_safe") as emit,
         ):
             result = await engine._execute_stale_reset(42)
         assert "reset" not in result

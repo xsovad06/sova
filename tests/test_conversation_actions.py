@@ -27,13 +27,13 @@ from sova.dashboard.services.conversation_actions import (
     propose_action,
     validate_proposal,
 )
-from sova.dashboard.services.feed_service import FeedEventSeverity
 from sova.db.models import FailureRecord, StepExecution, TaskRun
 from sova.db.session import get_session
 from sova.git.board import BoardOutcome
 from sova.git.worktree import GCEntry, GCResult
 from sova.utils.shell import ShellResult
 from sova.utils.shell import run as real_run
+from sova.work.feed import FeedEventSeverity
 
 _MODULE = "sova.dashboard.services.conversation_actions"
 # The real project check, kept before the autouse fixture below replaces it for tests that do not set up a pool.

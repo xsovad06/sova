@@ -461,7 +461,7 @@ async def _issue_section(issue_number: str, cfg: ProjectConfig) -> dict:
 
 def _run_row(run: TaskRun) -> dict:
     from sova.dashboard.services.run_outcome import run_outcome
-    from sova.dashboard.services.work_state import run_action
+    from sova.work.state import run_action
 
     return {
         "run_id": run.id,

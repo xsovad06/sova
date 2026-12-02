@@ -34,9 +34,9 @@ from typing import Any, Literal
 
 from sova.config.loader import load_config
 from sova.dashboard.services import feed_narration as narrate
-from sova.dashboard.services.feed_service import FeedEventSeverity, emit_safe
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
+from sova.work.feed import FeedEventSeverity, emit_safe
 
 log = get_logger(component="dashboard.conversation_actions")
 

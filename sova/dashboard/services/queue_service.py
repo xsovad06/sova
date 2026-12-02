@@ -14,10 +14,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sova.adapters.base import Task, TaskState
 from sova.adapters.milestone import extract_phase_order
 from sova.config.loader import load_config
-from sova.dashboard.services.work_state import state_color, state_label
 from sova.db.session import get_session
 from sova.utils.formatting import iso_utc
 from sova.utils.logging import get_logger
+from sova.work.state import state_color, state_label
 
 if TYPE_CHECKING:
     from sova.config.models import ProjectConfig
@@ -356,10 +356,13 @@ async def _fetch_open_prs(project_dir: Path | None, open_prs: Awaitable[list[dic
     """Await the caller's open-PR listing, or fetch it; ``None`` when the fetch failed (open state unknown)."""
     if open_prs is not None:
         return await open_prs
-    from sova.dashboard.services.pr_service import list_open_prs_with_state
+    from sova.dashboard.services.agent_pool import get_default_project_dir
+    from sova.work.pr_state import list_open_prs_with_state
 
     try:
-        return await list_open_prs_with_state(project_dir, raise_on_error=True)
+        return await list_open_prs_with_state(
+            project_dir, raise_on_error=True, default_project_dir=get_default_project_dir()
+        )
     except Exception:  # noqa: BLE001 (a failed listing leaves the open state unknown, never "all closed")
         log.warning("queue.open_prs_failed", exc_info=True)
         return None
@@ -385,7 +388,7 @@ async def _drop_closed_pr_numbers(
     if not any(candidates_by_issue.values()):
         return
 
-    from sova.dashboard.services.pr_service import confirm_open_pr_numbers, known_open_pr_numbers
+    from sova.work.pr_state import confirm_open_pr_numbers, known_open_pr_numbers
 
     if cfg is None:
         try:

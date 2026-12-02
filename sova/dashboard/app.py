@@ -116,7 +116,6 @@ from sova.dashboard.services.daemon_registry import (
 )
 from sova.dashboard.services.editor_service import EditorUnavailableError
 from sova.dashboard.services.work_service import _TERMINAL
-from sova.dashboard.services.work_state import run_actions_payload
 from sova.dashboard.settings_meta import GROUPS as SETTING_GROUPS
 from sova.dashboard.settings_meta import SECTION_LABELS, SECTIONS, SUPERVISOR_SWITCH_GROUPS
 from sova.dashboard.settings_meta import get_meta as get_setting_meta
@@ -124,6 +123,7 @@ from sova.db.session import ProjectNotResolvedError, close_db, get_session, init
 from sova.utils.logging import get_logger
 from sova.utils.process import is_process_alive
 from sova.utils.version import get_code_staleness, get_version, record_startup_code_sha
+from sova.work.state import run_actions_payload
 
 log = get_logger(component="dashboard.app")
 
@@ -706,7 +706,7 @@ def priorities_json() -> Markup:
 def run_actions_json() -> Markup:
     """Jinja global: JSON payload for `window.SOVA_RUN_ACTIONS` (see base.html).
 
-    The run action table (`work_state.RUN_ACTIONS`): one name, running form and colour per kind of run, so
+    The run action table (`sova.work.state.RUN_ACTIONS`): one name, running form and colour per kind of run, so
     `formatRole()` and `roleColor()` (js/core/run-actions.js) read it instead of keeping their own copy. `<` is
     escaped so a label can never close the surrounding script element.
     """
@@ -857,8 +857,8 @@ def create_app(
 
         from sova.core.output import cleanup_old_output
         from sova.dashboard.services.agent_recovery import _kill_terminal_zombies
-        from sova.dashboard.services.feed_service import get_feed_service
         from sova.monitoring.writer import cleanup_old_resources
+        from sova.work.feed import get_feed_service
 
         gc_task: asyncio.Task | None = None
         if is_multi:

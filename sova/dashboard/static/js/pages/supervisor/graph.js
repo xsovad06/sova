@@ -130,7 +130,7 @@ export async function loadGraph() {
 }
 
 // The legend is built from the label and color token the API attached to each node on screen, so it
-// lists exactly the colors the graph draws and cannot drift from them (work_state.py owns both).
+// lists exactly the colors the graph draws and cannot drift from them (work/state.py owns both).
 function renderStateLegend(nodes) {
   document.querySelectorAll('[data-mode-badge]').forEach(pill => {
     // A pill the table does not know is left unstyled rather than stopping the legend and the graph after it.

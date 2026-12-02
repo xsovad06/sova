@@ -1,4 +1,4 @@
-"""Tests for sova.dashboard.services.feed_service and feed router."""
+"""Tests for sova.work.feed and feed router."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from structlog.testing import capture_logs
 
-from sova.dashboard.services.feed_service import (
+from sova.work.feed import (
     FeedEvent,
     FeedEventSeverity,
     FeedService,
@@ -134,7 +134,7 @@ class TestFeedService:
 
 class TestGetFeedService:
     def test_returns_singleton(self) -> None:
-        import sova.dashboard.services.feed_service as mod
+        import sova.work.feed as mod
 
         mod._feed_service = None
         s1 = get_feed_service()
@@ -154,7 +154,7 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 @pytest.fixture
 async def feed_service():
     """Provide a fresh FeedService for each test."""
-    import sova.dashboard.services.feed_service as mod
+    import sova.work.feed as mod
 
     svc = FeedService()
     mod._feed_service = svc
@@ -183,6 +183,19 @@ async def test_feed_history_empty(client: AsyncClient) -> None:
     assert resp.status_code == 200
     data = resp.json()
     assert data["events"] == []
+
+
+@pytest.mark.asyncio
+async def test_an_event_emitted_outside_the_dashboard_reaches_its_history(
+    client: AsyncClient, feed_service: FeedService
+) -> None:
+    """Pipeline steps and the supervisor emit through sova.work.feed; the dashboard reads the same singleton."""
+    emit_safe("Pushed branch", category="agent")
+    await feed_service.drain_persist()
+    buffered = (await client.get("/api/feed/history")).json()["events"]
+    persisted = (await client.get("/api/feed/history", params={"before_id": 10_000})).json()["events"]
+    assert [e["title"] for e in buffered] == ["Pushed branch"]
+    assert [e["title"] for e in persisted] == ["Pushed branch"]
 
 
 @pytest.mark.asyncio
@@ -225,7 +238,7 @@ def test_feed_service_to_sse_includes_all_fields() -> None:
 
 class TestEmitSafe:
     def test_emit_safe_succeeds(self) -> None:
-        import sova.dashboard.services.feed_service as mod
+        import sova.work.feed as mod
 
         svc = FeedService()
         mod._feed_service = svc
@@ -235,7 +248,7 @@ class TestEmitSafe:
 
     def test_emit_safe_swallows_exception(self) -> None:
         """emit_safe should not raise even when get_feed_service().emit raises."""
-        with patch("sova.dashboard.services.feed_service.get_feed_service", side_effect=RuntimeError("boom")):
+        with patch("sova.work.feed.get_feed_service", side_effect=RuntimeError("boom")):
             with capture_logs() as logs:
                 emit_safe("will fail")
 
@@ -282,7 +295,7 @@ class TestFeedPersistence:
 
         with (
             patch(
-                "sova.dashboard.services.feed_service.get_session",
+                "sova.work.feed.get_session",
                 side_effect=OperationalError("stmt", {}, Exception("locked")),
             ),
             capture_logs() as logs,
@@ -411,7 +424,7 @@ async def test_feed_briefing_empty_when_disabled(client: AsyncClient) -> None:
 @pytest.mark.asyncio
 async def test_feed_history_gap_fill_backfills_from_db(client: AsyncClient, feed_service: FeedService) -> None:
     """When the buffer has dropped events, gap-fill paginates through DB."""
-    import sova.dashboard.services.feed_service as mod
+    import sova.work.feed as mod
 
     old_size = mod._BUFFER_SIZE
     mod._BUFFER_SIZE = 3
@@ -446,7 +459,7 @@ async def test_feed_history_no_gap_when_buffer_empty(client: AsyncClient, feed_s
 @pytest.mark.asyncio
 async def test_feed_history_gap_multi_page_backfill(client: AsyncClient, feed_service: FeedService) -> None:
     """Gap-fill paginates through multiple DB pages to recover all events."""
-    import sova.dashboard.services.feed_service as mod
+    import sova.work.feed as mod
 
     old_size = mod._BUFFER_SIZE
     mod._BUFFER_SIZE = 2
@@ -688,7 +701,7 @@ def test_serialize_item_without_recurring_fields() -> None:
 
 class TestEmitFinalizeEvent:
     def test_emit_finalize_event_success(self) -> None:
-        import sova.dashboard.services.feed_service as mod
+        import sova.work.feed as mod
         from sova.dashboard.services.agent_db import _emit_finalize_event
         from sova.dashboard.services.agent_pool import AgentState
 
@@ -710,7 +723,7 @@ class TestEmitFinalizeEvent:
         mod._feed_service = None
 
     def test_emit_finalize_event_failure(self) -> None:
-        import sova.dashboard.services.feed_service as mod
+        import sova.work.feed as mod
         from sova.dashboard.services.agent_db import _emit_finalize_event
         from sova.dashboard.services.agent_pool import AgentState
 

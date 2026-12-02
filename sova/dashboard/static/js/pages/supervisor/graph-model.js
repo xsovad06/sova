@@ -21,7 +21,7 @@ export const GRAPH_DIM_OPACITY = 0.6;
 export const GRAPH_DIMMED_MODES = new Set(['human', 'epic', 'blocked', 'unclassified']);
 
 // The node badge for the common modes. The renderer and the legend pills both read this table, so the
-// token (a work_state.py color token resolved by stateHex()) lives in one place.
+// token (a work/state.py color token resolved by stateHex()) lives in one place.
 export const GRAPH_MODE_BADGES = {
   blocked: { label: 'BLOCKED', token: 'yellow', width: 46 },
   unclassified: { label: 'UNCLASSIFIED', token: 'gray', width: 64 },
