@@ -1,6 +1,6 @@
 /* The global batch progress bar.
 
-   Exports: initGlobalBatch, startGlobalBatch, cancelGlobalBatch, globalBatchRunning
+   Exports: initGlobalBatch, startGlobalBatch, cancelGlobalBatch, globalBatchRunning, onGlobalBatchCleared
    Read by other code: _globalBatchId, _globalBatchPollInterval, _pollGlobalBatch, _GLOBAL_BATCH_POLL_MS (sidebar.js) */
 
 var _globalBatchId = null;
@@ -8,6 +8,14 @@ var _globalBatchPollInterval = null;
 // The status route is limited per route and client (dashboard.rate_limit_per_minute, default 60): at 5 s one tab
 // polls 12 times a minute, so several tabs on one device stay under the default budget.
 var _GLOBAL_BATCH_POLL_MS = 5000;
+
+// What a page asked to run when the batch clears (the queue page deselects and reloads), through
+// onGlobalBatchCleared().
+var _globalBatchClearedHandlers = [];
+
+function onGlobalBatchCleared(fn) {
+  _globalBatchClearedHandlers.push(fn);
+}
 
 // Whether this tab is following a batch (started here, resumed after a reload, or found running on the server). A
 // control that starts a batch is disabled while it is: the `sova:batch-change` event says when that changes.
@@ -160,6 +168,6 @@ function _clearGlobalBatch() {
     progressBar.classList.add('bg-accent');
   }
 
-  if (typeof _onGlobalBatchCleared === 'function') _onGlobalBatchCleared();
+  _globalBatchClearedHandlers.forEach(function(fn) { fn(); });
   _announceGlobalBatch();
 }
