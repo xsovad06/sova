@@ -107,6 +107,9 @@ async function syncInstallation(btn) {
     const parts = [];
     if (data.commands && data.commands.updated > 0) parts.push(data.commands.updated + ' command' + (data.commands.updated !== 1 ? 's' : '') + ' updated');
     if (data.guidelines && data.guidelines.updated > 0) parts.push(data.guidelines.updated + ' guideline' + (data.guidelines.updated !== 1 ? 's' : '') + ' updated');
+    const removed = ((data.commands && data.commands.removed) || []).length + ((data.guidelines && data.guidelines.removed) || []).length;
+    // 'removed' holds both deleted retired files and dropped file-less manifest entries.
+    if (removed > 0) parts.push(removed + ' retired ' + (removed !== 1 ? 'entries' : 'entry') + ' cleared');
     const conflicts = [].concat((data.commands && data.commands.conflicts) || [], (data.guidelines && data.guidelines.conflicts) || []);
     el.innerHTML = '<div class="sova-settings-sync sova-settings-sync-ok" data-state="ok">Sync complete</div>' +
       '<p class="sova-settings-note">' + escapeHtml(parts.length ? parts.join(', ') : 'Already up to date') + '</p>' +

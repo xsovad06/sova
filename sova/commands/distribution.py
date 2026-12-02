@@ -47,10 +47,10 @@ class UpdateResult:
     updated: int = 0
     skipped: int = 0
     conflicts: list[str] = field(default_factory=list)
-    # Only ever populated when the caller opts into ``prune_stale`` (see
-    # ``_update_files()``): a manifest-tracked path whose source entry is
-    # gone entirely, removed because its on-disk content still matched the
-    # last-installed hash.
+    # A manifest-tracked path whose source entry is gone entirely (see
+    # ``_update_files()``): either a file-less entry dropped on any sync that
+    # passes ``canonical_names``, or, under ``prune_stale``, a file deleted
+    # because its on-disk content still matched the last-installed hash.
     removed: list[str] = field(default_factory=list)
     updated_files: list[str] = field(default_factory=list)
     # True when ``.sova-manifest.json`` itself was rewritten. A manifest repair
@@ -289,6 +289,30 @@ def _log_overwrite(target_dir: Path, filename: str, old_hash: str | None, new_ha
     )
 
 
+def _manifest_key_inside(target_dir: Path, filename: str) -> bool:
+    """Whether manifest key *filename* names a path inside *target_dir*.
+
+    ``.sova-manifest.json`` lives in directories projects commit to git, so a
+    cloned repository controls its keys. The retired-entry passes in
+    ``_update_files()`` stat and unlink ``target_dir / filename`` for keys no
+    canonical source vouches for, and a key such as ``../../some/file`` with
+    that file's hash would otherwise delete a file outside the managed
+    directory. A key is accepted only when it is relative, has no ``..``
+    component, and its parent directory resolves inside ``target_dir``. The
+    final component is not resolved, so a symlinked entry is judged by where
+    it sits, not by where it points (unlinking it removes only the link).
+    """
+    key = Path(filename)
+    if not filename or key.is_absolute() or ".." in key.parts:
+        return False
+    try:
+        base = target_dir.resolve()
+        parent = (target_dir / key).parent.resolve()
+    except OSError:
+        return False
+    return parent == base or parent.is_relative_to(base)
+
+
 def _update_files(
     source_files: list[tuple[str, Path]],
     target_dir: Path,
@@ -298,6 +322,8 @@ def _update_files(
     filenames: list[str] | None = None,
     workflow_names: list[str] | None = None,
     prune_stale: bool = False,
+    prune_force: bool | None = None,
+    canonical_names: set[str] | None = None,
     result: UpdateResult | None = None,
 ) -> UpdateResult:
     """Incrementally update installed files with conflict detection.
@@ -328,20 +354,52 @@ def _update_files(
     the explicit override is read as the user asking for the retired copy
     to go regardless of the local edit. An unmanaged entry is never touched
     at all, so project-owned content can't be silently deleted no matter
-    what ``force`` is.
+    what ``force`` is. ``prune_force``, when not ``None``, replaces ``force``
+    for that one decision, so a caller can force-overwrite current files
+    while still only reporting a locally-modified retired one.
+
+    ``canonical_names``, when given, is the caller's complete, un-narrowed
+    set of canonical names (``source_files`` may already be narrowed by
+    ``include_autonomous`` and ``filenames``, so it cannot stand in for it).
+    It replaces the names of ``source_files`` as the prune set, and also
+    enables a drop pass on every non-empty sync, selective ones included: a
+    managed entry absent from ``canonical_names`` whose file is also gone
+    from ``target_dir`` is removed from the manifest. That pass deletes no
+    file, so it needs no ``prune_stale`` opt-in (issue #1350). Both passes
+    skip a manifest key that does not name a path inside ``target_dir`` (see
+    ``_manifest_key_inside()``).
     """
     if result is None:
         result = UpdateResult()
 
     if filenames is not None:
+        if not filenames:
+            return result
         allowed = set(filenames)
         source_files = [(filename, path) for filename, path in source_files if filename in allowed]
-        if not source_files:
+        if not source_files and canonical_names is None:
+            # Nothing to update and no drop pass requested (no canonical_names,
+            # as for skills): keep the pre-#1350 return before the manifest read.
             return result
 
     manifest = read_manifest(target_dir)
     working = manifest if manifest is not None else Manifest()
     manifest_dirty = False
+
+    unsafe_keys: set[str] = set()
+    if canonical_names is not None:
+        for filename in sorted(working.commands):
+            entry = working.commands[filename]
+            if not entry.managed or filename in canonical_names:
+                continue
+            if not _manifest_key_inside(target_dir, filename):
+                unsafe_keys.add(filename)
+                log.warning("commands.prune.unsafe_manifest_key", target_dir=str(target_dir), filename=filename)
+                continue
+            if not (target_dir / filename).is_file():
+                del working.commands[filename]
+                manifest_dirty = True
+                result.removed.append(filename)
 
     for filename, source_path in source_files:
         content = _render_workflow_references(source_path.read_text(encoding="utf-8"), workflow_names)
@@ -433,12 +491,17 @@ def _update_files(
         result.updated_files.append(filename)
 
     if prune_stale and filenames is None:
-        canonical_names = {filename for filename, _ in source_files}
+        prune_keep = canonical_names if canonical_names is not None else {filename for filename, _ in source_files}
+        delete_edited = force if prune_force is None else prune_force
         for filename in sorted(working.commands):
-            if filename in canonical_names:
+            if filename in prune_keep:
                 continue
             entry = working.commands[filename]
             if not entry.managed:
+                continue
+            if not _manifest_key_inside(target_dir, filename):
+                if filename not in unsafe_keys:
+                    log.warning("commands.prune.unsafe_manifest_key", target_dir=str(target_dir), filename=filename)
                 continue
             target_path = target_dir / filename
             if not target_path.is_file():
@@ -450,7 +513,7 @@ def _update_files(
                 continue
             local_text = read_text_or_none(target_path)
             local_hash = file_hash(local_text) if local_text is not None else None
-            if local_hash != entry.hash and not force:
+            if local_hash != entry.hash and not delete_edited:
                 # An explicit --force is the user asking for the retired copy to go even
                 # though it was locally modified; without it, a locally-modified retired
                 # entry is reported exactly like any other conflict above, rather than
@@ -489,6 +552,16 @@ def _runtime_filter(adapter: RuntimeAdapter | None) -> Callable[[CommandEntry], 
     if adapter is None:
         return lambda _cmd: True
     return adapter.supports_command
+
+
+def canonical_command_names(canonical_dir: Path, adapter: RuntimeAdapter | None = None) -> set[str]:
+    """Filenames of the canonical commands ``adapter`` supports, before any autonomous filter.
+
+    The one definition of "still current" for retired-command pruning: ``update_commands()``
+    prunes against it and the CLI labels a retired conflict by it.
+    """
+    supports = _runtime_filter(adapter)
+    return {cmd.path.name for cmd in discover(canonical_dir) if supports(cmd)}
 
 
 def install_commands(
@@ -537,6 +610,8 @@ def update_commands(
     force: bool = False,
     filenames: list[str] | None = None,
     adapter: RuntimeAdapter | None = None,
+    prune_stale: bool = False,
+    prune_force: bool | None = None,
 ) -> UpdateResult:
     """Update installed commands incrementally.
 
@@ -544,15 +619,24 @@ def update_commands(
     subset of discovered commands (an empty list means "update nothing").
     ``adapter``, when given, additionally restricts the update to commands
     whose frontmatter ``runtimes`` list (if any) names that adapter's runtime.
+
+    Every sync drops a managed manifest entry that is gone from both the
+    canonical set and the project. ``prune_stale`` additionally deletes a
+    retired command whose content still matches its recorded hash (see
+    ``_update_files()``); only a full sync should opt in. Both use the
+    runtime-supported commands before the ``include_autonomous`` filter, so
+    a sync without autonomous commands never prunes installed ones, and both
+    are disabled when no discovered command is supported by ``adapter`` (a
+    missing source, or one whose commands all target another runtime), so
+    that never reads as "everything was retired". ``prune_force`` is passed
+    through to ``_update_files()``.
     """
     commands = discover(canonical_dir)
     supports = _runtime_filter(adapter)
-    files = [
-        (cmd.path.name, cmd.path)
-        for cmd in commands
-        if (include_autonomous or cmd.category != "autonomous") and supports(cmd)
-    ]
+    supported = [cmd for cmd in commands if supports(cmd)]
+    files = [(cmd.path.name, cmd.path) for cmd in supported if include_autonomous or cmd.category != "autonomous"]
     skipped = len(commands) - len(files)
+    canonical_names = {cmd.path.name for cmd in supported} or None
 
     result = UpdateResult()
     try:
@@ -563,6 +647,9 @@ def update_commands(
             force=force,
             filenames=filenames,
             workflow_names=[cmd.name for cmd in commands],
+            prune_stale=prune_stale and canonical_names is not None,
+            prune_force=prune_force,
+            canonical_names=canonical_names,
             result=result,
         )
     finally:
@@ -764,6 +851,11 @@ def reverse_diff_guidelines(
     return _reverse_diff_files(files, target_dir, build_variables(cfg))
 
 
+def canonical_guideline_names(guidelines_dir: Path) -> set[str]:
+    """Filenames of the canonical guidelines: what ``update_guidelines()`` treats as still current."""
+    return {filename for filename, _ in _collect_guidelines(guidelines_dir)}
+
+
 def _collect_guidelines(guidelines_dir: Path) -> list[tuple[str, Path]]:
     """Collect markdown files from a guidelines directory."""
     if not guidelines_dir.is_dir():
@@ -798,11 +890,14 @@ def update_guidelines(
     *,
     force: bool = False,
     filenames: list[str] | None = None,
+    prune_stale: bool = False,
 ) -> UpdateResult:
     """Update installed guidelines incrementally.
 
     ``filenames``, when not ``None``, restricts the update to that explicit
     subset of collected guidelines (an empty list means "update nothing").
+    Retired guidelines are dropped or pruned as ``update_commands()``
+    describes; an empty ``guidelines_dir`` returns before either runs.
     """
     files = _collect_guidelines(guidelines_dir)
     if not files:
@@ -812,7 +907,16 @@ def update_guidelines(
 
     result = UpdateResult()
     try:
-        _update_files(files, target_dir, build_variables(cfg), force=force, filenames=filenames, result=result)
+        _update_files(
+            files,
+            target_dir,
+            build_variables(cfg),
+            force=force,
+            filenames=filenames,
+            prune_stale=prune_stale,
+            canonical_names={filename for filename, _ in files},
+            result=result,
+        )
     finally:
         _log_update("guidelines.updated", target_dir, result)
     return result

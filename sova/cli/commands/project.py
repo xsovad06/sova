@@ -139,7 +139,7 @@ async def _install(*, path: Path | None, no_dashboard: bool, update: bool) -> No
     try:
         from sova.agents.claude_code import ClaudeCodeAdapter
         from sova.commands.catalog import get_canonical_dir, get_guidelines_dir, get_skills_dir
-        from sova.commands.distribution import find_skill_debris
+        from sova.commands.distribution import canonical_command_names, canonical_guideline_names, find_skill_debris
         from sova.commands.distribution import install_commands as install_cmds
         from sova.commands.distribution import install_guidelines as install_guides
         from sova.commands.distribution import install_skills as install_sk
@@ -158,18 +158,22 @@ async def _install(*, path: Path | None, no_dashboard: bool, update: bool) -> No
         skills_target = claude_adapter.skills_dir(project_dir)
 
         if update:
-            cmd_result = update_cmds(canonical_dir, commands_dir, cfg, adapter=claude_adapter)
+            cmd_result = update_cmds(canonical_dir, commands_dir, cfg, adapter=claude_adapter, prune_stale=True)
             console.print(f"[green]Commands updated: {cmd_result.updated}, unchanged: {cmd_result.skipped}[/green]")
-            if cmd_result.conflicts:
-                for name in cmd_result.conflicts:
-                    console.print(f"  [yellow]! {name}: locally modified, skipped[/yellow]")
-            guide_result = update_guides(guidelines_dir, rules_dir, cfg)
+            if cmd_result.removed:
+                console.print(f"[dim]Commands removed (retired upstream): {', '.join(cmd_result.removed)}[/dim]")
+            current_cmds = canonical_command_names(canonical_dir, claude_adapter)
+            for name in cmd_result.conflicts:
+                console.print(f"  [yellow]! {name}: {_conflict_reason(name, current_cmds)}[/yellow]")
+            guide_result = update_guides(guidelines_dir, rules_dir, cfg, prune_stale=True)
             console.print(
                 f"[green]Guidelines updated: {guide_result.updated}, unchanged: {guide_result.skipped}[/green]"
             )
-            if guide_result.conflicts:
-                for name in guide_result.conflicts:
-                    console.print(f"  [yellow]! {name}: locally modified, skipped[/yellow]")
+            if guide_result.removed:
+                console.print(f"[dim]Guidelines removed (retired upstream): {', '.join(guide_result.removed)}[/dim]")
+            current_guides = canonical_guideline_names(guidelines_dir)
+            for name in guide_result.conflicts:
+                console.print(f"  [yellow]! {name}: {_conflict_reason(name, current_guides)}[/yellow]")
             sk_result = update_sk(skills_src_dir, skills_target, cfg)
             console.print(f"[green]Skills updated: {sk_result.updated}, unchanged: {sk_result.skipped}[/green]")
             if sk_result.conflicts:
@@ -286,6 +290,13 @@ async def _configure_git_hooks(project_dir: Path) -> None:
             console.print("[green]Configured git hooks: core.hooksPath = .githooks[/green]")
         else:
             console.print("[yellow]Warning: failed to configure git hooks[/yellow]")
+
+
+def _conflict_reason(name: str, current: set[str]) -> str:
+    """Why a locally modified file was skipped: a retired one is never updated again, so say to delete it."""
+    if name in current:
+        return "locally modified, skipped"
+    return "locally modified, retired upstream (delete it, or run 'sova commands update --force')"
 
 
 def _escape_gitignore(text: str) -> str:

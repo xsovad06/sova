@@ -397,6 +397,7 @@ async def sync_commands(req: SyncCommandsRequest | None = None) -> dict[str, obj
             force=cmd_filenames is not None,
             filenames=cmd_filenames,
             adapter=claude_adapter,
+            prune_stale=cmd_filenames is None,
         )
     else:
         cmd_result = UpdateResult()
@@ -416,6 +417,7 @@ async def sync_commands(req: SyncCommandsRequest | None = None) -> dict[str, obj
             cfg,
             force=guideline_filenames is not None,
             filenames=guideline_filenames,
+            prune_stale=guideline_filenames is None,
         )
     else:
         guide_result = UpdateResult()
@@ -427,10 +429,12 @@ async def sync_commands(req: SyncCommandsRequest | None = None) -> dict[str, obj
         commands_updated=cmd_result.updated,
         commands_skipped=cmd_result.skipped,
         commands_conflicts=cmd_result.conflicts,
+        commands_removed=cmd_result.removed,
         guidelines_synced=guidelines_synced,
         guidelines_updated=guide_result.updated,
         guidelines_skipped=guide_result.skipped,
         guidelines_conflicts=guide_result.conflicts,
+        guidelines_removed=guide_result.removed,
     )
 
     return {
@@ -444,11 +448,13 @@ async def sync_commands(req: SyncCommandsRequest | None = None) -> dict[str, obj
             "updated": cmd_result.updated,
             "skipped": cmd_result.skipped,
             "conflicts": cmd_result.conflicts,
+            "removed": cmd_result.removed,
         },
         "guidelines": {
             "updated": guide_result.updated,
             "skipped": guide_result.skipped,
             "conflicts": guide_result.conflicts,
+            "removed": guide_result.removed,
         },
     }
 
