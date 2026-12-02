@@ -515,7 +515,13 @@ class TestProxyIdentityAccess:
         assert response.status_code == 403
         assert response.json()["detail"] == "Requests through Tailscale Funnel are refused"
 
-    def test_loopback_request_needs_no_login(self, proxied_app: FastAPI) -> None:
+    def test_loopback_request_needs_no_login(self, proxied_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def _db_ok(project_dir=None, **_: object) -> str:
+            return "ok"
+
+        # This test is about the login check, not DB health: a real probe on a cold CI runner can pass the
+        # 2 s timeout and turn a 200 into a 503.
+        monkeypatch.setattr("sova.dashboard.app._check_db_health", _db_ok)
         client = TestClient(proxied_app, base_url="http://127.0.0.1:8111")
         response = client.get("/healthz")
         assert response.status_code == 200

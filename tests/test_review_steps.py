@@ -1314,14 +1314,19 @@ class TestDismissBotReviewsEdgeCases:
 
 
 class TestLoadCoderabbitFindings:
-    async def test_returns_findings_from_external_reviews(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("rating", "score"),
+        [("CRITICAL", 9), ("MAJOR", 6), ("MINOR", 3), ("TRIVIAL", 2), ("UNEXPECTED", 6)],
+    )
+    async def test_returns_findings_from_external_reviews(self, tmp_path: Path, rating: str, score: int) -> None:
+        from sova.adapters.external_reviews import ExternalFinding
         from sova.core.steps.address_review import _load_coderabbit_findings
 
         ctx = _make_ctx(tmp_path, pr_number=42)
 
         mock_result = MagicMock()
         mock_result.findings = [
-            MagicMock(file_path="foo.py", line=10, message="Fix this"),
+            ExternalFinding("coderabbit", "foo.py", 10, rating, "Fix this", tool_id="t1"),
         ]
         mock_result.thread_ids = ["t1"]
 
@@ -1335,6 +1340,7 @@ class TestLoadCoderabbitFindings:
         assert len(findings) == 1
         assert findings[0]["file"] == "foo.py"
         assert findings[0]["source"] == "coderabbit"
+        assert findings[0]["severity"] == score
         assert thread_ids == ["t1"]
 
     async def test_returns_empty_without_pr(self, tmp_path: Path) -> None:

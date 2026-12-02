@@ -25,6 +25,7 @@ from sova.adapters.external_reviews import (
     format_coverage_findings_for_prompt,
     format_findings_for_prompt,
     get_check_statuses,
+    parse_coderabbit_severity,
 )
 from sova.config.models import (
     DEFAULT_COMMIT_SCOPES,
@@ -517,6 +518,88 @@ class TestCondenseCodeRabbitComment:
         assert "**Reserve the marker length inside the limit.**" in message
         assert message.endswith(TRUNCATION_MARKER)
         assert len(message) == 4000 + len(TRUNCATION_MARKER) + 1
+
+
+class TestParseCodeRabbitSeverity:
+    @pytest.mark.parametrize(
+        ("header", "expected"),
+        [
+            pytest.param("** Critical** · **Security**", "CRITICAL", id="current-critical"),
+            pytest.param("** Major** · **Functional Correctness**", "MAJOR", id="current-major"),
+            pytest.param("** Minor** · **Functional Correctness**", "MINOR", id="current-minor"),
+            pytest.param("** Trivial** · **Style**", "TRIVIAL", id="current-trivial"),
+            pytest.param("_\u26a0\ufe0f Potential issue_ | _\U0001f534 Critical_", "CRITICAL", id="older-critical"),
+            pytest.param("_\u26a0\ufe0f Potential issue_ | _\U0001f7e0 Major_", "MAJOR", id="older-major"),
+            pytest.param("_\u26a0\ufe0f Potential issue_ | _\U0001f7e1 Minor_", "MINOR", id="older-minor"),
+            pytest.param("_\U0001f9f9 Nitpick_ | _\U0001f535 Trivial_", "TRIVIAL", id="older-trivial"),
+            pytest.param(
+                "**\U0001f512 Security & Privacy** | **\U0001f7e1 Minor** | **\u26a1 Quick win**",
+                "MINOR",
+                id="older-bold-rating-in-second-field",
+            ),
+            pytest.param("**_Minor_** · **Style**", "MINOR", id="bold-italic"),
+            pytest.param("_**Major**_ · **Style**", "MAJOR", id="italic-bold"),
+            pytest.param("**MINOR** · **Style**", "MINOR", id="upper-case"),
+            pytest.param("**minor** · **Style**", "MINOR", id="lower-case"),
+            pytest.param("\n\n** Minor** · **Style**\n\nThis is a critical path.", "MINOR", id="leading-blank-lines"),
+            pytest.param("**Majority vote** · **Minority report**", None, id="rating-word-as-substring"),
+            pytest.param("_Potential issue_ | _Refactor suggestion_", None, id="no-rating-field"),
+            pytest.param("", None, id="empty"),
+            pytest.param("  \n\t\n", None, id="whitespace-only"),
+            pytest.param("```python\n** Major** · **Style**\n```", None, id="code-fence-first"),
+            pytest.param("```text | ** Minor**\nbody\n```", None, id="rating-in-fence-info-string"),
+            pytest.param("`example | **Minor** | example`", None, id="rating-in-inline-code"),
+            pytest.param("`a | b` · ** Minor**", "MINOR", id="rating-beside-inline-code"),
+            pytest.param("`x`\n\n** Major** · **Style**", None, id="code-only-first-line"),
+            pytest.param("This is a major problem, maybe critical.", None, id="plain-prose"),
+            pytest.param("**Rename this.**\n\n** Major** · **Style**", None, id="rating-below-first-line"),
+        ],
+    )
+    def test_reads_the_rating_from_the_header_line_only(self, header: str, expected: str | None) -> None:
+        assert parse_coderabbit_severity(header) == expected
+
+    def test_a_masking_that_changes_the_line_count_reads_as_unrated(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("sova.adapters.external_reviews._mask_code", lambda text: text.replace("\n", ""))
+        assert parse_coderabbit_severity("** Minor** · **Style**\nbody") is None
+
+    def test_reads_the_condensed_real_comment(self) -> None:
+        assert parse_coderabbit_severity(condense_coderabbit_comment(_CODERABBIT_BODY)) == "MINOR"
+
+
+class TestFetchCodeRabbitSeverity:
+    @staticmethod
+    def _thread(body: str) -> dict:
+        return {
+            "id": "PRRT_x",
+            "isResolved": False,
+            "path": "a.py",
+            "line": 1,
+            "comments": {"nodes": [{"body": body, "author": {"login": "coderabbitai"}}]},
+        }
+
+    async def test_a_rated_comment_carries_its_rating(self) -> None:
+        with patch(
+            "sova.adapters.external_reviews.fetch_review_threads",
+            new_callable=AsyncMock,
+            return_value=[self._thread(_CODERABBIT_BODY)],
+        ):
+            result = await _fetch_coderabbit_threads("owner/repo", 94)
+        assert result.findings[0].severity == "MINOR"
+
+    async def test_an_unrated_comment_keeps_major_and_logs(self) -> None:
+        from structlog.testing import capture_logs
+
+        with (
+            patch(
+                "sova.adapters.external_reviews.fetch_review_threads",
+                new_callable=AsyncMock,
+                return_value=[self._thread("Please rename this; it is a major source of confusion.")],
+            ),
+            capture_logs() as logs,
+        ):
+            result = await _fetch_coderabbit_threads("owner/repo", 94)
+        assert result.findings[0].severity == "MAJOR"
+        assert [e["thread"] for e in logs if e["event"] == "external_reviews.coderabbit_severity_unknown"] == ["PRRT_x"]
 
 
 class TestFormatFindings:
