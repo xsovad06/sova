@@ -804,7 +804,7 @@ class TestCreateStarterMilestones:
         from unittest.mock import AsyncMock, patch
 
         from sova.adapters.base import Milestone
-        from sova.dashboard.services.setup_service import create_starter_milestones
+        from sova.adapters.starter_milestones import create_starter_milestones
 
         mock_adapter = AsyncMock()
         mock_adapter.list_milestones.return_value = [
@@ -813,7 +813,7 @@ class TestCreateStarterMilestones:
         mock_adapter.create_milestone.return_value = Milestone(title="Phase 2: Next", state="open")
 
         with (
-            patch("sova.dashboard.services.setup_service.load_config"),
+            patch("sova.adapters.starter_milestones.load_config"),
             patch("sova.adapters.create_adapter", return_value=mock_adapter),
         ):
             result = await create_starter_milestones(tmp_path)
@@ -829,7 +829,7 @@ class TestCreateStarterMilestones:
     async def test_handles_partial_failure(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.setup_service import create_starter_milestones
+        from sova.adapters.starter_milestones import create_starter_milestones
 
         mock_adapter = AsyncMock()
         mock_adapter.list_milestones.return_value = []
@@ -847,7 +847,7 @@ class TestCreateStarterMilestones:
         mock_adapter.create_milestone.side_effect = side_effect
 
         with (
-            patch("sova.dashboard.services.setup_service.load_config"),
+            patch("sova.adapters.starter_milestones.load_config"),
             patch("sova.adapters.create_adapter", return_value=mock_adapter),
         ):
             result = await create_starter_milestones(tmp_path)
@@ -859,10 +859,10 @@ class TestCreateStarterMilestones:
     async def test_returns_error_when_no_config(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.setup_service import create_starter_milestones
+        from sova.adapters.starter_milestones import create_starter_milestones
 
         with patch(
-            "sova.dashboard.services.setup_service.load_config",
+            "sova.adapters.starter_milestones.load_config",
             side_effect=FileNotFoundError("sova.toml not found"),
         ):
             result = await create_starter_milestones(tmp_path)
@@ -873,14 +873,14 @@ class TestCreateStarterMilestones:
     async def test_permission_error_captured(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.setup_service import create_starter_milestones
+        from sova.adapters.starter_milestones import create_starter_milestones
 
         mock_adapter = AsyncMock()
         mock_adapter.list_milestones.return_value = []
         mock_adapter.create_milestone.side_effect = PermissionError("Insufficient permissions")
 
         with (
-            patch("sova.dashboard.services.setup_service.load_config"),
+            patch("sova.adapters.starter_milestones.load_config"),
             patch("sova.adapters.create_adapter", return_value=mock_adapter),
         ):
             result = await create_starter_milestones(tmp_path)
@@ -925,10 +925,10 @@ class TestCreateStarterMilestonesAdapterError:
     async def test_returns_error_when_adapter_fails(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.setup_service import create_starter_milestones
+        from sova.adapters.starter_milestones import create_starter_milestones
 
         with (
-            patch("sova.dashboard.services.setup_service.load_config"),
+            patch("sova.adapters.starter_milestones.load_config"),
             patch("sova.adapters.create_adapter", side_effect=ValueError("missing repo")),
         ):
             result = await create_starter_milestones(tmp_path)
@@ -938,13 +938,13 @@ class TestCreateStarterMilestonesAdapterError:
     async def test_returns_error_when_list_milestones_fails(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.dashboard.services.setup_service import create_starter_milestones
+        from sova.adapters.starter_milestones import create_starter_milestones
 
         mock_adapter = AsyncMock()
         mock_adapter.list_milestones.side_effect = RuntimeError("network error")
 
         with (
-            patch("sova.dashboard.services.setup_service.load_config"),
+            patch("sova.adapters.starter_milestones.load_config"),
             patch("sova.adapters.create_adapter", return_value=mock_adapter),
         ):
             result = await create_starter_milestones(tmp_path)
@@ -964,7 +964,7 @@ class TestMilestonesEndpoint:
         from unittest.mock import AsyncMock, patch
 
         with patch(
-            "sova.dashboard.services.setup_service.create_starter_milestones",
+            "sova.adapters.starter_milestones.create_starter_milestones",
             new_callable=AsyncMock,
             return_value={"status": "ok", "created": ["Phase 1: Now"], "skipped": [], "failed": []},
         ):

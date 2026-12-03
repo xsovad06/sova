@@ -445,11 +445,7 @@ class TestConnectionsAPI:
         from typing import get_args
 
         from sova.config.models import _VENDOR_MODEL_EXAMPLES, AgentConfig, LLMConfig
-        from sova.dashboard.services.setup_service import (
-            _LLM_MODEL_REQUIRED,
-            _LLM_PROVIDER_LABELS,
-            _RUNTIME_LABELS,
-        )
+        from sova.dashboard.services.setup_service import _LLM_MODEL_REQUIRED, _LLM_PROVIDER_LABELS, _RUNTIME_LABELS
 
         assert set(_LLM_PROVIDER_LABELS) == set(get_args(LLMConfig.model_fields["provider"].annotation))
         assert set(_RUNTIME_LABELS) == set(get_args(AgentConfig.model_fields["runtime"].annotation))

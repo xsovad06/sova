@@ -17,8 +17,8 @@ from rich.console import Console
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters import create_adapter
+from sova.adapters.starter_milestones import DEFAULT_PHASE_TITLES, create_starter_milestones
 from sova.config.loader import invalidate_config_cache, load_config, persist_commit_lists
-from sova.dashboard.services.setup_service import DEFAULT_PHASE_TITLES, create_starter_milestones
 from sova.db.session import get_session
 from sova.git.artifact_exclusions import INFO_EXCLUDE_ENTRIES
 from sova.utils.files import read_text_or_none
