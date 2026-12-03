@@ -642,7 +642,7 @@ class TestDeveloperStartPrNumber:
         with (
             patch.object(agent_lifecycle, "_developer_pr_number", new=pick),
             patch.object(agent_lifecycle, "_recover_last_pr_number", new=recover),
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=MagicMock(project_dir=tmp_path)),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=MagicMock(project_dir=tmp_path)),
             patch.object(
                 agent_lifecycle,
                 "fetch_launch_task",
@@ -684,7 +684,7 @@ class TestDeveloperStartPrNumber:
             patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value={"GH_TOKEN": "test-token"})),
             patch("sova.git.pr.get_pr_open_state", new=AsyncMock(return_value=PROpenState.NOT_OPEN)),
             patch.object(agent_lifecycle, "_recover_last_pr_number", new=recover),
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=agents),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=agents),
             patch.object(agent_lifecycle, "check_memory_pressure", return_value=(None, None)),
             patch.object(agent_lifecycle, "check_network_connectivity", return_value=(None, None)),
             patch("sova.runs.db._capture_pr_head_sha", new=capture),
@@ -1070,7 +1070,7 @@ class TestGetWorkItemsStalePr:
             ),
             patch("sova.dashboard.services.work_item_service._load_graph_or_none", new=AsyncMock(return_value=None)),
             patch("sova.dashboard.services.work_item_service.fetch_sova_verdicts", new=AsyncMock(return_value={})),
-            patch("sova.runs.pool._get_project_agents", MagicMock(return_value=None)),
+            patch("sova.runs.pool.get_project_agents", MagicMock(return_value=None)),
             patch("sova.dashboard.services.work_item_service.load_config", return_value=cfg),
             patch(
                 "sova.work.pr_state.get_pr_open_state",

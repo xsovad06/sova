@@ -71,7 +71,7 @@ class TestDuplicateAgentPrevention:
         )
         pa.agents[1] = existing
 
-        with patch.object(agent_lifecycle, "_get_project_agents", return_value=pa):
+        with patch.object(agent_lifecycle, "get_project_agents", return_value=pa):
             result = await start_agent("73")
 
         assert "error" in result
@@ -107,7 +107,7 @@ class TestDuplicateAgentPrevention:
         mock_process.wait = AsyncMock(return_value=0)
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=2),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -142,7 +142,7 @@ class TestDuplicateAgentPrevention:
         mock_process.wait = AsyncMock(return_value=0)
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(
                 agent_lifecycle,
                 "get_runtime",
@@ -190,7 +190,7 @@ class TestDuplicateAgentPrevention:
         mock_process.wait = AsyncMock(return_value=0)
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=4),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -232,7 +232,7 @@ class TestDuplicateAgentPrevention:
         mock_process.wait = AsyncMock(return_value=0)
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=5),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -277,7 +277,7 @@ class TestDuplicateAgentPrevention:
         mock_spawn_direct = AsyncMock(return_value=mock_process)
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -322,7 +322,7 @@ class TestDuplicateAgentPrevention:
         mock_spawn_direct = AsyncMock()
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
             patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
@@ -365,7 +365,7 @@ class TestDuplicateAgentPrevention:
         mock_rt = MagicMock(spawn=mock_runtime_spawn)
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
             patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
@@ -409,7 +409,7 @@ class TestDuplicateAgentPrevention:
         mock_spawn_direct = AsyncMock(return_value=mock_process)
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -453,7 +453,7 @@ class TestDuplicateAgentPrevention:
         mock_spawn_direct = AsyncMock(return_value=mock_process)
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -496,7 +496,7 @@ class TestDuplicateAgentPrevention:
         mock_spawn_direct = AsyncMock(return_value=mock_process)
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -538,7 +538,7 @@ class TestDuplicateAgentPrevention:
         mock_rt.name = "codex"
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
             patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
@@ -582,7 +582,7 @@ class TestDuplicateAgentPrevention:
         mock_spawn_direct = AsyncMock(return_value=mock_process)
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -621,7 +621,7 @@ class TestDuplicateAgentPrevention:
         mock_spawn_direct = AsyncMock(return_value=mock_process)
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -664,7 +664,7 @@ class TestDuplicateAgentPrevention:
         )
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -712,7 +712,7 @@ class TestDuplicateAgentPrevention:
         )
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -762,7 +762,7 @@ class TestDuplicateAgentPrevention:
         )
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -802,7 +802,7 @@ class TestDuplicateAgentPrevention:
         mock_spawn_direct = AsyncMock(return_value=mock_process)
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -827,7 +827,7 @@ class TestDuplicateAgentPrevention:
         pa = ProjectAgents()
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(
                 agent_lifecycle,
                 "spawn_direct",
@@ -865,7 +865,7 @@ class TestDuplicateAgentPrevention:
         mock_process.wait = AsyncMock(return_value=0)
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=10) as mock_create,
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -919,7 +919,7 @@ class TestDuplicateAgentPrevention:
         worktree_path = pa.project_dir / ".claude" / "worktrees" / "42"
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=11),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -971,7 +971,7 @@ class TestDuplicateAgentPrevention:
         worktree_path = pa.project_dir / ".claude" / "worktrees" / "55"
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(
                 agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process
             ) as mock_spawn_direct,
@@ -1051,7 +1051,7 @@ class TestDuplicateAgentPrevention:
             return await original()
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", side_effect=_capture_spawn),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=99),
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
@@ -1116,7 +1116,7 @@ class TestDuplicateAgentPrevention:
             return await original()
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", _capture_spawn_direct),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=88),
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
@@ -1201,7 +1201,7 @@ class TestDuplicateAgentPrevention:
         )
         pa.agents[1] = existing
 
-        with patch.object(agent_lifecycle, "_get_project_agents", return_value=pa):
+        with patch.object(agent_lifecycle, "get_project_agents", return_value=pa):
             result = await start_command("integrate-pr", {"issue": "16"})
 
         assert "error" in result
@@ -1386,7 +1386,7 @@ class TestTriageLaunchCredentials:
         spawn = AsyncMock(return_value=process)
         resolve_gh = AsyncMock(return_value=None)
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "get_runtime", return_value=CodexRuntime()),
             patch.object(CodexRuntime, "spawn", AsyncMock(return_value=process)) as wrapper,
             patch.object(agent_lifecycle, "spawn_direct", spawn),
@@ -1433,7 +1433,7 @@ class TestTriageLaunchCredentials:
 
         pa = ProjectAgents(project_dir=tmp_path)
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_db, "get_session", AsyncMock(side_effect=OperationalError(None, None, OSError()))),
             patch.object(agent_lifecycle, "fetch_launch_task", new_callable=AsyncMock) as fetch_task,
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock) as create_run,
@@ -1472,7 +1472,7 @@ class TestTriageLaunchCredentials:
         monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / '.claude' / 'sova.db'}")
         pa = ProjectAgents(project_dir=tmp_path)
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(
                 agent_lifecycle, "spawn_direct", AsyncMock(side_effect=AssertionError("unauthorized spawn"))
             ) as spawn,
@@ -1522,7 +1522,7 @@ class TestTriageLaunchCredentials:
         monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / '.claude' / 'sova.db'}")
         pa = ProjectAgents(project_dir=tmp_path)
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "fetch_launch_task", new_callable=AsyncMock) as fetch_task,
             patch.object(
                 agent_lifecycle, "spawn_direct", AsyncMock(side_effect=AssertionError("unauthorized spawn"))
@@ -1548,7 +1548,7 @@ class TestTriageLaunchCredentials:
 
         pa = ProjectAgents(project_dir=tmp_path)
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "fetch_launch_task", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock) as spawn,
             patch.object(agent_lifecycle, "_project_runtime_async", new_callable=AsyncMock) as runtime,

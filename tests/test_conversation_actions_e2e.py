@@ -84,7 +84,7 @@ def served(dashboard_app: Any, integrated_repo: tuple[Path, Path, str], monkeypa
     repo = integrated_repo[0].resolve()
     monkeypatch.setattr(agent_pool, "_default_project_dir", agent_pool._default_project_dir)
     monkeypatch.setattr(handoff_store, "_default_project_dir", handoff_store._default_project_dir)
-    pool = agent_pool._get_project_agents(agent_pool._DEFAULT_SLUG)
+    pool = agent_pool.get_project_agents(agent_pool._DEFAULT_SLUG)
     monkeypatch.setattr(pool, "project_dir", pool.project_dir)
     monkeypatch.chdir(repo)
     agent_pool.set_project_dir(repo)

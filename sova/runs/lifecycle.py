@@ -73,8 +73,8 @@ from sova.runs.pool import (
     AgentState,
     ProjectAgents,
     _evict_completed_for_issue,
-    _get_project_agents,
     _prune_completed,
+    get_project_agents,
 )
 from sova.runs.progress import (
     get_step_progress,
@@ -198,7 +198,7 @@ def llm_model_override_role_error(role: str | None) -> str | None:
 
 async def get_all_agents(slug: str | None = None) -> dict:
     """Get status of all running + recently completed agents."""
-    pa = _get_project_agents(slug)
+    pa = get_project_agents(slug)
     now = time.monotonic()
 
     _prune_completed(pa, now)
@@ -271,7 +271,7 @@ async def get_unified_agents(slug: str | None = None) -> dict:
     from sova.runs.recovery import _is_process_alive
 
     base = await get_all_agents(slug)
-    pa = _get_project_agents(slug)
+    pa = get_project_agents(slug)
 
     in_memory_run_ids = {a["run_id"] for a in base["agents"]}
 
@@ -505,7 +505,7 @@ async def issue_conflict(issue: str, *, slug: str | None = None) -> dict | None:
     leave that write behind. It takes no slot, so the answer can go stale: ``start_agent()`` still decides.
     """
     issue = issue.lstrip("#").strip()
-    pa = _get_project_agents(slug)
+    pa = get_project_agents(slug)
     async with pa._lock:
         return await _check_issue_conflict(issue, pa)
 
@@ -561,7 +561,7 @@ async def start_agent(
 
     issue = issue.lstrip("#").strip() if issue else ""
     role = role or None
-    pa = _get_project_agents(slug)
+    pa = get_project_agents(slug)
     project_dir = pa.project_dir
     try:
         cfg = await asyncio.to_thread(load_config, project_dir)
@@ -939,7 +939,7 @@ async def stop_agent(
     human-initiated dashboard stop; callers like the watchdog pass their own
     cause (e.g. the anomaly signal name) and requester ("watchdog").
     """
-    pa = _get_project_agents(slug)
+    pa = get_project_agents(slug)
 
     async with pa._lock:
         if run_id is not None:
@@ -999,7 +999,7 @@ def command_request_rejection(command: object, args: dict | None, slug: str | No
     Lets a route reject bad input before it records an action, so an input error is a 400 rather
     than a failed entry in the action history. start_command() still runs the same check itself.
     """
-    return _command_request_rejection(command, args, _get_project_agents(slug).project_dir)
+    return _command_request_rejection(command, args, get_project_agents(slug).project_dir)
 
 
 async def start_command(
@@ -1020,7 +1020,7 @@ async def start_command(
     from sova.runs.db import _capture_pr_head_sha, _capture_worktree_head_sha
     from sova.runs.output import _read_output, _read_stderr
 
-    pa = _get_project_agents(slug)
+    pa = get_project_agents(slug)
     rejection = _command_request_rejection(command, args, pa.project_dir)
     if rejection is not None:
         return rejection

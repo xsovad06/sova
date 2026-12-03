@@ -211,7 +211,7 @@ def _new_pool_project_dir(slug: str, *, explicit: bool) -> Path:
     return ambient or _default_project_dir or Path.cwd()
 
 
-def _get_project_agents(slug: str | None = None) -> ProjectAgents:
+def get_project_agents(slug: str | None = None) -> ProjectAgents:
     """Get or create agent collection for a project slug."""
     explicit = slug is not None
     if slug is None:
@@ -232,7 +232,7 @@ def _get_project_agents(slug: str | None = None) -> ProjectAgents:
 
 def current_project_dir() -> Path:
     """The resolved project directory of the agent pool the current request's project context selects."""
-    return Path(_get_project_agents().project_dir)
+    return Path(get_project_agents().project_dir)
 
 
 def read_max_parallel(project_dir: Path) -> int:
@@ -268,7 +268,7 @@ def set_project_dir(path: Path) -> None:
     """Set the default project directory (single-project mode)."""
     global _default_project_dir
     _default_project_dir = path
-    pa = _get_project_agents(_DEFAULT_SLUG)
+    pa = get_project_agents(_DEFAULT_SLUG)
     pa.project_dir = path.resolve()
 
 
@@ -276,7 +276,7 @@ def sync_max_concurrent(project_dir: Path | None = None, slug: str | None = None
     """Read max_parallel_agents from config and apply to the in-memory pool."""
     try:
         cfg = load_config(project_dir)
-        pa = _get_project_agents(slug)
+        pa = get_project_agents(slug)
         if cfg.max_parallel_agents != pa.max_concurrent:
             log.info(
                 "pool.max_concurrent.updated",

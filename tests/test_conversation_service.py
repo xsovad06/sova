@@ -281,7 +281,7 @@ class TestLimitsAndBinding:
 
         hold = asyncio.Event()
         use_runtime(FakeRuntime(continues=False, script=lambda n: FakeProcess([], hold=hold)))
-        pool_before = dict(agent_pool._get_project_agents(agent_pool._DEFAULT_SLUG).agents)
+        pool_before = dict(agent_pool.get_project_agents(agent_pool._DEFAULT_SLUG).agents)
         ids = [(await svc.create_conversation(project))["id"] for _ in range(4)]
         for cid in ids[:3]:
             await svc.start_turn(project, "octo", cid, "q", publish=Events())
@@ -289,7 +289,7 @@ class TestLimitsAndBinding:
         fourth = svc.start_turn(project, "octo", ids[3], "q", publish=Events())
         with pytest.raises(svc.ConversationLimitError, match="3 conversation turns are already running"):
             await fourth
-        assert dict(agent_pool._get_project_agents(agent_pool._DEFAULT_SLUG).agents) == pool_before
+        assert dict(agent_pool.get_project_agents(agent_pool._DEFAULT_SLUG).agents) == pool_before
         # The refused message was not stored: the client keeps it in its input.
         assert (await svc.get_conversation(project, ids[3]))["messages"] == []
 

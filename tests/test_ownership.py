@@ -176,7 +176,7 @@ class TestGhLoginMismatch:
 
         create_run = AsyncMock()
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=_pool(tmp_path)),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=_pool(tmp_path)),
             patch.object(agent_lifecycle, "_command_request_rejection", return_value=None),
             patch.object(agent_lifecycle, "_resolve_command_context", AsyncMock(return_value=(None, ""))),
             patch.object(agent_lifecycle, "_create_task_run", create_run),
@@ -247,7 +247,7 @@ class TestStartPathsRefuse:
 
         create_run = AsyncMock()
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=_pool(tmp_path)),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=_pool(tmp_path)),
             patch.object(agent_lifecycle, "_create_task_run", create_run),
             patch(_CONFIG, return_value=_config()),
             patch(_AUTHOR, AsyncMock(return_value="bob")),
@@ -263,7 +263,7 @@ class TestStartPathsRefuse:
 
         create_run = AsyncMock()
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=_pool(tmp_path)),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=_pool(tmp_path)),
             patch.object(agent_lifecycle, "_command_request_rejection", return_value=None),
             patch.object(agent_lifecycle, "_resolve_command_context", AsyncMock(return_value=(12, "7"))),
             patch.object(agent_lifecycle, "_create_task_run", create_run),
@@ -284,7 +284,7 @@ class TestStartPathsRefuse:
         adapter.get_task = AsyncMock(return_value=Task(id="7", title="t", assignees=["bob"]))
         create_run = AsyncMock()
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=_pool(tmp_path)),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=_pool(tmp_path)),
             patch.object(agent_lifecycle, "_command_request_rejection", return_value=None),
             patch.object(agent_lifecycle, "_resolve_command_context", AsyncMock(return_value=(12, "7"))),
             patch.object(agent_lifecycle, "_create_task_run", create_run),
@@ -493,7 +493,7 @@ class TestReviewFollowUps:
         launch_task = Task(id="7", title="t", state=TaskState.IN_REVIEW, assignees=[])
         create_run = AsyncMock()
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=_pool(tmp_path)),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=_pool(tmp_path)),
             patch.object(agent_lifecycle, "_recover_last_pr_number", AsyncMock(return_value=None)),
             patch.object(agent_lifecycle, "fetch_launch_task", AsyncMock(return_value=launch_task)),
             patch.object(agent_lifecycle, "_create_task_run", create_run),
@@ -558,7 +558,7 @@ async def test_auto_handoff_follow_up_start_reaches_the_ownership_check(tmp_path
         patch.object(agent_handoff, "_review_already_done", AsyncMock(return_value=False)),
         patch.object(agent_handoff, "_address_review_budget_blocked", AsyncMock(return_value=False)),
         patch.object(agent_handoff, "get_session", side_effect=_shared_db),
-        patch.object(agent_lifecycle, "_get_project_agents", return_value=_pool(tmp_path)),
+        patch.object(agent_lifecycle, "get_project_agents", return_value=_pool(tmp_path)),
         patch.object(agent_lifecycle, "_create_task_run", create_run),
         patch(_CONFIG, return_value=_config()),
         patch(_AUTHOR, AsyncMock(return_value="bob")),

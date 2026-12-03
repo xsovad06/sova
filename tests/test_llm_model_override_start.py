@@ -71,7 +71,7 @@ def _mock_process(pid: int = 12345) -> MagicMock:
 def _spawn_harness(pa: ProjectAgents, spawn_direct: AsyncMock, *, run_ids: list[int] | None = None) -> Iterator[None]:
     ids = iter(run_ids if run_ids is not None else [7])
     with (
-        patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+        patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
         patch.object(agent_lifecycle, "spawn_direct", spawn_direct),
         patch.object(
             agent_lifecycle, "_create_task_run", new_callable=AsyncMock, side_effect=lambda *a, **k: next(ids)

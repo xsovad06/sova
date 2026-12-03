@@ -10,7 +10,7 @@ import pytest
 import sova.runs.pool as pool_mod
 from sova.runs.pool import (
     _DEFAULT_SLUG,
-    _get_project_agents,
+    get_project_agents,
 )
 
 
@@ -27,7 +27,7 @@ def _clean_pool():
 
 
 class TestGetProjectAgents:
-    """Tests for _get_project_agents registry resolution."""
+    """Tests for get_project_agents registry resolution."""
 
     def test_registry_lookup_for_non_default_slug(self, tmp_path: Path) -> None:
         """When get_project_dir() returns None and slug is a real project,
@@ -41,7 +41,7 @@ class TestGetProjectAgents:
             patch("sova.config.registry.get_project_path", return_value=project_path),
             patch.object(pool_mod, "read_max_parallel", return_value=2),
         ):
-            pa = _get_project_agents("gwym")
+            pa = get_project_agents("gwym")
 
         assert pa.project_dir == project_path.resolve()
 
@@ -57,7 +57,7 @@ class TestGetProjectAgents:
             patch("sova.config.registry.get_project_path") as mock_reg,
             patch.object(pool_mod, "read_max_parallel", return_value=2),
         ):
-            pa = _get_project_agents(_DEFAULT_SLUG)
+            pa = get_project_agents(_DEFAULT_SLUG)
 
         mock_reg.assert_not_called()
         assert pa.project_dir == fallback.resolve()
@@ -74,7 +74,7 @@ class TestGetProjectAgents:
             patch("sova.config.registry.get_project_path", return_value=None),
             patch.object(pool_mod, "read_max_parallel", return_value=2),
         ):
-            pa = _get_project_agents("unknown-project")
+            pa = get_project_agents("unknown-project")
 
         assert pa.project_dir == fallback.resolve()
 
@@ -91,7 +91,7 @@ class TestGetProjectAgents:
             patch("sova.config.registry.get_project_path") as mock_reg,
             patch.object(pool_mod, "read_max_parallel", return_value=2),
         ):
-            pa = _get_project_agents("gwym")
+            pa = get_project_agents("gwym")
 
         mock_reg.assert_not_called()
         assert pa.project_dir == http_dir.resolve()
@@ -112,7 +112,7 @@ class TestGetProjectAgents:
             patch("sova.config.registry.get_project_path", return_value=registry_dir) as mock_reg,
             patch.object(pool_mod, "read_max_parallel", return_value=2),
         ):
-            pa = _get_project_agents("gwym")
+            pa = get_project_agents("gwym")
 
         mock_reg.assert_called_once_with("gwym")
         assert pa.project_dir == registry_dir.resolve()
@@ -133,7 +133,7 @@ class TestGetProjectAgents:
             patch("sova.config.registry.get_project_path", return_value=None),
             patch.object(pool_mod, "read_max_parallel", return_value=2),
         ):
-            pa = _get_project_agents("gwym")
+            pa = get_project_agents("gwym")
 
         assert pa.project_dir == default_dir.resolve()
 
@@ -148,7 +148,7 @@ class TestGetProjectAgents:
             patch("sova.config.registry.get_project_path", return_value=None),
             patch.object(pool_mod, "read_max_parallel", return_value=2),
         ):
-            pa = _get_project_agents("gwym")
+            pa = get_project_agents("gwym")
 
         assert pa.project_dir == ambient_dir.resolve()
 
@@ -163,8 +163,8 @@ class TestGetProjectAgents:
             patch("sova.config.registry.get_project_path", return_value=project_path),
             patch.object(pool_mod, "read_max_parallel", return_value=2),
         ):
-            pa1 = _get_project_agents("gwym")
-            pa2 = _get_project_agents("gwym")
+            pa1 = get_project_agents("gwym")
+            pa2 = get_project_agents("gwym")
 
         assert pa1 is pa2
 
@@ -240,7 +240,7 @@ class TestAgentPoolConfig:
         old_projects = agent_pool._projects.copy()
         agent_pool._projects.clear()
         try:
-            pa = agent_pool._get_project_agents("test-sync")
+            pa = agent_pool.get_project_agents("test-sync")
             pa.max_concurrent = 2
             agent_pool.sync_max_concurrent(project_dir=tmp_path, slug="test-sync")
             assert mock_load_config.called
@@ -263,7 +263,7 @@ class TestAgentPoolConfig:
         old_projects = agent_pool._projects.copy()
         agent_pool._projects.clear()
         try:
-            pa = agent_pool._get_project_agents("test-lower")
+            pa = agent_pool.get_project_agents("test-lower")
             pa.max_concurrent = 4
             running = {1: MagicMock(), 2: MagicMock(), 3: MagicMock()}
             pa.agents.update(running)
@@ -290,7 +290,7 @@ class TestAgentPoolConfig:
         old_projects = agent_pool._projects.copy()
         agent_pool._projects.clear()
         try:
-            pa = agent_pool._get_project_agents("test-noop")
+            pa = agent_pool.get_project_agents("test-noop")
             pa.max_concurrent = 2
             agent_pool.sync_max_concurrent(project_dir=tmp_path, slug="test-noop")
             assert mock_load_config.called
@@ -309,7 +309,7 @@ class TestAgentPoolConfig:
         old_projects = agent_pool._projects.copy()
         agent_pool._projects.clear()
         try:
-            pa = agent_pool._get_project_agents("test-err")
+            pa = agent_pool.get_project_agents("test-err")
             pa.max_concurrent = 3
             agent_pool.sync_max_concurrent(project_dir=Path("/nonexistent"), slug="test-err")
             assert mock_load_config.called
@@ -327,7 +327,7 @@ class TestAgentPoolConfig:
         old_projects = agent_pool._projects.copy()
         agent_pool._projects.clear()
         try:
-            pa = agent_pool._get_project_agents("test-init")
+            pa = agent_pool.get_project_agents("test-init")
             assert pa.max_concurrent == 4
         finally:
             agent_pool._projects.clear()
@@ -345,8 +345,8 @@ class TestGetProjectAgentsCaching:
             patch("sova.config.registry.get_project_path", return_value=project_path),
             patch.object(pool_mod, "read_max_parallel", return_value=2),
         ):
-            pa = pool_mod._get_project_agents("proj")
-            pa_again = pool_mod._get_project_agents("proj")
+            pa = pool_mod.get_project_agents("proj")
+            pa_again = pool_mod.get_project_agents("proj")
 
         assert pa.project_dir == project_path.resolve()
         assert pa is pa_again
@@ -363,7 +363,7 @@ class TestListAllPools:
             patch("sova.config.registry.get_project_path", return_value=project_path),
             patch.object(pool_mod, "read_max_parallel", return_value=2),
         ):
-            pool_mod._get_project_agents("proj")
+            pool_mod.get_project_agents("proj")
 
         pools = pool_mod.list_all_pools()
         assert set(pools) == {"proj"}

@@ -926,7 +926,7 @@ async def get_work_items(project_dir: Path | None = None) -> dict:
     or {status: "rate_limited", detail, cooldown_seconds, hits}
     """
     from sova.config.context import resolve_project_dir
-    from sova.runs.pool import _get_project_agents, get_default_project_dir
+    from sova.runs.pool import get_default_project_dir, get_project_agents
 
     project_dir = resolve_project_dir(project_dir, default_project_dir=get_default_project_dir())
 
@@ -1013,7 +1013,7 @@ async def get_work_items(project_dir: Path | None = None) -> dict:
 
     running_count = sum(1 for i in items if i["state"] == WorkItemState.AGENT_RUNNING)
     max_concurrent, agents_running = _pool_limit_and_running(
-        _get_project_agents(slug), running_count, cfg.max_parallel_agents if cfg else 3
+        get_project_agents(slug), running_count, cfg.max_parallel_agents if cfg else 3
     )
 
     github_user = cfg.github_user if cfg else ""

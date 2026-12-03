@@ -1276,14 +1276,14 @@ class TestFollowUpSlug:
         from sova.config.context import clear_project_context
         from sova.runs import pool as agent_pool
         from sova.runs.handoff import _process_auto_handoff
-        from sova.runs.pool import AgentState, _get_project_agents
+        from sova.runs.pool import AgentState, get_project_agents
 
         monkeypatch.setattr(agent_pool, "_projects", {})
         monkeypatch.setattr(agent_pool, "_default_project_dir", tmp_path)
         monkeypatch.setattr("sova.config.registry._load", lambda: {"sova": str(tmp_path)})
         monkeypatch.setattr(agent_pool, "read_max_parallel", lambda _d: 2)
         clear_project_context()
-        default_pool = _get_project_agents()  # what start_agent() resolves for an HTTP request in this mode
+        default_pool = get_project_agents()  # what start_agent() resolves for an HTTP request in this mode
         write_handoff_file(tmp_path, _auto_review_handoff())
         agent = AgentState(run_id=5, issue="42", role="developer", process=MagicMock(), project_dir=tmp_path)
 
@@ -1303,7 +1303,7 @@ class TestFollowUpSlug:
             await _process_auto_handoff(agent, default_pool)
 
         start.assert_awaited_once()
-        assert _get_project_agents(start.await_args.kwargs["slug"]) is default_pool
+        assert get_project_agents(start.await_args.kwargs["slug"]) is default_pool
 
     def test_no_project_dir_is_none(self) -> None:
         from sova.runs.handoff import _slug_for_project

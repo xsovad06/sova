@@ -466,7 +466,7 @@ def test_get_output_seq_reports_an_in_memory_agent_and_none_otherwise() -> None:
 
     pa = MagicMock()
     pa.agents = {42: _fake_agent(42, ["x", "y", "z"])}
-    with patch("sova.runs.pool._get_project_agents", return_value=pa):
+    with patch("sova.runs.pool.get_project_agents", return_value=pa):
         assert get_output_seq(run_id=42) == 3
         assert get_output_seq(run_id=43) is None
 
@@ -479,7 +479,7 @@ async def test_output_endpoint_returns_the_sequence_read_with_the_lines(reset_db
 
     pa = MagicMock()
     pa.agents = {42: _fake_agent(42, ["x", "y", "z"])}
-    with patch("sova.runs.pool._get_project_agents", return_value=pa):
+    with patch("sova.runs.pool.get_project_agents", return_value=pa):
         in_memory = await get_agent_output(run_id=42, since=0)
         absent = await get_agent_output(run_id=99, since=0)
 
@@ -507,7 +507,7 @@ async def test_connected_event_carries_the_sequence_at_subscribe_time(reset_db_r
     mock_request = AsyncMock()
     mock_request.is_disconnected = AsyncMock(side_effect=[False, True])
     try:
-        with patch("sova.runs.pool._get_project_agents", return_value=pa):
+        with patch("sova.runs.pool.get_project_agents", return_value=pa):
             response = await stream_agent_output(run_id=42, request=mock_request)
             svc.publish(42, "z", _T0)
             agent.output_lines.append("z")
@@ -533,7 +533,7 @@ async def test_connected_event_has_no_sequence_for_an_agent_not_in_memory(reset_
     pa.agents = {}
     mock_request = AsyncMock()
     mock_request.is_disconnected = AsyncMock(return_value=True)
-    with patch("sova.runs.pool._get_project_agents", return_value=pa):
+    with patch("sova.runs.pool.get_project_agents", return_value=pa):
         response = await stream_agent_output(run_id=77, request=mock_request)
         chunks = [chunk async for chunk in response.body_iterator]
 

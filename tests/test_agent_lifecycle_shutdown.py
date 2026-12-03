@@ -58,10 +58,10 @@ class TestCancelBackgroundTasks:
         """cancel_background_tasks must also cancel per-agent reader/stderr/resource tasks."""
         from unittest.mock import MagicMock
 
-        from sova.runs.pool import AgentState, _get_project_agents
+        from sova.runs.pool import AgentState, get_project_agents
         from sova.runs.resource import cancel_background_tasks
 
-        pa = _get_project_agents()
+        pa = get_project_agents()
         mock_process = MagicMock()
         mock_process.pid = 99999
 

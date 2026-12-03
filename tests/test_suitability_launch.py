@@ -298,7 +298,7 @@ class TestCheckIssueSuitability:
 class TestStartAgentSuitability:
     def _patches(self, pa: ProjectAgents, check: AsyncMock) -> tuple[Any, ...]:
         return (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "check_issue_suitability", check),
             patch.object(agent_lifecycle, "_recover_last_pr_number", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_resolve_issue_worktree", new_callable=AsyncMock),
@@ -665,7 +665,7 @@ class TestStartAgentDeveloperState:
         launch_task = Task(id="7", title="t", state=state) if state is not None else None
         pa = ProjectAgents()
         patches = {
-            "project_agents": patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            "project_agents": patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             "suitability": patch.object(agent_lifecycle, "check_issue_suitability", AsyncMock(return_value=None)),
             "recover_pr": patch.object(
                 agent_lifecycle, "_recover_last_pr_number", new_callable=AsyncMock, return_value=recovered_pr

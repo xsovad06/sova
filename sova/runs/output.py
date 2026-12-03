@@ -33,9 +33,9 @@ async def get_output(
     in memory, then to a legacy log file for pre-migration runs, whose lines have no time (``None``).
     """
     from sova.core.output import read_lines, read_lines_from_file
-    from sova.runs.pool import _get_project_agents
+    from sova.runs.pool import get_project_agents
 
-    pa = _get_project_agents(slug)
+    pa = get_project_agents(slug)
 
     agent = pa.agents.get(run_id)
     if agent is not None:
@@ -74,9 +74,9 @@ def get_output_seq(slug: str | None = None, *, run_id: int) -> int | None:
     Read with no ``await`` between it and ``get_output()`` or an SSE subscribe, it is exactly the number
     of lines that call sees: ``_buffer_line()`` counts a line and publishes it in one step.
     """
-    from sova.runs.pool import _get_project_agents
+    from sova.runs.pool import get_project_agents
 
-    agent = _get_project_agents(slug).agents.get(run_id)
+    agent = get_project_agents(slug).agents.get(run_id)
     return agent.output_seq if agent is not None else None
 
 

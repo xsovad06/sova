@@ -151,10 +151,10 @@ class TestShutdownCancelsAllAgentTasks:
 
     async def test_cancels_reader_stderr_resource_tasks(self, clean_agent_state) -> None:
         """cancel_background_tasks() cancels all three per-agent task types."""
-        from sova.runs.pool import _get_project_agents
+        from sova.runs.pool import get_project_agents
         from sova.runs.resource import cancel_background_tasks
 
-        pa = _get_project_agents()
+        pa = get_project_agents()
         mock_process = MagicMock()
         mock_process.pid = 99999
 
@@ -178,10 +178,10 @@ class TestShutdownCancelsAllAgentTasks:
 
     async def test_stops_resource_collectors(self, clean_agent_state) -> None:
         """cancel_background_tasks() stops ResourceCollectors on each agent."""
-        from sova.runs.pool import _get_project_agents
+        from sova.runs.pool import get_project_agents
         from sova.runs.resource import cancel_background_tasks
 
-        pa = _get_project_agents()
+        pa = get_project_agents()
         mock_process = MagicMock()
         mock_process.pid = 99999
         mock_collector = AsyncMock()
@@ -265,9 +265,9 @@ class TestWaitAndFinalizeCancellation:
         """When _wait_and_finalize is cancelled, it terminates the agent process."""
         from sova.ipc.testing import MockAgentProcess
         from sova.runs.finalize import _wait_and_finalize
-        from sova.runs.pool import AgentState, _get_project_agents
+        from sova.runs.pool import AgentState, get_project_agents
 
-        pa = _get_project_agents()
+        pa = get_project_agents()
         process = MockAgentProcess(should_hang=True)
         agent = AgentState(run_id=9999, issue="999", role="developer", process=process)
         pa.agents[9999] = agent
