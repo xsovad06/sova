@@ -440,7 +440,7 @@ class TestConfigValueToStr:
         [(True, "true"), (False, "false"), (3, "3"), (2.5, "2.5"), ("main", "main")],
     )
     def test_config_value_to_str(self, raw: object, expected: str) -> None:
-        from sova.dashboard.services.settings_service import config_value_to_str
+        from sova.settings.store import config_value_to_str
 
         assert config_value_to_str(raw) == expected
 
@@ -1404,9 +1404,9 @@ class TestReloadAllConfigs:
         on purpose: a reload that fell back to `load_config(project_dir)` would read the working
         directory's store, find `enabled=False`, and start no loop.
         """
-        from sova.dashboard.services import settings_service
         from sova.dashboard.services.settings_service import reload_all_configs
         from sova.db.session import close_db, init_db
+        from sova.settings import store
 
         app_project = tmp_path / "app-project"
         app_project.mkdir()
@@ -1422,7 +1422,7 @@ class TestReloadAllConfigs:
                     "sova.dashboard.services.daemon_registry.ensure_pr_throttle_loop", new_callable=AsyncMock
                 ) as ensure,
             ):
-                saved = await settings_service.update_config(None, key="coderabbit_quota.enabled", value="true")
+                saved = await store.update_config(None, key="coderabbit_quota.enabled", value="true")
                 err = await reload_all_configs(None, "coderabbit_quota.enabled")
         finally:
             await close_db()

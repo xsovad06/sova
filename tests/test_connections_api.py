@@ -503,7 +503,7 @@ class TestConnectionsAPI:
         with (
             patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
             patch("sova.dashboard.services.setup_service._build_llm_candidate_provider", return_value=provider),
-            patch("sova.dashboard.services.settings_service.update_config_many", mock_update_many),
+            patch("sova.settings.store.update_config_many", mock_update_many),
         ):
             resp = await client.post(
                 "/api/connections/llm/activate",
@@ -626,7 +626,7 @@ class TestConnectionsAPI:
         with (
             patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
             patch("sova.dashboard.services.setup_service._build_llm_candidate_provider", return_value=provider),
-            patch("sova.dashboard.services.settings_service.update_config_many", mock_update_many),
+            patch("sova.settings.store.update_config_many", mock_update_many),
         ):
             resp = await client.post(
                 "/api/connections/llm/activate",
@@ -654,7 +654,7 @@ class TestConnectionsAPI:
             patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
             patch("sova.dashboard.services.setup_service._build_llm_candidate_provider", return_value=provider),
             patch(
-                "sova.dashboard.services.settings_service.update_config_many",
+                "sova.settings.store.update_config_many",
                 AsyncMock(return_value={"status": "ok"}),
             ),
             patch("sova.llm.client.reload_provider_async", mock_reload),
@@ -678,7 +678,7 @@ class TestConnectionsAPI:
         with (
             patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
             patch("sova.dashboard.services.setup_service._build_llm_candidate_provider", return_value=provider),
-            patch("sova.dashboard.services.settings_service.update_config_many", mock_update_many),
+            patch("sova.settings.store.update_config_many", mock_update_many),
         ):
             resp = await client.post(
                 "/api/connections/llm/activate",
@@ -690,11 +690,11 @@ class TestConnectionsAPI:
         assert updates == {"llm.provider": "openai", "llm.model": "gpt-5", "llm.api_base": ""}
 
     async def test_activate_llm_blocked_when_validation_fails(self, client: AsyncClient) -> None:
-        """A failing candidate must never reach settings_service.update_config_many."""
+        """A failing candidate must never reach store.update_config_many."""
         from unittest.mock import AsyncMock, patch
 
         mock_update_many = AsyncMock(return_value={"status": "ok"})
-        with patch("sova.dashboard.services.settings_service.update_config_many", mock_update_many):
+        with patch("sova.settings.store.update_config_many", mock_update_many):
             resp = await client.post(
                 "/api/connections/llm/activate",
                 json={"provider": "openai"},
@@ -713,7 +713,7 @@ class TestConnectionsAPI:
         with (
             patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
             patch("sova.dashboard.services.setup_service._build_llm_candidate_provider", return_value=provider),
-            patch("sova.dashboard.services.settings_service.update_config_many", mock_update_many),
+            patch("sova.settings.store.update_config_many", mock_update_many),
         ):
             resp = await client.post(
                 "/api/connections/llm/activate",
@@ -735,7 +735,7 @@ class TestConnectionsAPI:
         with (
             patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_cfg()),
             patch("sova.dashboard.services.setup_service._build_llm_candidate_provider", return_value=provider),
-            patch("sova.dashboard.services.settings_service.update_config_many", mock_update_many),
+            patch("sova.settings.store.update_config_many", mock_update_many),
         ):
             resp = await client.post(
                 "/api/connections/llm/activate",
@@ -851,7 +851,7 @@ class TestConnectionsAPI:
         with (
             patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_full_cfg()),
             patch("sova.ipc.runtime.create_runtime", return_value=runtime),
-            patch("sova.dashboard.services.settings_service.update_config", mock_update),
+            patch("sova.settings.store.update_config", mock_update),
         ):
             resp = await client.post(
                 "/api/connections/runtime/activate",
@@ -873,7 +873,7 @@ class TestConnectionsAPI:
         with (
             patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_full_cfg()),
             patch("sova.ipc.runtime.create_runtime", return_value=runtime),
-            patch("sova.dashboard.services.settings_service.update_config", AsyncMock(return_value={"status": "ok"})),
+            patch("sova.settings.store.update_config", AsyncMock(return_value={"status": "ok"})),
             patch("sova.ipc.runtime.reload_runtime") as mock_reload,
         ):
             resp = await client.post(
@@ -1703,9 +1703,7 @@ class _FakeRuntimeForModels:
 def _patch_models_env(provider, cfg=None):
     """Patch the config load and provider construction every test here needs."""
     with (
-        patch(
-            "sova.dashboard.services.models_service.load_config", return_value=cfg if cfg is not None else _fake_cfg()
-        ),
+        patch("sova.settings.model_catalog.load_config", return_value=cfg if cfg is not None else _fake_cfg()),
         patch("sova.llm.provider.create_provider", return_value=provider),
     ):
         yield
@@ -1715,7 +1713,7 @@ def _patch_models_env(provider, cfg=None):
 def _patch_runtime_env(runtime):
     """_patch_models_env's layer=runtime counterpart: config load + runtime construction."""
     with (
-        patch("sova.dashboard.services.models_service.load_config", return_value=_fake_full_cfg()),
+        patch("sova.settings.model_catalog.load_config", return_value=_fake_full_cfg()),
         patch("sova.ipc.runtime.create_runtime", return_value=runtime),
     ):
         yield
@@ -1896,15 +1894,15 @@ class TestReconnectAvailability:
 class TestAvailableModelsAPI:
     @pytest.fixture(autouse=True)
     def _clear_models_cache(self):
-        from sova.dashboard.services import models_service
+        from sova.settings import model_catalog
 
-        models_service._models_cache.clear()
-        models_service._models_locks.clear()
-        models_service._last_refresh_at.clear()
+        model_catalog._models_cache.clear()
+        model_catalog._models_locks.clear()
+        model_catalog._last_refresh_at.clear()
         yield
-        models_service._models_cache.clear()
-        models_service._models_locks.clear()
-        models_service._last_refresh_at.clear()
+        model_catalog._models_cache.clear()
+        model_catalog._models_locks.clear()
+        model_catalog._last_refresh_at.clear()
 
     async def test_default_provider_returns_curated_response_shape(self, client: AsyncClient) -> None:
         from sova.llm.models import CURATED_MODELS
@@ -1972,7 +1970,7 @@ class TestAvailableModelsAPI:
     async def test_cache_hit_returns_cached_true(self, client: AsyncClient) -> None:
         provider = _FakeModelsProvider([_model()])
         with (
-            patch("sova.dashboard.services.models_service.load_config", return_value=_fake_cfg()) as mock_load,
+            patch("sova.settings.model_catalog.load_config", return_value=_fake_cfg()) as mock_load,
             patch("sova.llm.provider.create_provider", return_value=provider),
         ):
             first = await client.get("/api/models/available", params={"layer": "llm"})
@@ -2010,7 +2008,7 @@ class TestAvailableModelsAPI:
 
     async def test_misconfigured_provider_returns_200_curated(self, client: AsyncClient) -> None:
         with (
-            patch("sova.dashboard.services.models_service.load_config", return_value=_fake_cfg()),
+            patch("sova.settings.model_catalog.load_config", return_value=_fake_cfg()),
             patch(
                 "sova.llm.provider.create_provider",
                 side_effect=ComponentMisconfiguredError("Unknown LLM provider: 'nope'"),
@@ -2027,7 +2025,7 @@ class TestAvailableModelsAPI:
         self, client: AsyncClient
     ) -> None:
         with (
-            patch("sova.dashboard.services.models_service.load_config", return_value=_fake_cfg()),
+            patch("sova.settings.model_catalog.load_config", return_value=_fake_cfg()),
             patch("sova.llm.provider.create_provider", side_effect=ValueError("bad key sk-SECRET")),
         ):
             resp = await client.get("/api/models/available", params={"layer": "llm"})
@@ -2039,7 +2037,7 @@ class TestAvailableModelsAPI:
         provider = _FakeModelsProvider([_model()], delay=0.2)
         with (
             _patch_models_env(provider),
-            patch("sova.dashboard.services.models_service._ENUMERATION_TIMEOUT_SECONDS", 0.01),
+            patch("sova.settings.model_catalog._ENUMERATION_TIMEOUT_SECONDS", 0.01),
         ):
             resp = await client.get("/api/models/available", params={"layer": "llm"})
         assert resp.status_code == 200
@@ -2049,7 +2047,7 @@ class TestAvailableModelsAPI:
         assert "timed out" in data["detail"].lower()
 
     async def test_config_load_failure_returns_503(self, client: AsyncClient) -> None:
-        with patch("sova.dashboard.services.models_service.load_config", side_effect=RuntimeError("config unreadable")):
+        with patch("sova.settings.model_catalog.load_config", side_effect=RuntimeError("config unreadable")):
             resp = await client.get("/api/models/available", params={"layer": "llm"})
         assert resp.status_code == 503
         assert "config unreadable" not in resp.text
@@ -2113,7 +2111,7 @@ class TestAvailableModelsAPI:
         runtime = _FakeRuntimeForModels(["m1"], delay=0.2)
         with (
             _patch_runtime_env(runtime),
-            patch("sova.dashboard.services.models_service._ENUMERATION_TIMEOUT_SECONDS", 0.01),
+            patch("sova.settings.model_catalog._ENUMERATION_TIMEOUT_SECONDS", 0.01),
         ):
             resp = await client.get("/api/models/available", params={"layer": "runtime"})
         assert resp.status_code == 200
@@ -2122,9 +2120,7 @@ class TestAvailableModelsAPI:
         assert "timed out" in data["detail"].lower()
 
     async def test_layer_runtime_unknown_runtime_type_returns_200_unavailable(self, client: AsyncClient) -> None:
-        with patch(
-            "sova.dashboard.services.models_service.load_config", return_value=_fake_full_cfg(agent_runtime="bogus")
-        ):
+        with patch("sova.settings.model_catalog.load_config", return_value=_fake_full_cfg(agent_runtime="bogus")):
             resp = await client.get("/api/models/available", params={"layer": "runtime"})
         assert resp.status_code == 200
         assert resp.json()["source"] == "unavailable"
@@ -2168,7 +2164,7 @@ class TestAvailableModelsAPI:
         that cannot enumerate anything must not charge that cost to every other
         project sharing the process."""
         with (
-            patch("sova.dashboard.services.models_service.load_config", return_value=_fake_cfg()),
+            patch("sova.settings.model_catalog.load_config", return_value=_fake_cfg()),
             patch("sova.llm.provider.create_provider", side_effect=ValueError("Unknown LLM provider")),
             patch("sova.llm.client.clear_enumeration") as mock_clear,
         ):
@@ -2181,7 +2177,7 @@ class TestAvailableModelsAPI:
         spend the 60s throttle window: the very next ?refresh=1 should still
         go through rather than getting a 429 for a refresh that never happened."""
         with (
-            patch("sova.dashboard.services.models_service.load_config", return_value=_fake_cfg()),
+            patch("sova.settings.model_catalog.load_config", return_value=_fake_cfg()),
             patch("sova.llm.provider.create_provider", side_effect=ValueError("Unknown LLM provider")),
         ):
             first = await client.get("/api/models/available", params={"layer": "llm", "refresh": "1"})
@@ -2194,7 +2190,7 @@ class TestAvailableModelsAPI:
         extra for litellm/anthropic providers); that must be handled the same
         as a ValueError misconfiguration, not propagate as a 503."""
         with (
-            patch("sova.dashboard.services.models_service.load_config", return_value=_fake_cfg()),
+            patch("sova.settings.model_catalog.load_config", return_value=_fake_cfg()),
             patch("sova.llm.provider.create_provider", side_effect=ImportError("litellm not installed")),
         ):
             resp = await client.get("/api/models/available", params={"layer": "llm"})
@@ -2207,7 +2203,7 @@ class TestAvailableModelsAPI:
     async def test_refresh_allowance_not_consumed_when_config_load_fails(self, client: AsyncClient) -> None:
         """A refresh that fails before create_provider is even reached (the
         config load itself errors) must not spend the throttle window either."""
-        with patch("sova.dashboard.services.models_service.load_config", side_effect=RuntimeError("config unreadable")):
+        with patch("sova.settings.model_catalog.load_config", side_effect=RuntimeError("config unreadable")):
             first = await client.get("/api/models/available", params={"layer": "llm", "refresh": "1"})
         assert first.status_code == 503
 
@@ -2238,13 +2234,13 @@ class TestAvailableModelsAPI:
         """A budget below one auth probe plus one model probe cancels mid-probe,
         banks no outcome, and turns the "next poll retries" contract into a
         permanent curated fallback. Pins the floor against drift on either side."""
-        from sova.dashboard.services import models_service
         from sova.llm.providers.claude_code import _AUTH_CHECK_TIMEOUT, _MODEL_PROBE_TIMEOUT
+        from sova.settings import model_catalog
 
-        assert models_service._ENUMERATION_TIMEOUT_SECONDS > _AUTH_CHECK_TIMEOUT + _MODEL_PROBE_TIMEOUT
+        assert model_catalog._ENUMERATION_TIMEOUT_SECONDS > _AUTH_CHECK_TIMEOUT + _MODEL_PROBE_TIMEOUT
 
     async def test_project_isolation_separate_cache_entries(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import models_service
+        from sova.settings import model_catalog
 
         project_a = tmp_path / "a"
         project_b = tmp_path / "b"
@@ -2261,13 +2257,13 @@ class TestAvailableModelsAPI:
             return provider_a if llm_cfg.provider == "claude-code" else provider_b
 
         with (
-            patch("sova.dashboard.services.models_service.load_config", side_effect=_load_config),
+            patch("sova.settings.model_catalog.load_config", side_effect=_load_config),
             patch("sova.llm.provider.create_provider", side_effect=_create_provider),
         ):
-            result_a = await models_service.get_available_models(project_a)
-            result_b = await models_service.get_available_models(project_b)
+            result_a = await model_catalog.get_available_models(project_a)
+            result_b = await model_catalog.get_available_models(project_b)
             # Second call for project_a must hit its own cache, not project_b's.
-            result_a_again = await models_service.get_available_models(project_a)
+            result_a_again = await model_catalog.get_available_models(project_a)
 
         assert result_a["models"][0]["id"] == "model-a"
         assert result_b["models"][0]["id"] == "model-b"
@@ -2282,7 +2278,7 @@ class TestAvailableModelsAPI:
         process."""
         import time
 
-        from sova.dashboard.services import models_service
+        from sova.settings import model_catalog
 
         stale_dir = tmp_path / "stale"
         fresh_dir = tmp_path / "fresh"
@@ -2293,19 +2289,19 @@ class TestAvailableModelsAPI:
         # can be small on a freshly started process/container, so a literal
         # 0.0 is not reliably "long ago": it must be relative to the clock
         # actually in use, or this flakes on exactly that kind of runner.
-        stale_timestamp = time.monotonic() - (models_service._PRUNE_STALE_AFTER_SECONDS * 2)
+        stale_timestamp = time.monotonic() - (model_catalog._PRUNE_STALE_AFTER_SECONDS * 2)
         stale_key = str(stale_dir.resolve())
-        models_service._models_cache[stale_key] = (stale_timestamp, {"fake": "entry"})
-        models_service._last_refresh_at[stale_key] = stale_timestamp
-        models_service._models_locks[stale_key] = asyncio.Lock()
+        model_catalog._models_cache[stale_key] = (stale_timestamp, {"fake": "entry"})
+        model_catalog._last_refresh_at[stale_key] = stale_timestamp
+        model_catalog._models_locks[stale_key] = asyncio.Lock()
 
         provider = _FakeModelsProvider([_model()])
         with _patch_models_env(provider):
-            await models_service.get_available_models(fresh_dir)
+            await model_catalog.get_available_models(fresh_dir)
 
-        assert stale_key not in models_service._models_cache
-        assert stale_key not in models_service._last_refresh_at
-        assert stale_key not in models_service._models_locks
+        assert stale_key not in model_catalog._models_cache
+        assert stale_key not in model_catalog._last_refresh_at
+        assert stale_key not in model_catalog._models_locks
 
     async def test_held_lock_on_stale_entry_is_not_pruned(self, tmp_path: Path) -> None:
         """A lock currently held must survive pruning even if its cache/refresh
@@ -2313,16 +2309,16 @@ class TestAvailableModelsAPI:
         a concurrent setdefault() hand out a second Lock for the same key."""
         import time
 
-        from sova.dashboard.services import models_service
+        from sova.settings import model_catalog
 
         busy_dir = tmp_path / "busy"
         busy_dir.mkdir()
         busy_key = str(busy_dir.resolve())
 
         lock = asyncio.Lock()
-        models_service._models_locks[busy_key] = lock
+        model_catalog._models_locks[busy_key] = lock
 
         async with lock:
-            models_service._prune_stale_entries(time.monotonic() + models_service._PRUNE_STALE_AFTER_SECONDS * 2)
-            assert busy_key in models_service._models_locks
-            assert models_service._models_locks[busy_key] is lock
+            model_catalog._prune_stale_entries(time.monotonic() + model_catalog._PRUNE_STALE_AFTER_SECONDS * 2)
+            assert busy_key in model_catalog._models_locks
+            assert model_catalog._models_locks[busy_key] is lock

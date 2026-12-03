@@ -8,7 +8,8 @@
 Siblings of ``sova.core`` in the layers contract: ``state`` needs ``sova.core.state.TaskStatus``, and core steps emit
 feed events. Nothing here imports the dashboard, the supervisor or the roles.
 
-Allowed imports: sova.core, sova.llm, sova.git, sova.ipc, sova.adapters, sova.db, sova.config, sova.utils.
+Allowed imports: sova.core, sova.settings, sova.llm, sova.git, sova.ipc, sova.adapters, sova.db, sova.config,
+  sova.utils.
 """
 
 from __future__ import annotations

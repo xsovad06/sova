@@ -471,8 +471,8 @@ def _check_keyring_secrets(project_dir: Path) -> list[DiagnosticCheck]:
     checks: list[DiagnosticCheck] = []
     try:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import get_secret_locations
         from sova.llm import keyring_store
+        from sova.settings.store import get_secret_locations
 
         cfg = load_config(project_dir)
         for key, location in get_secret_locations(project_dir).items():
@@ -599,7 +599,7 @@ async def _configured_llm_catalog(cfg: ProjectConfig, project_dir: Path) -> list
 
 
 async def _configured_runtime_catalog(cfg: ProjectConfig, project_dir: Path) -> set[str] | None:
-    from sova.dashboard.services.models_service import get_available_models
+    from sova.settings.model_catalog import get_available_models
 
     # Claude Code declares a curated dialect, and Codex echoes codex.model.
     # Neither is an independent catalog capable of identifying stale IDs.

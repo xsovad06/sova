@@ -131,10 +131,8 @@ class TestStartAgentService:
         spawn = AsyncMock(return_value=_mock_process())
         with (
             _spawn_harness(pa, spawn),
-            patch("sova.dashboard.services.settings_service.update_config", new_callable=AsyncMock) as mock_update,
-            patch(
-                "sova.dashboard.services.settings_service.update_config_many", new_callable=AsyncMock
-            ) as mock_update_many,
+            patch("sova.settings.store.update_config", new_callable=AsyncMock) as mock_update,
+            patch("sova.settings.store.update_config_many", new_callable=AsyncMock) as mock_update_many,
         ):
             await start_agent("99", role="researcher", llm_model_override="claude-haiku-4-5")
         mock_update.assert_not_awaited()
@@ -192,7 +190,7 @@ class TestStartAgentRouter:
     async def test_valid_override_is_passed_to_service(self, client: AsyncClient) -> None:
         with (
             patch(
-                "sova.dashboard.services.models_service.get_available_models",
+                "sova.settings.model_catalog.get_available_models",
                 new_callable=AsyncMock,
                 return_value=_DISCOVERY,
             ) as mock_discovery,
@@ -212,9 +210,7 @@ class TestStartAgentRouter:
 
     async def test_missing_override_skips_discovery(self, client: AsyncClient) -> None:
         with (
-            patch(
-                "sova.dashboard.services.models_service.get_available_models", new_callable=AsyncMock
-            ) as mock_discovery,
+            patch("sova.settings.model_catalog.get_available_models", new_callable=AsyncMock) as mock_discovery,
             patch(
                 "sova.runs.lifecycle.start_agent",
                 new_callable=AsyncMock,
@@ -240,7 +236,7 @@ class TestStartAgentRouter:
         """An ID that stopped being offered since page load is caught at submit time."""
         with (
             patch(
-                "sova.dashboard.services.models_service.get_available_models",
+                "sova.settings.model_catalog.get_available_models",
                 new_callable=AsyncMock,
                 return_value=_DISCOVERY,
             ),
@@ -257,14 +253,14 @@ class TestStartAgentRouter:
     async def test_curated_discovery_is_503_and_does_not_launch(self, client: AsyncClient) -> None:
         """A curated fallback list is no answer, so it must not validate an override.
 
-        It is what models_service returns while the provider is unauthenticated or
+        It is what model_catalog returns while the provider is unauthenticated or
         misconfigured, and the launch modal already refuses to offer any model then;
         validating against it would accept an ID the provider cannot serve.
         """
         curated = {**_DISCOVERY, "source": "curated"}
         with (
             patch(
-                "sova.dashboard.services.models_service.get_available_models",
+                "sova.settings.model_catalog.get_available_models",
                 new_callable=AsyncMock,
                 return_value=curated,
             ),
@@ -280,7 +276,7 @@ class TestStartAgentRouter:
     async def test_discovery_failure_is_503_and_does_not_launch(self, client: AsyncClient) -> None:
         with (
             patch(
-                "sova.dashboard.services.models_service.get_available_models",
+                "sova.settings.model_catalog.get_available_models",
                 new_callable=AsyncMock,
                 side_effect=RuntimeError("provider down"),
             ),
@@ -394,7 +390,7 @@ class TestStartAgentRouterRuntimeModel:
         )
         return (
             patch(
-                "sova.dashboard.services.models_service.get_available_models",
+                "sova.settings.model_catalog.get_available_models",
                 new_callable=AsyncMock,
                 **discovery_kwargs,
             ),

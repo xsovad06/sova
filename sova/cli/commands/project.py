@@ -264,7 +264,7 @@ async def _install(*, path: Path | None, no_dashboard: bool, update: bool) -> No
 
 async def _apply_model_profile(project_dir: Path) -> None:
     """Fill the model settings this project has no row for from the user's saved profile (non-fatal)."""
-    from sova.dashboard.services.model_profile_service import apply_model_profile
+    from sova.settings.model_profile import apply_model_profile
 
     result = await apply_model_profile(project_dir)
     if "error" in result:

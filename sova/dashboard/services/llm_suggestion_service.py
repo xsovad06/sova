@@ -192,7 +192,7 @@ async def validate_llm_model_override(role: str | None, model_id: str) -> None:
     rather than at the first model call.
 
     A ``source: "curated"`` payload is treated as no answer at all, not as a
-    catalog to validate against: it is ``models_service``'s Anthropic-only
+    catalog to validate against: it is ``sova.settings.model_catalog``'s Anthropic-only
     static fallback, returned while the provider is unauthenticated,
     misconfigured, or timed out. The launch modal already refuses to offer
     any model in that state, so accepting one here would let only a stale
@@ -202,16 +202,16 @@ async def validate_llm_model_override(role: str | None, model_id: str) -> None:
     Raises ``ModelOverrideError`` (400 for a bad role or unknown ID, 503 when discovery cannot verify it).
     """
     from sova.config.context import resolve_project_dir
-    from sova.dashboard.services import models_service
     from sova.runs.lifecycle import llm_model_override_role_error
     from sova.runs.pool import get_default_project_dir
+    from sova.settings import model_catalog
 
     role_error = llm_model_override_role_error(role)
     if role_error:
         raise ModelOverrideError(400, role_error)
 
     try:
-        available = await models_service.get_available_models(
+        available = await model_catalog.get_available_models(
             resolve_project_dir(default_project_dir=get_default_project_dir()), layer="llm"
         )
     except Exception as exc:  # noqa: BLE001 (any discovery failure means the override cannot be verified)
@@ -248,11 +248,11 @@ async def validate_runtime_model(model_id: str) -> None:
     Raises ``ModelOverrideError`` with the status the route reports.
     """
     from sova.config.context import resolve_project_dir
-    from sova.dashboard.services import models_service
     from sova.runs.pool import get_default_project_dir
+    from sova.settings import model_catalog
 
     try:
-        available = await models_service.get_available_models(
+        available = await model_catalog.get_available_models(
             resolve_project_dir(default_project_dir=get_default_project_dir()), layer="runtime"
         )
     except Exception as exc:  # noqa: BLE001 (any discovery failure means the model cannot be verified)

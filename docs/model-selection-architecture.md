@@ -16,7 +16,7 @@ Model routing is config-driven via three mechanisms: task-type-specific override
 
 **Always pin explicit model IDs in `sova.toml`, never generic aliases.** A bare alias (`opus`, `sonnet`, `haiku`) is resolved by the Claude CLI, not SOVA, so a new CLI release can silently point it at a model unavailable on Vertex (issue #619, PR #702, #828). Applies to `agent.model`, `roles.researcher_model`, `roles.triage_model`, `oversight.analysis_model`, and every `agent.fallback_models` entry. Verify availability on Vertex before pinning (404 = not found, 429 = quota-limited). `route_model()` auto-pins bare aliases to `agent.model` as a defense-in-depth backstop, but that is not a substitute for pinning explicitly. See section 2.3 below for the pinning mechanism.
 
-**Discovery is proactive enumeration, not an on-demand probe (#1031, A1-A5, #1039).** `GET /api/models/available?layer=llm|runtime[&refresh=1]` (`sova/dashboard/services/models_service.py:get_available_models()`) feeds every LLM- and runtime-layer model dropdown (settings page, launch modal), backed by `LLMProvider.list_available_models(*, allow_probe=True)` (`sova/llm/provider.py`), which three of the four concrete providers override to call their real catalog: `AnthropicAPIProvider` (SDK `models.list()`), `ClaudeCodeProvider` (auth-probe plus a probe per curated candidate, since the CLI has no listing endpoint), and `LiteLLMProvider` (fans out to Vertex, Ollama, and an OpenAI-compatible endpoint). Fail-open per the Q2 guarantee: an unauthenticated, misconfigured, or timed-out provider reports `source: "curated"` and is never cached, so the next poll always retries; `layer="runtime"` instead reports an unreachable runtime as `source: "unavailable"` (also uncached) and a reachable one with no catalog as `source: "reachable"` (cached, since `check_available()` already confirmed it). See section 2.9 below for the full design.
+**Discovery is proactive enumeration, not an on-demand probe (#1031, A1-A5, #1039).** `GET /api/models/available?layer=llm|runtime[&refresh=1]` (`sova/settings/model_catalog.py:get_available_models()`) feeds every LLM- and runtime-layer model dropdown (settings page, launch modal), backed by `LLMProvider.list_available_models(*, allow_probe=True)` (`sova/llm/provider.py`), which three of the four concrete providers override to call their real catalog: `AnthropicAPIProvider` (SDK `models.list()`), `ClaudeCodeProvider` (auth-probe plus a probe per curated candidate, since the CLI has no listing endpoint), and `LiteLLMProvider` (fans out to Vertex, Ollama, and an OpenAI-compatible endpoint). Fail-open per the Q2 guarantee: an unauthenticated, misconfigured, or timed-out provider reports `source: "curated"` and is never cached, so the next poll always retries; `layer="runtime"` instead reports an unreachable runtime as `source: "unavailable"` (also uncached) and a reachable one with no catalog as `source: "reachable"` (cached, since `check_available()` already confirmed it). See section 2.9 below for the full design.
 
 **Layer-1 enumeration is a separate axis from layer-2, and an "unavailable" answer expires fast (#1038).** `agent.runtime` carries its own credential, so an Anthropic API key can make layer 2 (`llm.provider`) work while the Claude Code CLI stays unauthenticated, and `codex login` is the reverse. `AgentRuntime.list_available_models()` (`sova/ipc/runtime.py`) is the layer-1 counterpart of `LLMProvider.list_available_models()`: `None` means unavailable, `[]` means reachable with no model IDs of its own; `_RuntimeModelCache` splits its TTL between the two (1800s for a real catalog, 300s for "unavailable", since a mid-session `claude login` must become visible quickly). `get_model_capabilities()` (`sova/llm/provider.py`) composes both layers, each probed independently under its own timeout; the layer-1 catalog itself reaches the UI only via `layer="runtime"`, feeding `roles.developer_runtime_model` and the launch modal's per-run Model select (#1039), applied to tool-using steps via `resolve_runtime_model_pin()`. See section 2.10 below for the full design.
 
@@ -349,7 +349,7 @@ Only `researcher`, `developer`, `planner` and `reviewer` (the direct-spawn roles
 `sova.runs.lifecycle.LLM_MODEL_OVERRIDE_ROLES`) can honor it. The modal disables the control for any
 other role, `POST /api/agents/start` rejects such a request with 400, and also rejects with 400 an
 ID the current `layer="llm"` discovery no longer offers (503 when discovery itself fails, or when it
-answers with `source: "curated"`, which is `models_service`'s Anthropic-only static fallback rather
+answers with `source: "curated"`, which is `sova.settings.model_catalog`'s Anthropic-only static fallback rather
 than the provider's real catalog and so validates nothing), so a stale page or a scripted call can
 never launch with an ignored or invalid override.
 
@@ -383,7 +383,7 @@ their catalog rather than returning empty.
     lists proprietary GPT/o-series entries that no Vertex credential actually grants access to, so
     reporting them as reachable would be a false positive discovery.
 - `GET /api/models/available?layer=llm[&refresh=1]` (`sova/dashboard/routers/models.py`,
-  `available_models` handler, `sova/dashboard/services/models_service.py:get_available_models()`)
+  `available_models` handler, `sova/settings/model_catalog.py:get_available_models()`)
   is the one HTTP surface that feeds every LLM-layer dropdown (the launch modal's per-run override
   in 2.8, and the settings UI's grouped `<select>` pattern documented in
   `.claude/rules/architecture.md`). `layer="runtime"` is served as well (#1039) and backs the
@@ -407,7 +407,7 @@ their catalog rather than returning empty.
   class property by `tests/test_settings_template.py`.
 - Just-in-time, fail-open, and cached at two independent layers, matching the Q2 guarantee this
   primitive is built on: each provider's own `cached_enumeration()` (`sova/llm/client.py`, 1800s
-  TTL) dedupes repeated probes/API calls across every caller, and `models_service.py` adds a
+  TTL) dedupes repeated probes/API calls across every caller, and `sova/settings/model_catalog.py` adds a
   10-minute per-project cache on top (`_MODELS_CACHE_TTL`) so a polling dropdown never re-runs
   `load_config()` and `create_provider()` per poll, plus a 60s rate limit on `?refresh=1`
   (`_REFRESH_MIN_INTERVAL`), a 45s enumeration timeout (`_ENUMERATION_TIMEOUT_SECONDS`), and a
@@ -419,10 +419,10 @@ their catalog rather than returning empty.
   layer: discovery never consults `backend_can_serve()` or `tier_candidates_for()` (the `openai`
   publisher's `OPENAI_OSS`-only filter lives entirely in `litellm_provider.py`, independent of
   those two functions). Discovery's only use of `sova/llm/backends.py` is `detect_backend()`,
-  which `models_service.py` calls to build the reported `provider_identity`
+  which `sova/settings/model_catalog.py` calls to build the reported `provider_identity`
   (`f"{cfg.llm.provider}:{detect_backend(cfg.llm)}"`), used only in the response payload and in
   this module's log fields; the enumeration caches are keyed independently (project dir alone in
-  `models_service.py`, and one layer down in `cached_enumeration()` by each provider's own
+  `sova/settings/model_catalog.py`, and one layer down in `cached_enumeration()` by each provider's own
   enumeration identity: `LiteLLMProvider._enumeration_identity()`,
   `_anthropic_api_enumeration_identity(key)`, or `_claude_code_enumeration_identity(auth)`, which
   `litellm_provider.py` notes "may differ from `client.provider_identity()`", the separate
@@ -479,7 +479,7 @@ A dropdown fed only by 2.9 would therefore offer models the active runtime canno
   `get_runtime()`/`get_provider()` currently point at (both kept in sync with config by
   `reload_runtime()`/`reload_provider()`, so no credential or config argument is threaded
   through). Each layer is probed under its own `try`/`except` and its own
-  `CAPABILITY_PROBE_TIMEOUT` (45s, the same figure as `models_service`'s
+  `CAPABILITY_PROBE_TIMEOUT` (45s, the same figure as `sova.settings.model_catalog`'s
   `_ENUMERATION_TIMEOUT_SECONDS`, duplicated rather than imported because `sova.llm` must not
   depend on `sova.dashboard`), so a provider that raises on a misconfigured deployment, or a CLI
   probe that hangs, degrades that one layer while the other still reports its real catalog.
@@ -792,19 +792,19 @@ precedence, recorded per step in its step table:
 
 Each step also lists the fallbacks its role walks, minus the model already tried first. A step's
 dropdown writes exactly one `llm.routing.<step>` row, and "Use the role model" deletes it
-(`settings_service.set_step_model()`, `clear_step_model()`, `POST /api/settings/models/step`; the
+(`sova.settings.store.set_step_model()`, `clear_step_model()`, `POST /api/settings/models/step`; the
 names are task types in `TASK_TYPE_KEYS` and the issue sizes). An older whole-table `llm.routing` row
 is split into per-step rows on the first write, since it would otherwise replace them when the config
 is assembled. The `sova config set llm.routing` forms (#1323) reuse these two functions.
 
-**Short model names and Pin.** `model_map_service.short_name_settings()` lists every LLM-layer model
+**Short model names and Pin.** `sova.settings.short_names.short_name_settings()` lists every LLM-layer model
 setting whose value in effect is a short name (`sonnet`, `opus`, `haiku`, `fable`, `fast`, `smart`,
 `cheap`; a default counts), every list setting holding one, and every routing row holding one, with
 the exact ID Pin would write: for a routing row the `agent.model` family pin first (as
 `route_task_type()` applies it), then `select_model()` (`resolve_alias()`), else the single model of
 that family in `GET /api/models/available?layer=llm`. Several or none is ambiguous, and Pin leaves the
 setting alone and says so; a value a `SOVA_` variable sets is never written. `POST
-/api/settings/models/pin` (`settings_service.pin_short_names()`) pins the given keys ("Pin") or all of
+/api/settings/models/pin` (`sova.settings.store.pin_short_names()`) pins the given keys ("Pin") or all of
 them ("Pin all"). The model list is fetched only when `resolve_alias()` leaves a short name
 unresolved, since enumerating can take seconds. A target that is itself an alias key is ambiguous
 (`select_model()` would resolve it again to another model). The value each key had when read is
@@ -816,7 +816,7 @@ and the route still reloads those. Every write here (the bulk transaction, a ste
 cancellation propagates.
 
 **Routes from the terminal.** `sova config set llm.routing '<JSON object>'` replaces the whole routing
-table in one transaction (`settings_service.replace_routing()`): a task or issue size left out loses its
+table in one transaction (`sova.settings.store.replace_routing()`): a task or issue size left out loses its
 row, `'{}'` clears every route, and a stray whole-table `llm.routing` row goes with them. Every entry is
 checked first, so an unknown name (the error lists the valid task types and issue sizes), a non-string or
 empty or whitespace-bearing model, or JSON that is not an object rejects the whole write. `sova config
@@ -836,7 +836,7 @@ cannot be updated, the write still succeeds and carries a warning, since the new
 invalidate it.
 
 **Default profile for new projects.** "Save as default for new projects" (Models view,
-`POST /api/settings/models/profile`, `model_profile_service.save_model_profile()`) copies the model
+`POST /api/settings/models/profile`, `sova.settings.model_profile.save_model_profile()`) copies the model
 settings a project stores into `~/.config/sova/model-profile.json`, beside `projects.json`: `agent.model`,
 `agent.fallback_models`, `oversight.analysis_model`, `roles.<role>_model`, `roles.<role>_fallback_models`
 and `llm.routing.<step>`. Only stored rows are saved, never a resolved built-in default, so a later change
@@ -847,7 +847,7 @@ seeded into `agent.model`) is left out, since it would spread an unpinned alias:
 the project stores none of them (422), when the profile file exists but cannot be read (409, never
 replaced behind the user's back) and when the home directory is unknown or not writable (503). `sova
 install` (which `sova setup` runs, so it applies the profile too) and the dashboard wizard's configure step
-then call `model_profile_service.apply_model_profile()`, which inserts the profile's keys a project has no row for in
+then call `sova.settings.model_profile.apply_model_profile()`, which inserts the profile's keys a project has no row for in
 one transaction through `db_loader.insert_setting_if_absent()` and never updates one (a row another install
 commits in between, a row holding the
 default, and a whole-table `llm.routing` row all keep the project's own value). A key the project's
@@ -867,7 +867,7 @@ default, applies. A reconfigure keeps every model row the project stores (`agent
 `roles.<role>_model` and `roles.<role>_fallback_models`, which saving the rewritten `agent` and `roles` sections
 would otherwise delete), and applies the profile only when the project stored no model setting before the
 request, so a reconfigure never replaces the project's own choices or brings back a route it cleared
-(`model_profile_service.keep_stored_model_settings()`). The response lists the keys the profile filled in
+(`sova.settings.model_profile.keep_stored_model_settings()`). The response lists the keys the profile filled in
 `profile_applied`. A stored `llm.routing.<step>` row for a step no longer named in `TASK_TYPE_KEYS` can still be
 deleted (`sova config set llm.routing.<step> ""`, or Reset on the Settings page); only setting one is refused.
 `SOVA_` variables still win over stored rows. Editing the profile changes no project by itself; re-running

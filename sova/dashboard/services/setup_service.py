@@ -1034,7 +1034,7 @@ async def activate_llm_candidate(project_dir: Path, provider: str, *, model: str
     clearing it is safe.
 
     All three keys are written in a single, all-or-nothing DB transaction via
-    ``settings_service.update_config_many()`` instead of three sequential
+    ``store.update_config_many()`` instead of three sequential
     ``update_config()`` calls: the combined resulting config is validated
     once, so there is no write-order dependency between a model-required
     target needing its model set first and a clear of llm.model needing the
@@ -1046,11 +1046,11 @@ async def activate_llm_candidate(project_dir: Path, provider: str, *, model: str
     if not validation["ok"]:
         return {"status": "error", **validation}
 
-    from sova.dashboard.services import settings_service
+    from sova.settings import store
 
     model = model.strip()
     api_base = api_base.strip()
-    result = await settings_service.update_config_many(
+    result = await store.update_config_many(
         project_dir, {"llm.provider": provider, "llm.model": model, "llm.api_base": api_base}
     )
     if "error" in result:
@@ -1130,9 +1130,9 @@ async def activate_runtime_candidate(project_dir: Path, runtime: str) -> dict:
     if not validation["ok"]:
         return {"status": "error", **validation}
 
-    from sova.dashboard.services import settings_service
+    from sova.settings import store
 
-    result = await settings_service.update_config(project_dir, key="agent.runtime", value=runtime)
+    result = await store.update_config(project_dir, key="agent.runtime", value=runtime)
     if "error" in result:
         return {"status": "error", "reason": "persist_failed", "detail": result["error"]}
 

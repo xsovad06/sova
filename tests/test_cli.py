@@ -196,7 +196,7 @@ class TestConfigCommand:
         from sova.cli.app import app
 
         with patch(
-            "sova.dashboard.services.settings_service.update_config",
+            "sova.settings.store.update_config",
             new_callable=AsyncMock,
             return_value={"status": "ok", "key": "agent.max_budget", "value": "25"},
         ) as mock_update:
@@ -210,7 +210,7 @@ class TestConfigCommand:
         from sova.cli.app import app
 
         with patch(
-            "sova.dashboard.services.settings_service.update_config",
+            "sova.settings.store.update_config",
             new_callable=AsyncMock,
             return_value={"error": "Unknown setting: 'nope.nope'"},
         ):
@@ -257,7 +257,7 @@ class TestConfigCommand:
         with (
             patch("sova.cli.app._init_llm_provider", side_effect=RuntimeError("Invalid configuration")),
             patch(
-                "sova.dashboard.services.settings_service.update_config",
+                "sova.settings.store.update_config",
                 new_callable=AsyncMock,
                 return_value={"status": "ok", "key": "llm.provider", "value": "claude_code"},
             ) as mock_update,
@@ -272,7 +272,7 @@ class TestConfigCommand:
         from sova.cli.app import app
 
         with patch(
-            "sova.dashboard.services.settings_service.update_config",
+            "sova.settings.store.update_config",
             new_callable=AsyncMock,
             return_value={"status": "ok", "key": "llm.api_key", "value": "sk-super-secret-token"},
         ):
@@ -289,7 +289,7 @@ class TestConfigCommand:
         from sova.cli.app import app
 
         with patch(
-            "sova.dashboard.services.settings_service.update_config",
+            "sova.settings.store.update_config",
             new_callable=AsyncMock,
             return_value={"status": "ok", "key": "llm.api_key"},
         ) as update:
@@ -305,7 +305,7 @@ class TestConfigCommand:
         from sova.cli.app import app
 
         with patch(
-            "sova.dashboard.services.settings_service.update_config",
+            "sova.settings.store.update_config",
             new_callable=AsyncMock,
             return_value={"status": "ok", "key": "github_repo"},
         ) as update:
@@ -319,7 +319,7 @@ class TestConfigCommand:
         from sova.cli.app import app
 
         with patch(
-            "sova.dashboard.services.settings_service.update_config",
+            "sova.settings.store.update_config",
             new_callable=AsyncMock,
             return_value={
                 "status": "ok",
@@ -349,7 +349,7 @@ class TestConfigCommand:
         from sova.cli.app import app
 
         with patch(
-            "sova.dashboard.services.settings_service.update_config",
+            "sova.settings.store.update_config",
             new_callable=AsyncMock,
             return_value={"status": "ok", "key": key, "value": value},
         ):
@@ -363,7 +363,7 @@ class TestConfigCommand:
         from sova.cli.app import app
 
         with patch(
-            "sova.dashboard.services.settings_service.update_config",
+            "sova.settings.store.update_config",
             new_callable=AsyncMock,
             return_value={"status": "ok", "key": "agent.max_budget", "value": "25"},
         ):

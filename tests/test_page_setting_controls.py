@@ -223,7 +223,7 @@ class TestPageKeysSave:
             return {"status": "ok", "key": key, "value": value}
 
         monkeypatch.setattr(
-            "sova.dashboard.routers.settings.settings_service",
+            "sova.dashboard.routers.settings.store",
             MagicMock(update_config=AsyncMock(side_effect=update_config)),
         )
         monkeypatch.setattr("sova.runs.pool.sync_max_concurrent", lambda *a, **kw: None)
@@ -291,7 +291,7 @@ def test_a_spending_limit_of_zero_is_refused_with_a_message(tmp_path) -> None:
     """agent.max_issue_budget must be above 0; the Costs stepper shows the message and returns to the stored value."""
     from decimal import Decimal
 
-    from sova.dashboard.services.settings_service import _validate_config_consistency
+    from sova.settings.store import _validate_config_consistency
 
     assert _validate_config_consistency(tmp_path, "agent.max_issue_budget", Decimal("0"))
     assert _validate_config_consistency(tmp_path, "agent.max_issue_budget", Decimal("5")) is None
@@ -327,14 +327,14 @@ class TestSingleProjectResolution:
             reset_config=AsyncMock(side_effect=lambda project_dir, **kw: seen.append(project_dir) or {"status": "ok"}),
         )
         monkeypatch.setattr("sova.dashboard.routers.settings.apply_config_update", AsyncMock())
-        monkeypatch.setattr("sova.dashboard.routers.settings.settings_service", service)
+        monkeypatch.setattr("sova.dashboard.routers.settings.store", service)
         monkeypatch.setattr("sova.dashboard.routers.settings.get_project_dir", lambda: None, raising=False)
         monkeypatch.setattr("sova.dashboard.routers.settings.get_default_project_dir", lambda: startup_project)
 
         resp = await (client.post(path, json=body) if method == "post" else client.get(path))
 
         assert resp.status_code == 200
-        assert seen, "the endpoint never reached settings_service"
+        assert seen, "the endpoint never reached the settings store"
         assert all(p == startup_project for p in seen), seen
 
 

@@ -286,7 +286,7 @@ class TestFallbackOrderControls:
         assert "renderFallbackOrder(row)" in body
 
     def test_saved_list_preserves_order(self) -> None:
-        from sova.dashboard.services.settings_service import _cast_list
+        from sova.settings.store import _cast_list
 
         assert _cast_list("claude-sonnet-5, claude-haiku-4-5, gpt-oss-120b") == [
             "claude-sonnet-5",

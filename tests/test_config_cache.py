@@ -133,7 +133,7 @@ class TestEnvUrlReadsSameDatabaseAsWrites:
 
     async def test_config_set_then_load_round_trip(self, tmp_path, monkeypatch) -> None:
         """A write through the settings service is read back by load_config() from the env-URL file."""
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         env_db = tmp_path / "round-trip.db"
         _make_db(env_db, {"github_user": '"someone"'})
@@ -166,7 +166,7 @@ class TestEnvUrlReadsSameDatabaseAsWrites:
         assert config_db_unreadable_reason(tmp_path) is None
 
     async def test_update_config_refuses_unreadable_database(self, tmp_path, monkeypatch) -> None:
-        from sova.dashboard.services.settings_service import update_config, update_config_many
+        from sova.settings.store import update_config, update_config_many
 
         monkeypatch.setenv("SOVA_DATABASE_URL", f"mysql+aiomysql://user:{SECRET}@host/db")
         single = await update_config(tmp_path, key="base_branch", value="develop")

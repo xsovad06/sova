@@ -9,7 +9,7 @@ the caller falls back to plaintext database storage. No exception escapes
 this module.
 
 Only settings named in ``RESOLVED_SECRET_KEYS`` are moved into the keyring by
-the settings layer (``sova/dashboard/services/settings_service.py``). Their
+the settings layer (``sova/settings/store.py``). Their
 read paths must resolve the sentinel before use: the LLM provider and
 notifications resolve at consumption, while the Jira token is resolved by
 ``load_config()`` because several consumers read that config field directly.

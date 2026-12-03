@@ -6,7 +6,7 @@ config-tolerant (`config` is registered in `_CONFIG_TOLERANT_COMMANDS`, which
 covers its subcommands): `set` is the documented way to repair a config that no
 longer loads, so an unloadable config must not abort it.
 
-Writes go through `settings_service.update_config()`, the same validated path
+Writes go through `sova.settings.store.update_config()`, the same validated path
 the dashboard uses, so the CLI cannot persist a value the UI would reject.
 """
 
@@ -92,12 +92,13 @@ def get_setting(
 ) -> None:
     """Print one configuration value, resolved through `load_config()`.
 
-    Reuses the dashboard's `META_BY_KEY` key universe, its `flatten_dict()`
-    and its `get_config()` masking, so `get` and `set` cannot drift apart on
-    which keys exist or which of them are credentials.
+    Reuses the settings registry's `META_BY_KEY` key universe and
+    `sova.settings.store`'s `flatten_dict()` and `get_config()` masking, so
+    `get` and `set` cannot drift apart on which keys exist or which of them
+    are credentials.
     """
     from sova.config.settings_meta import META_BY_KEY
-    from sova.dashboard.services.settings_service import flatten_dict, get_config, routing_task
+    from sova.settings.store import flatten_dict, get_config, routing_task
 
     # Both checks that depend only on the key run before the config is loaded,
     # so an unknown key reports itself as such even when the config is
@@ -128,7 +129,7 @@ def get_setting(
 
     flat: dict = {}
     flatten_dict("", cfg.model_dump(), flat)
-    # Read the value back through the dashboard's own masking helper, so the
+    # Read the value back through the settings store's own masking helper, so the
     # `secret` return above is an optimization rather than the only thing
     # standing between a credential and stdout.
     value = get_config(raw=flat).get(key)
@@ -167,7 +168,7 @@ def set_setting(
     import asyncio
 
     from sova.config.settings_meta import META_BY_KEY
-    from sova.dashboard.services.settings_service import update_config
+    from sova.settings.store import update_config
 
     meta = META_BY_KEY.get(key)
     if value == "-" and meta is not None and meta.value_type == "secret":

@@ -64,7 +64,8 @@ sova/
       data/commands/               # 28 canonical commands (markdown with category frontmatter); packaged here (not repo-root) so a wheel install ships them, resolved via sova.commands.catalog.get_canonical_dir()
       data/guidelines/             # Distributable guideline templates (installed to .claude/rules/)
       data/skills/                 # Distributable skill templates (installed to .claude/skills/, and rendered into .agents/skills/ for Codex)
-    config/                        # Pydantic Settings + TOML config + project registry + request context
+    config/                        # Pydantic Settings + TOML config + project registry + request context + settings metadata registry
+    settings/                      # Validated setting reads and writes (CLI and dashboard), secrets, routing, model profile and catalog
     monitoring/                    # Resource monitoring (psutil-based CPU, memory, I/O tracking)
     db/                            # SQLAlchemy ORM models + async session
     utils/                         # Logging, shell, formatting

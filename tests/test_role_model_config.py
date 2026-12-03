@@ -802,7 +802,7 @@ async def _stored(project_dir: Path) -> dict[str, object]:
 class TestStepModelRows:
     async def test_choosing_a_model_writes_exactly_one_routing_row(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import set_step_model
+        from sova.settings.store import set_step_model
 
         before = await _stored(tmp_path)
         result = await set_step_model(tmp_path, step="simplify", model="claude-haiku-5-5")
@@ -814,7 +814,7 @@ class TestStepModelRows:
 
     async def test_use_the_role_model_deletes_that_row_only(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import clear_step_model
+        from sova.settings.store import clear_step_model
 
         await _store_rows(tmp_path, {"llm.routing.simplify": "claude-haiku-5-5", "llm.routing.develop": "x-model"})
         result = await clear_step_model(tmp_path, step="simplify")
@@ -826,7 +826,7 @@ class TestStepModelRows:
         assert load_config(tmp_path).llm.routing == {"develop": "x-model"}
 
     async def test_an_empty_model_deletes_the_row(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import set_step_model
+        from sova.settings.store import set_step_model
 
         await _store_rows(tmp_path, {"llm.routing.review": "claude-opus-5-5"})
         result = await set_step_model(tmp_path, step="review", model="  ")
@@ -834,38 +834,38 @@ class TestStepModelRows:
         assert "llm.routing.review" not in await _stored(tmp_path)
 
     async def test_an_issue_size_is_a_valid_step(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import set_step_model
+        from sova.settings.store import set_step_model
 
         assert (await set_step_model(tmp_path, step="complex", model="claude-opus-5-5"))["status"] == "ok"
 
     @pytest.mark.parametrize("step", ["deploy", "llm.routing", "develop.extra", ""])
     async def test_an_unknown_step_is_refused(self, tmp_path: Path, step: str) -> None:
-        from sova.dashboard.services.settings_service import set_step_model
+        from sova.settings.store import set_step_model
 
         result = await set_step_model(tmp_path, step=step, model="claude-opus-5-5")
         assert result.get("unknown") is True
         assert not any(k.startswith("llm.routing") for k in await _stored(tmp_path))
 
     async def test_a_model_id_with_whitespace_is_refused(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import set_step_model
+        from sova.settings.store import set_step_model
 
         assert "error" in await set_step_model(tmp_path, step="develop", model="claude opus")
 
     async def test_a_routing_table_set_by_the_environment_is_refused(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from sova.dashboard.services.settings_service import clear_step_model, set_step_model
+        from sova.settings.store import clear_step_model, set_step_model
 
         monkeypatch.setenv("SOVA_LLM_ROUTING", '{"develop": "x"}')
         assert (await set_step_model(tmp_path, step="develop", model="y"))["env_var"] == "SOVA_LLM_ROUTING"
         assert (await clear_step_model(tmp_path, step="develop"))["env_var"] == "SOVA_LLM_ROUTING"
 
     async def test_a_failed_read_back_is_reported_not_taken_for_an_empty_table(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import settings_service
+        from sova.settings import store
 
         await _store_rows(tmp_path, {"llm.routing.simplify": "claude-haiku-5-5"})
-        with patch.object(settings_service, "_current_routing", return_value=None):
-            result = await settings_service.clear_step_model(tmp_path, step="simplify")
+        with patch.object(store, "_current_routing", return_value=None):
+            result = await store.clear_step_model(tmp_path, step="simplify")
 
         assert result["status"] == "ok"
         assert "could not be read back" in result["warning"]
@@ -873,7 +873,7 @@ class TestStepModelRows:
     async def test_the_update_lock_is_held_until_a_cancelled_write_finishes(self, tmp_path: Path) -> None:
         import asyncio
 
-        from sova.dashboard.services import settings_service
+        from sova.settings import store
 
         started = asyncio.Event()
         release = asyncio.Event()
@@ -888,10 +888,10 @@ class TestStepModelRows:
         lock_free_when_released: list[bool] = []
 
         async def caller() -> None:
-            async with settings_service._get_update_lock(tmp_path):
+            async with store._get_update_lock(tmp_path):
                 try:
-                    with patch.object(settings_service, "_write_routing_rows", slow_write):
-                        await settings_service._write_routing_rows_to_completion(tmp_path, set_rows={"a": "b"})
+                    with patch.object(store, "_write_routing_rows", slow_write):
+                        await store._write_routing_rows_to_completion(tmp_path, set_rows={"a": "b"})
                 finally:
                     lock_free_when_released.append(finished.is_set())
 
@@ -900,17 +900,17 @@ class TestStepModelRows:
         task.cancel()
         await asyncio.sleep(0)
         assert not task.done(), "the cancelled caller must wait for the write"
-        assert settings_service._get_update_lock(tmp_path).locked()
+        assert store._get_update_lock(tmp_path).locked()
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
         assert lock_free_when_released == [True]
-        assert not settings_service._get_update_lock(tmp_path).locked()
+        assert not store._get_update_lock(tmp_path).locked()
 
     async def test_a_cancelled_clear_still_removes_the_toml_setting(self, tmp_path: Path) -> None:
         import asyncio
 
-        from sova.dashboard.services import settings_service
+        from sova.settings import store
 
         started = asyncio.Event()
         release = asyncio.Event()
@@ -927,10 +927,10 @@ class TestStepModelRows:
             return True
 
         with (
-            patch.object(settings_service, "_write_routing_rows", slow_delete),
-            patch.object(settings_service, "_remove_setting_from_toml", remove_toml),
+            patch.object(store, "_write_routing_rows", slow_delete),
+            patch.object(store, "_remove_setting_from_toml", remove_toml),
         ):
-            task = asyncio.create_task(settings_service.clear_step_model(tmp_path, step="develop"))
+            task = asyncio.create_task(store.clear_step_model(tmp_path, step="develop"))
             await started.wait()
             task.cancel()
             await asyncio.sleep(0)
@@ -939,12 +939,12 @@ class TestStepModelRows:
                 await task
 
         assert order == ["db", "toml"]
-        assert not settings_service._get_update_lock(tmp_path).locked()
+        assert not store._get_update_lock(tmp_path).locked()
 
     async def test_a_cancelled_bulk_write_finishes_before_the_lock_is_released(self, tmp_path: Path) -> None:
         import asyncio
 
-        from sova.dashboard.services import settings_service
+        from sova.settings import store
 
         started = asyncio.Event()
         release = asyncio.Event()
@@ -955,15 +955,13 @@ class TestStepModelRows:
             await release.wait()
             finished.append(True)
 
-        with patch.object(settings_service, "_save_settings_in_one_transaction", slow_write):
-            task = asyncio.create_task(
-                settings_service.update_config_many(tmp_path, {"roles.triage_model": "claude-sonnet-5-5"})
-            )
+        with patch.object(store, "_save_settings_in_one_transaction", slow_write):
+            task = asyncio.create_task(store.update_config_many(tmp_path, {"roles.triage_model": "claude-sonnet-5-5"}))
             await started.wait()
             task.cancel()
             await asyncio.sleep(0)
             assert not task.done(), "the cancelled caller must wait for the write"
-            assert settings_service._get_update_lock(tmp_path).locked()
+            assert store._get_update_lock(tmp_path).locked()
             release.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -972,7 +970,7 @@ class TestStepModelRows:
 
     async def test_a_whole_table_row_is_split_so_it_cannot_hide_the_new_row(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import set_step_model
+        from sova.settings.store import set_step_model
 
         await _store_rows(tmp_path, {"llm.routing": {"develop": "a-model", "review": "b-model"}})
         await set_step_model(tmp_path, step="develop", model="c-model")
@@ -996,8 +994,8 @@ class TestPinEndpointContract:
 class TestPinAll:
     async def test_pin_all_replaces_every_short_name(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.model_map_service import short_name_settings
-        from sova.dashboard.services.settings_service import pin_short_names
+        from sova.settings.short_names import short_name_settings
+        from sova.settings.store import pin_short_names
 
         await _store_rows(
             tmp_path,
@@ -1027,7 +1025,7 @@ class TestPinAll:
 
     async def test_pin_one_changes_only_that_setting(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import pin_short_names
+        from sova.settings.store import pin_short_names
 
         result = await pin_short_names(tmp_path, keys=["roles.planner_model"])
 
@@ -1037,7 +1035,7 @@ class TestPinAll:
 
     async def test_an_unresolved_name_takes_the_single_model_of_its_family(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import pin_short_names
+        from sova.settings.store import pin_short_names
 
         await _store_rows(tmp_path, {"llm.resolve_tier_aliases": False})
         catalog = ["claude-sonnet-5-5", "claude-haiku-5-5"]
@@ -1047,7 +1045,7 @@ class TestPinAll:
         assert load_config(tmp_path).roles.triage_model == "claude-sonnet-5-5"
 
     async def test_a_target_that_is_itself_an_alias_is_not_offered(self) -> None:
-        from sova.dashboard.services.model_map_service import short_name_settings
+        from sova.settings.short_names import short_name_settings
 
         cfg = ProjectConfig(
             llm={"model_aliases": {"sonnet": "model-a", "model-a": "model-b"}}, roles={"triage_model": "sonnet"}
@@ -1057,7 +1055,7 @@ class TestPinAll:
 
     async def test_a_setting_changed_after_it_was_read_is_not_overwritten(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import update_config_many
+        from sova.settings.store import update_config_many
 
         await _store_rows(tmp_path, {"roles.triage_model": "haiku"})
         result = await update_config_many(
@@ -1069,11 +1067,11 @@ class TestPinAll:
 
     async def test_a_failed_routing_write_reports_the_pins_already_stored(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services import settings_service
+        from sova.settings import store
 
         await _store_rows(tmp_path, {"llm.routing.simplify": "haiku"})
-        with patch.object(settings_service, "_write_routing_rows_to_completion", side_effect=OSError("down")):
-            result = await settings_service.pin_short_names(tmp_path)
+        with patch.object(store, "_write_routing_rows_to_completion", side_effect=OSError("down")):
+            result = await store.pin_short_names(tmp_path)
 
         assert result["unavailable"] is True
         assert "roles.reviewer_model" in result["committed"]
@@ -1082,7 +1080,7 @@ class TestPinAll:
 
     async def test_an_ambiguous_name_is_left_alone(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import pin_short_names
+        from sova.settings.store import pin_short_names
 
         await _store_rows(tmp_path, {"llm.resolve_tier_aliases": False})
         catalog = ["claude-sonnet-5-5", "claude-sonnet-5-2"]
@@ -1095,7 +1093,7 @@ class TestPinAll:
     async def test_a_value_set_by_the_environment_is_not_pinned(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from sova.dashboard.services.settings_service import pin_short_names
+        from sova.settings.store import pin_short_names
 
         monkeypatch.setenv("SOVA_ROLES_TRIAGE_MODEL", "haiku")
         result = await pin_short_names(tmp_path, keys=["roles.triage_model"])
