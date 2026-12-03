@@ -385,7 +385,7 @@ class TestUpNext:
             ("alice", (), ""),  # unassigned
         ],
     )
-    async def test_an_issue_without_a_work_item_assigned_to_another_login_is_read_only(
+    async def test_an_issue_without_a_work_item_assigned_to_another_login_names_its_owner(
         self, owner_check_user: str, assignees: tuple[str, ...], owner: str
     ) -> None:
         with _sources(tasks=[_task(6, assignees=assignees)], owner_check_user=owner_check_user):
@@ -393,7 +393,7 @@ class TestUpNext:
 
         entry = result["up_next"][0]
         assert entry["owner"] == owner  # always present: board.js and drawer.js read it on every entry
-        assert (entry["start"] is None) == bool(owner)
+        assert entry["start"] is not None, "the owner is a note: Start stays, and runs as this install's login"
 
     async def test_jira_assignee_does_not_match_the_github_login(self) -> None:
         task = _task(6, assignees=("alex",), jira_key="ARVAC-6")

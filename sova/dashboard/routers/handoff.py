@@ -55,7 +55,7 @@ _OUTCOME_STATUS = {
 )
 async def execute_handoff_action(req: ExecuteActionRequest) -> dict:
     """Execute a specific action from a pending handoff (see ``handoff_store.execute_action()``)."""
-    result = await handoff_store.execute_action(req.action_id, req.issue)
+    result = await handoff_store.execute_action(req.action_id, req.issue, autonomous=False)
     if result.outcome is not handoff_store.ActionOutcome.STARTED:
         raise HTTPException(status_code=_OUTCOME_STATUS[result.outcome], detail=result.detail)
     return result.payload

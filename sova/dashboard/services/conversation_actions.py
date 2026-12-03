@@ -380,7 +380,11 @@ async def _execute_mark_step(proposal: Proposal, ctx: ActionContext, draft: _Dra
             raise ActionFailed(refusal)
     try:
         started = await agent_lifecycle.start_agent(
-            draft.facts["issue"], role=draft.facts["role"], resume_run_id=run_id, enforce_suitability=True
+            draft.facts["issue"],
+            role=draft.facts["role"],
+            resume_run_id=run_id,
+            enforce_suitability=True,
+            autonomous=False,
         )
     except Exception as exc:  # noqa: BLE001 (the step is already marked done and the card must say so)
         log.warning("conversation_actions.resume_crashed", run_id=run_id, step=step, exc_info=True)
@@ -466,7 +470,7 @@ async def _execute_start(proposal: Proposal, ctx: ActionContext, draft: _Draft) 
 
     _require_request_project(ctx)
     started = await agent_lifecycle.start_agent(
-        str(proposal.params["issue"]), role=proposal.params["role"], enforce_suitability=True
+        str(proposal.params["issue"]), role=proposal.params["role"], enforce_suitability=True, autonomous=False
     )
     if error := _start_error(started):
         raise ActionFailed(error)
@@ -518,7 +522,7 @@ async def _execute_resume(proposal: Proposal, ctx: ActionContext, draft: _Draft)
     from sova.runs import approval as agent_approval
 
     _require_request_project(ctx)
-    result = await agent_approval.resume_from_approval(proposal.params["run_id"])
+    result = await agent_approval.resume_from_approval(proposal.params["run_id"], autonomous=False)
     if error := _start_error(result):
         raise ActionFailed(error)
     return result
@@ -592,7 +596,9 @@ async def _execute_handoff(proposal: Proposal, ctx: ActionContext, draft: _Draft
     current = _selected_handoff_action(await _read_handoff(ctx, proposal.params["issue"]), proposal.params["action_id"])
     if current != draft.facts["selected"]:
         raise ActionFailed("The handoff action changed; nothing was run")
-    result = await handoff_store.execute_action(proposal.params["action_id"], proposal.params["issue"])
+    result = await handoff_store.execute_action(
+        proposal.params["action_id"], proposal.params["issue"], autonomous=False
+    )
     if result.outcome is not handoff_store.ActionOutcome.STARTED:
         raise ActionFailed(result.detail or f"The handoff action did not start ({result.outcome.value})")
     return result.payload

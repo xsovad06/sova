@@ -357,12 +357,12 @@ The line that starts with `n` is the directory.
 
 ### Two Machines on One Repository
 
-Two machines (a work Mac and a personal one, or two teammates) can run SOVA on the same repository without a coordination protocol: ownership comes from the tracker. Give each machine its own `github_user` (`sova config set github_user <login>`) and log `gh` in as that login (`gh auth login`, or `gh auth switch --user <login>`).
+Two machines (a work Mac and a personal one, each with its own GitHub account) can run SOVA on the same repository without a coordination protocol: ownership comes from the tracker. This assumes one operator with two accounts: a button acts on the other account's PR with no further confirmation, so two teammates sharing a repository should not rely on it to keep each other's PRs apart. Give each machine its own `github_user` (`sova config set github_user <login>`) and log `gh` in as that login (`gh auth login`, or `gh auth switch --user <login>`).
 
-- A PR belongs to its author, and an issue without a PR to its assignees. Each machine refuses to start, resume, review, address, integrate or auto-chain a run on the other login's PR or issue, with a message naming the owner, and its Work board shows that item read-only ("Owned by <login>", no buttons). Assign an issue to yourself before starting it, so the other machine leaves it alone.
+- A PR belongs to its author, and an issue without a PR to its assignees. By itself (the supervisor, the automatic review and address rounds, an automatic resume) each machine leaves the other login's PR or issue alone, and records a round it skipped on the finished run. A button you press is never refused for ownership, on whichever machine's dashboard you pressed it, and runs as that machine's account: the card says "Owned by <login>, actions run as <this machine's login>", so you can see which account will act before you press. Assign an issue to yourself before starting it, so the other machine's supervisor leaves it alone.
 - When the login `gh` acts as differs from `github_user`, every write is refused with a message naming both logins; `sova doctor` shows the same mismatch under "gh login matches github_user".
 - The sidebar account row and the phone More sheet ("Acts on GitHub as") show which account a dashboard writes as, so the phone can tell the two machines' pages apart.
-- To take over a teammate's PR, set `supervisor.respect_ownership` to `false` on your machine; it turns the ownership check off for the supervisor and the dashboard alike. There is no per-run override.
+- To let your machine's automatic work take over the other account's PRs, set `supervisor.respect_ownership` to `false` on your machine; the supervisor and the automatic rounds then stop skipping them, an Address PR run works them as this machine's account, and the owner note on the Work board is off. For one run, press its button instead.
 
 ## Tokens
 

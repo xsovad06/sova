@@ -1023,7 +1023,7 @@ class TestBatchRun:
         assert result["started"] == "8"
         assert result["remaining"] == ["9"]
         assert result["failed"] == [{"issue": "7", "error": _BLOCKED["error"]}]
-        assert start.call_args.kwargs == {"issue": "8", "enforce_suitability": True}
+        assert start.call_args.kwargs == {"issue": "8", "enforce_suitability": True, "autonomous": False}
 
     async def test_ordinary_launch_error_is_failed_and_nothing_is_started(self, tmp_path: Path) -> None:
         budget = {"error": "Issue #8 is over budget", "code": "budget_exceeded"}
@@ -1358,7 +1358,7 @@ class TestNonEnforcingCallers:
             patch.object(agent_approval, "_clear_handoff_for_issue"),
             patch("sova.runs.lifecycle.start_agent", start),
         ):
-            result = await agent_approval.resume_from_approval(5)
+            result = await agent_approval.resume_from_approval(5, autonomous=False)
         assert result["resumed_from"] == 5
         _assert_not_enforced(start)
 

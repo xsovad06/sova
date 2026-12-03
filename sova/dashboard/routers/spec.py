@@ -173,7 +173,7 @@ async def approve_spec(issue_number: str, req: ApproveRequest | None = None) -> 
     await _transition_issue(issue_number, TaskState.RESEARCHED)
 
     # Spawn developer agent, then clear handoff only on success
-    agent_result = await agent_lifecycle.start_agent(issue_number, role="developer")
+    agent_result = await agent_lifecycle.start_agent(issue_number, role="developer", autonomous=False)
     if isinstance(agent_result, dict) and ("error" in agent_result or agent_result.get("status") == "error"):
         detail = agent_result.get("detail") or agent_result.get("error") or "Agent start failed"
         raise HTTPException(status_code=409, detail=detail)
@@ -213,7 +213,7 @@ async def revise_spec(issue_number: str) -> dict:
 
         # Respawn researcher to re-run /spec, then reject the awaiting-approval run and clear handoff on success
         try:
-            agent_result = await agent_lifecycle.start_agent(issue_number, role="researcher")
+            agent_result = await agent_lifecycle.start_agent(issue_number, role="researcher", autonomous=False)
         except Exception:
             if moved:
                 await _restore_state(issue_number, prior)
@@ -243,7 +243,7 @@ async def skip_spec(issue_number: str) -> dict:
 
     await _transition_issue(issue_number, TaskState.RESEARCHED)
     # Spawn developer without spec, then clear handoff on success
-    agent_result = await agent_lifecycle.start_agent(issue_number, role="developer")
+    agent_result = await agent_lifecycle.start_agent(issue_number, role="developer", autonomous=False)
     if isinstance(agent_result, dict) and ("error" in agent_result or agent_result.get("status") == "error"):
         detail = agent_result.get("detail") or agent_result.get("error") or "Agent start failed"
         raise HTTPException(status_code=409, detail=detail)

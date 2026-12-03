@@ -161,6 +161,7 @@ class DAGExecutor:
             result = await _get_start_command()(
                 command=command,
                 args=node.get("params"),
+                autonomous=True,
             )
             elapsed_ms = int((time.monotonic() - start) * 1000)
             node_result = _node_result_from_command(node_id, command, result, elapsed_ms)

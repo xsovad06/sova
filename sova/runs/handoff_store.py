@@ -508,7 +508,7 @@ async def find_awaiting_approval_run(issue: str) -> int | None:
         return result.scalar_one_or_none()
 
 
-async def _execute_spec_action(action_id: str, issue: str) -> ActionResult | None:
+async def _execute_spec_action(action_id: str, issue: str, *, autonomous: bool) -> ActionResult | None:
     """Approve or reject the spec of an awaiting_approval run of *issue*; ``None`` when there is no such run."""
     from sova.runs import approval as agent_approval
 
@@ -516,7 +516,7 @@ async def _execute_spec_action(action_id: str, issue: str) -> ActionResult | Non
     if run_id is None:
         return None
     if action_id == "approve-spec":
-        result = await agent_approval.resume_from_approval(run_id)
+        result = await agent_approval.resume_from_approval(run_id, autonomous=autonomous)
     else:
         result = await agent_approval.reject_spec(run_id)
     if result.get("error") == "not_found":
@@ -582,8 +582,11 @@ async def _select_action(action_id: str, norm_issue: str, norm_pr: str) -> tuple
     return None
 
 
-async def _start_action(action: dict) -> object:
-    """Start *action* without clearing its handoff; an ``ActionResult`` for a mode the dashboard cannot run."""
+async def _start_action(action: dict, *, autonomous: bool) -> object:
+    """Start *action* without clearing its handoff; an ``ActionResult`` for a mode the dashboard cannot run.
+
+    *autonomous* is ``start_agent()``'s flag, required so no caller inherits a person's pass by reusing this.
+    """
     from sova.runs import lifecycle as agent_lifecycle
 
     # The start functions would clear the handoff before their spawn, which can still fail: the caller clears it after.
@@ -593,11 +596,12 @@ async def _start_action(action: dict) -> object:
             exec_params.get("issue") or "",
             role=exec_params.get("role"),
             pr_number=exec_params.get("pr_number"),
+            autonomous=autonomous,
             _skip_handoff_clear=True,
         )
     if exec_params["type"] == "claude-command":
         return await agent_lifecycle.start_command(
-            exec_params["command"], exec_params.get("args", {}), _skip_handoff_clear=True
+            exec_params["command"], exec_params.get("args", {}), autonomous=autonomous, _skip_handoff_clear=True
         )
     if exec_params["type"] == "shell":
         return ActionResult(ActionOutcome.UNSUPPORTED, detail="Shell mode not yet supported in SOVA dashboard")
@@ -614,8 +618,10 @@ def _in_flight_key(handoff: dict) -> tuple[str, str]:
     return str(_resolve_project_dir()), issue or f"pr:{handoff.get('pr_number') or ''}"
 
 
-async def execute_action(action_id: str, issue: str | None = None) -> ActionResult:
+async def execute_action(action_id: str, issue: str | None = None, *, autonomous: bool) -> ActionResult:
     """Execute one action of a pending handoff and clear that handoff only once the start succeeded.
+
+    *autonomous* is ``start_agent()``'s flag: the execute route and a confirmed conversation action pass False.
 
     ``issue`` names the handoff's issue, or ``pr:N`` for the handoff that carries PR N. The two never mix: an
     issue ref matches by issue only, and ``pr:N`` by PR only, so it also finds an issue-backed handoff for that PR
@@ -636,7 +642,7 @@ async def execute_action(action_id: str, issue: str | None = None) -> ActionResu
     selected = await _select_action(action_id, norm_issue, norm_pr)
     if selected is None:
         if norm_issue and action_id in {"approve-spec", "reject-spec"}:
-            spec_result = await _execute_spec_action(action_id, norm_issue)
+            spec_result = await _execute_spec_action(action_id, norm_issue, autonomous=autonomous)
             if spec_result is not None:
                 return spec_result
         return not_found
@@ -651,7 +657,7 @@ async def execute_action(action_id: str, issue: str | None = None) -> ActionResu
         return ActionResult(ActionOutcome.REFUSED, detail="An action of this handoff is already being started")
     _in_flight.add(key)
     try:
-        result = await _start_action(action)
+        result = await _start_action(action, autonomous=autonomous)
         if isinstance(result, ActionResult):
             return result
         if not start_succeeded(result):
