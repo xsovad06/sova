@@ -304,12 +304,8 @@ var _prFilter = safeStorageGet('sova-pr-filter') || 'all';
 
 function _updateFilterToggleUI() {
   document.querySelectorAll('#pr-filter-toggle button').forEach(function(btn) {
-    var val = btn.getAttribute('data-pr-filter');
-    if (val === _prFilter) {
-      btn.className = 'px-2.5 py-1 transition-colors bg-accent/20 text-accent font-medium';
-    } else {
-      btn.className = 'px-2.5 py-1 transition-colors text-gray-500 hover:text-gray-300';
-    }
+    // The pressed look is .sova-segment's, from aria-pressed alone.
+    btn.setAttribute('aria-pressed', btn.getAttribute('data-pr-filter') === _prFilter ? 'true' : 'false');
   });
 }
 

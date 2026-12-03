@@ -34,6 +34,16 @@
 <button type="{{ type }}" class="sova-btn sova-btn-{{ variant_name }}{% if size in ["xs", "md", "icon"] %} sova-btn-{{ size }}{% endif %}{% if extra_class %} {{ extra_class }}{% endif %}"{% if id %} id="{{ id }}"{% endif %}{% if tooltip %} data-tooltip="{{ tooltip }}"{% endif %}{% if disabled %} disabled{% endif %}{% for name, value in attrs.items() if name not in ["class", "type"] %} {{ name }}="{{ value }}"{% endfor %}>{{ label }}</button>
 {%- endmacro -%}
 
+{#- A segmented control (.sova-segment): a few options of which one is pressed. aria-pressed alone styles the pressed button, so a script only flips that attribute. options is a list of (value, text) pairs; each button carries data-<name>="value", plus data-action and data-args='["value"]' when action is given, the id <id_prefix><value> when id_prefix is given, and tooltips[value] as its tooltip. pressed is the value pressed on load ("" for none, when a script picks it). cls adds classes to the group (sova-segment-wrap lets a long group wrap on a phone); attrs adds attributes to it, e.g. {"data-action": "stop"}: a "class" key is merged into cls, and "role", "id" and "aria-label" are ignored (the macro writes those itself; use the label and id arguments). -#}
+{%- macro segment(label, name, options, pressed="", action="", id="", id_prefix="", tooltips={}, cls="", attrs={}) -%}
+{%- set group_class = ((cls ~ " " ~ attrs.get("class", "")) | trim) -%}
+<div class="sova-segment{% if group_class %} {{ group_class }}{% endif %}" role="group" aria-label="{{ label }}"{% if id %} id="{{ id }}"{% endif %}{% for key, value in attrs.items() if key not in ["class", "role", "id", "aria-label"] %} {{ key }}="{{ value }}"{% endfor %}>
+  {%- for value, text in options %}
+  <button type="button"{% if id_prefix %} id="{{ id_prefix }}{{ value }}"{% endif %} data-{{ name }}="{{ value }}" aria-pressed="{{ 'true' if value == pressed else 'false' }}"{% if action %} data-action="{{ action }}" data-args='["{{ value }}"]'{% endif %}{% if tooltips.get(value) %} data-tooltip="{{ tooltips[value] }}"{% endif %}>{{ text }}</button>
+  {%- endfor %}
+</div>
+{%- endmacro -%}
+
 {#- color: a state color token (sova.work.state.state_color()); the table equals STATE_BADGE_CLASSES in js/core/colors.js and its token set equals the one sova/work/state.py emits (tests/test_dashboard_component_vocabulary.py checks both), and anything else renders as gray. cls adds extra classes; a "class" key in attrs is merged into it. -#}
 {%- macro badge(label, color="gray", attrs={}, cls="") -%}
 {%- set extra_class = ((cls ~ " " ~ attrs.get("class", "")) | trim) -%}
