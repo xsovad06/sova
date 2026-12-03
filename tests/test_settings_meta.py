@@ -7,12 +7,7 @@ from pydantic_settings import BaseSettings
 
 from sova.config.models import AtlassianMCPConfig
 from sova.config.settings_meta import GROUP_ORDER, GROUPS, REGISTRY, get_meta
-from sova.dashboard.services.settings_service import (
-    _humanize_key,
-    _infer_group,
-    _infer_type,
-    get_grouped_config,
-)
+from sova.settings.store import _humanize_key, _infer_group, _infer_type, get_grouped_config
 
 
 def _optional_container(key: str, container: type) -> bool:
@@ -85,7 +80,7 @@ class TestSettingMeta:
         stop the flattener from recursing, and every sidecar setting would vanish
         from the settings page.
         """
-        from sova.dashboard.services.settings_service import flatten_dict
+        from sova.settings.store import flatten_dict
 
         flat: dict = {}
         flatten_dict("", {"mcp": {"atlassian": AtlassianMCPConfig().model_dump()}}, flat)
@@ -103,7 +98,7 @@ class TestSettingMeta:
         tries to write that one key (``triage.skip_labels``, issue #1178).
         """
         from sova.config.models import ProjectConfig
-        from sova.dashboard.services.settings_service import flatten_dict
+        from sova.settings.store import flatten_dict
 
         flat: dict = {}
         flatten_dict("", ProjectConfig().model_dump(), flat)

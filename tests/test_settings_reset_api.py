@@ -21,9 +21,9 @@ from tests.conftest import csrf_request_headers as _csrf_request_headers
 async def startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[AsyncClient, Path]]:
     from sova.config.loader import invalidate_config_cache
     from sova.dashboard.app import create_app
-    from sova.dashboard.services import settings_service
     from sova.db.session import close_db, init_db_for_project
     from sova.runs import pool as agent_pool
+    from sova.settings import store
 
     project = tmp_path / "startup-project"
     elsewhere = tmp_path / "elsewhere"
@@ -34,7 +34,7 @@ async def startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
     # create_app() installs the pool's default project dir: monkeypatch puts back whatever it was, including unset,
     # so a later test never meets a directory that tmp_path has deleted.
     monkeypatch.setattr(agent_pool, "_default_project_dir", agent_pool.get_default_project_dir())
-    settings_service._default_values.cache_clear()
+    store._default_values.cache_clear()
     await init_db_for_project(project)
     app = create_app(project_dir=project)
     invalidate_config_cache()
@@ -43,7 +43,7 @@ async def startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncItera
             yield client, project
     finally:
         invalidate_config_cache()
-        settings_service._default_values.cache_clear()
+        store._default_values.cache_clear()
         await close_db()
 
 
@@ -238,7 +238,7 @@ class TestResetFailureStatuses:
 
         client, _project = startup
         refusal = {"error": "refused for a reason", **flags}
-        with patch("sova.dashboard.services.settings_service.reset_config", AsyncMock(return_value=refusal)):
+        with patch("sova.settings.store.reset_config", AsyncMock(return_value=refusal)):
             res = await client.post(
                 "/api/settings/config/reset", json={"key": "max_parallel_agents"}, headers=_csrf_request_headers(client)
             )
@@ -377,7 +377,7 @@ class TestModelsView:
         assert saved.status_code == 200, saved.text
         assert saved.json()["keys"] == ["roles.reviewer_model"]
 
-        from sova.dashboard.services.model_profile_service import profile_path
+        from sova.settings.model_profile import profile_path
 
         assert saved.json()["path"] == "~/.config/sova/model-profile.json"
         profile_path().write_text("{broken", encoding="utf-8")
@@ -399,7 +399,8 @@ class TestModelsView:
 
         with (
             patch("sova.dashboard.services.settings_service.load_config", side_effect=OSError("config unreadable")),
-            patch("sova.dashboard.services.settings_service.log") as log,
+            patch("sova.settings.store.load_config", side_effect=OSError("config unreadable")),
+            patch("sova.settings.store.log") as log,
         ):
             res = await client.post("/api/settings/models/pin", json={}, headers=_csrf_request_headers(client))
 
@@ -436,7 +437,7 @@ class TestModelsView:
         async def record(_project_dir: Path, key: str, _result: dict) -> None:
             reloaded.append(key)
 
-        monkeypatch.setattr("sova.dashboard.routers.settings.settings_service.pin_short_names", partial)
+        monkeypatch.setattr("sova.settings.store.pin_short_names", partial)
         # The pin route reloads through ``settings_service.reload_pinned()``, which looks the name up in its own module.
         monkeypatch.setattr("sova.dashboard.services.settings_service.apply_config_update", record)
 

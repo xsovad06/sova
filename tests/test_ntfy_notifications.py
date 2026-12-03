@@ -449,8 +449,8 @@ class TestNtfyConfig:
 
     async def test_token_write_goes_to_ntfy_scoped_keyring_entry(self, tmp_path: Path) -> None:
         from sova.config.db_loader import get_setting
-        from sova.dashboard.services.settings_service import update_config
         from sova.db.session import get_session
+        from sova.settings.store import update_config
 
         with (
             patch.object(keyring_store, "is_keyring_available", return_value=True),
@@ -475,8 +475,8 @@ class TestNtfyEventsSettingsWrite:
 
         from sova.config.db_loader import get_setting
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import update_config
         from sova.db.session import get_session
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="notification.ntfy_events", value=value)
 
@@ -489,7 +489,7 @@ class TestNtfyEventsSettingsWrite:
 
     async def test_emptying_the_list_disables_ntfy_events(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         await update_config(tmp_path, key="notification.ntfy_events", value="failed")
         result = await update_config(tmp_path, key="notification.ntfy_events", value="")

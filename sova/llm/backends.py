@@ -251,9 +251,9 @@ def backend_can_serve(backend: Backend, model_id: str) -> bool:
 def _parse_candidate_list(raw: str) -> list[str]:
     """Parse a ``tier_candidates`` value from a JSON array or a comma-separated string.
 
-    Mirrors ``sova/dashboard/services/settings_service.py:_cast_list()``'s
-    tolerance (duplicated rather than imported: this module is a leaf with no
-    ``sova.dashboard`` dependency).
+    Mirrors ``sova/settings/store.py:_cast_list()``'s tolerance (duplicated
+    rather than imported: this module is a leaf, and ``sova.settings`` sits
+    above ``sova.llm``).
     """
     stripped = raw.strip()
     if not stripped:

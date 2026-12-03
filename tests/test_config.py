@@ -1970,7 +1970,7 @@ class TestConfigGet:
 
     def test_get_masks_a_secret_even_without_the_value_type_shortcut(self, tmp_path: Path) -> None:
         """Defense in depth: the read path masks secrets independently of the early return."""
-        from sova.dashboard.services.settings_service import flatten_dict, get_config
+        from sova.settings.store import flatten_dict, get_config
 
         flat: dict = {}
         flatten_dict("", load_config(tmp_path).model_dump(), flat)

@@ -300,7 +300,7 @@ async def get_model_capabilities() -> dict[str, list[str] | str]:
     ``"unavailable"`` while the other still reports its real catalog. Both
     layers' own enumeration already fails open, but neither guarantees it
     for every third-party subclass, and ``list_available_models()`` has no
-    internal timeout: ``models_service.get_available_models()`` wraps the
+    internal timeout: ``sova.settings.model_catalog.get_available_models()`` wraps the
     layer-2 call for the same two reasons.
 
     The two layers are probed concurrently, so the worst case is one
@@ -316,8 +316,8 @@ async def get_model_capabilities() -> dict[str, list[str] | str]:
 
 
 # Mirrors _ENUMERATION_TIMEOUT_SECONDS in
-# sova/dashboard/services/models_service.py (duplicated rather than imported:
-# sova.llm must not depend on sova.dashboard). Both layers' probes are the
+# sova/settings/model_catalog.py (duplicated rather than imported:
+# sova.llm sits below sova.settings in the layers contract). Both layers' probes are the
 # same subprocess/HTTP candidate passes that constant was sized for.
 CAPABILITY_PROBE_TIMEOUT = 45.0
 
@@ -412,7 +412,7 @@ def create_provider(cfg: LLMConfig, project_dir: Path | None = None) -> LLMProvi
             request-scoped project (multi-project mode) or the current
             working directory (single-project/CLI mode), matching the
             convention used elsewhere for project-scoped file paths (e.g.
-            ``sova/dashboard/services/settings_service.py:get_config_file_path``).
+            ``sova/settings/store.py:get_config_file_path``).
 
     Returns:
         An LLMProvider instance.

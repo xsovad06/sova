@@ -9,7 +9,7 @@ from unittest.mock import call, patch
 
 import pytest
 
-from sova.dashboard.services.settings_service import _cast_value, _is_masked_secret, _validate_value_type
+from sova.settings.store import _cast_value, _is_masked_secret, _validate_value_type
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 
@@ -123,7 +123,7 @@ class TestUpdateConfigIntegration:
         toml_file.write_text("[agent]\nmax_budget = 10\n")
         original = toml_file.read_text()
 
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="agent.max_budget", value="abc")
         assert "error" in result
@@ -135,7 +135,7 @@ class TestUpdateConfigIntegration:
         toml_file.write_text("[review]\nenabled = true\n")
         original = toml_file.read_text()
 
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="review.enabled", value="yes")
         assert "error" in result
@@ -146,7 +146,7 @@ class TestUpdateConfigIntegration:
         toml_file = tmp_path / "sova.toml"
         toml_file.write_text("[agent]\nmax_budget = 10\n")
 
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="agent.max_budget", value="25")
         assert result.get("status") == "ok"
@@ -163,31 +163,31 @@ class TestUpdateConfigIntegration:
         toml_file = tmp_path / "sova.toml"
         toml_file.write_text("[agent]\nmax_budget = 10\n")
 
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
-        with patch("sova.dashboard.services.settings_service._save_setting_to_db", return_value=False):
+        with patch("sova.settings.store._save_setting_to_db", return_value=False):
             result = await update_config(tmp_path, key="agent.max_budget", value="25")
         assert result.get("status") == "ok"
         assert "25" in toml_file.read_text()
 
     async def test_toml_missing_falls_back_to_db_only(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="agent.max_budget", value="25")
         assert result.get("status") == "ok"
 
     async def test_both_persistence_fail_returns_error(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
-        with patch("sova.dashboard.services.settings_service._save_setting_to_db", return_value=False):
+        with patch("sova.settings.store._save_setting_to_db", return_value=False):
             result = await update_config(tmp_path, key="agent.max_budget", value="25")
         assert "error" in result
         assert "Failed to persist" in result["error"]
 
     async def test_db_exception_returns_false(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import _save_setting_to_db
+        from sova.settings.store import _save_setting_to_db
 
-        with patch("sova.dashboard.services.settings_service.get_session", side_effect=RuntimeError("db down")):
+        with patch("sova.settings.store.get_session", side_effect=RuntimeError("db down")):
             result = await _save_setting_to_db(tmp_path, "agent.max_budget", 25)
         assert result is False
 
@@ -196,7 +196,7 @@ class TestUpdateConfigIntegration:
         toml_file.write_text("[agent]\nmax_budget = 10\n")
         original = toml_file.read_text()
 
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="nonexistent.key", value="anything")
         assert "error" in result
@@ -216,7 +216,7 @@ class TestListSettingRoundTrip:
 
     async def test_json_array_round_trips_to_config(self, tmp_path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="awareness.providers", value='["gmail", "gcal"]')
         assert result.get("status") == "ok"
@@ -225,7 +225,7 @@ class TestListSettingRoundTrip:
 
     async def test_comma_separated_round_trips_to_config(self, tmp_path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="awareness.providers", value="gmail, pr_status")
         assert result.get("status") == "ok"
@@ -234,7 +234,7 @@ class TestListSettingRoundTrip:
 
     async def test_emptying_a_list_persists_as_empty_list(self, tmp_path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         await update_config(tmp_path, key="awareness.providers", value="gmail")
         result = await update_config(tmp_path, key="awareness.providers", value="")
@@ -245,8 +245,8 @@ class TestListSettingRoundTrip:
     async def test_list_is_stored_as_json_not_a_bare_string(self, tmp_path) -> None:
         """A bare string in a list column makes every load_config() for the project raise."""
         from sova.config.db_loader import get_setting
-        from sova.dashboard.services.settings_service import update_config
         from sova.db.session import get_session
+        from sova.settings.store import update_config
 
         await update_config(tmp_path, key="awareness.providers", value="gmail, gcal")
 
@@ -260,7 +260,7 @@ class TestObjectSettingRoundTrip:
 
     async def test_json_object_replaces_every_stored_entry(self, tmp_path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         await _store_rows(tmp_path, {"task_source.jira_priority_mapping.Old": "low"})
         key = "task_source.jira_priority_mapping"
@@ -272,20 +272,20 @@ class TestObjectSettingRoundTrip:
         assert load_config(tmp_path).task_source.jira_priority_mapping == {"P1 - Urgent": "critical"}
 
     async def test_a_failed_toml_mirror_that_still_sets_the_key_warns(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         (tmp_path / "sova.toml").write_text('[task_source.jira_priority_mapping]\nOld = "low"\n', encoding="utf-8")
         key = "task_source.jira_priority_mapping"
-        with patch("sova.dashboard.services.settings_service._save_setting_to_toml", return_value=False):
+        with patch("sova.settings.store._save_setting_to_toml", return_value=False):
             result = await update_config(tmp_path, key=key, value='{"P1 - Urgent": "critical"}')
 
         assert result.get("status") == "ok"
         assert "sova.toml" in result["warning"]
 
     async def test_a_failed_toml_mirror_without_the_key_saves_plainly(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
-        with patch("sova.dashboard.services.settings_service._save_setting_to_toml", return_value=False):
+        with patch("sova.settings.store._save_setting_to_toml", return_value=False):
             result = await update_config(
                 tmp_path, key="task_source.jira_priority_mapping", value='{"P1 - Urgent": "critical"}'
             )
@@ -305,7 +305,7 @@ class TestObjectSettingRoundTrip:
         ids=["no-file", "sets-key", "other-key", "not-a-table", "unparseable"],
     )
     def test_toml_sets_key(self, tmp_path, content: str | None, expected: bool) -> None:
-        from sova.dashboard.services.settings_service import _toml_sets_key
+        from sova.settings.store import _toml_sets_key
 
         if content is not None:
             (tmp_path / "sova.toml").write_text(content, encoding="utf-8")
@@ -313,9 +313,9 @@ class TestObjectSettingRoundTrip:
         assert _toml_sets_key(tmp_path, "task_source.jira_priority_mapping") is expected
 
     async def test_replace_object_setting_reports_a_database_failure(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import _replace_object_setting_in_db
+        from sova.settings.store import _replace_object_setting_in_db
 
-        with patch("sova.dashboard.services.settings_service.get_session", side_effect=OSError("disk")):
+        with patch("sova.settings.store.get_session", side_effect=OSError("disk")):
             ok = await _replace_object_setting_in_db(tmp_path, "task_source.jira_priority_mapping", {})
 
         assert ok is False
@@ -325,7 +325,7 @@ class TestObjectSettingRoundTrip:
         [('["critical"]', "JSON object"), ("not json", "JSON object"), ('{"P1": "asap"}', "Invalid SOVA priority")],
     )
     async def test_rejected_value_is_not_stored(self, tmp_path, value: str, message: str) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="task_source.jira_priority_mapping", value=value)
 
@@ -334,7 +334,7 @@ class TestObjectSettingRoundTrip:
 
     async def test_an_object_without_the_json_editor_keeps_its_stored_entries(self, tmp_path) -> None:
         """Replace semantics are for opted-in mappings only: any other object keeps its per-entry rows."""
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         await _store_rows(tmp_path, {"task_source.jira_status_mapping.Old": "done"})
         result = await update_config(tmp_path, key="task_source.jira_status_mapping", value='{"New": "triaged"}')
@@ -343,7 +343,7 @@ class TestObjectSettingRoundTrip:
         assert "task_source.jira_status_mapping.Old" in await _stored_keys(tmp_path)
 
     def test_grouped_settings_flag_only_opted_in_objects_editable(self) -> None:
-        from sova.dashboard.services.settings_service import get_grouped_config
+        from sova.settings.store import get_grouped_config
 
         flat: dict = {"task_source.jira_priority_mapping": {}, "task_source.jira_status_mapping": {}}
         flags = {s["key"]: s.get("json_editable") for g in get_grouped_config(flat) for s in g["settings"]}
@@ -356,7 +356,7 @@ class TestIntListSetting:
     @pytest.mark.parametrize("value", ["12, 7", "[12, 7]", '["12", "7"]'])
     async def test_issue_numbers_round_trip_as_ints(self, tmp_path, value: str) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="dashboard.hidden_issues", value=value)
 
@@ -390,7 +390,7 @@ class TestCrossFieldValidation:
         toml_file.write_text('[llm]\nprovider = "claude-code"\n')
         original = toml_file.read_text()
 
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="llm.provider", value="ollama")
         assert "error" in result
@@ -406,23 +406,23 @@ class TestCrossFieldValidation:
         toml_file = tmp_path / "sova.toml"
         toml_file.write_text('[llm]\nprovider = "claude-code"\nmodel = "ollama/llama3.1"\n')
 
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="llm.provider", value="ollama")
         assert result.get("status") == "ok"
 
     async def test_unrelated_section_error_does_not_block_save(self, tmp_path) -> None:
         """Only errors touching the edited section may block the save."""
-        from sova.dashboard.services.settings_service import _validate_config_consistency
+        from sova.settings.store import _validate_config_consistency
 
         with patch(
-            "sova.dashboard.services.settings_service.load_config",
+            "sova.settings.store.load_config",
             side_effect=RuntimeError("Invalid configuration"),
         ):
             assert _validate_config_consistency(tmp_path, "agent.max_budget", 25) is None
 
     async def test_unknown_nested_key_is_ignored(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import _validate_config_consistency
+        from sova.settings.store import _validate_config_consistency
 
         assert _validate_config_consistency(tmp_path, "llm.not_a_field", "x") is None
         assert _validate_config_consistency(tmp_path, "not_a_section.field", "x") is None
@@ -442,7 +442,7 @@ class TestCrossFieldValidation:
         toml_file = tmp_path / "sova.toml"
         toml_file.write_text('[llm]\nprovider = "claude-code"\nmodel = "ollama/llama3.1"\n')
 
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         results = await asyncio.gather(
             update_config(tmp_path, key="llm.provider", value="ollama"),
@@ -462,8 +462,8 @@ class TestUpdateConfigMany:
 
     async def test_writes_all_keys_in_one_call(self, tmp_path) -> None:
         from sova.config.db_loader import get_setting
-        from sova.dashboard.services.settings_service import update_config_many
         from sova.db.session import get_session
+        from sova.settings.store import update_config_many
 
         toml_file = tmp_path / "sova.toml"
         toml_file.write_text('[llm]\nprovider = "claude-code"\n')
@@ -482,7 +482,7 @@ class TestUpdateConfigMany:
         must succeed even though neither key alone would pass in isolation
         against the starting state (the write-order dependency this function
         replaces in activate_llm_candidate)."""
-        from sova.dashboard.services.settings_service import update_config_many
+        from sova.settings.store import update_config_many
 
         toml_file = tmp_path / "sova.toml"
         toml_file.write_text('[llm]\nprovider = "claude-code"\n')
@@ -492,7 +492,7 @@ class TestUpdateConfigMany:
 
     async def test_rejects_combination_that_is_never_loadable(self, tmp_path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import update_config_many
+        from sova.settings.store import update_config_many
 
         toml_file = tmp_path / "sova.toml"
         toml_file.write_text('[llm]\nprovider = "claude-code"\n')
@@ -507,8 +507,8 @@ class TestUpdateConfigMany:
         """A mid-transaction DB failure must leave the previously active provider
         fully intact, not a partial mix of old provider + new model (edge case)."""
         from sova.config.db_loader import get_setting
-        from sova.dashboard.services.settings_service import update_config_many
         from sova.db.session import get_session
+        from sova.settings.store import update_config_many
 
         toml_file = tmp_path / "sova.toml"
         toml_file.write_text('[llm]\nprovider = "claude-code"\nmodel = "claude-opus-5"\n')
@@ -531,20 +531,20 @@ class TestUpdateConfigMany:
             assert await get_setting(session, "llm.model") is None
 
     async def test_unknown_key_is_rejected(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import update_config_many
+        from sova.settings.store import update_config_many
 
         result = await update_config_many(tmp_path, {"not.a.real.key": "x"})
         assert "error" in result
 
     async def test_secret_key_is_rejected(self, tmp_path) -> None:
         """Secrets route through _save_secret's keyring-aware path, not a bulk DB write."""
-        from sova.dashboard.services.settings_service import update_config_many
+        from sova.settings.store import update_config_many
 
         result = await update_config_many(tmp_path, {"llm.api_key": "sk-ant-real"})
         assert "error" in result
 
     async def test_invalid_value_type_is_rejected(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import update_config_many
+        from sova.settings.store import update_config_many
 
         result = await update_config_many(tmp_path, {"agent.max_budget": "not-a-number"})
         assert "error" in result
@@ -553,8 +553,8 @@ class TestUpdateConfigMany:
 class TestSecretMaskRoundTrip:
     async def test_masked_secret_is_noop(self, tmp_path) -> None:
         from sova.config.db_loader import get_setting
-        from sova.dashboard.services.settings_service import update_config
         from sova.db.session import get_session
+        from sova.settings.store import update_config
 
         # Store a real key first.
         result = await update_config(tmp_path, key="llm.api_key", value="sk-ant-real-key")
@@ -571,8 +571,8 @@ class TestSecretMaskRoundTrip:
 
     async def test_real_secret_overwrites(self, tmp_path) -> None:
         from sova.config.db_loader import get_setting
-        from sova.dashboard.services.settings_service import update_config
         from sova.db.session import get_session
+        from sova.settings.store import update_config
 
         await update_config(tmp_path, key="llm.api_key", value="sk-ant-old")
         result = await update_config(tmp_path, key="llm.api_key", value="sk-ant-new")
@@ -584,7 +584,7 @@ class TestSecretMaskRoundTrip:
         assert db_value == "sk-ant-new"
 
     async def test_secret_never_written_to_toml(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         toml_file = tmp_path / "sova.toml"
         toml_file.write_text('[llm]\nprovider = "claude-code"\n')
@@ -601,9 +601,9 @@ class TestSecretKeyringRouting:
 
     async def test_write_uses_keyring_when_available(self, tmp_path) -> None:
         from sova.config.db_loader import get_setting
-        from sova.dashboard.services.settings_service import update_config
         from sova.db.session import get_session
         from sova.llm import keyring_store
+        from sova.settings.store import update_config
 
         with (
             patch.object(keyring_store, "is_keyring_available", return_value=True),
@@ -625,9 +625,9 @@ class TestSecretKeyringRouting:
 
     async def test_write_falls_back_to_plaintext_when_keyring_unavailable(self, tmp_path) -> None:
         from sova.config.db_loader import get_setting
-        from sova.dashboard.services.settings_service import update_config
         from sova.db.session import get_session
         from sova.llm import keyring_store
+        from sova.settings.store import update_config
 
         with patch.object(keyring_store, "is_keyring_available", return_value=False):
             result = await update_config(tmp_path, key="llm.api_key", value="sk-ant-real")
@@ -641,9 +641,9 @@ class TestSecretKeyringRouting:
 
     async def test_write_falls_back_to_plaintext_when_keyring_set_fails(self, tmp_path) -> None:
         from sova.config.db_loader import get_setting
-        from sova.dashboard.services.settings_service import update_config
         from sova.db.session import get_session
         from sova.llm import keyring_store
+        from sova.settings.store import update_config
 
         with (
             patch.object(keyring_store, "is_keyring_available", return_value=True),
@@ -661,8 +661,8 @@ class TestSecretKeyringRouting:
         must scope to the provider the key is *for*, not whichever provider
         happens to be active (default is claude-code here), or every reader
         (which scopes by the real target provider) would never find it."""
-        from sova.dashboard.services.settings_service import update_config
         from sova.llm import keyring_store
+        from sova.settings.store import update_config
 
         with (
             patch.object(keyring_store, "is_keyring_available", return_value=True),
@@ -678,24 +678,24 @@ class TestSecretKeyringRouting:
         """A config-load failure during provider resolution must be a hard
         write failure, not a silent write into an unreadable "unknown"
         scope while reporting success (issue #1148)."""
-        from sova.dashboard.services import settings_service
         from sova.llm import keyring_store
+        from sova.settings import store
 
         with (
-            patch.object(settings_service, "_active_llm_provider", return_value=None),
+            patch.object(store, "_active_llm_provider", return_value=None),
             patch.object(keyring_store, "is_keyring_available", return_value=True),
             patch.object(keyring_store, "set_secret") as mock_set,
         ):
-            result = await settings_service.update_config(tmp_path, key="llm.api_key", value="sk-ant-real")
+            result = await store.update_config(tmp_path, key="llm.api_key", value="sk-ant-real")
 
         assert "error" in result
         mock_set.assert_not_called()
 
     async def test_empty_value_clears_keyring_and_db(self, tmp_path) -> None:
         from sova.config.db_loader import get_setting
-        from sova.dashboard.services.settings_service import update_config
         from sova.db.session import get_session
         from sova.llm import keyring_store
+        from sova.settings.store import update_config
 
         with (
             patch.object(keyring_store, "is_keyring_available", return_value=True),
@@ -722,9 +722,9 @@ class TestSecretKeyringRouting:
         deliberate fallback to ANTHROPIC_API_KEY.
         """
         from sova.config.db_loader import get_setting
-        from sova.dashboard.services.settings_service import update_config
         from sova.db.session import get_session
         from sova.llm import keyring_store
+        from sova.settings.store import update_config
 
         with (
             patch.object(keyring_store, "is_keyring_available", return_value=True),
@@ -743,9 +743,9 @@ class TestSecretKeyringRouting:
     async def test_non_keyring_backed_secret_stays_plaintext_even_when_keyring_available(self, tmp_path) -> None:
         """A secret setting outside RESOLVED_SECRET_KEYS is never moved to the keyring."""
         from sova.config.db_loader import get_setting
-        from sova.dashboard.services.settings_service import update_config
         from sova.db.session import get_session
         from sova.llm import keyring_store
+        from sova.settings.store import update_config
 
         with (
             patch.object(keyring_store, "is_keyring_available", return_value=True),
@@ -764,8 +764,8 @@ class TestSecretKeyringRouting:
         """Switching llm.provider changes which scoped keyring entry a later
         secret save targets, so two providers configured within the same
         project over time never collide (issue #1148 edge case)."""
-        from sova.dashboard.services.settings_service import update_config
         from sova.llm import keyring_store
+        from sova.settings.store import update_config
 
         toml_file = tmp_path / "sova.toml"
         toml_file.write_text('[llm]\nprovider = "openai"\nmodel = "gpt-5"\n')
@@ -781,8 +781,8 @@ class TestSecretKeyringRouting:
 
     async def test_write_scoped_to_project_directory(self, tmp_path_factory) -> None:
         """Two projects on the same machine must write to distinct scoped names."""
-        from sova.dashboard.services.settings_service import update_config
         from sova.llm import keyring_store
+        from sova.settings.store import update_config
 
         project_a = tmp_path_factory.mktemp("project-a")
         project_b = tmp_path_factory.mktemp("project-b")
@@ -803,7 +803,7 @@ class TestGetConfigMasking:
     """get_config() must never return a real secret value."""
 
     async def test_secret_is_masked(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import _SECRET_MASK_PLACEHOLDER, get_config, update_config
+        from sova.settings.store import _SECRET_MASK_PLACEHOLDER, get_config, update_config
 
         await update_config(tmp_path, key="llm.api_key", value="sk-ant-super-secret")
         flat = get_config(tmp_path)
@@ -811,14 +811,14 @@ class TestGetConfigMasking:
         assert "sk-ant-super-secret" not in str(flat)
 
     async def test_unset_secret_is_not_masked(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import get_config
+        from sova.settings.store import get_config
 
         flat = get_config(tmp_path)
         assert not flat.get("llm.api_key")
 
     async def test_sentinel_secret_is_masked_not_leaked(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import _SECRET_MASK_PLACEHOLDER, get_config, update_config
         from sova.llm import keyring_store
+        from sova.settings.store import _SECRET_MASK_PLACEHOLDER, get_config, update_config
 
         with (
             patch.object(keyring_store, "is_keyring_available", return_value=True),
@@ -831,7 +831,7 @@ class TestGetConfigMasking:
         assert keyring_store.SENTINEL not in str(flat)
 
     async def test_raw_config_exposes_real_value(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import _get_raw_config, update_config
+        from sova.settings.store import _get_raw_config, update_config
 
         await update_config(tmp_path, key="llm.api_key", value="sk-ant-real")
         raw = _get_raw_config(tmp_path)
@@ -840,14 +840,14 @@ class TestGetConfigMasking:
 
 class TestGetSecretLocations:
     async def test_unset_is_unset(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import get_secret_locations
+        from sova.settings.store import get_secret_locations
 
         locations = get_secret_locations(tmp_path)
         assert locations["llm.api_key"] == "unset"
 
     async def test_plaintext_db_value_is_database(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import get_secret_locations, update_config
         from sova.llm import keyring_store
+        from sova.settings.store import get_secret_locations, update_config
 
         with patch.object(keyring_store, "is_keyring_available", return_value=False):
             await update_config(tmp_path, key="llm.api_key", value="sk-ant-real")
@@ -856,8 +856,8 @@ class TestGetSecretLocations:
         assert locations["llm.api_key"] == "database"
 
     async def test_keyring_stored_value_is_keyring(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import get_secret_locations, update_config
         from sova.llm import keyring_store
+        from sova.settings.store import get_secret_locations, update_config
 
         with (
             patch.object(keyring_store, "is_keyring_available", return_value=True),
@@ -869,18 +869,18 @@ class TestGetSecretLocations:
         assert locations["llm.api_key"] == "keyring"
 
     async def test_config_load_failure_returns_empty(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import get_secret_locations
+        from sova.settings.store import get_secret_locations
 
-        with patch("sova.dashboard.services.settings_service.load_config", side_effect=RuntimeError("boom")):
+        with patch("sova.settings.store.load_config", side_effect=RuntimeError("boom")):
             assert get_secret_locations(tmp_path) == {}
 
 
 class TestMigrateSecretToKeyring:
     async def test_migrates_plaintext_value(self, tmp_path) -> None:
         from sova.config.db_loader import get_setting
-        from sova.dashboard.services.settings_service import migrate_secret_to_keyring, update_config
         from sova.db.session import get_session
         from sova.llm import keyring_store
+        from sova.settings.store import migrate_secret_to_keyring, update_config
 
         with patch.object(keyring_store, "is_keyring_available", return_value=False):
             await update_config(tmp_path, key="llm.api_key", value="sk-ant-real")
@@ -901,9 +901,9 @@ class TestMigrateSecretToKeyring:
     async def test_readback_failure_leaves_db_untouched(self, tmp_path) -> None:
         """A failed round-trip must never lose the plaintext value."""
         from sova.config.db_loader import get_setting
-        from sova.dashboard.services.settings_service import migrate_secret_to_keyring, update_config
         from sova.db.session import get_session
         from sova.llm import keyring_store
+        from sova.settings.store import migrate_secret_to_keyring, update_config
 
         with patch.object(keyring_store, "is_keyring_available", return_value=False):
             await update_config(tmp_path, key="llm.api_key", value="sk-ant-real")
@@ -920,38 +920,38 @@ class TestMigrateSecretToKeyring:
         assert db_value == "sk-ant-real"
 
     async def test_rejects_non_secret_key(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import migrate_secret_to_keyring
+        from sova.settings.store import migrate_secret_to_keyring
 
         result = await migrate_secret_to_keyring(tmp_path, "agent.max_budget")
         assert "error" in result
 
     async def test_rejects_key_outside_resolved_secret_keys(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import migrate_secret_to_keyring
         from sova.llm import keyring_store
+        from sova.settings.store import migrate_secret_to_keyring
 
         with patch.object(keyring_store, "is_keyring_available", return_value=True):
             result = await migrate_secret_to_keyring(tmp_path, "mcp.token_secret")
         assert "error" in result
 
     async def test_rejects_when_keyring_unavailable(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import migrate_secret_to_keyring
         from sova.llm import keyring_store
+        from sova.settings.store import migrate_secret_to_keyring
 
         with patch.object(keyring_store, "is_keyring_available", return_value=False):
             result = await migrate_secret_to_keyring(tmp_path, "llm.api_key")
         assert "error" in result
 
     async def test_rejects_when_nothing_stored(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import migrate_secret_to_keyring
         from sova.llm import keyring_store
+        from sova.settings.store import migrate_secret_to_keyring
 
         with patch.object(keyring_store, "is_keyring_available", return_value=True):
             result = await migrate_secret_to_keyring(tmp_path, "llm.api_key")
         assert "error" in result
 
     async def test_rejects_when_already_in_keyring(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import migrate_secret_to_keyring, update_config
         from sova.llm import keyring_store
+        from sova.settings.store import migrate_secret_to_keyring, update_config
 
         with (
             patch.object(keyring_store, "is_keyring_available", return_value=True),
@@ -966,7 +966,7 @@ class TestSaveSettingToToml:
     """Tests for _save_setting_to_toml error paths."""
 
     def test_toml_file_missing(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import _save_setting_to_toml
+        from sova.settings.store import _save_setting_to_toml
 
         result = _save_setting_to_toml(tmp_path, "agent.max_budget", 25)
         assert result is False
@@ -975,7 +975,7 @@ class TestSaveSettingToToml:
         toml_file = tmp_path / "sova.toml"
         toml_file.write_text("[agent]\nmax_budget = 10\n")
 
-        from sova.dashboard.services.settings_service import _save_setting_to_toml
+        from sova.settings.store import _save_setting_to_toml
 
         with patch.dict("sys.modules", {"tomlkit": None}):
             result = _save_setting_to_toml(tmp_path, "agent.max_budget", 25)
@@ -985,10 +985,10 @@ class TestSaveSettingToToml:
         toml_file = tmp_path / "sova.toml"
         toml_file.write_text("[agent]\nmax_budget = 10\n")
 
-        from sova.dashboard.services.settings_service import _save_setting_to_toml
+        from sova.settings.store import _save_setting_to_toml
 
         with (
-            patch("sova.dashboard.services.settings_service.get_config_file_path", return_value=tmp_path / "sova.toml"),
+            patch("sova.settings.store.get_config_file_path", return_value=tmp_path / "sova.toml"),
             patch("tomlkit.parse", side_effect=RuntimeError("corrupt")),
         ):
             result = _save_setting_to_toml(tmp_path, "agent.max_budget", 25)
@@ -1055,7 +1055,7 @@ class TestSettingsRouterErrors:
         def raise_missing(*_a, **_kw):
             raise FileNotFoundError("sova.toml")
 
-        monkeypatch.setattr("sova.dashboard.services.settings_service.load_config", raise_missing)
+        monkeypatch.setattr("sova.settings.store.load_config", raise_missing)
         flat = await client.get("/api/settings/config")
         grouped = await client.get("/api/settings/config/grouped")
 
@@ -1072,7 +1072,7 @@ class TestSettingsRouterErrors:
         def raise_generic(*_a, **_kw):
             raise RuntimeError("disk full")
 
-        monkeypatch.setattr(f"sova.dashboard.services.settings_service.{target}", raise_generic)
+        monkeypatch.setattr(f"sova.settings.store.{target}", raise_generic)
         resp = await client.get(path)
 
         assert resp.status_code == 500
@@ -1083,7 +1083,7 @@ class TestSettingsRouterErrors:
         async def raise_generic(*_a, **_kw):
             raise RuntimeError("disk full")
 
-        monkeypatch.setattr("sova.dashboard.services.settings_service.update_config", raise_generic)
+        monkeypatch.setattr("sova.settings.store.update_config", raise_generic)
         resp = await client.post(
             "/api/settings/config", json={"key": "a.b", "value": "1"}, headers=_csrf_request_headers(client)
         )
@@ -1095,7 +1095,7 @@ class TestSettingsRouterErrors:
             return {"error": "'x' expects a number, got 'abc'"}
 
         monkeypatch.setattr(
-            "sova.dashboard.services.settings_service.update_config",
+            "sova.settings.store.update_config",
             reject_validation,
         )
         resp = await client.post(
@@ -1107,8 +1107,8 @@ class TestSettingsRouterErrors:
     async def test_get_config_grouped_reports_keyring_available(self, client, monkeypatch) -> None:
         from sova.llm import keyring_store
 
-        monkeypatch.setattr("sova.dashboard.services.settings_service.get_config", lambda *_a, **_kw: {})
-        monkeypatch.setattr("sova.dashboard.services.settings_service.get_secret_locations", lambda *_a, **_kw: {})
+        monkeypatch.setattr("sova.settings.store.get_config", lambda *_a, **_kw: {})
+        monkeypatch.setattr("sova.settings.store.get_secret_locations", lambda *_a, **_kw: {})
         monkeypatch.setattr(keyring_store, "is_keyring_available", lambda: True)
 
         resp = await client.get("/api/settings/config/grouped")
@@ -1119,7 +1119,7 @@ class TestSettingsRouterErrors:
         async def fake_migrate(*_a, **_kw):
             return {"status": "ok", "key": "llm.api_key"}
 
-        monkeypatch.setattr("sova.dashboard.services.settings_service.migrate_secret_to_keyring", fake_migrate)
+        monkeypatch.setattr("sova.settings.store.migrate_secret_to_keyring", fake_migrate)
         resp = await client.post(
             "/api/settings/config/migrate-secret",
             json={"key": "llm.api_key"},
@@ -1132,7 +1132,7 @@ class TestSettingsRouterErrors:
         async def fake_migrate(*_a, **_kw):
             return {"error": "OS keyring is not available on this machine"}
 
-        monkeypatch.setattr("sova.dashboard.services.settings_service.migrate_secret_to_keyring", fake_migrate)
+        monkeypatch.setattr("sova.settings.store.migrate_secret_to_keyring", fake_migrate)
         resp = await client.post(
             "/api/settings/config/migrate-secret",
             json={"key": "llm.api_key"},
@@ -1145,7 +1145,7 @@ class TestSettingsRouterErrors:
         async def raise_generic(*_a, **_kw):
             raise RuntimeError("disk full")
 
-        monkeypatch.setattr("sova.dashboard.services.settings_service.migrate_secret_to_keyring", raise_generic)
+        monkeypatch.setattr("sova.settings.store.migrate_secret_to_keyring", raise_generic)
         resp = await client.post(
             "/api/settings/config/migrate-secret",
             json={"key": "llm.api_key"},
@@ -1157,9 +1157,9 @@ class TestSettingsRouterErrors:
 
 class TestGetConfigAndPersona:
     def test_get_config_returns_error_dict_on_load_failure(self, tmp_path) -> None:
-        from sova.dashboard.services.settings_service import get_config
+        from sova.settings.store import get_config
 
-        with patch("sova.dashboard.services.settings_service.load_config", side_effect=RuntimeError("bad toml")):
+        with patch("sova.settings.store.load_config", side_effect=RuntimeError("bad toml")):
             result = get_config(tmp_path)
 
         assert result == {"_error": "No configuration found"}
@@ -1602,10 +1602,10 @@ class TestJiraKeychainCredential:
 
         from sova.adapters import create_adapter
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import get_secret_locations, update_config
         from sova.db.models import ProjectSetting
         from sova.db.session import get_session
         from sova.llm.keyring_store import SENTINEL, scoped_secret_name
+        from sova.settings.store import get_secret_locations, update_config
 
         project_dir = tmp_path / "jira-project"
         await _store_rows(
@@ -1679,7 +1679,7 @@ class TestJiraKeychainCredential:
                 side_effect=lambda name: "token" if name == scoped_name else None,
             ):
                 assert load_config(worktree).task_source.jira_api_token == "token"
-                from sova.dashboard.services.settings_service import _get_raw_config
+                from sova.settings.store import _get_raw_config
 
                 assert _get_raw_config(worktree)["task_source.jira_api_token"] == SENTINEL
         finally:
@@ -1716,8 +1716,8 @@ class TestJiraKeychainCredential:
         get_secret.assert_not_called()
 
     async def test_raw_config_reports_marker_not_resolved_token(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import _get_raw_config
         from sova.llm.keyring_store import SENTINEL
+        from sova.settings.store import _get_raw_config
 
         project_dir = tmp_path / "jira-project"
         await _store_rows(project_dir, {"task_source.type": "jira", "task_source.jira_api_token": SENTINEL})
@@ -1748,14 +1748,14 @@ class TestGroupedSettingFlags:
     @pytest.fixture(autouse=True)
     def _fresh_defaults(self) -> Iterator[None]:
         """The defaults are cached process-wide: a test must neither read another's nor leave its own behind."""
-        from sova.dashboard.services import settings_service
+        from sova.settings import store
 
-        settings_service._default_values.cache_clear()
+        store._default_values.cache_clear()
         yield
-        settings_service._default_values.cache_clear()
+        store._default_values.cache_clear()
 
     async def test_stored_is_exactly_the_stored_rows(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import get_grouped_settings
+        from sova.settings.store import get_grouped_settings
 
         await _store_rows(tmp_path, {"max_parallel_agents": 4, "supervisor.auto_triage": False})
         payload = get_grouped_settings(tmp_path)
@@ -1765,7 +1765,7 @@ class TestGroupedSettingFlags:
 
     async def test_another_projects_rows_are_not_stored_here(self, tmp_path: Path) -> None:
         """One database per project: a row written for one project never marks a setting stored in another."""
-        from sova.dashboard.services.settings_service import get_grouped_settings
+        from sova.settings.store import get_grouped_settings
 
         mine, other = tmp_path / "mine", tmp_path / "other"
         await _store_rows(mine, {"max_parallel_agents": 4})
@@ -1779,7 +1779,7 @@ class TestGroupedSettingFlags:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Changed only lists it (a row is stored) and the env pill shows which value wins."""
-        from sova.dashboard.services.settings_service import get_grouped_settings
+        from sova.settings.store import get_grouped_settings
 
         await _store_rows(tmp_path, {"agent.model": "stored-model"})
         monkeypatch.setenv("SOVA_AGENT_MODEL", "env-model")
@@ -1790,7 +1790,7 @@ class TestGroupedSettingFlags:
         assert model["value"] == "env-model"
 
     async def test_an_object_setting_is_stored_when_any_of_its_rows_is(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import get_grouped_settings
+        from sova.settings.store import get_grouped_settings
 
         await _store_rows(tmp_path, {"llm.routing.develop": "claude-sonnet-5-5", "llm.routing.triage": "x"})
         routing = _entry(get_grouped_settings(tmp_path), "llm.routing")
@@ -1803,7 +1803,7 @@ class TestGroupedSettingFlags:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from sova.config.models import ProjectConfig
-        from sova.dashboard.services.settings_service import get_grouped_settings
+        from sova.settings.store import get_grouped_settings
 
         monkeypatch.setenv("SOVA_AGENT_MODEL", "from-env")
         await _store_rows(tmp_path, {"max_parallel_agents": 4})
@@ -1827,7 +1827,7 @@ class TestGroupedSettingFlags:
     ) -> None:
         """pydantic-settings deep-merges a dict from the environment into an explicit value, so the defaults
         must be built without constructing a section; the cached result must not keep the leak either."""
-        from sova.dashboard.services.settings_service import get_grouped_settings
+        from sova.settings.store import get_grouped_settings
 
         monkeypatch.setenv(env_var, env_value)
         payload = get_grouped_settings(tmp_path)
@@ -1839,7 +1839,7 @@ class TestGroupedSettingFlags:
         """coderabbit_quota.reviews_per_hour stays None until stored (the plan and stars derive the limit), so the
         page neither calls a filled-in 1 the default nor shows a change from it."""
         from sova.config.models import ProjectConfig
-        from sova.dashboard.services.settings_service import default_values
+        from sova.settings.store import default_values
 
         assert default_values()["coderabbit_quota.reviews_per_hour"] is None
         assert ProjectConfig().coderabbit_quota.reviews_per_hour is None
@@ -1847,7 +1847,7 @@ class TestGroupedSettingFlags:
     def test_every_setting_has_a_default(self) -> None:
         """The defaults are flattened the way get_config() flattens a project's config: the same keys."""
         from sova.config.models import ProjectConfig
-        from sova.dashboard.services.settings_service import default_values, flatten_dict
+        from sova.settings.store import default_values, flatten_dict
 
         flat: dict = {}
         flatten_dict("", ProjectConfig().model_dump(), flat)
@@ -1865,7 +1865,7 @@ class TestGroupedSettingFlags:
     async def test_an_environment_override_is_named(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, env_var: str
     ) -> None:
-        from sova.dashboard.services.settings_service import get_grouped_settings
+        from sova.settings.store import get_grouped_settings
 
         monkeypatch.setenv(env_var, "1")
         assert _entry(get_grouped_settings(tmp_path), key)["env_var"] == env_var
@@ -1874,13 +1874,13 @@ class TestGroupedSettingFlags:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The loader treats an empty SOVA_<SECTION>_<FIELD> as unset, so the page must too."""
-        from sova.dashboard.services.settings_service import get_grouped_settings
+        from sova.settings.store import get_grouped_settings
 
         monkeypatch.setenv("SOVA_AGENT_MODEL", "")
         assert _entry(get_grouped_settings(tmp_path), "agent.model")["env_var"] == ""
 
     async def test_a_stored_row_no_setting_reads_is_listed_as_leftover(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import get_grouped_settings
+        from sova.settings.store import get_grouped_settings
 
         await _store_rows(tmp_path, {"old_section.removed_field": True, "max_parallel_agents": 3})
         payload = get_grouped_settings(tmp_path)
@@ -1890,7 +1890,7 @@ class TestGroupedSettingFlags:
     @pytest.mark.parametrize("row_key", ["old_section.api_token", "old_section.credential", "old_section.pat"])
     async def test_a_leftover_text_value_is_never_sent_raw(self, tmp_path: Path, row_key: str) -> None:
         """A renamed credential field has no registry entry to say it is a secret, so no leftover text is sent."""
-        from sova.dashboard.services.settings_service import get_grouped_settings
+        from sova.settings.store import get_grouped_settings
 
         await _store_rows(tmp_path, {row_key: "secret-value-123"})
         payload = get_grouped_settings(tmp_path)
@@ -1899,7 +1899,7 @@ class TestGroupedSettingFlags:
         assert [row["key"] for row in payload["leftover"]] == [row_key]
 
     async def test_a_leftover_list_or_mapping_is_masked_too(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import get_grouped_settings
+        from sova.settings.store import get_grouped_settings
 
         await _store_rows(tmp_path, {"old_a.hosts": ["h1-secret"], "old_b.table": {"k": "v-secret"}})
         payload = get_grouped_settings(tmp_path)
@@ -1912,15 +1912,15 @@ class TestGroupedSettingFlags:
     ) -> None:
         """The registry is a subset of the config: such a row is live and must not offer a removal."""
         from sova.config.settings_meta import META_BY_KEY
-        from sova.dashboard.services import settings_service
+        from sova.settings import store
 
         unregistered = "agent.max_budget"
         monkeypatch.delitem(META_BY_KEY, unregistered)
         await _store_rows(tmp_path, {unregistered: 30})
-        payload = settings_service.get_grouped_settings(tmp_path)
+        payload = store.get_grouped_settings(tmp_path)
 
         assert unregistered not in [row["key"] for row in payload["leftover"]]
-        result = await settings_service.reset_config(tmp_path, key=unregistered)
+        result = await store.reset_config(tmp_path, key=unregistered)
         assert result.get("unknown") is True
         assert unregistered in await _stored_keys(tmp_path)
 
@@ -1929,7 +1929,7 @@ class TestGroupedSettingFlags:
         from pydantic import BaseModel
 
         from sova.config.models import ProjectConfig
-        from sova.dashboard.services.settings_service import _model_class, _setting_for_row, config_reads_row
+        from sova.settings.store import _model_class, _setting_for_row, config_reads_row
 
         def leaves(model: type[BaseModel], prefix: str = "") -> list[str]:
             found: list[str] = []
@@ -1950,7 +1950,7 @@ class TestGroupedSettingFlags:
 
     def test_a_row_below_a_scalar_is_not_read(self) -> None:
         """Nothing reads max_parallel_agents.x, while the entries of a dict-valued setting are read."""
-        from sova.dashboard.services.settings_service import config_reads_row
+        from sova.settings.store import config_reads_row
 
         assert not config_reads_row("max_parallel_agents.x")
         assert not config_reads_row("supervisor.enabled.old")
@@ -1958,7 +1958,7 @@ class TestGroupedSettingFlags:
         assert config_reads_row("roles.nicknames.a")
 
     async def test_secrets_stay_masked(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import get_grouped_settings
+        from sova.settings.store import get_grouped_settings
 
         await _store_rows(tmp_path, {"task_source.jira_api_token": "real-token-value"})
         entry = _entry(get_grouped_settings(tmp_path), "task_source.jira_api_token")
@@ -1974,7 +1974,7 @@ class TestResetConfig:
     async def test_deletes_the_stored_row_and_the_default_applies(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
         from sova.config.models import ProjectConfig
-        from sova.dashboard.services.settings_service import reset_config, update_config
+        from sova.settings.store import reset_config, update_config
 
         await update_config(tmp_path, key="max_parallel_agents", value="7")
         assert "max_parallel_agents" in await _stored_keys(tmp_path)
@@ -1988,7 +1988,7 @@ class TestResetConfig:
         assert result["value"] == default
 
     async def test_an_object_setting_deletes_every_row_under_it(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         await _store_rows(tmp_path, {"llm.routing.develop": "a", "llm.routing.review": "b", "llm.model": ""})
         result = await reset_config(tmp_path, key="llm.routing")
@@ -1999,7 +1999,7 @@ class TestResetConfig:
     async def test_a_setting_set_by_the_environment_has_no_reset(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         await _store_rows(tmp_path, {"agent.model": "stored-model"})
         monkeypatch.setenv("SOVA_AGENT_MODEL", "env-model")
@@ -2012,7 +2012,7 @@ class TestResetConfig:
 
     async def test_a_keychain_entry_it_cannot_remove_is_reported_with_the_reset(self, tmp_path: Path) -> None:
         """The database value is gone either way, so the reset succeeds and says what it could not do."""
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         await _store_rows(tmp_path, {"llm.provider": "anthropic", "llm.api_key": "sk-stored-in-db"})
         with (
@@ -2029,7 +2029,7 @@ class TestResetConfig:
         """The row is deleted first: when that fails the credential must still be in place, never half-removed."""
         from sqlalchemy.exc import SQLAlchemyError
 
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         await _store_rows(tmp_path, {"llm.provider": "anthropic", "llm.api_key": "sk-stored-in-db"})
         with (
@@ -2047,7 +2047,7 @@ class TestResetConfig:
     async def test_a_database_failure_for_a_plain_setting_does_not_mention_the_keychain(self, tmp_path: Path) -> None:
         from sqlalchemy.exc import SQLAlchemyError
 
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         await _store_rows(tmp_path, {"max_parallel_agents": 3})
         with patch("sova.config.db_loader.delete_setting", side_effect=SQLAlchemyError("down")):
@@ -2058,7 +2058,7 @@ class TestResetConfig:
     async def test_a_top_level_value_in_the_project_table_is_removed_too(self, tmp_path: Path) -> None:
         """The loader maps sova.toml's [project] table onto top-level fields, so Reset must look there."""
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         (tmp_path / "sova.toml").write_text("[project]\nmax_parallel_agents = 3\n", encoding="utf-8")
         await _store_rows(tmp_path, {"max_parallel_agents": 3})
@@ -2070,11 +2070,11 @@ class TestResetConfig:
         assert load_config(tmp_path).max_parallel_agents == result["value"] != 3
 
     async def test_a_toml_key_that_could_not_be_removed_is_reported_as_such(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         await _store_rows(tmp_path, {"max_parallel_agents": 3})
         (tmp_path / "sova.toml").write_text("max_parallel_agents = 5\n", encoding="utf-8")
-        with patch("sova.dashboard.services.settings_service._remove_setting_from_toml", return_value=False):
+        with patch("sova.settings.store._remove_setting_from_toml", return_value=False):
             result = await reset_config(tmp_path, key="max_parallel_agents")
 
         assert result["value"] == 5
@@ -2084,12 +2084,12 @@ class TestResetConfig:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """sova.toml was cleaned, so a value that still differs from the default comes from somewhere else."""
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         await _store_rows(tmp_path, {"max_parallel_agents": 3})
         with (
-            patch("sova.dashboard.services.settings_service._remove_setting_from_toml", return_value=True),
-            patch("sova.dashboard.services.settings_service.get_config", return_value={"max_parallel_agents": 5}),
+            patch("sova.settings.store._remove_setting_from_toml", return_value=True),
+            patch("sova.settings.store.get_config", return_value={"max_parallel_agents": 5}),
         ):
             result = await reset_config(tmp_path, key="max_parallel_agents")
 
@@ -2097,7 +2097,7 @@ class TestResetConfig:
         assert "sova.toml" not in result["warning"]
 
     def test_removing_a_key_from_toml_reports_whether_it_worked(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import _remove_setting_from_toml
+        from sova.settings.store import _remove_setting_from_toml
 
         (tmp_path / "sova.toml").write_text("max_parallel_agents = 5\n", encoding="utf-8")
         assert _remove_setting_from_toml(tmp_path, "max_parallel_agents") is True
@@ -2106,7 +2106,7 @@ class TestResetConfig:
         assert _remove_setting_from_toml(tmp_path, "max_parallel_agents") is False
 
     async def test_a_keyring_backed_secret_loses_its_row_and_its_keychain_entry(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         await _store_rows(tmp_path, {"llm.provider": "anthropic", "llm.api_key": "sk-stored-in-db"})
         with patch("sova.llm.keyring_store.delete_secret", return_value=True) as delete_secret:
@@ -2121,7 +2121,7 @@ class TestResetConfig:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The loader replaces a whole section from SOVA_<SECTION>, so nothing under it can be reset here."""
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         await _store_rows(tmp_path, {"agent.max_budget": 30})
         monkeypatch.setenv("SOVA_AGENT", "{}")
@@ -2132,7 +2132,7 @@ class TestResetConfig:
         assert "agent.max_budget" in await _stored_keys(tmp_path)
 
     async def test_a_leftover_row_can_be_removed(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         await _store_rows(tmp_path, {"old_section.removed_field": 1})
         result = await reset_config(tmp_path, key="old_section.removed_field")
@@ -2141,7 +2141,7 @@ class TestResetConfig:
         assert await _stored_keys(tmp_path) == set()
 
     async def test_an_unreadable_database_is_not_reported_as_an_unknown_key(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         with (
             patch("sova.config.db_loader.read_stored_settings", return_value=None),
@@ -2153,7 +2153,7 @@ class TestResetConfig:
         assert "database is locked" in result["error"]
 
     async def test_an_unknown_key_that_is_not_stored_is_refused(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         result = await reset_config(tmp_path, key="no_such.setting")
         assert result["unknown"] is True
@@ -2162,7 +2162,7 @@ class TestResetConfig:
     async def test_a_default_that_would_make_the_config_unloadable_is_refused(self, tmp_path: Path) -> None:
         """llm.provider=ollama needs an explicit llm.model: resetting the model would break every load."""
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         await _store_rows(tmp_path, {"llm.model": "ollama/qwen3", "llm.provider": "ollama"})
         result = await reset_config(tmp_path, key="llm.model")
@@ -2175,7 +2175,7 @@ class TestResetConfig:
         """A value left in sova.toml would apply again on the next load."""
         from sova.config.loader import load_config
         from sova.config.models import ProjectConfig
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         (tmp_path / "sova.toml").write_text('base_branch = "develop"\n[agent]\nmax_budget = 30\n', encoding="utf-8")
         await _store_rows(tmp_path, {"agent.max_budget": 30})
@@ -2189,7 +2189,7 @@ class TestResetConfig:
     async def test_sova_toml_keeps_everything_but_the_removed_line(self, tmp_path: Path) -> None:
         """A hand-maintained sova.toml keeps its comments, order, other tables and inline tables: the file after a
         Reset equals the original minus exactly the removed line."""
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         original = (
             "# Project settings, edited by hand\n"

@@ -459,7 +459,7 @@ class TestSettingsMaxParallelSync:
 
         sync_called = []
         monkeypatch.setattr(
-            "sova.dashboard.routers.settings.settings_service",
+            "sova.dashboard.routers.settings.store",
             MagicMock(update_config=AsyncMock(return_value={"status": "ok", "key": "max_parallel_agents"})),
         )
         monkeypatch.setattr(
@@ -479,7 +479,7 @@ class TestSettingsMaxParallelSync:
 
         sync_called = []
         monkeypatch.setattr(
-            "sova.dashboard.routers.settings.settings_service",
+            "sova.dashboard.routers.settings.store",
             MagicMock(update_config=AsyncMock(return_value={"status": "ok", "key": "github_repo"})),
         )
         monkeypatch.setattr(
@@ -499,7 +499,7 @@ class TestSettingsMaxParallelSync:
 
         error = {"error": "Setting not saved: unsupported dialect", "unreadable_database": True}
         monkeypatch.setattr(
-            "sova.dashboard.routers.settings.settings_service",
+            "sova.dashboard.routers.settings.store",
             MagicMock(update_config=AsyncMock(return_value=error)),
         )
         resp = await client.post(
@@ -514,7 +514,7 @@ class TestSettingsMaxParallelSync:
         from unittest.mock import AsyncMock, MagicMock
 
         mock_service = MagicMock(update_config=AsyncMock(return_value={"status": "ok", "key": "supervisor.enabled"}))
-        monkeypatch.setattr("sova.dashboard.routers.settings.settings_service", mock_service)
+        monkeypatch.setattr("sova.dashboard.routers.settings.store", mock_service)
         resp = await client.post(
             "/api/settings/config",
             json={"key": "supervisor.enabled", "value": True},
@@ -528,11 +528,11 @@ class TestSettingsMaxParallelSync:
     async def test_update_config_without_csrf_is_rejected(self, client: AsyncClient, monkeypatch):
         """`/settings/config` is one of the two pre-existing routes the
         Connections work wired into require_same_origin_csrf; a request
-        missing the double-submit pair must never reach settings_service."""
+        missing the double-submit pair must never reach the settings store."""
         from unittest.mock import AsyncMock, MagicMock
 
         mock_service = MagicMock(update_config=AsyncMock(return_value={"status": "ok"}))
-        monkeypatch.setattr("sova.dashboard.routers.settings.settings_service", mock_service)
+        monkeypatch.setattr("sova.dashboard.routers.settings.store", mock_service)
         resp = await client.post(
             "/api/settings/config", json={"key": "github_repo", "value": "org/repo"}, headers=NO_CSRF
         )

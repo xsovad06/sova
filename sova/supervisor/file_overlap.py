@@ -34,7 +34,7 @@ _AREA_LABEL_DIRS: dict[str, list[str]] = {
     "adapters": ["sova/adapters/"],
     "roles": ["sova/roles/"],
     "core": ["sova/core/"],
-    "config": ["sova/config/"],
+    "config": ["sova/config/", "sova/settings/"],
     "supervisor": ["sova/supervisor/"],
     "mcp": ["sova/mcp/"],
     "monitoring": ["sova/monitoring/"],

@@ -15,9 +15,9 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.dashboard.app import create_app
-from sova.dashboard.services import model_profile_service
 from sova.db.models import ProjectSetting
 from sova.db.session import get_session
+from sova.settings import model_profile
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -453,13 +453,13 @@ class TestSetupModelProfile:
     def _profile_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         """Point the profile at this test's own directory, so none of these tests can touch the real one."""
         path = tmp_path / "profile-home" / "model-profile.json"
-        monkeypatch.setattr(model_profile_service, "profile_path", lambda: path)
-        assert tmp_path in model_profile_service.profile_path().parents
+        monkeypatch.setattr(model_profile, "profile_path", lambda: path)
+        assert tmp_path in model_profile.profile_path().parents
         return path
 
     @staticmethod
     def _write_profile(data: object) -> None:
-        path = model_profile_service.profile_path()
+        path = model_profile.profile_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
 
@@ -567,7 +567,7 @@ class TestSetupModelProfile:
         project = tmp_path / "proj"
         project.mkdir()
 
-        with patch.object(model_profile_service, "get_session", side_effect=SQLAlchemyError("/secret/path.db")):
+        with patch.object(model_profile, "get_session", side_effect=SQLAlchemyError("/secret/path.db")):
             resp = await self._configure(client, project)
 
         assert resp.status_code == 200, resp.text

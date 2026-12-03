@@ -10,9 +10,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.config.models import ProjectConfig
-from sova.dashboard.services import health_service, models_service
+from sova.dashboard.services import health_service
 from sova.llm.client import clear_enumeration
 from sova.llm.models import ModelFamily, ModelInfo
+from sova.settings import model_catalog
 from sova.utils import diagnostics
 
 
@@ -42,16 +43,16 @@ def _only_unchecked(rows: list[diagnostics.DiagnosticCheck]) -> bool:
 @pytest.fixture(autouse=True)
 def isolate_catalogs() -> Iterator[None]:
     clear_enumeration()
-    models_service._models_cache.clear()
-    models_service._models_locks.clear()
-    models_service._last_refresh_at.clear()
+    model_catalog._models_cache.clear()
+    model_catalog._models_locks.clear()
+    model_catalog._last_refresh_at.clear()
     health_service._health_checks_cache.clear()
     health_service._health_checks_locks.clear()
     yield
     clear_enumeration()
-    models_service._models_cache.clear()
-    models_service._models_locks.clear()
-    models_service._last_refresh_at.clear()
+    model_catalog._models_cache.clear()
+    model_catalog._models_locks.clear()
+    model_catalog._last_refresh_at.clear()
     health_service._health_checks_cache.clear()
     health_service._health_checks_locks.clear()
 
@@ -70,7 +71,7 @@ def discovery() -> Iterator[tuple[ProjectConfig, MagicMock, AsyncMock]]:
     with (
         patch("sova.config.loader.load_config", return_value=cfg),
         patch("sova.llm.provider.create_provider", return_value=provider),
-        patch.object(models_service, "get_available_models", runtime),
+        patch.object(model_catalog, "get_available_models", runtime),
     ):
         yield cfg, provider, runtime
 
@@ -490,10 +491,10 @@ class TestDiscoveryIntegration:
         cfg.roles.developer_runtime_model = "runtime-present"
         fetch = AsyncMock(return_value=[_model("claude-present")])
         # diagnostics imports load_config lazily (utils cannot import config at module scope), so it is patched at
-        # sova.config.loader; models_service binds it at module scope and is patched there. The runtime factory is
+        # sova.config.loader; model_catalog binds it at module scope and is patched there. The runtime factory is
         # imported lazily, so it is patched at its source module.
         with (
-            patch("sova.dashboard.services.models_service.load_config", return_value=cfg),
+            patch("sova.settings.model_catalog.load_config", return_value=cfg),
             patch("sova.config.loader.load_config", return_value=cfg),
             patch.object(anthropic_api, "_HAS_ANTHROPIC", True),
             patch.object(anthropic_api.AnthropicAPIProvider, "_fetch_sdk_models", fetch),
@@ -521,11 +522,11 @@ class TestDiscoveryIntegration:
         cfg = ProjectConfig()
         cfg.agent.runtime = "aider"
         cfg.roles.developer_runtime_model = "runtime-present"
-        # models_service binds load_config at module scope and is patched there; diagnostics imports it lazily
+        # model_catalog binds load_config at module scope and is patched there; diagnostics imports it lazily
         # (utils cannot import config at module scope), so it is patched at sova.config.loader. Runtime construction
-        # stays lazy in models_service, so use its real enumeration/cache path.
+        # stays lazy in model_catalog, so use its real enumeration/cache path.
         with (
-            patch("sova.dashboard.services.models_service.load_config", return_value=cfg),
+            patch("sova.settings.model_catalog.load_config", return_value=cfg),
             patch("sova.config.loader.load_config", return_value=cfg),
             patch.object(AiderRuntime, "check_available", AsyncMock(return_value=(False, "unauthenticated"))),
         ):

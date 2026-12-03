@@ -5,9 +5,9 @@ One module per concern: ``lifecycle`` (start and stop), ``pool`` (the per-projec
 persistence), ``recovery`` (stale-run recovery and issue-state rollback), ``adopt`` (re-attaching agents a
 previous server left running), and their helpers.
 
-Allowed imports: sova.supervisor (its sibling layer) and every layer below it (sova.roles, sova.core, sova.llm,
-  sova.git, sova.ipc, sova.adapters, sova.db, sova.config, sova.utils). Code in the layers above is reached only
-  through the hooks registered in ``sova.runs.hooks``.
+Allowed imports: sova.supervisor (its sibling layer) and every layer below it (sova.roles, sova.core, sova.work,
+  sova.settings, sova.llm, sova.git, sova.ipc, sova.adapters, sova.db, sova.config, sova.utils). Code in the layers
+  above is reached only through the hooks registered in ``sova.runs.hooks``.
 Outside the layers contract (import-linter does not check these): sova.agents, sova.commands, sova.knowledge,
   sova.monitoring, sova.oversight.
 """

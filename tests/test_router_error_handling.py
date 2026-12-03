@@ -409,7 +409,7 @@ class TestPrBackfillConfigErrors:
 class TestSettingsRouterErrors:
     async def test_update_config_error_chains_exception(self, client: AsyncClient) -> None:
         with patch(
-            "sova.dashboard.routers.settings.settings_service.update_config",
+            "sova.settings.store.update_config",
             side_effect=RuntimeError("toml parse error"),
         ):
             resp = await client.post(

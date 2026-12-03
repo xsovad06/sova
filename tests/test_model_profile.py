@@ -46,7 +46,7 @@ def _routes(stored: dict[str, object]) -> dict[str, object]:
 
 
 def _write_profile(content: str) -> Path:
-    from sova.dashboard.services.model_profile_service import profile_path
+    from sova.settings.model_profile import profile_path
 
     path = profile_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -57,7 +57,7 @@ def _write_profile(content: str) -> Path:
 class TestSetRoutingObject:
     async def test_the_object_replaces_every_route(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         await _store_rows(tmp_path, {"llm.routing.review": "old-model", "llm.routing.develop": "old-model"})
 
@@ -74,7 +74,7 @@ class TestSetRoutingObject:
 
     async def test_an_empty_object_clears_every_route_and_a_stray_whole_table_row(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         await _store_rows(tmp_path, {"llm.routing": {"develop": "a-model"}, "llm.routing.review": "b-model"})
 
@@ -85,14 +85,12 @@ class TestSetRoutingObject:
         assert load_config(tmp_path).llm.routing == {}
 
     async def test_the_same_table_is_unchanged_and_writes_nothing(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import settings_service
+        from sova.settings import store
 
         await _store_rows(tmp_path, {"llm.routing.develop": "claude-sonnet-5-5"})
 
-        with patch.object(settings_service, "_replace_routing_rows") as write:
-            result = await settings_service.update_config(
-                tmp_path, key="llm.routing", value='{"develop": "claude-sonnet-5-5"}'
-            )
+        with patch.object(store, "_replace_routing_rows") as write:
+            result = await store.update_config(tmp_path, key="llm.routing", value='{"develop": "claude-sonnet-5-5"}')
 
         assert result["unchanged"] is True
         write.assert_not_called()
@@ -113,7 +111,7 @@ class TestSetRoutingObject:
     async def test_a_bad_object_is_rejected_whole_and_writes_nothing(
         self, tmp_path: Path, value: str, message: str
     ) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         await _store_rows(tmp_path, {"llm.routing.review": "claude-opus-5-5"})
 
@@ -123,7 +121,7 @@ class TestSetRoutingObject:
         assert _routes(await _stored(tmp_path)) == {"llm.routing.review": "claude-opus-5-5"}
 
     async def test_an_unknown_key_names_the_valid_task_types_and_sizes(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="llm.routing", value='{"deploy": "x-model"}')
 
@@ -132,7 +130,7 @@ class TestSetRoutingObject:
         assert "moderate" in result["error"]
 
     async def test_a_complexity_tier_is_a_valid_key(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="llm.routing", value='{"epic": "claude-opus-5-5"}')
 
@@ -140,7 +138,7 @@ class TestSetRoutingObject:
         assert _routes(await _stored(tmp_path)) == {"llm.routing.epic": "claude-opus-5-5"}
 
     async def test_a_short_model_name_is_stored_with_a_warning(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="llm.routing", value='{"develop": "sonnet"}')
 
@@ -150,7 +148,7 @@ class TestSetRoutingObject:
     async def test_a_routing_table_set_by_the_environment_is_refused(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         monkeypatch.setenv("SOVA_LLM_ROUTING", '{"develop": "x"}')
 
@@ -162,7 +160,7 @@ class TestSetRoutingObject:
     async def test_a_failed_write_leaves_the_old_table(self, tmp_path: Path) -> None:
         from sqlalchemy.exc import SQLAlchemyError
 
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         await _store_rows(tmp_path, {"llm.routing.review": "claude-opus-5-5"})
 
@@ -174,7 +172,7 @@ class TestSetRoutingObject:
 
     async def test_a_table_masked_by_a_whole_table_row_is_normalized_not_unchanged(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         # The whole-table row masks the review row: the table in effect is already {"develop": "a-model"}.
         await _store_rows(tmp_path, {"llm.routing": {"develop": "a-model"}, "llm.routing.review": "b-model"})
@@ -186,36 +184,34 @@ class TestSetRoutingObject:
         assert load_config(tmp_path).llm.routing == {"develop": "a-model"}
 
     async def test_a_route_left_in_sova_toml_is_named_in_a_warning(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import settings_service
+        from sova.settings import store
 
         (tmp_path / "sova.toml").write_text('[llm.routing]\nreview = "x-model"\n', encoding="utf-8")
         await _store_rows(tmp_path, {"github_repo": "owner/repo"})
 
-        with patch.object(settings_service, "_remove_setting_from_toml", return_value=False):
-            result = await settings_service.update_config(tmp_path, key="llm.routing", value="{}")
+        with patch.object(store, "_remove_setting_from_toml", return_value=False):
+            result = await store.update_config(tmp_path, key="llm.routing", value="{}")
 
         assert result["status"] == "ok"
         assert "'llm.routing.review' still applies" in result["warning"]
         assert "sova.toml" in result["warning"]
 
     async def test_a_failed_toml_cleanup_with_nothing_left_behind_has_no_warning(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import settings_service
+        from sova.settings import store
 
         await _store_rows(tmp_path, {"llm.routing.review": "claude-opus-5-5"})
 
-        with patch.object(settings_service, "_remove_setting_from_toml", return_value=False):
-            result = await settings_service.update_config(
-                tmp_path, key="llm.routing", value='{"develop": "claude-sonnet-5-5"}'
-            )
+        with patch.object(store, "_remove_setting_from_toml", return_value=False):
+            result = await store.update_config(tmp_path, key="llm.routing", value='{"develop": "claude-sonnet-5-5"}')
 
         assert result["status"] == "ok"
         assert "warning" not in result
 
     def test_routes_left_behind_warning_when_the_table_cannot_be_read_back(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import settings_service
+        from sova.settings import store
 
-        with patch.object(settings_service, "_current_routing", return_value=None):
-            warning = settings_service._routes_left_behind_warning(tmp_path, {})
+        with patch.object(store, "_current_routing", return_value=None):
+            warning = store._routes_left_behind_warning(tmp_path, {})
 
         assert warning is not None
         assert "could not be read back" in warning
@@ -223,7 +219,7 @@ class TestSetRoutingObject:
 
 class TestSetRoutingStep:
     async def test_one_step_is_set_and_the_others_are_left_alone(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         await _store_rows(tmp_path, {"llm.routing.review": "claude-opus-5-5"})
 
@@ -236,7 +232,7 @@ class TestSetRoutingStep:
         }
 
     async def test_an_empty_value_deletes_that_steps_row(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         await _store_rows(tmp_path, {"llm.routing.review": "claude-opus-5-5", "llm.routing.develop": "x-model"})
 
@@ -246,7 +242,7 @@ class TestSetRoutingStep:
         assert _routes(await _stored(tmp_path)) == {"llm.routing.review": "claude-opus-5-5"}
 
     async def test_a_stored_row_for_a_retired_task_can_still_be_cleared_but_not_set(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import reset_config, update_config
+        from sova.settings.store import reset_config, update_config
 
         await _store_rows(tmp_path, {"llm.routing.retired_task": "x-model", "llm.routing.retired_two": "y-model"})
 
@@ -260,22 +256,20 @@ class TestSetRoutingStep:
         assert "unknown" in await reset_config(tmp_path, key="llm.routing.retired_task")
 
     async def test_the_value_it_already_has_is_unchanged_and_writes_nothing(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import settings_service
+        from sova.settings import store
 
         await _store_rows(tmp_path, {"llm.routing.develop": "claude-sonnet-5-5"})
 
-        with patch.object(settings_service, "_write_routing_rows") as write:
-            result = await settings_service.update_config(
-                tmp_path, key="llm.routing.develop", value="claude-sonnet-5-5"
-            )
-            cleared = await settings_service.update_config(tmp_path, key="llm.routing.review", value="")
+        with patch.object(store, "_write_routing_rows") as write:
+            result = await store.update_config(tmp_path, key="llm.routing.develop", value="claude-sonnet-5-5")
+            cleared = await store.update_config(tmp_path, key="llm.routing.review", value="")
 
         assert result["unchanged"] is True
         assert cleared["unchanged"] is True
         write.assert_not_called()
 
     async def test_clearing_a_step_masked_by_a_whole_table_row_deletes_its_row(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         # The review row is masked: the table in effect has no review route, but the row would come back later.
         await _store_rows(tmp_path, {"llm.routing": {"develop": "a-model"}, "llm.routing.review": "b-model"})
@@ -286,7 +280,7 @@ class TestSetRoutingStep:
         assert _routes(await _stored(tmp_path)) == {"llm.routing.develop": "a-model"}
 
     async def test_an_unknown_step_is_refused_with_the_valid_names(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="llm.routing.deploy", value="x-model")
 
@@ -295,14 +289,14 @@ class TestSetRoutingStep:
         assert _routes(await _stored(tmp_path)) == {}
 
     async def test_a_model_id_with_whitespace_is_refused(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         result = await update_config(tmp_path, key="llm.routing.develop", value="two words")
 
         assert "whitespace" in result["error"]
 
     async def test_reset_deletes_one_route_and_nothing_else(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.settings_service import reset_config
+        from sova.settings.store import reset_config
 
         await _store_rows(tmp_path, {"llm.routing.review": "claude-opus-5-5", "llm.routing.develop": "x-model"})
 
@@ -372,7 +366,7 @@ class TestConfigCli:
 
 class TestRoutingWrites:
     def test_several_short_names_are_one_plural_warning(self) -> None:
-        from sova.dashboard.services.settings_service import _short_name_warning
+        from sova.settings.store import _short_name_warning
 
         assert "are short model names" in _short_name_warning(["opus", "sonnet"])
         assert "is a short model name" in _short_name_warning(["opus"])
@@ -382,24 +376,22 @@ class TestRoutingWrites:
         self, tmp_path: Path
     ) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services import settings_service
+        from sova.settings import store
 
-        with patch.object(settings_service, "_remove_setting_from_toml", side_effect=OSError("read-only")):
-            result = await settings_service.replace_routing(tmp_path, routes={"develop": "claude-sonnet-5-5"})
+        with patch.object(store, "_remove_setting_from_toml", side_effect=OSError("read-only")):
+            result = await store.replace_routing(tmp_path, routes={"develop": "claude-sonnet-5-5"})
 
         assert result["status"] == "ok"
         assert "unavailable" not in result
         assert load_config(tmp_path).llm.routing == {"develop": "claude-sonnet-5-5"}
 
     async def test_a_step_already_at_the_value_answers_unchanged_under_the_lock(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import settings_service
+        from sova.settings import store
 
-        await settings_service.set_step_model(tmp_path, step="develop", model="claude-sonnet-5-5")
+        await store.set_step_model(tmp_path, step="develop", model="claude-sonnet-5-5")
 
-        again = await settings_service.set_step_model(
-            tmp_path, step="develop", model="claude-sonnet-5-5", skip_if_unchanged=True
-        )
-        unset = await settings_service.clear_step_model(tmp_path, step="review", skip_if_unchanged=True)
+        again = await store.set_step_model(tmp_path, step="develop", model="claude-sonnet-5-5", skip_if_unchanged=True)
+        unset = await store.clear_step_model(tmp_path, step="review", skip_if_unchanged=True)
 
         assert again["unchanged"] is True
         assert unset["unchanged"] is True
@@ -408,7 +400,7 @@ class TestRoutingWrites:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.settings_service import update_config
+        from sova.settings.store import update_config
 
         monkeypatch.setenv("SOVA_LLM_ROUTING_DEVELOP", "env-model")
 
@@ -422,7 +414,7 @@ class TestRoutingWrites:
 
 class TestSaveModelProfile:
     async def test_it_saves_only_the_model_settings_the_project_stores(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.model_profile_service import profile_path, save_model_profile
+        from sova.settings.model_profile import profile_path, save_model_profile
 
         await _store_rows(
             tmp_path,
@@ -448,14 +440,14 @@ class TestSaveModelProfile:
         }
 
     async def test_a_whole_table_routing_row_is_saved_as_per_step_keys(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.model_profile_service import save_model_profile
+        from sova.settings.model_profile import save_model_profile
 
         await _store_rows(tmp_path, {"llm.routing": {"develop": "claude-sonnet-5-5"}})
 
         assert save_model_profile(tmp_path)["keys"] == ["llm.routing.develop"]
 
     async def test_a_project_storing_none_of_them_is_a_visible_error_and_writes_no_file(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.model_profile_service import profile_path, save_model_profile
+        from sova.settings.model_profile import profile_path, save_model_profile
 
         await _store_rows(tmp_path, {"github_repo": "owner/repo"})
 
@@ -465,7 +457,7 @@ class TestSaveModelProfile:
         assert not profile_path().exists()
 
     async def test_a_seeded_short_alias_is_left_out_and_named_in_a_warning(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.model_profile_service import profile_path, save_model_profile
+        from sova.settings.model_profile import profile_path, save_model_profile
 
         await _store_rows(tmp_path, {"agent.model": "opus", "roles.reviewer_model": "claude-opus-5-5"})
 
@@ -478,7 +470,7 @@ class TestSaveModelProfile:
         assert json.loads(profile_path().read_text(encoding="utf-8")) == {"roles.reviewer_model": "claude-opus-5-5"}
 
     async def test_a_project_storing_only_short_names_saves_nothing(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.model_profile_service import profile_path, save_model_profile
+        from sova.settings.model_profile import profile_path, save_model_profile
 
         await _store_rows(tmp_path, {"agent.model": "opus", "agent.fallback_models": ["sonnet"]})
 
@@ -489,7 +481,7 @@ class TestSaveModelProfile:
 
     def test_the_role_keys_follow_the_roles_config_fields(self) -> None:
         from sova.config.models import RolesConfig
-        from sova.dashboard.services import model_profile_service as service
+        from sova.settings import model_profile as service
 
         fallback_roles = {n.removesuffix("_fallback_models") for n in RolesConfig.model_fields if "_fallback_" in n}
         assert fallback_roles <= set(service._ROLES)
@@ -497,7 +489,7 @@ class TestSaveModelProfile:
         assert "developer_runtime" not in service._ROLES
 
     async def test_an_unreadable_profile_is_not_replaced(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.model_profile_service import save_model_profile
+        from sova.settings.model_profile import save_model_profile
 
         await _store_rows(tmp_path, {"agent.model": "claude-sonnet-5-5"})
         path = _write_profile("{not json")
@@ -511,12 +503,12 @@ class TestSaveModelProfile:
         assert path.read_text(encoding="utf-8") == "{not json"
 
     async def test_a_profile_that_cannot_be_written_is_an_error_not_a_success(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import model_profile_service
+        from sova.settings import model_profile
 
         await _store_rows(tmp_path, {"agent.model": "claude-sonnet-5-5"})
 
-        with patch.object(model_profile_service, "write_text_atomic", side_effect=PermissionError("read-only")):
-            result = model_profile_service.save_model_profile(tmp_path)
+        with patch.object(model_profile, "write_text_atomic", side_effect=PermissionError("read-only")):
+            result = model_profile.save_model_profile(tmp_path)
 
         assert result["unavailable"] is True
         assert "could not be written" in result["error"]
@@ -524,12 +516,12 @@ class TestSaveModelProfile:
         assert "read-only" not in result["error"]
 
     async def test_an_unknown_home_directory_is_an_error_not_a_success(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import model_profile_service
+        from sova.settings import model_profile
 
         await _store_rows(tmp_path, {"agent.model": "claude-sonnet-5-5"})
 
         with patch.object(Path, "home", side_effect=RuntimeError("no home")):
-            result = model_profile_service.save_model_profile(tmp_path)
+            result = model_profile.save_model_profile(tmp_path)
 
         assert result["unavailable"] is True
 
@@ -537,7 +529,7 @@ class TestSaveModelProfile:
 class TestApplyModelProfile:
     async def test_only_the_missing_keys_are_inserted_and_the_config_sees_them(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.model_profile_service import apply_model_profile
+        from sova.settings.model_profile import apply_model_profile
 
         _write_profile(
             json.dumps(
@@ -560,7 +552,7 @@ class TestApplyModelProfile:
         assert (cfg.roles.reviewer_model, cfg.llm.routing) == ("claude-opus-5-5", {"review": "claude-opus-5-5"})
 
     async def test_a_short_model_name_in_the_profile_is_skipped_and_named_in_the_warning(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.model_profile_service import apply_model_profile
+        from sova.settings.model_profile import apply_model_profile
 
         _write_profile(
             json.dumps(
@@ -582,7 +574,7 @@ class TestApplyModelProfile:
     async def test_an_entry_outside_the_allowed_set_or_a_stale_task_is_skipped_and_the_rest_applied(
         self, tmp_path: Path
     ) -> None:
-        from sova.dashboard.services.model_profile_service import apply_model_profile
+        from sova.settings.model_profile import apply_model_profile
 
         _write_profile(
             json.dumps(
@@ -608,7 +600,7 @@ class TestApplyModelProfile:
     async def test_a_missing_or_malformed_profile_applies_nothing_and_does_not_raise(
         self, tmp_path: Path, content: str | None
     ) -> None:
-        from sova.dashboard.services.model_profile_service import apply_model_profile
+        from sova.settings.model_profile import apply_model_profile
 
         if content is not None:
             _write_profile(content)
@@ -621,7 +613,7 @@ class TestApplyModelProfile:
         assert await _stored(tmp_path) == {}
 
     async def test_a_whole_table_routing_row_keeps_the_profile_routes_out(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.model_profile_service import apply_model_profile
+        from sova.settings.model_profile import apply_model_profile
 
         _write_profile(json.dumps({"llm.routing.review": "claude-opus-5-5", "agent.model": "claude-sonnet-5-5"}))
         await _store_rows(tmp_path, {"llm.routing": {"develop": "x-model"}})
@@ -629,7 +621,7 @@ class TestApplyModelProfile:
         assert await apply_model_profile(tmp_path) == {"applied": ["agent.model"]}
 
     async def test_a_row_inserted_by_a_concurrent_install_is_not_overwritten(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import model_profile_service
+        from sova.settings import model_profile
 
         _write_profile(json.dumps({"agent.model": "claude-sonnet-5-5"}))
 
@@ -653,7 +645,7 @@ class TestApplyModelProfile:
             return _NoRows()
 
         with patch.object(AsyncSession, "execute", race):
-            result = await model_profile_service.apply_model_profile(tmp_path)
+            result = await model_profile.apply_model_profile(tmp_path)
 
         assert result == {"applied": []}
         assert (await _stored(tmp_path))["agent.model"] == "chosen-by-the-other-install"
@@ -661,19 +653,19 @@ class TestApplyModelProfile:
     async def test_an_unwritable_database_is_reported_not_taken_for_nothing_to_apply(self, tmp_path: Path) -> None:
         from sqlalchemy.exc import SQLAlchemyError
 
-        from sova.dashboard.services import model_profile_service
+        from sova.settings import model_profile
 
         _write_profile(json.dumps({"agent.model": "claude-sonnet-5-5"}))
 
-        with patch.object(model_profile_service, "get_session", side_effect=SQLAlchemyError("/srv/db down")):
-            result = await model_profile_service.apply_model_profile(tmp_path)
+        with patch.object(model_profile, "get_session", side_effect=SQLAlchemyError("/srv/db down")):
+            result = await model_profile.apply_model_profile(tmp_path)
 
         assert "could not be applied" in result["error"]
         assert "/srv/db" not in result["error"]
 
     async def test_a_key_sova_toml_sets_keeps_its_toml_value(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
-        from sova.dashboard.services.model_profile_service import apply_model_profile
+        from sova.settings.model_profile import apply_model_profile
 
         _write_profile(
             json.dumps(
@@ -699,7 +691,7 @@ class TestApplyModelProfile:
         assert cfg.llm.routing == {"review": "project-model", "develop": "profile-model"}
 
     async def test_an_unreadable_sova_toml_applies_nothing(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.model_profile_service import apply_model_profile
+        from sova.settings.model_profile import apply_model_profile
 
         _write_profile(json.dumps({"agent.model": "profile-model"}))
         (tmp_path / "sova.toml").write_text("[agent\n", encoding="utf-8")
@@ -718,7 +710,7 @@ class TestInstallAppliesTheProfile:
 
         with (
             patch(
-                "sova.dashboard.services.model_profile_service.apply_model_profile",
+                "sova.settings.model_profile.apply_model_profile",
                 side_effect=[
                     {"error": "could not be applied"},
                     {"applied": ["agent.model"], "warning": "skipped llm.provider"},
@@ -737,7 +729,7 @@ class TestInstallAppliesTheProfile:
 
 class TestApplyInsertFailures:
     async def test_a_row_taken_in_between_is_left_alone_and_not_a_warning(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.model_profile_service import apply_model_profile
+        from sova.settings.model_profile import apply_model_profile
 
         _write_profile(json.dumps({"roles.reviewer_model": "profile-model"}))
         await _store_rows(tmp_path, {"github_repo": "owner/repo"})
@@ -748,7 +740,7 @@ class TestApplyInsertFailures:
             await save_setting(session, key, "other-install")
             return False
 
-        with patch("sova.dashboard.services.model_profile_service.insert_setting_if_absent", lost_race):
+        with patch("sova.settings.model_profile.insert_setting_if_absent", lost_race):
             result = await apply_model_profile(tmp_path)
 
         assert result == {"applied": []}
@@ -757,7 +749,7 @@ class TestApplyInsertFailures:
     async def test_an_integrity_failure_that_leaves_no_row_is_a_warning_naming_the_key(self, tmp_path: Path) -> None:
         from sqlalchemy.exc import IntegrityError
 
-        from sova.dashboard.services.model_profile_service import apply_model_profile
+        from sova.settings.model_profile import apply_model_profile
 
         _write_profile(json.dumps({"roles.reviewer_model": "profile-model", "agent.model": "profile-model"}))
         await _store_rows(tmp_path, {"github_repo": "owner/repo"})
@@ -769,7 +761,7 @@ class TestApplyInsertFailures:
 
             return await insert_setting_if_absent(session, key, value)
 
-        with patch("sova.dashboard.services.model_profile_service.insert_setting_if_absent", broken):
+        with patch("sova.settings.model_profile.insert_setting_if_absent", broken):
             result = await apply_model_profile(tmp_path)
 
         assert result["applied"] == ["roles.reviewer_model"]

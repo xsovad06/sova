@@ -18,16 +18,13 @@ from sova.config.models import ProjectConfig
 from sova.config.settings_meta import get_meta
 from sova.dashboard.config_errors import load_config_or_http
 from sova.dashboard.security import require_same_origin_csrf
-from sova.dashboard.services import github_labels_service, model_profile_service, settings_service
-from sova.dashboard.services.settings_service import (
-    apply_config_update,
-    config_value_to_str,
-    reload_key,
-    reload_pinned,
-)
+from sova.dashboard.services import github_labels_service, settings_service
+from sova.dashboard.services.settings_service import apply_config_update, reload_pinned
 from sova.db.session import get_session
 from sova.llm.errors import ComponentMisconfiguredError
 from sova.runs.pool import get_default_project_dir
+from sova.settings import model_profile, store
+from sova.settings.store import config_value_to_str, reload_key
 from sova.utils.logging import get_logger
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -80,10 +77,10 @@ def _load_cfg(project_dir: Path | None = None) -> ProjectConfig:
 async def get_config() -> dict:
     """Get the current project configuration (flat, for backward compat).
 
-    A config that cannot be loaded is not an error here: ``settings_service`` answers it with its ``_error``
+    A config that cannot be loaded is not an error here: ``sova.settings.store`` answers it with its ``_error``
     payload, so anything that still raises is a bug and reaches the catch-all handler as a 500.
     """
-    return {"config": settings_service.get_config(_settings_project_dir())}
+    return {"config": store.get_config(_settings_project_dir())}
 
 
 @router.get("/config/grouped")
@@ -95,7 +92,7 @@ async def get_config_grouped() -> dict:
     """
     from sova.llm import keyring_store
 
-    payload = settings_service.get_grouped_settings(_settings_project_dir())
+    payload = store.get_grouped_settings(_settings_project_dir())
     payload["keyring_available"] = keyring_store.is_keyring_available()
     return payload
 
@@ -112,7 +109,7 @@ async def migrate_secret_to_keyring(req: SecretKeyRequest) -> dict:
     button; never run automatically.
     """
     project_dir = _settings_project_dir()
-    return await settings_service.migrate_secret_to_keyring(project_dir, req.key)
+    return await store.migrate_secret_to_keyring(project_dir, req.key)
 
 
 class _AvailabilityCheckable(Protocol):
@@ -270,7 +267,7 @@ async def update_config(req: ConfigUpdateRequest) -> dict:
     """Update a single configuration key."""
     project_dir = _settings_project_dir()
     value_str = config_value_to_str(req.value)
-    result = await settings_service.update_config(project_dir, key=req.key, value=value_str, provider=req.provider)
+    result = await store.update_config(project_dir, key=req.key, value=value_str, provider=req.provider)
     if result.get("unreadable_database"):
         # Kept as a 422 (not the helper's 503): the stored values cannot be read back, retrying does not help.
         raise HTTPException(status_code=422, detail=result["error"])
@@ -298,7 +295,7 @@ class ConfigResetRequest(BaseModel):
 async def reset_config(req: ConfigResetRequest) -> dict:
     """Delete the value stored for one setting, so its default applies again (Settings, "Changed only")."""
     project_dir = _settings_project_dir()
-    result = await settings_service.reset_config(project_dir, key=req.key)
+    result = await store.reset_config(project_dir, key=req.key)
     _raise_for_write_error(result)
     # One route (``llm.routing.<step>``) reloads what the whole table does, as the Models view's step clear does.
     setting = reload_key(req.key)
@@ -344,7 +341,7 @@ class StepModelRequest(BaseModel):
 async def set_step_model(req: StepModelRequest) -> dict:
     """Set the model one step runs on (writes ``llm.routing.<step>``), or with an empty model delete that row."""
     project_dir = _settings_project_dir()
-    result = await settings_service.set_step_model(project_dir, step=req.step, model=req.model)
+    result = await store.set_step_model(project_dir, step=req.step, model=req.model)
     _raise_for_write_error(result)
     await apply_config_update(project_dir, "llm.routing", result)
     return result
@@ -369,7 +366,7 @@ async def pin_short_names(req: PinRequest) -> dict:
     """Replace settings stored as a short model name with the exact ID each runs as today (Pin, Pin all)."""
     project_dir = _settings_project_dir()
     catalog = await settings_service.pin_catalog(project_dir)
-    result = await settings_service.pin_short_names(project_dir, keys=req.keys, catalog=catalog)
+    result = await store.pin_short_names(project_dir, keys=req.keys, catalog=catalog)
     try:
         _raise_for_write_error(result)
     except HTTPException:
@@ -392,7 +389,7 @@ async def pin_short_names(req: PinRequest) -> dict:
 )
 async def save_model_profile() -> dict:
     """Save this project's model settings as the default for new projects (``~/.config/sova/model-profile.json``)."""
-    result = await asyncio.to_thread(model_profile_service.save_model_profile, _settings_project_dir())
+    result = await asyncio.to_thread(model_profile.save_model_profile, _settings_project_dir())
     _raise_for_write_error(result)
     return result
 

@@ -13,6 +13,7 @@ import tomllib
 from pathlib import Path
 
 # Delete a line when its import is removed; never add one, invert the new upward import instead.
+# The two sova.settings entries replaced two sova.dashboard.services ones when #1274 moved that code down.
 EXPECTED_BASELINE = frozenset(
     {
         "sova.adapters.github -> sova.supervisor.github_quota",
@@ -40,8 +41,6 @@ EXPECTED_BASELINE = frozenset(
         "sova.utils.diagnostics -> sova.config.db_loader",
         "sova.utils.diagnostics -> sova.config.loader",
         "sova.utils.diagnostics -> sova.config.models",
-        "sova.utils.diagnostics -> sova.dashboard.services.models_service",
-        "sova.utils.diagnostics -> sova.dashboard.services.settings_service",
         "sova.utils.diagnostics -> sova.db.session",
         "sova.utils.diagnostics -> sova.ipc.runtime",
         "sova.utils.diagnostics -> sova.llm.backends",
@@ -49,6 +48,8 @@ EXPECTED_BASELINE = frozenset(
         "sova.utils.diagnostics -> sova.llm.keyring_store",
         "sova.utils.diagnostics -> sova.llm.models",
         "sova.utils.diagnostics -> sova.llm.provider",
+        "sova.utils.diagnostics -> sova.settings.model_catalog",
+        "sova.utils.diagnostics -> sova.settings.store",
         "sova.utils.env -> sova.config.loader",
         "sova.utils.env -> sova.config.models",
         "sova.utils.gh -> sova.supervisor.github_quota",
@@ -66,6 +67,7 @@ EXPECTED_LAYERS = [
     "sova.supervisor : sova.runs",
     "sova.roles",
     "sova.core : sova.work",
+    "sova.settings",
     "sova.llm : sova.git : sova.ipc : sova.adapters",
     "sova.db",
     "sova.config",

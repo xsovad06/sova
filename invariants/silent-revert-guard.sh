@@ -93,7 +93,7 @@ scope_paths() {
     awareness) echo "sova/awareness/" ;;
     cli) echo "sova/cli/ sova/commands/data/commands/ .github/" ;;
     commands) echo ".claude/commands/ .agents/ plugins/ sova/commands/ .claude-plugin/" ;;
-    config) echo "sova/config/ sova/dashboard/ sova/llm/ sova.toml sova.toml.default" ;;
+    config) echo "sova/config/ sova/settings/ sova/dashboard/ sova/llm/ sova.toml sova.toml.default" ;;
     db) echo "sova/db/" ;;
     deps) echo "pyproject.toml uv.lock" ;;
     docs) echo "docs/" ;;
