@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from tests.conftest import DASHBOARD_DIR
-from tests.core_js import core_js_source
+from tests.core_js import core_js_source, page_url_source
 
 _MODULE = DASHBOARD_DIR / "static" / "js" / "feed" / "activity.js"
 _BASE_HTML = (DASHBOARD_DIR / "templates" / "base.html").read_text(encoding="utf-8")
@@ -66,6 +66,8 @@ g.document = {
   body: { getAttribute: (k) => (k in bodyAttrs ? bodyAttrs[k] : null) },
 };
 g.apiUrl = (p) => '/api' + p;
+// The real pageUrl() (core/api.js, cut by page_url_source()), so a link's hub prefix is the one the page builds.
+(0, eval)(process.argv[3]);
 g.escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 g.stateHex = (token) => 'hex-' + token;
 g.sovaBtn = (label, opts) => '<button data-label="' + escapeHtml(label) + '"' + (opts.disabled ? ' disabled' : '') +
@@ -459,7 +461,9 @@ def run(tmp_path_factory: pytest.TempPathFactory) -> dict:
         pytest.skip("node is required to run the activity feed module tests")
     script: Path = tmp_path_factory.mktemp("feed_activity") / "harness.mjs"
     script.write_text(_HARNESS, encoding="utf-8")
-    proc = subprocess.run(["node", str(script), str(_MODULE)], capture_output=True, text=True, timeout=60, check=False)
+    proc = subprocess.run(
+        ["node", str(script), str(_MODULE), page_url_source()], capture_output=True, text=True, timeout=60, check=False
+    )
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)
 
@@ -675,7 +679,7 @@ class TestWiring:
         used = (
             "actionKey actionStateFor actionStatusHtml onActionStateChange runTrackedAction stateHex sovaBtn "
             "sovaConfirm subscribeSovaSocket getErrorDetail jsonCsrfHeaders safeStorageGet safeStorageSet apiUrl "
-            "escapeHtml"
+            "pageUrl escapeHtml"
         ).split()
         source = _MODULE.read_text(encoding="utf-8")
         for name in used:

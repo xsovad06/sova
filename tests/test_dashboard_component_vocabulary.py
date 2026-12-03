@@ -18,8 +18,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from sova.work import state as work_state
 from tests.conftest import DASHBOARD_DIR
-from tests.core_js import core_js_source
-from tests.test_dashboard_agents_modules import _require_node
+from tests.core_js import core_js_source, require_node
 
 _STATIC = DASHBOARD_DIR / "static"
 _CORE_JS = core_js_source()
@@ -88,7 +87,7 @@ def _js_prelude() -> str:
 
 def _node(expression: str, *, extra: str = "") -> Any:
     """Evaluate a JS expression with the component helpers and color table loaded, and return it as JSON."""
-    _require_node("node is required to run the component helpers")
+    require_node("node is required to run the component helpers")
     script = f"{_js_prelude()}\n{extra}\nconsole.log(JSON.stringify({expression}));"
     proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
     assert proc.returncode == 0, proc.stderr

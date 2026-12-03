@@ -69,8 +69,7 @@ function renderRunStatusBadge(item) {
   if (!item.last_run) return '';
   var run = item.last_run;
   if (run.status === 'running' || run.status === 'developing' || run.status === 'pending') {
-    var prefix = window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '';
-    return '<a href="' + prefix + '/work" class="flex items-center gap-1 px-2 py-1 rounded text-xs bg-accent-green/15 text-accent-green">' +
+    return '<a href="' + escapeHtml(pageUrl('/work')) + '" class="flex items-center gap-1 px-2 py-1 rounded text-xs bg-accent-green/15 text-accent-green">' +
       '<span class="w-1.5 h-1.5 rounded-full bg-accent-green animate-pulse"></span>Running</a>';
   }
   var ago = run.ended_at ? timeAgo(run.ended_at) : '';
@@ -106,8 +105,7 @@ function renderStartButton(item) {
 
   // RESEARCHED: show View Spec for draft specs, Start for approved/missing
   if (item.state === 'researched' && item.spec_status && item.spec_status !== 'approved' && item.spec_status !== 'missing') {
-    var prefix = window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '';
-    return '<a href="' + prefix + '/spec/' + escapeHtml(String(item.issue)) + '" ' +
+    return '<a href="' + escapeHtml(pageUrl('/spec/' + item.issue)) + '" ' +
       'class="sova-btn sova-btn-purple" ' +
       'aria-label="Review spec before development" ' +
       'data-tooltip="Review spec before development">' +

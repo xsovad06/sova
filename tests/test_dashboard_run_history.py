@@ -559,6 +559,7 @@ globalThis.stateBadgeClasses = (token) => 'badge-' + token;
 globalThis.issueLink = (n) => '<a class="issue">#' + n + '</a>';
 globalThis.prLink = (n) => (n ? '<a class="pr">PR #' + n + '</a>' : '--');
 globalThis.apiUrl = (p) => '/api' + p;
+globalThis.pageUrl = (p) => p;
 globalThis.showToast = () => {};
 const polls = [];
 const pollFns = [];

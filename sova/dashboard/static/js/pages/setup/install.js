@@ -120,7 +120,7 @@ export function showSuccessBanner(container, slug, action) {
       <span class="text-sm font-medium text-accent-green">${esc(action)} successfully</span>
     </div>
     <div class="flex items-center gap-3">
-      <a href="/p/${esc(slug)}/work"
+      <a href="${esc(pageUrl('/work', slug))}"
         class="px-4 py-2 bg-accent-green/20 text-accent-green rounded-lg hover:bg-accent-green/30 transition-colors text-sm font-medium">
         Go to Project
       </a>

@@ -9,9 +9,12 @@ one file reads that file alone with `core_js()`.
 import hashlib
 import os
 import re
+import shutil
 import tempfile
 from functools import cache
 from pathlib import Path
+
+import pytest
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "sova" / "dashboard" / "static"
 CORE_JS_DIR = STATIC_DIR / "js" / "core"
@@ -73,3 +76,27 @@ def core_js_bundle() -> Path:
             fh.write(source)
         os.replace(tmp, path)
     return path
+
+
+def page_url_source() -> str:
+    """pageUrl() alone, cut from core/api.js for a node harness that stubs the rest of the core.
+
+    Fails naming pageUrl when the function is renamed or no longer ends on a closing brace of its own line, instead of
+    handing the harness a truncated slice it would fail on with a bare ReferenceError or SyntaxError.
+    tests/test_dashboard_page_url.py checks the cut behaves as the whole file does.
+    """
+    api = core_js("api.js")
+    start = api.find("function pageUrl(")
+    assert start >= 0, "core/api.js no longer defines function pageUrl("
+    end = api.find("\n}\n", start)
+    assert end >= 0, "pageUrl() in core/api.js no longer ends with a closing brace on its own line"
+    return api[start : end + 3]
+
+
+def require_node(reason: str) -> None:
+    """Skip the test when node is missing, or fail it in CI, where a missing node would hide the whole check."""
+    if shutil.which("node") is not None:
+        return
+    if os.environ.get("CI"):
+        pytest.fail(f"node is required in CI: {reason}")
+    pytest.skip(reason)

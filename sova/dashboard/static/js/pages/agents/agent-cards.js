@@ -62,8 +62,7 @@ function renderCompletedCard(agent) {
   // stopped forcing the whole grid to re-render on every tick. The shared 1s
   // .sova-status-elapsed ticker (tickElapsedTimers() in core/status.js) drives it instead.
   var agoText = liveElapsed(agent.completed_seconds_ago) + ' ago';
-  var prefix = window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '';
-  var detailUrl = prefix + '/work/' + agent.run_id;
+  var detailUrl = pageUrl('/work/' + agent.run_id);
 
   var hasRef = agent.issue || agent.pr_number;
   var issueLabel = hasRef ? issueOrPrLink(agent.issue, agent.pr_number) : escapeHtml(formatRole(agent.role));

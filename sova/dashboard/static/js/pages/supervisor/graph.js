@@ -2,7 +2,6 @@
 // The graph state (zoom, selection, the last payload) is private here; other modules call the exported functions.
 
 import { registerActions } from '../../components/actions.js';
-import { prefix } from './context.js';
 import { hideDrawer, showDrawer } from './drawer.js';
 import {
   GRAPH_DIM_OPACITY, GRAPH_DIMMED_MODES, GRAPH_MODE_BADGES, _computeGraphKey, isDoneState, nodeMode, priorityColor,
@@ -86,7 +85,7 @@ export async function loadGraph() {
               Task source adapter is not configured.
               Configure GitHub or Jira integration to use the supervisor.
             </p>
-            <a href="${prefix}/settings#task_source"
+            <a href="${esc(pageUrl('/settings#task_source'))}"
                class="inline-block px-4 py-2 text-sm bg-accent/20 text-accent border border-accent/40 rounded hover:bg-accent/30 transition-colors">
               Go to Settings
             </a>

@@ -21,7 +21,7 @@ async function startFromQueue(issue, role, btn) {
       btn.textContent = originalLabel;
       return;
     }
-    window.location.href = (window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '') + '/work';
+    window.location.href = pageUrl('/work');
   } catch (e) {
     showToast('Failed to start agent: ' + e.message, 'error');
     btn.disabled = false;
@@ -70,7 +70,7 @@ async function executeBulkAction(action) {
       if (data.started) {
         // Navigating away removes the toasts, so a skipped issue's toast stays readable before the redirect.
         setTimeout(function() {
-          window.location.href = (window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '') + '/work';
+          window.location.href = pageUrl('/work');
         }, failed.length ? 3000 : 0);
       }
     } catch (e) {

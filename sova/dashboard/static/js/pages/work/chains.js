@@ -7,8 +7,6 @@ import { onSelectionChange, relationClass } from './selection.js';
 // an issue sits one step right of the last issue it waits for. Selecting a node selects that issue, as a
 // card does. The count of other blocked issues and the link to the dependency graph come last.
 
-var _PREFIX = window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '';
-
 function _stageColor(board, stage) {
   var col = (board.columns || []).filter(function(c) { return c.stage === stage; })[0];
   return stateHex(col ? col.color : 'gray');
@@ -75,7 +73,7 @@ function _render() {
       '<p class="text-xs text-gray-500">Nothing on the board waits on anything else.</p>') +
     '<p class="text-xs text-gray-500 px-2">' +
       (other ? other + ' other blocked issue' + (other === 1 ? ' is' : 's are') + ' further out and not shown. ' : '') +
-      'The whole backlog is on the <a class="text-accent hover:underline" href="' + _PREFIX + '/supervisor">dependency graph</a>.' +
+      'The whole backlog is on the <a class="text-accent hover:underline" href="' + escapeHtml(pageUrl('/supervisor')) + '">dependency graph</a>.' +
     '</p>';
 }
 

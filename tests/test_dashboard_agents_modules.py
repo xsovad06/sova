@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import html
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -27,7 +26,15 @@ from sova.work import pr_state
 from sova.work import state as work_state
 from sova.work.state import WorkItemState, state_color, state_label
 from tests.conftest import AGENTS_PAGE_JS_DIR, DASHBOARD_DIR, WORK_PAGE_JS_DIR, page_source
-from tests.core_js import CORE_JS_DIR, NODE_CORE_JS_READER, core_js, core_js_paths, core_js_source, is_core_js
+from tests.core_js import (
+    CORE_JS_DIR,
+    NODE_CORE_JS_READER,
+    core_js,
+    core_js_paths,
+    core_js_source,
+    is_core_js,
+    require_node,
+)
 
 _STATIC = DASHBOARD_DIR / "static"
 _TEMPLATES = DASHBOARD_DIR / "templates"
@@ -116,16 +123,8 @@ def _modules() -> list[Path]:
     return sorted(p for p in (_STATIC / "js").rglob("*.js") if p not in classic)
 
 
-def _require_node(reason: str) -> None:
-    if shutil.which("node") is not None:
-        return
-    if os.environ.get("CI"):
-        pytest.fail(f"node is required in CI: {reason}")
-    pytest.skip(reason)
-
-
 def _node_check(path: Path, *, module: bool) -> subprocess.CompletedProcess[str]:
-    _require_node("node is required to syntax-check the dashboard scripts")
+    require_node("node is required to syntax-check the dashboard scripts")
     if module:
         return subprocess.run(
             ["node", "--input-type=module", "--check"],
@@ -201,7 +200,7 @@ class TestDashboardScriptsParse:
         The clean tree also proves the split: its module uses `export`, which a script check would reject, and the
         template-loaded file is checked as a script, so `export` in it fails.
         A template's inline script is checked too."""
-        _require_node("node is required to run make lint-js")
+        require_node("node is required to run make lint-js")
         if shutil.which("make") is None:
             pytest.skip("make is required to run make lint-js")
         dashboard = tmp_path / "sova" / "dashboard"
@@ -399,7 +398,7 @@ class TestAgentsModulesRunUnderNode:
     def test_modules_import_and_init_against_a_stub_dom(self, tmp_path: Path, pages: list[str]) -> None:
         """Import order must not matter: the modules import each other in cycles, so one that read an
         imported binding at its top level would work in one order and crash or read undefined in another."""
-        _require_node("node is required to run the dashboard page modules")
+        require_node("node is required to run the dashboard page modules")
         script = tmp_path / "smoke.mjs"
         script.write_text(_SMOKE_HARNESS, encoding="utf-8")
         proc = subprocess.run(
@@ -2115,7 +2114,7 @@ class TestAgentsPageMarkup:
     def test_init_page_modules_runs_the_inits_after_one_that_throws(self) -> None:
         """core/page.js's guard itself, run under node: the second init throws, the first and third still run, and
         the failure is logged with the page and module name."""
-        _require_node("node is required to run core/page.js")
+        require_node("node is required to run core/page.js")
         script = (
             core_js("page.js")
             + """
@@ -2250,7 +2249,7 @@ class TestDelegatedActions:
         ],
     )
     def test_navigate_follows_only_http_urls(self, url: str, allowed: str | None) -> None:
-        _require_node("node is required to run the dispatcher's URL check")
+        require_node("node is required to run the dispatcher's URL check")
         source = _DISPATCHER_JS.read_text(encoding="utf-8")
         start = source.index("export function safeNavigationUrl(")
         fn = _strip_exports(source[start : source.index("\n}\n", start) + 3])
@@ -2398,7 +2397,7 @@ class TestPollingUsesVisibilityAwarePoll:
         self, snapshot: list[str], held: list[str], connected_seq: int | None, snapshot_seq: int | None, expected: int
     ) -> None:
         """A line written between the subscription and the snapshot is in both; only that one is dropped."""
-        _require_node("node is required to run the log overlap helper")
+        require_node("node is required to run the log overlap helper")
         fn = _js_function(_CORE_JS, "function _outputOverlap(snapshot, held, connectedSeq, snapshotSeq)")
         args = ", ".join(
             json.dumps(v)
@@ -2456,7 +2455,7 @@ class TestStateDisplayHasOneSource:
     @staticmethod
     def _canvas_hex(tokens: list[str]) -> list[str]:
         """stateHex() for each token, with SOVA_COLORS built by the core's own initColors() from style.css values."""
-        _require_node("node is required to run stateHex")
+        require_node("node is required to run stateHex")
         css = (_STATIC / "style.css").read_text(encoding="utf-8")
         variables = dict(re.findall(r"(--ctp-[\w-]+):\s*(#[0-9a-fA-F]{6})", css))
         init = _CORE_JS[
@@ -2765,7 +2764,7 @@ class TestSharedHelpersHaveOneDefinition:
 
     def test_time_ago_reads_a_future_timestamp_as_just_now(self) -> None:
         """Clock skew between server and browser: queue.html's former private copy showed nothing here."""
-        _require_node("node is required to run the dashboard helper")
+        require_node("node is required to run the dashboard helper")
         start = _CORE_JS.index("function timeAgo(")
         fn = _CORE_JS[start : _CORE_JS.index("\n}\n", start) + 2]
         script = (
@@ -2777,7 +2776,7 @@ class TestSharedHelpersHaveOneDefinition:
         assert json.loads(proc.stdout) == ["just now", "just now", "-", ""]
 
     def test_status_badge_returns_escaped_html_with_a_neutral_fallback(self) -> None:
-        _require_node("node is required to run the dashboard helper")
+        require_node("node is required to run the dashboard helper")
         start = _CORE_JS.index("var STATUS_BADGE_CLASSES")
         end = _CORE_JS.index("\n}\n", _CORE_JS.index("function statusBadge(", start)) + 3
         script = (
@@ -2829,7 +2828,7 @@ class TestSharedHelpersHaveOneDefinition:
             assert not _CORE_HELPER_CALL.search(script), f"{path.name}: inline script calls a core helper too early"
 
     def test_escape_html_escapes_quotes_and_tolerates_non_strings(self) -> None:
-        _require_node("node is required to run the dashboard helper")
+        require_node("node is required to run the dashboard helper")
         start = _CORE_JS.index("function escapeHtml(")
         fn = _CORE_JS[start : _CORE_JS.index("\n}\n", start) + 2]
         script = fn + '\nconsole.log(JSON.stringify([escapeHtml(`<a href="x">\'`), escapeHtml(0), escapeHtml(null)]));'
@@ -2849,7 +2848,7 @@ class TestOneStepLabelTable:
         assert "labels = {" not in core_js("pipeline.js"), "the pipeline bar keeps no per-variant label map"
 
     def test_short_and_running_labels_fall_back_to_the_step_name(self) -> None:
-        _require_node("node is required to run the step label helpers")
+        require_node("node is required to run the step label helpers")
         start = _CORE_JS.index("var STEP_LABELS = {")
         table = _CORE_JS[start : _CORE_JS.index("\n};\n", start) + 4]
         helpers = _js_function(_CORE_JS, "function stepShortLabel(") + _js_function(
@@ -2907,7 +2906,7 @@ class TestSupervisorGraphLegend:
             assert field in key, field
 
     def test_graph_key_changes_when_only_the_raw_pr_state_changes(self) -> None:
-        _require_node("node is required to run the graph key")
+        require_node("node is required to run the graph key")
         start = self._SOURCE.index("function _suitabilityKey(")
         fn = self._SOURCE[start : self._SOURCE.index("\n}\n", start) + 2]
         start = self._SOURCE.index("function _computeGraphKey(")
@@ -2928,7 +2927,7 @@ class TestSupervisorGraphLegend:
     @staticmethod
     def _run_template_functions(names: list[str], expression: str) -> object:
         """Evaluate `expression` in node against the named top-level functions of the supervisor page modules."""
-        _require_node("node is required to run the graph functions")
+        require_node("node is required to run the graph functions")
         src = TestSupervisorGraphLegend._SOURCE
         parts = []
         for name in names:
@@ -3169,7 +3168,7 @@ class TestAgentsModuleResponsibilities:
     )
     def test_finished_runs_come_from_the_shared_terminal_set(self, status: str, finished: bool) -> None:
         """A paused run or one awaiting approval can still write, so it streams; the rest are read from line 0."""
-        _require_node("node is required to run the finished-run helper")
+        require_node("node is required to run the finished-run helper")
         assert "_TERMINAL" not in _module_source("log-viewer").replace("_STATUS_TERMINAL", "")
         terminal = re.search(r"^var _STATUS_TERMINAL = .*;$", _CORE_JS, re.MULTILINE)
         assert terminal
@@ -3223,7 +3222,7 @@ class TestAgentsModuleResponsibilities:
         assert "immediate" not in live
 
     def test_poll_helper_runs_at_once_and_on_every_tab_return(self) -> None:
-        _require_node("node is required to run the poll helper")
+        require_node("node is required to run the poll helper")
         start = _CORE_JS.index("function visibilityAwarePoll(")
         fn = _CORE_JS[start : _CORE_JS.index("\n}\n", start) + 2]
         script = f"""
@@ -3267,7 +3266,7 @@ class TestVisualAuditSkillChecksTheClientPatterns:
 
 class TestLogViewerResumeAfterHiddenTab:
     def test_a_line_written_during_the_backfill_is_shown_once_and_in_order(self, tmp_path: Path) -> None:
-        _require_node("node is required to run the log viewer")
+        require_node("node is required to run the log viewer")
         script = tmp_path / "resume.mjs"
         script.write_text(_LOG_HARNESS_PRELUDE + _LOG_RESUME_SCENARIO, encoding="utf-8")
         proc = subprocess.run(
@@ -3285,7 +3284,7 @@ class TestLogViewerResumeAfterHiddenTab:
         assert result["afterLive"] == ["l1", "l2", "l3", "l4", "l5"]
 
     def test_a_poll_in_flight_when_the_tab_is_hidden_does_not_double_the_chain(self, tmp_path: Path) -> None:
-        _require_node("node is required to run the log viewer")
+        require_node("node is required to run the log viewer")
         script = tmp_path / "poll.mjs"
         script.write_text(_LOG_HARNESS_PRELUDE + _LOG_POLL_SCENARIO, encoding="utf-8")
         proc = subprocess.run(
@@ -3319,7 +3318,7 @@ class TestLogViewerResumeAfterHiddenTab:
         assert result["tabs"] == ""
 
     def _run(self, tmp_path: Path, scenario: str) -> dict:
-        _require_node("node is required to run the log viewer")
+        require_node("node is required to run the log viewer")
         script = tmp_path / "scenario.mjs"
         script.write_text(_LOG_HARNESS_PRELUDE + scenario, encoding="utf-8")
         proc = subprocess.run(
@@ -3881,7 +3880,7 @@ class TestLogViewerResumeAfterHiddenTab:
 
 class TestRenderIfChanged:
     def _run(self, body: str) -> object:
-        _require_node("node is required to run renderIfChanged")
+        require_node("node is required to run renderIfChanged")
         start = _CORE_JS.index("function renderIfChanged(")
         fn = _CORE_JS[start : _CORE_JS.index("\n}\n", start) + 2]
         script = f"{fn}\nconst c = {{ innerHTML: '' }};\nlet hooks = 0;\n{body}"
@@ -3915,7 +3914,7 @@ console.log(JSON.stringify([renderIfChanged(other, '<a>', 'k'), other.innerHTML]
 
 class TestInitInteractivePipelineIsIdempotent:
     def test_rewiring_the_same_container_leaves_one_click_handler(self) -> None:
-        _require_node("node is required to run initInteractivePipeline")
+        require_node("node is required to run initInteractivePipeline")
         start = _CORE_JS.index("function initInteractivePipeline(")
         fn = _CORE_JS[start : _CORE_JS.index("\n}\n", start) + 2]
         script = f"""
@@ -3989,7 +3988,7 @@ class TestLiveRunDetailAndQueueRendering:
         assert "new WebSocket" not in self._RUN_DETAIL
 
     def test_only_a_run_seen_in_a_push_can_be_declared_finished_by_its_absence(self) -> None:
-        _require_node("node is required to run the run detail push handler")
+        require_node("node is required to run the run detail push handler")
         handler = self._function(self._RUN_DETAIL, "_handleRunStatusMessage")
         script = f"""
 let _RUN_ID = 7, _runSeenInPush = false, _pushedStatus = 'running', _pushedStep = 'develop', refreshes = 0;
@@ -4056,7 +4055,7 @@ console.log(JSON.stringify({{ stringIdFinished, stringIdPush, absentFirst, uncha
         }
 
     def _run_node(self, script: str, *, module: bool = False) -> object:
-        _require_node("node is required to run the run detail helpers")
+        require_node("node is required to run the run detail helpers")
         argv = ["node", "--input-type=module", "-e", script] if module else ["node", "-e", script]
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
         assert proc.returncode == 0, proc.stderr
@@ -4323,7 +4322,7 @@ console.log(JSON.stringify(result));
         assert "filterLabelDropdown();" in clear[clear.index("populateFilterDropdowns();") :]
 
     def test_a_refresh_asked_for_mid_fetch_runs_after_it_instead_of_being_dropped(self) -> None:
-        _require_node("node is required to run the run detail refresh")
+        require_node("node is required to run the run detail refresh")
         # _function() starts at "function", so the async keyword is restored for the awaits inside.
         refresh = "async " + self._function(self._RUN_DETAIL, "_refreshRun")
         script = f"""
@@ -4783,7 +4782,7 @@ console.log(JSON.stringify({{ keptOriginal, ensures,
         assert "_TERMINAL" not in visibility.replace("_STATUS_TERMINAL", "")
 
     def test_a_rendered_live_timer_registers_the_shared_ticker_once(self) -> None:
-        _require_node("node is required to run the elapsed ticker")
+        require_node("node is required to run the elapsed ticker")
         parts = []
         for name in ("liveElapsed", "tickElapsedTimers", "startElapsedTicker"):
             start = _CORE_JS.index(f"function {name}(")
@@ -4812,7 +4811,7 @@ console.log(JSON.stringify({{ none, afterNull, polls, html: html.includes('sova-
         assert out["tick"] == "5s"
 
     def test_run_activity_shows_only_the_facts_and_omits_a_missing_last_output(self) -> None:
-        _require_node("node is required to run the run activity helper")
+        require_node("node is required to run the run activity helper")
         parts = []
         for name in ("liveElapsed", "tickElapsedTimers", "startElapsedTicker", "runActivityHtml", "advanceRunStatus"):
             start = _CORE_JS.index(f"function {name}(")
@@ -4851,7 +4850,7 @@ console.log(JSON.stringify({{ busy: text(busy), quiet: text(quiet), fresh: text(
         assert out["advanced"] == [True, 15, 7, 1000], "a cached push advances by the time since it arrived"
 
     def test_queue_label_dropdown_leaves_an_unchanged_set_alone_and_reapplies_the_search_on_a_rebuild(self) -> None:
-        _require_node("node is required to run the queue label dropdown")
+        require_node("node is required to run the queue label dropdown")
         populate = self._function(self._QUEUE, "populateFilterDropdowns")
         filt = self._function(self._QUEUE, "filterLabelDropdown")
         render = self._function(_CORE_JS, "renderIfChanged")
@@ -4901,7 +4900,7 @@ console.log(JSON.stringify({{ unchanged, stillUnchanged, rebuilt: writes === fir
 
 class TestRefreshPaths:
     def _run(self, tmp_path: Path, scenario: str) -> dict:
-        _require_node("node is required to run the page modules")
+        require_node("node is required to run the page modules")
         script = tmp_path / "scenario.mjs"
         script.write_text(_LOG_HARNESS_PRELUDE + scenario, encoding="utf-8")
         proc = subprocess.run(
@@ -4954,7 +4953,7 @@ class TestLaunchModalBadgeAndTooltip:
         assert start.group(1) == fallback.group(1)
 
     def _badge_classes(self, tier: str) -> list[str]:
-        _require_node("node is required to run the launch modal helpers")
+        require_node("node is required to run the launch modal helpers")
         src = _module_source("launch-modal")
         table = src[src.index("var _COMPLEXITY_COLORS = {") : src.index("var _CONFIRM_TIERS")]
         re_start = _CORE_JS.index("var _COLOR_CLASS_RE = ")
@@ -5010,7 +5009,7 @@ console.log(JSON.stringify(out));
     )
 
     def test_an_uppercase_query_in_the_url_matches_like_typed_text(self, tmp_path: Path) -> None:
-        _require_node("node is required to run the queue filters")
+        require_node("node is required to run the queue filters")
         queue = tmp_path / "pages" / "queue"
         queue.mkdir(parents=True)
         (tmp_path / "components").mkdir()

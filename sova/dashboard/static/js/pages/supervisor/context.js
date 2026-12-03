@@ -1,10 +1,10 @@
 // The Supervisor page's server values, from the template's page-data block (readPageData() in core/page.js). API
-// requests go through the global apiUrl() (core/api.js), the one place that scopes a path to the project.
+// requests and page links go through the globals apiUrl() and pageUrl() (core/api.js), which scope a path to the
+// project.
 // A leaf: it imports nothing from its siblings.
 
 // Read here, at module evaluation, so a malformed block is caught: a throw would abort the whole module graph before
-// initPageModules() could name the failure. Without the block the links and the graph fall back to the
-// unprefixed paths.
+// initPageModules() could name the failure. Without the block the drawer has no repository for its GitHub links.
 function _readData() {
   try {
     return readPageData();
@@ -16,5 +16,4 @@ function _readData() {
 
 const data = _readData();
 
-export const prefix = data.prefix || '';
 export const githubRepo = data.githubRepo;

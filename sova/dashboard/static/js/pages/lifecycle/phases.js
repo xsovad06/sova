@@ -109,8 +109,7 @@ export function renderPhaseHistory(data) {
     html += '<span class="text-xs ' + style.text + ' w-20">' + p.status + '</span>';
 
     if (p.task_run_id) {
-      var prefix = window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '';
-      html += '<a href="' + prefix + '/work/' + p.task_run_id + '" class="text-xs text-accent hover:underline">Run #' + p.task_run_id + '</a>';
+      html += '<a href="' + escapeHtml(pageUrl('/work/' + p.task_run_id)) + '" class="text-xs text-accent hover:underline">Run #' + p.task_run_id + '</a>';
     }
     if (p.cost_usd) {
       html += '<span class="text-xs text-accent-green">$' + parseFloat(p.cost_usd || 0).toFixed(4) + '</span>';

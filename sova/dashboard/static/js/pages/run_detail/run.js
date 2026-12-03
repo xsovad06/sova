@@ -89,11 +89,10 @@ function renderRunDetail(run, steps) {
 
   var chainEl = document.getElementById('resume-chain');
   if (run.resumed_from_id) {
-    var prefix = window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '';
     chainEl.classList.remove('hidden');
     chainEl.innerHTML = '<div class="text-xs text-gray-500 flex items-center gap-2">' +
       '<span class="text-accent-purple">Resumed from</span>' +
-      '<a href="' + prefix + '/work/' + run.resumed_from_id + '" class="text-accent hover:underline">Run #' + run.resumed_from_id + '</a>' +
+      '<a href="' + escapeHtml(pageUrl('/work/' + run.resumed_from_id)) + '" class="text-accent hover:underline">Run #' + run.resumed_from_id + '</a>' +
     '</div>';
   }
 

@@ -86,7 +86,7 @@ async function skipSpec() {
       return;
     }
     showToast('Spec skipped: developer agent starting', 'info');
-    setTimeout(function() { window.location.href = (window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '') + '/work'; }, 1500);
+    setTimeout(function() { window.location.href = pageUrl('/work'); }, 1500);
   } catch (e) {
     showToast('Failed to skip spec: ' + e.message, 'error');
   }

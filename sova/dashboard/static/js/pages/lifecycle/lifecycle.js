@@ -48,8 +48,7 @@ function renderPhaseDetail(data, phase) {
     html += '<div class="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">';
 
     if (record.task_run_id) {
-      var prefix = window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '';
-      html += '<div><span class="text-gray-500">Run:</span> <a href="' + prefix + '/work/' + record.task_run_id + '" class="text-accent hover:underline">#' + record.task_run_id + '</a></div>';
+      html += '<div><span class="text-gray-500">Run:</span> <a href="' + escapeHtml(pageUrl('/work/' + record.task_run_id)) + '" class="text-accent hover:underline">#' + record.task_run_id + '</a></div>';
     }
     if (record.cost_usd) {
       html += '<div><span class="text-gray-500">Cost:</span> <span class="text-accent-green">$' + parseFloat(record.cost_usd || 0).toFixed(4) + '</span></div>';

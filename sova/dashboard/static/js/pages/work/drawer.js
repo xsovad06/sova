@@ -239,7 +239,7 @@ function _render() {
     // Another login owns it (#1594): its card and this drawer offer no write action.
     ['Owned by', entry.owner ? '<span class="break-words">' + escapeHtml(entry.owner) + ' (read-only)</span>' : ''],
     ['Last run', last ? '<span class="flex flex-wrap items-center gap-1">' + lastRunHtml(entry, true) +
-      '<a class="text-accent hover:underline" href="' + (window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '') + '/work/' + last.run_id + '">details</a></span>' : ''],
+      '<a class="text-accent hover:underline" href="' + escapeHtml(pageUrl('/work/' + last.run_id)) + '">details</a></span>' : ''],
   ]);
   // The run status and the buttons are their own block under the title, so a phone sheet can pin them to its bottom
   // edge (style.css, "Phone Shell"); on a wide screen the block continues the header with the same 0.5rem gap.

@@ -249,6 +249,6 @@
 
 {% block scripts %}
 <script src="/static/d3.min.js"></script>
-<script type="application/json" id="page-data">{{ {"prefix": prefix|default(""), "githubRepo": github_repo}|tojson }}</script>
+<script type="application/json" id="page-data">{{ {"githubRepo": github_repo}|tojson }}</script>
 <script type="module" src="/static/js/pages/supervisor/index.js"></script>
 {% endblock %}
