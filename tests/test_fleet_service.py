@@ -12,15 +12,15 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from sova.config.models import FleetConfig
-from sova.dashboard.services.fleet_service import (
-    FleetInsights,
-    FleetService,
-)
 from sova.db.models import (
     Base,
     FailureRecord,
     StepExecution,
     TaskRun,
+)
+from sova.oversight.fleet import (
+    FleetInsights,
+    FleetService,
 )
 
 
@@ -135,7 +135,7 @@ class TestSettingsMeta:
 class TestFleetServiceEmptyRegistry:
     async def test_empty_registry(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """No registered projects returns empty insights."""
-        monkeypatch.setattr("sova.dashboard.services.fleet_service.list_projects", dict)
+        monkeypatch.setattr("sova.oversight.fleet.list_projects", dict)
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
         result = await svc.get_insights()
 
@@ -159,7 +159,7 @@ class TestFleetServiceMissingDB:
         project_dir.mkdir()
 
         monkeypatch.setattr(
-            "sova.dashboard.services.fleet_service.list_projects",
+            "sova.oversight.fleet.list_projects",
             lambda: {"proj-a": str(project_dir)},
         )
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
@@ -199,7 +199,7 @@ class TestFleetServiceSingleProject:
         await _insert_rows(db_path, failures)
 
         monkeypatch.setattr(
-            "sova.dashboard.services.fleet_service.list_projects",
+            "sova.oversight.fleet.list_projects",
             lambda: {"alpha": str(project_dir)},
         )
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
@@ -262,7 +262,7 @@ class TestFleetServiceMultiProject:
         )
 
         monkeypatch.setattr(
-            "sova.dashboard.services.fleet_service.list_projects",
+            "sova.oversight.fleet.list_projects",
             lambda: {"proj-a": str(proj_a), "proj-b": str(proj_b)},
         )
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
@@ -294,7 +294,7 @@ class TestFleetServiceIncompatibleDB:
         await engine.dispose()
 
         monkeypatch.setattr(
-            "sova.dashboard.services.fleet_service.list_projects",
+            "sova.oversight.fleet.list_projects",
             lambda: {"broken": str(project_dir)},
         )
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
@@ -310,7 +310,7 @@ class TestFleetServiceIncompatibleDB:
 class TestFleetServiceCaching:
     async def test_cache_returns_same_result(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Cached result is returned within TTL."""
-        monkeypatch.setattr("sova.dashboard.services.fleet_service.list_projects", dict)
+        monkeypatch.setattr("sova.oversight.fleet.list_projects", dict)
         svc = FleetService(FleetConfig(cache_ttl_seconds=300))
 
         first = await svc.get_insights()
@@ -319,7 +319,7 @@ class TestFleetServiceCaching:
 
     async def test_concurrent_callers_reuse_cache_after_lock(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Second caller hitting the lock re-check returns cached result (line 133)."""
-        monkeypatch.setattr("sova.dashboard.services.fleet_service.list_projects", dict)
+        monkeypatch.setattr("sova.oversight.fleet.list_projects", dict)
         svc = FleetService(FleetConfig(cache_ttl_seconds=300))
 
         scan_count = 0
@@ -344,7 +344,7 @@ class TestFleetServiceCaching:
 
     async def test_force_refresh_bypasses_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """force_refresh=True always re-scans."""
-        monkeypatch.setattr("sova.dashboard.services.fleet_service.list_projects", dict)
+        monkeypatch.setattr("sova.oversight.fleet.list_projects", dict)
         svc = FleetService(FleetConfig(cache_ttl_seconds=300))
 
         first = await svc.get_insights()
@@ -379,7 +379,7 @@ class TestFleetServiceRetries:
         )
 
         monkeypatch.setattr(
-            "sova.dashboard.services.fleet_service.list_projects",
+            "sova.oversight.fleet.list_projects",
             lambda: {"retries": str(project_dir)},
         )
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
@@ -399,7 +399,7 @@ class TestFleetServiceZeroCosts:
         await _create_project_db(db_path)
 
         monkeypatch.setattr(
-            "sova.dashboard.services.fleet_service.list_projects",
+            "sova.oversight.fleet.list_projects",
             lambda: {"empty-db": str(project_dir)},
         )
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
@@ -437,7 +437,7 @@ class TestFleetServiceFailureClusters:
             )
 
         monkeypatch.setattr(
-            "sova.dashboard.services.fleet_service.list_projects",
+            "sova.oversight.fleet.list_projects",
             lambda: {"alpha": str(tmp_path / "alpha"), "beta": str(tmp_path / "beta")},
         )
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
@@ -453,7 +453,7 @@ class TestFleetServiceFailureClusters:
 class TestFleetServiceNormalization:
     async def test_normalize_error_clustering(self) -> None:
         """Failures differing only in IDs/paths/numbers cluster under one pattern."""
-        from sova.dashboard.services.fleet_service import _normalize_error
+        from sova.oversight.fleet import _normalize_error
 
         # UUID substitution
         msg_a = "DB error: connection 550e8400-e29b-41d4-a716-446655440000 timed out"
@@ -514,7 +514,7 @@ class TestFleetServiceNormalization:
         )
 
         monkeypatch.setattr(
-            "sova.dashboard.services.fleet_service.list_projects",
+            "sova.oversight.fleet.list_projects",
             lambda: {"norm": str(project_dir)},
         )
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
@@ -533,7 +533,7 @@ class TestFleetServiceAllSkipped:
         proj.mkdir()
 
         monkeypatch.setattr(
-            "sova.dashboard.services.fleet_service.list_projects",
+            "sova.oversight.fleet.list_projects",
             lambda: {"ghost": str(proj)},
         )
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
@@ -578,7 +578,7 @@ class TestFleetServiceQueryTimeout:
             await asyncio.sleep(10)
 
         monkeypatch.setattr(
-            "sova.dashboard.services.fleet_service.list_projects",
+            "sova.oversight.fleet.list_projects",
             lambda: {"slow": str(project_dir)},
         )
 
@@ -602,7 +602,7 @@ class TestFleetServiceQueryRunsFailed:
         await _create_minimal_db(db_path)
 
         monkeypatch.setattr(
-            "sova.dashboard.services.fleet_service.list_projects",
+            "sova.oversight.fleet.list_projects",
             lambda: {"bad-runs": str(project_dir)},
         )
 
@@ -625,7 +625,7 @@ class TestFleetServiceQueryStepsFailed:
         await _create_minimal_db(db_path)
 
         monkeypatch.setattr(
-            "sova.dashboard.services.fleet_service.list_projects",
+            "sova.oversight.fleet.list_projects",
             lambda: {"bad-steps": str(project_dir)},
         )
 
@@ -648,7 +648,7 @@ class TestFleetServiceQueryFailuresFailed:
         await _create_minimal_db(db_path)
 
         monkeypatch.setattr(
-            "sova.dashboard.services.fleet_service.list_projects",
+            "sova.oversight.fleet.list_projects",
             lambda: {"bad-fail": str(project_dir)},
         )
 
@@ -670,7 +670,7 @@ class TestFleetServiceQueryResumedFailed:
         await _create_minimal_db(db_path)
 
         monkeypatch.setattr(
-            "sova.dashboard.services.fleet_service.list_projects",
+            "sova.oversight.fleet.list_projects",
             lambda: {"old-schema": str(project_dir)},
         )
 

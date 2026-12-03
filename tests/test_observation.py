@@ -424,26 +424,26 @@ class TestCollectAllProjects:
 class TestCollectFleetSlots:
     @pytest.mark.asyncio
     async def test_import_error_returns_default(self) -> None:
-        # Block the fleet_service module so the import inside _collect_fleet_slots raises ImportError
+        # Block the sova.oversight.fleet module so the import inside _collect_fleet_slots raises ImportError
         import sys
 
-        real_module = sys.modules.get("sova.dashboard.services.fleet_service")
-        sys.modules["sova.dashboard.services.fleet_service"] = None  # type: ignore[assignment]
+        real_module = sys.modules.get("sova.oversight.fleet")
+        sys.modules["sova.oversight.fleet"] = None  # type: ignore[assignment]
         try:
             result = await _collect_fleet_slots({})
             assert result == AgentSlotSummary()
         finally:
             if real_module is not None:
-                sys.modules["sova.dashboard.services.fleet_service"] = real_module
+                sys.modules["sova.oversight.fleet"] = real_module
             else:
-                sys.modules.pop("sova.dashboard.services.fleet_service", None)
+                sys.modules.pop("sova.oversight.fleet", None)
 
     @pytest.mark.asyncio
     async def test_happy_path_with_projects(self, tmp_path: Path) -> None:
         """Cover the fleet slots iteration and config load (lines 328-337)."""
         from dataclasses import dataclass
 
-        from sova.dashboard.services.fleet_service import FleetService
+        from sova.oversight.fleet import FleetService
 
         @dataclass
         class FakeInsights:
@@ -471,7 +471,7 @@ class TestCollectFleetSlots:
         """Cover the per-project config error handler (lines 335-336)."""
         from dataclasses import dataclass
 
-        from sova.dashboard.services.fleet_service import FleetService
+        from sova.oversight.fleet import FleetService
 
         @dataclass
         class FakeInsights:
@@ -498,7 +498,7 @@ class TestCollectFleetSlots:
 
     @pytest.mark.asyncio
     async def test_exception_returns_default(self) -> None:
-        from sova.dashboard.services.fleet_service import FleetService
+        from sova.oversight.fleet import FleetService
 
         with patch.object(FleetService, "get_insights", side_effect=RuntimeError("boom")):
             result = await _collect_fleet_slots({})

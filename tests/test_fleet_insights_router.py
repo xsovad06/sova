@@ -9,7 +9,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from sova.dashboard.routers.fleet_insights import _get_fleet_service
-from sova.dashboard.services.fleet_service import (
+from sova.oversight.fleet import (
     FailureCluster,
     FleetInsights,
     ProjectCostStat,

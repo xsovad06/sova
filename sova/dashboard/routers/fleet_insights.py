@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from sova.adapters.base import AdapterError
 from sova.config.loader import load_config
-from sova.dashboard.services.fleet_service import FleetService, build_issue_draft
+from sova.oversight.fleet import FleetService, build_issue_draft
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.api.fleet_insights")
