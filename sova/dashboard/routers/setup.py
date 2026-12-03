@@ -10,6 +10,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from sova.adapters import starter_milestones
 from sova.config.context import get_project_dir, resolve_project_dir_or_none
 from sova.config.loader import load_config
 from sova.config.models import DashboardConfig
@@ -478,7 +479,7 @@ async def create_milestones(req: CreateMilestonesRequest) -> dict:
     if not project.is_dir():
         raise HTTPException(status_code=404, detail=f"Directory not found: {project}")
 
-    return await setup_service.create_starter_milestones(project, titles=req.titles)
+    return await starter_milestones.create_starter_milestones(project, titles=req.titles)
 
 
 @router.post(
