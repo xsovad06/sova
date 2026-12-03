@@ -28,9 +28,11 @@ from sova.llm.backends import (
     Backend,
     backend_can_serve,
     detect_backend,
+    is_anthropic_model_id,
     routing_env_vars_present,
     tier_candidates_for,
     tier_for_known_candidate,
+    tier_for_shipped_default,
 )
 from sova.llm.complexity import ComplexityTier
 from sova.llm.errors import (
@@ -1186,8 +1188,13 @@ def resolve_alias(model: str, cfg: LLMConfig) -> str:
     ``tier_for_known_candidate``, so a pinned value whose backend has since
     drifted (#1029: pinned while Vertex-routed, then the deployment moved to
     firstParty/Bedrock without the pinned value being updated) is corrected
-    the same way. If no candidate is servable either, the value found above is
-    returned unchanged rather than ``None``.
+    the same way. A shipped default ID (``claude-sonnet-5-5``,
+    ``tier_for_shipped_default``) stands in for the bare tier default it
+    replaced (#1381): an entry for that tier (``"{backend}:sonnet"``, then
+    ``"sonnet"``) governs it when none is keyed by the ID itself, and reached
+    unmapped on VERTEX/BEDROCK it takes the tier's candidate. If no candidate
+    is servable either, the value found above is returned unchanged rather
+    than ``None``.
 
     An unmapped name, or a name mapped to itself, passes through unchanged and
     is never logged, so the default empty map reproduces today's resolution
@@ -1215,10 +1222,19 @@ def resolve_alias(model: str, cfg: LLMConfig) -> str:
     backend = detect_backend(cfg, env=env)
     aliases = cfg.model_aliases
     scoped_key = f"{backend.value}:{model}"
+    # The tier a shipped default ID replaced, set only when an entry for that bare tier supplies the value below.
+    former_tier: str | None = None
     if scoped_key in aliases:
         resolved, reason = aliases[scoped_key], "backend_scoped"
     elif model in aliases:
         resolved, reason = aliases[model], "explicit"
+    elif (former_key := _former_tier_alias_key(model, backend, aliases)) is not None:
+        # An unset key used to be the bare tier, so the operator's entry for that tier (``vertex:sonnet`` first,
+        # then ``sonnet``) governed it. It still does, after the ID was pinned (#1381); an entry keyed by the ID
+        # itself, matched above, wins over it.
+        former_tier = tier_for_shipped_default(model)
+        resolved = aliases[former_key]
+        reason = "explicit" if former_key == former_tier else "backend_scoped"
     else:
         resolved, reason = model, "passthrough"
 
@@ -1230,10 +1246,16 @@ def resolve_alias(model: str, cfg: LLMConfig) -> str:
         # known-candidate lookup or a pinned value whose backend has since
         # drifted off vertex is never recognized (CodeRabbit, PR #1106).
         lookup_model = resolved.removeprefix("vertex_ai/")
-        tier = model if model in TIER_NAMES else tier_for_known_candidate(lookup_model)
+        tier = model if model in TIER_NAMES else (former_tier or tier_for_known_candidate(lookup_model))
         needs_fix = tier is not None and (
             not backend_can_serve(backend, resolved) or (backend is Backend.FIRSTPARTY and resolved == model)
         )
+        if tier is None and reason == "passthrough" and backend in (Backend.VERTEX, Backend.BEDROCK):
+            # A shipped default ID (claude-sonnet-5-5) stands in for the bare tier the default used to be, so a
+            # project that never set the key keeps the Vertex or Bedrock candidate it resolved to before #1381.
+            # Only an unmapped value: a model_aliases entry for it is the operator's own choice and wins.
+            tier = tier_for_shipped_default(resolved)
+            needs_fix = tier is not None
         if needs_fix:
             if backend is Backend.FIRSTPARTY:
                 candidate = resolve_model_alias(tier)
@@ -1265,16 +1287,41 @@ def resolve_alias(model: str, cfg: LLMConfig) -> str:
     return resolved
 
 
+def _former_tier_alias_key(model: str, backend: Backend, aliases: dict[str, str]) -> str | None:
+    """The ``llm.model_aliases`` key an operator set for the bare tier *model* replaced, else None.
+
+    *model* must be a shipped default ID (``tier_for_shipped_default``). The backend-scoped key is tried before the
+    bare one, as ``resolve_alias()`` does for any name. A pinned shipped ID cannot be told from the default, so an
+    operator who pins ``claude-sonnet-5-5`` and also maps ``sonnet`` gets that mapping for the pinned ID too.
+    """
+    tier = tier_for_shipped_default(model)
+    if tier is None:
+        return None
+    return next((key for key in (f"{backend.value}:{tier}", tier) if key in aliases), None)
+
+
+# Providers whose backend serves no Claude model, so a Claude model ID sent there can only fail.
+_NO_CLAUDE_PROVIDERS = frozenset({"openai", "ollama"})
+
+
 def resolve_bare_tier_for_provider(model: str, cfg: LLMConfig) -> tuple[str, str] | None:
     """Return ``(model_id, "alias" | "fallback")`` for a bare tier on a non-Claude provider, else None.
 
     The one rule for a bare tier name (``sonnet``) under a provider that sends model strings straight to its
     backend (anything but claude-code and anthropic): run it through ``resolve_alias()``, and when that leaves
-    it unchanged, fall back to ``cfg.model`` if one is set. ``ReviewerRole`` applies it to the reviewer model
-    and the configured-models doctor check applies it to ``roles.reviewer_model``, so they cannot drift apart.
-    Returns None when the rule does not apply (Claude provider, not a tier, or nothing to substitute).
+    it unchanged, fall back to ``cfg.model`` if one is set. A shipped default ID (``claude-sonnet-5-5``,
+    ``tier_for_shipped_default``) takes the same rule on every such provider, so a project that never set the
+    key resolves exactly as it did with the bare ``sonnet`` default (a Vertex or Bedrock candidate, else
+    ``cfg.model``), and so does any Claude model ID under a provider that serves no Claude model (openai,
+    ollama) (#1126, #1381).
+    ``ReviewerRole`` applies it to the reviewer model and the configured-models doctor check applies it to
+    ``roles.reviewer_model``, so they cannot drift apart. Returns None when the rule does not apply (Claude
+    provider, not a tier, or nothing to substitute).
     """
-    if cfg.provider in ("claude-code", "anthropic") or model not in TIER_NAMES:
+    if cfg.provider in ("claude-code", "anthropic"):
+        return None
+    tier_like = model in TIER_NAMES or tier_for_shipped_default(model) is not None
+    if not tier_like and not (cfg.provider in _NO_CLAUDE_PROVIDERS and is_anthropic_model_id(model)):
         return None
     resolved_id = resolve_alias(model, cfg)
     if resolved_id != model:

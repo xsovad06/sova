@@ -1531,7 +1531,7 @@ class TestOpenAIOnlyModels:
         with patch("sova.config.loader.load_config", return_value=self._cfg(**mixed)):
             [row] = await mod._check_openai_models(tmp_path)
         assert not row.passed
-        assert "confidence.model=sonnet" in row.detail
+        assert "confidence.model=claude-sonnet-5-5" in row.detail
         assert "agent.model" not in row.detail
 
     async def test_codex_runtime_checks_the_runtime_fields_too(self, tmp_path: Path) -> None:

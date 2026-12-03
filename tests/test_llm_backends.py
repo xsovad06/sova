@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 from unittest.mock import patch
 
-from sova.config.models import LLMConfig
+from sova.config.models import DEFAULT_OPUS_MODEL, DEFAULT_SONNET_MODEL, LLMConfig
 from sova.llm.backends import (
     TIER_NAMES,
     Backend,
@@ -19,6 +19,7 @@ from sova.llm.backends import (
     routing_env_vars_present,
     tier_candidates_for,
     tier_for_known_candidate,
+    tier_for_shipped_default,
 )
 
 
@@ -186,6 +187,17 @@ class TestTierForKnownCandidate:
     def test_unknown_id_returns_none(self) -> None:
         assert tier_for_known_candidate("claude-opus-9-nonexistent") is None
         assert tier_for_known_candidate("opus") is None
+
+
+class TestTierForShippedDefault:
+    def test_literal_table_matches_the_config_defaults(self) -> None:
+        """backends.py keeps literal copies to stay a leaf; they must name the IDs models.py ships."""
+        assert tier_for_shipped_default(DEFAULT_OPUS_MODEL) == "opus"
+        assert tier_for_shipped_default(DEFAULT_SONNET_MODEL) == "sonnet"
+
+    def test_any_other_id_returns_none(self) -> None:
+        assert tier_for_shipped_default("claude-sonnet-4-6") is None
+        assert tier_for_shipped_default("sonnet") is None
 
 
 class TestTierCandidatesFor:

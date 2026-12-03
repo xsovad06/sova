@@ -31,7 +31,7 @@ class TestOversightConfig:
         assert cfg.auto_create_issues is False
         assert cfg.auto_triage is False
         assert cfg.persona_path == ""
-        assert cfg.analysis_model == "sonnet"
+        assert cfg.analysis_model == "claude-sonnet-5-5"
 
     def test_wake_interval_min_bound(self) -> None:
         with pytest.raises(ValidationError, match="wake_interval_minutes"):

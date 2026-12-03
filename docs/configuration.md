@@ -16,7 +16,7 @@ Key optional sections:
 
 ```toml
 [agent]
-model = "opus"              # LLM model for agent steps
+model = "claude-opus-5-5"   # LLM model for agent steps (pin an explicit ID)
 max_budget = 10.0           # Max USD per run ($10 default)
 
 [ci]

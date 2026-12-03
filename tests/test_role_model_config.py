@@ -16,9 +16,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.adapters.base import Task, TaskState
-from sova.config.models import LLMConfig, ProjectConfig, ReviewPanelConfig, RolesConfig, SupervisorConfig
+from sova.config.models import (
+    DEFAULT_SONNET_MODEL,
+    LLMConfig,
+    ProjectConfig,
+    ReviewPanelConfig,
+    RolesConfig,
+    SupervisorConfig,
+)
 from sova.config.settings_meta import get_meta
 from sova.core.context import ExecutionContext
+from sova.llm.backends import TIER_NAMES, Backend, tier_candidates_for
 from sova.llm.client import _ROLE_MODEL_FIELDS, _resolve_task_type_model, resolve_model
 from sova.llm.complexity import ComplexityTier
 from sova.llm.models import LLMResult
@@ -55,15 +63,15 @@ def _findings_response(summary: str = "OK") -> str:
 
 
 class TestRolesConfigDefaults:
-    def test_reviewer_model_defaults_to_sonnet(self) -> None:
-        assert RolesConfig().reviewer_model == "sonnet"
+    def test_reviewer_model_defaults_to_an_explicit_id(self) -> None:
+        assert RolesConfig().reviewer_model == "claude-sonnet-5-5"
 
     def test_developer_model_defaults_to_empty(self) -> None:
         """Empty so complexity routing keeps working for the developer role."""
         assert RolesConfig().developer_model == ""
 
-    def test_planner_model_defaults_to_sonnet(self) -> None:
-        assert RolesConfig().planner_model == "sonnet"
+    def test_planner_model_defaults_to_an_explicit_id(self) -> None:
+        assert RolesConfig().planner_model == "claude-sonnet-5-5"
 
     def test_env_prefix_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("SOVA_ROLES_REVIEWER_MODEL", "haiku")
@@ -142,11 +150,13 @@ class TestPerTierParity:
             agent_model="claude-opus-4-6",
         ) == route_model(tier, llm_config=llm_cfg, agent_model="claude-opus-4-6")
 
-    def test_reviewer_stock_config_resolves_to_sonnet(self) -> None:
-        assert resolve_model("reviewer", RolesConfig()) == ("sonnet", "role:reviewer->sonnet")
+    def test_reviewer_stock_config_resolves_to_its_default(self) -> None:
+        default = RolesConfig().reviewer_model
+        assert resolve_model("reviewer", RolesConfig()) == (default, f"role:reviewer->{default}")
 
-    def test_planner_stock_config_resolves_to_sonnet(self) -> None:
-        assert resolve_model("planner", RolesConfig()) == ("sonnet", "role:planner->sonnet")
+    def test_planner_stock_config_resolves_to_its_default(self) -> None:
+        default = RolesConfig().planner_model
+        assert resolve_model("planner", RolesConfig()) == (default, f"role:planner->{default}")
 
 
 # ---------------------------------------------------------------------------
@@ -155,8 +165,8 @@ class TestPerTierParity:
 
 
 class TestReviewerModelResolution:
-    def test_stock_config_uses_sonnet(self, tmp_path: Path) -> None:
-        assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path)) == "sonnet"
+    def test_stock_config_uses_its_default(self, tmp_path: Path) -> None:
+        assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path)) == RolesConfig().reviewer_model
 
     def test_configured_reviewer_model_is_used(self, tmp_path: Path) -> None:
         config = ProjectConfig(roles=RolesConfig(reviewer_model="haiku"))
@@ -253,9 +263,36 @@ class TestReviewerModelProviderAwareFallback:
     any backend other than Claude Code / the Anthropic API's own alias table. A
     non-Claude llm.provider must fall back to its own configured llm.model instead."""
 
-    def test_stock_reviewer_model_falls_back_to_llm_model_for_openai(self, tmp_path: Path) -> None:
-        config = ProjectConfig(llm=LLMConfig(provider="openai", model="gpt-5"))
+    @pytest.mark.parametrize(
+        "reviewer_model", [DEFAULT_SONNET_MODEL, "sonnet", "claude-opus-4-6"], ids=["stock-default", "bare-alias", "id"]
+    )
+    @pytest.mark.parametrize("provider", ["openai", "ollama"])
+    def test_claude_reviewer_model_falls_back_to_llm_model_on_a_non_claude_provider(
+        self, tmp_path: Path, provider: str, reviewer_model: str
+    ) -> None:
+        config = ProjectConfig(
+            roles=RolesConfig(reviewer_model=reviewer_model), llm=LLMConfig(provider=provider, model="gpt-5")
+        )
         assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config)) == "gpt-5"
+
+    @pytest.mark.parametrize("provider", ["litellm", "hybrid"])
+    def test_stock_default_falls_back_like_the_bare_tier_it_replaced(self, tmp_path: Path, provider: str) -> None:
+        """A project that never set roles.reviewer_model resolves as it did with the bare ``sonnet`` default."""
+        config = ProjectConfig(llm=LLMConfig(provider=provider, model="gpt-5"))
+        assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config)) == "gpt-5"
+
+    def test_operator_claude_id_passes_through_a_provider_that_can_route_it(self, tmp_path: Path) -> None:
+        """LiteLLM can route a Claude ID to Anthropic, so an ID the operator chose is sent as-is."""
+        config = ProjectConfig(
+            roles=RolesConfig(reviewer_model="claude-opus-4-6"), llm=LLMConfig(provider="litellm", model="gpt-5")
+        )
+        assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config)) == "claude-opus-4-6"
+
+    def test_stock_default_resolves_to_a_vertex_candidate(self, tmp_path: Path) -> None:
+        """The pinned default still expands to the Vertex candidate the bare ``sonnet`` default did (#1381)."""
+        config = ProjectConfig(llm=LLMConfig(provider="vertex", model="vertex_ai/gemini-2.5-pro"))
+        resolved = ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config))
+        assert resolved == f"vertex_ai/{tier_candidates_for(Backend.VERTEX, 'sonnet')[0]}"
 
     def test_explicit_reviewer_model_alias_resolves_to_its_own_vertex_candidate(self, tmp_path: Path) -> None:
         """An explicitly configured but still-bare alias ("opus") is resolved through
@@ -280,11 +317,13 @@ class TestReviewerModelProviderAwareFallback:
     def test_anthropic_provider_keeps_bare_alias(self, tmp_path: Path) -> None:
         """The Anthropic API provider resolves bare aliases itself (resolve_model_alias),
         so it is excluded from the override."""
-        config = ProjectConfig(llm=LLMConfig(provider="anthropic", model="claude-sonnet-5"))
+        config = ProjectConfig(
+            roles=RolesConfig(reviewer_model="sonnet"), llm=LLMConfig(provider="anthropic", model="claude-sonnet-5")
+        )
         assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config)) == "sonnet"
 
     def test_claude_code_provider_keeps_bare_alias(self, tmp_path: Path) -> None:
-        config = ProjectConfig(llm=LLMConfig(provider="claude-code"))
+        config = ProjectConfig(roles=RolesConfig(reviewer_model="sonnet"), llm=LLMConfig(provider="claude-code"))
         assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config)) == "sonnet"
 
 
@@ -318,12 +357,12 @@ class TestPanelDefaultModel:
         mock_invoke.assert_awaited_once()
         assert mock_invoke.call_args[1]["model"] == "haiku"
 
-    async def test_stock_default_is_sonnet(self) -> None:
+    async def test_stock_default_is_the_pinned_sonnet_id(self) -> None:
         panel_config = ReviewPanelConfig(enabled=True, dimensions=["correctness"])
-        assert _group_dimensions_by_model(["correctness"], panel_config) == [("sonnet", ["correctness"])]
+        assert _group_dimensions_by_model(["correctness"], panel_config) == [(DEFAULT_SONNET_MODEL, ["correctness"])]
 
         with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock) as mock_invoke:
-            mock_invoke.return_value = LLMResult(text=_findings_response(), model="sonnet")
+            mock_invoke.return_value = LLMResult(text=_findings_response(), model=DEFAULT_SONNET_MODEL)
             await run_panel_review(
                 task=_task(),
                 diff="small diff",
@@ -332,7 +371,7 @@ class TestPanelDefaultModel:
             )
 
         mock_invoke.assert_awaited_once()
-        assert mock_invoke.call_args[1]["model"] == "sonnet"
+        assert mock_invoke.call_args[1]["model"] == DEFAULT_SONNET_MODEL
 
     async def test_dimension_pin_wins_over_default(self) -> None:
         panel_config = ReviewPanelConfig(
@@ -384,8 +423,8 @@ class TestPlannerModelResolution:
         )
         return SupervisorPlanner(config=config, project_dir=tmp_path, session_factory=MagicMock())
 
-    def test_stock_config_uses_default_model(self, tmp_path: Path) -> None:
-        assert self._planner(tmp_path)._resolve_model() == _DEFAULT_MODEL
+    def test_stock_config_uses_its_default(self, tmp_path: Path) -> None:
+        assert self._planner(tmp_path)._resolve_model() == RolesConfig().planner_model
 
     def test_configured_planner_model_is_used(self, tmp_path: Path) -> None:
         assert self._planner(tmp_path, RolesConfig(planner_model="opus"))._resolve_model() == "opus"
@@ -393,6 +432,11 @@ class TestPlannerModelResolution:
     def test_empty_planner_model_falls_back_to_literal(self, tmp_path: Path) -> None:
         planner = self._planner(tmp_path, RolesConfig(planner_model=""))
         assert planner._resolve_model() == _DEFAULT_MODEL
+
+    def test_literal_fallback_is_the_pinned_setting_default(self) -> None:
+        """The fallback for an empty planner_model is the same explicit ID, never a bare tier (#1381)."""
+        assert _DEFAULT_MODEL == RolesConfig().planner_model
+        assert _DEFAULT_MODEL not in TIER_NAMES
 
 
 # ---------------------------------------------------------------------------
@@ -1155,9 +1199,11 @@ class TestPinAll:
                 "agent.fallback_models": ["sonnet", "claude-haiku-5-5"],
                 "roles.developer_fallback_models": ["haiku"],
                 "llm.routing.extraction": "haiku",
+                "roles.triage_model": "sonnet",
+                "roles.planner_model": "sonnet",
+                "confidence.model": "sonnet",
             },
         )
-        # roles.triage_model, roles.planner_model, confidence.model and oversight.analysis_model default to "sonnet".
         assert len(short_name_settings(load_config(tmp_path))) >= 8
 
         result = await pin_short_names(tmp_path)
@@ -1177,6 +1223,7 @@ class TestPinAll:
         from sova.config.loader import load_config
         from sova.settings.store import pin_short_names
 
+        await _store_rows(tmp_path, {"roles.planner_model": "sonnet", "roles.triage_model": "sonnet"})
         result = await pin_short_names(tmp_path, keys=["roles.planner_model"])
 
         assert result["pinned"] == {"roles.planner_model": "claude-sonnet-5-5"}
@@ -1187,7 +1234,7 @@ class TestPinAll:
         from sova.config.loader import load_config
         from sova.settings.store import pin_short_names
 
-        await _store_rows(tmp_path, {"llm.resolve_tier_aliases": False})
+        await _store_rows(tmp_path, {"llm.resolve_tier_aliases": False, "roles.triage_model": "sonnet"})
         catalog = ["claude-sonnet-5-5", "claude-haiku-5-5"]
         result = await pin_short_names(tmp_path, keys=["roles.triage_model"], catalog=catalog)
 
@@ -1219,7 +1266,7 @@ class TestPinAll:
         from sova.config.loader import load_config
         from sova.settings import store
 
-        await _store_rows(tmp_path, {"llm.routing.simplify": "haiku"})
+        await _store_rows(tmp_path, {"llm.routing.simplify": "haiku", "roles.reviewer_model": "sonnet"})
         with patch.object(store, "_write_routing_rows_to_completion", side_effect=OSError("down")):
             result = await store.pin_short_names(tmp_path)
 
@@ -1232,7 +1279,7 @@ class TestPinAll:
         from sova.config.loader import load_config
         from sova.settings.store import pin_short_names
 
-        await _store_rows(tmp_path, {"llm.resolve_tier_aliases": False})
+        await _store_rows(tmp_path, {"llm.resolve_tier_aliases": False, "roles.triage_model": "sonnet"})
         catalog = ["claude-sonnet-5-5", "claude-sonnet-5-2"]
         result = await pin_short_names(tmp_path, keys=["roles.triage_model"], catalog=catalog)
 

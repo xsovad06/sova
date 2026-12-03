@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from sova.adapters.base import Task, TaskState
-from sova.config.models import ProjectConfig, ReviewPanelConfig
+from sova.config.models import DEFAULT_SONNET_MODEL, ProjectConfig, ReviewPanelConfig
 from sova.core.context import ExecutionContext
 from sova.llm.models import LLMResult
 from sova.roles.panel_review import (
@@ -232,7 +232,7 @@ class TestRunPanelReview:
         with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
             result = await _run(panel_config, files=["a.py", "b.py"])
 
-        assert calls == [("sonnet", "review_panel")]
+        assert calls == [(DEFAULT_SONNET_MODEL, "review_panel")]
         assert len(result.findings) == 2
         assert result.total_cost == Decimal("0.01")
         assert "correctness: One bug" in result.summary
@@ -282,7 +282,7 @@ class TestRunPanelReview:
         with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
             await _run(panel_config)
 
-        assert [model for model, _ in calls] == ["sonnet", "opus"]
+        assert [model for model, _ in calls] == [DEFAULT_SONNET_MODEL, "opus"]
         sonnet_prompt, opus_prompt = calls[0][1], calls[1][1]
         assert "### correctness" in sonnet_prompt
         assert "### design" in sonnet_prompt
@@ -558,7 +558,7 @@ class TestRunPanelReview:
                 budget_remaining=Decimal("0.02"),
             )
 
-        assert called_models == ["sonnet"]
+        assert called_models == [DEFAULT_SONNET_MODEL]
         assert len(result.findings) == 1
 
     async def test_deduplication_across_dimensions(self) -> None:
@@ -603,7 +603,7 @@ class TestRunPanelReview:
         assert len(result.findings) >= 1
         assert result.findings[0].severity == 10
         # The haiku group never runs: the critical finding short-circuits it
-        assert called_models == ["sonnet"]
+        assert called_models == [DEFAULT_SONNET_MODEL]
 
     async def test_critical_finding_exits_early_per_dimension(self) -> None:
         """combined=False: a severity 10 finding stops the remaining dimensions."""
@@ -982,7 +982,7 @@ class TestGroupDimensionsByModel:
     def test_default_config_yields_one_group(self) -> None:
         config = ReviewPanelConfig()
         groups = _group_dimensions_by_model(list(config.dimensions), config)
-        assert groups == [("sonnet", list(config.dimensions))]
+        assert groups == [(DEFAULT_SONNET_MODEL, list(config.dimensions))]
 
     def test_overrides_split_groups_in_order(self) -> None:
         config = ReviewPanelConfig(
@@ -990,7 +990,7 @@ class TestGroupDimensionsByModel:
             dimension_models={"security": "opus"},
         )
         groups = _group_dimensions_by_model(["correctness", "security", "design"], config)
-        assert groups == [("sonnet", ["correctness", "design"]), ("opus", ["security"])]
+        assert groups == [(DEFAULT_SONNET_MODEL, ["correctness", "design"]), ("opus", ["security"])]
 
     def test_no_dimensions_yields_no_groups(self) -> None:
         assert _group_dimensions_by_model([], ReviewPanelConfig()) == []

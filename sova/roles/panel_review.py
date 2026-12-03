@@ -18,7 +18,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, TypeVar
 
 from sova.adapters.base import Task
-from sova.config.models import ReviewPanelConfig
+from sova.config.models import DEFAULT_SONNET_MODEL, ReviewPanelConfig
 from sova.llm.client import invoke
 from sova.llm.errors import was_content_filtered
 from sova.llm.guard import PromptInjectionError
@@ -49,7 +49,7 @@ if TYPE_CHECKING:
 
 log = get_logger(component="role.panel_review")
 
-_DEFAULT_MODEL = "sonnet"
+_DEFAULT_MODEL = DEFAULT_SONNET_MODEL
 _CRITICAL_SEVERITY = 9
 # A panel call is tried at most this many times (one retry) before its chunk is reported unreviewed.
 _PANEL_CALL_ATTEMPTS = 2
@@ -755,7 +755,7 @@ async def run_panel_review(
     cwd: Path | str | None = None,
     budget_remaining: Decimal | None = None,
     addressed_findings: list[dict] | None = None,
-    default_model: str = "sonnet",
+    default_model: str = _DEFAULT_MODEL,
     revise_at: int = _SEVERITY_MEDIUM,
     result: ReviewResult | None = None,
 ) -> ReviewResult:
