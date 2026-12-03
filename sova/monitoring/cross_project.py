@@ -112,7 +112,7 @@ class MetricsSnapshotWriter:
         if self._get_metrics is not None:
             data = self._get_metrics()
         else:
-            from sova.dashboard.services.resource_service import get_system_metrics
+            from sova.monitoring.system_metrics import get_system_metrics
 
             data = get_system_metrics()
         return data if data.get("available") else None

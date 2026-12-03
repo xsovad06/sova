@@ -176,13 +176,13 @@ class TestResourceService:
         assert result is None
 
     def test_get_live_metrics_no_agent(self) -> None:
-        from sova.dashboard.services.resource_service import get_live_metrics
+        from sova.monitoring.system_metrics import get_live_metrics
 
         result = get_live_metrics(99999)
         assert result is None
 
     def test_get_live_metrics_no_collector(self) -> None:
-        from sova.dashboard.services.resource_service import get_live_metrics
+        from sova.monitoring.system_metrics import get_live_metrics
         from sova.runs.pool import AgentState, get_project_agents
 
         pa = get_project_agents()
@@ -200,8 +200,8 @@ class TestResourceService:
             del pa.agents[777]
 
     def test_get_live_metrics_with_collector(self) -> None:
-        from sova.dashboard.services.resource_service import get_live_metrics
         from sova.monitoring.models import ResourceSample
+        from sova.monitoring.system_metrics import get_live_metrics
         from sova.runs.pool import AgentState, get_project_agents
 
         pa = get_project_agents()
@@ -231,7 +231,7 @@ class TestResourceService:
             del pa.agents[778]
 
     def test_get_live_metrics_empty_samples(self) -> None:
-        from sova.dashboard.services.resource_service import get_live_metrics
+        from sova.monitoring.system_metrics import get_live_metrics
         from sova.runs.pool import AgentState, get_project_agents
 
         pa = get_project_agents()
@@ -250,7 +250,7 @@ class TestResourceService:
             del pa.agents[779]
 
     def test_get_system_info(self) -> None:
-        from sova.dashboard.services.resource_service import get_system_info
+        from sova.monitoring.system_metrics import get_system_info
 
         info = get_system_info()
         assert "cpu_count" in info
@@ -317,7 +317,7 @@ class TestNoCpuReadingYet:
         return agent
 
     def test_live_metrics_report_null_cpu_with_the_memory_reading(self) -> None:
-        from sova.dashboard.services.resource_service import get_live_metrics
+        from sova.monitoring.system_metrics import get_live_metrics
         from sova.runs.pool import get_project_agents
 
         pa = get_project_agents()
@@ -329,7 +329,7 @@ class TestNoCpuReadingYet:
         assert result == {"run_id": 880, "cpu_percent": None, "memory_rss_bytes": 150_000_000}
 
     def test_system_metrics_report_null_agent_cpu(self) -> None:
-        from sova.dashboard.services.resource_service import _metrics_cache, get_system_metrics
+        from sova.monitoring.system_metrics import _metrics_cache, get_system_metrics
         from sova.runs.pool import get_project_agents
 
         _metrics_cache.clear()
@@ -578,7 +578,7 @@ class TestResourceRouterErrors:
     async def test_live_metrics_endpoint_500_on_service_error(self, client: AsyncClient) -> None:
         from unittest.mock import patch
 
-        target = "sova.dashboard.routers.resources.resource_service.get_live_metrics"
+        target = "sova.monitoring.system_metrics.get_live_metrics"
         with patch(target, side_effect=RuntimeError("oops")):
             resp = await client.get("/api/resources/live/1")
         assert resp.status_code == 500
@@ -588,7 +588,7 @@ class TestResourceRouterErrors:
     async def test_system_info_endpoint_500_on_service_error(self, client: AsyncClient) -> None:
         from unittest.mock import patch
 
-        target = "sova.dashboard.routers.resources.resource_service.get_system_info"
+        target = "sova.monitoring.system_metrics.get_system_info"
         with patch(target, side_effect=RuntimeError("oops")):
             resp = await client.get("/api/resources/system")
         assert resp.status_code == 500
@@ -823,12 +823,12 @@ class TestAgentLiveMetrics:
 
 class TestSystemMetricsService:
     def setup_method(self) -> None:
-        import sova.dashboard.services.resource_service as rs
+        import sova.monitoring.system_metrics as rs
 
         rs._metrics_cache.clear()
 
     def test_returns_available_and_system_data(self) -> None:
-        from sova.dashboard.services.resource_service import get_system_metrics
+        from sova.monitoring.system_metrics import get_system_metrics
 
         result = get_system_metrics()
         assert result["available"] is True
@@ -849,7 +849,7 @@ class TestSystemMetricsService:
         """memory_used_bytes must equal total - available, matching percent."""
         from unittest.mock import patch
 
-        from sova.dashboard.services.resource_service import get_system_metrics
+        from sova.monitoring.system_metrics import get_system_metrics
 
         mock_mem = MagicMock()
         mock_mem.total = 16_000_000_000
@@ -857,7 +857,7 @@ class TestSystemMetricsService:
         mock_mem.used = 5_000_000_000  # macOS "active" only: should NOT be used
         mock_mem.percent = 75.0
 
-        with patch("sova.dashboard.services.resource_service.psutil.virtual_memory", return_value=mock_mem):
+        with patch("sova.monitoring.system_metrics.psutil.virtual_memory", return_value=mock_mem):
             result = get_system_metrics()
 
         sys = result["system"]
@@ -865,7 +865,7 @@ class TestSystemMetricsService:
         assert sys["memory_used_bytes"] != 5_000_000_000  # not the raw .used field
 
     def test_agent_slots_empty(self) -> None:
-        from sova.dashboard.services.resource_service import get_system_metrics
+        from sova.monitoring.system_metrics import get_system_metrics
 
         result = get_system_metrics()
         assert result["agent_slots"]["used"] >= 0
@@ -873,8 +873,8 @@ class TestSystemMetricsService:
         assert isinstance(result["agents"], list)
 
     def test_with_running_agent_and_collector(self) -> None:
-        from sova.dashboard.services.resource_service import get_system_metrics
         from sova.monitoring.models import ResourceSample
+        from sova.monitoring.system_metrics import get_system_metrics
         from sova.runs.pool import AgentState, get_project_agents
 
         pa = get_project_agents()
@@ -907,7 +907,7 @@ class TestSystemMetricsService:
             del pa.agents[900]
 
     def test_with_agent_no_collector(self) -> None:
-        from sova.dashboard.services.resource_service import get_system_metrics
+        from sova.monitoring.system_metrics import get_system_metrics
         from sova.runs.pool import AgentState, get_project_agents
 
         pa = get_project_agents()
@@ -925,7 +925,7 @@ class TestSystemMetricsService:
             del pa.agents[901]
 
     def test_load_avg_present_on_unix(self) -> None:
-        from sova.dashboard.services.resource_service import get_system_metrics
+        from sova.monitoring.system_metrics import get_system_metrics
 
         result = get_system_metrics()
         # On macOS/Linux, load_avg should be a list of 3 floats
@@ -936,9 +936,9 @@ class TestSystemMetricsService:
     def test_psutil_unavailable_returns_not_available(self) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.resource_service import get_system_metrics
+        from sova.monitoring.system_metrics import get_system_metrics
 
-        target = "sova.dashboard.services.resource_service.psutil.cpu_percent"
+        target = "sova.monitoring.system_metrics.psutil.cpu_percent"
         with patch(target, side_effect=RuntimeError("no psutil")):
             result = get_system_metrics()
         assert result["available"] is False
@@ -948,9 +948,9 @@ class TestSystemMetricsService:
 
         import psutil
 
-        from sova.dashboard.services.resource_service import get_system_metrics
+        from sova.monitoring.system_metrics import get_system_metrics
 
-        target = "sova.dashboard.services.resource_service.psutil.cpu_percent"
+        target = "sova.monitoring.system_metrics.psutil.cpu_percent"
         with patch(target, side_effect=psutil.AccessDenied(pid=1)):
             result = get_system_metrics()
         assert result["available"] is False
@@ -958,7 +958,7 @@ class TestSystemMetricsService:
 
 class TestSystemMetricsRouter:
     def setup_method(self) -> None:
-        import sova.dashboard.services.resource_service as rs
+        import sova.monitoring.system_metrics as rs
 
         rs._metrics_cache.clear()
 
@@ -976,7 +976,7 @@ class TestSystemMetricsRouter:
     async def test_system_metrics_endpoint_500(self, client: AsyncClient) -> None:
         from unittest.mock import patch
 
-        target = "sova.dashboard.routers.resources.resource_service.get_system_metrics"
+        target = "sova.monitoring.system_metrics.get_system_metrics"
         with patch(target, side_effect=RuntimeError("oops")):
             resp = await client.get("/api/resources/system/metrics")
         assert resp.status_code == 500
@@ -985,22 +985,22 @@ class TestSystemMetricsRouter:
 
 class TestSystemMetricsHistory:
     def setup_method(self) -> None:
-        import sova.dashboard.services.resource_service as rs
+        import sova.monitoring.system_metrics as rs
 
         rs._metrics_cache.clear()
 
     def test_expired_cache_entries_are_evicted(self) -> None:
         import time
 
-        import sova.dashboard.services.resource_service as rs
+        import sova.monitoring.system_metrics as rs
 
         rs._metrics_cache["other-project"] = (time.monotonic() - rs._METRICS_CACHE_TTL - 1, {})
         rs.get_system_metrics("this-project")
         assert set(rs._metrics_cache) == {"this-project"}
 
     def test_history_accumulates(self) -> None:
-        import sova.dashboard.services.resource_service as rs
-        from sova.dashboard.services.resource_service import (
+        import sova.monitoring.system_metrics as rs
+        from sova.monitoring.system_metrics import (
             _system_metrics_history,
             get_system_metrics,
             get_system_metrics_history,
@@ -1019,8 +1019,8 @@ class TestSystemMetricsHistory:
             assert "timestamp" in entry
 
     def test_history_respects_max_size(self) -> None:
-        import sova.dashboard.services.resource_service as rs
-        from sova.dashboard.services.resource_service import (
+        import sova.monitoring.system_metrics as rs
+        from sova.monitoring.system_metrics import (
             _SYSTEM_HISTORY_MAX,
             _system_metrics_history,
             get_system_metrics,
@@ -1036,10 +1036,7 @@ class TestSystemMetricsHistory:
         assert len(history) == _SYSTEM_HISTORY_MAX
 
     def test_history_empty_initially(self) -> None:
-        from sova.dashboard.services.resource_service import (
-            _system_metrics_history,
-            get_system_metrics_history,
-        )
+        from sova.monitoring.system_metrics import _system_metrics_history, get_system_metrics_history
 
         _system_metrics_history.clear()
         history = get_system_metrics_history()
@@ -1048,14 +1045,14 @@ class TestSystemMetricsHistory:
     def test_history_not_populated_when_psutil_unavailable(self) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.services.resource_service import (
+        from sova.monitoring.system_metrics import (
             _system_metrics_history,
             get_system_metrics,
             get_system_metrics_history,
         )
 
         _system_metrics_history.clear()
-        target = "sova.dashboard.services.resource_service.psutil.cpu_percent"
+        target = "sova.monitoring.system_metrics.psutil.cpu_percent"
         with patch(target, side_effect=RuntimeError("no psutil")):
             get_system_metrics()
 
@@ -1064,11 +1061,8 @@ class TestSystemMetricsHistory:
 
     @pytest.mark.asyncio
     async def test_history_endpoint(self, client: AsyncClient) -> None:
-        import sova.dashboard.services.resource_service as rs
-        from sova.dashboard.services.resource_service import (
-            _system_metrics_history,
-            get_system_metrics,
-        )
+        import sova.monitoring.system_metrics as rs
+        from sova.monitoring.system_metrics import _system_metrics_history, get_system_metrics
 
         _system_metrics_history.clear()
         rs._metrics_cache.clear()
@@ -1087,7 +1081,7 @@ class TestSystemMetricsHistory:
     async def test_history_endpoint_500(self, client: AsyncClient) -> None:
         from unittest.mock import patch
 
-        target = "sova.dashboard.routers.resources.resource_service.get_system_metrics_history"
+        target = "sova.monitoring.system_metrics.get_system_metrics_history"
         with patch(target, side_effect=RuntimeError("oops")):
             resp = await client.get("/api/resources/system/history")
         assert resp.status_code == 500

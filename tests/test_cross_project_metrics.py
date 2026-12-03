@@ -363,7 +363,7 @@ class TestMetricsSnapshotWriter:
         )
         mock_data = {"available": True, "system": {"cpu_percent": 10.0}, "agents": [], "agent_slots": {}}
         with patch("sova.monitoring.cross_project.get_system_metrics", return_value=mock_data, create=True):
-            with patch("sova.dashboard.services.resource_service.get_system_metrics", return_value=mock_data):
+            with patch("sova.monitoring.system_metrics.get_system_metrics", return_value=mock_data):
                 writer._write_snapshot()
         assert writer._snapshot_path.exists()
         data = json.loads(writer._snapshot_path.read_text())

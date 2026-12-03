@@ -611,7 +611,7 @@ class TestMemoryPressureGate:
     """check_memory_pressure blocks, warns, or clears based on available memory."""
 
     def setup_method(self) -> None:
-        import sova.dashboard.services.resource_service as rs
+        import sova.monitoring.system_metrics as rs
 
         rs._metrics_cache.clear()
 
@@ -826,7 +826,7 @@ class TestMemoryPressureGate:
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from sova.dashboard.services import resource_service
+        from sova.monitoring import system_metrics
 
         guard = SimpleNamespace(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=1.0)
         mem = SimpleNamespace(
@@ -839,9 +839,9 @@ class TestMemoryPressureGate:
             patch("psutil.cpu_percent", return_value=50.0),
             patch("psutil.virtual_memory", return_value=mem),
             patch("psutil.cpu_count", return_value=8),
-            patch.object(resource_service, "_get_memory_guard_config", return_value=guard),
+            patch.object(system_metrics, "_get_memory_guard_config", return_value=guard),
         ):
-            result = resource_service.get_system_metrics()
+            result = system_metrics.get_system_metrics()
 
         assert result["system"]["memory_pressure"] == "critical"
         assert result["system"]["memory_available_gb"] == 0.5
@@ -851,7 +851,7 @@ class TestMemoryPressureGate:
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from sova.dashboard.services import resource_service
+        from sova.monitoring import system_metrics
 
         guard = SimpleNamespace(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=1.0)
         mem = SimpleNamespace(
@@ -864,9 +864,9 @@ class TestMemoryPressureGate:
             patch("psutil.cpu_percent", return_value=50.0),
             patch("psutil.virtual_memory", return_value=mem),
             patch("psutil.cpu_count", return_value=8),
-            patch.object(resource_service, "_get_memory_guard_config", return_value=guard),
+            patch.object(system_metrics, "_get_memory_guard_config", return_value=guard),
         ):
-            result = resource_service.get_system_metrics()
+            result = system_metrics.get_system_metrics()
 
         assert result["system"]["memory_pressure"] == "warning"
 
@@ -875,7 +875,7 @@ class TestMemoryPressureGate:
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        from sova.dashboard.services import resource_service
+        from sova.monitoring import system_metrics
 
         guard = SimpleNamespace(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=1.0)
         mem = SimpleNamespace(
@@ -888,9 +888,9 @@ class TestMemoryPressureGate:
             patch("psutil.cpu_percent", return_value=50.0),
             patch("psutil.virtual_memory", return_value=mem),
             patch("psutil.cpu_count", return_value=8),
-            patch.object(resource_service, "_get_memory_guard_config", return_value=guard),
+            patch.object(system_metrics, "_get_memory_guard_config", return_value=guard),
         ):
-            result = resource_service.get_system_metrics()
+            result = system_metrics.get_system_metrics()
 
         assert result["system"]["memory_pressure"] == "ok"
 
@@ -996,20 +996,20 @@ class TestCheckMemoryPressure:
 
 class TestResourceServiceMemoryPressure:
     def setup_method(self) -> None:
-        import sova.dashboard.services.resource_service as rs
+        import sova.monitoring.system_metrics as rs
 
         rs._metrics_cache.clear()
 
     def test_get_memory_guard_config_returns_config(self, tmp_path: Path) -> None:
         from unittest.mock import patch
 
-        import sova.dashboard.services.resource_service as rs
+        import sova.monitoring.system_metrics as rs
         from sova.config.models import MemoryGuardConfig, ProjectConfig
 
         cfg = ProjectConfig(memory_guard=MemoryGuardConfig(enabled=True, warn_threshold_gb=5.0, block_threshold_gb=2.0))
 
         with (
-            patch("sova.dashboard.services.resource_service.load_config", return_value=cfg),
+            patch("sova.monitoring.system_metrics.load_config", return_value=cfg),
             patch("sova.config.context.get_project_dir", return_value=tmp_path),
         ):
             result = rs._get_memory_guard_config()
@@ -1021,9 +1021,9 @@ class TestResourceServiceMemoryPressure:
     def test_get_memory_guard_config_returns_none_on_error(self) -> None:
         from unittest.mock import patch
 
-        import sova.dashboard.services.resource_service as rs
+        import sova.monitoring.system_metrics as rs
 
-        with patch("sova.dashboard.services.resource_service.load_config", side_effect=RuntimeError("no config")):
+        with patch("sova.monitoring.system_metrics.load_config", side_effect=RuntimeError("no config")):
             result = rs._get_memory_guard_config()
 
         assert result is None
@@ -1031,7 +1031,7 @@ class TestResourceServiceMemoryPressure:
     def test_system_metrics_includes_memory_pressure_critical(self) -> None:
         from unittest.mock import MagicMock, patch
 
-        import sova.dashboard.services.resource_service as rs
+        import sova.monitoring.system_metrics as rs
         from sova.config.models import MemoryGuardConfig
 
         guard = MemoryGuardConfig(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=2.0)
@@ -1057,7 +1057,7 @@ class TestResourceServiceMemoryPressure:
     def test_system_metrics_includes_memory_pressure_warning(self) -> None:
         from unittest.mock import MagicMock, patch
 
-        import sova.dashboard.services.resource_service as rs
+        import sova.monitoring.system_metrics as rs
         from sova.config.models import MemoryGuardConfig
 
         guard = MemoryGuardConfig(enabled=True, warn_threshold_gb=4.0, block_threshold_gb=2.0)
@@ -1081,7 +1081,7 @@ class TestResourceServiceMemoryPressure:
     def test_system_metrics_pressure_ok_when_guard_disabled(self) -> None:
         from unittest.mock import MagicMock, patch
 
-        import sova.dashboard.services.resource_service as rs
+        import sova.monitoring.system_metrics as rs
         from sova.config.models import MemoryGuardConfig
 
         guard = MemoryGuardConfig(enabled=False, warn_threshold_gb=4.0, block_threshold_gb=2.0)
@@ -1105,7 +1105,7 @@ class TestResourceServiceMemoryPressure:
     def test_system_metrics_pressure_ok_when_guard_none(self) -> None:
         from unittest.mock import MagicMock, patch
 
-        import sova.dashboard.services.resource_service as rs
+        import sova.monitoring.system_metrics as rs
 
         mock_mem = MagicMock()
         mock_mem.available = int(1.0 * 1024**3)
