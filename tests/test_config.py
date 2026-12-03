@@ -1970,10 +1970,10 @@ class TestConfigGet:
 
     def test_get_masks_a_secret_even_without_the_value_type_shortcut(self, tmp_path: Path) -> None:
         """Defense in depth: the read path masks secrets independently of the early return."""
-        from sova.dashboard.services.settings_service import _flatten_dict, get_config
+        from sova.dashboard.services.settings_service import flatten_dict, get_config
 
         flat: dict = {}
-        _flatten_dict("", load_config(tmp_path).model_dump(), flat)
+        flatten_dict("", load_config(tmp_path).model_dump(), flat)
         flat["llm.api_key"] = "sk-super-secret-token"
 
         assert get_config(raw=flat)["llm.api_key"] != "sk-super-secret-token"

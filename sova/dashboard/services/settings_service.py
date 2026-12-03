@@ -95,7 +95,7 @@ def _get_raw_config(project_dir: Path | None = None) -> dict:
 
     # Flatten the config into displayable key-value pairs
     result: dict = {}
-    _flatten_dict("", cfg.model_dump(), result)
+    flatten_dict("", cfg.model_dump(), result)
     # load_config resolves this token for callers, but the settings page needs
     # the stored marker to identify Keychain storage and avoid migrating it twice.
     from sova.config.db_loader import read_stored_settings
@@ -166,7 +166,7 @@ def _default_values() -> dict[str, Any]:
     from sova.config.models import ProjectConfig
 
     flat: dict[str, Any] = {}
-    _flatten_dict("", _default_instance(ProjectConfig).model_dump(), flat)
+    flatten_dict("", _default_instance(ProjectConfig).model_dump(), flat)
     return flat
 
 
@@ -181,13 +181,13 @@ def _setting_for_row(row_key: str) -> str | None:
     A row is its own setting, or one entry of an object-valued setting stored a row per entry
     (``llm.routing.develop`` belongs to ``llm.routing``).
     """
-    from sova.dashboard.settings_meta import _META_BY_KEY
+    from sova.dashboard.settings_meta import META_BY_KEY
 
-    if row_key in _META_BY_KEY:
+    if row_key in META_BY_KEY:
         return row_key
     parts = row_key.split(".")
     for end in range(len(parts) - 1, 0, -1):
-        meta = _META_BY_KEY.get(".".join(parts[:end]))
+        meta = META_BY_KEY.get(".".join(parts[:end]))
         if meta is not None:
             return meta.key if meta.value_type == "object" else None
     return None
@@ -361,13 +361,13 @@ async def reset_config(project_dir: Path | None = None, *, key: str) -> dict:
     "value", "deleted"}`` with the value now in effect, plus ``warning`` when a keychain entry could not be
     removed or the value in effect still differs from the default, or ``{"error": ...}``.
     """
-    from sova.dashboard.settings_meta import _META_BY_KEY
+    from sova.dashboard.settings_meta import META_BY_KEY
 
     step = routing_task(key)
     if step is not None:
         return await _reset_route(project_dir, key, step)
 
-    meta = _META_BY_KEY.get(key)
+    meta = META_BY_KEY.get(key)
     refusal = _reset_refusal(project_dir, key, meta) or unreadable_database_error(project_dir)
     if refusal:
         return refusal
@@ -939,7 +939,7 @@ def _remove_setting_from_toml(project_dir: Path | None, key: str) -> bool:
     return True
 
 
-def _flatten_dict(prefix: str, obj: dict, result: dict, registered: frozenset[str] | None = None) -> None:
+def flatten_dict(prefix: str, obj: dict, result: dict, registered: frozenset[str] | None = None) -> None:
     """Recursively flatten a nested dict into dotted keys.
 
     Stops recursing when ``full_key`` is a registered setting leaf (e.g.
@@ -948,14 +948,14 @@ def _flatten_dict(prefix: str, obj: dict, result: dict, registered: frozenset[st
     are expanded further.
     """
     if registered is None:
-        from sova.dashboard.settings_meta import _META_BY_KEY
+        from sova.dashboard.settings_meta import META_BY_KEY
 
-        registered = frozenset(_META_BY_KEY)
+        registered = frozenset(META_BY_KEY)
 
     for key, value in obj.items():
         full_key = f"{prefix}.{key}" if prefix else key
         if isinstance(value, dict) and full_key not in registered:
-            _flatten_dict(full_key, value, result, registered)
+            flatten_dict(full_key, value, result, registered)
         else:
             result[full_key] = value
 
@@ -980,12 +980,12 @@ async def update_config(project_dir: Path | None = None, *, key: str, value: str
     non-secret keys. Empty (the settings-page edit of ``llm.api_key`` with
     no per-card context) falls back to the currently-active provider.
     """
-    from sova.dashboard.settings_meta import _META_BY_KEY
+    from sova.dashboard.settings_meta import META_BY_KEY
 
     if key == _ROUTING_KEY or routing_task(key) is not None:
         return await update_routing(project_dir, key=key, value=value)
 
-    meta = _META_BY_KEY.get(key)
+    meta = META_BY_KEY.get(key)
     if meta is None:
         return {"error": f"Unknown setting: '{key}'", "unknown": True}
 
@@ -1077,11 +1077,11 @@ async def update_config_many(
     write lock, and a key that changed since is refused (``conflict``) rather than overwritten with a value
     derived from the old one.
     """
-    from sova.dashboard.settings_meta import _META_BY_KEY
+    from sova.dashboard.settings_meta import META_BY_KEY
 
     casted: dict[str, object] = {}
     for key, value in updates.items():
-        meta = _META_BY_KEY.get(key)
+        meta = META_BY_KEY.get(key)
         if meta is None:
             return {"error": f"Unknown setting: '{key}'"}
         if meta.value_type == "secret":
@@ -1295,10 +1295,10 @@ async def migrate_secret_to_keyring(project_dir: Path | None, key: str) -> dict:
     provider)``-scoped keyring name ``_save_secret`` uses, so a later
     ``resolve_secret()`` scoped lookup finds it (issue #1148).
     """
-    from sova.dashboard.settings_meta import _META_BY_KEY
+    from sova.dashboard.settings_meta import META_BY_KEY
     from sova.llm import keyring_store
 
-    meta = _META_BY_KEY.get(key)
+    meta = META_BY_KEY.get(key)
     if meta is None or meta.value_type != "secret":
         return {"error": f"'{key}' is not a secret setting"}
     if key not in keyring_store.RESOLVED_SECRET_KEYS:
@@ -1457,9 +1457,9 @@ def _validate_value_type(key: str, value: str) -> str | None:
     have no ``options``/number/boolean shape to validate in practice, so this
     returns early rather than threading a redaction through every branch.
     """
-    from sova.dashboard.settings_meta import _META_BY_KEY
+    from sova.dashboard.settings_meta import META_BY_KEY
 
-    meta = _META_BY_KEY.get(key)
+    meta = META_BY_KEY.get(key)
     if meta is None:
         return None
     if meta.value_type == "secret":
