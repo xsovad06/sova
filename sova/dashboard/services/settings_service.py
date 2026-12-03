@@ -434,7 +434,7 @@ def _routing_env_refusal() -> dict | None:
 
 def _routing_refusal(step: str) -> dict | None:
     """Why ``llm.routing.<step>`` cannot be written here, as an error result, or None when it can."""
-    from sova.dashboard.services.model_map_service import ROUTING_KEYS
+    from sova.llm.routing import ROUTING_KEYS
 
     if step not in ROUTING_KEYS:
         return {
@@ -631,7 +631,7 @@ def _parse_routes(value: str) -> tuple[dict[str, str], str | None]:
 
     Every entry is checked before anything is written, so one bad entry rejects the whole object.
     """
-    from sova.dashboard.services.model_map_service import ROUTING_KEYS
+    from sova.llm.routing import ROUTING_KEYS
 
     try:
         parsed = json.loads(value)
@@ -651,7 +651,7 @@ def _parse_routes(value: str) -> tuple[dict[str, str], str | None]:
 
 def _short_name_warning(models: Iterable[str]) -> str | None:
     """A warning naming the short model names (``sonnet``) among *models*, which the Claude CLI resolves itself."""
-    from sova.dashboard.services.model_map_service import is_short_name
+    from sova.llm.routing import is_short_name
 
     short = sorted({model for model in models if is_short_name(model)})
     if not short:

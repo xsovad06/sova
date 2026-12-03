@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from sova.llm.backends import TIER_NAMES
 from sova.llm.complexity import ComplexityTier
 
 if TYPE_CHECKING:
@@ -64,6 +65,15 @@ TASK_TYPE_KEYS: frozenset[str] = frozenset(
         "planner",
     }
 )
+
+# The step ids a routing row may name: the task types plus the complexity tiers (``llm.routing.<id>``).
+ROUTING_KEYS: frozenset[str] = TASK_TYPE_KEYS | frozenset(tier.value for tier in ComplexityTier)
+
+SHORT_NAMES: frozenset[str] = TIER_NAMES | frozenset(_MODEL_FAMILIES)
+
+
+def is_short_name(value: object) -> bool:
+    return isinstance(value, str) and value.strip().lower() in SHORT_NAMES
 
 
 def get_model_family(model_id: str) -> str | None:

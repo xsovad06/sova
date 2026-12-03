@@ -766,7 +766,7 @@ class TestModelMap:
         assert roles["triage"]["fallbacks"]["models"] == _DEFAULT_CHAIN
 
     def test_every_step_names_a_routing_key(self) -> None:
-        from sova.dashboard.services.model_map_service import ROUTING_KEYS
+        from sova.llm.routing import ROUTING_KEYS
 
         assert set(_steps(self._payload())) <= ROUTING_KEYS
 

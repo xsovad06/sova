@@ -17,14 +17,13 @@ import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from sova.llm.backends import TIER_NAMES
 from sova.llm.client import resolve_bare_tier_for_provider, select_model
 from sova.llm.complexity import ComplexityTier
 from sova.llm.routing import (
     _DEFAULT_ROUTING,
-    _MODEL_FAMILIES,
-    TASK_TYPE_KEYS,
+    ROUTING_KEYS,
     get_model_family,
+    is_short_name,
     pin_to_configured_model,
     route_model,
     route_task_type,
@@ -35,11 +34,6 @@ if TYPE_CHECKING:
     from sova.config.models import ProjectConfig
 
 log = get_logger(component="dashboard.model_map")
-
-# The step ids a routing row may name: the task types plus the complexity tiers (``llm.routing.<id>``).
-ROUTING_KEYS: frozenset[str] = TASK_TYPE_KEYS | frozenset(tier.value for tier in ComplexityTier)
-
-SHORT_NAMES: frozenset[str] = TIER_NAMES | frozenset(_MODEL_FAMILIES)
 
 # Built-in defaults the call sites fall back to (sova/roles/reviewer.py _DEFAULT_REVIEW_MODEL,
 # sova/supervisor/planner.py _DEFAULT_MODEL, sova/llm/routing.py resolve_extraction_model()).
@@ -438,10 +432,6 @@ def setting_value(cfg: ProjectConfig, key: str) -> Any:
     if key.startswith("llm.routing."):
         return cfg.llm.routing.get(key.removeprefix("llm.routing."))
     return _dotted(cfg, key)
-
-
-def is_short_name(value: object) -> bool:
-    return isinstance(value, str) and value.strip().lower() in SHORT_NAMES
 
 
 def _model_settings() -> tuple[list[str], list[str]]:
