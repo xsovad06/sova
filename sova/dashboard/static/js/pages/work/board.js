@@ -264,8 +264,10 @@ function _btn(variant, label, action, args, opts) {
     (opts.icon ? iconHtml(opts.icon) : '') + (label ? escapeHtml(label) : '') + '</button>';
 }
 
+// A chip is one line and never wider than its card: a long milestone or state name ends in an ellipsis (the card's
+// details, a click away, show it whole; a data-tooltip here would be clipped with the text it explains).
 function _chip(text, cls) {
-  return '<span class="px-1.5 rounded text-xs whitespace-nowrap ' + (cls || 'bg-surface-hover text-gray-400') + '">' + escapeHtml(text) + '</span>';
+  return '<span class="px-1.5 rounded text-xs max-w-full truncate ' + (cls || 'bg-surface-hover text-gray-400') + '">' + escapeHtml(text) + '</span>';
 }
 
 // The priority as its icon, named in a tooltip. A merged entry (Done today) carries no priority and shows none.
@@ -279,12 +281,12 @@ function _priorityIcon(entry, stage) {
 // The issue's state as the server names and colors it (work/state.py), as a pill.
 export function statePill(entry) {
   if (!entry.state_label) return '';
-  return '<span class="px-1.5 rounded-full text-xs whitespace-nowrap ' + stateBadgeClasses(entry.state_color) + '">' +
+  return '<span class="px-1.5 rounded-full text-xs max-w-full truncate ' + stateBadgeClasses(entry.state_color) + '">' +
     escapeHtml(entry.state_label) + '</span>';
 }
 
 // A sentence-long note (why an issue needs you, why it is yours) as a pill that wraps inside the card instead of
-// running past its edge: a 13rem column cannot fit "PR no longer open, issue still labeled in review" on one line.
+// running past its edge: an 11rem column cannot fit "PR no longer open, issue still labeled in review" on one line.
 function _notePill(text, cls) {
   return '<span class="px-1.5 rounded-md text-xs leading-snug break-words min-w-0 ' + cls + '">' + escapeHtml(text) + '</span>';
 }
@@ -423,7 +425,7 @@ function _contributors(entry) {
   return '<div class="flex items-center gap-1.5 text-xs text-gray-500 min-w-0">' +
     (jiraAssignee ? '<span class="truncate" data-tooltip="Jira assignee: ' + escapeHtml(jiraAssignee) + '">' +
       escapeHtml(jiraAssignee) + '</span>' : '') +
-    '<span class="inline-flex items-center gap-1 ml-auto shrink-0" aria-label="GitHub contributors">' +
+    '<span class="sova-work-people inline-flex items-center gap-1 ml-auto shrink-0" aria-label="GitHub contributors">' +
     people.slice(0, 3).map(function(p) {
       return '<span tabindex="0" data-tooltip="' + escapeHtml(p.role + ': ' + p.login) + '">' +
         '<img src="https://avatars.githubusercontent.com/' + encodeURIComponent(p.login) + '?size=32"' +
@@ -476,6 +478,43 @@ export function queuePosition(number) {
   return i === -1 ? [0, order.length] : [i + 1, order.length];
 }
 
+// One fact of a card: a muted label at the left and its value at the row's right edge (.sova-work-fact, style.css).
+// A ticking timer then grows into the gap between the two, so no text beside it moves and no line re-wraps.
+function _fact(label, valueHtml) {
+  return '<div class="sova-work-fact"><span class="sova-work-fact-label">' + escapeHtml(label) + '</span>' +
+    '<span class="sova-work-fact-value">' + valueHtml + '</span></div>';
+}
+
+function _facts(html) { return html ? '<div class="sova-work-facts">' + html + '</div>' : ''; }
+
+// What approving a spec leads to (entry.spec, work_board_service._spec_facts): the issue's size as the developer
+// run will read it, the spec's open questions, and the model the develop step then runs on with the rule that
+// picked it. A fact the server could not read is left out; with none the card shows only its buttons.
+export function specFactsHtml(spec) {
+  if (!spec) return '';
+  var rows = '';
+  if (spec.complexity) {
+    rows += _fact('Complexity', '<span class="px-1.5 rounded ' + specComplexityColor(spec.complexity) + '">' + escapeHtml(spec.complexity) + '</span>');
+  }
+  if (spec.open_questions != null) {
+    var open = spec.unanswered;
+    // "2 of 3 unanswered": two of the spec's three questions still have no answer; peach while any is open. An
+    // unknown unanswered count (null) shows the total alone rather than a confident "0 of 3 unanswered".
+    rows += _fact('Open questions', !spec.open_questions ? 'No questions'
+      : open == null ? String(spec.open_questions)
+      : '<span' + (open ? ' class="text-accent-peach"' : '') + '>' + open + ' of ' + spec.open_questions + ' unanswered</span>');
+  }
+  var model = spec.develop_model;
+  if (model) {
+    // The whole model ID always shows (it is what the card is read for), on a line of its own when the label and
+    // the ID do not fit one; the rule that picked it sits under it.
+    rows += '<div class="sova-work-fact-block">' +
+      _fact('Develop model', escapeHtml(model.runs_as || model.model || 'Provider default')) +
+      (model.why ? '<div class="sova-work-fact-note">' + escapeHtml(model.why) + '</div>' : '') + '</div>';
+  }
+  return _facts(rows);
+}
+
 // The card's top-right note, extra lines and buttons, for the stage it is in, and the server actions those
 // buttons already offer (`covers`, so the drawer lists only the others). Buttons are disabled while one
 // of the card's actions runs (actionIsRunning), so a second click cannot start a duplicate.
@@ -514,9 +553,9 @@ export function cardParts(entry, stage) {
       .filter(Boolean).join(' · ');
     body = (pct != null ? '<div class="h-1 rounded bg-surface-hover overflow-hidden"><div class="h-full bg-accent-yellow" style="width:' + pct + '%"></div></div>' : '') +
       _sub([stepText ? _span(stepText) : '']) + _prStrip(entry) +
-      _sub([entry.elapsed_seconds != null ? '<span>' + liveElapsed(entry.elapsed_seconds) + ' running</span>' : '',
-        entry.cost_usd != null ? _span('$' + parseFloat(entry.cost_usd || 0).toFixed(2) + ' so far') : '']) +
-      _runActivity(entry.run_id);
+      _facts((entry.elapsed_seconds != null ? _fact('Running', liveElapsed(entry.elapsed_seconds)) : '') +
+        (entry.cost_usd != null ? _fact('Cost so far', '$' + parseFloat(entry.cost_usd || 0).toFixed(2)) : '') +
+        _runActivity(entry.run_id));
     if (entry.run_id) {
       if (entry.role !== 'supervisor:rebase') {
         buttons = _btn('', 'Stop', 'work-stop', [entry.run_id, n, entry.pr_number || null], Object.assign({ icon: 'stop' }, off));
@@ -545,7 +584,7 @@ export function cardParts(entry, stage) {
     if (entry.pr && entry.pr.mergeable === 'CONFLICTING') buttons += _btn('warning', 'Rebase', 'work-rebase', [n], off);
   } else if (stage === 'needs') {
     body = _chips([entry.reason ? _notePill(entry.reason, 'bg-accent-peach/15 text-accent-peach') : '']) +
-      _prStrip(entry) + _sub([lastRunHtml(entry)]);
+      _prStrip(entry) + (entry.kind === 'spec' ? specFactsHtml(entry.spec) : '') + _sub([lastRunHtml(entry)]);
     if (entry.kind === 'merge' || entry.kind === 'review_budget') {
       covers = ['run_command:integrate-pr'];
       var integrate = _serverAction(entry, 'run_command:integrate-pr');
@@ -616,21 +655,23 @@ function _card(entry, stage) {
       _priorityIcon(entry, stage) +
       '<span class="text-xs font-bold text-accent tabular-nums shrink-0">' + escapeHtml(ref) + '</span>' +
       (n != null ? relationChip(n) : '') +
-      '<span class="ml-auto flex items-center gap-1.5 text-xs text-gray-500 shrink-0">' + parts.right + '</span>' +
+      // The right-hand note shrinks and clips at the card's edge rather than painting over the ref (nothing in it
+      // carries a tooltip, which the clip would cut).
+      '<span class="ml-auto flex items-center justify-end gap-1.5 text-xs text-gray-500 min-w-0 overflow-hidden whitespace-nowrap">' + parts.right + '</span>' +
     '</div>' +
-    '<div class="text-sm text-gray-200 line-clamp-2">' + escapeHtml(entry.title || '') + '</div>' +
+    '<div class="text-sm text-gray-200 line-clamp-2 break-words">' + escapeHtml(entry.title || '') + '</div>' +
     _contributors(entry) + parts.body + status +
     (parts.buttons ? '<div class="flex flex-wrap items-center gap-0.5">' + parts.buttons + '</div>' : '') +
   '</div>';
 }
 
 function _colHeader(col, count, extra) {
-  return '<div class="flex items-center gap-1.5 px-0.5 min-h-[1.5rem] text-xs font-semibold uppercase tracking-wider text-gray-400"' +
+  return '<div class="sova-work-col-head flex items-center gap-1.5 px-0.5 min-h-[1.5rem] text-xs font-semibold uppercase tracking-wider text-gray-400"' +
     '>' +
     '<span class="w-2 h-2 rounded-full shrink-0" style="background:' + stateHex(col.color) + '"></span>' +
     '<span class="whitespace-nowrap">' + escapeHtml(col.label) + '</span> <span class="font-medium text-gray-500">' + count + '</span>' +
     (col.description ? '<span tabindex="0" role="note" aria-label="' + escapeHtml(col.label + ': ' + col.description) +
-      '" data-tooltip="' + escapeHtml(col.description) + '" class="normal-case text-gray-500">?</span>' : '') +
+      '" data-tooltip="' + escapeHtml(col.description) + '" class="sova-work-col-help normal-case text-gray-500">?</span>' : '') +
     (extra ? '<span class="ml-auto min-w-0 normal-case tracking-normal font-normal">' + extra + '</span>' : '') +
   '</div>';
 }
@@ -722,7 +763,25 @@ function _columnFooter(col) {
   return html;
 }
 
+// A stage drawn inside another stage's column as an open section (the payload's `group: 'section'`): its own header
+// with its color, count and help, then its cards under the column's own. Empty, it is only its header: the column's
+// own empty text already says nothing waits there.
+function _section(col) {
+  var entries = (_board[col.entries] || []).filter(_ownedByMe);
+  return '<div class="sova-work-section" data-stage-section="' + escapeHtml(col.stage) + '" role="group" aria-label="' + escapeHtml(col.label) + '">' +
+    _colHeader(col, entries.length, _columnExtra(col)) +
+    entries.map(function(e) { return _card(e, col.stage); }).join('') +
+  '</div>';
+}
+
+// Whether a stage is a column of its own: one the payload gives its own column, or, on a phone (one stage per
+// screen, so no width to save), an open section of another column.
+function _ownColumn(col) {
+  return col.column === col.stage || (col.group === 'section' && col.column != null && _isPhone());
+}
+
 function _group(col) {
+  if (col.group === 'section') return _section(col);
   var entries = (_board[col.entries] || []).filter(_ownedByMe);
   var open = !!_openGroups[col.stage];
   var html = '<button type="button" class="flex items-center gap-1.5 w-full px-0.5 pt-1 text-xs font-semibold uppercase tracking-wider text-gray-400 hover:text-gray-200 transition-colors"' +
@@ -753,11 +812,11 @@ export function renderBoard() {
   var cols = _board.columns || [];
   var counts = [];
   var touch = _isTouch();
-  var html = cols.filter(function(col) { return col.column === col.stage; }).map(function(col) {
+  var html = cols.filter(_ownColumn).map(function(col) {
     var entries = (_board[col.entries] || []).filter(_ownedByMe);
     var otherRunCount = col.stage === 'running' ? (_board.other_runs || []).filter(_ownedByMe).length : 0;
     counts.push({ col: col, count: entries.length + otherRunCount });
-    var groups = cols.filter(function(g) { return g.column === col.stage && g.stage !== col.stage; });
+    var groups = cols.filter(function(g) { return g.column === col.stage && g.stage !== col.stage && !_ownColumn(g); });
     var drop = !touch && (col.stage === 'queued' || col.stage === 'running') ? ' data-drop="' + col.stage + '"' : '';
     return '<div class="sova-work-col"' + drop + ' data-stage-col="' + escapeHtml(col.stage) + '" aria-label="' + escapeHtml(col.label) + '">' +
       _colHeader(col, entries.length + otherRunCount, _columnExtra(col)) +
@@ -1062,17 +1121,21 @@ function _advancedRun(runId) {
   return advanceRunStatus(_runStatus[runId], _runStatusAt[runId]);
 }
 
-// A running card's time in step and last output line, filled from the latest status_update and patched in place by
-// every later one (_patchRunActivity), so the 2 s push never redraws the board. Empty until the first push.
+function _runActivityFacts(runId) {
+  return runActivityFacts(_advancedRun(runId)).map(function(fact) { return _fact(fact[0], fact[1]); }).join('');
+}
+
+// A running card's time in step and last output, as two more facts of its facts grid (the slot itself takes no box:
+// display: contents), filled from the latest status_update and patched in place by every later one
+// (_patchRunActivity), so the 2 s push never redraws the board. Empty until the first push.
 function _runActivity(runId) {
   if (!runId) return '';
-  return '<div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-gray-400" data-run-activity="' +
-    escapeHtml(String(runId)) + '">' + runActivityHtml(_advancedRun(runId)) + '</div>';
+  return '<div class="contents" data-run-activity="' + escapeHtml(String(runId)) + '">' + _runActivityFacts(runId) + '</div>';
 }
 
 function _patchRunActivity() {
   document.querySelectorAll('[data-run-activity]').forEach(function(el) {
-    el.innerHTML = runActivityHtml(_advancedRun(el.getAttribute('data-run-activity')));
+    el.innerHTML = _runActivityFacts(el.getAttribute('data-run-activity'));
   });
 }
 

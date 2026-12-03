@@ -1037,20 +1037,24 @@ class TestGroupedHistoryInTheBrowser:
         assert row.count('data-action="rerun"') == 1
 
     def test_the_start_aligned_tooltip_takes_no_layout_until_hovered_and_is_capped_by_its_host(self) -> None:
-        """A hidden bubble still counts toward the scrollable width unless it is display: none, and a cap measured
-        from the viewport only holds if the host sits near the left edge; the host's own width does not depend on it."""
+        """A hidden bubble still counts toward the scrollable width unless it is display: none (every tooltip's base
+        rule, which this variant must not override), and a cap measured from the viewport only holds if the host sits
+        near the left edge; the host's own width does not depend on it."""
         css = (_STATIC / "style.css").read_text(encoding="utf-8")
+        base = re.search(r"\n\[data-tooltip\]::after\s*\{([^}]*)\}", css)
+        assert base
+        assert "display: none" in base.group(1)
+        shown = re.search(r"\n\[data-tooltip\]:hover::after[^{]*\{([^}]*)\}", css)
+        assert shown
+        assert "display: block" in shown.group(1)
         rule = re.search(r'\[data-tooltip-align="start"\]::after\s*\{([^}]*)\}', css)
         assert rule
         body = rule.group(1)
-        assert "display: none" in body
+        assert "display" not in body
         assert "left: 0" in body
         assert "max-width: min(320px, max(100%, 14rem))" in body
         assert "100vw" not in body
         assert "overflow-wrap: anywhere" in body
-        shown = re.search(r'\[data-tooltip-align="start"\]:hover::after[^{]*\{([^}]*)\}', css)
-        assert shown
-        assert "display: block" in shown.group(1)
 
     def test_three_review_rounds_collapse_into_one_pill_and_the_rest_stay_single(self, history_page: dict) -> None:
         row = history_page["groupedCollapsed"]["issue:42"]

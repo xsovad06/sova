@@ -735,8 +735,13 @@ body[data-sidebar-collapsed="true"] .sidebar-divider {
   position: relative;
 }
 
+/* The bubble takes no layout until its host is hovered or focused (display: none): a transparent bubble still
+   counts toward the scrollable width of the container it sits in, which made the Work board scroll sideways on a
+   desktop for a tooltip near its right edge. It fades in by an animation, since a transition cannot start from
+   display: none. */
 [data-tooltip]::after {
   content: attr(data-tooltip);
+  display: none;
   position: absolute;
   bottom: 100%;
   left: 50%;
@@ -758,6 +763,12 @@ body[data-sidebar-collapsed="true"] .sidebar-divider {
 [data-tooltip]:hover::after,
 [data-tooltip]:focus-visible::after {
   opacity: 1;
+  display: block;
+  animation: sova-tooltip-in 150ms ease;
+}
+
+@keyframes sova-tooltip-in {
+  from { opacity: 0; }
 }
 
 [data-tooltip]:disabled::after,
@@ -783,11 +794,9 @@ body[data-sidebar-collapsed="true"] .sidebar-divider {
 }
 
 /* Start-aligned variant: the bubble opens from the host's left edge and wraps, for the full text of a line the page
-   truncates. It takes no layout until the host is hovered or focused (display: none, since a transparent bubble
-   still counts toward the scrollable width and would widen the page), and its width is capped by the host itself,
-   with a floor for a small host such as a pill, never by where the host sits in the viewport. */
+   truncates. Its width is capped by the host itself, with a floor for a small host such as a pill, never by where
+   the host sits in the viewport. */
 [data-tooltip][data-tooltip-align="start"]::after {
-  display: none;
   left: 0;
   transform: none;
   white-space: normal;
@@ -795,11 +804,6 @@ body[data-sidebar-collapsed="true"] .sidebar-divider {
   max-width: min(320px, max(100%, 14rem));
   overflow-wrap: anywhere;
   text-align: left;
-}
-
-[data-tooltip][data-tooltip-align="start"]:hover::after,
-[data-tooltip][data-tooltip-align="start"]:focus-visible::after {
-  display: block;
 }
 
 /* Flipped: a host near the right edge of a narrow screen opens its bubble from its right edge instead (set by the
@@ -1951,7 +1955,9 @@ body[data-sidebar-collapsed="true"] .sidebar [data-tooltip]::after {
   position: relative;
   display: grid;
   grid-auto-flow: column;
-  grid-auto-columns: minmax(13rem, 1fr);
+  /* Five columns of at least 11rem fit a desktop window beside the open sidebar from about 1240 px, so the board
+     scrolls sideways only in a narrower window. */
+  grid-auto-columns: minmax(11rem, 1fr);
   gap: 0.625rem;
   align-items: start;
   width: fit-content;
@@ -1981,6 +1987,36 @@ body[data-sidebar-collapsed="true"] .sidebar [data-tooltip]::after {
   border-radius: 0.5rem;
   transition: border-color 150ms ease, background-color 150ms ease;
 }
+/* A stage shown as a section of another stage's column (In review under Needs you): its header and cards, set off
+   from the cards above by a rule. */
+.sova-work-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+  margin-top: 0.25rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid rgb(var(--ctp-surface1-rgb) / 0.5);
+}
+/* The board is a sideways scroll container, so it clips a bubble that leaves it upward or sideways. A column's help
+   ("?") therefore opens under the column header, as wide as the column and wrapping; a contributor's avatar sits at
+   the card's right edge, so its bubble grows leftward from the avatar. */
+.sova-work-col-head { position: relative; }
+.sova-work-col-help[data-tooltip] { position: static; }
+.sova-work-col-help[data-tooltip]::after {
+  top: 100%;
+  bottom: auto;
+  left: 0;
+  right: 0;
+  transform: none;
+  margin: 0.25rem 0 0;
+  white-space: normal;
+  text-align: left;
+  text-transform: none;
+  letter-spacing: normal;
+  font-weight: 400;
+}
+.sova-work-people [data-tooltip]::after { left: auto; right: 0; transform: none; }
 .sova-work-col-drop {
   border-color: var(--ctp-lavender);
   background: rgb(var(--ctp-lavender-rgb) / 0.06);
@@ -1998,6 +2034,57 @@ body[data-sidebar-collapsed="true"] .sidebar [data-tooltip]::after {
   transition: background-color 150ms ease, border-color 150ms ease, opacity 150ms ease;
 }
 .sova-work-card:hover { background: var(--color-surface-hover); }
+/* Every ticking timer (core/status.js liveElapsed) keeps digits of one width and stays on one line. */
+.sova-status-elapsed { font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* Nothing leaves a card: every row may shrink to the card's width, and the parts that hold free text (chips, the
+   state pill, the owner line) truncate inside it. Not overflow: hidden on the card, which would clip its tooltips. */
+.sova-work-card > * { min-width: 0; max-width: 100%; }
+/* A card's facts (board.js _fact): label at the left, value at the right edge. Each fact is one unbreakable row of
+   a grid whose column count depends on the card's width alone (one column in a board column, two on a phone), so a
+   timer that ticks or a value that changes never re-wraps a line or moves the text beside it. */
+.sova-work-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 9.5rem), 1fr));
+  column-gap: 1.25rem;
+  row-gap: 0.125rem;
+  font-size: 0.75rem;
+  line-height: 1.125rem;
+}
+.sova-work-fact {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-width: 0;
+  white-space: nowrap;
+}
+.sova-work-fact-label { color: var(--ctp-overlay1); flex-shrink: 0; }
+.sova-work-fact-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ctp-subtext1);
+  font-variant-numeric: tabular-nums;
+}
+/* A fact that takes the grid's full width and may put its value on a line of its own (a model ID is never cut),
+   with the rule behind it (why this model) under it at the right edge, wrapping too. Its text is static, so the wrap
+   never moves. */
+.sova-work-fact-block { grid-column: 1 / -1; min-width: 0; }
+.sova-work-fact-block .sova-work-fact { flex-wrap: wrap; row-gap: 0; }
+.sova-work-fact-block .sova-work-fact-value {
+  margin-left: auto;
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+.sova-work-fact-note {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: right;
+  color: var(--ctp-overlay0);
+}
+
 .sova-work-card:focus-visible { outline: 2px solid var(--ctp-blue); outline-offset: 2px; }
 .sova-work-card[draggable="true"] { cursor: grab; }
 
@@ -2084,7 +2171,7 @@ body[data-sidebar-collapsed="true"] .sidebar [data-tooltip]::after {
 .sova-work-search-row:hover,
 .sova-work-search-row[aria-selected="true"] { background: var(--color-surface-hover); }
 
-/* Card buttons: the shared variants, with tighter padding so three fit on one line in a 13rem column. */
+/* Card buttons: the shared variants, with tighter padding so two fit on one line in an 11rem column. */
 .sova-work-card .sova-btn,
 .sova-work-drawer .sova-btn { padding: 0.25rem 0.5rem; gap: 0.25rem; }
 .sova-work-card .sova-work-btn-quiet,
