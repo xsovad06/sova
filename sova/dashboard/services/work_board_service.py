@@ -59,6 +59,7 @@ from sova.work.state import (
 )
 
 if TYPE_CHECKING:
+    from sova.config.models import ProjectConfig
     from sova.supervisor.dependency_graph import DependencyGraph
 
 log = get_logger(component="dashboard.work_board")
@@ -443,6 +444,92 @@ def _fallback_entry(number: int, graph: DependencyGraph | None, stage: WorkStage
     )
     entry.update(assignees=list(task.assignees), jira_key=task.metadata.get("key", ""))
     return entry
+
+
+def _spec_facts(
+    number: int, task: Task | None, cfg: ProjectConfig | None, project_dir: Path, honours_model: bool
+) -> tuple[dict, bool]:
+    """What a spec card says before Approve and start, ``{complexity, open_questions, unanswered, develop_model}``,
+    and whether every fact its source holds could be read.
+
+    ``complexity`` is the issue's size as the developer's AssessStep will read it (the same ``assess_complexity()``
+    call on the issue's title, body and labels), and ``develop_model`` the model its develop step then runs on
+    (``develop_model_for()``: ``model``, ``runs_as``, ``source``, ``why``). ``open_questions`` counts the spec's
+    Open Questions and ``unanswered`` those still without an answer (a blank one counts as none). A fact that cannot
+    be read is None, never 0, and a failure leaves only its own facts None: complexity, the develop model and the
+    question counts are each read on their own. An issue missing from the graph or a spec with no file is a fact
+    that is not there, not a failure. A None *cfg* (the config could not load) leaves only ``develop_model`` None
+    and counts as a failure.
+    """
+    from sova.core.spec_utils import read_spec
+    from sova.dashboard.services.model_map_service import develop_model_for
+    from sova.llm.complexity import assess_complexity
+
+    facts: dict = {"complexity": None, "open_questions": None, "unanswered": None, "develop_model": None}
+    complete = cfg is not None
+    tier = None
+    if task is not None:
+        try:
+            tier = assess_complexity(title=task.title, description=task.body, labels=task.labels)
+            facts["complexity"] = tier.value
+        except Exception:  # noqa: BLE001 (one failed fact leaves only its own key None so the card still renders)
+            log.warning("work_board.spec_complexity_failed", issue=number, exc_info=True)
+            complete = False
+    if tier is not None and cfg is not None:
+        try:
+            facts["develop_model"] = develop_model_for(cfg, tier, runtime_honours_model=honours_model)
+        except Exception:  # noqa: BLE001 (one failed fact leaves only its own key None so the card still renders)
+            log.warning("work_board.spec_develop_model_failed", issue=number, exc_info=True)
+            complete = False
+    try:
+        spec = read_spec(str(number), project_dir)
+        if spec is not None:
+            questions = spec["open_questions"]
+            unanswered = sum(1 for question in questions if not str(question.get("answer") or "").strip())
+            facts["open_questions"], facts["unanswered"] = len(questions), unanswered
+    except Exception:  # noqa: BLE001 (one failed fact leaves only its own keys None so the card still renders)
+        log.warning("work_board.spec_questions_failed", issue=number, exc_info=True)
+        complete = False
+    return facts, complete
+
+
+def _fill_spec_facts(specs: list[dict], graph: DependencyGraph, project_dir: Path) -> bool:
+    """Set ``spec`` on each entry of *specs* (one worker thread for all of them); False when any fact failed."""
+    from sova.dashboard.services.settings_service import runtime_honours_model
+
+    cfg: ProjectConfig | None = None
+    honours_model = True
+    try:
+        cfg = load_config(project_dir)
+        honours_model = runtime_honours_model(cfg)
+    except Exception:  # noqa: BLE001 (fail open because the facts only enrich a card that must still offer its buttons)
+        log.warning("work_board.spec_config_failed", exc_info=True)
+        cfg = None
+    complete = cfg is not None
+    for entry in specs:
+        number = entry["number"]
+        try:
+            task = graph.get_task(number)
+        except Exception:  # noqa: BLE001 (the spec's own facts still show without the issue's)
+            log.warning("work_board.spec_task_failed", issue=number, exc_info=True)
+            task, complete = None, False
+        entry["spec"], read_all = _spec_facts(number, task, cfg, project_dir, honours_model)
+        complete = complete and read_all
+    return complete
+
+
+async def _add_spec_facts(entries: list[dict], graph: DependencyGraph, project_dir: Path) -> bool:
+    """Give each spec entry of the Needs you column its ``spec`` facts; False when any could not be read.
+
+    Only an enrichment: each entry and each fact fails on its own, leaving None where it could not be read (every
+    entry's ``develop_model`` when the config cannot load), logged, and the board names it in ``unavailable``.
+    """
+    specs = [entry for entry in entries if entry.get("kind") == "spec" and entry.get("number") is not None]
+    for entry in specs:
+        entry["spec"] = None
+    if not specs:
+        return True
+    return await asyncio.to_thread(_fill_spec_facts, specs, graph, project_dir)
 
 
 def _reason_for_needs(state: str) -> tuple[str, str]:
@@ -1030,17 +1117,22 @@ def _milestones(graph: DependencyGraph, *, running: set[int], open_prs: set[int]
 
 # Columns ---------------------------------------------------------------------
 
-# Where each stage's entries sit in the payload, and which column shows them: "Your own work" is a collapsed
-# group inside Needs you, and blocked issues have no column (they show in the chains).
-_STAGE_LAYOUT: dict[WorkStage, tuple[str, WorkStage | None]] = {
-    WorkStage.NEXT: ("up_next", WorkStage.NEXT),
-    WorkStage.QUEUED: ("queued", WorkStage.QUEUED),
-    WorkStage.RUNNING: ("running", WorkStage.RUNNING),
-    WorkStage.REVIEW: ("review", WorkStage.REVIEW),
-    WorkStage.NEEDS: ("needs", WorkStage.NEEDS),
-    WorkStage.YOURS: ("yours", WorkStage.NEEDS),
-    WorkStage.BLOCKED: ("blocked", None),
-    WorkStage.DONE: ("done_today", WorkStage.DONE),
+# Where each stage's entries sit in the payload, which column shows them, and how a stage shown inside another
+# stage's column is drawn there. Needs you holds two more stages, so the board is five columns and fits a desktop
+# window without scrolling sideways: "In review" as an open section under its cards (GROUP_SECTION; on a phone,
+# where the board shows one stage per screen, the page gives it a screen of its own) and "Your own work" as a
+# collapsed group (GROUP_COLLAPSED). Blocked issues have no column (they show in the chains).
+GROUP_SECTION = "section"
+GROUP_COLLAPSED = "collapsed"
+_STAGE_LAYOUT: dict[WorkStage, tuple[str, WorkStage | None, str | None]] = {
+    WorkStage.NEXT: ("up_next", WorkStage.NEXT, None),
+    WorkStage.QUEUED: ("queued", WorkStage.QUEUED, None),
+    WorkStage.RUNNING: ("running", WorkStage.RUNNING, None),
+    WorkStage.REVIEW: ("review", WorkStage.NEEDS, GROUP_SECTION),
+    WorkStage.NEEDS: ("needs", WorkStage.NEEDS, None),
+    WorkStage.YOURS: ("yours", WorkStage.NEEDS, GROUP_COLLAPSED),
+    WorkStage.BLOCKED: ("blocked", None, None),
+    WorkStage.DONE: ("done_today", WorkStage.DONE, None),
 }
 
 _STAGE_HELP: dict[WorkStage, str] = {
@@ -1061,8 +1153,9 @@ _STAGE_HELP: dict[WorkStage, str] = {
 def _columns() -> list[dict]:
     """Every stage in board order, with its label, color token, payload key and the column that shows it.
 
-    A stage whose ``column`` is another stage is a collapsed group inside that column; ``None`` means the
-    board has no column for it. The page draws from this list and keeps no stage table of its own.
+    A stage whose ``column`` is another stage is drawn inside that column as its ``group`` says: an open
+    ``section`` under the column's own cards, or a ``collapsed`` group. A ``column`` of ``None`` means the board
+    has no column for it. The page draws from this list and keeps no stage table of its own.
     """
     return [
         {
@@ -1072,6 +1165,7 @@ def _columns() -> list[dict]:
             "description": _STAGE_HELP[stage],
             "entries": _STAGE_LAYOUT[stage][0],
             "column": column.value if (column := _STAGE_LAYOUT[stage][1]) is not None else None,
+            "group": _STAGE_LAYOUT[stage][2],
         }
         for stage in WorkStage
     ]
@@ -1371,6 +1465,7 @@ async def build_board(
     _classify_queue_fallbacks(board, queue, graph, runs or {})
     _apply_done_precedence(board, done_today, runs or {})
     columns, stage_of = board.columns, board.stage_of
+    spec_facts_failed = not await _add_spec_facts(columns[WorkStage.NEEDS], graph, project_dir)
 
     queued = [board.entries[issue] for issue in queue if stage_of.get(issue) is WorkStage.QUEUED]
     up_next, more_ready = _up_next(
@@ -1472,6 +1567,7 @@ async def build_board(
                 ("done_assignees", done_assignees_failed),
                 ("active_runs", runs is None),
                 ("queue_prune", prune_failed),
+                ("spec_facts", spec_facts_failed),
             )
             if failed
         ],

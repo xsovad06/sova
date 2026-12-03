@@ -25,6 +25,7 @@ from httpx import ASGITransport, AsyncClient
 
 from sova.adapters.base import Task, TaskState
 from sova.adapters.priority import Priority
+from sova.config.models import ProjectConfig
 from sova.dashboard.services import action_registry, work_board_service
 from sova.supervisor.dependency_graph import DependencyGraph
 from sova.work.state import WorkItemState, WorkStage, stage_color, stage_label
@@ -318,6 +319,169 @@ async def _build(
         return await work_board_service.build_board(PROJECT)
 
 
+class TestSpecFacts:
+    """A spec card says what Approve and start leads to: the issue's size, the open questions, the develop model."""
+
+    @staticmethod
+    def _spec_item(number: int) -> dict:
+        return _item(number, WorkItemState.SPEC_REVIEW.value, last_run={"id": 31, "role": "researcher"})
+
+    @staticmethod
+    def _sized_task(number: int, complexity: str) -> Task:
+        task = _task(number)
+        task.body = f"## Research\n\n**Complexity**: {complexity}\n"
+        return task
+
+    @staticmethod
+    def _spec(questions: list[tuple[str, str]]) -> dict:
+        return {"open_questions": [{"id": i, "text": q, "answer": a} for i, (q, a) in enumerate(questions)]}
+
+    async def _board(self, tasks: list[Task], spec: dict | None, **config: object) -> dict:
+        cfg = ProjectConfig(agent={"model": "claude-sonnet-5-5"}, **config)
+        with (
+            patch.object(work_board_service, "load_config", MagicMock(return_value=cfg)),
+            patch("sova.core.spec_utils.read_spec", MagicMock(return_value=spec)),
+            patch("sova.dashboard.services.settings_service.runtime_honours_model", MagicMock(return_value=True)),
+        ):
+            return await _build([self._spec_item(7)], tasks)
+
+    async def test_the_card_carries_the_size_the_questions_and_the_develop_model(self) -> None:
+        spec = self._spec([("Which port?", ""), ("Keep the flag?", "Yes"), ("Rename it?", "")])
+        board = await self._board([self._sized_task(7, "complex")], spec)
+
+        (entry,) = board["needs"]
+        assert entry["kind"] == "spec"
+        assert entry["spec"]["complexity"] == "complex"
+        assert (entry["spec"]["open_questions"], entry["spec"]["unanswered"]) == (3, 2)
+        model = entry["spec"]["develop_model"]
+        assert (model["runs_as"], model["source"]) == ("claude-opus-5-5", "size")
+        assert "spec_facts" not in board["unavailable"]
+
+    async def test_the_size_is_the_one_the_developer_run_will_read(self) -> None:
+        """The same assess_complexity() call AssessStep makes, so the card's model is the model the run gets."""
+        from sova.llm.complexity import assess_complexity
+
+        task = self._sized_task(7, "trivial")
+        board = await self._board([task], self._spec([]))
+
+        facts = board["needs"][0]["spec"]
+        assert facts["complexity"] == assess_complexity(title=task.title, description=task.body, labels=task.labels)
+        assert facts["develop_model"]["runs_as"] == "claude-haiku-5-5"
+        assert (facts["open_questions"], facts["unanswered"]) == (0, 0)
+
+    async def test_a_step_setting_decides_the_model_whatever_the_size(self) -> None:
+        board = await self._board(
+            [self._sized_task(7, "trivial")], self._spec([]), llm={"routing": {"develop": "claude-opus-5-5"}}
+        )
+
+        model = board["needs"][0]["spec"]["develop_model"]
+        assert (model["runs_as"], model["source"], model["why"]) == ("claude-opus-5-5", "route", "Set for this step")
+
+    async def test_a_missing_spec_and_issue_are_unknown_never_zero(self) -> None:
+        board = await self._board([], None)
+
+        assert board["needs"][0]["spec"] == {
+            "complexity": None,
+            "open_questions": None,
+            "unanswered": None,
+            "develop_model": None,
+        }
+        assert "spec_facts" not in board["unavailable"], "a fact that is not there is not a failure"
+
+    async def test_a_readable_issue_keeps_its_size_and_model_without_a_spec(self) -> None:
+        facts = (await self._board([self._sized_task(7, "complex")], None))["needs"][0]["spec"]
+
+        assert facts["complexity"] == "complex"
+        assert facts["develop_model"]["runs_as"] == "claude-opus-5-5"
+        assert (facts["open_questions"], facts["unanswered"]) == (None, None)
+
+    async def test_a_readable_spec_keeps_its_questions_without_the_issue(self) -> None:
+        spec = self._spec([("Which port?", ""), ("Keep the flag?", "Yes")])
+        facts = (await self._board([], spec))["needs"][0]["spec"]
+
+        assert (facts["open_questions"], facts["unanswered"]) == (2, 1)
+        assert (facts["complexity"], facts["develop_model"]) == (None, None)
+
+    async def test_a_blank_or_missing_answer_is_unanswered(self) -> None:
+        spec = {
+            "open_questions": [
+                {"id": 0, "text": "Which port?", "answer": " "},
+                {"id": 1, "text": "Keep the flag?"},
+                {"id": 2, "text": "Rename it?", "answer": None},
+                {"id": 3, "text": "Ship it?", "answer": "Yes"},
+            ]
+        }
+        facts = (await self._board([_task(7)], spec))["needs"][0]["spec"]
+
+        assert (facts["open_questions"], facts["unanswered"]) == (4, 3)
+
+    async def test_an_unreadable_spec_leaves_the_issue_facts_and_names_the_failure(self) -> None:
+        with (
+            patch.object(work_board_service, "load_config", MagicMock(return_value=ProjectConfig())),
+            patch("sova.dashboard.services.settings_service.runtime_honours_model", MagicMock(return_value=True)),
+            patch("sova.core.spec_utils.read_spec", MagicMock(side_effect=RuntimeError("boom"))),
+        ):
+            board = await _build([self._spec_item(7)], [self._sized_task(7, "complex")])
+
+        (entry,) = board["needs"]
+        assert entry["spec"]["complexity"] == "complex", "only the failed fact is lost"
+        assert entry["spec"]["develop_model"] is not None
+        assert (entry["spec"]["open_questions"], entry["spec"]["unanswered"]) == (None, None)
+        assert entry["run_id"] == 31, "Approve and start still has its run"
+        assert "spec_facts" in board["unavailable"]
+
+    async def test_a_failed_size_leaves_the_question_counts(self) -> None:
+        spec = self._spec([("Which port?", "")])
+        with patch("sova.llm.complexity.assess_complexity", MagicMock(side_effect=RuntimeError("boom"))):
+            board = await self._board([_task(7)], spec)
+
+        facts = board["needs"][0]["spec"]
+        assert (facts["complexity"], facts["develop_model"]) == (None, None)
+        assert (facts["open_questions"], facts["unanswered"]) == (1, 1)
+        assert "spec_facts" in board["unavailable"]
+
+    async def test_one_failing_card_does_not_take_the_others_facts(self) -> None:
+        def read_spec(number: str, _project_dir: object) -> dict:
+            if number == "7":
+                raise RuntimeError("boom")
+            return self._spec([("Which port?", "")])
+
+        cfg = ProjectConfig(agent={"model": "claude-sonnet-5-5"})
+        with (
+            patch.object(work_board_service, "load_config", MagicMock(return_value=cfg)),
+            patch("sova.core.spec_utils.read_spec", MagicMock(side_effect=read_spec)),
+            patch("sova.dashboard.services.settings_service.runtime_honours_model", MagicMock(return_value=True)),
+        ):
+            board = await _build([self._spec_item(7), self._spec_item(8)], [_task(7), _task(8)])
+
+        facts = {entry["number"]: entry["spec"] for entry in board["needs"]}
+        assert facts[7]["open_questions"] is None
+        assert (facts[8]["open_questions"], facts[8]["unanswered"]) == (1, 1), "a later card keeps its facts"
+        assert "spec_facts" in board["unavailable"]
+
+    async def test_an_unloadable_config_leaves_only_the_develop_model_unknown_and_the_card_whole(self) -> None:
+        with (
+            patch.object(work_board_service, "load_config", MagicMock(side_effect=RuntimeError("boom"))),
+            patch("sova.core.spec_utils.read_spec", MagicMock(return_value=self._spec([("Which port?", "")]))),
+        ):
+            board = await _build([self._spec_item(7)], [_task(7)])
+
+        (entry,) = board["needs"]
+        assert entry["spec"]["develop_model"] is None, "only the fact that needs the config is unknown"
+        assert entry["spec"]["complexity"] is not None
+        assert (entry["spec"]["open_questions"], entry["spec"]["unanswered"]) == (1, 1)
+        assert entry["run_id"] == 31, "Approve and start still has its run"
+        assert "spec_facts" in board["unavailable"]
+
+    async def test_only_a_spec_card_gets_the_facts(self) -> None:
+        failed = _item(8, TaskState.RESEARCHED.value, last_run={"id": 9, "role": "developer", "status": "failed"})
+        with patch("sova.core.spec_utils.read_spec", MagicMock(side_effect=AssertionError("not read"))):
+            board = await _build([failed], [_task(8)])
+
+        assert all("spec" not in entry for entry in board["needs"])
+        assert "spec_facts" not in board["unavailable"]
+
+
 class TestColumns:
     async def test_columns_follow_the_stage_order_with_the_server_labels_and_colors(self) -> None:
         board = await _build([], [])
@@ -342,7 +506,24 @@ class TestColumns:
 
         assert placement["yours"] == "needs"
         assert placement["blocked"] is None
-        assert all(placement[s] == s for s in ("next", "queued", "running", "review", "needs", "done"))
+        assert all(placement[s] == s for s in ("next", "queued", "running", "needs", "done"))
+
+    async def test_in_review_is_an_open_section_of_needs_you_so_the_board_is_five_columns(self) -> None:
+        """Five columns fit a desktop window; the page draws In review under Needs you's cards, never collapsed."""
+        board = await _build([], [])
+        by_stage = {c["stage"]: c for c in board["columns"]}
+
+        assert by_stage["review"]["column"] == "needs"
+        assert by_stage["review"]["group"] == "section"
+        assert by_stage["yours"]["group"] == "collapsed"
+        assert [c["stage"] for c in board["columns"] if c["column"] == c["stage"]] == [
+            "next",
+            "queued",
+            "running",
+            "needs",
+            "done",
+        ]
+        assert all(by_stage[s]["group"] is None for s in ("next", "queued", "running", "needs", "done", "blocked"))
 
     def test_no_page_module_maps_a_state_to_a_column(self) -> None:
         """The modules may name stages (the API's own values) but never a work-item or tracker state."""
@@ -569,6 +750,7 @@ real('escapeHtml');
 real('getErrorDetail', 'async function ');
 real('pageUrl');
 globalThis.apiUrl = (p) => '/api' + p;
+globalThis.runActivityFacts = () => [];
 globalThis.jsonCsrfHeaders = () => ({ 'Content-Type': 'application/json' });
 globalThis.safeStorageGet = () => '';
 globalThis.settingSaveCount = () => 0;
@@ -670,6 +852,104 @@ if (scenario === 'start-no-slot') {
   window.SOVA_PROJECT_SLUG = 'proj-1';
   out.specLinkHub = board.cardParts({ number: 1620, kind: 'spec' }, 'needs').buttons;
   window.SOVA_PROJECT_SLUG = '';
+} else if (scenario === 'card-facts') {
+  // A card's facts: a spec card's size, open questions and develop model, and a running card's timers, each a label
+  // and a value in a fixed place; a chip never wider than its card.
+  document.getElementById = () => null;
+  globalThis.liveElapsed = (s) => 'live:' + s;
+  globalThis.specComplexityColor = (c) => (/^[a-z]+$/.test(c) ? 'color-' + c : 'color-unknown');  // a table lookup
+  globalThis.runActivityFacts = (run) => (run
+    ? [['In step', 'live:' + run.step], ['Since output', 'live:' + run.quiet]] : []);
+  globalThis.advanceRunStatus = (run) => run;
+  const board = await work('board');
+  const specEntry = (facts) => ({ number: 9, kind: 'spec', run_id: 4, reason: 'Spec awaiting approval', spec: facts });
+  const spec = (facts) => board.cardParts(specEntry(facts), 'needs').body;
+  out.specFull = spec({ complexity: 'complex', open_questions: 3, unanswered: 2,
+    develop_model: {
+      model: 'opus', runs_as: 'claude-opus-x', source: 'size', why: 'Picked by issue size (complex)' } });
+  out.specAnswered = spec({ complexity: 'simple', open_questions: 2, unanswered: 0, develop_model: null });
+  out.specNoQuestions = spec({ complexity: null, open_questions: 0, unanswered: 0,
+    develop_model: { model: null, runs_as: null, source: 'provider_default', why: '' } });
+  out.specUnread = spec({ complexity: null, open_questions: null, unanswered: null, develop_model: null });
+  out.specUnknownUnanswered = spec({ complexity: 'simple', open_questions: 3, unanswered: null, develop_model: null });
+  out.specPartial = spec({ complexity: 'complex', open_questions: null, unanswered: null,
+    develop_model: { model: 'opus', runs_as: 'claude-opus-x', source: 'size', why: 'Picked by size (complex)' } });
+  out.specMissing = spec(null);
+  out.specHostile = spec({ complexity: '<img src=x>', open_questions: 1, unanswered: 1,
+    develop_model: { model: '<b>m</b>', runs_as: '', source: 'role', why: '<i>why</i>' } });
+  const failedRun = { number: 9, kind: 'failed_run', run_id: 4, spec: { complexity: 'simple' } };
+  out.failedRunHasNoFacts = board.cardParts(failedRun, 'needs').body;
+  const runningEntry = { number: 8, run_id: 77, role: 'developer', elapsed_seconds: 65, cost_usd: '1.5' };
+  out.running = board.cardParts(runningEntry, 'running').body;
+  out.runningBare = board.cardParts({ number: 8, run_id: null }, 'running').body;
+  const longEntry = {
+    number: 7, rank: 1, milestone: 'A very long milestone name', state_label: 'A long state', state_color: 'gray' };
+  out.longChip = board.cardParts(longEntry, 'next').body;
+} else if (scenario === 'board-sections') {
+  // In review is a section of the Needs you column at 768 px and wider, and a stage of its own on a phone.
+  let phone = false;
+  // Each query's change listener is kept, so the test crosses 768 px the way a browser does: by firing it.
+  const listeners = {};
+  globalThis.matchMedia = (q) => ({
+    matches: q.includes('max-width') ? phone : false,
+    addEventListener(type, fn) { (listeners[q] = listeners[q] || []).push([type, fn]); },
+  });
+  const crossWidth = () => Object.keys(listeners).filter((q) => q.includes('max-width'))
+    .forEach((q) => listeners[q].forEach(([type, fn]) => { if (type === 'change') fn(); }));
+  const host = {
+    innerHTML: '', scrollLeft: 0, style: { height: '' }, contains: () => false, addEventListener() {},
+    querySelectorAll: () => [], scrollTo() {},
+  };
+  const chips = {
+    kids: [], replaceChildren(...kids) { this.kids = kids; }, querySelectorAll: () => chips.kids,
+    contains: () => false, scrollTo() {},
+  };
+  document.createElement = () => ({
+    attrs: {}, children: [], className: '', textContent: '',
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+    appendChild(c) { this.children.push(c); return c; },
+  });
+  const els = {
+    'work-board': host, 'work-stage-chips': chips,
+    'work-board-error': { textContent: '', classList: { toggle() {} } },
+  };
+  document.getElementById = (id) => els[id] || null;
+  real('actionKey');
+  routes = {
+    'GET /api/work/board': [200, {
+      columns: [
+        { stage: 'running', column: 'running', group: null, label: 'Running', color: 'yellow', entries: 'running' },
+        { stage: 'review', column: 'needs', group: 'section', label: 'In review', color: 'purple', entries: 'review',
+          description: 'Open PRs' },
+        { stage: 'needs', column: 'needs', group: null, label: 'Needs you', color: 'peach', entries: 'needs' },
+        { stage: 'yours', column: 'needs', group: 'collapsed', label: 'Your own work', color: 'gray',
+          entries: 'yours' },
+        { stage: 'blocked', column: null, group: null, label: 'Blocked', color: 'gray', entries: 'blocked' },
+      ],
+      running: [], other_runs: [], review: [{ number: 11, title: 'Eleven', pr_number: 3 }],
+      needs: [{ number: 12, title: 'Twelve', kind: 'spec' }], yours: [{ number: 13, title: 'Thirteen' }],
+      blocked: [{ number: 14, title: 'Fourteen' }], agents: { running: 0, limit: 2 },
+    }],
+    'GET /api/work/actions': [200, { actions: [] }],
+  };
+  const board = await work('board');
+  board.init();
+  await board.loadBoard();
+  const stagesOf = (html) => [...html.matchAll(/data-stage-col="([^"]+)"/g)].map((m) => m[1]);
+  const chipStages = () => chips.kids.map((c) => JSON.parse(c.getAttribute('data-args'))[0]);
+  out.desktopColumns = stagesOf(host.innerHTML);
+  out.desktopChips = chipStages();
+  out.desktopBoard = host.innerHTML;
+  phone = true;
+  crossWidth();
+  out.phoneColumns = stagesOf(host.innerHTML);
+  out.phoneChips = chipStages();
+  out.phoneBoard = host.innerHTML;
+  phone = false;
+  crossWidth();
+  out.backToDesktopColumns = stagesOf(host.innerHTML);
+  out.backToDesktopBoard = host.innerHTML;
 } else if (scenario === 'pr-card') {
   const els = {
     'work-board': { innerHTML: '', scrollLeft: 0, contains: () => false, querySelectorAll: () => [] },
@@ -1406,7 +1686,7 @@ if (scenario === 'start-no-slot') {
     out.afterStepChange = boardFetches();
     // A running card's activity slot is patched in place from each push, with no board reload.
     globalThis.advanceRunStatus = (run) => run;
-    globalThis.runActivityHtml = (run) => (run ? 'last output ' + run.last_output_age_seconds : 'none');
+    globalThis.runActivityFacts = (run) => (run ? [['Since output', run.last_output_age_seconds + 's']] : []);
     const slot = { innerHTML: '', getAttribute: (a) => (a === 'data-run-activity' ? '1' : null) };
     const gone = { innerHTML: '', getAttribute: (a) => (a === 'data-run-activity' ? '9' : null) };
     document.querySelectorAll = (sel) => (sel === '[data-run-activity]' ? [slot, gone] : []);
@@ -1826,6 +2106,141 @@ def _pr_state_env() -> dict[str, str]:
     return {"STATE_CONFLICTED": ComputedPRState.CONFLICTED.value, "STATE_DRAFT": ComputedPRState.DRAFT.value}
 
 
+class TestCardFacts:
+    """A card's facts sit in fixed places: a label at the left, its value at the right edge, one fact per row."""
+
+    def test_a_spec_card_names_the_size_the_open_questions_and_the_develop_model(self, tmp_path: Path) -> None:
+        body = _run_node(tmp_path, "card-facts")["specFull"]
+
+        assert 'class="sova-work-facts"' in body
+        assert '<span class="sova-work-fact-label">Complexity</span>' in body
+        assert 'class="px-1.5 rounded color-complex">complex</span>' in body
+        assert '<span class="sova-work-fact-label">Open questions</span>' in body
+        assert '<span class="text-accent-peach">2 of 3 unanswered</span>' in body, "two of three still unanswered"
+        assert '<span class="sova-work-fact-label">Develop model</span>' in body
+        assert ">claude-opus-x</span>" in body, "the ID the model runs as, not the short name"
+        assert '<div class="sova-work-fact-note">Picked by issue size (complex)</div>' in body
+
+    def test_answered_and_absent_questions_are_told_apart(self, tmp_path: Path) -> None:
+        out = _run_node(tmp_path, "card-facts")
+
+        assert "<span>0 of 2 unanswered</span>" in out["specAnswered"], "every question answered: no warning color"
+        assert "text-accent-peach" not in out["specAnswered"].split("sova-work-facts")[1]
+        assert '<span class="sova-work-fact-value">No questions</span>' in out["specNoQuestions"]
+        assert "Develop model" not in out["specAnswered"], "an unread model is left out, not shown empty"
+        assert ">Provider default</span>" in out["specNoQuestions"], "no model set anywhere: the provider picks"
+
+    def test_a_fact_the_server_could_not_read_is_left_out(self, tmp_path: Path) -> None:
+        out = _run_node(tmp_path, "card-facts")
+
+        for key in ("specUnread", "specMissing", "failedRunHasNoFacts"):
+            assert "sova-work-fact" not in out[key], key
+
+    def test_an_unknown_unanswered_count_shows_the_total_alone(self, tmp_path: Path) -> None:
+        """Null is unknown, never a confident "0 of 3"."""
+        body = _run_node(tmp_path, "card-facts")["specUnknownUnanswered"]
+
+        label = '<span class="sova-work-fact-label">Open questions</span>'
+        assert label + '<span class="sova-work-fact-value">3</span>' in body
+        assert " of 3" not in body
+
+    def test_the_facts_that_were_read_show_beside_one_that_was_not(self, tmp_path: Path) -> None:
+        body = _run_node(tmp_path, "card-facts")["specPartial"]
+
+        assert "Complexity" in body
+        assert ">claude-opus-x</span>" in body
+        assert "Open questions" not in body, "an unread spec leaves only its own row out"
+
+    def test_spec_facts_are_escaped(self, tmp_path: Path) -> None:
+        body = _run_node(tmp_path, "card-facts")["specHostile"]
+
+        assert "<img" not in body
+        assert "<b>" not in body
+        assert "<i>" not in body
+
+    def test_a_running_cards_timers_are_one_fact_each(self, tmp_path: Path) -> None:
+        """A sentence of timers changed width with every tick and re-wrapped; a label and a value do not."""
+        out = _run_node(tmp_path, "card-facts")
+        body = out["running"]
+
+        for label, value in (
+            ("Running", "live:65"),
+            ("Cost so far", "$1.50"),
+        ):
+            assert (
+                f'<span class="sova-work-fact-label">{label}</span><span class="sova-work-fact-value">{value}</span>'
+                in body
+            )
+        assert '<div class="contents" data-run-activity="77">' in body, "the pushed timers join the same grid"
+        assert "data-run-activity" not in out["runningBare"]
+        assert "flex-wrap" not in body.split("sova-work-facts")[1], "no row of the facts wraps"
+
+    def test_a_chip_is_never_wider_than_its_card(self, tmp_path: Path) -> None:
+        body = _run_node(tmp_path, "card-facts")["longChip"]
+
+        assert 'max-w-full truncate bg-surface-hover text-gray-400">A very long milestone name</span>' in body
+        assert body.count("max-w-full truncate") == 2, "the state pill too"
+        assert "whitespace-nowrap" not in body
+
+    def test_the_card_styles_keep_everything_inside(self) -> None:
+        css = (_STATIC / "style.css").read_text(encoding="utf-8")
+
+        card = _css_declarations(css, ".sova-work-card > *")
+        assert (card["min-width"], card["max-width"]) == ("0", "100%")
+        elapsed = _css_declarations(css, ".sova-status-elapsed")
+        assert (elapsed["font-variant-numeric"], elapsed["white-space"]) == ("tabular-nums", "nowrap")
+        facts = _css_declarations(css, ".sova-work-facts")
+        assert facts["grid-template-columns"] == "repeat(auto-fill, minmax(min(100%, 9.5rem), 1fr))", (
+            "columns follow the card's width alone"
+        )
+
+    def test_the_cards_right_note_clips_instead_of_covering_the_ref(self) -> None:
+        source = (_STATIC / "js" / "pages" / "work" / "board.js").read_text(encoding="utf-8")
+
+        assert "ml-auto flex items-center justify-end gap-1.5 text-xs text-gray-500 min-w-0 overflow-hidden" in source
+
+
+class TestBoardSections:
+    """In review sits under Needs you on a desktop (five columns fit the window) and is its own stage on a phone."""
+
+    def test_at_desktop_width_in_review_is_a_section_of_needs_you(self, tmp_path: Path) -> None:
+        out = _run_node(tmp_path, "board-sections")
+
+        assert out["desktopColumns"] == ["running", "needs"]
+        assert out["desktopChips"] == ["running", "needs"]
+        needs = out["desktopBoard"].split('data-stage-col="needs"', 1)[1]
+        section = needs.split('data-stage-section="review"', 1)[1]
+        assert needs.index("#12") < needs.index('data-stage-section="review"'), "its cards come under the column's own"
+        open_part, toggle, rest = section.partition("work-toggle-group")
+        assert "In review" in open_part
+        assert "#11" in open_part, "an open section shows its cards with no toggle to click"
+        assert toggle, "the collapsed group stays"
+        assert "Your own work" in rest, "after the section"
+        assert "#13" not in out["desktopBoard"], "and stays collapsed"
+        assert "#14" not in out["desktopBoard"], "a stage with no column draws nothing"
+
+    def test_on_a_phone_in_review_is_a_stage_of_its_own(self, tmp_path: Path) -> None:
+        """Crossing 768 px redraws the board through the media query's change listener, both ways."""
+        out = _run_node(tmp_path, "board-sections")
+
+        assert out["phoneColumns"] == ["running", "review", "needs"]
+        assert out["phoneChips"] == ["running", "review", "needs"]
+        assert "data-stage-section" not in out["phoneBoard"]
+        assert out["backToDesktopColumns"] == ["running", "needs"]
+        assert 'data-stage-section="review"' in out["backToDesktopBoard"]
+
+    def test_a_review_card_is_drawn_once_in_either_layout(self, tmp_path: Path) -> None:
+        out = _run_node(tmp_path, "board-sections")
+
+        for key in ("desktopBoard", "phoneBoard", "backToDesktopBoard"):
+            assert out[key].count("#11<") == 1, key
+
+    def test_the_board_track_fits_five_columns_on_a_desktop(self) -> None:
+        css = (_STATIC / "style.css").read_text(encoding="utf-8")
+
+        assert _css_declarations(css, ".sova-work-track")["grid-auto-columns"] == "minmax(11rem, 1fr)"
+
+
 class TestStartRunsTheAgentTheStageNeeds:
     """Start, Start now and a failed card's button run the issue's `start` action, not always a developer (#1418)."""
 
@@ -2000,7 +2415,8 @@ def _css_declarations(css: str, selector: str) -> dict[str, str]:
     """The declarations of the one rule with exactly this selector, as a property to value mapping."""
     match = re.search(r"^" + re.escape(selector) + r"\s*\{([^}]*)\}", css, re.MULTILINE)
     assert match, f"no rule for {selector}"
-    pairs = (part.split(":", 1) for part in match.group(1).split(";") if ":" in part)
+    body = re.sub(r"/\*.*?\*/", "", match.group(1), flags=re.DOTALL)
+    pairs = (part.split(":", 1) for part in body.split(";") if ":" in part)
     return {name.strip(): value.strip() for name, value in pairs}
 
 
@@ -2208,8 +2624,9 @@ class TestBoardRefreshUnderNode:
         assert out["afterChange"] == 3, "work_items_changed reloads the board"
         assert out["afterFeed"] == 3, "an unrelated message does not"
         assert out["afterStepChange"] == 3, "a run moving step does not: the server's rebuilt snapshot says so"
-        assert out["activity"] == "last output 42", "each push patches the running card's last output"
-        assert out["finishedActivity"] == "none", "a run the push no longer lists shows nothing"
+        assert "Since output" in out["activity"], "each push patches the running card's last output"
+        assert "42s" in out["activity"]
+        assert out["finishedActivity"] == "", "a run the push no longer lists shows nothing"
         assert out["afterActivity"] == 3, "and does not reload the board"
         assert out["afterShown"] == out["afterOpen"], "showing the tab leaves the load to the reopened socket"
         assert out["afterFirstHandoff"] == 3, "the first handoff after an open only records"

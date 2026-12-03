@@ -213,7 +213,7 @@ with SOVA favicon as icon. Permission is requested via a banner on first visit.
 
 ## Tooltips
 
-Pure CSS tooltips using `::after` pseudo-elements. No JavaScript required.
+Pure CSS tooltips using `::after` pseudo-elements. No JavaScript required. A bubble takes no layout until its host is hovered or focused (`display: none`), because a transparent bubble still counts toward the scrollable width of its container (one near the Work board's right edge made the board scroll sideways on a desktop); it fades in by an animation. A scroll container still clips a shown bubble that leaves it, so inside one open the bubble toward the inside (the board's column help opens under the column header, a card's avatars grow leftward).
 
 ### Usage
 

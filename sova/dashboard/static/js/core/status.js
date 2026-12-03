@@ -1,8 +1,8 @@
 /* Run status colours and badges, the step label table, and the ticking elapsed timers.
 
    Exports: STATUS_COLORS, STATUS_BADGE_CLASSES, statusBadge, statusColor, statusDot, renderStatusBadge, STEP_LABELS,
-   stepShortLabel, stepRunningLabel, sovaOutputFinished, liveElapsed, runActivityHtml, advanceRunStatus,
-   tickElapsedTimers, startElapsedTicker
+   stepShortLabel, stepRunningLabel, sovaOutputFinished, liveElapsed, runActivityHtml, runActivityFacts,
+   advanceRunStatus, tickElapsedTimers, startElapsedTicker
    Read by other code: _STATUS_TERMINAL (output.js, run_detail.html, agents/live-status.js) */
 
 var _WAITING_COLOR = { dot: 'bg-accent-peach', text: 'text-accent-peach', bg: 'bg-accent-peach/20' };
@@ -197,6 +197,21 @@ function runActivityHtml(run) {
     parts.push('<span>last output ' + liveElapsed(run.last_output_age_seconds) + ' ago</span>');
   }
   return parts.join('<span class="text-gray-600 mx-1">·</span>');
+}
+
+/* The same two facts as [label, valueHtml] pairs, for a layout that gives each timer its own fixed place (the Work
+   board's running card): a sentence changes width with every tick and re-wraps, a label and a value do not. */
+function runActivityFacts(run) {
+  if (!run) return [];
+  var facts = [];
+  if (run.time_in_step_known && run.time_in_step_ms != null) {
+    facts.push(['In step', liveElapsed(Math.round(run.time_in_step_ms / 1000))]);
+  }
+  if (run.last_output_age_seconds != null) {
+    // No " ago" suffix: label and timer fit the narrowest card (an 11rem column) on one line, so it never truncates.
+    facts.push(['Since output', liveElapsed(run.last_output_age_seconds)]);
+  }
+  return facts;
 }
 
 /* A pushed status_update run with its time in step and last output age advanced by the time since receivedAt (a
