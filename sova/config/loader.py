@@ -105,6 +105,21 @@ def invalidate_config_cache(project_dir: Path | None = None) -> None:
             _cache.pop(key, None)
 
 
+# How long a config whose keychain marker did not resolve is served before the next lookup. The keychain cannot tell
+# a locked store from a missing entry, so an empty result may be temporary: a long-lived entry would keep the empty
+# password after the keychain unlocks. A short window, not none, because an entry that is gone for good (a database
+# copied to another machine) would otherwise cost a TOML parse, a database read and a keychain read on every call.
+_UNRESOLVED_SECRET_RETRY_SECONDS = 10.0
+
+# Per thread, like the database read failure flag: set by the build that just ran, read by load_config().
+_keychain_state = threading.local()
+
+
+def _keychain_marker_unresolved() -> bool:
+    """True when the config build on this thread left a keychain marker without a secret."""
+    return bool(getattr(_keychain_state, "unresolved", False))
+
+
 def load_config(project_dir: Path | None = None) -> ProjectConfig:
     """Load project configuration with priority: env > DB > TOML > defaults.
 
@@ -138,6 +153,7 @@ def load_config(project_dir: Path | None = None) -> ProjectConfig:
         return entry.config.model_copy(deep=True)
 
     reset_db_read_failure()
+    _keychain_state.unresolved = False
     config = _build_config(project_dir)
     if db_read_failed():
         # Back off: keep serving the last good config (or, with none, the non-DB layers) for one
@@ -168,7 +184,9 @@ def load_config(project_dir: Path | None = None) -> ProjectConfig:
         _store(project_dir, generation, degraded)
         return served.model_copy(deep=True)
 
-    _store(project_dir, generation, _CacheEntry(fingerprint, config.model_copy(deep=True), time.monotonic()))
+    retry_window = _UNRESOLVED_SECRET_RETRY_SECONDS if _keychain_marker_unresolved() else None
+    fresh = _CacheEntry(fingerprint, config.model_copy(deep=True), time.monotonic(), retry_window)
+    _store(project_dir, generation, fresh)
     return config
 
 
@@ -331,6 +349,38 @@ def persist_commit_lists(project_dir: Path) -> dict[Kind, ResolvedList]:
     return stored
 
 
+# The Jira token logged its missing entry under its own event name before the SMTP password shared this path;
+# keep it, so log alerts and runbooks keyed on it keep matching.
+_MISSING_KEYCHAIN_ENTRY_EVENTS = {"task_source.jira_api_token": "loader.jira_token_keychain_entry_missing"}
+
+
+def _resolve_keychain_markers(merged: dict, project_dir: Path) -> None:
+    """Replace each keyring sentinel in *merged* with the secret it stands for, in place.
+
+    The database stores only a marker for a keychain-backed secret. The Jira adapter, diagnostics and command
+    scripts read ``cfg.task_source.jira_api_token`` directly, and the SMTP notifier reads
+    ``cfg.notification.email_smtp_password``, so both resolve here rather than at each consumer. A marker whose
+    keychain entry is missing logs a warning and resolves to an empty value, never the marker itself, and flags
+    the build so ``load_config()`` caches it only for ``_UNRESOLVED_SECRET_RETRY_SECONDS``. An environment
+    override has already replaced the marker by now, so it wins without a keychain lookup.
+    """
+    from sova.llm import keyring_store
+
+    for key in keyring_store.LOADER_RESOLVED_SECRET_KEYS:
+        section_name, _, field = key.partition(".")
+        section = merged.get(section_name)
+        if not isinstance(section, dict) or section.get(field) != keyring_store.SENTINEL:
+            continue
+        name = keyring_store.scoped_secret_name(key, project_dir, keyring_store.fixed_scope(key) or "")
+        resolved = keyring_store.resolve_secret(name, keyring_store.SENTINEL)
+        if not resolved:
+            _keychain_state.unresolved = True
+            logger.warning(
+                _MISSING_KEYCHAIN_ENTRY_EVENTS.get(key, "loader.keychain_entry_missing"), key=key, keychain_entry=name
+            )
+        section[field] = resolved
+
+
 def _build_config(project_dir: Path) -> ProjectConfig:
     """Read every layer from disk, DB and environment (the uncached load)."""
     merged = _merged_layers(project_dir)
@@ -338,19 +388,7 @@ def _build_config(project_dir: Path) -> ProjectConfig:
     _apply_env_overrides(merged)
     _fill_unset_commit_lists(merged, project_dir)
 
-    task_source = merged.get("task_source")
-    if isinstance(task_source, dict):
-        # The database stores only a marker for a Keychain-backed Jira token.
-        # Resolve it here because the adapter, diagnostics and command scripts
-        # all consume cfg.task_source.jira_api_token directly.
-        from sova.llm import keyring_store
-
-        if task_source.get("jira_api_token") == keyring_store.SENTINEL:
-            name = keyring_store.scoped_secret_name(keyring_store.JIRA_TOKEN_KEY, project_dir, keyring_store.JIRA_SCOPE)
-            resolved = keyring_store.resolve_secret(name, keyring_store.SENTINEL)
-            if not resolved:
-                logger.warning("loader.jira_token_keychain_entry_missing", keychain_entry=name)
-            task_source["jira_api_token"] = resolved
+    _resolve_keychain_markers(merged, project_dir)
 
     try:
         return ProjectConfig(**merged) if merged else ProjectConfig()

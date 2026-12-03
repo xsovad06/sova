@@ -133,15 +133,23 @@ def test_no_checks_when_scoped_entry_resolves_but_bare_entry_does_not(tmp_path: 
     assert checks == []
 
 
-def test_ntfy_token_looked_up_under_its_fixed_scope(tmp_path: Path) -> None:
-    """The ntfy token is stored under the fixed "ntfy" scope, not the LLM provider's."""
-    scoped_name = keyring_store.scoped_secret_name(keyring_store.NTFY_TOKEN_KEY, tmp_path, keyring_store.NTFY_SCOPE)
+@pytest.mark.parametrize(
+    ("key", "scope"),
+    [
+        (keyring_store.NTFY_TOKEN_KEY, keyring_store.NTFY_SCOPE),
+        (keyring_store.JIRA_TOKEN_KEY, keyring_store.JIRA_SCOPE),
+        (keyring_store.SMTP_PASSWORD_KEY, keyring_store.SMTP_SCOPE),
+    ],
+)
+def test_fixed_scope_secret_looked_up_under_its_fixed_scope(tmp_path: Path, key: str, scope: str) -> None:
+    """A fixed-scope secret (ntfy, Jira, SMTP) is stored under its own scope, not the LLM provider's."""
+    scoped_name = keyring_store.scoped_secret_name(key, tmp_path, scope)
 
     def fake_get_secret(name: str) -> str | None:
         return "tk-real" if name == scoped_name else None
 
     with (
-        patch.object(store, "_get_raw_config", return_value={keyring_store.NTFY_TOKEN_KEY: keyring_store.SENTINEL}),
+        patch.object(store, "_get_raw_config", return_value={key: keyring_store.SENTINEL}),
         patch("sova.config.loader.load_config") as mock_load_config,
         patch.object(keyring_store, "get_secret", side_effect=fake_get_secret),
     ):
@@ -1077,14 +1085,6 @@ def test_check_dependency_lock_warns_on_a_lock_it_cannot_use(tmp_path: Path, con
 
 
 # ---------------------------------------------------------------------------
-# run_all_checks ordering
-# ---------------------------------------------------------------------------
-
-
-async def test_run_all_checks_includes_the_schema_check(tmp_path: Path) -> None:
-    """run_all_checks() must include every check's row, or the check exists but never
-    reaches a caller (CLI or dashboard)."""
-# ---------------------------------------------------------------------------
 # database file modes
 # ---------------------------------------------------------------------------
 
@@ -1269,6 +1269,14 @@ def test_the_repo_gitignore_keeps_every_database_copy_out_of_git(tmp_path: Path)
     assert result.stdout.split() == paths
 
 
+# ---------------------------------------------------------------------------
+# run_all_checks ordering
+# ---------------------------------------------------------------------------
+
+
+async def test_run_all_checks_includes_the_schema_check(tmp_path: Path) -> None:
+    """run_all_checks() must include every check's row, or the check exists but never
+    reaches a caller (CLI or dashboard)."""
     from contextlib import ExitStack
 
     from sova.utils import diagnostics as mod
@@ -1291,6 +1299,7 @@ def test_the_repo_gitignore_keeps_every_database_copy_out_of_git(tmp_path: Path)
             "_check_sova_config",
             "_check_install_completeness",
             "_check_keyring_secrets",
+            "_check_database_file_modes",
         ):
             stack.enter_context(patch.object(mod, name, new_callable=MagicMock, return_value=[]))
         stack.enter_context(
@@ -1299,7 +1308,6 @@ def test_the_repo_gitignore_keeps_every_database_copy_out_of_git(tmp_path: Path)
                 "_check_git_hooks",
                 new_callable=AsyncMock,
                 return_value=DiagnosticCheck("git hooks", True, "", False),
-            "_check_database_file_modes",
             )
         )
         stack.enter_context(
@@ -1689,7 +1697,7 @@ class TestOpenAIOnlyModels:
             [row] = await mod._check_openai_models(tmp_path)
         assert not row.passed
         assert not row.required
-        assert "confidence.model=sonnet" in row.detail
+        assert "confidence.model=claude-sonnet-5-5" in row.detail
 
     async def test_non_codex_runtime_is_informational_for_a_mixed_setup(self, tmp_path: Path) -> None:
         """OpenAI text calls with the default claude-code runtime: the runtime's own Claude IDs do not fail the row."""
@@ -1718,7 +1726,7 @@ class TestOpenAIOnlyModels:
         with patch("sova.config.loader.load_config", return_value=self._cfg(**mixed)):
             [row] = await mod._check_openai_models(tmp_path)
         assert not row.passed
-        assert "confidence.model=claude-sonnet-5-5" in row.detail
+        assert "confidence.model=sonnet" in row.detail
         assert "agent.model" not in row.detail
 
     async def test_codex_runtime_checks_the_runtime_fields_too(self, tmp_path: Path) -> None:

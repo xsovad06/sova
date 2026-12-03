@@ -1737,7 +1737,198 @@ class TestJiraKeychainCredential:
         ):
             loader.load_config(project_dir)
         warning.assert_called_once()
+        # The Jira key keeps the event name it logged before the SMTP password joined it (#1381), so log
+        # alerts keyed on it keep firing.
         assert warning.call_args.args[0] == "loader.jira_token_keychain_entry_missing"
+        assert warning.call_args.kwargs["key"] == "task_source.jira_api_token"
+
+
+_SMTP_KEY = "notification.email_smtp_password"
+
+
+@pytest.mark.usefixtures("_dispose_project_engines")
+class TestSmtpPasswordKeychainCredential:
+    """The SMTP password moves into the keyring and load_config() resolves it for the notifier (#1381)."""
+
+    async def test_saved_password_loads_from_keychain_for_the_notifier(self, tmp_path: Path) -> None:
+        from sqlalchemy import select
+
+        from sova.config.loader import load_config
+        from sova.db.models import ProjectSetting
+        from sova.db.session import get_session
+        from sova.llm.keyring_store import SENTINEL, scoped_secret_name
+        from sova.settings.store import get_secret_locations, update_config
+
+        scoped_name = scoped_secret_name(_SMTP_KEY, tmp_path, "smtp")
+        with (
+            patch("sova.llm.keyring_store.is_keyring_available", return_value=True),
+            patch("sova.llm.keyring_store.set_secret", return_value=True) as set_secret,
+            patch(
+                "sova.llm.keyring_store.get_secret",
+                side_effect=lambda name: "smtp-pass" if name == scoped_name else None,
+            ),
+        ):
+            result = await update_config(tmp_path, key=_SMTP_KEY, value="smtp-pass")
+            assert result["status"] == "ok"
+            assert get_secret_locations(tmp_path)[_SMTP_KEY] == "keyring"
+            assert load_config(tmp_path).notification.email_smtp_password == "smtp-pass"
+
+        set_secret.assert_called_once_with(scoped_name, "smtp-pass")
+        async with await get_session(project_dir=tmp_path) as session:
+            stored = await session.scalar(select(ProjectSetting.value).where(ProjectSetting.key == _SMTP_KEY))
+        assert json.loads(stored) == SENTINEL
+
+    async def test_missing_keychain_entry_resolves_empty_and_warns(self, tmp_path: Path) -> None:
+        from sova.config import loader
+        from sova.llm.keyring_store import SENTINEL
+
+        await _store_rows(tmp_path, {_SMTP_KEY: SENTINEL})
+        with (
+            patch("sova.llm.keyring_store.get_secret", return_value=None),
+            patch.object(loader.logger, "warning") as warning,
+        ):
+            cfg = loader.load_config(tmp_path)
+
+        assert cfg.notification.email_smtp_password == ""
+        warning.assert_called_once()
+        assert warning.call_args.args[0] == "loader.keychain_entry_missing"
+        assert warning.call_args.kwargs["key"] == "notification.email_smtp_password"
+
+    async def test_env_password_beats_stored_marker_without_keychain_lookup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from sova.config.loader import load_config
+        from sova.llm.keyring_store import SENTINEL
+
+        await _store_rows(tmp_path, {_SMTP_KEY: SENTINEL})
+        monkeypatch.setenv("SOVA_NOTIFICATION_EMAIL_SMTP_PASSWORD", "env-pass")
+        with patch("sova.llm.keyring_store.get_secret") as get_secret:
+            cfg = load_config(tmp_path)
+
+        assert cfg.notification.email_smtp_password == "env-pass"
+        get_secret.assert_not_called()
+
+    async def test_raw_config_reports_marker_not_resolved_password(self, tmp_path: Path) -> None:
+        from sova.llm.keyring_store import SENTINEL
+        from sova.settings.store import _get_raw_config
+
+        await _store_rows(tmp_path, {_SMTP_KEY: SENTINEL})
+        with patch("sova.llm.keyring_store.get_secret", return_value="real-secret"):
+            raw = _get_raw_config(tmp_path)
+
+        assert raw[_SMTP_KEY] == SENTINEL
+
+    async def test_raw_config_reports_unreadable_stored_settings_not_a_plaintext_password(self, tmp_path: Path) -> None:
+        """With the rows unreadable the marker cannot be restored: say so, never report the password as plaintext."""
+        from sova.llm.keyring_store import SENTINEL
+        from sova.settings.store import _get_raw_config, get_secret_locations
+
+        await _store_rows(tmp_path, {_SMTP_KEY: SENTINEL})
+        with (
+            patch("sova.llm.keyring_store.get_secret", return_value="real-secret"),
+            patch("sova.config.db_loader.read_stored_settings", return_value=None),
+        ):
+            raw = _get_raw_config(tmp_path)
+
+        assert raw == {"_error": "Stored settings could not be read"}
+        assert get_secret_locations(tmp_path, raw=raw) == {}
+
+    async def test_legacy_plaintext_row_still_loads_without_a_keychain_lookup(self, tmp_path: Path) -> None:
+        """An install upgraded from before #1381 keeps a plaintext row (rows are never migrated); it must still load."""
+        from sova.config import loader
+
+        await _store_rows(tmp_path, {_SMTP_KEY: "legacy-plain"})
+        with (
+            patch("sova.llm.keyring_store.get_secret") as get_secret,
+            patch.object(loader.logger, "warning") as warning,
+        ):
+            cfg = loader.load_config(tmp_path)
+
+        assert cfg.notification.email_smtp_password == "legacy-plain"
+        get_secret.assert_not_called()
+        warning.assert_not_called()
+
+    async def test_a_resolved_password_is_cached_without_a_second_lookup(self, tmp_path: Path) -> None:
+        from sova.config import loader
+        from sova.llm.keyring_store import SENTINEL
+
+        await _store_rows(tmp_path, {_SMTP_KEY: SENTINEL})
+        with patch("sova.llm.keyring_store.get_secret", return_value="real-secret") as get_secret:
+            first = loader.load_config(tmp_path)
+            second = loader.load_config(tmp_path)
+
+        assert first.notification.email_smtp_password == second.notification.email_smtp_password == "real-secret"
+        get_secret.assert_called_once()
+
+    async def test_an_unresolved_marker_is_retried_once_its_short_window_ends(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A locked keychain reads like a missing entry, so the empty password must not outlive the lock."""
+        from sova.config import loader
+        from sova.llm.keyring_store import SENTINEL
+
+        await _store_rows(tmp_path, {_SMTP_KEY: SENTINEL})
+        monkeypatch.setattr(loader, "_UNRESOLVED_SECRET_RETRY_SECONDS", 0.0)
+        with patch("sova.llm.keyring_store.get_secret", side_effect=[None, "unlocked-secret"]) as get_secret:
+            locked = loader.load_config(tmp_path)
+            unlocked = loader.load_config(tmp_path)
+
+        assert locked.notification.email_smtp_password == ""
+        assert unlocked.notification.email_smtp_password == "unlocked-secret"
+        assert get_secret.call_count == 2
+
+    async def test_an_unresolved_marker_is_served_from_cache_inside_its_window(self, tmp_path: Path) -> None:
+        """An entry gone for good must not cost a keychain read and a database read on every call."""
+        from sova.config import loader
+        from sova.llm.keyring_store import SENTINEL
+
+        await _store_rows(tmp_path, {_SMTP_KEY: SENTINEL})
+        with patch("sova.llm.keyring_store.get_secret", return_value=None) as get_secret:
+            loader.load_config(tmp_path)
+            loader.load_config(tmp_path)
+
+        get_secret.assert_called_once()
+
+    async def test_save_without_a_keyring_stores_plaintext_and_says_so(self, tmp_path: Path) -> None:
+        from sova.config.db_loader import get_setting
+        from sova.config.loader import load_config
+        from sova.db.session import get_session
+        from sova.llm import keyring_store
+        from sova.settings.store import update_config
+
+        with patch.object(keyring_store, "is_keyring_available", return_value=False):
+            result = await update_config(tmp_path, key=_SMTP_KEY, value="smtp-pass")
+
+        assert result.get("status") == "ok"
+        assert result.get("warning") == "OS keyring unavailable; stored in the project database as plaintext"
+        async with await get_session(project_dir=tmp_path) as session:
+            assert await get_setting(session, _SMTP_KEY) == "smtp-pass"
+        assert load_config(tmp_path).notification.email_smtp_password == "smtp-pass"
+
+    async def test_notifier_logs_in_with_the_keychain_password_not_the_marker(self, tmp_path: Path) -> None:
+        from sova.config.loader import load_config
+        from sova.ipc.notifications import send_email_notification
+        from sova.llm.keyring_store import SENTINEL
+
+        await _store_rows(
+            tmp_path,
+            {
+                "notification.email_enabled": True,
+                "notification.email_to": "dev@example.com",
+                "notification.email_from": "sova@example.com",
+                "notification.email_smtp_host": "smtp.example.com",
+                "notification.email_smtp_user": "user@example.com",
+                _SMTP_KEY: SENTINEL,
+            },
+        )
+        with patch("sova.llm.keyring_store.get_secret", return_value="smtp-pass"):
+            cfg = load_config(tmp_path)
+
+        with patch("sova.ipc.notifications.smtplib.SMTP") as smtp_cls:
+            smtp = smtp_cls.return_value.__enter__.return_value
+            await send_email_notification(cfg.notification, "SOVA Alert", "body")
+
+        smtp.login.assert_called_once_with("user@example.com", "smtp-pass")
 
 
 @pytest.mark.usefixtures("_dispose_project_engines")

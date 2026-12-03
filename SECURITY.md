@@ -41,4 +41,22 @@ Use GitHub's built-in [private vulnerability reporting](https://github.com/xsova
 
 ## Security Design
 
-SOVA handles credentials exclusively through environment variables and the `gh` CLI's credential store. No secrets are stored in configuration files or the database. See the [README](README.md) for architecture details.
+SOVA stores secrets in three places. The first is the operating system's credential store; the other two are files under `.claude/`, protected by file mode only.
+
+### Where Secrets Live
+
+- **OS keyring**: `llm.api_key`, `task_source.jira_api_token`, `notification.ntfy_token` and `notification.email_smtp_password` (`RESOLVED_SECRET_KEYS` in `sova/llm/keyring_store.py`). When a keyring backend is usable, saving one of them moves the value into the keyring and leaves a non-secret sentinel in the database. Without a usable backend (for example headless Linux with no Secret Service), or for a value saved earlier and never moved with the Settings page's "Move to keychain" action, the value stays a plaintext database row.
+- **Plaintext rows in `.claude/sova.db`**: every other secret-typed setting is a plaintext JSON row in the `project_settings` table. These rows are not encrypted and not in the keyring: `notification.email_smtp_user`, `notification.slack_webhook_url`, `notification.webhook_headers`, `mcp.atlassian.token`, `mcp.token_secret`, `dashboard.csrf_secret` and `telemetry.hub_token`.
+- **`.claude/mcp_secret`**: when `mcp.token_secret` is empty, SOVA generates the MCP token signing secret and writes it to this file, created at mode 0600.
+
+GitHub credentials stay in the `gh` CLI's credential store or the environment (`GH_TOKEN`); SOVA does not store them.
+
+### File Modes and Backups
+
+SOVA creates `.claude/sova.db`, its `-wal` and `-shm` sidecars, and the backups it writes itself (`sova.db.bak` and `sova.db.bak.1`, from migrations and `sova db backup`) at mode 0600, so only the owning user can read them. Anyone who can read those files as that user, or as root, can read the plaintext secrets in them.
+
+A copy made by hand keeps whatever mode its creator gave it, so the 0600 policy does not cover it. `.gitignore` ignores `.claude/sova.db*` and `*.db.bak*`, so such a copy cannot be committed by accident, and `sova doctor` warns about every `.claude/sova.db*` file not at mode 0600, except the migration lock and settings stamp beside the database, which hold no secrets. Fix one with `chmod 600 <file>`; doctor never changes a mode itself.
+
+A setting moves into the keyring one key at a time, each together with the code that reads it, because moving the storage alone would hand that code the sentinel instead of the credential. A value already stored as plaintext moves only through the explicit "Move to keychain" action.
+
+See the [README](README.md) for architecture details and `docs/security-guidelines.md` for the credential-handling rules in the code.
