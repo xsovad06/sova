@@ -83,7 +83,7 @@ _CSRF_TOKEN_CLOCK_SKEW_SECONDS = 300
 CSRF_SECRET_MIN_LENGTH = 32
 CSRF_SECRET_MIN_DISTINCT_CHARS = 8
 
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SCHEMES = ("http", "https")
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -100,7 +100,7 @@ _PROXY_MARKER_HEADERS = frozenset(
 )
 
 
-def _strip_brackets(host: str) -> str:
+def strip_brackets(host: str) -> str:
     """Unwrap an IPv6 literal written in URL form (`[::1]` -> `::1`)."""
     return host[1:-1] if host.startswith("[") and host.endswith("]") else host
 
@@ -109,12 +109,12 @@ def is_loopback_host(host: str) -> bool:
     """Return True when `host` names the loopback interface.
 
     Accepts every spelling a `--host` flag may carry: the literal names in
-    `_LOOPBACK_HOSTS`, any address in 127.0.0.0/8, and IPv6 loopback with or
+    `LOOPBACK_HOSTS`, any address in 127.0.0.0/8, and IPv6 loopback with or
     without URL brackets. A value that is neither `localhost` nor a parseable
     IP address is treated as non-loopback, which is the fail-closed direction.
     """
-    bare = _strip_brackets(host)
-    if bare in _LOOPBACK_HOSTS:
+    bare = strip_brackets(host)
+    if bare in LOOPBACK_HOSTS:
         return True
     try:
         return ipaddress.ip_address(bare).is_loopback
@@ -127,7 +127,7 @@ def format_host(host: str) -> str:
 
     Already-bracketed input is normalized rather than double-bracketed.
     """
-    bare = _strip_brackets(host)
+    bare = strip_brackets(host)
     return f"[{bare}]" if ":" in bare else bare
 
 
@@ -144,7 +144,7 @@ def is_wildcard_host(host: str) -> bool:
     nor a parseable IP is treated as not wildcard (the fail-open direction for
     this specific check, matched by fail-closed elsewhere in the guard).
     """
-    bare = _strip_brackets(host)
+    bare = strip_brackets(host)
     try:
         return ipaddress.ip_address(bare).is_unspecified
     except ValueError:
@@ -163,7 +163,7 @@ def build_allowed_origins(host: str, port: int, proxy_origins: Iterable[str] = (
     Each `proxy_origins` entry (already normalized by `DashboardConfig`, the exact
     string a browser sends) is added as is.
     """
-    hosts = (_LOOPBACK_HOSTS | {host}) if is_loopback_host(host) else {host}
+    hosts = (LOOPBACK_HOSTS | {host}) if is_loopback_host(host) else {host}
     own = {f"{scheme}://{format_host(h)}:{port}" for h in hosts for scheme in _SCHEMES}
     return frozenset(own | set(proxy_origins))
 
@@ -184,8 +184,8 @@ def build_allowed_hosts(host: str, proxy_origins: Iterable[str] = ()) -> list[st
     client's Host header could match, matching this module's CSRF fail-closed path.
     The hostname of each `proxy_origins` entry is added too.
     """
-    hosts = (_LOOPBACK_HOSTS | {host}) if is_loopback_host(host) else {host}
-    return sorted({_strip_brackets(h) for h in hosts} | proxy_hostnames(proxy_origins))
+    hosts = (LOOPBACK_HOSTS | {host}) if is_loopback_host(host) else {host}
+    return sorted({strip_brackets(h) for h in hosts} | proxy_hostnames(proxy_origins))
 
 
 def _host_header_name(value: str) -> str:
