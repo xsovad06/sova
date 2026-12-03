@@ -7,14 +7,15 @@ interpolated into JavaScript. A module's functions are not globals, so markup ne
 `data-action` (the shared dispatcher, `components/actions.js`).
 
 Every template under `templates/` is checked, partials and subfolders included, keyed by its path relative to it.
-
-`_NOT_YET_MOVED` lists the templates that still break a rule. It only shrinks: a listed template that passes every
-rule fails `test_allow_list_only_holds_templates_that_still_break_a_rule`.
+There is no allow-list: the last remaining pages moved in #1278.
 """
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -24,13 +25,6 @@ _TEMPLATES = _DASHBOARD / "templates"
 _PAGES_JS = _DASHBOARD / "static" / "js" / "pages"
 
 MAX_INLINE_SCRIPT_LINES = 20
-
-# Templates whose inline script has not moved to static/js/pages/<page>/ yet (#1278).
-_NOT_YET_MOVED: frozenset[str] = frozenset(
-    {
-        "phone.html",
-    }
-)
 
 # A classic page script, whose top-level functions are globals its markup may call (docs/design-system.md, "Script
 # Layout").
@@ -156,16 +150,7 @@ def _violations(path: Path) -> list[str]:
 
 @pytest.mark.parametrize("path", _templates(), ids=_name)
 def test_template_holds_markup_and_page_data_only(path: Path) -> None:
-    if _name(path) in _NOT_YET_MOVED:
-        pytest.skip("inline script not moved yet (#1278)")
     assert _violations(path) == []
-
-
-def test_allow_list_only_holds_templates_that_still_break_a_rule() -> None:
-    names = {_name(p) for p in _templates()}
-    assert _NOT_YET_MOVED <= names, f"not a template: {sorted(_NOT_YET_MOVED - names)}"
-    moved = sorted(name for name in _NOT_YET_MOVED if not _violations(_TEMPLATES / name))
-    assert moved == [], f"remove from _NOT_YET_MOVED, these pass every rule now: {moved}"
 
 
 @pytest.mark.parametrize(
@@ -323,6 +308,232 @@ def test_page_modules_register_each_action_name_once() -> None:
                 owners.setdefault(name, []).append(path.relative_to(_PAGES_JS).as_posix())
     assert owners, "no registerActions() blocks found"
     assert {name: where for name, where in owners.items() if len(where) > 1} == {}
+
+
+# The pages whose inline script moved to `static/js/pages/<page>/` in #1278, each a `<page>.html` that loads its entry.
+_ENTRY_PAGES = (
+    "briefing",
+    "commands",
+    "costs",
+    "dependency_health",
+    "home",
+    "phone",
+    "pr_metrics",
+    "roles",
+    "settings",
+    "specs",
+    "style_guide",
+    "work",
+)
+_SCRIPTS_BLOCK = re.compile(r"\{% block scripts %\}(.*?)\{% endblock %\}", re.DOTALL)
+
+
+@pytest.mark.parametrize("page", _ENTRY_PAGES)
+def test_page_loads_its_entry_module_and_nothing_else(page: str) -> None:
+    """A typo in the one entry tag would leave the page blank while every other test still passes."""
+    source = (_TEMPLATES / f"{page}.html").read_text(encoding="utf-8")
+    tag = f'<script type="module" src="/static/js/pages/{page}/index.js"></script>'
+    assert (_PAGES_JS / page / "index.js").is_file()
+    assert source.count(tag) == 1
+    if page == "home":
+        # Standalone (no base.html): it loads the core scripts itself, ahead of the entry that calls their globals.
+        assert source.index('{% include "_core_scripts.html" %}') < source.index(tag)
+        return
+    [block] = _SCRIPTS_BLOCK.findall(source)
+    assert block.strip() == tag
+
+
+def test_home_grid_holds_the_slot_sliders() -> None:
+    """home/status.js delegates the slot sliders' input and change events to #fleet-grid, so no other page may render
+    a slider outside one."""
+    assert [_name(p) for p in _templates() if "data-slot-slider" in p.read_text(encoding="utf-8")] == ["home.html"]
+    source = (_TEMPLATES / "home.html").read_text(encoding="utf-8")
+    grid = source[source.index('<div id="fleet-grid"') :]
+    assert "data-slot-slider=" in grid
+    assert "getElementById('fleet-grid')" in (_PAGES_JS / "home" / "status.js").read_text(encoding="utf-8")
+
+
+def _server_prefix(slug: str) -> str:
+    """The `prefix` app.py's _project_page() puts in a hub-mode page's context, read from the function itself."""
+    from unittest.mock import patch
+
+    from sova.dashboard import app as dashboard_app
+
+    class _Templates:
+        def TemplateResponse(self, request: object, template: str, ctx: dict[str, object]) -> dict[str, object]:  # noqa: N802 (Jinja2Templates' method name)
+            return ctx
+
+    with patch("sova.config.registry.get_project_path", return_value=Path("/tmp") / slug):
+        ctx = dashboard_app._project_page(object(), _Templates(), slug, "roles.html", "roles")
+    return str(ctx["prefix"])
+
+
+def _page_url(slug: str, path: str) -> str:
+    """pageUrl(path) from core/api.js, run under node with window.SOVA_PROJECT_SLUG set to slug."""
+    api = (_DASHBOARD / "static" / "js" / "core" / "api.js").read_text(encoding="utf-8")
+    start = api.index("function pageUrl(")
+    fn = api[start : api.index("\n}\n", start) + 3]
+    script = (
+        f"globalThis.window = {{ SOVA_PROJECT_SLUG: {json.dumps(slug)} }};\n"
+        + fn
+        + f"process.stdout.write(pageUrl({json.dumps(path)}));"
+    )
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+@pytest.mark.parametrize("slug", ["sova", "proj-1", "a0-b"])
+def test_page_url_matches_the_server_prefix(slug: str) -> None:
+    """pageUrl() (core/api.js) gives roles.js and specs.js the `prefix` app.py renders into a hub-mode page, so the
+    links match what the templates built from `{{ prefix }}` before #1278."""
+    if shutil.which("node") is None:
+        pytest.skip("node is required to run core/api.js")
+    from sova.dashboard.middleware import SAFE_SLUG_RE
+
+    # Only a slug the middleware lets through ever reaches a page, and for those the encoding is a no-op.
+    assert SAFE_SLUG_RE.match(slug)
+    assert _page_url(slug, "/roles/a%20b") == _server_prefix(slug) + "/roles/a%20b"
+    for page, module in (("roles", "roles.js"), ("specs", "specs.js")):
+        source = (_PAGES_JS / page / module).read_text(encoding="utf-8")
+        assert "pageUrl(" in source
+        assert "SOVA_PROJECT_SLUG" not in source
+
+
+def test_page_url_has_no_prefix_in_single_project_mode_and_encodes_the_slug() -> None:
+    """No slug (single-project mode) means no prefix; a slug the middleware would reject is still encoded, never
+    spliced raw into a URL."""
+    if shutil.which("node") is None:
+        pytest.skip("node is required to run core/api.js")
+    assert _page_url("", "/roles/x") == "/roles/x"
+    assert _page_url('x"y', "/roles/x") == "/p/x%22y/roles/x"
+
+
+_ENTRY_SRC = re.compile(r'<script type="module" src="/static/js/pages/([\w-]+)/index\.js"></script>')
+_INCLUDE = re.compile(r"""\{%\s*include\s+["']([^"']+)["']""")
+# A multi-line registerActions({...}) block, or a one-line `registerActions({ 'x': fn });`.
+_REGISTER_BLOCK = re.compile(r"registerActions\(\{(.*?)\n\s*\}\);|registerActions\(\{([^\n]*)\}\);", re.DOTALL)
+_REGISTERED_NAME = re.compile(r"(?:^|\{)\s*'([\w-]+)'\s*:", re.MULTILINE)
+# The page whose script a shared folder belongs to: agents/ holds the Work page's board modules.
+_FOLDER_OWNER = {"agents": "work"}
+# A data-action in markup (`data-action="x"`), in a macro's attrs dict (`{"data-action": "x"}`), or from actionAttrs().
+_EMITTED_ACTION = re.compile(
+    r"""data-action=["']([\w-]+)["']|["']data-action["']\s*:\s*["']([\w-]+)["']|actionAttrs\(\s*'([\w-]+)'"""
+)
+
+
+def _template_with_includes(path: Path, seen: set[Path] | None = None) -> str:
+    seen = seen if seen is not None else set()
+    if path in seen or not path.is_file():
+        return ""
+    seen.add(path)
+    source = path.read_text(encoding="utf-8")
+    return source + "".join(_template_with_includes(_TEMPLATES / inc, seen) for inc in _INCLUDE.findall(source))
+
+
+def _module_graph(entry: Path) -> list[Path]:
+    """Every module the entry reaches through static or dynamic imports, the entry included."""
+    seen: list[Path] = []
+    todo = [entry.resolve()]
+    while todo:
+        path = todo.pop()
+        if path in seen or not path.is_file():
+            continue
+        seen.append(path)
+        source = path.read_text(encoding="utf-8")
+        for groups in _IMPORT_SPECIFIER.findall(source):
+            target = _resolve(path, next(g for g in groups if g))
+            if target is not None:
+                todo.append(target)
+    return seen
+
+
+def _emitted(source: str) -> set[str]:
+    return {next(g for g in groups if g) for groups in _EMITTED_ACTION.findall(source)}
+
+
+def _registered(source: str) -> set[str]:
+    return {name for groups in _REGISTER_BLOCK.findall(source) for name in _REGISTERED_NAME.findall("".join(groups))}
+
+
+def _renders_for(module: Path, page: str) -> bool:
+    """Whether the module's markup is drawn on this page: a module in components/ or the page's own folder. A page
+    that imports another page's module for a helper (phone takes agent-cards.js's getActiveAgents()) never runs its
+    renderers, whose actions that other page checks."""
+    rel = module.relative_to(_STATIC_JS).parts
+    if rel[0] != "pages":
+        return True
+    return _FOLDER_OWNER.get(rel[1], rel[1]) == page
+
+
+_MODULE_PAGES = sorted(
+    (path, match.group(1)) for path in _templates() if (match := _ENTRY_SRC.search(path.read_text(encoding="utf-8")))
+)
+
+
+def test_module_pages_are_found() -> None:
+    assert {page for _path, page in _MODULE_PAGES} >= set(_ENTRY_PAGES)
+
+
+@pytest.mark.parametrize(("path", "page"), _MODULE_PAGES, ids=lambda v: v if isinstance(v, str) else _name(v))
+def test_every_action_a_page_emits_is_registered_by_its_modules(path: Path, page: str) -> None:
+    """A data-action with no handler does nothing on click, with nothing on screen to say so: every name the template
+    (and its includes) or one of the page's modules emits is registered by a module the page's index.js reaches."""
+    modules = _module_graph(_PAGES_JS / page / "index.js")
+    sources = [m.read_text(encoding="utf-8") for m in modules]
+    registered = {name for source in sources for name in _registered(source)}
+    emitted = _emitted(_template_with_includes(path)) | {
+        name
+        for module, source in zip(modules, sources, strict=True)
+        if _renders_for(module, page)
+        for name in _emitted(source)
+    }
+    assert emitted - registered == set()
+
+
+def test_every_module_that_emits_an_action_is_checked_by_some_page() -> None:
+    """The per-page check above skips a module outside the page's folder: each emitting module must still be drawn on
+    some page that loads it, or its actions would go unchecked."""
+    checked = {
+        module
+        for _path, page in _MODULE_PAGES
+        for module in _module_graph(_PAGES_JS / page / "index.js")
+        if _renders_for(module, page)
+    }
+    emitting = {p.resolve() for p in _js_modules() if _emitted(p.read_text(encoding="utf-8"))}
+    unchecked = sorted(p.relative_to(_STATIC_JS).as_posix() for p in emitting - checked)
+    # role_editor's classic script uses inline handlers, not data-action (_CLASSIC_PAGE_SCRIPTS).
+    assert [p for p in unchecked if p not in _CLASSIC_PAGE_SCRIPTS.values()] == []
+
+
+def test_registered_action_pattern() -> None:
+    assert _registered("registerActions({ 'phone-stop': _stop });") == {"phone-stop"}
+    assert _registered("registerActions({\n    'a': function() {},\n    'b-c': go,\n  });") == {"a", "b-c"}
+
+
+@pytest.mark.parametrize(
+    ("source", "names"),
+    [
+        ('<button data-action="a-b">', {"a-b"}),
+        ('{{ btn("x", attrs={"data-action": "c"}) }}', {"c"}),
+        ("'<td' + actionAttrs('d', [1]) + '>'", {"d"}),
+        ('<div data-actions="e">', set()),
+    ],
+)
+def test_emitted_action_pattern(source: str, names: set[str]) -> None:
+    assert _emitted(source) == names
+
+
+def test_specs_filters_are_bound_by_the_module() -> None:
+    """The search box and status filter lost their inline handlers: specs.js binds both, and its group toggles go
+    through data-action, never a global function named in generated markup."""
+    template = (_TEMPLATES / "specs.html").read_text(encoding="utf-8")
+    assert 'id="spec-search"' in template and 'id="spec-status-filter"' in template
+    source = (_PAGES_JS / "specs" / "specs.js").read_text(encoding="utf-8")
+    assert "getElementById('spec-search').addEventListener('input', filterSpecs)" in source
+    assert "getElementById('spec-status-filter').addEventListener('change', filterSpecs)" in source
+    assert "actionAttrs('specs-toggle-group'" in source
+    assert not _JS_HANDLER_STRING.search(source)
 
 
 def test_lint_js_checks_every_module_under_static_js() -> None:

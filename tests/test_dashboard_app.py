@@ -191,7 +191,7 @@ class TestDashboardHealth:
         assert 'id="phone-tabbar"' in resp.text
         assert re.search(r'<a href="/phone" class="sova-tab" aria-current="page">', resp.text)
         assert "window.SOVA_RUN_ACTIONS = {" in resp.text
-        assert "import { init } from '/static/js/pages/phone/page.js';" in resp.text
+        assert '<script type="module" src="/static/js/pages/phone/index.js"></script>' in resp.text
         assert re.search(r"<h1[^>]*>\s*Home\s*</h1>", resp.text)
         assert "sova_csrf=" in resp.headers["set-cookie"]
 
@@ -303,6 +303,24 @@ class TestDashboardHealth:
         [
             pytest.param("/static/style.css", id="css"),
             pytest.param("/static/js/core/api.js", id="js"),
+            # Each page's one <script type="module"> entry (#1278): a missing file leaves the page blank.
+            *(
+                pytest.param(f"/static/js/pages/{page}/index.js", id=f"{page}-entry")
+                for page in (
+                    "briefing",
+                    "commands",
+                    "costs",
+                    "dependency_health",
+                    "home",
+                    "phone",
+                    "pr_metrics",
+                    "roles",
+                    "settings",
+                    "specs",
+                    "style_guide",
+                    "work",
+                )
+            ),
         ],
     )
     async def test_static_asset_returns_200(self, client: AsyncClient, asset: str) -> None:
