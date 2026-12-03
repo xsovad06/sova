@@ -677,7 +677,6 @@ class TestTomlConfigGeneration:
         assert cfg.agent_model is None
         assert cfg.max_budget == "10.00"
         assert cfg.ai_coauthor is True
-        assert cfg.pr_auto_link is True
 
     def test_toml_config_jira_defaults(self) -> None:
         from sova.dashboard.services.setup_service import TomlConfig

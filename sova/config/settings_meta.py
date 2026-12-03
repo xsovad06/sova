@@ -210,7 +210,6 @@ REGISTRY: list[SettingMeta] = [
         "project",
     ),
     SettingMeta("persona_map", "Persona map", "Path to a custom persona mapping file", "project"),
-    SettingMeta("invariants_dir", "Invariants dir", "Directory containing invariant check scripts", "project"),
     SettingMeta(
         "max_parallel_agents",
         "Max parallel agents",
@@ -218,14 +217,6 @@ REGISTRY: list[SettingMeta] = [
         "project",
         "number",
     ),
-    SettingMeta(
-        "scanner_github_check",
-        "GitHub check scanner",
-        "Post GitHub Check results after invariant scans",
-        "project",
-        "boolean",
-    ),
-    SettingMeta("slack_channel", "Slack channel", "Default Slack channel for notifications", "project"),
     # LLM Provider
     SettingMeta(
         "llm.provider",
@@ -409,20 +400,6 @@ REGISTRY: list[SettingMeta] = [
         "Does not apply to monitor_ci, which always uses ci.max_wait + 120",
         "agent",
         "number",
-    ),
-    SettingMeta(
-        "agent.skip_manual_test",
-        "Skip manual test",
-        "Skip the manual testing step in the developer pipeline",
-        "agent",
-        "boolean",
-    ),
-    SettingMeta(
-        "agent.auto_approve_fixes",
-        "Auto-approve fixes",
-        "Automatically approve review fix suggestions without human confirmation",
-        "agent",
-        "boolean",
     ),
     SettingMeta(
         "agent.env_passthrough",
@@ -856,13 +833,6 @@ REGISTRY: list[SettingMeta] = [
         "number",
     ),
     SettingMeta(
-        "ci.flaky_checks",
-        "Flaky checks",
-        "CI check names to ignore when they fail (comma-separated list)",
-        "ci",
-        "list",
-    ),
-    SettingMeta(
         "ci.exclude_checks",
         "Exclude checks",
         "Substring patterns for CI checks to skip entirely during polling (e.g. 'integration-tekton')",
@@ -938,13 +908,6 @@ REGISTRY: list[SettingMeta] = [
         requires_restart=True,
     ),
     SettingMeta(
-        "watch.auto_select_issues",
-        "Auto-select issues",
-        "Automatically pick and assign issues from the backlog",
-        "watch",
-        "boolean",
-    ),
-    SettingMeta(
         "watch.veto_seconds",
         "Veto window (s)",
         "Seconds to wait for human veto before starting auto-selected work",
@@ -958,20 +921,6 @@ REGISTRY: list[SettingMeta] = [
         "Files to copy into each new worktree (e.g. .env, .env.local)",
         "worktree",
         "list",
-    ),
-    SettingMeta(
-        "worktree.ttl_done_days",
-        "TTL done (days)",
-        "Days to keep worktrees for completed runs before cleanup",
-        "worktree",
-        "number",
-    ),
-    SettingMeta(
-        "worktree.ttl_paused_days",
-        "TTL paused (days)",
-        "Days to keep worktrees for paused runs before cleanup",
-        "worktree",
-        "number",
     ),
     # Commit
     SettingMeta(
@@ -1004,13 +953,6 @@ REGISTRY: list[SettingMeta] = [
         "Branch naming",
         "Branch name style: conventional (feat/fix/refactor) or freeform",
         "commit",
-    ),
-    SettingMeta(
-        "commit.pr_auto_link_issues",
-        "PR auto-link issues",
-        "Automatically link issues in PR body via Closes #N",
-        "commit",
-        "boolean",
     ),
     SettingMeta(
         "commit.pr_body_timeout",
@@ -1690,13 +1632,6 @@ REGISTRY: list[SettingMeta] = [
         "feed.retention_days",
         "Feed retention (days)",
         "Days to keep persisted activity feed events before pruning",
-        "dashboard",
-        "number",
-    ),
-    SettingMeta(
-        "feed.page_size",
-        "Feed page size",
-        "Number of events loaded per history page when scrolling back through the feed",
         "dashboard",
         "number",
     ),

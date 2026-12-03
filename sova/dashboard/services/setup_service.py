@@ -192,7 +192,6 @@ class TomlConfig:
     commit_format: str = "conventional"
     ai_coauthor: bool = True
     pr_title_format: str = "conventional"
-    pr_auto_link: bool = True
     # Jira-specific fields
     jira_base_url: str = ""
     jira_email: str = ""
@@ -226,7 +225,6 @@ def generate_config_dict(config: TomlConfig) -> dict:
             "ai_coauthor": config.ai_coauthor,
             "branch_naming": config.branch_naming,
             "pr_title_format": config.pr_title_format,
-            "pr_auto_link_issues": config.pr_auto_link,
         },
         "triage": {"auto_label": True, "min_confidence": 0.7},
         "roles": {"default": "developer"},

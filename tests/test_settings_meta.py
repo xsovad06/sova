@@ -122,12 +122,6 @@ class TestSettingMeta:
 
         assert mismatched == []
 
-    def test_commit_pr_auto_link_issues_meta_registered(self) -> None:
-        meta = get_meta("commit.pr_auto_link_issues")
-        assert meta is not None
-        assert meta.group == "commit"
-        assert meta.value_type == "boolean"
-
     def test_all_groups_in_order(self) -> None:
         for gid in GROUP_ORDER:
             assert gid in GROUPS, f"GROUP_ORDER contains '{gid}' not in GROUPS"
@@ -227,7 +221,7 @@ class TestGetGroupedConfig:
         assert setting["value_type"] == "boolean"
 
     def test_list_value(self) -> None:
-        flat = {"ci.flaky_checks": ["check-a", "check-b"]}
+        flat = {"ci.exclude_checks": ["check-a", "check-b"]}
         groups = get_grouped_config(flat)
         setting = groups[0]["settings"][0]
         assert setting["value_type"] == "list"

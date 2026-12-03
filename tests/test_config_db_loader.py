@@ -97,10 +97,10 @@ class TestSaveSetting:
 
     @pytest.mark.asyncio
     async def test_save_list(self, db_session: AsyncSession) -> None:
-        await save_setting(db_session, "ci.flaky_checks", ["a", "b"])
+        await save_setting(db_session, "ci.exclude_checks", ["a", "b"])
         await db_session.commit()
 
-        val = await get_setting(db_session, "ci.flaky_checks")
+        val = await get_setting(db_session, "ci.exclude_checks")
         assert val == ["a", "b"]
 
     @pytest.mark.asyncio
@@ -177,10 +177,10 @@ class TestDeepMerge:
         assert result == {"pipeline": {"auto_handoff": False, "max_address_review_cycles": 2}}
 
     def test_list_replaced_wholesale(self) -> None:
-        base = {"ci": {"flaky_checks": ["a", "b"]}}
-        overrides = {"ci": {"flaky_checks": ["c"]}}
+        base = {"ci": {"exclude_checks": ["a", "b"]}}
+        overrides = {"ci": {"exclude_checks": ["c"]}}
         result = _deep_merge(base, overrides)
-        assert result == {"ci": {"flaky_checks": ["c"]}}
+        assert result == {"ci": {"exclude_checks": ["c"]}}
 
     def test_override_adds_new_section(self) -> None:
         base = {"github_repo": "user/repo"}

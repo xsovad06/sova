@@ -6,9 +6,9 @@ tests/test_settings_page_js.py. The guards here check what is plain in the sourc
 editable, how the fallback list editor works, and the sets mirrored from Python.
 
 Why lists must stay editable: the dashboard and `sova config set` are the supported ways to edit configuration, so
-a setting must never need a hand edit of sova.toml or .claude/sova.db. While list-typed settings were read-only, 20
-registered settings (awareness.providers, pipelines.developer, agent.fallback_models, ci.flaky_checks, ...) could
-only be changed by hand-editing .claude/sova.db with sqlite3.
+a setting must never need a hand edit of sova.toml or .claude/sova.db. While list-typed settings were read-only, every
+registered list setting (awareness.providers, pipelines.developer and agent.fallback_models among them) could only be
+changed by hand-editing .claude/sova.db with sqlite3.
 """
 
 from __future__ import annotations

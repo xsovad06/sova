@@ -199,8 +199,6 @@ class AgentConfig(BaseSettings):
     # carried over automatically; it must also set these fields explicitly.
     step_timeout_normal: int = Field(1800, gt=0)
     step_timeout_complex: int = Field(2700, gt=0)
-    skip_manual_test: bool = True
-    auto_approve_fixes: bool = False
     env_passthrough: list[str] = Field(default_factory=list)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_AGENT_")
@@ -440,7 +438,6 @@ class CIConfig(BaseSettings):
     max_wait: int = Field(1500, gt=0)
     no_checks_grace_period: int = Field(120, ge=0)
     max_fix_attempts: int = Field(2, ge=0)
-    flaky_checks: list[str] = Field(default_factory=list)
     exclude_checks: list[str] = Field(default_factory=list)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_CI_")
@@ -477,7 +474,6 @@ class WatchConfig(BaseSettings):
 
     interval_active: int = Field(300, gt=0)
     interval_idle: int = Field(1800, gt=0)
-    auto_select_issues: bool = True
     veto_seconds: int = Field(30, gt=0)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_WATCH_")
@@ -487,8 +483,6 @@ class WorktreeConfig(BaseSettings):
     """Worktree management configuration."""
 
     copy_files: list[str] = Field(default_factory=lambda: [".env", ".env.local"])
-    ttl_done_days: int = Field(3, gt=0)
-    ttl_paused_days: int = Field(7, gt=0)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_WORKTREE_")
 
@@ -552,7 +546,6 @@ class CommitConfig(BaseSettings):
     author: str = ""
     pr_title_format: Literal["conventional", "freeform"] = "conventional"
     branch_naming: Literal["conventional", "freeform"] = "conventional"
-    pr_auto_link_issues: bool = True
     types: list[str] = Field(default_factory=lambda: list(FALLBACK_COMMIT_TYPES))
     scopes: list[str] = Field(default_factory=list)
     # Time budget of one PR-body LLM call. A timed-out first call is retried once with half the diff it
@@ -1111,7 +1104,6 @@ class FeedConfig(BaseSettings):
     """Activity feed (chat-style cockpit) configuration."""
 
     retention_days: int = Field(30, ge=1)
-    page_size: int = Field(50, ge=1, le=200)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_FEED_")
 
@@ -1513,14 +1505,7 @@ class ProjectConfig(BaseSettings):
     # Persona
     persona_map: str = ""
 
-    invariants_dir: str = ""
     max_parallel_agents: int = 2
-
-    # Scanner
-    scanner_github_check: bool = True
-
-    # Notifications
-    slack_channel: str = ""
 
     # Nested config sections
     llm: LLMConfig = Field(default_factory=LLMConfig)

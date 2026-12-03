@@ -26,7 +26,6 @@ async function saveConfiguration(e) {
     format_cmd: fd.get('format_cmd'),
     ai_coauthor: !!fd.get('ai_coauthor'),
     pr_title_format: fd.get('pr_title_format'),
-    pr_auto_link: !!fd.get('pr_auto_link'),
   };
 
   if (taskSource === 'jira') {
