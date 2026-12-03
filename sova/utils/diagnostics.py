@@ -17,7 +17,9 @@ import inspect
 import json
 import platform
 import re
+import shlex
 import shutil
+import stat
 import sys
 import tomllib
 from collections.abc import Callable
@@ -60,6 +62,7 @@ _LABEL_DATABASE_SCHEMA = "database schema"
 _LABEL_AWARENESS_PROVIDERS = "awareness providers"
 _LABEL_GH_LOGIN = "gh login matches github_user"
 _LABEL_DEPENDENCY_LOCK = "dependency lock"
+_LABEL_DATABASE_FILE_MODES = "database file modes"
 
 # uv.lock of the SOVA checkout this code runs from. A wheel install ships no lock, so the drift check has
 # nothing to compare against there and reports no row at all.
@@ -456,6 +459,68 @@ async def _check_llm_provider(project_dir: Path) -> list[DiagnosticCheck]:
         checks.append(DiagnosticCheck(_LABEL_LLM_PROVIDER, available, f"{provider_type}: {detail}", True))
     except Exception as exc:  # noqa: BLE001 (diagnostic check reports any failure as a failed check row)
         checks.append(DiagnosticCheck(_LABEL_LLM_PROVIDER, False, str(exc)[:80], False))
+    return checks
+
+
+# Files beside the database that share its ``sova.db`` prefix but hold no secrets: the migration lock
+# (sova/db/session.py) and the settings stamp with its temporary replacement (sova/config/db_loader.py,
+# ``<stamp>.<pid>.<thread>.tmp``). Exact names and one exact pattern, so a hand-made copy whose name merely
+# contains one of them (``sova.db.settings-stamp-backup``) is still checked.
+_NON_SECRET_DB_FILE_NAMES = frozenset({"sova.db.migrate.lock", "sova.db.settings-stamp"})
+_NON_SECRET_DB_FILE_PATTERN = re.compile(r"sova\.db\.settings-stamp\.\d+\.\d+\.tmp")
+
+
+def _is_non_secret_db_file(name: str) -> bool:
+    """Whether *name* is one of the secret-free files SOVA keeps beside the database."""
+    return name in _NON_SECRET_DB_FILE_NAMES or _NON_SECRET_DB_FILE_PATTERN.fullmatch(name) is not None
+
+
+def _check_database_file_modes(project_dir: Path) -> list[DiagnosticCheck]:
+    """Warn about each ``.claude/sova.db*`` file whose permission bits are not exactly 0600.
+
+    The database, its ``-wal``/``-shm`` sidecars and every backup copy carry the secret-typed settings as
+    plaintext rows protected by file mode only (SECURITY.md). SOVA creates the database, the sidecars and its
+    own backups at 0600, but a hand-made copy keeps whatever mode its creator gave it. Advisory: doctor never
+    chmods. Silent when every file is 0600, when there is none (no ``.claude`` directory either), for a file that
+    vanishes between the listing and the ``stat()``, and on Windows, where the POSIX mode bits are not enforced.
+    A ``.claude`` directory that cannot be listed is a warning row, never a clean scan. ``stat()`` follows a symlink,
+    so a link is judged by the file it points to. The migration lock and the settings stamp SOVA keeps beside
+    the database share its name prefix but hold no secrets and are created at the umask's mode, so they are
+    skipped. A linked worktree reads the primary checkout's database (``owning_config_dir``), so that is the
+    directory scanned.
+    """
+    if sys.platform == "win32":
+        return []
+    from sova.config.loader import owning_config_dir
+
+    claude_dir = owning_config_dir(project_dir) / ".claude"
+    # ``Path.glob()`` swallows a listing error, which would read as a clean scan: list the directory ourselves.
+    try:
+        paths = sorted(path for path in claude_dir.iterdir() if path.name.startswith("sova.db"))
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        detail = f"cannot list the database directory: {exc.strerror or exc}"
+        return [DiagnosticCheck("file mode: .claude", False, detail, False)]
+    checks: list[DiagnosticCheck] = []
+    for path in paths:
+        if _is_non_secret_db_file(path.name):
+            continue
+        name = f"file mode: .claude/{path.name}"
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            checks.append(DiagnosticCheck(name, False, f"cannot read its mode: {exc.strerror or exc}", False))
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        mode = stat.S_IMODE(st.st_mode)
+        if mode != 0o600:
+            fix = f"chmod 600 {shlex.quote(str(path))}"
+            detail = f"mode {mode:04o}, not the 0600 a file of plaintext secrets needs; fix: {fix}"
+            checks.append(DiagnosticCheck(name, False, detail, False))
     return checks
 
 
@@ -1160,6 +1225,7 @@ async def run_all_checks(project_dir: Path) -> list[DiagnosticCheck]:
     checks.extend(await _guarded("commit convention", _check_commit_convention, project_dir))
     checks.extend(await _guarded("install completeness", _check_install_completeness, project_dir))
     checks.extend(await _guarded(_LABEL_DATABASE_SCHEMA, _check_database_schema, project_dir))
+    checks.extend(await _guarded(_LABEL_DATABASE_FILE_MODES, _check_database_file_modes, project_dir))
     checks.extend(await _guarded(_LABEL_LLM_PROVIDER, _check_llm_provider, project_dir))
     checks.extend(await _guarded(_LABEL_OPENAI_MODELS, _check_openai_models, project_dir))
     checks.extend(await _guarded(_LABEL_CONFIGURED_MODELS, _check_configured_models, project_dir))
