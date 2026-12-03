@@ -30,7 +30,6 @@ _NOT_YET_MOVED: frozenset[str] = frozenset(
     {
         "phone.html",
         "settings.html",
-        "work.html",
     }
 )
 
