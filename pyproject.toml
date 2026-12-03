@@ -210,7 +210,6 @@ ignore_imports = [
     "sova.git.worktree -> sova.core.steps.commit_convention",
     "sova.roles.developer -> sova.supervisor.labels",
     "sova.roles.triage -> sova.supervisor.dependency_graph",
-    "sova.supervisor.dependency_graph -> sova.dashboard.services.spec_service",
     "sova.utils.diagnostics -> sova.awareness",
     "sova.utils.diagnostics -> sova.config.db_loader",
     "sova.utils.diagnostics -> sova.config.loader",

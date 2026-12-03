@@ -694,7 +694,7 @@ class TestSpecRouterDrift:
         spec = {"issue_number": "42", "status": "approved", "raw_content": "`a.py`"}
         drift = {"status": "drifted", "files": ["a.py"]}
         with (
-            patch("sova.dashboard.services.spec_service.read_spec", return_value=spec),
+            patch("sova.core.spec_utils.read_spec", return_value=spec),
             patch("sova.dashboard.services.spec_service.spec_drift", return_value=drift),
         ):
             async with client_factory() as client:
@@ -710,7 +710,7 @@ class TestSpecRouterDrift:
             "raw_content": _spec(sha, "`sova/core/a.py`").replace("draft", "rejected"),
         }
         with (
-            patch("sova.dashboard.services.spec_service.read_spec", return_value=spec),
+            patch("sova.core.spec_utils.read_spec", return_value=spec),
             patch("sova.dashboard.services.spec_service.get_project_dir", return_value=repo),
         ):
             async with client_factory() as client:
@@ -795,7 +795,7 @@ class TestSpecRouterDrift:
         with (
             patch("sova.dashboard.routers.spec._issue_state", new=AsyncMock(return_value=TaskState(prior))),
             patch("sova.dashboard.routers.spec._transition_issue", new=AsyncMock()) as transition,
-            patch("sova.dashboard.services.spec_service.read_spec", return_value=spec),
+            patch("sova.core.spec_utils.read_spec", return_value=spec),
             patch.object(agent_approval, "complete_awaiting_approval_by_issue", new=AsyncMock(return_value=None)),
             patch.object(agent_lifecycle, "start_agent", new=AsyncMock(return_value={"pid": 1})) as start,
             patch.object(handoff_store, "clear_handoff"),

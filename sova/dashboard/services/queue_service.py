@@ -274,7 +274,7 @@ async def _enrich_spec_status(queue: list[dict], project_dir: Path | None) -> No
     import asyncio
 
     def _enrich_sync() -> None:
-        from sova.dashboard.services.spec_service import read_spec
+        from sova.core.spec_utils import read_spec
 
         for item in queue:
             if item["state"] != "researched":

@@ -1132,7 +1132,7 @@ def test_load_spec_for_develop_exception_returns_empty(tmp_path: Path) -> None:
     from sova.core.steps.develop import _load_spec_for_develop
 
     ctx = _make_ctx(project_dir=tmp_path, working_dir=tmp_path)
-    with patch("sova.dashboard.services.spec_service.read_spec", side_effect=OSError("disk error")):
+    with patch("sova.core.spec_utils.read_spec", side_effect=OSError("disk error")):
         content, note = _load_spec_for_develop(ctx)
     assert content == ""
     assert note == ""

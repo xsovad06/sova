@@ -139,7 +139,7 @@ class TestEnrichSpecStatus:
         from sova.dashboard.services.queue_service import _enrich_spec_status
 
         queue = [{"state": "researched", "issue": "10", "action": "review_spec"}]
-        with patch("sova.dashboard.services.spec_service.read_spec", return_value=spec):
+        with patch("sova.core.spec_utils.read_spec", return_value=spec):
             await _enrich_spec_status(queue, tmp_path)
         assert queue[0]["spec_status"] == expected_status
         assert queue[0]["action"] == expected_action
@@ -151,7 +151,7 @@ class TestEnrichSpecStatus:
 
         queue = [{"state": "researched", "issue": "14", "action": "review_spec"}]
         with patch(
-            "sova.dashboard.services.spec_service.read_spec",
+            "sova.core.spec_utils.read_spec",
             side_effect=OSError("permission denied"),
         ):
             await _enrich_spec_status(queue, tmp_path)
@@ -177,7 +177,7 @@ class TestEnrichSpecStatus:
                 return {"status": "draft"}
             return None
 
-        with patch("sova.dashboard.services.spec_service.read_spec", side_effect=mock_read_spec):
+        with patch("sova.core.spec_utils.read_spec", side_effect=mock_read_spec):
             await _enrich_spec_status(queue, tmp_path)
 
         assert queue[0]["spec_status"] is None
