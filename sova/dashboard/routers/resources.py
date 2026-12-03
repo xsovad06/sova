@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from sova.dashboard.services import resource_service
 from sova.db.session import get_session
+from sova.monitoring import system_metrics as monitoring_metrics
 
 router = APIRouter(prefix="/resources")
 
@@ -38,7 +39,7 @@ async def resource_samples(run_id: int, limit: int = Query(default=500, ge=1, le
 
 @router.get("/live/{run_id}", responses={500: {"description": "Internal error"}})
 async def live_metrics(run_id: int) -> dict:
-    result = resource_service.get_live_metrics(run_id)
+    result = monitoring_metrics.get_live_metrics(run_id)
     if result is None:
         return {"run_id": run_id, "cpu_percent": None, "memory_rss_bytes": None}
     return result
@@ -46,17 +47,17 @@ async def live_metrics(run_id: int) -> dict:
 
 @router.get("/system", responses={500: {"description": "Internal error"}})
 async def system_info() -> dict:
-    return resource_service.get_system_info()
+    return monitoring_metrics.get_system_info()
 
 
 @router.get("/system/metrics", responses={500: {"description": "Internal error"}})
 async def system_metrics() -> dict:
-    return await asyncio.to_thread(resource_service.get_system_metrics)
+    return await asyncio.to_thread(monitoring_metrics.get_system_metrics)
 
 
 @router.get("/system/history", response_model=None, responses={500: {"description": "Internal error"}})
 async def system_metrics_history() -> list[dict]:
-    return resource_service.get_system_metrics_history()
+    return monitoring_metrics.get_system_metrics_history()
 
 
 @router.get("/cross-project", responses={500: {"description": "Internal error"}})
