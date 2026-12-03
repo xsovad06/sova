@@ -1,6 +1,8 @@
 """Task scheduling and parallel execution.
 
-Allowed imports: sova.dashboard and every layer below it, plus the sibling layer sova.cli.
+Allowed imports: every layer below sova.dashboard, plus the sibling layer sova.cli. Only ``scheduler/server.py``
+  imports sova.dashboard, to compose the app and guard the routes it mounts (the forbidden contract in
+  ``pyproject.toml``).
 """
 
 from __future__ import annotations

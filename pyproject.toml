@@ -228,3 +228,47 @@ ignore_imports = [
     "sova.utils.gh -> sova.supervisor.github_quota",
     "sova.utils.mcp_config -> sova.config.models",
 ]
+
+# Only the composition roots import sova.dashboard (#1274). The layers contract cannot say this: sova.cli and
+# sova.scheduler sit above the dashboard, and the packages outside the layers are not checked by it. Indirect
+# imports count, so a chain through any other module fails too. source_modules is every top-level package and
+# module under sova/ except the dashboard (tests/test_import_baseline.py checks it against the file system, so a new
+# package must be added here). ignore_imports holds the four composition-root edges and nothing else: do not add
+# one, move the code the new import needs out of the dashboard instead.
+[[tool.importlinter.contracts]]
+name = "Only the composition roots import sova.dashboard"
+type = "forbidden"
+source_modules = [
+    "sova.__main__",
+    "sova.a2a",
+    "sova.adapters",
+    "sova.agents",
+    "sova.awareness",
+    "sova.cli",
+    "sova.commands",
+    "sova.config",
+    "sova.core",
+    "sova.db",
+    "sova.git",
+    "sova.ipc",
+    "sova.knowledge",
+    "sova.llm",
+    "sova.mcp",
+    "sova.monitoring",
+    "sova.oversight",
+    "sova.roles",
+    "sova.runs",
+    "sova.scheduler",
+    "sova.settings",
+    "sova.supervisor",
+    "sova.utils",
+    "sova.work",
+]
+forbidden_modules = ["sova.dashboard"]
+unmatched_ignore_imports_alerting = "error"
+ignore_imports = [
+    "sova.cli.app -> sova.dashboard.app",
+    "sova.cli.app -> sova.dashboard.run_hooks",
+    "sova.scheduler.server -> sova.dashboard.app",
+    "sova.scheduler.server -> sova.dashboard.rate_limit",
+]
