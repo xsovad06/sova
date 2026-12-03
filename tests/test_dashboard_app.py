@@ -138,9 +138,9 @@ class TestDashboardHealth:
     async def test_check_db_health_returns_fail_on_error(self) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.app import check_db_health
+        from sova.db.health import check_db_health
 
-        with patch("sova.dashboard.app.get_session", side_effect=RuntimeError("boom")):
+        with patch("sova.db.health.get_session", side_effect=RuntimeError("boom")):
             assert await check_db_health() == "fail"
 
     async def test_check_disk_health_returns_fail_when_low(self, tmp_path: Path) -> None:

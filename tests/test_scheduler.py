@@ -1534,7 +1534,7 @@ class TestSOVAServerEdgeCases:
         server = SOVAServer(config=_make_config())
         app = server.create_app()
 
-        with patch("sova.dashboard.app.check_db_health", new=AsyncMock(return_value="fail")):
+        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="fail")):
             async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 resp = await client.get("/api/health")
 
@@ -1549,7 +1549,7 @@ class TestSOVAServerEdgeCases:
         server = SOVAServer(config=_make_config())
         stale = CodeStaleness("a" * 40, "b" * 40, True)
         with (
-            patch("sova.dashboard.app.check_db_health", new=AsyncMock(return_value="ok")),
+            patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")),
             patch("sova.scheduler.server.get_code_staleness", return_value=stale),
         ):
             body = await server._get_health_check()
@@ -1580,7 +1580,7 @@ class TestSOVAServerEdgeCases:
         from sova.scheduler.server import SOVAServer
 
         server = SOVAServer(config=_make_config())
-        with patch("sova.dashboard.app.check_db_health", new=AsyncMock(return_value="ok")):
+        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")):
             body = await server._get_health_check()
 
         assert body["database"] == "ok"
@@ -1590,10 +1590,10 @@ class TestSOVAServerEdgeCases:
         from sova.scheduler.server import SOVAServer
 
         server = SOVAServer(config=_make_config(), project_dir=tmp_path)
-        with patch("sova.dashboard.app.check_db_health", new=AsyncMock(return_value="ok")) as probe:
+        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")) as probe:
             assert await server._probe_database() is True
         probe.assert_awaited_once_with(tmp_path)
-        with patch("sova.dashboard.app.check_db_health", new=AsyncMock(return_value="fail")):
+        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="fail")):
             assert await server._probe_database() is False
 
     async def test_watchdog_is_not_started_without_watchdog_usec(self, monkeypatch) -> None:
@@ -1630,12 +1630,12 @@ class TestSOVAServerEdgeCases:
 
         server = SOVAServer(config=_make_config())
         with (
-            patch("sova.dashboard.app.check_db_health", new=AsyncMock(return_value="ok")),
+            patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")),
             patch.object(SOVAServer, "_compute_health_status", return_value="degraded"),
         ):
             assert await server._is_live() is True
             assert (await server._get_health_check())["status"] == "degraded"
-        with patch("sova.dashboard.app.check_db_health", new=AsyncMock(return_value="fail")):
+        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="fail")):
             # An unreachable database is /api/health's 503, not a reason for systemd to restart the process.
             assert await server._is_live() is True
             assert (await server._get_health_check())["status"] == "degraded"
@@ -1660,7 +1660,7 @@ class TestSOVAServerEdgeCases:
         assert server._compute_health_status() == "degraded"
 
         with (
-            patch("sova.dashboard.app.check_db_health", new=AsyncMock(return_value="ok")),
+            patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")),
             patch("sova.scheduler.server.service.sd_notify") as notify,
             patch("sova.scheduler.server.service.install_sighup_handler"),
         ):
@@ -1768,7 +1768,7 @@ class TestSOVAServerEdgeCases:
             await server._watch_task
 
         # Pin the database probe to ok so the 503 can only come from the crashed loop.
-        with patch("sova.dashboard.app.check_db_health", new=AsyncMock(return_value="ok")):
+        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")):
             async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 resp = await client.get("/api/health")
 
@@ -1788,7 +1788,7 @@ class TestSOVAServerEdgeCases:
         app = server.create_app()
         server._watch_loop_crashed = True
 
-        with patch("sova.dashboard.app.check_db_health", new=AsyncMock(return_value="fail")):
+        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="fail")):
             async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 resp = await client.get("/api/health")
 
@@ -1816,7 +1816,7 @@ class TestSOVAServerEdgeCases:
 
         server = SOVAServer(config=_make_config(), multi_project=True)
         probe_mock = AsyncMock(side_effect=fake_probe)
-        with patch("sova.dashboard.app.check_db_health", new=probe_mock), capture_logs() as logs:
+        with patch("sova.db.health.check_db_health", new=probe_mock), capture_logs() as logs:
             body = await server._get_health_check()
             await server._get_health_check()
 
@@ -1838,7 +1838,7 @@ class TestSOVAServerEdgeCases:
 
         server = SOVAServer(config=_make_config(), multi_project=True)
         probe_mock = AsyncMock(return_value="ok")
-        with patch("sova.dashboard.app.check_db_health", new=probe_mock):
+        with patch("sova.db.health.check_db_health", new=probe_mock):
             body = await server._get_health_check()
 
         probe_mock.assert_not_awaited()
