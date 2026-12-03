@@ -373,7 +373,7 @@ class TestProxyOriginsConfig:
         assert cfg.proxy_allowed_logins == [_LOGIN]
 
     def test_both_settings_have_restart_metadata(self) -> None:
-        from sova.dashboard.settings_meta import get_meta
+        from sova.config.settings_meta import get_meta
 
         for key in ("dashboard.proxy_origins", "dashboard.proxy_allowed_logins"):
             meta = get_meta(key)

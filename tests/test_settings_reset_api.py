@@ -83,7 +83,7 @@ class TestGroupedPayload:
         Key by key, that every setting can be found is checked under node on this same payload, in
         tests/test_settings_page_js.py (test_every_setting_of_the_real_payload_is_reachable_by_search).
         """
-        from sova.dashboard.settings_meta import GROUP_ORDER, SECTIONS
+        from sova.config.settings_meta import GROUP_ORDER, SECTIONS
 
         assert sorted(g for groups in SECTIONS.values() for g in groups) == sorted(GROUP_ORDER)
         client, _project = startup

@@ -570,7 +570,7 @@ class TestModelAliasesConfig:
         assert "select_model" in llm_pkg.__all__
 
     def test_registered_in_settings_metadata(self) -> None:
-        from sova.dashboard.settings_meta import get_meta
+        from sova.config.settings_meta import get_meta
 
         meta = get_meta("llm.model_aliases")
         assert meta is not None

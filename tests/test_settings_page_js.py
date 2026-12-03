@@ -500,8 +500,8 @@ class TestChangedAndSearch:
         """Search finds each setting by its key, and one the provider or runtime hides still shows once stored."""
         from fastapi.encoders import jsonable_encoder
 
+        from sova.config.settings_meta import GROUP_ORDER, SECTIONS
         from sova.dashboard.services.settings_service import get_grouped_settings
-        from sova.dashboard.settings_meta import GROUP_ORDER, SECTIONS
 
         assert sorted(g for groups in SECTIONS.values() for g in groups) == sorted(GROUP_ORDER), "one section each"
         payload = jsonable_encoder(get_grouped_settings(tmp_path))

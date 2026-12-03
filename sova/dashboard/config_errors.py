@@ -22,16 +22,12 @@ from collections.abc import Callable
 
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy.exc import SQLAlchemyError
 
+from sova.config.db_loader import CONFIG_LOAD_ERRORS
 from sova.config.models import ProjectConfig
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.config_errors")
-
-# The failures a config load is expected to raise; anything else is a bug and goes to the catch-all handler.
-# A caller that handles a load failure itself catches this tuple, never a bare ``Exception``.
-CONFIG_LOAD_ERRORS = (ValidationError, FileNotFoundError, ValueError, KeyError, OSError, SQLAlchemyError)
 
 
 def validation_detail(exc: Exception) -> str | None:

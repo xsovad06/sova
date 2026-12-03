@@ -506,7 +506,7 @@ pr_github_user = "testuser"
 
 
 def test_awareness_settings_meta_registered() -> None:
-    from sova.dashboard.settings_meta import GROUP_ORDER, GROUPS, get_meta
+    from sova.config.settings_meta import GROUP_ORDER, GROUPS, get_meta
 
     assert "awareness" in GROUPS
     assert "awareness" in GROUP_ORDER

@@ -49,6 +49,9 @@ from sova.config.registry import (
     has_projects,
     list_projects,
 )
+from sova.config.settings_meta import GROUPS as SETTING_GROUPS
+from sova.config.settings_meta import SECTION_LABELS, SECTIONS, SUPERVISOR_SWITCH_GROUPS, sections_page_data
+from sova.config.settings_meta import get_meta as get_setting_meta
 from sova.dashboard.navigation import NavLink, nav_links
 from sova.dashboard.rate_limit import API_RATE_LIMITER_STATE, ApiRateLimiter, rate_limit_dependency, rate_limit_key
 from sova.dashboard.routers import (
@@ -110,9 +113,6 @@ from sova.dashboard.services.daemon_registry import (
 )
 from sova.dashboard.services.editor_service import EditorUnavailableError
 from sova.dashboard.services.work_service import _TERMINAL
-from sova.dashboard.settings_meta import GROUPS as SETTING_GROUPS
-from sova.dashboard.settings_meta import SECTION_LABELS, SECTIONS, SUPERVISOR_SWITCH_GROUPS, sections_page_data
-from sova.dashboard.settings_meta import get_meta as get_setting_meta
 from sova.db.session import ProjectNotResolvedError, close_db, get_session, init_db, init_db_for_project
 from sova.runs import handoff_store
 from sova.runs import pool as agent_pool

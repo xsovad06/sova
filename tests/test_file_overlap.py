@@ -63,12 +63,12 @@ class TestExtractFilesFromBody:
         assert result == {"sova/core/steps/monitor_ci.py"}
 
     def test_multiple_paths(self) -> None:
-        body = """Modify `sova/config/models.py` and `sova/dashboard/settings_meta.py`.
+        body = """Modify `sova/config/models.py` and `sova/config/settings_meta.py`.
 Also update `tests/test_progression.py`."""
         result = _extract_files_from_body(body)
         assert result == {
             "sova/config/models.py",
-            "sova/dashboard/settings_meta.py",
+            "sova/config/settings_meta.py",
             "tests/test_progression.py",
         }
 

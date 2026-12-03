@@ -1635,7 +1635,7 @@ class TestAgentRuntimeABC:
         from typing import get_args
 
         from sova.config.models import AgentConfig
-        from sova.dashboard.settings_meta import get_meta
+        from sova.config.settings_meta import get_meta
         from sova.ipc.runtime import _RUNTIMES
 
         literal_values = set(get_args(AgentConfig.model_fields["runtime"].annotation))

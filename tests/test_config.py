@@ -555,7 +555,7 @@ def test_llm_provider_settings_meta_matches_literal() -> None:
     from typing import get_args
 
     from sova.config.models import LLMConfig
-    from sova.dashboard.settings_meta import get_meta
+    from sova.config.settings_meta import get_meta
 
     meta = get_meta("llm.provider")
     assert meta is not None
@@ -596,7 +596,7 @@ def test_codex_config_defaults() -> None:
 
 def test_codex_config_every_field_has_settings_metadata() -> None:
     from sova.config.models import CodexConfig
-    from sova.dashboard.settings_meta import get_meta
+    from sova.config.settings_meta import get_meta
 
     for field_name in CodexConfig.model_fields:
         assert get_meta(f"codex.{field_name}") is not None, field_name
@@ -613,7 +613,7 @@ def test_codex_config_select_field_options_match_their_literal() -> None:
     from typing import get_args
 
     from sova.config.models import CodexConfig
-    from sova.dashboard.settings_meta import get_meta
+    from sova.config.settings_meta import get_meta
 
     for field_name, field in CodexConfig.model_fields.items():
         meta = get_meta(f"codex.{field_name}")
@@ -1682,7 +1682,7 @@ class TestNetworkGuardConfig:
         # settings UI, which for this section would mean no way to turn off
         # spawn blocking from the one surface that shows the outage banner.
         from sova.config.models import NetworkGuardConfig
-        from sova.dashboard.settings_meta import get_meta
+        from sova.config.settings_meta import get_meta
 
         for field_name in NetworkGuardConfig.model_fields:
             assert get_meta(f"network_guard.{field_name}") is not None, field_name

@@ -45,7 +45,7 @@ class TestMarkup:
         assert re.search(r'<a href="#" class="sova-settings-back md:hidden" data-settings-back>', main)
 
     async def test_every_section_is_in_the_list_with_its_chevron(self, client: AsyncClient) -> None:
-        from sova.dashboard.settings_meta import SECTIONS
+        from sova.config.settings_meta import SECTIONS
 
         html = (await client.get("/settings")).text
         nav = html[

@@ -47,7 +47,7 @@ _AREA_LABEL_DIRS: dict[str, list[str]] = {
 _CROSS_CUTTING_FILES = [
     "sova/config/models.py",
     "sova/config/loader.py",
-    "sova/dashboard/settings_meta.py",
+    "sova/config/settings_meta.py",
 ]
 
 
