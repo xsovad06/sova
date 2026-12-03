@@ -1418,7 +1418,7 @@ def csrf_request_headers(client: Any) -> dict[str, str]:
     need the same pair, and SonarCloud's new-code duplication gate counts
     near-identical helper bodies.
     """
-    from sova.dashboard.security import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
+    from sova.utils.origin import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
 
     token = "test-csrf-token"
     client.cookies.set(CSRF_COOKIE_NAME, token)

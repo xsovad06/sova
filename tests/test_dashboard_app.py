@@ -16,7 +16,8 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from sova.dashboard.app import create_app
-from sova.dashboard.security import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, require_same_origin_csrf
+from sova.dashboard.security import require_same_origin_csrf
+from sova.utils.origin import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
 from tests.conftest import agents_page_source, closing_stand_in, page_source
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 

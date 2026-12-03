@@ -14,7 +14,7 @@ Safety properties, all enforced before or around the request:
 * A single-project server must report that it serves the bound project before any call (global ones included), since
   the configured port can belong to another project's server or to an unrelated local app.
 * Every request carries the dashboard's Origin plus a matching CSRF cookie and
-  header pair, the double-submit form ``sova.dashboard.security`` documents as
+  header pair, the double-submit form ``sova.dashboard.security`` documents (names in ``sova.utils.origin``) as
   accepted for a non-browser loopback client. No new token scheme.
 * A non-2xx response becomes a ``ToolError`` built from the server's ``detail``
   field only: raw bodies, headers and tracebacks are never echoed.
@@ -41,10 +41,10 @@ from mcp.types import ToolAnnotations
 from pydantic import ValidationError
 
 from sova.config.loader import load_config
-from sova.dashboard.security import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, format_host, is_loopback_host
 from sova.mcp.tools import _resolve_caller_dir
 from sova.utils.formatting import normalize_issue_key
 from sova.utils.logging import get_logger
+from sova.utils.origin import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, format_host, is_loopback_host
 
 log = get_logger(component="mcp.operator")
 
