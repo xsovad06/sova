@@ -574,7 +574,7 @@ class TestExecuteAction:
         _write(control, "handoff-2.json", issue="2", next_actions=[_AGENT_ACTION])
 
         with patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value={"status": "started"})) as start:
-            result = await handoff_store.execute_action("go", "pr:7", autonomous=False)
+            result = await handoff_store.execute_action("go", "pr:7")
 
         # start_agent() would clear before its spawn, which can still fail; execute_action() clears after it.
         assert start.await_args.kwargs["_skip_handoff_clear"] is True
@@ -601,12 +601,12 @@ class TestExecuteAction:
         start = AsyncMock(side_effect=[refusal, {"status": "started"}])
 
         with patch.object(agent_lifecycle, "start_agent", start):
-            refused = await handoff_store.execute_action("go", "1", autonomous=False)
+            refused = await handoff_store.execute_action("go", "1")
             assert (refused.outcome, refused.detail) == (ActionOutcome.REFUSED, "busy")
             assert hf.exists()
             snapshot_invalidate.assert_not_called()
 
-            retried = await handoff_store.execute_action("go", "1", autonomous=False)
+            retried = await handoff_store.execute_action("go", "1")
 
         assert retried.outcome is ActionOutcome.STARTED
         assert not hf.exists()
@@ -630,7 +630,7 @@ class TestExecuteAction:
         monkeypatch.setattr(handoff_store, "clear_handoff", clear)
 
         with patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value=start_result)):
-            await handoff_store.execute_action("go", "4", autonomous=False)
+            await handoff_store.execute_action("go", "4")
 
         assert invalidate.called is invalidated
         clear.assert_not_called()
@@ -638,7 +638,7 @@ class TestExecuteAction:
     async def test_an_unsupported_mode_starts_nothing_and_keeps_the_handoff(self, tmp_path: Path) -> None:
         hf = _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[{"id": "sh", "mode": "shell"}])
 
-        result = await handoff_store.execute_action("sh", "1", autonomous=False)
+        result = await handoff_store.execute_action("sh", "1")
 
         assert result.outcome is ActionOutcome.UNSUPPORTED
         assert hf.exists()
@@ -670,7 +670,7 @@ class TestExecuteAction:
         hf = _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[_AGENT_ACTION])
 
         with patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value=start_result)):
-            result = await handoff_store.execute_action("go", "1", autonomous=False)
+            result = await handoff_store.execute_action("go", "1")
 
         assert result.outcome is outcome
         assert result.detail == start_result["error"]
@@ -695,7 +695,7 @@ class TestExecuteAction:
             return {"status": "started"}
 
         with patch.object(agent_lifecycle, "start_agent", AsyncMock(side_effect=_start)):
-            result = await handoff_store.execute_action("go", ref, autonomous=False)
+            result = await handoff_store.execute_action("go", ref)
 
         assert result.outcome is ActionOutcome.STARTED
         assert [h.get("summary") for h in handoff_store.get_all_handoffs()] == ["newer"]
@@ -718,7 +718,7 @@ class TestExecuteAction:
         monkeypatch.setattr(handoff_store, "get_all_handoffs", _annotated)
 
         with patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value={"status": "started"})):
-            result = await handoff_store.execute_action("go", "1", autonomous=False)
+            result = await handoff_store.execute_action("go", "1")
 
         assert result.outcome is ActionOutcome.STARTED
         assert not hf.exists()
@@ -739,9 +739,9 @@ class TestExecuteAction:
 
         start = AsyncMock(side_effect=_slow_start)
         with patch.object(agent_lifecycle, "start_agent", start):
-            first = asyncio.create_task(handoff_store.execute_action("go", "1", autonomous=False))
+            first = asyncio.create_task(handoff_store.execute_action("go", "1"))
             await asyncio.sleep(0)
-            second = await handoff_store.execute_action("go", "1", autonomous=False)
+            second = await handoff_store.execute_action("go", "1")
             release.set()
             first_result = await first
 
@@ -760,8 +760,8 @@ class TestExecuteAction:
 
         with patch.object(agent_lifecycle, "start_agent", start):
             with pytest.raises(RuntimeError):
-                await handoff_store.execute_action("go", "1", autonomous=False)
-            retried = await handoff_store.execute_action("go", "1", autonomous=False)
+                await handoff_store.execute_action("go", "1")
+            retried = await handoff_store.execute_action("go", "1")
 
         assert retried.outcome is ActionOutcome.STARTED
 
@@ -774,7 +774,7 @@ class TestExecuteAction:
         hf = _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[action])
 
         with patch.object(agent_lifecycle, "start_command", AsyncMock(return_value={"status": "started"})) as start:
-            result = await handoff_store.execute_action("merge", "1", autonomous=False)
+            result = await handoff_store.execute_action("merge", "1")
 
         assert start.await_args.kwargs["_skip_handoff_clear"] is True
         assert result.outcome is ActionOutcome.STARTED
@@ -783,7 +783,7 @@ class TestExecuteAction:
     async def test_an_unknown_mode_is_unsupported(self, tmp_path: Path) -> None:
         hf = _write(_control_dir(tmp_path), "handoff-1.json", issue="1", next_actions=[{"id": "x", "mode": "teleport"}])
 
-        result = await handoff_store.execute_action("x", "1", autonomous=False)
+        result = await handoff_store.execute_action("x", "1")
 
         assert result.outcome is ActionOutcome.UNSUPPORTED
         assert result.detail == "Unknown execution type: unknown"
@@ -793,7 +793,7 @@ class TestExecuteAction:
     async def test_a_malformed_pr_ref_matches_nothing(self, tmp_path: Path, ref: str) -> None:
         _write(_control_dir(tmp_path), "handoff.json", pr_number=7, next_actions=[_AGENT_ACTION])
 
-        result = await handoff_store.execute_action("go", ref, autonomous=False)
+        result = await handoff_store.execute_action("go", ref)
 
         assert result.outcome is ActionOutcome.NOT_FOUND
 
@@ -813,7 +813,7 @@ class TestExecuteAction:
             patch.object(agent_lifecycle, "start_agent", AsyncMock(return_value={"status": "started"})),
             capture_logs() as logs,
         ):
-            result = await handoff_store.execute_action("go", "1", autonomous=False)
+            result = await handoff_store.execute_action("go", "1")
 
         assert result.outcome is ActionOutcome.STARTED
         assert any(e["event"] == "handoff.clear_after_start_failed" for e in logs)

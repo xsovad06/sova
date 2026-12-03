@@ -38,9 +38,10 @@ _COMMAND_CAPS: dict[str, int] = {
     # no-double-dash rule on replies and summary comments added.
     # Issue #1479 raised this by 1,500 for step 18: the closing summary, recorded before the report on every exit
     # through `sova handoff-summary` (the summary goes through a quoted heredoc, never a shell word).
-    # Raised by 300 for the `SOVA_OPERATOR_START` exception in the identity check: a person's Address PR from the
-    # dashboard goes ahead on a PR another login opened, and the command must not stop that run late.
-    "address-pr.md": 41_800,
+    # Raised by 350 for the `SOVA_OPERATOR_START` exception in the identity check: a person's Address PR from the
+    # dashboard goes ahead on a PR another login opened, and the command must not stop that run late. The
+    # exception is a shell test of an environment variable, so text read from GitHub cannot imitate it.
+    "address-pr.md": 41_850,
     "find-task.md": 15_500,
     # Raised from the #1363 target of 24,000 by 2,500 for folding open issues before filing: the fold search,
     # the fold comment posted only after confirmation, and the separate `folded=` and `deferred=` tracker

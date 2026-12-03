@@ -7,6 +7,7 @@ Validates DAG structure (cycles, missing inputs, unreachable nodes).
 
 from __future__ import annotations
 
+import os
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -18,6 +19,7 @@ from typing import Any
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.core.context import ExecutionContext
+from sova.core.ownership import OPERATOR_START_ENV
 from sova.db.models import StepExecution, WorkflowDefinition
 from sova.db.session import get_session
 from sova.utils.logging import get_logger
@@ -147,6 +149,10 @@ class DAGExecutor:
             total_cost_usd=total_cost,
         )
 
+    def _autonomous_node(self, node_id: str) -> bool:
+        """Whether *node_id* runs as automatic work: every node but a first one in a person-started workflow."""
+        return node_id in self._incoming or os.environ.get(OPERATOR_START_ENV) != "1"
+
     async def _execute_node(self, node: dict) -> NodeResult:
         """Run a single command node and record a StepExecution."""
         node_id = node["id"]
@@ -161,7 +167,11 @@ class DAGExecutor:
             result = await _get_start_command()(
                 command=command,
                 args=node.get("params"),
-                autonomous=True,
+                # A later node is automatic work, even in a workflow a person started: it starts once the one before
+                # it finished, with nobody confirming it, so it leaves another login's PR or issue alone. A first
+                # node (no incoming edge) is the person's own click, so it runs as theirs when the workflow's run
+                # was a person's start (``start_agent()`` puts OPERATOR_START_ENV in its environment).
+                autonomous=self._autonomous_node(node_id),
             )
             elapsed_ms = int((time.monotonic() - start) * 1000)
             node_result = _node_result_from_command(node_id, command, result, elapsed_ms)

@@ -1237,6 +1237,22 @@ class TestTaskQueueRouter:
         assert resp.status_code == 201
         assert resp.json()["queue"] == [43]
 
+    async def test_an_issue_another_login_owns_is_not_queued(self, app) -> None:
+        """The supervisor drains the queue as automatic work, which leaves it alone: queueing it would only park it."""
+        from sova.runs.validation import WriteOwnership
+
+        refusal = {"error": "Issue #42 is owned by bob", "code": "owned_by_other", "owner": "bob"}
+        check = AsyncMock(return_value=WriteOwnership(refusal=refusal))
+        with patch("sova.dashboard.routers.supervisor.check_write_ownership", check):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                client.headers.update(_csrf_request_headers(client))
+                resp = await client.post("/api/supervisor/queue", json={"issue_number": 42})
+                stored = await client.get("/api/supervisor/queue")
+        assert resp.status_code == 409
+        assert "bob" in resp.json()["detail"]
+        assert stored.json()["queue"] == []
+        assert check.await_args.kwargs["autonomous"] is True
+
     async def test_add_duplicate_returns_409(self, app) -> None:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             client.headers.update(_csrf_request_headers(client))

@@ -522,7 +522,7 @@ async def _execute_resume(proposal: Proposal, ctx: ActionContext, draft: _Draft)
     from sova.runs import approval as agent_approval
 
     _require_request_project(ctx)
-    result = await agent_approval.resume_from_approval(proposal.params["run_id"], autonomous=False)
+    result = await agent_approval.resume_from_approval(proposal.params["run_id"])
     if error := _start_error(result):
         raise ActionFailed(error)
     return result
@@ -596,9 +596,7 @@ async def _execute_handoff(proposal: Proposal, ctx: ActionContext, draft: _Draft
     current = _selected_handoff_action(await _read_handoff(ctx, proposal.params["issue"]), proposal.params["action_id"])
     if current != draft.facts["selected"]:
         raise ActionFailed("The handoff action changed; nothing was run")
-    result = await handoff_store.execute_action(
-        proposal.params["action_id"], proposal.params["issue"], autonomous=False
-    )
+    result = await handoff_store.execute_action(proposal.params["action_id"], proposal.params["issue"])
     if result.outcome is not handoff_store.ActionOutcome.STARTED:
         raise ActionFailed(result.detail or f"The handoff action did not start ({result.outcome.value})")
     return result.payload

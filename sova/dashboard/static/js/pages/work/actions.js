@@ -45,6 +45,8 @@ export async function queueIssue(issue) {
   } catch (e) {
     if (e.status !== 409) throw e;
     queue = (await fetchAPI(apiUrl('/supervisor/queue'))).queue;
+    // A 409 that left the issue out of the queue is a refusal (another login owns it), not "already queued".
+    if ((queue || []).indexOf(Number(issue)) === -1) throw e;
   }
   queue = queue || [];
   return { position: queue.indexOf(Number(issue)) + 1, length: queue.length };
@@ -53,22 +55,28 @@ export async function queueIssue(issue) {
 // Start the agent an issue's stage calls for: `role` is its board entry's `start` action's role (the server's
 // sova.work.state.start_action()), so a triaged issue gets the researcher and a researched one the developer. With no
 // free slot the server refuses with code no_free_slot, and the issue is queued instead; the returned message
-// says which happened.
-export async function startOrQueue(issue, role) {
+// says which happened. An issue another login owns (`owner`, its entry's owner note) is never queued: the
+// supervisor drains the queue as automatic work, which leaves another login's issue alone, so a queued Start
+// would never run. The person starts it again once a slot frees.
+export async function startOrQueue(issue, role, owner) {
   if (!role) throw new Error('No agent runs on #' + issue + ' in its current state');
   try {
     await _send('POST', '/agents/start', { issue: String(issue), role: role }, 'Could not start #' + issue);
     return 'Started the ' + role + ' agent on #' + issue;
   } catch (e) {
     if (e.code !== _NO_FREE_SLOT) throw e;
+    if (owner) {
+      throw new Error('No free slot. #' + issue + ' is owned by ' + owner + ', so the supervisor would not start it ' +
+        'from the queue: start it again when a slot frees.');
+    }
     var queued = await queueIssue(issue);
     return 'No free slot, so #' + issue + ' is queued at position ' + queued.position +
       '. It starts when a slot frees and the supervisor is on.';
   }
 }
 
-function _start(issue, role) {
-  return _track(issue, 'Starting', function() { return startOrQueue(issue, role); });
+function _start(issue, role, owner) {
+  return _track(issue, 'Starting', function() { return startOrQueue(issue, role, owner); });
 }
 
 function _queue(issue) {
@@ -195,8 +203,10 @@ function _clearDropMarks() {
 }
 
 // The dragged card's Start role (its data-start-role) travels in the drag's own data under this type, so a drop
-// that did not start from a card (text dragged in from another window) carries none and starts nothing.
+// that did not start from a card (text dragged in from another window) carries none and starts nothing. Its owner
+// note (data-start-owner) travels too, for startOrQueue().
 var _DRAG_ROLE_TYPE = 'application/x-sova-start-role';
+var _DRAG_OWNER_TYPE = 'application/x-sova-start-owner';
 
 function _initDrag(host) {
   host.addEventListener('dragstart', function(e) {
@@ -205,6 +215,7 @@ function _initDrag(host) {
     setDragging(true);
     e.dataTransfer.setData('text/plain', card.getAttribute('data-drag-issue'));
     e.dataTransfer.setData(_DRAG_ROLE_TYPE, card.getAttribute('data-start-role') || '');
+    e.dataTransfer.setData(_DRAG_OWNER_TYPE, card.getAttribute('data-start-owner') || '');
     e.dataTransfer.effectAllowed = 'move';
   });
   host.addEventListener('dragend', function() {
@@ -238,7 +249,7 @@ function _initDrag(host) {
       // Only a drag a card of this page began carries the role type (empty when its stage runs no agent, which
       // _start() then reports on the card); any other drop is ignored.
       if (Array.from(e.dataTransfer.types || []).indexOf(_DRAG_ROLE_TYPE) !== -1) {
-        _start(issue, e.dataTransfer.getData(_DRAG_ROLE_TYPE));
+        _start(issue, e.dataTransfer.getData(_DRAG_ROLE_TYPE), e.dataTransfer.getData(_DRAG_OWNER_TYPE));
       }
     }
   });
@@ -248,7 +259,7 @@ export function init() {
   registerActions({
     // A second click on the selected card closes its details, as a click outside them does.
     'work-select': function(el, e, key) { select(isSelected(key) ? null : key); },
-    'work-start': function(el, e, issue, role) { _start(issue, role); },
+    'work-start': function(el, e, issue, role, owner) { _start(issue, role, owner); },
     'work-queue': function(el, e, issue) { _queue(issue); },
     'work-unqueue': function(el, e, issue) { _unqueue(issue); },
     'work-queue-move': function(el, e, issue, delta) { _moveInQueue(issue, delta); },

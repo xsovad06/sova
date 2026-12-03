@@ -21,6 +21,12 @@ from sova.utils.logging import get_logger
 
 log = get_logger(component="core.ownership")
 
+# ``SOVA_OPERATOR_START=1`` in a child's environment says a person at the dashboard started it, so ``/address-pr``'s
+# identity check lets it run on a PR another login opened and a workflow's first node is not automatic work. Set by
+# ``sova.runs.lifecycle`` itself, never accepted from a caller, and an environment variable rather than prompt text so
+# a PR title or body the command reads cannot imitate it.
+OPERATOR_START_ENV = "SOVA_OPERATOR_START"
+
 
 class Ownership(StrEnum):
     """Outcome of :func:`check_ownership`."""

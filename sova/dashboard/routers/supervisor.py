@@ -13,6 +13,7 @@ from sova.config.context import get_project_dir, resolve_project_dir
 from sova.config.db_loader import task_queue_lock
 from sova.config.loader import load_config
 from sova.dashboard.services import daemon_registry, supervisor_service
+from sova.runs.validation import check_write_ownership
 from sova.supervisor import decisions as supervisor_decisions
 from sova.utils.logging import get_logger
 
@@ -347,14 +348,21 @@ async def set_queue(body: QueueSetRequest) -> dict:
     "/queue",
     status_code=201,
     responses={
-        409: {"description": "Issue already in queue, or the queue changed since it was read"},
+        409: {"description": "Issue already in queue, owned by another login, or the queue changed since it was read"},
         503: {"description": "Failed to save queue to database"},
     },
 )
 async def add_to_queue(body: QueueAddRequest) -> dict:
-    """Add a single issue to the end of the queue."""
+    """Add a single issue to the end of the queue.
+
+    The supervisor drains the queue as automatic work, which leaves an issue another login owns alone, so such an
+    issue is refused here (409) rather than sitting in the queue with nothing saying why it never starts.
+    """
+    project_dir = _resolve_project_dir()
+    ownership = await check_write_ownership(str(body.issue_number), project_dir, autonomous=True)
+    if ownership.refusal:
+        raise HTTPException(status_code=409, detail=ownership.refusal["error"])
     async with _queue_lock:
-        project_dir = _resolve_project_dir()
         queue = await supervisor_service.read_queue(project_dir)
 
         if body.issue_number in queue:

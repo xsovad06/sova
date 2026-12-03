@@ -965,7 +965,7 @@ async def resume_from_approval(run_id: int) -> dict:
     async with tracked_action(
         _action_project_dir(), kind="approve", label="Approving and starting", issue=issue, pr=pr
     ) as action:
-        result = await agent_approval.resume_from_approval(run_id, autonomous=False)
+        result = await agent_approval.resume_from_approval(run_id)
         if result.get("error") == "not_found":
             raise HTTPException(status_code=404, detail=result["detail"])
         if result.get("error") == "conflict":

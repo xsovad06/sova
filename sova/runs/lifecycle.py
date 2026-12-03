@@ -11,6 +11,7 @@ completion handling to agent_finalize, and approval flow to agent_approval.
 from __future__ import annotations
 
 import asyncio
+import os
 import shlex
 import time
 from pathlib import Path
@@ -20,6 +21,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sova.config.loader import load_config
 from sova.config.models import RUNTIME_MODEL_PIN_ROLES
 from sova.core.output import OutputWriter
+from sova.core.ownership import OPERATOR_START_ENV
 from sova.core.state import MANUAL_STOP_CAUSE, TASK_RUN_TERMINAL
 from sova.db.session import get_session
 from sova.ipc.codex_runtime import _codex_extra_env
@@ -40,7 +42,6 @@ from sova.runs.approval import (
     _link_run_to_lifecycle,
 )
 from sova.runs.context import (
-    OPERATOR_START_ENV,
     LaunchCredentialError,
     _resolve_branch_name,
     _resolve_command_context,
@@ -85,7 +86,6 @@ from sova.runs.resource import (
     _start_resource_monitoring,
 )
 from sova.runs.validation import (
-    WriteOwnership,
     _check_issue_conflict,
     _transition_to_in_progress,
     canonical_role,
@@ -541,10 +541,12 @@ async def start_agent(
 ) -> dict:
     """Start an agent process for the given issue.
 
-    *autonomous* defaults to True, so a caller that forgets to decide is treated as automation and refused on a PR
-    or issue another login owns (``check_write_ownership()``). Only a caller that knows a person asked for the
-    start (a dashboard route, a handoff button, a confirmed conversation action) passes ``autonomous=False``, and
-    that start goes ahead as this install's ``github_user``, whoever owns the item.
+    *autonomous* (the default, so a caller that does not choose fails closed) is a start no person asked for (the
+    supervisor, the auto-handoff chain, an automatic resume, a workflow node): it is refused on a PR or issue
+    another login owns (``check_write_ownership()``). A start a person asked for (a dashboard route, a confirmed
+    conversation action, an operator tool) passes ``autonomous=False`` and goes ahead as this install's
+    ``github_user``, whoever owns the item. Every ``sova/`` caller passes the flag explicitly
+    (``tests/test_ownership.py`` lists them).
 
     *llm_model_override* is a per-run "Internal LLM model" choice. It is
     passed only into this run's spawned child environment and is never
@@ -790,7 +792,8 @@ async def start_agent(
 
         from sova.runs.context import merge_mcp_env
 
-        gh_env = merge_mcp_env(gh_env, run_id, project_dir)
+        # A custom role's workflow reads the variable, so its first node (the person's own click) is not automatic.
+        gh_env = _operator_env(merge_mcp_env(gh_env, run_id, project_dir), grant=not autonomous)
         output_dir = project_dir / ".claude" / "agent-output"
 
         stream_parser = None
@@ -856,7 +859,7 @@ async def start_agent(
                 process = await runtime.spawn(
                     prompt,
                     cwd,
-                    env=_without_operator_flag(with_check_worker_cap(gh_env, project_dir)),
+                    env=with_check_worker_cap(gh_env, project_dir),
                     model=model,
                     fallback_model=fallback_model,
                     output_dir=output_dir,
@@ -1015,41 +1018,46 @@ def command_request_rejection(command: object, args: dict | None, slug: str | No
     return _command_request_rejection(command, args, get_project_agents(slug).project_dir)
 
 
-def _command_env(command: str, ownership: WriteOwnership, env: dict[str, str]) -> dict[str, str]:
-    """*env* for a command's child process, with ``OPERATOR_START_ENV`` set only for an ``address-pr`` that goes
-    ahead on a PR another login opened (``ownership.foreign``), since the command by itself stops on a PR its login
-    did not author.
+def _operator_env(env: dict[str, str] | None, *, grant: bool) -> dict[str, str] | None:
+    """*env* with ``SOVA_OPERATOR_START=1`` when *grant*, else with any such variable removed.
 
-    The variable is removed in every other case, so a value the server inherited never reaches an automatic run,
-    and it is set only in the child's environment, never in ``os.environ``. It relaxes the command's own advisory
-    identity check only; ``check_write_ownership()`` is the gate.
+    Removing it matters: a server started with the variable in its own environment must never pass it to an
+    automatic run. ``None`` (inherit) stays ``None`` when there is nothing to add or remove.
     """
-    child = _without_operator_flag(env)
-    if command == "address-pr" and ownership.foreign:
+    if env is None and not grant and OPERATOR_START_ENV not in os.environ:
+        return None
+    child = dict(env) if env is not None else dict(os.environ)
+    if grant:
         child[OPERATOR_START_ENV] = "1"
+    else:
+        child.pop(OPERATOR_START_ENV, None)
     return child
 
 
-def _without_operator_flag(env: dict[str, str]) -> dict[str, str]:
-    """A copy of *env* without ``OPERATOR_START_ENV``, which only ``_command_env()`` may set for a child."""
-    return {key: value for key, value in env.items() if key != OPERATOR_START_ENV}
+def _command_spawn_env(command: str, env: dict[str, str] | None, *, autonomous: bool) -> dict[str, str] | None:
+    """*env* for *command*'s child, with the operator variable for an ``address-pr`` a person started.
+
+    The command by itself stops on a PR its login did not author. The variable goes with every person's start,
+    not only one ``check_write_ownership()`` found on another login's PR: that lookup reads the issue's assignees
+    for an issue-only start, names no owner while ``supervisor.respect_ownership`` is off, and fails open on a
+    timeout, while the command reads the PR author itself. On the login's own PR it changes nothing.
+    """
+    return _operator_env(env, grant=command == "address-pr" and not autonomous)
 
 
 async def start_command(
     command: str,
     args: dict | None = None,
     slug: str | None = None,
+    *,
     autonomous: bool = True,
     _skip_handoff_clear: bool = False,
 ) -> dict:
     """Start a Claude Code command (e.g. /agent-resume, /integrate-pr).
 
-    *autonomous* is ``start_agent()``'s flag of the same name, with the same fail-closed default. An ``address-pr``
-    that goes ahead on a PR another login opened (a person's start, or any start with
-    ``supervisor.respect_ownership`` off) gets ``OPERATOR_START_ENV`` in its child environment (``_command_env()``),
-    since the slash command by itself stops on a PR its login did not author. With ``agent.runtime = "codex"`` the
-    command runs through ``start_agent()`` and the host-owned address-review pipeline, which never runs the slash
-    command's identity check, so that path needs no flag.
+    *autonomous* is ``start_agent()``'s flag of the same name, also failing closed by default. An ``address-pr``
+    a person started is told so (``OPERATOR_START_ENV`` in its environment), since the command by itself stops on a
+    PR its login did not author.
 
     *command* is a catalog name without the slash (``integrate-pr``) and *args* holds only
     ``COMMAND_ARG_KEYS``; anything else is refused with ``UNKNOWN_COMMAND`` or
@@ -1073,6 +1081,8 @@ async def start_command(
     # so use the host-owned address-review pipeline for this project. A
     # multi-project dashboard has one shared runtime, which may belong to a
     # different project, so routing must read this project's configuration.
+    # That pipeline has no PR-author identity check of its own (unlike the slash command's step 1c), so a person's
+    # start on another login's PR needs no operator token there: start_agent()'s own ownership gate decides.
     if command == "address-pr":
         if load_config(pa.project_dir).agent.runtime == "codex":
             if pr_number is None:
@@ -1148,7 +1158,7 @@ async def start_command(
         if pre_run_sha is None:
             pre_run_head_sha = await _capture_worktree_head_sha(cwd)
 
-        prompt = _resolve_command_prompt(command, args, project_dir)
+        prompt = _resolve_command_prompt(command, safe_args, project_dir)
 
         if not _skip_handoff_clear:
             try:
@@ -1170,8 +1180,7 @@ async def start_command(
 
         from sova.runs.context import merge_mcp_env
 
-        gh_env = merge_mcp_env(gh_env, pre_run_id, project_dir)
-        child_env = _command_env(command, ownership, with_check_worker_cap(gh_env, project_dir))
+        gh_env = _command_spawn_env(command, merge_mcp_env(gh_env, pre_run_id, project_dir), autonomous=autonomous)
         output_dir = project_dir / ".claude" / "agent-output"
 
         stream_parser = None
@@ -1181,7 +1190,7 @@ async def start_command(
             process = await runtime.spawn(
                 prompt,
                 cwd,
-                env=child_env,
+                env=with_check_worker_cap(gh_env, project_dir),
                 model=model,
                 fallback_model=fallback_model,
                 output_dir=output_dir,

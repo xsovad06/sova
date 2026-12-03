@@ -75,11 +75,8 @@ def _clear_handoff_for_issue(issue: str, caller: str) -> None:
         log.debug(f"{caller}.clear_handoff_failed", issue=issue, exc_info=True)
 
 
-async def resume_from_approval(run_id: int, *, autonomous: bool) -> dict:
+async def resume_from_approval(run_id: int) -> dict:
     """Resume a paused pipeline run after human approval.
-
-    *autonomous* is ``start_agent()``'s flag, required here so a caller that approves without a person (none does
-    today) cannot inherit a person's pass on another login's PR or issue.
 
     Validates that the TaskRun exists and has status ``awaiting_approval``,
     then spawns a new agent with ``resume_run_id`` pointing to the paused run.
@@ -103,6 +100,9 @@ async def resume_from_approval(run_id: int, *, autonomous: bool) -> dict:
 
     from sova.runs.lifecycle import start_agent
 
+    # autonomous=False is only correct because every path into here is a person's approval (the agents router's
+    # approve route, a confirmed conversation action, a person's handoff execute); an automatic approval route must
+    # pass its own flag instead.
     # Spawn first, clear state second: _skip_handoff_clear prevents start_agent
     # from clearing the approval handoff before spawn succeeds
     result = await start_agent(
@@ -111,7 +111,7 @@ async def resume_from_approval(run_id: int, *, autonomous: bool) -> dict:
         resume_run_id=run_id,
         pr_number=pr_number,
         force=True,
-        autonomous=autonomous,
+        autonomous=False,
         _skip_handoff_clear=True,
     )
 

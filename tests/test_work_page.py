@@ -950,16 +950,6 @@ if (scenario === 'start-no-slot') {
   crossWidth();
   out.backToDesktopColumns = stagesOf(host.innerHTML);
   out.backToDesktopBoard = host.innerHTML;
-} else if (scenario === 'card-owner') {
-  // An item another login owns (#1594): the card names the owner and keeps every button.
-  document.getElementById = () => null;
-  const board = await work('board');
-  const develop = { id: 'develop', label: 'Develop', style: 'primary', handler: 'start_agent',
-    handler_args: { role: 'developer', issue: '7' } };
-  out.owned = board.cardParts({ number: 7, rank: 1, start: develop, owner: 'bob<i>' }, 'next');
-  out.own = board.cardParts({ number: 7, rank: 1, start: develop, owner: '' }, 'next');
-  out.ownedReview = board.cardParts({ number: 8, pr_number: 12, owner: 'bob' }, 'review');
-  out.ownedRunning = board.cardParts({ number: 9, run_id: 3, owner: 'bob' }, 'running');
 } else if (scenario === 'pr-card') {
   const els = {
     'work-board': { innerHTML: '', scrollLeft: 0, contains: () => false, querySelectorAll: () => [] },
@@ -2249,28 +2239,6 @@ class TestBoardSections:
         css = (_STATIC / "style.css").read_text(encoding="utf-8")
 
         assert _css_declarations(css, ".sova-work-track")["grid-auto-columns"] == "minmax(11rem, 1fr)"
-
-
-class TestOwnedByAnotherLogin:
-    """Another login's PR or issue is a note on the card, not a lock: its buttons run as this install's account."""
-
-    def test_the_card_names_the_owner_and_keeps_its_buttons(self, tmp_path: Path) -> None:
-        out = _run_node(tmp_path, "card-owner")
-
-        assert "data-owner>Owned by" in out["owned"]["body"]
-        assert "bob&lt;i&gt;" in out["owned"]["body"]
-        assert "read-only" not in out["owned"]["body"]
-        assert out["owned"]["buttons"] == out["own"]["buttons"]
-        assert "Develop</button>" in out["owned"]["buttons"]
-        assert out["owned"]["covers"] == out["own"]["covers"] == ["start_agent:developer"]
-        assert "data-owner" not in out["own"]["body"]
-
-    def test_a_pr_card_keeps_review_and_a_running_card_shows_no_owner(self, tmp_path: Path) -> None:
-        out = _run_node(tmp_path, "card-owner")
-
-        assert "Review</button>" in out["ownedReview"]["buttons"]
-        assert "data-owner" in out["ownedReview"]["body"]
-        assert "data-owner" not in out["ownedRunning"]["body"], "a running card shows its run"
 
 
 class TestStartRunsTheAgentTheStageNeeds:

@@ -2010,7 +2010,7 @@ REGISTRY: list[SettingMeta] = [
         "supervisor.respect_ownership",
         "Respect ownership",
         "Automatic work skips issues and PRs owned by other users and claims unassigned issues on spawn. "
-        "A button you press is never refused for ownership and runs as this install's GitHub user",
+        "A button you press runs on them too, as this install's GitHub user (when gh is logged in as that user)",
         "supervisor",
         "boolean",
     ),

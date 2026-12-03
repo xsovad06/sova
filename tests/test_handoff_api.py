@@ -1264,7 +1264,7 @@ class TestResumeFromApproval:
             new_callable=AsyncMock,
             return_value={"status": "started", "pid": 999, "run_id": run_id + 1},
         ) as mock_start:
-            result = await resume_from_approval(run_id, autonomous=False)
+            result = await resume_from_approval(run_id)
 
         assert result["run_id"] == run_id + 1
         assert result["resumed_from"] == run_id
@@ -1280,7 +1280,7 @@ class TestResumeFromApproval:
         """Resuming a non-existent run returns not_found error."""
         from sova.runs.approval import resume_from_approval
 
-        result = await resume_from_approval(999999, autonomous=False)
+        result = await resume_from_approval(999999)
         assert result["error"] == "not_found"
 
     async def test_resume_wrong_status(self) -> None:
@@ -1298,7 +1298,7 @@ class TestResumeFromApproval:
             await session.commit()
             run_id = run.id
 
-        result = await resume_from_approval(run_id, autonomous=False)
+        result = await resume_from_approval(run_id)
         assert result["error"] == "conflict"
         assert "done" in result["detail"]
 
@@ -1329,7 +1329,7 @@ class TestResumeFromApproval:
                 "sova.runs.handoff_store.clear_handoff",
             ) as mock_clear,
         ):
-            result = await resume_from_approval(run_id, autonomous=False)
+            result = await resume_from_approval(run_id)
 
         assert "error" not in result
         mock_clear.assert_called_once_with(issue="52")
@@ -1388,7 +1388,7 @@ class TestResumeFromApproval:
             new_callable=AsyncMock,
             return_value={"error": "Maximum concurrent agents reached (1)", "running": 1},
         ):
-            result = await resume_from_approval(run_id, autonomous=False)
+            result = await resume_from_approval(run_id)
 
         assert "error" in result
         # Verify status was reverted so the approval button reappears
@@ -1424,7 +1424,7 @@ class TestResumeFromApproval:
                 "sova.runs.handoff_store.clear_handoff",
             ) as mock_clear,
         ):
-            result = await resume_from_approval(run_id, autonomous=False)
+            result = await resume_from_approval(run_id)
 
         assert "error" in result
         mock_clear.assert_not_called()
@@ -1489,8 +1489,8 @@ class TestResumeFromApproval:
             new_callable=AsyncMock,
             side_effect=mock_start,
         ):
-            result1 = await resume_from_approval(run_id, autonomous=False)
-            result2 = await resume_from_approval(run_id, autonomous=False)
+            result1 = await resume_from_approval(run_id)
+            result2 = await resume_from_approval(run_id)
 
         # First call succeeds
         assert "error" not in result1
@@ -1519,7 +1519,7 @@ class TestResumeFromApproval:
             new_callable=AsyncMock,
             return_value={"error": "budget_exceeded", "detail": "Run budget exceeded"},
         ):
-            result = await resume_from_approval(run_id, autonomous=False)
+            result = await resume_from_approval(run_id)
 
         assert result["error"] == "budget_exceeded"
         # Status should be reverted
@@ -1555,7 +1555,7 @@ class TestResumeFromApproval:
                 "sova.runs.handoff_store.clear_handoff",
             ) as mock_clear,
         ):
-            result = await resume_from_approval(run_id, autonomous=False)
+            result = await resume_from_approval(run_id)
 
         assert "error" not in result
         assert result["run_id"] == run_id + 1
@@ -1590,7 +1590,7 @@ class TestResumeFromApproval:
                 side_effect=OSError("disk full"),
             ),
         ):
-            result = await resume_from_approval(run_id, autonomous=False)
+            result = await resume_from_approval(run_id)
 
         # Should succeed despite clear_handoff failure
         assert "error" not in result
