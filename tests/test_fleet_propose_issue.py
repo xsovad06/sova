@@ -11,7 +11,7 @@ from httpx import ASGITransport, AsyncClient
 
 from sova.adapters.base import AdapterError
 from sova.dashboard.routers.fleet_insights import _get_fleet_service
-from sova.dashboard.services.fleet_service import (
+from sova.oversight.fleet import (
     STEP_AREA_MAP,
     FailureCluster,
     FleetInsights,

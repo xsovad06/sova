@@ -3,7 +3,8 @@
 Reads ~/.config/sova/projects.json to discover registered projects, opens
 short-lived read-only async sessions to each project's SQLite database, runs
 aggregation queries, and merges results in Python. Entirely read-only: no
-writes, no migrations.
+writes, no migrations. The oversight agent reads it for slot accounting, and the
+dashboard's Fleet Insights page presents it.
 """
 
 from __future__ import annotations

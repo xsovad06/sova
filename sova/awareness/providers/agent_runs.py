@@ -4,7 +4,7 @@ Queries TaskRun records from each registered project's SQLite database
 and surfaces them as awareness items: failures and human-handoff runs
 as NEEDS_ATTENTION, in-progress and completed runs as INFORMATIONAL.
 
-Follows the cross-project raw aiosqlite pattern from fleet_service.py:
+Follows the cross-project raw aiosqlite pattern from sova/oversight/fleet.py:
 read-only connections, schema guard, per-project timeout, Python-level
 aggregation.
 """

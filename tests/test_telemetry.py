@@ -10,9 +10,9 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from sova.config.models import FleetConfig
-from sova.dashboard.services.fleet_service import FleetService
 from sova.db.models import TelemetryEvent
 from sova.db.session import get_session
+from sova.oversight.fleet import FleetService
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -375,7 +375,7 @@ class TestFleetServiceTelemetryMerge:
             ]
         )
 
-        monkeypatch.setattr("sova.dashboard.services.fleet_service.list_projects", dict)
+        monkeypatch.setattr("sova.oversight.fleet.list_projects", dict)
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
         result = await svc.get_insights()
 
@@ -417,7 +417,7 @@ class TestFleetServiceTelemetryMerge:
             ]
         )
 
-        monkeypatch.setattr("sova.dashboard.services.fleet_service.list_projects", dict)
+        monkeypatch.setattr("sova.oversight.fleet.list_projects", dict)
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
         result = await svc.get_insights()
 
@@ -443,7 +443,7 @@ class TestFleetServiceTelemetryMerge:
             ]
         )
 
-        monkeypatch.setattr("sova.dashboard.services.fleet_service.list_projects", dict)
+        monkeypatch.setattr("sova.oversight.fleet.list_projects", dict)
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
         result = await svc.get_insights()
 
@@ -452,7 +452,7 @@ class TestFleetServiceTelemetryMerge:
 
     async def test_telemetry_query_exception_falls_back(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """When _query_telemetry_events raises, falls back to empty results."""
-        monkeypatch.setattr("sova.dashboard.services.fleet_service.list_projects", dict)
+        monkeypatch.setattr("sova.oversight.fleet.list_projects", dict)
 
         async def _broken() -> tuple[list, list]:
             raise Exception("no such table: telemetry_events")
@@ -491,7 +491,7 @@ class TestFleetServiceTelemetryMerge:
             ]
         )
 
-        monkeypatch.setattr("sova.dashboard.services.fleet_service.list_projects", dict)
+        monkeypatch.setattr("sova.oversight.fleet.list_projects", dict)
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
         result = await svc.get_insights()
 
@@ -517,7 +517,7 @@ class TestFleetServiceTelemetryMerge:
             ]
         )
 
-        monkeypatch.setattr("sova.dashboard.services.fleet_service.list_projects", dict)
+        monkeypatch.setattr("sova.oversight.fleet.list_projects", dict)
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
         result = await svc.get_insights()
 
@@ -553,7 +553,7 @@ class TestFleetServiceTelemetryMerge:
             ]
         )
 
-        monkeypatch.setattr("sova.dashboard.services.fleet_service.list_projects", dict)
+        monkeypatch.setattr("sova.oversight.fleet.list_projects", dict)
         svc = FleetService(FleetConfig(cache_ttl_seconds=1))
         result = await svc.get_insights()
 

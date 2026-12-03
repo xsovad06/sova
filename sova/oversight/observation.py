@@ -340,7 +340,7 @@ async def _collect_fleet_slots(registry: dict[str, str]) -> AgentSlotSummary:
     when the oversight agent runs standalone. Falls back to default values.
     """
     try:
-        from sova.dashboard.services.fleet_service import FleetService
+        from sova.oversight.fleet import FleetService
 
         service = FleetService()
         insights = await service.get_insights()
