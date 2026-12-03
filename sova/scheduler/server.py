@@ -349,8 +349,8 @@ class SOVAServer:
         return await query_digest_stats(session, cutoff)
 
     async def _probe_database(self) -> bool:
-        """The dashboard's bounded ``SELECT 1`` probe (``check_db_health``); False on failure or timeout."""
-        from sova.dashboard.app import check_db_health
+        """The bounded ``SELECT 1`` probe (``sova.db.health.check_db_health``); False on failure or timeout."""
+        from sova.db.health import check_db_health
 
         return await check_db_health(self._project_dir) == "ok"
 
@@ -363,7 +363,7 @@ class SOVAServer:
         reports separately).
         """
         from sova.config.registry import list_projects
-        from sova.dashboard.app import check_db_health
+        from sova.db.health import check_db_health
 
         async def probe(slug: str, path: Path) -> str:
             if not path.is_dir():

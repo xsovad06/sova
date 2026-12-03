@@ -113,6 +113,7 @@ from sova.dashboard.services.daemon_registry import (
 )
 from sova.dashboard.services.editor_service import EditorUnavailableError
 from sova.dashboard.services.work_service import _TERMINAL
+from sova.db.health import check_db_health
 from sova.db.session import ProjectNotResolvedError, close_db, get_session, init_db, init_db_for_project
 from sova.runs import handoff_store
 from sova.runs import pool as agent_pool
@@ -613,26 +614,9 @@ async def _shutdown_tasks(
     await asyncio.gather(*cancel_tasks, return_exceptions=True)
 
 
-# Readiness probe tuning. A locked/slow DB must fail fast rather than hang the
-# probe, and the disk check needs a floor below which the app cannot function.
-_HEALTHZ_DB_TIMEOUT = 2.0  # seconds; a timeout counts as a failed DB check
+# Readiness probe tuning: the disk check needs a floor below which the app cannot function (the database probe's
+# timeout lives with the probe, in sova.db.health).
 _HEALTHZ_MIN_FREE_MB = 100  # minimum free disk space (MB) to be considered healthy
-
-
-async def check_db_health(project_dir: Path | None = None, timeout: float = _HEALTHZ_DB_TIMEOUT) -> str:
-    """Run a bounded ``SELECT 1`` so a locked/slow DB fails fast instead of hanging."""
-    from sqlalchemy import text
-
-    async def _probe() -> None:
-        async with await get_session(project_dir=project_dir) as session:
-            await session.execute(text("SELECT 1"))
-
-    try:
-        await asyncio.wait_for(_probe(), timeout=timeout)
-        return "ok"
-    except Exception:  # noqa: BLE001 (health probe reports any failure as unhealthy)
-        log.warning("healthz.db_check_failed", project_dir=str(project_dir) if project_dir else None, exc_info=True)
-        return "fail"
 
 
 def _check_disk_health(project_dir: Path, min_free_mb: int = _HEALTHZ_MIN_FREE_MB) -> str:
