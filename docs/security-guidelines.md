@@ -148,17 +148,17 @@ Dashboard command agents need network access for GitHub and tracker operations. 
 
 ### Template Variables in Inline JavaScript
 
-Jinja2's `{{ var }}` uses HTML escaping, not JavaScript string escaping. A value containing `'` or `</script>` can break the handler or become XSS when interpolated into inline JS.
+Jinja2's `{{ var }}` uses HTML escaping, not JavaScript string escaping. A value containing `'` or `</script>` can break the handler or become XSS when interpolated into inline JS. Only `role_editor.html` has inline `on*` handlers: its two handlers call functions of its classic script and carry no template value (`tests/test_template_inline_script.py`). Everywhere else, markup names a `data-action` that the page's module registers, and the value rides in a data attribute.
 
 ```html
-<!-- Wrong -- HTML-escaped, not JS-safe -->
+<!-- Wrong: HTML-escaped, not JS-safe -->
 <button onclick="doThing('{{ slug }}')">
 
-<!-- Correct -- pass via data attribute, read in handler -->
-<button data-slug="{{ slug | e }}" onclick="doThing(this.dataset.slug)">
+<!-- Correct: pass via a data attribute, read in the registered handler, (el) => doThing(el.dataset.slug) -->
+<button data-slug="{{ slug | e }}" data-action="do-thing">
 ```
 
-A page's script gets server values from its one `<script type="application/json" id="page-data">` block, written with `tojson` (which escapes `<`, `>`, `&` and quotes, so the value cannot close the block) and read with `readPageData()` (`static/js/core/page.js`), never from Jinja interpolated into JavaScript. A template that has not moved its script yet (`_NOT_YET_MOVED` in `tests/test_template_inline_script.py`) still writes a value inside its `<script>` with `tojson` (`commands.html`'s `prefix`). Never wrap `{{ var }}` in quotes by hand: a trailing backslash escapes the closing quote. A filter binds tighter than a conditional or an operator, so `{{ a if c else b|tojson }}` serializes only `b`: parenthesize the whole expression, `{{ (a if c else b)|tojson }}`. The same test holds `base.html`'s `window.SOVA_*` globals to `|tojson` (or a server JSON helper such as `priorities_json()`). The shared `navigate` click action follows only a same-origin path or an `http(s)` URL (`safeNavigationUrl()` in `static/js/components/actions.js`), so a `javascript:` URL that reaches a `data-args` value never runs.
+A page's script gets server values from its one `<script type="application/json" id="page-data">` block, written with `tojson` (which escapes `<`, `>`, `&` and quotes, so the value cannot close the block) and read with `readPageData()` (`static/js/core/page.js`), never from Jinja interpolated into JavaScript. No template writes Jinja inside a `<script>` (`tests/test_template_inline_script.py`), and request paths go through `apiUrl()`, so no page needs its project prefix for a request; a page link goes through `pageUrl()`, which URL-encodes the slug, and is HTML-escaped before it lands in an `href`. Never wrap `{{ var }}` in quotes by hand: a trailing backslash escapes the closing quote. A filter binds tighter than a conditional or an operator, so `{{ a if c else b|tojson }}` serializes only `b`: parenthesize the whole expression, `{{ (a if c else b)|tojson }}`. The same test holds `base.html`'s `window.SOVA_*` globals to `|tojson` (or a server JSON helper such as `priorities_json()`). The shared `navigate` click action follows only a same-origin path or an `http(s)` URL (`safeNavigationUrl()` in `static/js/components/actions.js`), so a `javascript:` URL that reaches a `data-args` value never runs.
 
 ```html
 <script type="application/json" id="page-data">{{ {"issueNumber": issue_number}|tojson }}</script>

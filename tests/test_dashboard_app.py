@@ -17,7 +17,7 @@ from httpx import ASGITransport, AsyncClient
 
 from sova.dashboard.app import create_app
 from sova.dashboard.security import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, require_same_origin_csrf
-from tests.conftest import agents_page_source, closing_stand_in
+from tests.conftest import agents_page_source, closing_stand_in, page_source
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 # Long and varied enough for is_strong_csrf_secret(), which a non-loopback bind requires.
@@ -191,7 +191,7 @@ class TestDashboardHealth:
         assert 'id="phone-tabbar"' in resp.text
         assert re.search(r'<a href="/phone" class="sova-tab" aria-current="page">', resp.text)
         assert "window.SOVA_RUN_ACTIONS = {" in resp.text
-        assert "import { init } from '/static/js/pages/phone/page.js';" in resp.text
+        assert '<script type="module" src="/static/js/pages/phone/index.js"></script>' in resp.text
         assert re.search(r"<h1[^>]*>\s*Home\s*</h1>", resp.text)
         assert "sova_csrf=" in resp.headers["set-cookie"]
 
@@ -279,14 +279,14 @@ class TestDashboardHealth:
     async def test_costs_page_has_per_section_error_handling(self, client: AsyncClient) -> None:
         resp = await client.get("/costs")
         assert resp.status_code == 200
-        body = resp.text
+        body = page_source("costs")
         assert "function loadSummary()" in body
         assert "function loadEnergy()" in body
         assert "function loadDailyChart()" in body
         assert "function loadCostTable(" in body
         # renderSectionError() is the shared helper from core/format.js, so the page must call it from the
-        # sections that fail, not merely mention it. Its single definition and its load order before this
-        # inline script are guarded by TestSharedHelpersHaveOneDefinition in test_dashboard_agents_modules.py.
+        # sections that fail, not merely mention it. Its single definition and its load order before the page's
+        # modules are guarded by TestSharedHelpersHaveOneDefinition in test_dashboard_agents_modules.py.
         assert "function renderSectionError(" not in body
         daily_chart = body[body.index("async function loadDailyChart()") : body.index("async function loadCostTable(")]
         assert "renderSectionError('daily-chart'," in daily_chart
@@ -303,6 +303,24 @@ class TestDashboardHealth:
         [
             pytest.param("/static/style.css", id="css"),
             pytest.param("/static/js/core/api.js", id="js"),
+            # Each page's one <script type="module"> entry (#1278): a missing file leaves the page blank.
+            *(
+                pytest.param(f"/static/js/pages/{page}/index.js", id=f"{page}-entry")
+                for page in (
+                    "briefing",
+                    "commands",
+                    "costs",
+                    "dependency_health",
+                    "home",
+                    "phone",
+                    "pr_metrics",
+                    "roles",
+                    "settings",
+                    "specs",
+                    "style_guide",
+                    "work",
+                )
+            ),
         ],
     )
     async def test_static_asset_returns_200(self, client: AsyncClient, asset: str) -> None:

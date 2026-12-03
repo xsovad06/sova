@@ -55,7 +55,8 @@ _CORE_HELPER_CALL = re.compile(
 _PAGES_JS = _STATIC / "js" / "pages"
 _DISPATCHER_JS = _STATIC / "js" / "components" / "actions.js"
 _WORK_TEMPLATE = _TEMPLATES / "work.html"
-# The Work page's modules after actions.js, in the template's init order: (label in its init list, path under
+_WORK_ENTRY = _PAGES_JS / "work" / "index.js"
+# The Work page's modules after actions.js, in index.js's init order: (label in its init list, path under
 # static/js/pages/). work/priority-picker.js is a helper with no init, like agents/render-utils.js.
 _PAGE_MODULE_ENTRIES = [
     ("launch-modal", "agents/launch-modal"),
@@ -2085,43 +2086,53 @@ class TestAgentsPageMarkup:
         assert not re.search(r"\son(?:click|change|input|keydown|error)=", html)
         assert "function " not in html
         scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", html, re.DOTALL)
-        assert len(scripts) == 1
-        assert '<script type="module">' in html
-
-    def test_the_inline_entry_script_parses(self) -> None:
-        """make lint-js sees only files under static/, and this block is what imports and starts every module:
-        a stray bracket in its init list would blank the page while the lint still passed."""
-        _require_node("node is required to syntax-check the Work page entry script")
-        html = _WORK_TEMPLATE.read_text(encoding="utf-8")
-        match = re.search(r'<script type="module">(.*?)</script>', html, re.DOTALL)
-        assert match, "work.html has no module entry script"
-        proc = subprocess.run(
-            ["node", "--input-type=module", "--check"],
-            input=match.group(1),
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr
+        assert scripts == [""]
+        assert '<script type="module" src="/static/js/pages/work/index.js"></script>' in html
 
     @pytest.mark.parametrize("name", _PAGE_MODULES)
     def test_each_module_is_imported_and_initialised(self, name: str) -> None:
-        html = _WORK_TEMPLATE.read_text(encoding="utf-8")
-        assert f"/static/js/pages/{name}.js" in html
+        entry = _WORK_ENTRY.read_text(encoding="utf-8")
+        imported = {(_WORK_ENTRY.parent / spec).resolve() for spec in re.findall(r"from '([^']+)'", entry)}
+        assert (_PAGES_JS / f"{name}.js").resolve() in imported
         # The issue search takes options (Home runs it with its own); the Work page calls it with none.
         assert re.search(r"export function init\((opts)?\) \{", _module_source(name))
 
     def test_each_init_runs_isolated_with_actions_first(self) -> None:
-        """One module throwing during init() must not stop the modules after it from starting."""
-        html = _WORK_TEMPLATE.read_text(encoding="utf-8")
-        script = html[html.index('<script type="module">') :]
-        assert "try {" in script
-        assert "console.error('agents page: ' + name + ' init failed', e);" in script
+        """One module throwing during init() must not stop the modules after it from starting: initPageModules()
+        (core/page.js) runs each in its own try/catch."""
+        script = _WORK_ENTRY.read_text(encoding="utf-8")
+        assert "initPageModules('work', [" in script
         order = re.findall(r"\['([\w-]+)', init\w+\]", script)
         assert order[0] == "actions", "the others register their click handlers into it"
         assert order == ["actions", *(label for label, _path in _PAGE_MODULE_ENTRIES)]
         assert not re.search(r"^init\w+\(\);$", script, re.MULTILINE), "a bare init call runs outside the guard"
+        # A classic core global, not an import: _core_scripts.html loads core/page.js before any page module.
+        assert "initPageModules" not in "".join(re.findall(r"^import .*$", script, re.MULTILINE))
+        assert '<script src="/static/js/core/page.js"></script>' in (
+            DASHBOARD_DIR / "templates" / "_core_scripts.html"
+        ).read_text(encoding="utf-8")
+
+    def test_init_page_modules_runs_the_inits_after_one_that_throws(self) -> None:
+        """core/page.js's guard itself, run under node: the second init throws, the first and third still run, and
+        the failure is logged with the page and module name."""
+        _require_node("node is required to run core/page.js")
+        script = (
+            core_js("page.js")
+            + """
+const ran = [];
+const logged = [];
+console.error = (...args) => { logged.push(String(args[0])); };
+initPageModules('work', [
+  ['a', () => ran.push('a')],
+  ['b', () => { throw new Error('boom'); }],
+  ['c', () => ran.push('c')],
+]);
+process.stdout.write(JSON.stringify({ ran, logged }));
+"""
+        )
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout) == {"ran": ["a", "c"], "logged": ["work page: b init failed"]}
 
     def test_render_utils_is_a_stateless_leaf_without_an_init(self) -> None:
         """The one page module exempt from the init() rule: pure helpers, nothing to start, no sibling imports."""

@@ -392,8 +392,7 @@ export async function init() {
 }
 
 async function start() {
-  const sectionsData = $('settings-sections-data');
-  state.setSections(JSON.parse(sectionsData.textContent));
+  state.setSections(readPageData().sections);
   rows.onKeyRendered(afterKeyRendered);
   rows.onLeftoverRemoved(() => { updateCounts(); if (state.filtering()) refreshView(); });
   bindEvents();

@@ -283,46 +283,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script type="module">
-import { init as initActions } from '/static/js/components/actions.js';
-import { init as initLaunchModal } from '/static/js/pages/agents/launch-modal.js';
-import { init as initPrTracker } from '/static/js/pages/agents/pr-tracker.js';
-import { init as initAgentCards } from '/static/js/pages/agents/agent-cards.js';
-import { init as initHistory } from '/static/js/pages/agents/history.js';
-import { init as initLogViewer } from '/static/js/pages/agents/log-viewer.js';
-import { init as initLiveStatus } from '/static/js/pages/agents/live-status.js';
-import { init as initHeader } from '/static/js/pages/work/header.js';
-import { init as initSelection } from '/static/js/pages/work/selection.js';
-import { init as initBoard } from '/static/js/pages/work/board.js';
-import { init as initChains } from '/static/js/pages/work/chains.js';
-import { init as initDrawer } from '/static/js/pages/work/drawer.js';
-import { init as initSearch } from '/static/js/pages/work/search.js';
-import { init as initWorkActions } from '/static/js/pages/work/actions.js';
-
-// Each init runs on its own: one module throwing (an id renamed in this template, a restricted browser
-// context) is logged and must not stop the modules after it from starting. actions comes first because
-// the others register their click handlers into it.
-[
-  ['actions', initActions],
-  ['launch-modal', initLaunchModal],
-  ['pr-tracker', initPrTracker],
-  ['agent-cards', initAgentCards],
-  ['history', initHistory],
-  ['log-viewer', initLogViewer],
-  ['live-status', initLiveStatus],
-  ['header', initHeader],
-  ['selection', initSelection],
-  ['work-actions', initWorkActions],
-  ['chains', initChains],
-  ['drawer', initDrawer],
-  ['search', initSearch],
-  ['board', initBoard],
-].forEach(([name, init]) => {
-  try {
-    init();
-  } catch (e) {
-    console.error('agents page: ' + name + ' init failed', e);
-  }
-});
-</script>
+<script type="module" src="/static/js/pages/work/index.js"></script>
 {% endblock %}

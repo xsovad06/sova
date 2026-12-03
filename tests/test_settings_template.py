@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -86,11 +88,9 @@ class TestPageStructure:
             assert leftover not in main
 
     async def test_the_sections_data_matches_settings_meta(self, settings_html: str) -> None:
-        raw = re.search(
-            r'<script type="application/json" id="settings-sections-data">(.*?)</script>', settings_html, re.S
-        )
+        raw = re.search(r'<script type="application/json" id="page-data">(.*?)</script>', settings_html, re.S)
         assert raw
-        data = json.loads(raw.group(1))
+        data = json.loads(raw.group(1))["sections"]
         assert [(s["id"], s["label"], s["groups"]) for s in data] == [
             (sid, SECTION_LABELS[sid], list(groups)) for sid, groups in SECTIONS.items()
         ]
@@ -142,7 +142,42 @@ class TestPageStructure:
         assert f'data-widget="{widget}"' in shell
 
     async def test_loads_the_page_module(self, settings_html: str) -> None:
-        assert "import { init } from '/static/js/pages/settings/page.js';" in settings_html
+        assert '<script type="module" src="/static/js/pages/settings/index.js"></script>' in settings_html
+        entry = (_PAGE_JS / "index.js").read_text(encoding="utf-8")
+        assert "import { init as initPage } from './page.js';" in entry
+        assert "initPageModules('settings', [" in entry
+
+    def test_entry_logs_a_rejected_init(self, tmp_path: Path) -> None:
+        """init() is async, so initPageModules()'s try/catch never sees its rejection: the entry must catch and log
+        it, leaving no unhandled rejection. Runs the real index.js and core initPageModules() against a page.js whose
+        init rejects."""
+        if shutil.which("node") is None:
+            pytest.skip("node is required to run the settings entry")
+        (tmp_path / "package.json").write_text('{"type": "module"}', encoding="utf-8")
+        (tmp_path / "index.js").write_text((_PAGE_JS / "index.js").read_text(encoding="utf-8"), encoding="utf-8")
+        (tmp_path / "page.js").write_text(
+            "export async function init() { throw new Error('boom'); }\n", encoding="utf-8"
+        )
+        core_page = _PAGE_JS.parents[1] / "core" / "page.js"
+        (tmp_path / "run.js").write_text(
+            "import fs from 'node:fs';\n"
+            f"const src = fs.readFileSync({json.dumps(str(core_page))}, 'utf8');\n"
+            "const start = src.indexOf('function initPageModules(');\n"
+            "globalThis.initPageModules = (0, eval)('(' + src.slice(start, src.indexOf('\\n}\\n', start) + 2) + ')');\n"
+            "const logged = [];\n"
+            "console.error = (msg, err) => logged.push([msg, err && err.message]);\n"
+            "let unhandled = false;\n"
+            "process.on('unhandledRejection', () => { unhandled = true; });\n"
+            "await import('./index.js');\n"
+            "await new Promise((resolve) => setTimeout(resolve, 50));\n"
+            "process.stdout.write(JSON.stringify({ logged, unhandled }));\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            ["node", str(tmp_path / "run.js")], capture_output=True, text=True, timeout=30, check=False
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout) == {"logged": [["settings page: init failed", "boom"]], "unhandled": False}
 
 
 class TestAnchors:

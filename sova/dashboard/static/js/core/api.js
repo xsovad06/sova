@@ -1,9 +1,16 @@
 /* API URLs, fetch helpers and the CSRF header, which a fetch() wrapper installed here adds to every mutating call.
 
-   Exports: apiUrl, fetchAPI, getErrorDetail, csrfHeaders, jsonCsrfHeaders, CSRF_REJECTED_DETAIL, STALE_PAGE_DETAIL */
+   Exports: apiUrl, pageUrl, fetchAPI, getErrorDetail, csrfHeaders, jsonCsrfHeaders, CSRF_REJECTED_DETAIL, STALE_PAGE_DETAIL */
 
 function apiUrl(path) {
   return (window.SOVA_API_PREFIX || '/api') + path;
+}
+
+/* A dashboard page's URL: path under the project's "/p/<slug>" prefix in hub mode (the server's own `prefix`), as is
+   in single-project mode. The slug is URL-encoded, so the result is safe in an href once HTML-escaped. */
+function pageUrl(path) {
+  var slug = window.SOVA_PROJECT_SLUG;
+  return (slug ? '/p/' + encodeURIComponent(slug) : '') + path;
 }
 
 async function fetchAPI(url, options) {

@@ -111,7 +111,7 @@ from sova.dashboard.services.daemon_registry import (
 from sova.dashboard.services.editor_service import EditorUnavailableError
 from sova.dashboard.services.work_service import _TERMINAL
 from sova.dashboard.settings_meta import GROUPS as SETTING_GROUPS
-from sova.dashboard.settings_meta import SECTION_LABELS, SECTIONS, SUPERVISOR_SWITCH_GROUPS
+from sova.dashboard.settings_meta import SECTION_LABELS, SECTIONS, SUPERVISOR_SWITCH_GROUPS, sections_page_data
 from sova.dashboard.settings_meta import get_meta as get_setting_meta
 from sova.db.session import ProjectNotResolvedError, close_db, get_session, init_db, init_db_for_project
 from sova.runs import handoff_store
@@ -1298,6 +1298,7 @@ def create_app(
     # The Settings page's section list and the supervisor's switch groups (Settings Overview and Supervisor page).
     templates.env.globals["settings_sections"] = SECTIONS
     templates.env.globals["settings_section_labels"] = SECTION_LABELS
+    templates.env.globals["settings_sections_page_data"] = sections_page_data
     templates.env.globals["setting_groups"] = SETTING_GROUPS
     templates.env.globals["supervisor_switch_groups"] = SUPERVISOR_SWITCH_GROUPS
     templates.env.globals["run_actions_json"] = run_actions_json
