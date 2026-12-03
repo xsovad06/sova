@@ -737,8 +737,9 @@ body[data-sidebar-collapsed="true"] .sidebar-divider {
 
 /* The bubble takes no layout until its host is hovered or focused (display: none): a transparent bubble still
    counts toward the scrollable width of the container it sits in, which made the Work board scroll sideways on a
-   desktop for a tooltip near its right edge. It fades in by an animation, since a transition cannot start from
-   display: none. */
+   desktop for a tooltip near its right edge. A shown bubble still counts, so the board also turns a bubble that would
+   pass its right edge leftward on hover (board.js fitTooltip). It fades in by an animation, since a transition cannot
+   start from display: none. */
 [data-tooltip]::after {
   content: attr(data-tooltip);
   display: none;
@@ -2017,6 +2018,9 @@ body[data-sidebar-collapsed="true"] .sidebar [data-tooltip]::after {
   font-weight: 400;
 }
 .sova-work-people [data-tooltip]::after { left: auto; right: 0; transform: none; }
+/* A card's tooltip that would pass the board's visible right edge (board.js fitTooltip sets data-tooltip-flip on hover
+   or focus) grows leftward from its host's right edge instead, so hovering it never widens what the board scrolls. */
+.sova-work-board [data-tooltip][data-tooltip-flip]:not([data-tooltip-align])::after { left: auto; right: 0; transform: none; }
 .sova-work-col-drop {
   border-color: var(--ctp-lavender);
   background: rgb(var(--ctp-lavender-rgb) / 0.06);

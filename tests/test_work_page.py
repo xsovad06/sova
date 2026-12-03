@@ -813,6 +813,17 @@ if (scenario === 'start-no-slot') {
     out.notReadyError = null;
   } catch (e) { out.notReadyError = e.message; }
   out.notReadyRequests = requests.map(r => r.key);
+
+  // Another login's issue is never queued: the supervisor's drain is automatic work and would leave it alone.
+  routes['POST /api/agents/start'] = [409, {
+    detail: { code: 'no_free_slot', message: 'Maximum concurrent agents reached (3)' },
+  }];
+  requests.length = 0;
+  try {
+    await actions.startOrQueue(46, 'developer', 'bob');
+    out.ownedError = null;
+  } catch (e) { out.ownedError = e.message; }
+  out.ownedRequests = requests.map(r => r.key);
 } else if (scenario === 'card-start') {
   document.getElementById = () => null;  // no icon template: buttons render their labels alone
   const board = await work('board');
@@ -2249,7 +2260,7 @@ class TestStartRunsTheAgentTheStageNeeds:
 
         triaged = out["nextTriaged"]
         assert "Research</button>" in triaged["buttons"]
-        assert 'data-args="[1418,&quot;researcher&quot;]"' in triaged["buttons"]
+        assert 'data-args="[1418,&quot;researcher&quot;,&quot;&quot;]"' in triaged["buttons"]
         assert triaged["covers"] == ["start_agent:researcher"]
         assert "Develop now</button>" in out["queuedResearched"]["buttons"]
 
@@ -2758,6 +2769,13 @@ class TestStartWithNoFreeSlot:
 
         assert "run the researcher first" in out["notReadyError"]
         assert out["notReadyRequests"] == ["POST /api/agents/start"], "queueing a developer reproduces #1418"
+
+    def test_another_logins_issue_is_never_queued(self, tmp_path: Path) -> None:
+        """The supervisor drains the queue as automatic work, which leaves another login's issue alone."""
+        out = _run_node(tmp_path, "start-no-slot")
+
+        assert "owned by bob" in out["ownedError"]
+        assert out["ownedRequests"] == ["POST /api/agents/start"]
 
     async def test_the_server_marks_a_full_pool_refusal_with_its_code(self, client: AsyncClient) -> None:
         refused = {"error": "Maximum concurrent agents reached (3)", "code": "no_free_slot", "running": 3}
