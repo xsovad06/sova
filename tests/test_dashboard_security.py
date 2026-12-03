@@ -438,7 +438,7 @@ def _stub_db_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _db_ok(project_dir=None, **_: object) -> str:
         return "ok"
 
-    monkeypatch.setattr("sova.dashboard.app._check_db_health", _db_ok)
+    monkeypatch.setattr("sova.dashboard.app.check_db_health", _db_ok)
 
 
 @pytest.fixture
@@ -536,7 +536,7 @@ class TestProxyIdentityAccess:
 
         # This test is about the login check, not DB health: a real probe on a cold CI runner can pass the
         # 2 s timeout and turn a 200 into a 503.
-        monkeypatch.setattr("sova.dashboard.app._check_db_health", _db_ok)
+        monkeypatch.setattr("sova.dashboard.app.check_db_health", _db_ok)
         client = TestClient(proxied_app, base_url="http://127.0.0.1:8111")
         response = client.get("/healthz")
         assert response.status_code == 200
@@ -936,7 +936,7 @@ class TestNonLoopbackBind:
             return "ok"
 
         # No real session: the TestClient's loop closes after the request and would strand a connection.
-        monkeypatch.setattr("sova.dashboard.app._check_db_health", _db_ok)
+        monkeypatch.setattr("sova.dashboard.app.check_db_health", _db_ok)
         app = create_app(multi_project=True, host="0.0.0.0", port=8111)
         assert app.state.csrf_fail_closed is True
         response = TestClient(app, base_url=_LAN_ORIGIN).get("/healthz")

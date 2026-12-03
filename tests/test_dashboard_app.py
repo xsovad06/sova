@@ -76,7 +76,7 @@ class TestDashboardHealth:
     async def test_healthz_db_failure_returns_503(self, client: AsyncClient) -> None:
         from unittest.mock import AsyncMock, patch
 
-        with patch("sova.dashboard.app._check_db_health", new=AsyncMock(return_value="fail")):
+        with patch("sova.dashboard.app.check_db_health", new=AsyncMock(return_value="fail")):
             resp = await client.get("/healthz")
         assert resp.status_code == 503
         body = resp.json()
@@ -138,10 +138,10 @@ class TestDashboardHealth:
     async def test_check_db_health_returns_fail_on_error(self) -> None:
         from unittest.mock import patch
 
-        from sova.dashboard.app import _check_db_health
+        from sova.dashboard.app import check_db_health
 
         with patch("sova.dashboard.app.get_session", side_effect=RuntimeError("boom")):
-            assert await _check_db_health() == "fail"
+            assert await check_db_health() == "fail"
 
     async def test_check_disk_health_returns_fail_when_low(self, tmp_path: Path) -> None:
         from sova.dashboard.app import _check_disk_health
@@ -866,7 +866,7 @@ class TestMultiProject:
         async def fake_check_db_health(project_dir=None, timeout=2.0):
             return "fail" if project_dir is not None and project_dir.name == "project-beta" else "ok"
 
-        with patch("sova.dashboard.app._check_db_health", new=AsyncMock(side_effect=fake_check_db_health)):
+        with patch("sova.dashboard.app.check_db_health", new=AsyncMock(side_effect=fake_check_db_health)):
             resp = await multi_client.get("/healthz")
         assert resp.status_code == 503
         checks = resp.json()["checks"]

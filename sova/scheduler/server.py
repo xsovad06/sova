@@ -349,10 +349,10 @@ class SOVAServer:
         return await query_digest_stats(session, cutoff)
 
     async def _probe_database(self) -> bool:
-        """The dashboard's bounded ``SELECT 1`` probe (``_check_db_health``); False on failure or timeout."""
-        from sova.dashboard.app import _check_db_health
+        """The dashboard's bounded ``SELECT 1`` probe (``check_db_health``); False on failure or timeout."""
+        from sova.dashboard.app import check_db_health
 
-        return await _check_db_health(self._project_dir) == "ok"
+        return await check_db_health(self._project_dir) == "ok"
 
     async def _probe_project_databases(self) -> dict[str, str]:
         """Hub only: probe every registered project's database, keyed by slug ("ok" or "unreachable").
@@ -363,7 +363,7 @@ class SOVAServer:
         reports separately).
         """
         from sova.config.registry import list_projects
-        from sova.dashboard.app import _check_db_health
+        from sova.dashboard.app import check_db_health
 
         async def probe(slug: str, path: Path) -> str:
             if not path.is_dir():
@@ -377,7 +377,7 @@ class SOVAServer:
                     self._warned_unprobeable.add(slug)
                     log.warning("server.project_unprobeable", slug=slug, path=str(path), reason=reason)
                 return "unreachable"
-            return "ok" if await _check_db_health(path) == "ok" else "unreachable"
+            return "ok" if await check_db_health(path) == "ok" else "unreachable"
 
         projects = list_projects()
         results = await asyncio.gather(*(probe(slug, Path(path)) for slug, path in projects.items()))
