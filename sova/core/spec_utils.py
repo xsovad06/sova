@@ -57,7 +57,7 @@ _SPEC_TITLE_RE = re.compile(r"^# (.+)$", re.MULTILINE)
 _SPEC_TITLE_PREFIX = "Spec: "
 
 
-def _specs_dir(project_dir: Path | None = None) -> Path | None:
+def specs_dir(project_dir: Path | None = None) -> Path | None:
     """Return the .claude/specs directory for the project, or None if unavailable."""
     d = project_dir or get_project_dir()
     if d is None:
@@ -71,7 +71,7 @@ def find_spec_file(issue_number: str, project_dir: Path | None = None) -> Path |
     Matches both ``{issue_number}-slug.md`` (GitHub) and
     ``{PROJECT}-{issue_number}-slug.md`` (Jira key prefix).
     """
-    specs = _specs_dir(project_dir)
+    specs = specs_dir(project_dir)
     if specs is None or not specs.exists():
         return None
     for f in specs.iterdir():
@@ -446,10 +446,10 @@ def read_spec(issue_number: str, project_dir: Path | None = None) -> dict | None
     except (OSError, UnicodeError):
         log.warning("spec.read_failed", path=str(path), exc_info=True)
         return None
-    return _parse_spec(text, path, issue_number)
+    return parse_spec(text, path, issue_number)
 
 
-def _parse_spec(text: str, path: Path, issue_number: str) -> dict:
+def parse_spec(text: str, path: Path, issue_number: str) -> dict:
     """Parse spec markdown into structured data."""
     result: dict = {
         "issue_number": issue_number,
@@ -477,7 +477,7 @@ def _parse_spec(text: str, path: Path, issue_number: str) -> dict:
     result["title"] = title
 
     # Extract open questions
-    result["open_questions"] = _extract_open_questions(text)
+    result["open_questions"] = extract_open_questions(text)
     result["has_open_questions"] = len(result["open_questions"]) > 0
 
     return result
@@ -758,7 +758,7 @@ def render_open_questions(segments: Sequence[OpenQuestionsSegment]) -> str:
     return "\n".join(out)
 
 
-def _extract_open_questions(text: str) -> list[dict]:
+def extract_open_questions(text: str) -> list[dict]:
     """Extract open questions from the spec, one dict per item (``id`` is its position)."""
     return [
         {"id": question_id, "text": question.text, "answer": question.answer}
