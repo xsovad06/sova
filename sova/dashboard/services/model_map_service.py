@@ -24,8 +24,8 @@ from sova.llm.routing import (
     _DEFAULT_ROUTING,
     _MODEL_FAMILIES,
     TASK_TYPE_KEYS,
-    _pin_to_configured_model,
     get_model_family,
+    pin_to_configured_model,
     route_model,
     route_task_type,
 )
@@ -458,7 +458,7 @@ def _exact_id(cfg: ProjectConfig, name: str, catalog: list[str] | None, *, pin_f
     is used; none or several is ambiguous.
     """
     if pin_family:
-        pinned = _pin_to_configured_model(name, cfg.agent.model)
+        pinned = pin_to_configured_model(name, cfg.agent.model)
         if pinned != name:
             return pinned
     resolved = select_model(name, cfg)

@@ -529,7 +529,7 @@ def _ensure_task_type_model_compatible(
     comparing the *reported* model id against ``resolved_model`` after the
     fact cannot tell a route this function already swapped back to
     *dev_model* from one that merely resolves to *dev_model* verbatim under
-    a route/agent-model family pin (``sova.llm.routing._pin_to_configured_model``),
+    a route/agent-model family pin (``sova.llm.routing.pin_to_configured_model``),
     so it is False in both of those cases, not just the swapped-back one.
     """
     if (
