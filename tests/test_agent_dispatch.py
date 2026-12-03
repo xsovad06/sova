@@ -1528,7 +1528,7 @@ class TestTaskTypeModelCompatibilityFallback:
 
     async def test_route_resolving_to_the_dev_model_verbatim_is_not_tagged_as_routed(self, tmp_path: Path) -> None:
         """Issue #780 review: a route in the same family as agent.model collapses
-        (via sova.llm.routing._pin_to_configured_model) to the literal dev-model
+        (via sova.llm.routing.pin_to_configured_model) to the literal dev-model
         string. Both attempts then run one model, so tagging this as routed would
         split identical spend into two CostRecords under different spellings and
         could record a false escalation."""

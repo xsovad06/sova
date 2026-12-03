@@ -85,7 +85,7 @@ def _is_pinned_version(model_id: str) -> bool:
     return model_id not in _MODEL_FAMILIES
 
 
-def _pin_to_configured_model(alias: str, agent_model: str | None) -> str:
+def pin_to_configured_model(alias: str, agent_model: str | None) -> str:
     """If agent_model is a pinned version in the same family as alias, use it."""
     if not agent_model or not _is_pinned_version(agent_model):
         return alias
@@ -152,7 +152,7 @@ def route_task_type(
 
 def _apply_pin(model: str, agent_model: str | None, reason: str) -> tuple[str, str]:
     """Pin model alias to agent_model if same family, appending to reason."""
-    pinned = _pin_to_configured_model(model, agent_model)
+    pinned = pin_to_configured_model(model, agent_model)
     if pinned != model:
         return pinned, f"{reason},pinned->{pinned}"
     return model, reason

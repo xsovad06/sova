@@ -23,8 +23,8 @@ from sova.llm.client import resolve_model
 from sova.llm.complexity import ComplexityTier
 from sova.llm.routing import (
     _is_pinned_version,
-    _pin_to_configured_model,
     get_model_family,
+    pin_to_configured_model,
     resolve_extraction_model,
     route_model,
     task_type_model_compatible,
@@ -81,7 +81,7 @@ class TestPinToConfiguredModel:
         ],
     )
     def test_pin_to_configured_model(self, alias: str, agent_model: str | None, expected: str) -> None:
-        assert _pin_to_configured_model(alias, agent_model) == expected
+        assert pin_to_configured_model(alias, agent_model) == expected
 
 
 _FULL_CATALOG = ["claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5-20251001"]

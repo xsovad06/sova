@@ -714,7 +714,7 @@ catalog (`task_type_model_compatible()` in `sova/llm/routing.py`). A route the s
 rejects (a foreign vendor prefix `agent.runtime="claude-code"` cannot serve under any spelling) is
 incompatible by construction, with no catalog lookup needed. `route_honoured` is `True` only when
 the route is additionally compatible *and* differs from the dev model: a route in the same family
-as `agent.model` collapses to that literal string via `sova.llm.routing._pin_to_configured_model()`'s
+as `agent.model` collapses to that literal string via `sova.llm.routing.pin_to_configured_model()`'s
 pinning, so both attempts would run one model under one spelling, and treating that as "routed"
 would split identical spend into two `CostRecord`s (issue #780 review).
 
