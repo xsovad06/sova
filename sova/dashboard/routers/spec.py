@@ -10,6 +10,7 @@ from pydantic import BaseModel, model_validator
 from sova.adapters.base import AdapterError, TaskAdapter, TaskState
 from sova.config.context import get_project_dir
 from sova.config.loader import load_config
+from sova.core import spec_utils
 from sova.dashboard.config_errors import load_config_or_http
 from sova.dashboard.services import spec_service
 from sova.runs import approval as agent_approval
@@ -123,7 +124,7 @@ async def list_all() -> dict:
 @router.get("/{issue_number}", responses={404: {"description": "No spec found for this issue"}})
 async def get_spec(issue_number: str) -> dict:
     """Get the spec for a specific issue."""
-    spec = spec_service.read_spec(issue_number)
+    spec = spec_utils.read_spec(issue_number)
     if spec is None:
         raise HTTPException(status_code=404, detail=f"No spec found for issue #{issue_number}")
     spec["drift"] = await spec_service.spec_drift(

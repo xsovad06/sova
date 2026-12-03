@@ -13,7 +13,7 @@ from structlog.testing import capture_logs
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig, RolesConfig, SpecConfig
 from sova.core.context import ExecutionContext
-from sova.core.spec_utils import compute_issue_revision_hash
+from sova.core.spec_utils import compute_issue_revision_hash, find_spec_file
 from sova.core.steps.spec import (
     _SPEC_PROMPT_TEMPLATE,
     SpecStep,
@@ -28,7 +28,6 @@ from sova.core.steps.spec import (
     _stamp_issue_revision,
     _text_has_open_questions,
 )
-from sova.dashboard.services.spec_service import find_spec_file
 
 # Every test in this module runs against the shared per-worker in-memory DB
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -1136,7 +1135,7 @@ class TestStepRegistryWithSpec:
 
 class TestSpecService:
     def test_read_spec(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import read_spec
+        from sova.core.spec_utils import read_spec
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1160,7 +1159,7 @@ class TestSpecService:
         assert len(result["open_questions"]) == 2
 
     def test_read_spec_not_found(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import read_spec
+        from sova.core.spec_utils import read_spec
 
         result = read_spec("99", project_dir=tmp_path)
         assert result is None
@@ -1331,7 +1330,8 @@ class TestSpecService:
 
     def test_write_answers_round_trip(self, tmp_path: Path) -> None:
         """Answers written by write_answers are recovered by extract_open_questions."""
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1461,7 +1461,8 @@ class TestSpecService:
         ],
     )
     def test_multi_line_answer_round_trips(self, tmp_path: Path, submitted: str, stored: str) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1478,8 +1479,8 @@ class TestSpecService:
         assert text.endswith("\n## Design Decisions\n\nD\n")
 
     def test_an_unclosed_fence_in_an_answer_does_not_swallow_later_sections(self, tmp_path: Path) -> None:
-        from sova.core.spec_utils import _extract_section
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import _extract_section, extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1500,8 +1501,8 @@ class TestSpecService:
     def test_an_answer_starting_with_a_fence_round_trips_and_keeps_later_sections(
         self, tmp_path: Path, answer: str
     ) -> None:
-        from sova.core.spec_utils import _extract_section
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import _extract_section, extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1520,7 +1521,8 @@ class TestSpecService:
         assert spec.read_text() == text
 
     def test_reanswering_a_multi_line_answer_replaces_it(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1535,7 +1537,8 @@ class TestSpecService:
         assert [q["answer"] for q in extract_open_questions(text)] == ["New", ""]
 
     def test_an_answered_question_containing_the_marker_keeps_its_text(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1562,7 +1565,8 @@ class TestSpecService:
         assert spec.read_text() == before + "1. Q: Should we cache?\n   A: No" + after
 
     def test_a_question_with_sub_points_keeps_them_when_answered(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1585,7 +1589,7 @@ class TestSpecService:
         assert [q["answer"] for q in questions] == ["SQLite\n- simpler", ""]
 
     def test_an_unanswered_question_with_lettered_options_has_no_answer(self) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions
+        from sova.core.spec_utils import extract_open_questions
 
         text = "# Spec\n\n## Open Questions\n\n1. Which approach?\n   A: Do X\n   B: Do Y\n2. Next?\n"
 
@@ -1595,7 +1599,8 @@ class TestSpecService:
         ]
 
     def test_answering_a_question_with_lettered_options_keeps_them_in_the_question(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1620,7 +1625,8 @@ class TestSpecService:
         ]
 
     def test_a_blank_answer_clears_an_existing_one(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1651,7 +1657,8 @@ class TestSpecService:
         assert spec.read_text() == original
 
     def test_sub_points_are_reindented_to_the_new_marker_width(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1670,7 +1677,8 @@ class TestSpecService:
         }
 
     def test_notes_in_the_section_survive_a_rewrite(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1703,7 +1711,8 @@ class TestSpecService:
         ]
 
     def test_a_crlf_spec_keeps_its_line_endings(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1719,7 +1728,8 @@ class TestSpecService:
         assert [q["answer"] for q in extract_open_questions(spec.read_text())] == ["Yes\nbecause", ""]
 
     def test_an_answer_under_a_two_digit_marker_is_indented_to_its_width(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1733,7 +1743,8 @@ class TestSpecService:
         assert extract_open_questions(text)[9]["answer"] == "Yes:\n- because\n  - nested"
 
     def test_mixed_legacy_and_new_items_parse_and_reserialize_in_the_new_format(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1760,7 +1771,7 @@ class TestSpecService:
         )
 
     def test_extract_open_questions_skips_paren_lines(self) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions
+        from sova.core.spec_utils import extract_open_questions
 
         text = "## Open Questions\n\n(this is a note)\n- Real question?\n"
         questions = extract_open_questions(text)
@@ -1770,7 +1781,7 @@ class TestSpecService:
 
     def test_extract_open_questions_parses_qa_format(self) -> None:
         """Answered questions (Q: ... A: ...) are split into text + answer fields."""
-        from sova.dashboard.services.spec_service import extract_open_questions
+        from sova.core.spec_utils import extract_open_questions
 
         text = "## Open Questions\n\n- Q: Should we use X or Y? A: Use X\n- Q: What about Z? A: Z is fine\n"
         questions = extract_open_questions(text)
@@ -1782,7 +1793,7 @@ class TestSpecService:
 
     def test_extract_open_questions_qa_format_with_complex_answer(self) -> None:
         """Non-greedy split on first ' A: ' preserves complex answers with parentheses."""
-        from sova.dashboard.services.spec_service import extract_open_questions
+        from sova.core.spec_utils import extract_open_questions
 
         text = "## Open Questions\n\n- Q: Which approach? A: Option 1 (sounddevice + POST to /transcribe)\n"
         questions = extract_open_questions(text)
@@ -1792,7 +1803,7 @@ class TestSpecService:
 
     def test_extract_open_questions_answer_with_a_substring(self) -> None:
         """Answers containing ' A: ' are correctly parsed (non-greedy regex)."""
-        from sova.dashboard.services.spec_service import extract_open_questions
+        from sova.core.spec_utils import extract_open_questions
 
         text = "## Open Questions\n\n- Q: Which approach? A: Option 1 A: use POST\n"
         questions = extract_open_questions(text)
@@ -1809,7 +1820,7 @@ class TestSpecService:
         both, so the regex never matched and the whole line was kept as
         the question text with no answer extracted.
         """
-        from sova.dashboard.services.spec_service import extract_open_questions
+        from sova.core.spec_utils import extract_open_questions
 
         text = "## Open Questions\n\n- Q: A: some answer\n"
         questions = extract_open_questions(text)
@@ -1821,7 +1832,7 @@ class TestSpecService:
         """python:S8786 pinning: no super-linear backtrack on a long run with no ' A:'."""
         import time
 
-        from sova.dashboard.services.spec_service import extract_open_questions
+        from sova.core.spec_utils import extract_open_questions
 
         text = "## Open Questions\n\n- Q: " + "a " * 20000 + "\n"
         start = time.monotonic()
@@ -1830,7 +1841,8 @@ class TestSpecService:
 
     def test_write_answers_reanswer_no_corruption(self, tmp_path: Path) -> None:
         """Re-answering an already-answered question does not corrupt the file."""
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1970,7 +1982,8 @@ class TestSpecService:
         assert text.endswith("\n## Next\n\ntext\n")
 
     def test_write_answers_keeps_a_parenthesis_or_bracket_marker_question(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1986,7 +1999,8 @@ class TestSpecService:
         ]
 
     def test_a_bare_question_can_be_answered(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -1998,7 +2012,8 @@ class TestSpecService:
         assert [(q["text"], q["answer"]) for q in extract_open_questions(spec.read_text())] == [("2FA or SSO?", "SSO")]
 
     def test_a_fenced_answer_marker_in_a_question_is_neither_escaped_nor_an_answer(self, tmp_path: Path) -> None:
-        from sova.dashboard.services.spec_service import extract_open_questions, write_answers
+        from sova.core.spec_utils import extract_open_questions
+        from sova.dashboard.services.spec_service import write_answers
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -2361,13 +2376,14 @@ class TestSpecRouter:
         assert result["specs"][0]["status"] == "draft"
 
     async def test_get_spec_endpoint(self) -> None:
+        from sova.core import spec_utils
         from sova.dashboard.routers.spec import get_spec
         from sova.dashboard.services import spec_service
 
         drift = {"status": "drifted", "files": ["src/app/models.py"]}
         with (
             patch.object(
-                spec_service,
+                spec_utils,
                 "read_spec",
                 return_value={"issue_number": "42", "status": "draft", "raw_content": "SPEC"},
             ),
@@ -2382,10 +2398,10 @@ class TestSpecRouter:
     async def test_get_spec_not_found(self) -> None:
         from fastapi import HTTPException
 
+        from sova.core import spec_utils
         from sova.dashboard.routers.spec import get_spec
-        from sova.dashboard.services import spec_service
 
-        with patch.object(spec_service, "read_spec", return_value=None):
+        with patch.object(spec_utils, "read_spec", return_value=None):
             with pytest.raises(HTTPException) as exc_info:
                 await get_spec("99")
         assert exc_info.value.status_code == 404
@@ -2586,7 +2602,7 @@ class TestSpecsDirNoneGuard:
     """specs_dir returns None when no project dir is available."""
 
     def test_specs_dir_returns_none_when_project_dir_none(self) -> None:
-        from sova.dashboard.services.spec_service import specs_dir
+        from sova.core.spec_utils import specs_dir
 
         with patch("sova.core.spec_utils.get_project_dir", return_value=None):
             assert specs_dir(None) is None
@@ -2596,7 +2612,7 @@ class TestSpecsDirNoneGuard:
             assert find_spec_file("42", project_dir=None) is None
 
     def test_read_spec_none_project_dir(self) -> None:
-        from sova.dashboard.services.spec_service import read_spec
+        from sova.core.spec_utils import read_spec
 
         with patch("sova.core.spec_utils.get_project_dir", return_value=None):
             assert read_spec("42", project_dir=None) is None

@@ -1,8 +1,8 @@
-"""Spec service: read, approve, reject, and manage spec files.
+"""Spec service: approve, reject, answer and list spec files for the dashboard.
 
-Read-only spec operations (find, read, parse) live in ``sova.core.spec_utils``
-and are re-exported here for backward compatibility.  Dashboard-level mutations
-(approve, reject, write_answers) remain in this module.
+Read-only spec operations (find, read, parse) live in ``sova.core.spec_utils``;
+callers import them from there. Dashboard-level mutations (approve, reject,
+write_answers) and the spec listings live in this module.
 """
 
 from __future__ import annotations
@@ -20,11 +20,9 @@ from sova.core.spec_utils import (
     SpecDrift,
     SpecDriftResult,
     check_spec_code_drift,
-    extract_open_questions,
     find_spec_file,
     parse_open_questions_section,
     parse_spec,
-    read_spec,
     render_open_questions,
     specs_dir,
 )
@@ -36,13 +34,7 @@ from sova.utils.markdown import close_unterminated_fence, extract_section, secti
 
 log = get_logger(component="dashboard.service.spec")
 
-# Re-export core functions for backward compatibility.
 __all__ = [
-    "extract_open_questions",
-    "parse_spec",
-    "specs_dir",
-    "find_spec_file",
-    "read_spec",
     "approve_spec",
     "reject_spec",
     "list_pending_specs",
