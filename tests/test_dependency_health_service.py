@@ -1,4 +1,4 @@
-"""Tests for sova.dashboard.services.dependency_health_service."""
+"""Tests for sova.awareness.dependency_scan."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from sova.dashboard.services import dependency_health_service as svc
+from sova.awareness import dependency_scan as svc
 
 
 class TestParseVersion:

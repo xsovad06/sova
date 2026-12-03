@@ -5,10 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from sova.awareness import dependency_scan as svc
 from sova.awareness.base import ItemCategory
 from sova.awareness.providers import dependency_health as provider_mod
 from sova.config.models import AwarenessConfig
-from sova.dashboard.services import dependency_health_service as svc
 
 
 def _cfg(enabled: bool):
