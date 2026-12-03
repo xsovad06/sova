@@ -619,7 +619,7 @@ _HEALTHZ_DB_TIMEOUT = 2.0  # seconds; a timeout counts as a failed DB check
 _HEALTHZ_MIN_FREE_MB = 100  # minimum free disk space (MB) to be considered healthy
 
 
-async def _check_db_health(project_dir: Path | None = None, timeout: float = _HEALTHZ_DB_TIMEOUT) -> str:
+async def check_db_health(project_dir: Path | None = None, timeout: float = _HEALTHZ_DB_TIMEOUT) -> str:
     """Run a bounded ``SELECT 1`` so a locked/slow DB fails fast instead of hanging."""
     from sqlalchemy import text
 
@@ -1155,15 +1155,15 @@ def create_app(
             if getattr(app.state, "csrf_fail_closed", False) and projects:
                 # This probe is reachable without a token on a fail-closed bind, so it names no project:
                 # one aggregate result, never a `db_<slug>` key an unauthenticated client could enumerate.
-                results = [await _check_db_health(project_dir=Path(path_str)) for path_str in projects.values()]
+                results = [await check_db_health(project_dir=Path(path_str)) for path_str in projects.values()]
                 checks["db"] = "ok" if all(status == "ok" for status in results) else "fail"
             else:
                 for slug, path_str in projects.items():
-                    checks[f"db_{slug}"] = await _check_db_health(project_dir=Path(path_str))
+                    checks[f"db_{slug}"] = await check_db_health(project_dir=Path(path_str))
         else:
             # Named, not the bound default: a probe answered before (or without) the lifespan's init_db() must not
             # fail for lack of a bound database. Same URL either way, so the lifespan's engine is reused.
-            checks["db"] = await _check_db_health(project_dir=resolved)
+            checks["db"] = await check_db_health(project_dir=resolved)
         checks["disk"] = _check_disk_health(resolved)
         scheduler_status = _check_scheduler_health(resolved)
         if scheduler_status is not None:
