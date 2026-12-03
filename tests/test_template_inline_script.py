@@ -29,7 +29,6 @@ MAX_INLINE_SCRIPT_LINES = 20
 _NOT_YET_MOVED: frozenset[str] = frozenset(
     {
         "phone.html",
-        "roles.html",
         "settings.html",
         "specs.html",
         "style_guide.html",
