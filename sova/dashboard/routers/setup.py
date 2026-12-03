@@ -134,7 +134,6 @@ class ConfigureRequest(BaseModel):
     format_cmd: str = ""
     ai_coauthor: bool = True
     pr_title_format: str = "conventional"
-    pr_auto_link: bool = True
     # Jira-specific fields
     jira_base_url: str = ""
     jira_email: str = ""
@@ -275,7 +274,6 @@ async def configure_project(req: ConfigureRequest) -> dict:
         commit_format=req.commit_format,
         ai_coauthor=req.ai_coauthor,
         pr_title_format=req.pr_title_format,
-        pr_auto_link=req.pr_auto_link,
         jira_base_url=req.jira_base_url,
         jira_email=req.jira_email,
         jira_project_key=req.jira_project_key,

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
+import typing
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from click.testing import Result
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from structlog.testing import capture_logs
 
 from sova.config.loader import load_config
@@ -45,7 +47,6 @@ def test_default_config() -> None:
     assert cfg.review.revise_severity == 3
     assert cfg.review.block_severity == 7
     assert cfg.commit.format == "conventional"
-    assert cfg.commit.pr_auto_link_issues is True
     assert cfg.roles.default == "developer"
     assert cfg.pipeline.auto_handoff is True
     assert cfg.pipeline.auto_address_review is True
@@ -1029,10 +1030,6 @@ class TestFieldConstraints:
             (WatchConfig, "interval_idle", -300),
             (WatchConfig, "veto_seconds", 0),
             (WatchConfig, "veto_seconds", -5),
-            (WorktreeConfig, "ttl_done_days", 0),
-            (WorktreeConfig, "ttl_done_days", -1),
-            (WorktreeConfig, "ttl_paused_days", 0),
-            (WorktreeConfig, "ttl_paused_days", -1),
             (TriageConfig, "min_confidence", -0.1),
             (TriageConfig, "min_confidence", 1.5),
         ],
@@ -1056,10 +1053,6 @@ class TestFieldConstraints:
             "watch-interval_idle-negative",
             "watch-veto_seconds-zero",
             "watch-veto_seconds-negative",
-            "worktree-ttl_done_days-zero",
-            "worktree-ttl_done_days-negative",
-            "worktree-ttl_paused_days-zero",
-            "worktree-ttl_paused_days-negative",
             "triage-min_confidence-negative",
             "triage-min_confidence-above-one",
         ],
@@ -1496,7 +1489,6 @@ class TestGenerateConfigDict:
         assert result["commit"]["branch_naming"] == "conventional"
         assert result["commit"]["pr_title_format"] == "conventional"
         assert result["commit"]["ai_coauthor"] is True
-        assert result["commit"]["pr_auto_link_issues"] is True
 
     def test_jira_config(self) -> None:
         from sova.dashboard.services.setup_service import TomlConfig, generate_config_dict
@@ -1631,13 +1623,11 @@ def test_validate_config_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_feed_env_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """SOVA_FEED_* env vars override TOML feed settings."""
     toml_file = tmp_path / "sova.toml"
-    toml_file.write_text("[feed]\nretention_days = 30\npage_size = 50\n")
+    toml_file.write_text("[feed]\nretention_days = 30\n")
     monkeypatch.setenv("SOVA_FEED_RETENTION_DAYS", "7")
-    monkeypatch.setenv("SOVA_FEED_PAGE_SIZE", "25")
 
     cfg = load_config(tmp_path)
     assert cfg.feed.retention_days == 7
-    assert cfg.feed.page_size == 25
 
 
 class TestNetworkGuardConfig:
@@ -1686,6 +1676,182 @@ class TestNetworkGuardConfig:
 
         for field_name in NetworkGuardConfig.model_fields:
             assert get_meta(f"network_guard.{field_name}") is not None, field_name
+
+
+# Config fields that are read, but in a way the unread-field guard below cannot see, each with how it is read.
+# Only that: a field nothing reads is deleted, never listed here.
+_FIELDS_READ_WITHOUT_A_LITERAL_REFERENCE: dict[str, str] = {
+    **{
+        f"roles.{role}_fallback_models": "read by RolesConfig.fallback_models_for() through ROLE_FALLBACK_FIELDS"
+        for role in ("triage", "researcher", "reviewer", "planner")
+    },
+    "ldap.allow_insecure": "read by LdapConfig's own validator in models.py, the only place it matters",
+}
+
+_DELETED_UNREAD_FIELDS = (
+    "agent.skip_manual_test",
+    "agent.auto_approve_fixes",
+    "ci.flaky_checks",
+    "watch.auto_select_issues",
+    "worktree.ttl_done_days",
+    "worktree.ttl_paused_days",
+    "invariants_dir",
+    "scanner_github_check",
+    "slack_channel",
+    # Written by the setup wizard's "Auto-link issues" box, read by nothing: SOVA always links with Closes #N.
+    "commit.pr_auto_link_issues",
+    # The feed history route takes its page size from its own `limit` query parameter (default 50).
+    "feed.page_size",
+)
+
+
+def _section_model(annotation: object) -> type[BaseModel] | None:
+    """The config section model *annotation* names, unwrapping ``X | None`` and ``Optional[X]``, else None."""
+    for candidate in (annotation, *typing.get_args(annotation)):
+        if isinstance(candidate, type) and issubclass(candidate, BaseModel):
+            return candidate
+    return None
+
+
+def _config_field_keys(model: type, prefix: str = "") -> list[tuple[str, str]]:
+    """Every (dotted key, field name) of *model*, descending into nested config sections."""
+    keys: list[tuple[str, str]] = []
+    for name, field in model.model_fields.items():
+        key = f"{prefix}{name}"
+        keys.append((key, name))
+        section = _section_model(field.annotation)
+        if section is not None:
+            keys.extend(_config_field_keys(section, f"{key}."))
+    return keys
+
+
+def _unread_config_fields(model: type, source: str) -> list[str]:
+    """The dotted keys of *model* with no reader in *source*.
+
+    A reader is an attribute access (``.name``, but not an assignment target ``cfg.name = 1``), a keyword argument
+    (``f(name=...)``, right after ``(`` or ``,``), the dotted key or the bare name as a string literal
+    (``"ci.max_wait"``, ``getattr(cfg, "notify_on_approval")``), but not as a dict key, which is a write. A local
+    assignment (``name = 1``) or a comparison of a bare name (``name == 1``) is not a read. A generic name read
+    anywhere passes, which is the accepted blind spot; a name read nowhere fails.
+    """
+    unread = []
+    for key, name in _config_field_keys(model):
+        patterns = (
+            rf"\.{re.escape(name)}\b(?!\s*=(?!=))",
+            rf"[(,]\s*{re.escape(name)}=(?!=)",
+            rf"[\"']({re.escape(key)}|{re.escape(name)})[\"'](?!\s*:)",
+        )
+        if not any(re.search(pattern, source) for pattern in patterns):
+            unread.append(key)
+    return unread
+
+
+def test_every_config_field_has_a_reader() -> None:
+    """A field nothing reads still shows in the settings UI, so changing it silently does nothing (#1381)."""
+    package = Path(__file__).resolve().parent.parent / "sova"
+    excluded = {package / "config" / "models.py", package / "config" / "settings_meta.py"}
+    source = "\n".join(
+        path.read_text(encoding="utf-8") for path in sorted(package.rglob("*.py")) if path not in excluded
+    )
+
+    unread = _unread_config_fields(ProjectConfig, source)
+
+    assert sorted(set(unread) - set(_FIELDS_READ_WITHOUT_A_LITERAL_REFERENCE)) == []
+    # A stale allow-list entry would hide the next unread field of the same name.
+    assert sorted(set(_FIELDS_READ_WITHOUT_A_LITERAL_REFERENCE) - set(unread)) == []
+
+
+def test_the_unread_field_guard_flags_a_field_nothing_reads() -> None:
+    class Section(BaseModel):
+        poll_seconds: int = 1
+        zz_never_read_anywhere: bool = False
+
+    class Root(BaseModel):
+        section: Section = Section()
+
+    assert _unread_config_fields(Root, "cfg.section.poll_seconds") == ["section.zz_never_read_anywhere"]
+
+
+def test_the_unread_field_guard_walks_optional_sections_and_ignores_locals() -> None:
+    class Section(BaseModel):
+        zz_only_assigned: int = 1
+        zz_only_compared: int = 1
+        zz_passed_by_keyword: int = 1
+
+    class Root(BaseModel):
+        section: Section | None = None
+
+    source = "zz_only_assigned = 2\nif zz_only_compared == 3: pass\nbuild(x, zz_passed_by_keyword=4)"
+    assert _unread_config_fields(Root, source) == ["section", "section.zz_only_assigned", "section.zz_only_compared"]
+
+
+def test_the_unread_field_guard_does_not_count_an_attribute_assignment_as_a_read() -> None:
+    class Section(BaseModel):
+        zz_only_written: bool = True
+        zz_compared: int = 1
+        zz_read: int = 1
+
+    class Root(BaseModel):
+        section: Section = Section()
+
+    source = "cfg.section.zz_only_written = False\nif cfg.section.zz_compared == 2: pass\nuse(cfg.section.zz_read)"
+    assert _unread_config_fields(Root, source) == ["section.zz_only_written"]
+
+
+@pytest.mark.usefixtures("_dispose_project_engines")
+@pytest.mark.parametrize("key", _DELETED_UNREAD_FIELDS)
+async def test_a_stored_row_for_a_deleted_field_loads_cleanly(tmp_path: Path, key: str) -> None:
+    from sova.config.db_loader import save_setting
+    from sova.config.loader import invalidate_config_cache
+    from sova.config.settings_meta import get_meta
+    from sova.db.session import get_session
+
+    section, _, name = key.rpartition(".")
+    model = type(getattr(ProjectConfig(), section)) if section else ProjectConfig
+    assert name not in model.model_fields
+    assert get_meta(key) is None
+
+    async with await get_session(project_dir=tmp_path) as session, session.begin():
+        await save_setting(session, key, True)
+    invalidate_config_cache(tmp_path)
+    with capture_logs() as logs:
+        cfg = load_config(tmp_path)
+
+    assert cfg.base_branch == "main"
+    assert [entry for entry in logs if entry["log_level"] in ("error", "critical")] == []
+
+
+@pytest.mark.parametrize("key", _DELETED_UNREAD_FIELDS)
+def test_a_stale_sova_toml_key_for_a_deleted_field_loads_cleanly(tmp_path: Path, key: str) -> None:
+    section, _, name = key.rpartition(".")
+    table = f"[{section}]\n" if section else ""
+    (tmp_path / "sova.toml").write_text(f'base_branch = "trunk"\n{table}{name} = true\n', encoding="utf-8")
+
+    with capture_logs() as logs:
+        cfg = load_config(tmp_path)
+
+    assert cfg.base_branch == "trunk"
+    assert [entry for entry in logs if entry["log_level"] in ("error", "critical")] == []
+
+
+@pytest.mark.usefixtures("_dispose_project_engines")
+@pytest.mark.parametrize("key", _DELETED_UNREAD_FIELDS)
+def test_config_set_rejects_a_deleted_field_as_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    """`sova config set` on a deleted key fails with the normal unknown-key error and writes no dead row."""
+    from typer.testing import CliRunner
+
+    from sova.cli.app import app
+    from sova.config.db_loader import read_stored_settings
+
+    # The CLI's own asyncio.run() would get a fresh, empty in-memory database, not the project's file.
+    monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
+    result = CliRunner().invoke(app, ["config", "set", key, "true", "--project", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "Unknown setting" in result.output
+    assert key not in (read_stored_settings(tmp_path) or {})
 
 
 class TestAtlassianMCPConfig:
