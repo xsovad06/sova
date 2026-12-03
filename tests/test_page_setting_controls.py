@@ -108,7 +108,7 @@ class TestCostsPage:
         assert 'data-min="5"' in tag
         assert 'data-step="5"' in tag
         assert 'data-prefix="$"' in tag
-        assert "mountSettingControls(document)" in html
+        assert "mountSettingControls(document)" in page_source("costs")
 
 
 class TestCodeRabbitSwitch:
