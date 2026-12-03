@@ -2,7 +2,7 @@
 // command, call an API action, add it to the queue).
 
 import { registerActions } from '../../components/actions.js';
-import { githubRepo, prefix } from './context.js';
+import { githubRepo } from './context.js';
 import { loadGraph } from './graph.js';
 import { drawerModeBadges, drawerQueueHtml } from './graph-model.js';
 
@@ -45,7 +45,7 @@ export function showDrawer(node) {
   // Agent/handoff/last-run status badges (priority: agent > handoff > last-run)
   let statusBadges = drawerModeBadges(node);
   if (node.agent_running) {
-    const agentLink = node.agent_run_id != null ? `<a href="${esc(`${prefix}/work/${encodeURIComponent(node.agent_run_id)}`)}" class="hover:underline">` : '';
+    const agentLink = node.agent_run_id != null ? `<a href="${esc(pageUrl(`/work/${encodeURIComponent(node.agent_run_id)}`))}" class="hover:underline">` : '';
     const agentLinkEnd = node.agent_run_id != null ? '</a>' : '';
     statusBadges += `<span class="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded-full bg-green-900/40 text-accent-green border border-green-700/40">
       <span class="w-1.5 h-1.5 rounded-full bg-accent-green animate-pulse"></span>
@@ -58,7 +58,7 @@ export function showDrawer(node) {
     </span>`;
   }
   if ((node.last_run_status === 'failed' || node.last_run_status === 'interrupted') && !node.agent_running && !node.handoff_pending) {
-    const runLink = node.last_run_id != null ? `<a href="${esc(`${prefix}/work/${encodeURIComponent(node.last_run_id)}`)}" class="hover:underline">` : '';
+    const runLink = node.last_run_id != null ? `<a href="${esc(pageUrl(`/work/${encodeURIComponent(node.last_run_id)}`))}" class="hover:underline">` : '';
     const runLinkEnd = node.last_run_id != null ? '</a>' : '';
     statusBadges += `<span class="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded-full bg-red-900/30 text-accent-red border border-red-700/30">
       ${runLink}Last run ${esc(node.last_run_status)}${runLinkEnd}
@@ -92,7 +92,7 @@ export function showDrawer(node) {
   const actions = document.getElementById('drawer-actions');
   const actionBtns = (node.available_actions || []).map(a => {
     if (a.type === 'link') {
-      return `<a href="${prefix}${esc(a.url)}" target="_blank"
+      return `<a href="${esc(pageUrl(a.url))}" target="_blank"
         class="sova-btn sova-btn-primary">
         ${esc(a.label)}
       </a>`;
@@ -118,7 +118,7 @@ export function showDrawer(node) {
     </button>`;
   }).join('');
 
-  const lifecycleLink = `<a href="${prefix}/lifecycle/${node.id}"
+  const lifecycleLink = `<a href="${esc(pageUrl(`/lifecycle/${node.id}`))}"
     class="sova-btn sova-btn-secondary">
     View Lifecycle
   </a>`;

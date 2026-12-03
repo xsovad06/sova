@@ -33,7 +33,6 @@ function _label(g) {
 }
 
 function _row(g) {
-  var prefix = window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '';
   var number = g.issue_number || g.pr_number;
   var inner = '<span class="text-sm font-semibold text-accent tabular-nums shrink-0">' + escapeHtml(_label(g)) + '</span>' +
     '<span class="text-sm text-gray-200 truncate flex-1 min-w-0">' + escapeHtml(g.title || '') + '</span>' +
@@ -41,7 +40,7 @@ function _row(g) {
   var cls = 'sova-card sova-phone-row flex items-center gap-2 min-w-0';
   return '<li class="min-w-0">' + (number
     ? '<a class="' + cls + ' hover:bg-surface-hover transition-colors" href="' +
-      escapeHtml(prefix + '/work?number=' + encodeURIComponent(number)) + '">' + inner + '</a>'
+      escapeHtml(pageUrl('/work?number=' + encodeURIComponent(number))) + '">' + inner + '</a>'
     : '<div class="' + cls + '">' + inner + '</div>') + '</li>';
 }
 

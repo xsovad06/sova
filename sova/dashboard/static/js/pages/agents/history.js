@@ -458,7 +458,6 @@ function _dayLabel(t) {
 var _COLUMNS = 7;
 
 function _runRows(tasks, withDays) {
-  var prefix = window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '';
   var muted = '<span class="text-gray-500">--</span>';
   var td = 'px-3 py-2 whitespace-nowrap';
   var day = null;
@@ -475,7 +474,8 @@ function _runRows(tasks, withDays) {
   }
   return tasks.map(function(t) {
     var colors = runActionColors(t.action_color);
-    var nav = actionAttrs('navigate', [prefix + '/work/' + t.id]);
+    var runUrl = pageUrl('/work/' + t.id);
+    var nav = actionAttrs('navigate', [runUrl]);
     var out = '';
     var key = _dayKey(t);
     if (withDays && key !== day) {
@@ -493,7 +493,7 @@ function _runRows(tasks, withDays) {
         'border-t border-gray-700/30 hover:bg-surface-hover cursor-pointer transition-colors"' + nav + '>' +
       '<td class="' + td + ' text-gray-300">' + _whenCell(t) + '</td>' +
       '<td class="' + td + '">' + (t.issue_number ? issueLink(t.issue_number) : muted) + '</td>' +
-      '<td class="' + td + '"><a href="' + escapeHtml(prefix + '/work/' + t.id) + '" data-action="stop" ' +
+      '<td class="' + td + '"><a href="' + escapeHtml(runUrl) + '" data-action="stop" ' +
         'class="inline-flex px-2 py-0.5 rounded text-xs font-medium hover:underline ' + _pillBorder(t.status === 'failed') +
         ' ' + colors.bg + ' ' + colors.text + '">' + escapeHtml(t.action_label || t.role || '') + '</a></td>' +
       '<td class="' + td + '"' + (t.pr_number ? ' data-label="PR"' : '') + '>' + (t.pr_number ? prLink(t.pr_number, { bare: true }) : muted) + '</td>' +

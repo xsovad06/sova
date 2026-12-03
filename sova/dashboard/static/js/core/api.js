@@ -7,9 +7,10 @@ function apiUrl(path) {
 }
 
 /* A dashboard page's URL: path under the project's "/p/<slug>" prefix in hub mode (the server's own `prefix`), as is
-   in single-project mode. The slug is URL-encoded, so the result is safe in an href once HTML-escaped. */
-function pageUrl(path) {
-  var slug = window.SOVA_PROJECT_SLUG;
+   in single-project mode. `slug` names another project (the setup page links to the one it just installed) and
+   defaults to the page's own when the argument is left out (an explicit empty or undefined slug adds no prefix). The slug is URL-encoded, so the result is safe in an href once HTML-escaped. */
+function pageUrl(path, slug) {
+  if (arguments.length < 2) slug = window.SOVA_PROJECT_SLUG;
   return (slug ? '/p/' + encodeURIComponent(slug) : '') + path;
 }
 

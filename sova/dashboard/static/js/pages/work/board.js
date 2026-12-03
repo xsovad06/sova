@@ -241,8 +241,6 @@ var _TOUCH_QUERY = '(hover: none)';
 function _isPhone() { return _media(_PHONE_QUERY); }
 function _isTouch() { return _media(_TOUCH_QUERY); }
 
-var _PREFIX = window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '';
-
 export function iconHtml(name) {
   var tpl = document.getElementById('work-icons');
   var el = tpl && tpl.content.querySelector('[data-icon="' + name + '"]');
@@ -555,7 +553,7 @@ export function cardParts(entry, stage) {
       else if (entry.pr_number) buttons = _btn('success', 'Integrate', 'work-integrate', [n, entry.pr_number], Object.assign({ icon: 'check' }, off));
     } else if (entry.kind === 'spec') {
       if (entry.run_id) buttons = _btn('success', 'Approve and start', 'work-approve', [entry.run_id, n], Object.assign({ icon: 'check' }, off));
-      if (n != null) buttons += '<a class="sova-btn text-gray-400 hover:text-gray-200 hover:bg-surface-hover" href="' + _PREFIX + '/spec/' + n + '" data-action="stop">Read spec</a>';
+      if (n != null) buttons += '<a class="sova-btn text-gray-400 hover:text-gray-200 hover:bg-surface-hover" href="' + escapeHtml(pageUrl('/spec/' + n)) + '" data-action="stop">Read spec</a>';
     } else if (entry.kind === 'failed_run') {
       // When the issue's stage calls for another agent than the one that failed (a developer refused on a triaged
       // issue), that agent is the way on, and retrying the failed one would only be refused again.
@@ -710,7 +708,7 @@ function _columnFooter(col) {
   }).map(_otherRunCard).join('');
   if (col.stage === 'next') {
     if (_board.more_ready > 0) {
-      html += '<a class="text-xs text-accent hover:underline px-1" href="' + _PREFIX + '/supervisor">' +
+      html += '<a class="text-xs text-accent hover:underline px-1" href="' + escapeHtml(pageUrl('/supervisor')) + '">' +
         _board.more_ready + ' more ready: dependency graph</a>';
     }
     var hidden = (_board.hidden || []).filter(_ownedByMe);

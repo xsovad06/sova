@@ -47,11 +47,10 @@ function _zone() {
 
 // The Work page, its run history narrowed by `params` (`number`, or a `from`/`to` date range) when given.
 function _workUrl(params) {
-  var slug = window.SOVA_PROJECT_SLUG || '';
   var query = Object.keys(params || {}).filter(function(k) { return params[k]; }).map(function(k) {
     return k + '=' + encodeURIComponent(params[k]);
   }).join('&');
-  return (slug ? '/p/' + slug : '') + '/work' + (query ? '?' + query : '');
+  return pageUrl('/work' + (query ? '?' + query : ''));
 }
 
 // The action-state key of an attention line's button (runTrackedAction shows its running state and result). It is the

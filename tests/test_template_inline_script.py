@@ -12,10 +12,7 @@ There is no allow-list: the last remaining pages moved in #1278.
 
 from __future__ import annotations
 
-import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -353,60 +350,43 @@ def test_home_grid_holds_the_slot_sliders() -> None:
     assert "getElementById('fleet-grid')" in (_PAGES_JS / "home" / "status.js").read_text(encoding="utf-8")
 
 
-def _server_prefix(slug: str) -> str:
-    """The `prefix` app.py's _project_page() puts in a hub-mode page's context, read from the function itself."""
-    from unittest.mock import patch
+# A hand-built hub prefix: the '/p/' literal joined to anything, or a ternary on the slug.
+_INLINE_PAGE_PREFIX = re.compile(r"""['"`]/p/['"`]\s*\+|/p/\$\{|SOVA_PROJECT_SLUG\s*\?""")
 
-    from sova.dashboard import app as dashboard_app
-
-    class _Templates:
-        def TemplateResponse(self, request: object, template: str, ctx: dict[str, object]) -> dict[str, object]:  # noqa: N802 (Jinja2Templates' method name)
-            return ctx
-
-    with patch("sova.config.registry.get_project_path", return_value=Path("/tmp") / slug):
-        ctx = dashboard_app._project_page(object(), _Templates(), slug, "roles.html", "roles")
-    return str(ctx["prefix"])
-
-
-def _page_url(slug: str, path: str) -> str:
-    """pageUrl(path) from core/api.js, run under node with window.SOVA_PROJECT_SLUG set to slug."""
-    api = (_DASHBOARD / "static" / "js" / "core" / "api.js").read_text(encoding="utf-8")
-    start = api.index("function pageUrl(")
-    fn = api[start : api.index("\n}\n", start) + 3]
-    script = (
-        f"globalThis.window = {{ SOVA_PROJECT_SLUG: {json.dumps(slug)} }};\n"
-        + fn
-        + f"process.stdout.write(pageUrl({json.dumps(path)}));"
-    )
-    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
-    assert proc.returncode == 0, proc.stderr
-    return proc.stdout
+# The lines that build "/p/<slug>" for a reason other than a page link, each pinned to its file and exact text so a
+# new hand-built prefix elsewhere in the same file is still caught. pageUrl() itself is found by the last assert.
+_PAGE_PREFIX_EXEMPT = {
+    # base.html derives SOVA_API_PREFIX, the API's own prefix, from the slug pageUrl() reads.
+    (
+        "templates/base.html",
+        'window.SOVA_API_PREFIX = window.SOVA_PROJECT_SLUG ? "/p/" + window.SOVA_PROJECT_SLUG + "/api" : "/api";',
+    ),
+}
 
 
-@pytest.mark.parametrize("slug", ["sova", "proj-1", "a0-b"])
-def test_page_url_matches_the_server_prefix(slug: str) -> None:
-    """pageUrl() (core/api.js) gives roles.js and specs.js the `prefix` app.py renders into a hub-mode page, so the
-    links match what the templates built from `{{ prefix }}` before #1278."""
-    if shutil.which("node") is None:
-        pytest.skip("node is required to run core/api.js")
-    from sova.dashboard.middleware import SAFE_SLUG_RE
-
-    # Only a slug the middleware lets through ever reaches a page, and for those the encoding is a no-op.
-    assert SAFE_SLUG_RE.match(slug)
-    assert _page_url(slug, "/roles/a%20b") == _server_prefix(slug) + "/roles/a%20b"
-    for page, module in (("roles", "roles.js"), ("specs", "specs.js")):
-        source = (_PAGES_JS / page / module).read_text(encoding="utf-8")
-        assert "pageUrl(" in source
-        assert "SOVA_PROJECT_SLUG" not in source
-
-
-def test_page_url_has_no_prefix_in_single_project_mode_and_encodes_the_slug() -> None:
-    """No slug (single-project mode) means no prefix; a slug the middleware would reject is still encoded, never
-    spliced raw into a URL."""
-    if shutil.which("node") is None:
-        pytest.skip("node is required to run core/api.js")
-    assert _page_url("", "/roles/x") == "/roles/x"
-    assert _page_url('x"y', "/roles/x") == "/p/x%22y/roles/x"
+def test_page_links_build_the_hub_prefix_only_in_page_url() -> None:
+    """Every page link goes through pageUrl() (core/api.js); a module that rebuilds the "/p/<slug>" prefix itself
+    drifts from it (the copies #1620 removed did not encode the slug). Storage keys read the slug without '/p/'."""
+    sources = [*(_DASHBOARD / "static" / "js").rglob("*.js"), *(_DASHBOARD / "templates").rglob("*.html")]
+    hits = [
+        (path.relative_to(_DASHBOARD).as_posix(), lineno, line.strip())
+        for path in sources
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if _INLINE_PAGE_PREFIX.search(line)
+    ]
+    pinned = {(name, line) for name, _, line in hits if (name, line) in _PAGE_PREFIX_EXEMPT}
+    offenders = [
+        f"{name}:{lineno}"
+        for name, lineno, line in hits
+        if name != "static/js/core/api.js" and (name, line) not in _PAGE_PREFIX_EXEMPT
+    ]
+    assert offenders == [], "build the link with pageUrl(path) instead: " + ", ".join(offenders)
+    # Each exemption still matches its line, and the scan still sees the one definition, so neither an edited line nor
+    # a change to the pattern can silently stop the check from matching anything.
+    assert pinned == _PAGE_PREFIX_EXEMPT
+    assert [line for name, _, line in hits if name == "static/js/core/api.js"] == [
+        "return (slug ? '/p/' + encodeURIComponent(slug) : '') + path;"
+    ]
 
 
 _ENTRY_SRC = re.compile(r'<script type="module" src="/static/js/pages/([\w-]+)/index\.js"></script>')

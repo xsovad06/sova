@@ -567,6 +567,7 @@ function real(name, prefix = 'function ') {
 }
 real('escapeHtml');
 real('getErrorDetail', 'async function ');
+real('pageUrl');
 globalThis.apiUrl = (p) => '/api' + p;
 globalThis.jsonCsrfHeaders = () => ({ 'Content-Type': 'application/json' });
 globalThis.safeStorageGet = () => '';
@@ -664,6 +665,11 @@ if (scenario === 'start-no-slot') {
   out.failedWithFix = board.cardParts({ number: 1066 }, 'review').buttons;
   out.otherCard = board.cardParts({ number: 7, rank: 2, start: null }, 'next').buttons;
   globalThis.actionStateFor = () => '';
+  // A page link takes the hub prefix from pageUrl() (core/api.js) at render time, so a slug set after load counts.
+  out.specLinkSingle = board.cardParts({ number: 1620, kind: 'spec' }, 'needs').buttons;
+  window.SOVA_PROJECT_SLUG = 'proj-1';
+  out.specLinkHub = board.cardParts({ number: 1620, kind: 'spec' }, 'needs').buttons;
+  window.SOVA_PROJECT_SLUG = '';
 } else if (scenario === 'pr-card') {
   const els = {
     'work-board': { innerHTML: '', scrollLeft: 0, contains: () => false, querySelectorAll: () => [] },
@@ -1873,6 +1879,13 @@ class TestStartRunsTheAgentTheStageNeeds:
 
         assert "View log" in buttons
         assert "Stop" not in buttons
+
+    def test_a_spec_card_links_under_the_project_prefix_in_hub_mode(self, tmp_path: Path) -> None:
+        """The Read spec link goes through pageUrl(), so a hub page links to its own project's spec (#1620)."""
+        out = _run_node(tmp_path, "card-start")
+
+        assert 'href="/spec/1620"' in out["specLinkSingle"]
+        assert 'href="/p/proj-1/spec/1620"' in out["specLinkHub"]
 
 
 class TestPrOnlyCards:

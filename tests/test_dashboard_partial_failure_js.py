@@ -47,6 +47,7 @@ globalThis.document = {
 };
 globalThis.window = {};
 globalThis.apiUrl = (p) => p;
+globalThis.pageUrl = (p) => p;
 globalThis.roleColor = () => ({ bg: '', text: '' });
 globalThis.liveElapsed = () => '1s';
 globalThis.issueOrPrLink = () => '';

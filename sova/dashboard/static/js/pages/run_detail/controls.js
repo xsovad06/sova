@@ -25,8 +25,7 @@ async function resumeRun() {
       btn.textContent = 'Resume';
       return;
     }
-    var prefix = window.SOVA_PROJECT_SLUG ? '/p/' + window.SOVA_PROJECT_SLUG : '';
-    window.location.href = prefix + '/work';
+    window.location.href = pageUrl('/work');
   } catch (e) {
     showToast('Failed to resume: ' + e.message, 'error');
     btn.disabled = false;
