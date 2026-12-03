@@ -5,6 +5,11 @@ import-linter alerts on an ignore entry that no longer matches, so a removed imp
 entry for another, so this test pins the exact set: a new entry fails until the upward import is inverted, and a
 removed one fails until it is also deleted from ``EXPECTED_BASELINE`` here. The pin only ever loses lines (issue
 #1274).
+
+The second contract forbids ``sova.dashboard`` to every package outside it but the composition roots (#1274). It is
+pinned the same way: its ignore list is exactly ``EXPECTED_COMPOSITION_ROOTS``, and its source modules are every
+top-level package and module under ``sova/`` except the dashboard, read from the file system so a new package is not
+silently left out of the rule.
 """
 
 from __future__ import annotations
@@ -72,6 +77,19 @@ EXPECTED_LAYERS = [
 ]
 
 
+# The only imports of sova.dashboard from outside it: the processes that compose the app. Never add one.
+EXPECTED_COMPOSITION_ROOTS = frozenset(
+    {
+        "sova.cli.app -> sova.dashboard.app",
+        "sova.cli.app -> sova.dashboard.run_hooks",
+        "sova.scheduler.server -> sova.dashboard.app",
+        "sova.scheduler.server -> sova.dashboard.rate_limit",
+    }
+)
+
+SOVA_DIR = Path(__file__).parent.parent / "sova"
+
+
 def _layers_contract() -> dict:
     contracts = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8"))["tool"][
         "importlinter"
@@ -82,6 +100,40 @@ def _layers_contract() -> dict:
 
 
 _CONTRACT = _layers_contract()
+
+
+def _forbidden_contract() -> dict:
+    contracts = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8"))["tool"][
+        "importlinter"
+    ]["contracts"]
+    forbidden = [c for c in contracts if c.get("type") == "forbidden"]
+    assert len(forbidden) == 1, f"expected exactly one forbidden contract, found {len(forbidden)}"
+    return forbidden[0]
+
+
+_FORBIDDEN = _forbidden_contract()
+
+
+def test_only_the_composition_roots_may_import_the_dashboard() -> None:
+    assert _FORBIDDEN["forbidden_modules"] == ["sova.dashboard"]
+    current = set(_FORBIDDEN["ignore_imports"])
+    added = sorted(current - EXPECTED_COMPOSITION_ROOTS)
+    removed = sorted(EXPECTED_COMPOSITION_ROOTS - current)
+    assert not added, f"new imports of sova.dashboard allowed (move the code they need out of it instead): {added}"
+    assert not removed, f"composition-root entries removed from pyproject.toml but still pinned here: {removed}"
+    assert len(_FORBIDDEN["ignore_imports"]) == len(current)
+
+
+def test_the_dashboard_rule_covers_every_package_outside_the_dashboard() -> None:
+    """A package missing from source_modules could import the dashboard unchecked, so the list is the file system."""
+    packages = {f"sova.{p.name}" for p in SOVA_DIR.iterdir() if (p / "__init__.py").exists() and p.name != "dashboard"}
+    modules = {f"sova.{p.stem}" for p in SOVA_DIR.glob("*.py") if p.stem != "__init__"}
+    assert sorted(_FORBIDDEN["source_modules"]) == sorted(packages | modules)
+
+
+def test_the_dashboard_rule_checks_indirect_imports_and_errors_on_stale_entries() -> None:
+    assert not _FORBIDDEN.get("allow_indirect_imports", False), "a chain through another module must fail too"
+    assert _FORBIDDEN["unmatched_ignore_imports_alerting"] == "error"
 
 
 def test_baseline_is_exactly_the_pinned_set() -> None:
