@@ -453,7 +453,7 @@ function _startRole(entry) {
 function _startBtn(entry, variant, suffix, off) {
   var role = _startRole(entry);
   if (!role) return '';
-  return _btn(variant, entry.start.label + (suffix || ''), 'work-start', [entry.number, role], Object.assign({ icon: 'play' }, off));
+  return _btn(variant, entry.start.label + (suffix || ''), 'work-start', [entry.number, role, entry.owner || ''], Object.assign({ icon: 'play' }, off));
 }
 
 // What a server action does, as `handler:command` or `handler:role`: how the drawer leaves out an action a
@@ -624,17 +624,20 @@ export function cardParts(entry, stage) {
     body = _chips([statePill(entry), _age(entry)]);
     buttons = _btn('', 'Unhide', 'work-unhide', [n], off);
   }
-  if (entry.owner && stage !== 'running' && stage !== 'hidden') {
-    // Another login owns it: shown read-only, so every write button goes (Stop and Unhide never write to it).
-    return { right: right, body: ownerLine(entry.owner) + body, buttons: '', covers: [] };
-  }
+  // Another login owns it (#1594): the card says so and keeps its buttons, since a button runs as this install's
+  // own account whoever opened the PR. Only automatic work leaves such an item alone.
+  if (entry.owner && stage !== 'running' && stage !== 'hidden') body = ownerLine(entry.owner) + body;
   return { right: right, body: body, buttons: _fixButton(entryKey(entry), entry.number) + buttons, covers: covers };
 }
 
-// The read-only note of an item another login owns (#1594); truncates rather than widening a phone card.
+// The note on an item another login owns, naming the account its buttons run as (the board's github_user). It
+// wraps inside a narrow card rather than widening it or cutting the acting account off.
 export function ownerLine(owner) {
-  return owner ? '<div class="text-xs text-gray-400 min-w-0 truncate" data-owner>Owned by ' +
-    '<span class="text-gray-200">' + escapeHtml(owner) + '</span>: read-only</div>' : '';
+  if (!owner) return '';
+  var actsAs = (_board && _board.github_user) || '';
+  return '<div class="text-xs text-gray-400 min-w-0 break-words" data-owner>Owned by ' +
+    '<span class="text-gray-200">' + escapeHtml(owner) + '</span>' +
+    (actsAs ? ', actions run as ' + escapeHtml(actsAs) : '') + '</div>';
 }
 
 function _card(entry, stage) {
@@ -646,7 +649,8 @@ function _card(entry, stage) {
   var rel = key != null ? relationClass(key) : '';
   var selectable = key != null;
   var draggable = stage === 'next' && !_isTouch()
-    ? ' draggable="true" data-drag-issue="' + n + '" data-start-role="' + escapeHtml(_startRole(entry)) + '"'
+    ? ' draggable="true" data-drag-issue="' + n + '" data-start-role="' + escapeHtml(_startRole(entry)) + '"' +
+      ' data-start-owner="' + escapeHtml(entry.owner || '') + '"'
     : '';
   var status = actionStatusHtml(entryKey(entry));
   return '<div class="sova-work-card ' + rel + '" data-work-card' + draggable +
@@ -1189,6 +1193,51 @@ function _onSocketOpen() {
   _catchUp();
 }
 
+// A card's centred tooltip near the board's right edge would reach past it, and a bubble on screen counts toward the
+// board's scrollable width, so hovering it would show a sideways scrollbar (which, where scrollbars take room, moves
+// the card out from under the pointer and the bubble flickers). On hover or focus, a host whose bubble would pass the
+// board's visible right edge opens it leftward from its own right edge instead (data-tooltip-flip, style.css): a
+// bubble past a scroll container's left edge never adds to what it scrolls. The bubble's width is the text's at its
+// 12px font plus its padding. A start-aligned bubble (data-tooltip-align="start") opens rightward from its host's
+// left edge and wraps at 320px, so it flips (style.css's own start-aligned flip rule) when that much would pass the
+// edge. The column help and the contributors' avatars anchor their bubbles in CSS already, and a bubble with a set
+// side (data-tooltip-pos) keeps it. A bubble opens upward, and a bubble past a scroll container's top never adds to
+// what it scrolls either.
+var _TIP_FONT = '12px ';
+var _TIP_PADDING = 20;
+var _TIP_WRAP = 320;  // a start-aligned bubble's max-width (style.css)
+var _tipCanvas = null;
+
+function _tipWidth(host, text) {
+  try {
+    _tipCanvas = _tipCanvas || document.createElement('canvas');
+    var ctx = _tipCanvas.getContext('2d');
+    var style = window.getComputedStyle(host);
+    ctx.font = style.fontWeight + ' ' + _TIP_FONT + style.fontFamily;
+    return ctx.measureText(text).width + _TIP_PADDING;
+  } catch (_e) {
+    return null;
+  }
+}
+
+export function fitTooltip(e) {
+  var host = e.target && e.target.closest ? e.target.closest('[data-tooltip]') : null;
+  var board = document.getElementById('work-board');
+  if (!host || !board || !board.contains(host)) return;
+  // The pointer moving between children of a host it is already over measures nothing new.
+  if (e.relatedTarget && host.contains(e.relatedTarget)) return;
+  if (host.hasAttribute('data-tooltip-pos')) return;
+  var align = host.getAttribute('data-tooltip-align');
+  if ((align && align !== 'start') || host.closest('.sova-work-col-head, .sova-work-people')) return;
+  var width = _tipWidth(host, host.getAttribute('data-tooltip') || '');
+  if (width == null) return;
+  var rect = host.getBoundingClientRect();
+  var visibleRight = board.getBoundingClientRect().left + board.clientLeft + board.clientWidth;
+  var right = align ? rect.left + Math.min(width, _TIP_WRAP) : rect.left + rect.width / 2 + width / 2;
+  if (right > visibleRight) host.setAttribute('data-tooltip-flip', '');
+  else host.removeAttribute('data-tooltip-flip');
+}
+
 export function init() {
   setOwnerFilter(_ownerFilter);
   var ownerFilter = document.getElementById('work-owner-filter');
@@ -1204,6 +1253,8 @@ export function init() {
       host.addEventListener(type, _releaseScrollHold, { passive: true });
     });
     host.addEventListener('scroll', _onBoardScroll, { passive: true });
+    host.addEventListener('mouseover', fitTooltip);
+    host.addEventListener('focusin', fitTooltip);
     host.addEventListener('change', function(e) {
       if (e.target && e.target.id === 'work-milestone') setMilestone(e.target.value);
     });

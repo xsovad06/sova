@@ -795,6 +795,29 @@ class TestModelMap:
             answer = develop_model_for(cfg, tier, runtime_honours_model=honours)
             assert (answer["runs_as"], answer["source"], answer["why"]) == (row["runs_as"], row["source"], row["why"])
 
+    def test_a_pin_wins_over_a_size_map_so_the_card_never_says_picked_by_size(self) -> None:
+        """Both a pin and a size map configured: the run uses the pin, so no tier narrows to a size row."""
+        from sova.dashboard.services.model_map_service import develop_model_for
+        from sova.llm.complexity import ComplexityTier
+
+        cfg = ProjectConfig(
+            agent={"model": "claude-sonnet-5-5"},
+            roles={"developer_runtime_model": "claude-fable-5-2"},
+            llm={"routing": {"complex": "claude-opus-5-5"}},
+        )
+        for tier in ComplexityTier:
+            answer = develop_model_for(cfg, tier, runtime_honours_model=True)
+            assert answer["source"] != "size", f"{tier.value}: {answer}"
+
+    def test_the_develop_step_exists_and_its_absence_names_itself(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Looked up on use: a renamed step fails the one call with its name, never the module's import."""
+        from sova.dashboard.services import model_map_service
+
+        assert model_map_service._develop_step().step == "develop"
+        monkeypatch.setattr(model_map_service, "_ROLE_BLOCKS", ())
+        with pytest.raises(RuntimeError, match='no "develop" step'):
+            model_map_service._develop_step()
+
     @pytest.mark.parametrize(
         ("sections", "honours", "runs_as", "source"),
         [

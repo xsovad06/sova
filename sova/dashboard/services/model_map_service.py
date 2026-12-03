@@ -152,14 +152,20 @@ _ROLE_BLOCKS: tuple[tuple[str, str, str, str, tuple[_Step, ...]], ...] = (
     ),
 )
 
-# The step whose model a developer run is known by: the one that writes the change.
-_DEVELOP_STEP: _Step = next(
-    step
-    for role_id, _label, _what, _key, steps in _ROLE_BLOCKS
-    if role_id == _DEV
-    for step in steps
-    if step.step == "develop"
-)
+
+def _develop_step() -> _Step:
+    """The step whose model a developer run is known by: the one that writes the change.
+
+    Looked up on use, not at import, so a renamed or removed step fails the one call (a card's facts fail open)
+    with a message naming it, never the dashboard's import; ``tests/test_role_model_config.py`` pins that it exists.
+    """
+    for role_id, _label, _what, _key, steps in _ROLE_BLOCKS:
+        if role_id == _DEV:
+            for step in steps:
+                if step.step == "develop":
+                    return step
+    raise RuntimeError('model_map_service: the developer block in _ROLE_BLOCKS has no "develop" step')
+
 
 _WRITING_STEPS: tuple[_Step, ...] = (
     _Step("commit_message", "Commit messages", "dev_text", "developer", pipelines=(_DEV,)),
@@ -442,8 +448,10 @@ def develop_model_for(
     """
     res = _Resolver(cfg)
     runtime_pin, runtime_fixed = _runtime_overrides(cfg, runtime_honours_model)
-    effective = _effective(res, _DEVELOP_STEP, runtime_pin=runtime_pin, runtime_fixed=runtime_fixed)
-    for size in effective.get("by_size") or ():
+    effective = _effective(res, _develop_step(), runtime_pin=runtime_pin, runtime_fixed=runtime_fixed)
+    # Only a size-routed answer depends on the tier: a pin, route, role or runtime model wins whatever by_size says.
+    sizes = effective.get("by_size") if effective.get("source") == "size" else None
+    for size in sizes or ():
         if size["tier"] == tier.value:
             return _outcome(size["model"], size["runs_as"], "size", f"Picked by issue size ({tier.value})")
     return _outcome(effective["model"], effective["runs_as"], effective["source"], effective["why"])
