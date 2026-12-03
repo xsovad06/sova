@@ -33,12 +33,12 @@ from tests.core_js import core_js
 
 _DASHBOARD = Path(__file__).resolve().parents[1] / "sova" / "dashboard"
 _MARKDOWN_JS = _DASHBOARD / "static" / "js" / "core" / "markdown.js"
-_SPEC = _DASHBOARD / "templates" / "spec.html"
+_SPEC_RENDER_JS = _DASHBOARD / "static" / "js" / "pages" / "spec" / "render.js"
 
 _PAYLOAD = "<img src=x onerror=alert(1)>"
 _QUESTION = "Should `retry` cover this? " + _PAYLOAD
 
-# Runs core/markdown.js and spec.html's renderQuestions() in a vm sandbox.
+# Runs core/markdown.js and the spec page's renderQuestions() in a vm sandbox.
 # The stand-in marked passes inline HTML through as the real one does; the stand-in
 # DOMPurify records what it was given and strips <img> tags.
 _HARNESS = r"""
@@ -89,8 +89,8 @@ def _escape_html_source() -> str:
 
 
 def _render_questions_source() -> str:
-    """renderQuestions() from spec.html; the rest of that script holds Jinja markup."""
-    source = _SPEC.read_text(encoding="utf-8")
+    """renderQuestions() from the spec page's render.js; the rest of that module needs the page's DOM."""
+    source = _SPEC_RENDER_JS.read_text(encoding="utf-8")
     start = source.index("function renderQuestions(questions) {")
     return source[start : source.index("\n}\n", start) + 2]
 
@@ -203,17 +203,15 @@ class TestMarkedCallSites:
 
 class TestSpecIssueNumberLiteral:
     @pytest.mark.parametrize("issue_number", ["42", "PROJ-123", "7\\';x", '7"<b>x'])
-    async def test_issue_number_is_a_string_literal_holding_the_path_value(
-        self, dashboard_app, issue_number: str
-    ) -> None:
+    async def test_issue_number_in_page_data_holds_the_path_value(self, dashboard_app, issue_number: str) -> None:
         async with AsyncClient(transport=ASGITransport(app=dashboard_app), base_url="http://test") as client:
             resp = await client.get("/spec/" + quote(issue_number, safe=""))
 
         assert resp.status_code == 200
-        line = next(line for line in resp.text.splitlines() if "var _issueNumber = " in line)
-        literal = line.split("var _issueNumber = ", 1)[1].strip().removesuffix(";")
-        assert json.loads(literal) == issue_number
-        assert "<" not in literal
+        assert _page_value(resp.text, "issueNumber") == issue_number
+        block = re.search(r'<script type="application/json" id="page-data">(.*?)</script>', resp.text, re.DOTALL)
+        assert block is not None
+        assert "<" not in block.group(1)
 
 
 class TestNumericPagePathLiterals:

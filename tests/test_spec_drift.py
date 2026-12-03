@@ -23,6 +23,7 @@ from sova.core.spec_utils import (
 )
 from sova.core.steps.develop import _read_approved_spec, _spec_drift_caveat
 from sova.core.steps.spec import _stamp_issue_revision
+from tests.conftest import page_source
 
 _UNKNOWN_SHA = "a" * 40
 
@@ -808,12 +809,11 @@ class TestSpecRouterDrift:
 
 
 class TestSpecPageDriftWiring:
-    """spec.html: the warning and the Re-research button are keyed on a drifted status."""
+    """The spec page: the warning and the Re-research button are keyed on a drifted status."""
 
     @pytest.fixture
     def html(self) -> str:
-        path = Path(__file__).resolve().parent.parent / "sova" / "dashboard" / "templates" / "spec.html"
-        return path.read_text(encoding="utf-8")
+        return page_source("spec")
 
     def test_drift_section_hidden_by_default_and_rendered_from_the_api_payload(self, html: str) -> None:
         assert 'id="drift-section"' in html
@@ -833,7 +833,11 @@ class TestSpecPageDriftWiring:
         env = Environment(loader=FileSystemLoader(templates), autoescape=select_autoescape(["html"]))
         rendered = env.from_string('{% from "_components.html" import btn %}' + section).render()
         assert re.search(
-            r'<button type="button" class="sova-btn [^"]*"[^>]* onclick="reviseSpec\(\)">Re-research</button>', rendered
+            r'<button type="button" class="sova-btn [^"]*"[^>]* data-action="spec-revise">Re-research</button>',
+            rendered,
         )
+        # Registered with the shared dispatcher, in any quoting or arrow form.
+        registered = "".join(re.findall(r"registerActions\(\{(.*?)\}\);", html, re.DOTALL))
+        assert re.search(r"""['"]?spec-revise['"]?\s*:\s*(?:\(\)\s*=>\s*reviseSpec\(\)|reviseSpec\b)""", registered)
         revise = html.split("async function reviseSpec()", 1)[1].split("async function skipSpec", 1)[0]
         assert "/revise" in revise and "feedback" not in revise
