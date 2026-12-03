@@ -19,14 +19,14 @@ from sova.core.spec_utils import (
     OpenQuestion,
     SpecDrift,
     SpecDriftResult,
-    _extract_open_questions,
-    _parse_spec,
-    _specs_dir,
     check_spec_code_drift,
+    extract_open_questions,
     find_spec_file,
     parse_open_questions_section,
+    parse_spec,
     read_spec,
     render_open_questions,
+    specs_dir,
 )
 from sova.core.steps._spec_helpers import SECTION_IMPLEMENTATION_NOTES
 from sova.db.session import get_session
@@ -38,9 +38,9 @@ log = get_logger(component="dashboard.service.spec")
 
 # Re-export core functions for backward compatibility.
 __all__ = [
-    "_extract_open_questions",
-    "_parse_spec",
-    "_specs_dir",
+    "extract_open_questions",
+    "parse_spec",
+    "specs_dir",
     "find_spec_file",
     "read_spec",
     "approve_spec",
@@ -87,7 +87,7 @@ def approve_spec(
         return {"error": f"Failed to write spec file: {exc}"}
 
     log.info("spec.approved", issue=issue_number, path=str(path))
-    return _parse_spec(text, path, issue_number)
+    return parse_spec(text, path, issue_number)
 
 
 def reject_spec(issue_number: str, project_dir: Path | None = None) -> dict:
@@ -217,7 +217,7 @@ async def spec_drift(
 
 def _iter_all_specs(project_dir: Path | None = None) -> list[dict]:
     """Parse all spec files in the specs directory into structured dicts."""
-    specs = _specs_dir(project_dir)
+    specs = specs_dir(project_dir)
     if specs is None or not specs.exists():
         return []
 
@@ -230,7 +230,7 @@ def _iter_all_specs(project_dir: Path | None = None) -> list[dict]:
             continue
         try:
             text = f.read_text(encoding="utf-8")
-            parsed = _parse_spec(text, f, issue_match.group(1))
+            parsed = parse_spec(text, f, issue_match.group(1))
         except (OSError, ValueError):
             log.warning("spec.parse_failed", file=str(f), exc_info=True)
             continue
