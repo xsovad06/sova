@@ -542,7 +542,7 @@ class TestGetSpendByOutcome:
         assert data["completing"]["tokens_out"] == 5
 
     async def test_non_completing_statuses_matches_terminal_minus_done(self) -> None:
-        """reliability.html derives its "Non-Completing" card label from this list
+        """The reliability page derives its "Non-Completing" card label from this list
         instead of hardcoding the status set, so it cannot drift silently (the same
         class of bug TestStatusPartition guards against for the outcome
         buckets).
