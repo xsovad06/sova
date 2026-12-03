@@ -13,6 +13,7 @@ from sova.config.context import get_project_dir, resolve_project_dir
 from sova.config.db_loader import task_queue_lock
 from sova.config.loader import load_config
 from sova.dashboard.services import daemon_registry, supervisor_service
+from sova.supervisor import decisions as supervisor_decisions
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -107,7 +108,7 @@ async def get_decisions(
 ) -> dict:
     """Return recent supervisor decisions."""
     project_dir, project_slug = _project_dir_and_slug()
-    decisions = await supervisor_service.get_recent_decisions(
+    decisions = await supervisor_decisions.get_recent_decisions(
         project_dir,
         project_slug=project_slug,
         limit=limit,
@@ -175,7 +176,7 @@ async def get_ci_budget() -> dict:
 async def get_counts() -> dict:
     """Return per-component decision counts."""
     project_dir, project_slug = _project_dir_and_slug()
-    counts = await supervisor_service.get_decision_counts(project_dir, project_slug=project_slug)
+    counts = await supervisor_decisions.get_decision_counts(project_dir, project_slug=project_slug)
     return {"counts": counts}
 
 
@@ -185,12 +186,12 @@ async def get_planner_health_endpoint() -> dict:
     project_dir = get_project_dir()
     try:
         cfg = _load_cfg(project_dir)
-        project_slug = supervisor_service.resolve_project_slug(cfg.github_repo, project_dir)
+        project_slug = supervisor_decisions.resolve_project_slug(cfg.github_repo, project_dir)
     except (FileNotFoundError, PermissionError, ValueError):
         log.exception("Config load failed for project dir %s", project_dir)
-        return supervisor_service.get_planner_health(None)
+        return supervisor_decisions.get_planner_health(None)
 
-    return supervisor_service.get_planner_health(project_slug)
+    return supervisor_decisions.get_planner_health(project_slug)
 
 
 @router.get("/plan")
@@ -204,14 +205,14 @@ async def get_plan() -> dict:
     project_dir = get_project_dir()
     try:
         cfg = _load_cfg(project_dir)
-        project_slug = supervisor_service.resolve_project_slug(cfg.github_repo, project_dir)
+        project_slug = supervisor_decisions.resolve_project_slug(cfg.github_repo, project_dir)
     except (FileNotFoundError, PermissionError, ValueError):
         log.exception("Config load failed for project dir %s", project_dir)
         return {"reasoning": None, "pending": [], "deferred": []}
 
-    plan = supervisor_service.get_pending_plan(project_slug)
+    plan = supervisor_decisions.get_pending_plan(project_slug)
     return {
-        "reasoning": supervisor_service.get_plan_reasoning(project_slug),
+        "reasoning": supervisor_decisions.get_plan_reasoning(project_slug),
         "pending": [
             {
                 "issue_number": d.issue_number,
@@ -221,7 +222,7 @@ async def get_plan() -> dict:
             }
             for d in plan
         ],
-        "deferred": supervisor_service.get_plan_deferred(project_slug),
+        "deferred": supervisor_decisions.get_plan_deferred(project_slug),
     }
 
 
@@ -240,27 +241,27 @@ async def approve_plan(body: ApproveRequest) -> dict:
     decisions are approved and the plan is cleared.
     """
     project_dir = get_project_dir()
-    project_slug = supervisor_service.resolve_project_slug(_load_cfg(project_dir).github_repo, project_dir)
+    project_slug = supervisor_decisions.resolve_project_slug(_load_cfg(project_dir).github_repo, project_dir)
 
-    plan = supervisor_service.get_pending_plan(project_slug)
+    plan = supervisor_decisions.get_pending_plan(project_slug)
     if not plan:
         return {"approved": 0, "results": []}
 
     # Kept so the plan can be put back whole if the engine cannot be built, before any decision has run.
-    reasoning = supervisor_service.get_plan_reasoning(project_slug)
-    deferred = supervisor_service.get_plan_deferred(project_slug)
+    reasoning = supervisor_decisions.get_plan_reasoning(project_slug)
+    deferred = supervisor_decisions.get_plan_deferred(project_slug)
 
     if body.issue_numbers:
-        to_execute = supervisor_service.remove_plan_items(set(body.issue_numbers), project_slug)
+        to_execute = supervisor_decisions.remove_plan_items(set(body.issue_numbers), project_slug)
     else:
         to_execute = plan
-        supervisor_service.set_pending_plan([], project_slug=project_slug)
+        supervisor_decisions.set_pending_plan([], project_slug=project_slug)
 
     try:
         results = await supervisor_service.execute_plan_decisions(to_execute, project_dir)
     except supervisor_service.PlanSetupError as exc:
         # Merged back, not replaced: the daemon or another request may have written the plan while the engine was built.
-        supervisor_service.restore_plan_items(
+        supervisor_decisions.restore_plan_items(
             to_execute, project_slug=project_slug, reasoning=reasoning, deferred=deferred
         )
         raise HTTPException(status_code=503, detail="Failed to prepare the decisions; the plan is unchanged") from exc
@@ -278,9 +279,9 @@ async def approve_plan(body: ApproveRequest) -> dict:
 async def skip_plan_item(issue_number: int) -> dict:
     """Remove a single issue from the pending plan without executing it."""
     project_dir = get_project_dir()
-    project_slug = supervisor_service.resolve_project_slug(_load_cfg(project_dir).github_repo, project_dir)
+    project_slug = supervisor_decisions.resolve_project_slug(_load_cfg(project_dir).github_repo, project_dir)
 
-    removed = supervisor_service.remove_plan_items({issue_number}, project_slug)
+    removed = supervisor_decisions.remove_plan_items({issue_number}, project_slug)
     if not removed:
         raise HTTPException(status_code=404, detail=f"Issue #{issue_number} is not in the pending plan")
     return {"skipped": issue_number}

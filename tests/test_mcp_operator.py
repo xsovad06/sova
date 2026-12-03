@@ -916,7 +916,7 @@ class TestAgainstDashboardApp:
     ) -> None:
         from sova.config.loader import load_config
         from sova.dashboard.services import supervisor_service
-        from sova.dashboard.services.supervisor_service import resolve_project_slug, set_pending_plan
+        from sova.supervisor.decisions import resolve_project_slug, set_pending_plan
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         async def no_execution(decisions: list[Any], _project_dir: Path) -> list[dict]:

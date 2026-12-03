@@ -249,7 +249,7 @@ class TestPlanFiltering:
 
 class TestSupervisorServicePlanState:
     def test_set_and_get_reasoning(self) -> None:
-        from sova.dashboard.services import supervisor_service as svc
+        from sova.supervisor import decisions as svc
 
         svc.set_pending_plan(
             [],
@@ -262,7 +262,7 @@ class TestSupervisorServicePlanState:
         assert svc.get_plan_deferred("test/repo")[0]["issue"] == 1
 
     def test_set_clears_previous(self) -> None:
-        from sova.dashboard.services import supervisor_service as svc
+        from sova.supervisor import decisions as svc
 
         svc.set_pending_plan([], project_slug="test/repo", reasoning="first")
         svc.set_pending_plan([], project_slug="test/repo")
@@ -270,7 +270,7 @@ class TestSupervisorServicePlanState:
         assert svc.get_plan_deferred("test/repo") == []
 
     def test_defaults_without_optional_kwargs(self) -> None:
-        from sova.dashboard.services import supervisor_service as svc
+        from sova.supervisor import decisions as svc
 
         svc.set_pending_plan([], project_slug="test/repo")
         assert svc.get_plan_reasoning("test/repo") is None
