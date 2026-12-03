@@ -96,7 +96,6 @@ from sova.dashboard.security import (
     build_allowed_hosts,
     build_allowed_origins,
     is_fail_closed_exempt,
-    is_loopback_host,
     is_strong_csrf_secret,
     is_wildcard_host,
     issue_csrf_cookie,
@@ -119,6 +118,7 @@ from sova.runs import handoff_store
 from sova.runs import pool as agent_pool
 from sova.runs.recovery import recover_stale_runs
 from sova.utils.logging import get_logger
+from sova.utils.origin import is_loopback_host
 from sova.utils.process import is_process_alive
 from sova.utils.version import get_code_staleness, get_version, record_startup_code_sha
 from sova.work.state import run_actions_payload

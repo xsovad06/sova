@@ -65,8 +65,15 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
 
-CSRF_COOKIE_NAME = "sova_csrf"
-CSRF_HEADER_NAME = "x-csrf-token"
+from sova.utils.origin import (
+    CSRF_COOKIE_NAME,
+    CSRF_HEADER_NAME,
+    LOOPBACK_HOSTS,
+    format_host,
+    is_loopback_host,
+    strip_brackets,
+)
+
 # The 403 detail for a missing or mismatched double-submit pair. `static/js/core/api.js`
 # matches this exact string to tell the user their page is stale (no cookie, or
 # JS from before a deploy) and must be reloaded, so changing it here breaks that.
@@ -83,7 +90,6 @@ _CSRF_TOKEN_CLOCK_SKEW_SECONDS = 300
 CSRF_SECRET_MIN_LENGTH = 32
 CSRF_SECRET_MIN_DISTINCT_CHARS = 8
 
-LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SCHEMES = ("http", "https")
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -98,37 +104,6 @@ FUNNEL_REJECTED_DETAIL = "Requests through Tailscale Funnel are refused"
 _PROXY_MARKER_HEADERS = frozenset(
     {"x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "forwarded", TAILSCALE_LOGIN_HEADER}
 )
-
-
-def strip_brackets(host: str) -> str:
-    """Unwrap an IPv6 literal written in URL form (`[::1]` -> `::1`)."""
-    return host[1:-1] if host.startswith("[") and host.endswith("]") else host
-
-
-def is_loopback_host(host: str) -> bool:
-    """Return True when `host` names the loopback interface.
-
-    Accepts every spelling a `--host` flag may carry: the literal names in
-    `LOOPBACK_HOSTS`, any address in 127.0.0.0/8, and IPv6 loopback with or
-    without URL brackets. A value that is neither `localhost` nor a parseable
-    IP address is treated as non-loopback, which is the fail-closed direction.
-    """
-    bare = strip_brackets(host)
-    if bare in LOOPBACK_HOSTS:
-        return True
-    try:
-        return ipaddress.ip_address(bare).is_loopback
-    except ValueError:
-        return False
-
-
-def format_host(host: str) -> str:
-    """Bracket an IPv6 literal for use in an Origin string (`::1` -> `[::1]`).
-
-    Already-bracketed input is normalized rather than double-bracketed.
-    """
-    bare = strip_brackets(host)
-    return f"[{bare}]" if ":" in bare else bare
 
 
 def is_wildcard_host(host: str) -> bool:

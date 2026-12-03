@@ -10,13 +10,10 @@ from fastapi import Depends, FastAPI, Request, Response
 from fastapi.testclient import TestClient
 
 from sova.dashboard.security import (
-    CSRF_COOKIE_NAME,
-    CSRF_HEADER_NAME,
     CSRF_REJECTED_DETAIL,
     CSRF_TOKEN_MAX_AGE_SECONDS,
     build_allowed_hosts,
     build_allowed_origins,
-    is_loopback_host,
     is_strong_csrf_secret,
     is_wildcard_host,
     issue_csrf_cookie,
@@ -25,6 +22,7 @@ from sova.dashboard.security import (
     validate_origin,
     verify_signed_csrf_token,
 )
+from sova.utils.origin import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, is_loopback_host
 
 
 class TestIsLoopbackHost:

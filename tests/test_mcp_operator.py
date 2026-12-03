@@ -14,9 +14,9 @@ import pytest
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from sova.dashboard.security import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
 from sova.mcp import operator
 from sova.mcp.operator import MAX_RESPONSE_BYTES, OperatorClient, ServerRefusal, register_operator_tools
+from sova.utils.origin import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
 
 Route = tuple[int, Any]
 
