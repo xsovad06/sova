@@ -162,13 +162,34 @@ class TestShellStyle:
     def test_touch_targets_and_16px_fields(self) -> None:
         block = _phone_block()
         assert "min-height: 44px" in _rule(block, ".sova-btn")
-        assert "height: 44px" in _rule(block, ".sova-stepper .sova-stepper-btn")
+        # A stepper button and a segment button look 32px tall and are tapped on 44 by 44px: the tap area reaches
+        # 6px past the button above and below, and 4px past a 36px stepper button on each side; a segment button is
+        # 44px wide itself. It is ::before, since ::after is a tooltip's bubble and its rules would hide it.
+        stepper = _rule(block, ".sova-stepper .sova-stepper-btn")
+        assert "height: 2rem" in stepper
+        assert "width: 2.25rem" in stepper
+        assert "inset: -6px -4px" in _rule(block, ".sova-stepper .sova-stepper-btn::before")
+        segment = _rule(block, ".sova-segment > button")
+        assert "min-height: 2rem" in segment
+        assert "min-width: 44px" in segment
+        assert "inset: -6px 0" in _rule(block, ".sova-segment > button::before")
+        # The two stepper reaches meet over the value, never each other: 2 x 4px < the value's 1.75rem (28px).
+        assert "min-width: 1.75rem" in _rule(block, ".sova-stepper .sova-stepper-value")
         assert "min-height: 44px" in _rule(block, ".sova-toggle")
         assert "min-height: 44px" in _rule(block, ".sova-input")
         fields = re.search(
             r"\.sova-input,\s*textarea,\s*select,\s*input:not[^{]*\{\s*font-size: 16px !important;", block
         )
         assert fields, "every text field uses 16px text so iOS does not zoom on focus"
+
+    def test_a_wrapped_segment_rows_tap_areas_never_overlap(self) -> None:
+        """The date range wraps; each row's tap area reaches 6px up and down, so the rows sit at least 12px apart."""
+        block = _phone_block()
+        reach = re.search(r"inset: -(\d+)px 0", _rule(block, ".sova-segment > button::before"))
+        assert reach
+        gap = re.search(r"row-gap: ([\d.]+)rem", _rule(block, ".sova-segment-wrap"))
+        assert gap
+        assert float(gap.group(1)) * 16 >= 2 * int(reach.group(1))
 
     def test_a_tooltip_never_sticks_after_a_tap(self) -> None:
         media = _STYLE_CSS[_STYLE_CSS.index("@media (hover: none) {") :]
@@ -332,11 +353,48 @@ class TestHomeAndWorkOnThePhone:
     """The stylesheet contract for Home and the Work page under 768 px (#1565); the layout itself was measured in
     headless Chrome at 390 px (no sideways scroll) and at 768 and 1440 px (identical to main)."""
 
-    def test_the_work_tiles_are_one_strip_that_scrolls_sideways(self) -> None:
-        strip = _rule(_phone_block(), ".sova-work-tiles")
-        assert "flex-wrap: nowrap" in strip
-        assert "overflow-x: auto" in strip
-        assert "flex: 0 0 auto" in _rule(_phone_block(), ".sova-work-tiles > .sova-work-stat")
+    def test_the_work_tiles_are_a_grid_with_nothing_to_scroll(self) -> None:
+        """A sideways strip hid most of the tiles and did not say it scrolled; two columns fit a 375px screen."""
+        block = _phone_block()
+        grid = _rule(block, ".sova-work-tiles")
+        assert "display: grid" in grid
+        assert "grid-template-columns: repeat(2, minmax(0, 1fr))" in grid
+        assert "overflow" not in grid
+        assert "order: 1" in _rule(block, ".sova-work-tiles > .sova-work-stat-narrow"), "the control tiles lead"
+        assert "order: 2" in _rule(block, ".sova-work-tiles > .sova-work-stat"), "the figures follow (default is 0)"
+        assert "#hdr-" not in block, "the lone figure rule names no tile, so hiding any figure keeps the grid whole"
+
+    def test_a_control_tile_shown_alone_takes_its_whole_row(self) -> None:
+        """The figures' parity rule counts figures only, so the control tiles must fill whole rows: two side by
+        side, or one alone across the row, never one leaving a cell for the first figure."""
+        narrow = ".sova-work-stat-narrow:not([hidden])"
+        rule = f".sova-work-tiles > {narrow}:nth-child(1 of {narrow}):nth-last-child(1 of {narrow}) {{\n"
+        assert rule + "    grid-column: 1 / -1;" in _phone_block()
+        html = (DASHBOARD_DIR / "templates" / "work.html").read_text(encoding="utf-8")
+        assert html.count('class="sova-work-stat sova-work-stat-narrow"') == 2, "two control tiles fill one row"
+
+    @pytest.mark.parametrize(
+        ("hidden", "lone"),
+        [
+            (set(), None),  # four figures: two full rows
+            ({"hdr-coderabbit-tile"}, "hdr-spend-tile"),
+            ({"hdr-merged-tile"}, "hdr-coderabbit-tile"),
+            ({"hdr-merged-tile", "hdr-coderabbit-tile"}, None),
+        ],
+    )
+    def test_a_figure_alone_on_the_last_row_takes_the_whole_row(self, hidden: set, lone: str | None) -> None:
+        """The rule's own logic on the template's tiles: the last shown figure spans when the shown count is odd."""
+        figure = ".sova-work-stat:not(.sova-work-stat-narrow, [hidden])"
+        rule = (
+            f".sova-work-tiles > {figure}:nth-last-child(1 of {figure}):nth-child(odd of {figure}) {{\n"
+            "    grid-column: 1 / -1;"
+        )
+        assert rule in _phone_block()
+        html = (DASHBOARD_DIR / "templates" / "work.html").read_text(encoding="utf-8")
+        tiles = re.findall(r'<div (?:id="([^"]+)" )?class="sova-work-stat ([^"]*)"', html)
+        shown = [tile_id for tile_id, cls in tiles if "sova-work-stat-narrow" not in cls and tile_id not in hidden]
+        spans = shown[-1] if len(shown) % 2 else None
+        assert spans == lone
 
     def test_the_board_shows_one_stage_per_screen_and_snaps_to_each(self) -> None:
         block = _phone_block()
@@ -358,7 +416,6 @@ class TestHomeAndWorkOnThePhone:
 
     def test_the_small_toggle_groups_and_search_results_are_tap_targets(self) -> None:
         block = _phone_block()
-        assert "min-height: 44px" in _rule(block, ".sova-segment > button")
         assert "min-height: 44px" in _rule(block, ".sova-work-search-row")
 
     def test_a_touch_screen_is_not_told_to_drag(self) -> None:

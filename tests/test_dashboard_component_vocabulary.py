@@ -255,6 +255,101 @@ class TestBadgeVocabulary:
         assert "font-size: 0.75rem;" in rule.group(1)
 
 
+class TestSegmentVocabulary:
+    """The segmented control: one component for every small toggle group, pressed by aria-pressed alone."""
+
+    _OPTIONS = [("mine", "Mine"), ("all", "All")]
+
+    def test_the_group_and_each_button_carry_what_a_script_reads(self) -> None:
+        html = _macro(
+            "segment", "Filter by owner", "owner-filter", self._OPTIONS, pressed="all", id="work-owner-filter"
+        )
+
+        assert html.startswith(
+            '<div class="sova-segment" role="group" aria-label="Filter by owner" id="work-owner-filter">'
+        )
+        assert '<button type="button" data-owner-filter="mine" aria-pressed="false">Mine</button>' in html
+        assert '<button type="button" data-owner-filter="all" aria-pressed="true">All</button>' in html
+
+    def test_no_button_is_pressed_when_a_script_picks_it(self) -> None:
+        html = _macro("segment", "View", "view", self._OPTIONS)
+
+        assert html.count('aria-pressed="false"') == 2
+        assert 'aria-pressed="true"' not in html
+
+    def test_an_action_an_id_prefix_and_a_tooltip_reach_each_button(self) -> None:
+        html = _macro(
+            "segment",
+            "Range",
+            "range",
+            [("7d", "Last 7 days")],
+            action="history-range",
+            id_prefix="history-range-",
+            tooltips={"7d": "The last week"},
+            cls="sova-segment-wrap",
+            attrs={"data-keep": "1"},
+        )
+
+        assert 'class="sova-segment sova-segment-wrap"' in html
+        assert 'data-keep="1"' in html
+        assert 'id="history-range-7d"' in html
+        assert 'data-action="history-range" data-args=\'["7d"]\'' in html
+        assert 'data-tooltip="The last week"' in html
+
+    def test_attrs_never_duplicate_an_attribute_the_macro_writes(self) -> None:
+        """A browser keeps the first of two equal attributes, so a second class, role, id or label would be lost."""
+        html = _macro(
+            "segment",
+            "Range",
+            "range",
+            self._OPTIONS,
+            id="range",
+            cls="sova-segment-wrap",
+            attrs={
+                "class": "ml-auto",
+                "role": "radiogroup",
+                "id": "other",
+                "aria-label": "Other",
+                "data-action": "stop",
+            },
+        )
+        group = html.split(">", 1)[0]
+
+        assert group == (
+            '<div class="sova-segment sova-segment-wrap ml-auto" role="group" aria-label="Range" id="range"'
+            ' data-action="stop"'
+        )
+
+    def test_text_and_values_are_escaped(self) -> None:
+        html = _macro("segment", '"><b>', "x", [('"><i>', "<script>")], tooltips={'"><i>': "<u>"})
+
+        for raw in ("<b>", "<i>", "<script>", "<u>"):
+            assert raw not in html
+
+    def test_the_pressed_look_comes_from_the_attribute_alone(self) -> None:
+        assert '.sova-segment > button[aria-pressed="true"] {' in _CSS
+        work = (DASHBOARD_DIR / "templates" / "work.html").read_text(encoding="utf-8")
+        assert work.count("{{ segment(") == 4, "the board's owner filter, the PR filter, the history view and range"
+        assert "aria-pressed:bg-gray-700" not in work, "no hand-written copy of the control is left"
+
+    def test_every_segmented_control_comes_from_the_macro(self) -> None:
+        """Only _components.html writes the .sova-segment group: a hand-written copy in a template or a script fails."""
+        hand_written = re.compile(r"""class=["'](?:[^"']*\s)?sova-segment(?![\w-])""")
+        sources = [*(DASHBOARD_DIR / "templates").rglob("*.html"), *(_STATIC / "js").rglob("*.js")]
+        offenders = [
+            path.name
+            for path in sources
+            if path.name != "_components.html" and hand_written.search(path.read_text(encoding="utf-8"))
+        ]
+        assert offenders == []
+        assert hand_written.search((DASHBOARD_DIR / "templates" / "_components.html").read_text(encoding="utf-8"))
+        for script, stale in (
+            ("pages/work/board.js", "classList.toggle('bg-gray-700'"),
+            ("pages/agents/pr-tracker.js", "btn.className ="),
+        ):
+            assert stale not in (_STATIC / "js" / script).read_text(encoding="utf-8"), script
+
+
 class TestStatCardVocabulary:
     def test_default_output_is_unchanged_for_existing_callers(self) -> None:
         html = _macro("stat_card", "Last Run", "stat-last-run", detail_id="stat-last-run-detail")

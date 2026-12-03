@@ -927,6 +927,34 @@ body[data-sidebar-collapsed="true"] .sidebar-divider {
   cursor: not-allowed;
 }
 
+/* Segmented control (the segment() macro in _components.html): a few options of which one is pressed. The pressed
+   look comes from aria-pressed="true" alone, so a script only flips the attribute and never swaps classes. Every
+   small toggle group in the app is this one component: the Work board's Mine and All, the pull requests' filter,
+   the run history's view and date range. */
+.sova-segment {
+  display: inline-flex;
+  gap: 0.125rem;
+  padding: 0.125rem;
+  border: 1px solid rgb(var(--ctp-surface1-rgb) / 0.5);
+  border-radius: 0.5rem;
+  background: var(--color-surface-card);
+}
+.sova-segment > button {
+  position: relative;
+  padding: 0.25rem 0.625rem;
+  border-radius: 0.375rem;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  white-space: nowrap;
+  color: var(--ctp-overlay2);
+  transition: background-color 150ms ease, color 150ms ease;
+}
+.sova-segment > button:hover { color: var(--ctp-text); background: var(--color-surface-hover); }
+.sova-segment > button[aria-pressed="true"] { color: var(--ctp-text); background: var(--ctp-surface1); }
+.sova-segment > button:focus-visible { outline: 2px solid var(--ctp-blue); outline-offset: 1px; }
+/* A group with many options (the date range) wraps under 768 px instead of pushing the page sideways. */
+.sova-segment-wrap { flex-wrap: wrap; }
+
 /* Setting controls (settingSwitch / settingStepper in core/setting-controls.js): dimmed while a save is in flight */
 .sova-setting-pending {
   opacity: 0.5;
@@ -2593,13 +2621,24 @@ span.out-text { border-left: 2px solid transparent; padding-left: 0.6rem; }
      which iOS zooms the page on focus. The !important beats page rules that set a smaller field font. */
   .sova-btn { min-height: 44px; }
   .sova-btn-icon { min-width: 44px; justify-content: center; }
-  .sova-stepper .sova-stepper-btn { width: 44px; height: 44px; }
+  /* A stepper and a segmented control stay small to the eye (32px tall) and are 44 by 44px to the finger: each
+     button's tap area reaches 6px past it above and below, and a stepper button's (36px wide) 4px past it on each
+     side, over the value between the two buttons, which is no tap target and wider than both reaches. A segment
+     button is at least 44px wide itself. A 44px box around a single digit looked huge. The tap area is ::before
+     because ::after is a tooltip's bubble (the board's Mine button has one), whose rules would hide it. */
+  .sova-stepper .sova-stepper-btn { position: relative; width: 2.25rem; height: 2rem; font-size: 1rem; }
+  .sova-stepper .sova-stepper-value { min-width: 1.75rem; font-size: 0.875rem; }
+  .sova-stepper .sova-stepper-btn::before { content: ""; position: absolute; inset: -6px -4px; }
+  .sova-segment > button::before { content: ""; position: absolute; inset: -6px 0; }
+  /* A wrapped group's rows sit two reaches apart, so a tap at the lower edge of a first-row option never lands on
+     the tap area of the option under it. */
+  .sova-segment-wrap { row-gap: 0.75rem; }
   .sova-toggle { min-height: 44px; min-width: 44px; }
   .sova-input { min-height: 44px; }
   /* An issue search result (Work, Home) is a tap target too, and so is each button of a small toggle group (the
      Work board's Mine and All, the pull requests' filter, the run history's view and date range). */
   .sova-work-search-row { min-height: 44px; }
-  .sova-segment > button { min-height: 44px; padding-inline: 0.75rem; }
+  .sova-segment > button { min-height: 2rem; min-width: 44px; padding-inline: 0.75rem; font-size: 0.8125rem; }
   /* The Work page's own small controls are tap targets too: the milestone filter, a column's collapsed group and
      hidden list, the chain nodes, the pull requests' toggle and group headers, and the run history's tabs and
      filters. */
@@ -2620,20 +2659,28 @@ span.out-text { border-left: 2px solid transparent; padding-left: 0.6rem; }
   #work-toolbar { flex-wrap: nowrap; }
   #work-toolbar > .sova-work-search { flex: 1 1 0; min-width: 0; }
 
-  /* Work header: the tiles are one strip that scrolls sideways, edge to edge, each at its natural width (the figure
-     tiles at a fixed one, their lines wrapping). Its tooltips are hover help, which a touch screen does not show. */
+  /* Work header: the tiles are a grid of two columns, all on screen with nothing to scroll (a sideways strip hid
+     most of them and did not say it scrolled). The two tiles with a control come first (Agents, Supervisor), then
+     the figures; a control tile or a figure left alone on its row takes the whole row, whichever figures are hidden (the odd one
+     out among the shown figures, counted in DOM order, which the figures keep since they share one order). Its
+     tooltips are hover help, which a touch screen does not show (the (hover: none) rule below hides a bubble a tap
+     would leave). Fits a 375px screen. */
   .sova-work-tiles {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    margin-inline: calc(-1 * var(--phone-gutter-left)) calc(-1 * var(--phone-gutter-right));
-    padding-inline: var(--phone-gutter-left) var(--phone-gutter-right);
-    scroll-padding-inline: var(--phone-gutter-left);
-    scroll-snap-type: x proximity;
-    scrollbar-width: none;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.5rem;
   }
-  .sova-work-tiles::-webkit-scrollbar { display: none; }
-  .sova-work-tiles > .sova-work-stat { flex: 0 0 auto; scroll-snap-align: start; }
-  .sova-work-tiles > .sova-work-stat-wide { width: 11rem; }
+  .sova-work-tiles > .sova-work-stat { order: 2; padding: 0.375rem 0.625rem; }
+  .sova-work-tiles .text-xl { font-size: 1.125rem; line-height: 1.5rem; }
+  .sova-work-tiles > .sova-work-stat-narrow { order: 1; }
+  /* The control tiles fill whole rows, so the figures' parity rule below holds: a control tile shown alone (the other
+     hidden) takes its row by itself rather than pushing every figure one cell along. */
+  .sova-work-tiles > .sova-work-stat-narrow:not([hidden]):nth-child(1 of .sova-work-stat-narrow:not([hidden])):nth-last-child(1 of .sova-work-stat-narrow:not([hidden])) {
+    grid-column: 1 / -1;
+  }
+  .sova-work-tiles > .sova-work-stat:not(.sova-work-stat-narrow, [hidden]):nth-last-child(1 of .sova-work-stat:not(.sova-work-stat-narrow, [hidden])):nth-child(odd of .sova-work-stat:not(.sova-work-stat-narrow, [hidden])) {
+    grid-column: 1 / -1;
+  }
 
   /* The stage chips: one per column with its count, the stage on screen pressed. The row scrolls sideways when the
      chips are wider than the screen (relative, so a chip's offsetLeft counts from the row, as board.js reads it against

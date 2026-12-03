@@ -1088,9 +1088,8 @@ export function setOwnerFilter(value) {
   safeStorageSet('sova-work-owner-filter', _ownerFilter);
   document.querySelectorAll('#work-owner-filter [data-owner-filter]').forEach(function(button) {
     var active = button.getAttribute('data-owner-filter') === _ownerFilter;
+    // The pressed look is .sova-segment's, from aria-pressed alone.
     button.setAttribute('aria-pressed', active ? 'true' : 'false');
-    button.classList.toggle('bg-gray-700', active);
-    button.classList.toggle('text-white', active);
   });
   renderBoard();
   if (_board || _load) loadBoard();
