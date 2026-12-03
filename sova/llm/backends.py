@@ -103,9 +103,25 @@ _CANDIDATE_TO_TIER: dict[str, str] = {
 _BEDROCK_ID_PREFIXES: tuple[str, ...] = ("anthropic.", "us.anthropic.", "eu.anthropic.", "apac.anthropic.")
 
 
+# The explicit IDs SOVA ships as model defaults (sova/config/models.py DEFAULT_OPUS_MODEL and
+# DEFAULT_SONNET_MODEL, #1381), each mapped to the bare tier it replaced. Literal copies keep this module a leaf;
+# tests/test_llm_backends.py pins them to the config constants. A project that never set a model key
+# sent the bare tier before #1381, which resolve_alias() expanded to a Vertex or Bedrock candidate; it keeps
+# doing so through this table instead of sending a firstParty ID neither backend serves.
+_SHIPPED_DEFAULT_TIERS: dict[str, str] = {
+    "claude-opus-5-5": "opus",
+    "claude-sonnet-5-5": "sonnet",
+}
+
+
 def tier_for_known_candidate(model_id: str) -> str | None:
     """Return the tier a known Vertex/Bedrock-pinned candidate ID belongs to, else None."""
     return _CANDIDATE_TO_TIER.get(model_id)
+
+
+def tier_for_shipped_default(model_id: str) -> str | None:
+    """Return the tier a shipped default model ID stands in for, else None."""
+    return _SHIPPED_DEFAULT_TIERS.get(model_id)
 
 
 def is_anthropic_model_id(model: str) -> bool:

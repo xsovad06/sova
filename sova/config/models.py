@@ -15,6 +15,13 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 # The Claude CLI's moving aliases; a setting that must name a pinned model rejects them.
 _BARE_CLAUDE_ALIASES = frozenset({"opus", "sonnet", "haiku"})
 
+# Shipped model defaults are explicit IDs, never one of the aliases above: an alias resolves to whatever the CLI
+# picks next, which a backend such as Vertex may not serve (.claude/rules/architecture.md, "Model Selection System").
+# The role fallbacks (reviewer, planner, review panel) use them too. sova/llm/backends.py:_SHIPPED_DEFAULT_TIERS
+# maps each to the tier it replaced, so a project that never set the key keeps its Vertex or Bedrock candidate.
+DEFAULT_OPUS_MODEL = "claude-opus-5-5"
+DEFAULT_SONNET_MODEL = "claude-sonnet-5-5"
+
 _VALID_TASK_STATES = frozenset(
     {
         "backlog",
@@ -174,7 +181,7 @@ class AgentConfig(BaseSettings):
     # Must match the sova/ipc/runtime.py:_RUNTIMES registry keys exactly (pinned by
     # tests/test_ipc.py::test_runtime_literal_matches_registry_and_settings_meta).
     runtime: Literal["claude-code", "aider", "codex"] = "claude-code"
-    model: str = "opus"
+    model: str = DEFAULT_OPUS_MODEL
     fallback_models: list[str] = Field(default_factory=list)
     max_budget: Decimal = Field(Decimal("10.00"), gt=0)
     max_issue_budget: Decimal = Field(Decimal("50.00"), gt=0)
@@ -451,7 +458,7 @@ class ConfidenceConfig(BaseSettings):
     auto_merge_threshold: int = Field(80, ge=0, le=100)
     review_threshold: int = Field(60, ge=0, le=100)
     critical_threshold: int = Field(50, ge=0, le=100)
-    model: str = "sonnet"
+    model: str = DEFAULT_SONNET_MODEL
     max_budget_usd: Decimal = Field(Decimal("0.05"), gt=0)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_CONFIDENCE_")
@@ -697,12 +704,12 @@ class RolesConfig(BaseSettings):
     # silently retarget every research/spec run away from the operator's
     # pinned agent.model (see .claude/rules/architecture.md and #619/#702).
     researcher_model: str = ""
-    triage_model: str = "sonnet"
-    reviewer_model: str = "sonnet"
+    triage_model: str = DEFAULT_SONNET_MODEL
+    reviewer_model: str = DEFAULT_SONNET_MODEL
     # Empty by design: a non-empty default would short-circuit complexity-based
     # routing for every developer run, since role config outranks it.
     developer_model: str = ""
-    planner_model: str = "sonnet"
+    planner_model: str = DEFAULT_SONNET_MODEL
     # Pins the model the coding-agent runtime runs for this role's tool-using
     # pipeline steps, ahead of the routed model above (issue #1039). Sourced
     # from the runtime's own catalog (layer 1), unlike the *_model fields,
@@ -1433,7 +1440,7 @@ class OversightConfig(BaseSettings):
     auto_triage: bool = False
     confidence_threshold: float = Field(0.7, ge=0.0, le=1.0)
     persona_path: str = ""
-    analysis_model: str = "sonnet"
+    analysis_model: str = DEFAULT_SONNET_MODEL
     dedup_window_days: int = Field(14, ge=1)
     analysis_timeout_seconds: int = Field(120, ge=10)
 

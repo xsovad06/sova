@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters.base import IN_REVIEW_FROM, Task, TaskState
+from sova.config.models import DEFAULT_SONNET_MODEL
 from sova.core.context import ExecutionContext
 from sova.core.schema_validation import ValidationError, validate_step_output
 from sova.core.schemas import get_review_schema
@@ -133,7 +134,7 @@ log = get_logger(component="role.reviewer")
 
 # Terminal fallback when neither role config nor complexity routing resolves a
 # model (the reviewer is a standalone role, so ``ctx.complexity`` is usually None).
-_DEFAULT_REVIEW_MODEL = "sonnet"
+_DEFAULT_REVIEW_MODEL = DEFAULT_SONNET_MODEL
 
 # Pause before the one retry of a review post that failed every method (see ReviewerRole._post_review). A module
 # constant rather than a setting: no operator needs to tune it, and tests patch it to zero.
@@ -820,12 +821,13 @@ class ReviewerRole(AgentRole):
     def _resolve_review_model(self, ctx: ExecutionContext) -> str:
         """Resolve the model for review work, honouring ``roles.reviewer_model``.
 
-        ``roles.reviewer_model`` defaults to the bare Claude family alias
-        "sonnet", which only the Claude Code CLI and the Anthropic API
-        provider's own alias table can expand. Any other ``llm.provider``
-        (openai, ollama, vertex, litellm, hybrid) routes through LiteLLM,
-        which sends the model string straight to the backend, so a bare
-        alias there is not necessarily a real model ID.
+        ``roles.reviewer_model`` defaults to a Claude model ID, and an
+        operator may still set a bare Claude family alias ("sonnet"), which
+        only the Claude Code CLI and the Anthropic API provider's own alias
+        table can expand. Any other ``llm.provider`` (openai, ollama, vertex,
+        litellm, hybrid) routes through LiteLLM, which sends the model string
+        straight to the backend, so a bare alias there is not necessarily a
+        real model ID, and openai or ollama serve no Claude ID at all.
 
         For those providers, a still-bare tier name is first run through
         ``sova.llm.client.resolve_alias()``: the one choke point that already

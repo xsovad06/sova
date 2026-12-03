@@ -21,6 +21,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from sova.config.models import DEFAULT_SONNET_MODEL
 from sova.llm.client import invoke, resolve_model, runs_as_role
 from sova.llm.errors import LLMTimeoutError
 from sova.supervisor.decisions import resolve_project_slug
@@ -39,9 +40,9 @@ if TYPE_CHECKING:
 
 log = get_logger(component="supervisor.planner")
 
-# Terminal fallback when ``roles.planner_model`` is unset. Auto-resolves to the
-# latest Sonnet (currently claude-sonnet-4-5).
-_DEFAULT_MODEL = "sonnet"
+# Terminal fallback when ``roles.planner_model`` is unset: the same pinned ID the
+# setting ships with, never a bare alias the CLI resolves on its own (#1381).
+_DEFAULT_MODEL = DEFAULT_SONNET_MODEL
 _MAX_TOKENS = 1024
 
 _VALID_ACTIONS = frozenset(

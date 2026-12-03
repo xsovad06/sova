@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from sova.config.models import DEFAULT_SONNET_MODEL
 from sova.llm.client import resolve_bare_tier_for_provider, select_model
 from sova.llm.complexity import ComplexityTier
 from sova.llm.routing import (
@@ -34,8 +35,8 @@ log = get_logger(component="dashboard.model_map")
 
 # Built-in defaults the call sites fall back to (sova/roles/reviewer.py _DEFAULT_REVIEW_MODEL,
 # sova/supervisor/planner.py _DEFAULT_MODEL, sova/llm/routing.py resolve_extraction_model()).
-_REVIEW_DEFAULT = "sonnet"
-_PLANNER_DEFAULT = "sonnet"
+_REVIEW_DEFAULT = DEFAULT_SONNET_MODEL
+_PLANNER_DEFAULT = DEFAULT_SONNET_MODEL
 _EXTRACTION_DEFAULT = "haiku"
 
 # Pipelines a developer-role step runs in. Only the developer pipeline has AssessStep, which is the only place

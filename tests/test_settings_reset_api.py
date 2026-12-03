@@ -305,6 +305,8 @@ class TestModelsView:
     async def test_the_map_shows_each_step_and_the_short_names(self, startup: tuple[AsyncClient, Path]) -> None:
         client, _project = startup
         await _save(client, "roles.researcher_model", "claude-opus-5-5")
+        await _save(client, "roles.reviewer_model", "sonnet")
+        await _save(client, "agent.model", "opus")
 
         res = await client.get("/api/settings/models/map")
 
@@ -386,6 +388,7 @@ class TestModelsView:
 
     async def test_pin_all_pins_every_short_name(self, startup: tuple[AsyncClient, Path]) -> None:
         client, _project = startup
+        await _save(client, "roles.reviewer_model", "sonnet")
 
         res = await client.post("/api/settings/models/pin", json={}, headers=_csrf_request_headers(client))
 

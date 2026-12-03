@@ -36,7 +36,7 @@ def test_default_config() -> None:
     cfg = ProjectConfig()
     assert cfg.base_branch == "main"
     assert cfg.task_source.type == "github"
-    assert cfg.agent.model == "opus"
+    assert cfg.agent.model == "claude-opus-5-5"
     assert cfg.roles.developer_runtime_model == ""
     assert cfg.agent.fallback_models == []
     assert cfg.agent.max_budget == Decimal("10.00")

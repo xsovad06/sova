@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from sova.config.models import AgentConfig, LLMConfig, ProjectConfig
+from sova.config.models import AgentConfig, LLMConfig, ProjectConfig, RolesConfig
 from sova.llm import client
 from sova.llm.backends import Backend, tier_candidates_for
 from sova.llm.models import LLMResult, StreamEvent, resolve_model_alias
@@ -323,6 +323,101 @@ class TestResolveAliasPinnedIdDrift:
         with _routed_via("CLAUDE_CODE_USE_VERTEX"):
             resolved = client.resolve_alias(bedrock_pinned, cfg)
         assert resolved == tier_candidates_for(Backend.VERTEX, "haiku")[0]
+
+
+class TestResolveAliasShippedDefaults:
+    """#1381: the pinned defaults replaced bare tiers, so an unset key must keep its Vertex/Bedrock candidate."""
+
+    @pytest.mark.parametrize(("field", "tier"), [("reviewer_model", "sonnet"), ("triage_model", "sonnet")])
+    @pytest.mark.parametrize(
+        ("var_name", "backend"),
+        [("CLAUDE_CODE_USE_VERTEX", Backend.VERTEX), ("CLAUDE_CODE_USE_BEDROCK", Backend.BEDROCK)],
+    )
+    def test_unset_role_model_resolves_to_the_backend_candidate(
+        self, field: str, tier: str, var_name: str, backend: Backend
+    ) -> None:
+        default = getattr(RolesConfig(), field)
+        cfg = ProjectConfig(llm=LLMConfig(provider="claude-code"))
+        with _routed_via(var_name):
+            assert client.select_model(default, cfg) == tier_candidates_for(backend, tier)[0]
+
+    def test_unset_agent_model_resolves_to_the_vertex_opus_candidate(self) -> None:
+        default = AgentConfig().model
+        with _routed_via("CLAUDE_CODE_USE_VERTEX"):
+            resolved = client.resolve_alias(default, LLMConfig(provider="claude-code"))
+        assert resolved == tier_candidates_for(Backend.VERTEX, "opus")[0]
+
+    def test_vertex_provider_candidate_gets_vertex_ai_prefix(self) -> None:
+        resolved = client.resolve_alias(RolesConfig().triage_model, LLMConfig(provider="vertex", model="x"))
+        assert resolved == f"vertex_ai/{tier_candidates_for(Backend.VERTEX, 'sonnet')[0]}"
+
+    def test_firstparty_sends_the_default_id_unchanged(self) -> None:
+        default = RolesConfig().reviewer_model
+        with patch.dict("os.environ", {}, clear=True):
+            assert client.resolve_alias(default, LLMConfig(provider="claude-code")) == default
+
+    def test_backend_scoped_alias_for_the_default_wins(self) -> None:
+        default = RolesConfig().reviewer_model
+        cfg = LLMConfig(provider="claude-code", model_aliases={f"vertex:{default}": "claude-sonnet-5-5@20261101"})
+        with _routed_via("CLAUDE_CODE_USE_VERTEX"):
+            assert client.resolve_alias(default, cfg) == "claude-sonnet-5-5@20261101"
+
+    @pytest.mark.parametrize(("field", "tier"), [("reviewer_model", "sonnet"), ("triage_model", "sonnet")])
+    def test_a_backend_scoped_alias_for_the_former_tier_governs_an_unset_role_model(
+        self, field: str, tier: str
+    ) -> None:
+        """An operator who mapped ``vertex:sonnet`` before the ID was pinned keeps that model for an unset key."""
+        default = getattr(RolesConfig(), field)
+        cfg = LLMConfig(provider="claude-code", model_aliases={f"vertex:{tier}": "my-vertex-sonnet"})
+        with _routed_via("CLAUDE_CODE_USE_VERTEX"):
+            assert client.resolve_alias(default, cfg) == "my-vertex-sonnet"
+
+    def test_a_bare_alias_for_the_former_tier_governs_on_every_backend(self) -> None:
+        default = RolesConfig().reviewer_model
+        cfg = LLMConfig(provider="claude-code", model_aliases={"sonnet": "claude-sonnet-4-5"})
+        with patch.dict("os.environ", {}, clear=True):
+            assert client.resolve_alias(default, cfg) == "claude-sonnet-4-5"
+        with _routed_via("CLAUDE_CODE_USE_BEDROCK"):
+            assert client.resolve_alias(default, cfg) == "claude-sonnet-4-5"
+
+    def test_the_former_tier_alias_governs_the_unset_agent_model(self) -> None:
+        cfg = LLMConfig(provider="claude-code", model_aliases={"opus": "claude-opus-4-6"})
+        with patch.dict("os.environ", {}, clear=True):
+            assert client.resolve_alias(AgentConfig().model, cfg) == "claude-opus-4-6"
+
+    def test_the_scoped_former_tier_alias_beats_the_bare_one(self) -> None:
+        default = RolesConfig().reviewer_model
+        cfg = LLMConfig(
+            provider="claude-code", model_aliases={"vertex:sonnet": "scoped-sonnet", "sonnet": "bare-sonnet"}
+        )
+        with _routed_via("CLAUDE_CODE_USE_VERTEX"):
+            assert client.resolve_alias(default, cfg) == "scoped-sonnet"
+
+    def test_an_entry_keyed_by_the_default_id_beats_the_former_tier_alias(self) -> None:
+        default = RolesConfig().reviewer_model
+        cfg = LLMConfig(provider="claude-code", model_aliases={default: "by-id", "sonnet": "by-tier"})
+        with patch.dict("os.environ", {}, clear=True):
+            assert client.resolve_alias(default, cfg) == "by-id"
+
+    def test_the_former_tier_alias_reaches_the_reviewer_fallback_on_a_non_claude_provider(self) -> None:
+        default = RolesConfig().reviewer_model
+        cfg = LLMConfig(provider="openai", model="gpt-5", model_aliases={"sonnet": "gpt-5-mini"})
+        assert client.resolve_bare_tier_for_provider(default, cfg) == ("gpt-5-mini", "alias")
+
+    def test_an_unrelated_id_ignores_the_former_tier_alias(self) -> None:
+        cfg = LLMConfig(provider="claude-code", model_aliases={"sonnet": "my-sonnet"})
+        with patch.dict("os.environ", {}, clear=True):
+            assert client.resolve_alias("claude-sonnet-4-6", cfg) == "claude-sonnet-4-6"
+
+    def test_other_explicit_ids_still_pass_through_on_vertex(self) -> None:
+        with _routed_via("CLAUDE_CODE_USE_VERTEX"):
+            assert client.resolve_alias("claude-opus-4-6", LLMConfig(provider="claude-code")) == "claude-opus-4-6"
+
+    def test_resolve_tier_aliases_false_restores_passthrough(self) -> None:
+        default = RolesConfig().reviewer_model
+        cfg = LLMConfig(provider="claude-code", resolve_tier_aliases=False)
+        with _routed_via("CLAUDE_CODE_USE_VERTEX"):
+            assert client.resolve_alias(default, cfg) == default
 
 
 class TestResolveAliasReasonLogging:
