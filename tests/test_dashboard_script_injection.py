@@ -96,18 +96,12 @@ def _render_questions_source() -> str:
 
 
 def _page_value(html: str, name: str) -> object:
-    """A server value written into a page: a key of its page-data block, or a `var` a page not moved yet declares.
-
-    The `var` branch is for lifecycle.html, still in test_template_inline_script.py's `_NOT_YET_MOVED`; drop it once
-    that page reads its value from page-data.
-    """
+    """A server value written into a page's page-data block."""
     block = re.search(r'<script type="application/json" id="page-data">(.*?)</script>', html, re.DOTALL)
-    data = json.loads(block.group(1)) if block else {}
-    if name in data:
-        return data[name]
-    line = next((line for line in html.splitlines() if f"var {name} = " in line), None)
-    assert line is not None, f"{name} not found in page-data or a var declaration"
-    return json.loads(line.split(" = ", 1)[1].strip().removesuffix(";"))
+    assert block is not None, "the page has no page-data block"
+    data = json.loads(block.group(1))
+    assert name in data, f"{name} not in page-data"
+    return data[name]
 
 
 def _run(tmp_path: Path, *, marked: bool, purify: bool, calls: list[list[object]]) -> dict:
@@ -223,16 +217,16 @@ class TestSpecIssueNumberLiteral:
 
 
 class TestNumericPagePathLiterals:
-    """The lifecycle and run pages take an integer path value, and write it into their script as a number.
+    """The lifecycle and run pages take an integer path value, and write it into the page-data JSON block as a number.
 
-    `lifecycle.html` hands its value to `issueLink()` and then `innerHTML`, so a markup path segment
+    The lifecycle page hands its value to `issueLink()` and then `innerHTML`, so a markup path segment
     must never reach the page: the route answers 422 for it before any template renders.
     """
 
     @pytest.mark.parametrize(
-        ("path", "name"), [("/lifecycle/42", "_ISSUE_NUMBER"), ("/work/7", "runId")], ids=["lifecycle", "run"]
+        ("path", "name"), [("/lifecycle/42", "issueNumber"), ("/work/7", "runId")], ids=["lifecycle", "run"]
     )
-    async def test_the_value_is_a_number_literal(self, dashboard_app, path: str, name: str) -> None:
+    async def test_the_page_data_value_is_a_number(self, dashboard_app, path: str, name: str) -> None:
         async with AsyncClient(transport=ASGITransport(app=dashboard_app), base_url="http://test") as client:
             resp = await client.get(path)
         assert resp.status_code == 200
