@@ -177,6 +177,9 @@ class TestDashboardScriptsParse:
             pytest.param("static/js/core/ok.js", "function (\n", "syntax error", id="classic-script"),
             pytest.param("static/js/core/ok.js", "export var ok = 1;\n", "syntax error", id="export-in-classic"),
             pytest.param("static/js/pages/agents/ok.js", "function (\n", "syntax error", id="module"),
+            # A page folder the target has never heard of: lint-js finds every file under static/js/, so a new
+            # static/js/pages/<page>/ folder is checked with no list to update.
+            pytest.param("static/js/pages/new_page/index.js", "function (\n", "syntax error", id="new-page-folder"),
             pytest.param(
                 "templates/_core_scripts.html",
                 '<script src="/static/js/core/ok.js"></script>\n<script src="/static/js/core/gone.js"></script>\n',
@@ -224,6 +227,7 @@ class TestDashboardScriptsParse:
         )
         assert clean.returncode == 0, clean.stdout + clean.stderr
 
+        (dashboard / rel).parent.mkdir(parents=True, exist_ok=True)
         (dashboard / rel).write_text(content, encoding="utf-8")
         failed = subprocess.run(
             ["make", "lint-js"], cwd=tmp_path, capture_output=True, text=True, timeout=60, check=False
@@ -2783,7 +2787,7 @@ class TestSharedHelpersHaveOneDefinition:
         assert "bg-gray-700/30" in inherited, "an Object.prototype name must not pick up an inherited class"
 
     def test_spec_page_status_setter_is_not_a_second_status_badge(self) -> None:
-        spec = (_TEMPLATES / "spec.html").read_text(encoding="utf-8")
+        spec = page_source("spec")
         assert "function applySpecStatusBadge(" in spec
         assert "statusBadge(" not in spec.replace("applySpecStatusBadge(", "")
 

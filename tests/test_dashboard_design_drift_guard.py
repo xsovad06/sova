@@ -141,7 +141,7 @@ BASELINE: dict[str, dict[str, int]] = {
         "static/js/pages/supervisor/graph.js": 20,  # the milestone PALETTE bg/border tints
         "static/js/pages/supervisor/graph-model.js": 1,  # the blocker orange-red
         "static/js/pages/run_detail/resources.js": 4,
-        "templates/spec.html": 8,
+        "static/js/pages/spec/render.js": 8,  # the mermaid theme's fallbacks for the Catppuccin variables
     },
     "modal_shell": {},
     "native_dialog": {},
