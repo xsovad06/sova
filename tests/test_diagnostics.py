@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1083,6 +1084,191 @@ def test_check_dependency_lock_warns_on_a_lock_it_cannot_use(tmp_path: Path, con
 async def test_run_all_checks_includes_the_schema_check(tmp_path: Path) -> None:
     """run_all_checks() must include every check's row, or the check exists but never
     reaches a caller (CLI or dashboard)."""
+# ---------------------------------------------------------------------------
+# database file modes
+# ---------------------------------------------------------------------------
+
+
+class TestDatabaseFileModes:
+    """Every .claude/sova.db* file holds plaintext secret rows, so anything but mode 0600 is a warning."""
+
+    @staticmethod
+    def _files(project: Path, modes: dict[str, int]) -> None:
+        (project / ".claude").mkdir()
+        for name, mode in modes.items():
+            path = project / ".claude" / name
+            path.write_bytes(b"x")
+            path.chmod(mode)
+
+    @pytest.mark.parametrize(
+        ("modes", "flagged"),
+        [
+            ({"sova.db": 0o600, "sova.db-wal": 0o600, "sova.db-shm": 0o600, "sova.db.bak": 0o600}, []),
+            ({"sova.db": 0o600, "sova.db.bak-models-20261030": 0o644}, [("sova.db.bak-models-20261030", "0644")]),
+            ({"sova.db": 0o600, "sova.db-wal": 0o640}, [("sova.db-wal", "0640")]),
+            ({"sova.db": 0o400}, [("sova.db", "0400")]),
+            ({"other.db": 0o644, "sova.db": 0o600}, []),
+            (
+                {
+                    "sova.db": 0o600,
+                    "sova.db.migrate.lock": 0o644,
+                    "sova.db.settings-stamp": 0o644,
+                    "sova.db.settings-stamp.123.456.tmp": 0o644,
+                },
+                [],
+            ),
+        ],
+        ids=[
+            "all-0600",
+            "world-readable-backup",
+            "group-readable-sidecar",
+            "stricter-is-still-not-the-policy",
+            "other-db",
+            "lock-and-stamp-hold-no-secrets",
+        ],
+    )
+    def test_flags_each_file_not_at_0600(
+        self, tmp_path: Path, modes: dict[str, int], flagged: list[tuple[str, str]]
+    ) -> None:
+        from sova.utils.diagnostics import _check_database_file_modes
+
+        self._files(tmp_path, modes)
+        rows = _check_database_file_modes(tmp_path)
+
+        assert [(r.name, r.passed, r.required) for r in rows] == [
+            (f"file mode: .claude/{name}", False, False) for name, _ in flagged
+        ]
+        for row, (name, mode) in zip(rows, flagged, strict=True):
+            assert f"mode {mode}" in row.detail
+            assert f"chmod 600 {tmp_path.resolve() / '.claude' / name}" in row.detail
+
+    def test_a_copy_named_like_the_stamp_is_still_checked(self, tmp_path: Path) -> None:
+        """Only the exact lock and stamp names are skipped, never a copy whose name merely contains one."""
+        from sova.utils.diagnostics import _check_database_file_modes
+
+        self._files(
+            tmp_path, {"sova.db": 0o600, "sova.db.settings-stamp-backup": 0o644, "sova.db.migrate.lock.bak": 0o644}
+        )
+
+        assert [r.name for r in _check_database_file_modes(tmp_path)] == [
+            "file mode: .claude/sova.db.migrate.lock.bak",
+            "file mode: .claude/sova.db.settings-stamp-backup",
+        ]
+
+    def test_fix_hint_quotes_a_path_with_spaces(self, tmp_path: Path) -> None:
+        from sova.utils.diagnostics import _check_database_file_modes
+
+        project = tmp_path / "my project"
+        project.mkdir()
+        self._files(project, {"sova.db": 0o644})
+
+        [row] = _check_database_file_modes(project)
+        assert f"fix: chmod 600 '{project.resolve() / '.claude' / 'sova.db'}'" in row.detail
+
+    def test_a_linked_worktree_checks_the_primary_checkout_database(self, tmp_path: Path) -> None:
+        """A worktree reads the primary checkout's database, so doctor run there must judge that file."""
+        from sova.utils.diagnostics import _check_database_file_modes
+
+        primary = tmp_path / "primary"
+        worktree = tmp_path / "worktree"
+        primary.mkdir()
+        worktree.mkdir()
+        self._files(primary, {"sova.db": 0o644})
+        (worktree / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+
+        with patch("sova.config.root.resolve_config_root", return_value=primary.resolve()):
+            [row] = _check_database_file_modes(worktree)
+
+        assert row.name == "file mode: .claude/sova.db"
+        assert str(primary.resolve() / ".claude" / "sova.db") in row.detail
+
+    def test_no_claude_dir_is_silent(self, tmp_path: Path) -> None:
+        from sova.utils.diagnostics import _check_database_file_modes
+
+        assert _check_database_file_modes(tmp_path) == []
+
+    def test_a_directory_that_cannot_be_listed_is_a_warning_not_a_clean_scan(self, tmp_path: Path) -> None:
+        """``Path.glob()`` would return nothing for it, which reads as every file being 0600."""
+        from sova.utils.diagnostics import _check_database_file_modes
+
+        self._files(tmp_path, {"sova.db": 0o644})
+        real_iterdir = Path.iterdir
+
+        def iterdir(self: Path) -> object:
+            if self.name == ".claude":
+                raise PermissionError(13, "Permission denied")
+            return real_iterdir(self)
+
+        with patch.object(Path, "iterdir", iterdir):
+            [row] = _check_database_file_modes(tmp_path)
+
+        assert (row.name, row.passed, row.required) == ("file mode: .claude", False, False)
+        assert "cannot list" in row.detail
+        assert "Permission denied" in row.detail
+
+    def test_a_symlink_is_judged_by_its_target_and_a_dangling_one_is_skipped(self, tmp_path: Path) -> None:
+        from sova.utils.diagnostics import _check_database_file_modes
+
+        self._files(tmp_path, {"sova.db": 0o600})
+        target = tmp_path / "copy.db"
+        target.write_bytes(b"x")
+        target.chmod(0o644)
+        (tmp_path / ".claude" / "sova.db.bak").symlink_to(target)
+        (tmp_path / ".claude" / "sova.db-shm").symlink_to(tmp_path / "gone")
+
+        assert [r.name for r in _check_database_file_modes(tmp_path)] == ["file mode: .claude/sova.db.bak"]
+
+    def test_an_unreadable_mode_is_a_warning_not_a_crash(self, tmp_path: Path) -> None:
+        from sova.utils.diagnostics import _check_database_file_modes
+
+        self._files(tmp_path, {"sova.db": 0o600, "sova.db-wal": 0o600})
+        real_stat = Path.stat
+
+        def stat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+            if self.name == "sova.db-wal":
+                raise PermissionError(13, "Permission denied")
+            return real_stat(self, *args, **kwargs)
+
+        with patch.object(Path, "stat", stat):
+            [row] = _check_database_file_modes(tmp_path)
+
+        assert (row.name, row.passed, row.required) == ("file mode: .claude/sova.db-wal", False, False)
+        assert "Permission denied" in row.detail
+
+    def test_skipped_where_posix_modes_are_not_enforced(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sova.utils.diagnostics import _check_database_file_modes
+
+        self._files(tmp_path, {"sova.db": 0o644})
+        monkeypatch.setattr("sova.utils.diagnostics.sys.platform", "win32")
+
+        assert _check_database_file_modes(tmp_path) == []
+
+
+def test_the_repo_gitignore_keeps_every_database_copy_out_of_git(tmp_path: Path) -> None:
+    """The checks above warn about a hand-made copy; the ignore rules keep one from being committed (#1381)."""
+    import shutil
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    shutil.copy(repo_root / ".gitignore", tmp_path / ".gitignore")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, env=env, check=True)
+    paths = [
+        ".claude/sova.db",
+        ".claude/sova.db-wal",
+        ".claude/sova.db-shm",
+        ".claude/sova.db.bak-models-20261030",
+        ".claude/mcp_secret",
+        "elsewhere/app.db.bak.1",
+    ]
+
+    result = subprocess.run(
+        ["git", "check-ignore", "--no-index", *paths], cwd=tmp_path, env=env, capture_output=True, text=True
+    )
+
+    assert result.stdout.split() == paths
+
+
     from contextlib import ExitStack
 
     from sova.utils import diagnostics as mod
@@ -1113,6 +1299,7 @@ async def test_run_all_checks_includes_the_schema_check(tmp_path: Path) -> None:
                 "_check_git_hooks",
                 new_callable=AsyncMock,
                 return_value=DiagnosticCheck("git hooks", True, "", False),
+            "_check_database_file_modes",
             )
         )
         stack.enter_context(
