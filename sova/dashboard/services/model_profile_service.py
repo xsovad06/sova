@@ -22,10 +22,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sova.config.db_loader import insert_setting_if_absent, read_stored_settings
 from sova.config.loader import invalidate_config_cache, toml_layer
 from sova.config.models import RolesConfig
-from sova.dashboard.services.model_map_service import ROUTING_KEYS, is_short_name
 from sova.dashboard.services.settings_service import model_id_error, routing_task, unreadable_database_error
 from sova.db.models import ProjectSetting
 from sova.db.session import get_session
+from sova.llm.routing import ROUTING_KEYS, is_short_name
 from sova.utils.files import read_json_or_none, write_text_atomic
 from sova.utils.logging import get_logger
 

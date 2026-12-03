@@ -142,7 +142,7 @@ def get_setting(
 
 def _echo_route(key: str, step: str, routing: dict[str, str]) -> None:
     """Print one route of the routing table; an unset or unknown step exits 1, so it never reads as an empty value."""
-    from sova.dashboard.services.model_map_service import ROUTING_KEYS
+    from sova.llm.routing import ROUTING_KEYS
 
     model = routing.get(step)
     if model is None:
