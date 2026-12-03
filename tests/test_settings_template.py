@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from sova.dashboard.settings_meta import _REGISTRY, GROUP_ORDER, GROUPS, OVERVIEW_KEYS, SECTION_LABELS, SECTIONS
+from sova.dashboard.settings_meta import GROUP_ORDER, GROUPS, OVERVIEW_KEYS, REGISTRY, SECTION_LABELS, SECTIONS
 from tests.conftest import agents_page_source
 
 _PAGE_JS = Path(__file__).resolve().parents[1] / "sova" / "dashboard" / "static" / "js" / "pages" / "settings"
@@ -255,13 +255,13 @@ class TestEditability:
 class TestRegistryCoverage:
     def test_list_settings_exist_to_justify_the_gate(self) -> None:
         """If this ever hits zero the gate test above is vacuous."""
-        list_keys = [m.key for m in _REGISTRY if m.value_type == "list"]
+        list_keys = [m.key for m in REGISTRY if m.value_type == "list"]
         assert len(list_keys) > 10
         assert "awareness.providers" in list_keys
 
     def test_no_registry_description_points_at_sova_toml(self) -> None:
         """sova.toml no longer exists; a description naming it sends users nowhere."""
-        offenders = [m.key for m in _REGISTRY if "sova.toml" in m.description]
+        offenders = [m.key for m in REGISTRY if "sova.toml" in m.description]
         assert offenders == [], f"settings descriptions still reference sova.toml: {offenders}"
 
 
@@ -345,9 +345,9 @@ class TestRuntimeModelSelectors:
         return agents_source[start : agents_source.index("\n}\n", start)]
 
     def test_registered_as_a_runtime_layer_enumerable_setting(self) -> None:
-        meta = next(m for m in _REGISTRY if m.key == "roles.developer_runtime_model")
+        meta = next(m for m in REGISTRY if m.key == "roles.developer_runtime_model")
         assert meta.options_source == "runtime"
-        assert not any(m.key == "agent.runtime_model" for m in _REGISTRY)
+        assert not any(m.key == "agent.runtime_model" for m in REGISTRY)
 
     def test_launch_modal_sources_the_runtime_layer(self, agents_source: str) -> None:
         assert "/models/available?layer=runtime" in self._runtime_select_body(agents_source)

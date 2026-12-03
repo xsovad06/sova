@@ -411,7 +411,12 @@ def build_model_map(cfg: ProjectConfig, *, runtime_honours_model: bool = True) -
             for entry in _by_size(res)
         ],
         "other": [
-            {"key": key, "label": label, "model": _dotted(cfg, key), "runs_as": res.runs_as(_dotted(cfg, key))}
+            {
+                "key": key,
+                "label": label,
+                "model": setting_value(cfg, key),
+                "runs_as": res.runs_as(setting_value(cfg, key)),
+            }
             for key, label in _OTHER_MODELS
         ],
         "routing_keys": sorted(ROUTING_KEYS),
@@ -442,10 +447,10 @@ def is_short_name(value: object) -> bool:
 def _model_settings() -> tuple[list[str], list[str]]:
     """The LLM-layer model settings: (single-model keys, list keys). Runtime-layer ones name the coding agent's
     own catalog, which select_model() does not resolve, so they are left out."""
-    from sova.dashboard.settings_meta import _REGISTRY
+    from sova.dashboard.settings_meta import REGISTRY
 
-    scalars = [m.key for m in _REGISTRY if m.options_source == "llm" and m.value_type != "list"]
-    lists = [m.key for m in _REGISTRY if m.options_source == "llm" and m.value_type == "list"]
+    scalars = [m.key for m in REGISTRY if m.options_source == "llm" and m.value_type != "list"]
+    lists = [m.key for m in REGISTRY if m.options_source == "llm" and m.value_type == "list"]
     return scalars, lists
 
 

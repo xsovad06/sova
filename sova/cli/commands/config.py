@@ -92,19 +92,19 @@ def get_setting(
 ) -> None:
     """Print one configuration value, resolved through `load_config()`.
 
-    Reuses the dashboard's `_META_BY_KEY` key universe, its `_flatten_dict()`
+    Reuses the dashboard's `META_BY_KEY` key universe, its `flatten_dict()`
     and its `get_config()` masking, so `get` and `set` cannot drift apart on
     which keys exist or which of them are credentials.
     """
-    from sova.dashboard.services.settings_service import _flatten_dict, get_config, routing_task
-    from sova.dashboard.settings_meta import _META_BY_KEY
+    from sova.dashboard.services.settings_service import flatten_dict, get_config, routing_task
+    from sova.dashboard.settings_meta import META_BY_KEY
 
     # Both checks that depend only on the key run before the config is loaded,
     # so an unknown key reports itself as such even when the config is
     # unloadable (this command is config-tolerant), and a secret never needs a
     # load at all.
     step = routing_task(key)
-    meta = _META_BY_KEY.get(key)
+    meta = META_BY_KEY.get(key)
     if meta is None and step is None:
         typer.echo(f"Unknown setting: '{key}'", err=True)
         raise typer.Exit(code=1)
@@ -127,7 +127,7 @@ def get_setting(
         return
 
     flat: dict = {}
-    _flatten_dict("", cfg.model_dump(), flat)
+    flatten_dict("", cfg.model_dump(), flat)
     # Read the value back through the dashboard's own masking helper, so the
     # `secret` return above is an optimization rather than the only thing
     # standing between a credential and stdout.
@@ -167,9 +167,9 @@ def set_setting(
     import asyncio
 
     from sova.dashboard.services.settings_service import update_config
-    from sova.dashboard.settings_meta import _META_BY_KEY
+    from sova.dashboard.settings_meta import META_BY_KEY
 
-    meta = _META_BY_KEY.get(key)
+    meta = META_BY_KEY.get(key)
     if value == "-" and meta is not None and meta.value_type == "secret":
         # A secret passed as an argument is visible to every user in the process list while this runs.
         import sys

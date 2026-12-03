@@ -179,7 +179,7 @@ OVERVIEW_KEYS: tuple[str, ...] = (
     "oversight.enabled",
 )
 
-_REGISTRY: list[SettingMeta] = [
+REGISTRY: list[SettingMeta] = [
     # Project
     SettingMeta(
         "github_repo", "GitHub repository", "Owner/repo slug for GitHub API calls (e.g. user/my-project)", "project"
@@ -2525,15 +2525,15 @@ _REGISTRY: list[SettingMeta] = [
     ),
 ]
 
-_META_BY_KEY: dict[str, SettingMeta] = {m.key: m for m in _REGISTRY}
+META_BY_KEY: dict[str, SettingMeta] = {m.key: m for m in REGISTRY}
 
 # Every setting whose value must never be displayed or returned in plaintext.
-SECRET_KEYS: frozenset[str] = frozenset(m.key for m in _REGISTRY if m.value_type == "secret")
+SECRET_KEYS: frozenset[str] = frozenset(m.key for m in REGISTRY if m.value_type == "secret")
 
 
 def get_meta(key: str) -> SettingMeta | None:
     """Look up metadata for a config key."""
-    return _META_BY_KEY.get(key)
+    return META_BY_KEY.get(key)
 
 
 def get_grouped_config(flat_config: dict, secret_locations: dict[str, str] | None = None) -> list[dict]:

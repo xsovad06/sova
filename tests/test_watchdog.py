@@ -719,14 +719,14 @@ class TestConfigRegistration:
         assert "watchdog" in _NESTED_SECTIONS
 
     def test_watchdog_in_settings_meta(self) -> None:
-        from sova.dashboard.settings_meta import _META_BY_KEY, GROUP_ORDER, GROUPS
+        from sova.dashboard.settings_meta import GROUP_ORDER, GROUPS, META_BY_KEY
 
         assert "agent_health" in GROUPS
         assert "agent_health" in GROUP_ORDER
-        assert "watchdog.enabled" in _META_BY_KEY
+        assert "watchdog.enabled" in META_BY_KEY
 
     def test_all_config_fields_have_meta(self) -> None:
-        from sova.dashboard.settings_meta import _META_BY_KEY
+        from sova.dashboard.settings_meta import META_BY_KEY
 
         expected_keys = [
             "watchdog.enabled",
@@ -739,12 +739,12 @@ class TestConfigRegistration:
             "watchdog.cooldown_minutes",
         ]
         for key in expected_keys:
-            assert key in _META_BY_KEY, f"Missing settings meta for {key}"
+            assert key in META_BY_KEY, f"Missing settings meta for {key}"
 
     def test_memory_guard_runtime_action_in_settings_meta(self) -> None:
-        from sova.dashboard.settings_meta import _META_BY_KEY
+        from sova.dashboard.settings_meta import META_BY_KEY
 
-        assert "memory_guard.runtime_action" in _META_BY_KEY
+        assert "memory_guard.runtime_action" in META_BY_KEY
 
 
 # ---------------------------------------------------------------------------

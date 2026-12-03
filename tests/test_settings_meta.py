@@ -7,9 +7,9 @@ from pydantic_settings import BaseSettings
 
 from sova.config.models import AtlassianMCPConfig
 from sova.dashboard.settings_meta import (
-    _REGISTRY,
     GROUP_ORDER,
     GROUPS,
+    REGISTRY,
     _humanize_key,
     _infer_group,
     _infer_type,
@@ -88,11 +88,11 @@ class TestSettingMeta:
         stop the flattener from recursing, and every sidecar setting would vanish
         from the settings page.
         """
-        from sova.dashboard.services.settings_service import _flatten_dict
+        from sova.dashboard.services.settings_service import flatten_dict
 
         flat: dict = {}
-        _flatten_dict("", {"mcp": {"atlassian": AtlassianMCPConfig().model_dump()}}, flat)
-        registered = {m.key for m in _REGISTRY if m.key.startswith("mcp.atlassian.")}
+        flatten_dict("", {"mcp": {"atlassian": AtlassianMCPConfig().model_dump()}}, flat)
+        registered = {m.key for m in REGISTRY if m.key.startswith("mcp.atlassian.")}
         assert registered == set(flat)
 
     def test_container_valued_settings_declare_their_container_type(self) -> None:
@@ -106,16 +106,16 @@ class TestSettingMeta:
         tries to write that one key (``triage.skip_labels``, issue #1178).
         """
         from sova.config.models import ProjectConfig
-        from sova.dashboard.services.settings_service import _flatten_dict
+        from sova.dashboard.services.settings_service import flatten_dict
 
         flat: dict = {}
-        _flatten_dict("", ProjectConfig().model_dump(), flat)
+        flatten_dict("", ProjectConfig().model_dump(), flat)
 
         expected_for_type = {list: "list", dict: "object", bool: "boolean"}
         container_types = {"list": list, "object": dict}
 
         mismatched = []
-        for meta in _REGISTRY:
+        for meta in REGISTRY:
             if meta.key not in flat:
                 continue
             actual = type(flat[meta.key])
@@ -381,7 +381,7 @@ class TestSettingMetaRegistryParity:
         from sova.config.models import ProjectConfig
 
         model_keys = _model_leaf_keys(ProjectConfig())
-        registry_keys = {m.key for m in _REGISTRY}
+        registry_keys = {m.key for m in REGISTRY}
         missing = sorted(model_keys - registry_keys)
         assert not missing, f"ProjectConfig fields with no SettingMeta entry: {missing}"
 
@@ -389,7 +389,7 @@ class TestSettingMetaRegistryParity:
         from sova.config.models import ProjectConfig
 
         model_keys = _model_leaf_keys(ProjectConfig())
-        registry_keys = {m.key for m in _REGISTRY}
+        registry_keys = {m.key for m in REGISTRY}
         extra = sorted(registry_keys - model_keys)
         assert not extra, f"SettingMeta entries with no matching ProjectConfig field: {extra}"
 
@@ -399,7 +399,7 @@ class TestSettingMetaRegistryParity:
 
         from sova.config.models import ProjectConfig
 
-        editable = [m for m in _REGISTRY if m.json_editable]
+        editable = [m for m in REGISTRY if m.json_editable]
         assert [m.key for m in editable] == ["task_source.jira_priority_mapping"]
         for meta in editable:
             assert meta.value_type == "object"

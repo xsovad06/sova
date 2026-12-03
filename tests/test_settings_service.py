@@ -1847,10 +1847,10 @@ class TestGroupedSettingFlags:
     def test_every_setting_has_a_default(self) -> None:
         """The defaults are flattened the way get_config() flattens a project's config: the same keys."""
         from sova.config.models import ProjectConfig
-        from sova.dashboard.services.settings_service import _flatten_dict, default_values
+        from sova.dashboard.services.settings_service import default_values, flatten_dict
 
         flat: dict = {}
-        _flatten_dict("", ProjectConfig().model_dump(), flat)
+        flatten_dict("", ProjectConfig().model_dump(), flat)
         assert set(default_values()) == set(flat)
 
     @pytest.mark.parametrize(
@@ -1912,10 +1912,10 @@ class TestGroupedSettingFlags:
     ) -> None:
         """The registry is a subset of the config: such a row is live and must not offer a removal."""
         from sova.dashboard.services import settings_service
-        from sova.dashboard.settings_meta import _META_BY_KEY
+        from sova.dashboard.settings_meta import META_BY_KEY
 
         unregistered = "agent.max_budget"
-        monkeypatch.delitem(_META_BY_KEY, unregistered)
+        monkeypatch.delitem(META_BY_KEY, unregistered)
         await _store_rows(tmp_path, {unregistered: 30})
         payload = settings_service.get_grouped_settings(tmp_path)
 
