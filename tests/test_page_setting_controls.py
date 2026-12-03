@@ -108,7 +108,7 @@ class TestCostsPage:
         assert 'data-min="5"' in tag
         assert 'data-step="5"' in tag
         assert 'data-prefix="$"' in tag
-        assert "mountSettingControls(document)" in html
+        assert "mountSettingControls(document)" in page_source("costs")
 
 
 class TestCodeRabbitSwitch:
@@ -158,9 +158,9 @@ class TestCodeRabbitAvailableWording:
         """One phrase for no limit ("No limit") and one for the figure ("N of M available") on every display."""
         header = _HEADER_JS.read_text(encoding="utf-8")
         supervisor = page_source("supervisor")
-        home = (_TEMPLATES / "home.html").read_text(encoding="utf-8")
+        home = page_source("home")
 
-        for name, text in (("header.js", header), ("supervisor", supervisor), ("home.html", home)):
+        for name, text in (("header.js", header), ("supervisor", supervisor), ("home", home)):
             assert "'No limit'" in text, f"{name} words an unlimited quota as No limit"
             assert "Unlimited" not in text, f"{name}: Unlimited would differ from the other displays"
         assert "' available'" in home, "home words the figure as available"
@@ -190,18 +190,19 @@ class TestDependenciesPage:
 
         assert _switch_keys(html) == ["dependency_health.enabled"]
         assert "in Settings to scan" not in html
-        assert "if (on) refreshSnapshot();" in html
+        assert "if (on) refreshSnapshot();" in page_source("dependency_health")
 
     async def test_a_scan_started_by_the_switch_shows_scanning_runs_once_and_reports_failure(
         self, client: AsyncClient
     ) -> None:
         html = (await client.get("/dependency-health")).text
+        source = page_source("dependency_health")
 
         assert 'id="loading-state"' in html
-        assert "showState('loading-state')" in html, "the off panel is replaced while the scan runs"
-        assert "if (_scanInFlight) return _scanInFlight;" in html, "a second trigger joins the running scan"
-        assert "!snapshot.enabled || !!_scanInFlight" in html, "loadAll keeps Rescan disabled mid-scan"
-        assert "showToast('Scan failed: '" in html, "a failed scan is visible, not only in the console"
+        assert "showState('loading-state')" in source, "the off panel is replaced while the scan runs"
+        assert "if (_scanInFlight) return _scanInFlight;" in source, "a second trigger joins the running scan"
+        assert "!snapshot.enabled || !!_scanInFlight" in source, "loadAll keeps Rescan disabled mid-scan"
+        assert "showToast('Scan failed: '" in source, "a failed scan is visible, not only in the console"
 
 
 class TestPageKeysSave:

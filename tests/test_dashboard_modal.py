@@ -262,9 +262,9 @@ const focusedText = () => doc.activeElement.textContent.trim();
   await sleep(FADE);
   doc.getElementById('page').innerHTML = '';
 
-  // The uninstall dialog (home.html) runs on the component: a labelled dialog opened on Cancel, its four
-  // options as checkboxes, Uninstall resolving the chosen options and Escape resolving null.
-  const home = fs.readFileSync(templates + '/home.html', 'utf8');
+  // The uninstall dialog (the home page's uninstall.js) runs on the component: a labelled dialog opened on Cancel,
+  // its four options as checkboxes, Uninstall resolving the chosen options and Escape resolving null.
+  const home = fs.readFileSync(path.join(statics, 'js', 'pages', 'home', 'uninstall.js'), 'utf8');
   vm.runInContext(home.slice(home.indexOf('function showUninstallDialog('),
     home.indexOf('async function uninstallProject(')), ctx);
   trigger.focus();

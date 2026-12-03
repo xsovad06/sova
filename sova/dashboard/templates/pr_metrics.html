@@ -12,8 +12,8 @@
       <option value="180">180 days</option>
       <option value="365">1 year</option>
     </select>
-    {{ btn("Backfill", "secondary", id="backfill-btn", attrs={"onclick": "runBackfill()"}) }}
-    {{ btn("Refresh", "secondary", attrs={"onclick": "loadAll()"}) }}
+    {{ btn("Backfill", "secondary", id="backfill-btn", attrs={"data-action": "pr-metrics-backfill"}) }}
+    {{ btn("Refresh", "secondary", attrs={"data-action": "pr-metrics-refresh"}) }}
   </div>
 </div>
 
@@ -23,7 +23,7 @@
 <div id="empty-state" class="hidden mb-6">
   <div class="bg-surface-card rounded-lg border border-gray-700/50 pb-6 text-center">
     {{ empty_state("No PR event data found. Backfill from GitHub to populate metrics.") }}
-    {{ btn("Backfill PR History", "primary", "md", attrs={"onclick": "runBackfill()"}) }}
+    {{ btn("Backfill PR History", "primary", "md", attrs={"data-action": "pr-metrics-backfill"}) }}
   </div>
 </div>
 
@@ -61,160 +61,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script>
-var _selectedDays = 90;
-var _loadGeneration = 0;
-
-function getSelectedDays() {
-  return parseInt(document.getElementById('days-select').value, 10) || 90;
-}
-
-document.getElementById('days-select').addEventListener('change', function() {
-  _selectedDays = getSelectedDays();
-  loadAll();
-});
-
-function fmtVal(v, suffix) {
-  if (v === null || v === undefined) return '--';
-  return v + (suffix || '');
-}
-
-async function loadSummary(gen, days) {
-  try {
-    var data = await fetchAPI(apiUrl('/prs/metrics/summary?days=' + days));
-    if (gen !== _loadGeneration) return;
-
-    var totalEvents = (data.total_prs_merged || 0) + (data.total_prs_closed || 0);
-    if (totalEvents === 0) {
-      document.getElementById('empty-state').classList.remove('hidden');
-      document.getElementById('summary-section').classList.add('hidden');
-      return;
-    }
-    document.getElementById('empty-state').classList.add('hidden');
-    document.getElementById('summary-section').classList.remove('hidden');
-
-    document.getElementById('metric-cycle-time').textContent = fmtVal(data.cycle_time_median_hours, 'h');
-    // A load that follows a failed one takes back the card's colour along with its value.
-    setColorClasses(document.getElementById('metric-cycle-time'), 'text-accent-green');
-    document.getElementById('metric-wait-review').textContent = fmtVal(data.wait_to_review_median_hours, 'h');
-    document.getElementById('metric-wait-merge').textContent = fmtVal(data.wait_to_merge_median_hours, 'h');
-    document.getElementById('metric-throughput').textContent = fmtVal(data.throughput_per_week);
-    document.getElementById('metric-reviewers').textContent = fmtVal(data.reviewers_per_pr);
-
-    var adds = data.total_additions || 0;
-    var dels = data.total_deletions || 0;
-    document.getElementById('metric-churn').textContent = (adds + dels).toLocaleString();
-    document.getElementById('metric-churn-detail').textContent = '+' + adds.toLocaleString() + ' / -' + dels.toLocaleString();
-  } catch (err) {
-    if (gen !== _loadGeneration) return;
-    document.getElementById('metric-cycle-time').textContent = 'Error';
-    setColorClasses(document.getElementById('metric-cycle-time'), 'text-red-400');
-    console.error('Failed to load PR metrics summary:', err);
-  }
-}
-
-async function loadTrends(gen, days) {
-  try {
-    var data = await fetchAPI(apiUrl('/prs/metrics/trends?days=' + days));
-    if (gen !== _loadGeneration) return;
-    var monthly = data.monthly || [];
-    var container = document.getElementById('trend-chart');
-
-    if (monthly.length === 0) {
-      container.innerHTML = emptyStateHtml('No trend data');
-      return;
-    }
-
-    var maxCount = Math.max(...monthly.map(function(m) { return m.merged_count; }), 1);
-    var barHtml = monthly.map(function(m) {
-      var pct = (m.merged_count / maxCount) * 100;
-      var ctLabel = m.avg_cycle_time_hours !== null ? m.avg_cycle_time_hours + 'h avg' : '';
-      return '<div class="flex flex-col items-center flex-1 group">' +
-        '<div class="flex-1 flex flex-col items-center justify-end w-full">' +
-          '<span class="text-xs text-gray-500 opacity-0 group-hover:opacity-100 transition-opacity mb-1">' +
-            m.merged_count + ' PRs' + (ctLabel ? ', ' + ctLabel : '') +
-          '</span>' +
-          '<div class="w-full bg-accent/70 rounded-t transition-all" style="height: ' + Math.max(pct, 4) + '%"></div>' +
-        '</div>' +
-        '<span class="text-xs text-gray-600 mt-1">' + m.month + '</span>' +
-      '</div>';
-    }).join('');
-
-    container.innerHTML = '<div class="flex gap-1 h-40">' + barHtml + '</div>';
-  } catch (err) {
-    if (gen !== _loadGeneration) return;
-    document.getElementById('trend-chart').innerHTML = '<p class="text-red-400 text-sm">Failed to load trends</p>';
-    console.error('Failed to load PR trends:', err);
-  }
-}
-
-async function loadAuthors(gen, days) {
-  try {
-    var data = await fetchAPI(apiUrl('/prs/metrics/by-author?days=' + days));
-    if (gen !== _loadGeneration) return;
-    var authors = data.authors || [];
-    var container = document.getElementById('author-table');
-
-    if (authors.length === 0) {
-      container.innerHTML = emptyStateHtml('No contributor data');
-      return;
-    }
-
-    container.innerHTML = '<table class="w-full text-sm">' +
-      '<thead><tr class="text-gray-500 text-xs uppercase">' +
-        '<th class="text-left pb-2">Contributor</th>' +
-        '<th class="text-right pb-2">PRs Merged</th>' +
-        '<th class="text-right pb-2">Avg Cycle Time</th>' +
-        '<th class="text-right pb-2">Additions</th>' +
-        '<th class="text-right pb-2">Deletions</th>' +
-      '</tr></thead>' +
-      '<tbody>' + authors.map(function(a) {
-        return '<tr class="border-t border-gray-700/30">' +
-          '<td class="py-1.5 text-accent">' + escapeHtml(a.login) + '</td>' +
-          '<td class="py-1.5 text-right text-gray-300">' + a.prs_merged + '</td>' +
-          '<td class="py-1.5 text-right text-gray-400">' + fmtVal(a.avg_cycle_time_hours, 'h') + '</td>' +
-          '<td class="py-1.5 text-right text-accent-green">+' + (a.additions || 0).toLocaleString() + '</td>' +
-          '<td class="py-1.5 text-right text-accent-red">-' + (a.deletions || 0).toLocaleString() + '</td>' +
-        '</tr>';
-      }).join('') + '</tbody></table>';
-  } catch (err) {
-    if (gen !== _loadGeneration) return;
-    document.getElementById('author-table').innerHTML = '<p class="text-red-400 text-sm">Failed to load contributor data</p>';
-    console.error('Failed to load author stats:', err);
-  }
-}
-
-async function runBackfill() {
-  var btn = document.getElementById('backfill-btn');
-  var status = document.getElementById('backfill-status');
-  btn.disabled = true;
-  btn.textContent = 'Running...';
-  status.className = 'mb-4 px-4 py-3 rounded text-sm bg-accent/10 border border-accent/30 text-accent';
-  status.textContent = 'Backfilling PR events from GitHub...';
-  status.classList.remove('hidden');
-
-  try {
-    var result = await fetchAPI(apiUrl('/prs/metrics/backfill?days=' + _selectedDays), {method: 'POST'});
-    status.className = 'mb-4 px-4 py-3 rounded text-sm bg-accent-green/10 border border-accent-green/30 text-accent-green';
-    status.textContent = 'Backfill complete: ' + result.events_created + ' events created.';
-    await loadAll();
-  } catch (err) {
-    status.className = 'mb-4 px-4 py-3 rounded text-sm bg-accent-red/10 border border-accent-red/30 text-accent-red';
-    status.textContent = 'Backfill failed: ' + (err.message || 'Unknown error');
-    console.error('Backfill failed:', err);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Backfill';
-    setTimeout(function() { status.classList.add('hidden'); }, 8000);
-  }
-}
-
-async function loadAll() {
-  var gen = ++_loadGeneration;
-  var days = _selectedDays;
-  await Promise.all([loadSummary(gen, days), loadTrends(gen, days), loadAuthors(gen, days)]);
-}
-
-loadAll();
-</script>
+<script type="module" src="/static/js/pages/pr_metrics/index.js"></script>
 {% endblock %}

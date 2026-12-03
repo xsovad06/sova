@@ -1,4 +1,4 @@
-// Phone page (Home) entry point: wires the sections and keeps them current.
+// Phone page (Home), started by index.js: wires the sections and keeps them current.
 //
 // The glance tiles and Triage all are the Work header's own (work/header.js, the same element ids), fed with the
 // board payload by phone/summary.js, which also names every issue by its title; the search is the Work page's

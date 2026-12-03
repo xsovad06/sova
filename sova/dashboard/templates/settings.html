@@ -206,13 +206,9 @@
   </div>
 </div>
 
-<script type="application/json" id="settings-sections-data">[{% for section_id, group_ids in settings_sections.items() %}{"id": {{ section_id|tojson }}, "label": {{ settings_section_labels[section_id]|tojson }}, "groups": {{ group_ids|list|tojson }}}{{ "," if not loop.last }}{% endfor %}]</script>
+<script type="application/json" id="page-data">{{ {"sections": settings_sections_page_data()}|tojson }}</script>
 {% endblock %}
 
 {% block scripts %}
-<script type="module">
-import { init } from '/static/js/pages/settings/page.js';
-
-init().catch((e) => console.error('settings page: init failed', e));
-</script>
+<script type="module" src="/static/js/pages/settings/index.js"></script>
 {% endblock %}

@@ -137,6 +137,13 @@ SECTION_LABELS: dict[str, str] = {
     "server": "Server",
 }
 
+
+def sections_page_data() -> list[dict[str, object]]:
+    """The section list in the order the Settings page shows it, each with its label and groups: the `sections` value
+    of the page's page-data block, so the template serializes it whole with one `|tojson`."""
+    return [{"id": sid, "label": SECTION_LABELS[sid], "groups": list(groups)} for sid, groups in SECTIONS.items()]
+
+
 # The supervisor's 13 switches as the Supervisor page and the Settings Overview group them.
 SUPERVISOR_SWITCH_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
