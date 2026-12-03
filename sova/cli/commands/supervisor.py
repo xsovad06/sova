@@ -64,8 +64,8 @@ def status(
 
     # Show recent decisions
     async def _show_recent() -> None:
-        from sova.dashboard.services.supervisor_service import get_recent_decisions
         from sova.db.session import init_db
+        from sova.supervisor.decisions import get_recent_decisions
 
         await init_db(resolved)
         decisions = await get_recent_decisions(resolved, limit=10)

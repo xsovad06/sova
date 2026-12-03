@@ -21,9 +21,9 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sova.dashboard.services.supervisor_service import resolve_project_slug
 from sova.llm.client import invoke, resolve_model, runs_as_role
 from sova.llm.errors import LLMTimeoutError
+from sova.supervisor.decisions import resolve_project_slug
 from sova.utils.json import extract_json
 from sova.utils.logging import get_logger
 from sova.work.feed import FeedEventSeverity, emit_safe
@@ -557,7 +557,7 @@ class SupervisorPlanner:
     def _record_outcome(self, event_type: str) -> None:
         """Record a planner success/failure outcome for the dashboard health widget.
 
-        In-memory only (``supervisor_service._planner_health``), mirroring the
+        In-memory only (``sova.supervisor.decisions._planner_health``), mirroring the
         existing ephemeral ``_pending_plan`` pattern: rebuilt on the next poll
         cycle, never persisted to the database. Best-effort: never raises,
         since this is diagnostics, not load-bearing. Full detail (attempt
@@ -565,7 +565,7 @@ class SupervisorPlanner:
         line and feed event; this only tallies success/failure counts.
         """
         try:
-            from sova.dashboard.services.supervisor_service import record_planner_outcome
+            from sova.supervisor.decisions import record_planner_outcome
 
             project_slug = resolve_project_slug(self._config.github_repo, self._project_dir)
             record_planner_outcome(project_slug, event_type)

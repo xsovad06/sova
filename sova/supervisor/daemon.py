@@ -283,7 +283,7 @@ class SupervisorDaemon:
         Used when ``require_approval`` is True: the dashboard shows these for
         human approve/skip rather than the daemon acting on them directly.
         """
-        from sova.dashboard.services.supervisor_service import resolve_project_slug, set_pending_plan
+        from sova.supervisor.decisions import resolve_project_slug, set_pending_plan
 
         reasoning = plan.reasoning if plan else None
         deferred = [{"action": d.action, "issue": d.issue, "reason": d.reason} for d in plan.deferred] if plan else None

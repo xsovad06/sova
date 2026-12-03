@@ -10,9 +10,9 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.exc import OperationalError
 from structlog.testing import capture_logs
 
-from sova.dashboard.services.supervisor_service import get_decision_counts, get_planner_health, get_recent_decisions
 from sova.db.models import SupervisorDecision
 from sova.db.session import get_session
+from sova.supervisor.decisions import get_decision_counts, get_planner_health, get_recent_decisions
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
 # Every test in this module runs against the shared per-worker in-memory DB
@@ -57,20 +57,20 @@ def clear_planner_health():
     """Reset the in-memory planner health counters before and after each test.
 
     Planner health is deliberately not persisted to the database (see
-    ``supervisor_service._planner_health``), so it must be reset between
+    ``supervisor_decisions._planner_health``), so it must be reset between
     tests the same way ``_pending_plan`` is in ``TestMultiProjectPlanIsolation``.
     """
-    from sova.dashboard.services import supervisor_service
+    from sova.supervisor import decisions as supervisor_decisions
 
-    supervisor_service._planner_health.clear()
+    supervisor_decisions._planner_health.clear()
     yield
-    supervisor_service._planner_health.clear()
+    supervisor_decisions._planner_health.clear()
 
 
 @pytest.fixture
 def seed_planner_health():
     """Seed in-memory planner health counters for project_slug 'test/repo'."""
-    from sova.dashboard.services.supervisor_service import record_planner_outcome
+    from sova.supervisor.decisions import record_planner_outcome
 
     record_planner_outcome("test/repo", "success")
     record_planner_outcome("test/repo", "success")
@@ -611,7 +611,7 @@ class TestSupervisorPlan:
     @pytest.fixture(autouse=True)
     def clear_plan(self):
         """Reset the in-memory plan before and after each test."""
-        from sova.dashboard.services.supervisor_service import set_pending_plan
+        from sova.supervisor.decisions import set_pending_plan
 
         set_pending_plan([], project_slug="test/repo")
         yield
@@ -627,7 +627,7 @@ class TestSupervisorPlan:
         assert resp.json()["pending"] == []
 
     async def test_get_plan_with_decisions(self, app) -> None:
-        from sova.dashboard.services.supervisor_service import set_pending_plan
+        from sova.supervisor.decisions import set_pending_plan
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         decisions = [
@@ -661,7 +661,7 @@ class TestSupervisorPlan:
 
     async def test_get_plan_returns_empty_when_config_load_fails(self, app) -> None:
         """GET /plan returns empty plan when load_config raises."""
-        from sova.dashboard.services.supervisor_service import set_pending_plan
+        from sova.supervisor.decisions import set_pending_plan
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         # Set up a plan for a project, but simulate config load failure
@@ -685,7 +685,7 @@ class TestSupervisorPlan:
 
     async def test_approve_empty_plan_returns_zero(self, app) -> None:
         """approve_plan returns early with approved=0 when plan is empty."""
-        from sova.dashboard.services.supervisor_service import set_pending_plan
+        from sova.supervisor.decisions import set_pending_plan
 
         set_pending_plan([], project_slug="test/repo")
 
@@ -700,7 +700,7 @@ class TestSupervisorPlan:
         assert data["results"] == []
 
     async def test_approve_all_executes_decisions(self, app) -> None:
-        from sova.dashboard.services.supervisor_service import get_pending_plan, set_pending_plan
+        from sova.supervisor.decisions import get_pending_plan, set_pending_plan
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         decisions = [
@@ -723,7 +723,7 @@ class TestSupervisorPlan:
         assert get_pending_plan("test/repo") == []
 
     async def test_approve_selected_issues(self, app) -> None:
-        from sova.dashboard.services.supervisor_service import get_pending_plan, set_pending_plan
+        from sova.supervisor.decisions import get_pending_plan, set_pending_plan
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         decisions = [
@@ -750,7 +750,8 @@ class TestSupervisorPlan:
 
     async def test_a_setup_failure_restores_the_plan_without_overwriting_a_newer_one(self, app) -> None:
         """The plan is merged back, not replaced: a plan the daemon wrote while the engine was built is kept."""
-        from sova.dashboard.services.supervisor_service import PlanSetupError, get_pending_plan, set_pending_plan
+        from sova.dashboard.services.supervisor_service import PlanSetupError
+        from sova.supervisor.decisions import get_pending_plan, set_pending_plan
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         old = [ProgressionDecision(issue_number=42, action=ProgressionAction.SPAWN_RESEARCHER, role="researcher")]
@@ -775,7 +776,7 @@ class TestSupervisorPlan:
 
     async def test_approve_partial_failure_returns_502_with_results(self, app) -> None:
         """approve_plan returns 502 with the per-decision results when some decisions fail."""
-        from sova.dashboard.services.supervisor_service import get_pending_plan, set_pending_plan
+        from sova.supervisor.decisions import get_pending_plan, set_pending_plan
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         decisions = [
@@ -807,12 +808,7 @@ class TestSupervisorPlan:
     @pytest.mark.parametrize("body", [{}, {"issue_numbers": [42]}], ids=["approve-all", "approve-one"])
     async def test_an_engine_setup_failure_leaves_the_plan_unchanged(self, app, body: dict) -> None:
         """Building the adapter, session factory or engine fails: a 503, and no approved decision is lost."""
-        from sova.dashboard.services.supervisor_service import (
-            get_pending_plan,
-            get_plan_deferred,
-            get_plan_reasoning,
-            set_pending_plan,
-        )
+        from sova.supervisor.decisions import get_pending_plan, get_plan_deferred, get_plan_reasoning, set_pending_plan
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         decisions = [
@@ -838,7 +834,7 @@ class TestSupervisorPlan:
         assert get_plan_deferred("test/repo") == [{"issue": 9}]
 
     async def test_skip_removes_from_plan(self, app) -> None:
-        from sova.dashboard.services.supervisor_service import get_pending_plan, set_pending_plan
+        from sova.supervisor.decisions import get_pending_plan, set_pending_plan
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         decisions = [
@@ -899,8 +895,8 @@ class TestSupervisorDaemonRequireApproval:
 
     async def test_require_approval_stores_plan_without_executing(self, session_factory, tmp_path: Path) -> None:
         from sova.config.models import ProjectConfig, SupervisorConfig
-        from sova.dashboard.services.supervisor_service import get_pending_plan, set_pending_plan
         from sova.supervisor.daemon import SupervisorDaemon
+        from sova.supervisor.decisions import get_pending_plan, set_pending_plan
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         set_pending_plan([], project_slug="test/repo")
@@ -1108,19 +1104,19 @@ class TestMultiProjectPlanIsolation:
     @pytest.fixture(autouse=True)
     def clear_all_plans(self):
         """Reset all project plans before and after each test."""
-        from sova.dashboard.services import supervisor_service
+        from sova.supervisor import decisions as supervisor_decisions
 
-        supervisor_service._pending_plan.clear()
-        supervisor_service._plan_reasoning.clear()
-        supervisor_service._plan_deferred.clear()
+        supervisor_decisions._pending_plan.clear()
+        supervisor_decisions._plan_reasoning.clear()
+        supervisor_decisions._plan_deferred.clear()
         yield
-        supervisor_service._pending_plan.clear()
-        supervisor_service._plan_reasoning.clear()
-        supervisor_service._plan_deferred.clear()
+        supervisor_decisions._pending_plan.clear()
+        supervisor_decisions._plan_reasoning.clear()
+        supervisor_decisions._plan_deferred.clear()
 
     def test_plans_isolated_by_project(self) -> None:
         """Plans for different projects do not interfere with each other."""
-        from sova.dashboard.services.supervisor_service import get_pending_plan, set_pending_plan
+        from sova.supervisor.decisions import get_pending_plan, set_pending_plan
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         project_a_decisions = [
@@ -1141,11 +1137,7 @@ class TestMultiProjectPlanIsolation:
 
     def test_remove_plan_items_scoped_to_project(self) -> None:
         """remove_plan_items only affects the specified project."""
-        from sova.dashboard.services.supervisor_service import (
-            get_pending_plan,
-            remove_plan_items,
-            set_pending_plan,
-        )
+        from sova.supervisor.decisions import get_pending_plan, remove_plan_items, set_pending_plan
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         project_a_decisions = [
@@ -1174,11 +1166,7 @@ class TestMultiProjectPlanIsolation:
 
     def test_plan_reasoning_and_deferred_isolated(self) -> None:
         """Reasoning and deferred lists are also project-scoped."""
-        from sova.dashboard.services.supervisor_service import (
-            get_plan_deferred,
-            get_plan_reasoning,
-            set_pending_plan,
-        )
+        from sova.supervisor.decisions import get_plan_deferred, get_plan_reasoning, set_pending_plan
 
         set_pending_plan([], project_slug="test/repo", reasoning="Test reasoning", deferred=[{"action": "test"}])
         set_pending_plan([], project_slug="other/repo", reasoning="Other reasoning", deferred=[{"action": "other"}])
@@ -1190,7 +1178,7 @@ class TestMultiProjectPlanIsolation:
 
     def test_empty_github_repo_uses_empty_string_key(self) -> None:
         """Projects with no github_repo use empty string as key."""
-        from sova.dashboard.services.supervisor_service import get_pending_plan, set_pending_plan
+        from sova.supervisor.decisions import get_pending_plan, set_pending_plan
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         decisions = [

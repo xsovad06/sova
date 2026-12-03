@@ -165,7 +165,7 @@ class TestSupervisorPollCommand:
 class TestSupervisorStatusAsyncPath:
     """Tests that exercise the async _show_recent() path without mocking asyncio.run."""
 
-    @patch("sova.dashboard.services.supervisor_service.get_recent_decisions", new_callable=AsyncMock, return_value=[])
+    @patch("sova.supervisor.decisions.get_recent_decisions", new_callable=AsyncMock, return_value=[])
     @patch("sova.db.session.init_db", new_callable=AsyncMock)
     @patch(_PATCH_LOAD_CONFIG)
     def test_status_enabled_no_decisions(self, mock_config, mock_init_db, mock_decisions) -> None:
@@ -175,7 +175,7 @@ class TestSupervisorStatusAsyncPath:
         assert "No recent decisions" in result.output
 
     @patch(
-        "sova.dashboard.services.supervisor_service.get_recent_decisions",
+        "sova.supervisor.decisions.get_recent_decisions",
         new_callable=AsyncMock,
         return_value=[
             {
@@ -197,7 +197,7 @@ class TestSupervisorStatusAsyncPath:
         assert "42" in result.output
 
     @patch(
-        "sova.dashboard.services.supervisor_service.get_recent_decisions",
+        "sova.supervisor.decisions.get_recent_decisions",
         new_callable=AsyncMock,
         return_value=[
             {

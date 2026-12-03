@@ -1345,13 +1345,14 @@ class TestFormerlyOkWithErrorEndpoints:
         self, client: AsyncClient
     ) -> None:
         from sova.dashboard.services import supervisor_service
+        from sova.supervisor import decisions as supervisor_decisions
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         decisions = [
             ProgressionDecision(issue_number=42, action=ProgressionAction.SPAWN_RESEARCHER, role="researcher"),
             ProgressionDecision(issue_number=43, action=ProgressionAction.SPAWN_DEVELOPER, role="developer"),
         ]
-        supervisor_service.set_pending_plan(decisions, project_slug="test/repo")
+        supervisor_decisions.set_pending_plan(decisions, project_slug="test/repo")
         results = [
             {"ok": True, "run_id": 1},
             {"ok": False, "error": "Decision failed", "issue_number": 43},
@@ -1367,16 +1368,16 @@ class TestFormerlyOkWithErrorEndpoints:
             detail = resp.json()["detail"]
             assert detail["message"] == "Some approved decisions failed to execute"
             assert detail["results"] == results
-            assert supervisor_service.get_pending_plan("test/repo") == []
+            assert supervisor_decisions.get_pending_plan("test/repo") == []
         finally:
-            supervisor_service.set_pending_plan([], project_slug="test/repo")
+            supervisor_decisions.set_pending_plan([], project_slug="test/repo")
 
     async def test_plan_approve_failure_detail_never_carries_exception_text(self, client: AsyncClient) -> None:
-        from sova.dashboard.services import supervisor_service
+        from sova.supervisor import decisions as supervisor_decisions
         from sova.supervisor.progression import ProgressionAction, ProgressionDecision
 
         decisions = [ProgressionDecision(issue_number=42, action=ProgressionAction.SPAWN_DEVELOPER, role="developer")]
-        supervisor_service.set_pending_plan(decisions, project_slug="test/repo")
+        supervisor_decisions.set_pending_plan(decisions, project_slug="test/repo")
         try:
             with (
                 patch("sova.dashboard.routers.supervisor.load_config", return_value=MagicMock(github_repo="test/repo")),
@@ -1399,7 +1400,7 @@ class TestFormerlyOkWithErrorEndpoints:
             assert resp.json()["detail"]["results"] == [{"ok": False, "error": "Decision failed", "issue_number": 42}]
             assert "ghp_SECRET" not in resp.text
         finally:
-            supervisor_service.set_pending_plan([], project_slug="test/repo")
+            supervisor_decisions.set_pending_plan([], project_slug="test/repo")
 
     async def test_a_rejected_setting_value_is_a_422_not_a_200_error_body(self, client: AsyncClient) -> None:
         resp = await client.post("/api/settings/config", json={"key": "supervisor.auto_triage", "value": "maybe"})

@@ -35,7 +35,7 @@ def _mock_session_factory() -> MagicMock:
     ``_get_recent_failures``, ``_get_issue_health``) open a real
     session/transaction, so a bare ``MagicMock()`` here leaves an unawaited
     coroutine behind on every test that exercises those paths. ``_record_outcome()``
-    itself is in-memory only (``supervisor_service.record_planner_outcome``) and
+    itself is in-memory only (``supervisor_decisions.record_planner_outcome``) and
     does not touch the session factory. Matches the pattern already used in
     ``TestGetResourceSnapshot``.
     """
