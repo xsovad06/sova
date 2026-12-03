@@ -1358,7 +1358,7 @@ class TestNonEnforcingCallers:
             patch.object(agent_approval, "_clear_handoff_for_issue"),
             patch("sova.runs.lifecycle.start_agent", start),
         ):
-            result = await agent_approval.resume_from_approval(5, autonomous=False)
+            result = await agent_approval.resume_from_approval(5)
         assert result["resumed_from"] == 5
         _assert_not_enforced(start)
 

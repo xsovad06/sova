@@ -567,7 +567,8 @@ def _item_owner(
     is assigned only to them (never on Jira, whose assignee is not a GitHub login): the same order as
     ``check_ownership()``. The owner is a note on the card, not a lock: a person's button runs as *github_user*
     whoever owns the item, and only autonomous work leaves it alone (``check_write_ownership()``). *github_user*
-    is empty while ``supervisor.respect_ownership`` is off, which names no owner.
+    is empty while ``supervisor.respect_ownership`` is off, which names no owner: checked here, not left to how
+    ``pr_owned_by_other()`` and ``issue_owned_by_other()`` treat an empty login.
     """
     if not github_user or state in _OWNER_EXEMPT_STATES:
         return ""
@@ -1044,8 +1045,6 @@ async def get_work_items(project_dir: Path | None = None) -> dict:
         "slots_available": max(0, max_concurrent - agents_running),
         "max_concurrent": max_concurrent,
         "agents_running": agents_running,
-        # The configured login every action runs as, which the card's owner note names ("actions run as"); never
-        # a detected gh or browser login.
         "github_user": github_user,
         # The login the owner note compares assignees with: "" while it is off or on Jira (#1594).
         "owner_check_user": "" if is_jira else owner_check_user,

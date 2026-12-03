@@ -54,7 +54,7 @@ export async function startFromSearch(entry) {
   if (!(await sovaConfirm(label + ' #' + entry.number + '?', {
     title: label, confirmText: label, details: entry.title ? [entry.title] : [],
   }))) return;
-  await runTrackedAction(_KEY, 'Starting #' + entry.number, function() { return startOrQueue(entry.number, role); });
+  await runTrackedAction(_KEY, 'Starting #' + entry.number, function() { return startOrQueue(entry.number, role, entry.owner || ''); });
   await loadRunning();
 }
 

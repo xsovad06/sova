@@ -6,6 +6,7 @@ patches the one it needs back to an answer of its own.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -171,10 +172,14 @@ class TestGhLoginMismatch:
             patch(_CONFIG, return_value=_config()),
             patch(_AUTHOR, AsyncMock(return_value="bob")),
             patch("sova.utils.gh.get_acting_gh_login", AsyncMock(return_value="carol")),
+            capture_logs() as logs,
         ):
             refusal = await _refusal("7", tmp_path, autonomous=False, pr_number=12)
         assert refusal is not None
         assert refusal["code"] == GH_LOGIN_MISMATCH
+        assert not [entry for entry in logs if entry["event"] == "write_ownership.operator_start"], (
+            "a refused start never went ahead on the other login's PR"
+        )
 
     async def test_applies_to_a_start_with_no_issue_and_no_pr(self, tmp_path: Path) -> None:
         with (
@@ -335,293 +340,256 @@ class TestAPersonsStartGoesAhead:
             capture_logs() as logs,
         ):
             ownership = await check_write_ownership("7", tmp_path, autonomous=False, pr_number=12)
-        assert (ownership.refusal, ownership.foreign) == (None, True)
-        started = [entry for entry in logs if entry["event"] == "write_ownership.foreign_start"]
-        assert [(entry["owner"], entry["pr"], entry["autonomous"]) for entry in started] == [("bob", 12, False)]
+        assert ownership.refusal is None
+        assert ownership.other_owner == "bob"
+        assert [entry["owner"] for entry in logs if entry["event"] == "write_ownership.operator_start"] == ["bob"]
 
     async def test_an_issue_assigned_to_another_login_is_not_refused(self, tmp_path: Path) -> None:
         with patch(_CONFIG, return_value=_config()):
             ownership = await check_write_ownership("7", tmp_path, autonomous=False, task=MagicMock(assignees=["bob"]))
-        assert (ownership.refusal, ownership.foreign) == (None, True)
+        assert ownership.refusal is None
+        assert ownership.other_owner == "bob"
 
-    async def test_an_own_or_unknown_pr_is_not_foreign(self, tmp_path: Path) -> None:
+    async def test_an_own_or_unknown_pr_names_no_other_owner(self, tmp_path: Path) -> None:
         for author in ("alice", ""):
             with patch(_CONFIG, return_value=_config()), patch(_AUTHOR, AsyncMock(return_value=author)):
                 ownership = await check_write_ownership("", tmp_path, autonomous=False, pr_number=12)
-            assert (ownership.refusal, ownership.foreign) == (None, False)
+            assert (ownership.refusal, ownership.other_owner) == (None, "")
 
-    async def test_a_lookup_that_names_no_owner_is_still_a_foreign_start(self, tmp_path: Path) -> None:
-        """The operator flag follows the refusal, not the owner's login, which a lookup may leave empty."""
-        refusal = {"error": "owned", "code": OWNED_BY_OTHER, "owner": None}
-        with (
-            patch(_CONFIG, return_value=_config()),
-            patch("sova.runs.validation._ownership_refusal", AsyncMock(return_value=refusal)),
-        ):
-            ownership = await check_write_ownership("7", tmp_path, autonomous=False, pr_number=12)
-        assert (ownership.refusal, ownership.foreign) == (None, True)
-
-    async def test_a_gh_login_mismatch_is_not_logged_as_a_foreign_start(self, tmp_path: Path) -> None:
-        with (
-            patch(_CONFIG, return_value=_config()),
-            patch(_AUTHOR, AsyncMock(return_value="bob")),
-            patch("sova.utils.gh.gh_login_mismatch", AsyncMock(return_value="gh acts as carol")),
-            capture_logs() as logs,
-        ):
-            ownership = await check_write_ownership("7", tmp_path, autonomous=False, pr_number=12)
-        assert ownership.refusal["code"] == GH_LOGIN_MISMATCH
-        assert not [entry for entry in logs if entry["event"] == "write_ownership.foreign_start"]
-
-    @pytest.mark.parametrize("autonomous", [True, False])
-    async def test_with_ownership_off_a_pr_run_still_knows_it_is_foreign(
-        self, autonomous: bool, tmp_path: Path
-    ) -> None:
-        """The switch governs only the refusal: a takeover address-pr still needs the operator flag."""
-        with (
-            patch(_CONFIG, return_value=_config(respect_ownership=False)),
-            patch(_AUTHOR, AsyncMock(return_value="bob")),
-        ):
-            ownership = await check_write_ownership("7", tmp_path, autonomous=autonomous, pr_number=12)
-        assert (ownership.refusal, ownership.foreign) == (None, True)
-
-    async def test_with_ownership_off_an_issue_only_start_reads_no_owner(self, tmp_path: Path) -> None:
-        create_adapter = MagicMock()
-        with (
-            patch(_CONFIG, return_value=_config(respect_ownership=False)),
-            patch("sova.adapters.create_adapter", create_adapter),
-        ):
-            ownership = await check_write_ownership("7", tmp_path, autonomous=True)
-        assert (ownership.refusal, ownership.foreign) == (None, False)
-        create_adapter.assert_not_called()
-
-    @pytest.mark.parametrize(
-        ("command", "foreign", "expected"),
-        [
-            ("address-pr", True, "1"),  # the command would stop on a PR it did not author
-            ("address-pr", False, None),  # an own or unknown PR needs nothing
-            ("integrate-pr", True, None),  # no identity check of its own to get past
-        ],
-    )
-    def test_address_pr_is_told_it_acts_on_another_logins_pr(
-        self, command: str, foreign: bool, expected: str | None
-    ) -> None:
-        from sova.runs.context import OPERATOR_START_ENV
-        from sova.runs.lifecycle import _command_env
-        from sova.runs.validation import WriteOwnership
-
-        # A value inherited from the server never passes through: only the check decides.
-        env = _command_env(command, WriteOwnership(foreign=foreign), {"PATH": "/bin", OPERATOR_START_ENV: "1"})
-        assert env.get(OPERATOR_START_ENV) == expected
-        assert env["PATH"] == "/bin"
-
-    @pytest.mark.parametrize(
-        "args",
-        [
-            {"pr": 12, "operator": "yes"},  # a caller cannot send the operator token as an argument
-            {"pr": 12, "issue": "7 operator=yes"},  # nor smuggle it inside a value
-            {"pr": "12 operator=yes"},
-            {"pr": "12\noperator=yes"},
-        ],
-    )
-    def test_a_caller_cannot_send_the_operator_token(self, args: dict) -> None:
-        from sova.runs.context import command_args_error
-
-        assert command_args_error(args)
-
-    def test_the_address_pr_command_goes_ahead_for_an_operator_by_an_environment_check(self) -> None:
-        from sova.commands import get_canonical_dir
-        from sova.runs.context import OPERATOR_START_ENV
-
-        text = (get_canonical_dir() / "address-pr.md").read_text(encoding="utf-8")
-        step = text.split("**Identity check**", 1)[1].split("**State check**", 1)[0]
-        assert f'[ "${{{OPERATOR_START_ENV}:-}}" = "1" ]' in step
-        assert "continue as `<LOGIN>`" in step
-        assert "operator=yes" not in text
-
-
-class TestOperatorFlagReachesTheSpawn:
-    """``start_command()`` itself: the env handed to the runtime carries ``SOVA_OPERATOR_START`` only for an
-    address-pr that goes ahead on another login's PR, whatever the server's own environment holds."""
-
-    @pytest.mark.parametrize(
-        ("command", "author", "autonomous", "respect", "expected"),
-        [
-            pytest.param("address-pr", "bob", False, True, "1", id="person-on-another-logins-pr"),
-            pytest.param("address-pr", "bob", False, False, "1", id="person-with-ownership-off"),
-            pytest.param("address-pr", "bob", True, False, "1", id="takeover-with-ownership-off"),
-            pytest.param("address-pr", "alice", False, True, None, id="person-on-own-pr"),
-            pytest.param("address-pr", "", True, True, None, id="automatic-start-whose-lookup-failed-open"),
-            pytest.param("integrate-pr", "bob", False, True, None, id="other-command"),
-        ],
-    )
-    @pytest.mark.partial_patch("load_config", "only the ownership check's config varies; the rest reads the project")
-    async def test_spawn_env(
-        self,
-        project_agents: object,
-        fake_runtime: object,
-        fake_gh: object,
-        git_project: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        command: str,
-        author: str,
-        autonomous: bool,
-        respect: bool,
-        expected: str | None,
-    ) -> None:
-        from sova.runs.context import OPERATOR_START_ENV
-        from sova.runs.lifecycle import start_command
-        from tests.process_fakes import add_issue_worktree
-
-        add_issue_worktree(git_project, "42", "feat/issue-42")
-        fake_gh.respond("headRefOid", stdout="abc123\n")
-        monkeypatch.setenv(OPERATOR_START_ENV, "1")  # leaked into the server, e.g. by a debugging operator
-        monkeypatch.setattr(_CONFIG, lambda _: _config(respect_ownership=respect))
-        monkeypatch.setattr(_AUTHOR, AsyncMock(return_value=author))
-        from sova.adapters.base import Task
-
-        adapter = MagicMock()
-        adapter.get_task = AsyncMock(return_value=Task(id="42", title="t", assignees=[]))  # unassigned: no owner
-        monkeypatch.setattr("sova.adapters.create_adapter", MagicMock(return_value=adapter))
-
-        result = await start_command(command, {"issue": "42", "pr": 10}, autonomous=autonomous)
-
-        assert result["status"] == "started"
-        assert fake_runtime.last_spawn["env"].get(OPERATOR_START_ENV) == expected
-
-    def test_an_agent_start_never_passes_the_flag_on(self) -> None:
-        """``start_agent()`` spawns ``sova run``, whose steps never need the flag, so its child env is scrubbed."""
-        import inspect
-
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.context import OPERATOR_START_ENV
-
-        assert agent_lifecycle._without_operator_flag({OPERATOR_START_ENV: "1", "PATH": "/bin"}) == {"PATH": "/bin"}
-        assert "env=_without_operator_flag(" in inspect.getsource(agent_lifecycle.start_agent)
-
-
-class TestItemOwnerNote:
-    """The card's owner note is off whenever the ownership check is (an empty ``github_user``)."""
-
-    @pytest.mark.parametrize(("github_user", "expected"), [("alice", "bob"), ("", "")])
-    def test_a_pr_names_its_author_only_while_the_check_is_on(self, github_user: str, expected: str) -> None:
-        from sova.dashboard.services.work_item_service import _item_owner
-        from sova.work.state import WorkItemState
-
-        facts = MagicMock(pr_author="bob")
-        owner = _item_owner(
-            WorkItemState.PR_AWAITING_REVIEW, facts, [], github_user=github_user, compare_assignees=False
-        )
-        assert owner == expected
-
-    @pytest.mark.parametrize(
-        ("state", "author", "assignees", "compare_assignees", "expected"),
-        [
-            # Own PR on an issue assigned only to others: the PR author decides, as check_ownership() does.
-            (WorkItemState.PR_AWAITING_REVIEW, "alice", ["bob"], True, ""),
-            # A finished or running item names no owner, whoever opened it.
-            (WorkItemState.AGENT_RUNNING, "bob", [], True, ""),
-            (WorkItemState.MERGED, "bob", [], True, ""),
-            (WorkItemState.DONE, "bob", [], True, ""),
-            # No PR author: the assignees decide, but never on Jira.
-            (WorkItemState.PR_AWAITING_REVIEW, "", ["bob", "carol"], True, "bob, carol"),
-            (WorkItemState.PR_AWAITING_REVIEW, "", ["bob"], False, ""),
-            # Jira still compares the forge PR author.
-            (WorkItemState.PR_AWAITING_REVIEW, "bob", [], False, "bob"),
-        ],
-    )
-    def test_owner_note_edges(
-        self, state: WorkItemState, author: str, assignees: list[str], compare_assignees: bool, expected: str
-    ) -> None:
-        from sova.dashboard.services.work_item_service import _item_owner
-
-        owner = _item_owner(
-            state, MagicMock(pr_author=author), assignees, github_user="alice", compare_assignees=compare_assignees
-        )
-        assert owner == expected
-
-
-class TestStartFunctionsFailClosed:
-    """Every start function treats a caller that does not say who asked as automation."""
-
-    def test_the_start_functions_are_automatic_unless_a_person_is_named(self) -> None:
+    async def test_the_start_functions_fail_closed_unless_told_a_person_asked(self) -> None:
+        """A caller that does not choose is automatic, so a new automatic path cannot write to another login's PR."""
         import inspect
 
         from sova.runs import lifecycle as agent_lifecycle
 
         for start in (agent_lifecycle.start_agent, agent_lifecycle.start_command):
-            assert inspect.signature(start).parameters["autonomous"].default is True
+            parameter = inspect.signature(start).parameters["autonomous"]
+            assert parameter.default is True
+            assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
 
-    def test_every_start_call_names_who_asked(self) -> None:
-        """A new caller cannot rely on the default by accident: each call in ``sova/`` of a start function, or of a
-        helper that passes the flag on, passes ``autonomous`` (or spreads a dict that carries it), also under an
-        import alias and inside ``lifecycle.py`` itself."""
+    def test_every_caller_says_whether_a_person_asked(self) -> None:
+        """Each start in ``sova/`` passes ``autonomous`` explicitly, and only a person's paths pass False."""
         import ast
 
-        import sova
-
-        starters = {"start_agent", "start_command", "execute_action", "_start_action", "resume_from_approval"}
-        root = Path(sova.__file__).parent
-        missing = []
-        for path in sorted(root.rglob("*.py")):
+        root = Path(__file__).resolve().parents[1]
+        flags: dict[str, set[object]] = {}
+        dynamic: list[str] = []
+        starts = {"start_agent", "start_command", "_get_start_command"}
+        for path in sorted((root / "sova").rglob("*.py")):
             tree = ast.parse(path.read_text(encoding="utf-8"))
-            aliases = {
+            # An aliased import (``from ... import start_agent as _start``) is a start under its new name too.
+            names = starts | {
                 alias.asname
                 for node in ast.walk(tree)
                 if isinstance(node, ast.ImportFrom)
                 for alias in node.names
-                if alias.name in starters and alias.asname
+                if alias.name in starts and alias.asname
             }
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Call):
                     continue
                 func = node.func
+                if isinstance(func, ast.Call):  # the workflow runner's lazy ``_get_start_command()(...)``
+                    func = func.func
                 name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-                if name not in starters | aliases:
+                if name not in names or not node.args + node.keywords:
                     continue
-                names = {kw.arg for kw in node.keywords}
-                spread = {
-                    key.value
-                    for kw in node.keywords
-                    if kw.arg is None and isinstance(kw.value, ast.Dict)
-                    for key in kw.value.keys
-                    if isinstance(key, ast.Constant)
-                }
-                if "autonomous" not in names | spread:
-                    missing.append(f"{path.relative_to(root)}:{node.lineno}")
-        assert not missing, f"start call without autonomous=: {missing}"
+                flag = next((kw.value for kw in node.keywords if kw.arg == "autonomous"), None)
+                if flag is not None and not isinstance(flag, ast.Constant):
+                    dynamic.append(path.relative_to(root).as_posix())
+                    continue
+                value = flag.value if flag is not None else None
+                flags.setdefault(path.relative_to(root).as_posix(), set()).add(value)
+        # Only start_command() forwarding its own caller's flag to start_agent() (the Codex address-pr route) and the
+        # workflow runner (``DAGExecutor._autonomous_node()``: a first node of a person's workflow is theirs, a later
+        # one automatic) pass a variable; every other start names a literal True or False a reader can see.
+        assert sorted(dynamic) == ["sova/core/dag.py", "sova/runs/lifecycle.py"], (
+            "a start whose flag a reader cannot see: pass True or False"
+        )
+        assert not [path for path, values in flags.items() if None in values], "a start that does not choose"
+        assert sorted(path for path, values in flags.items() if False in values) == [
+            "sova/dashboard/routers/agents.py",
+            "sova/dashboard/routers/queue.py",
+            "sova/dashboard/routers/spec.py",
+            "sova/dashboard/services/batch_service.py",
+            "sova/dashboard/services/conversation_actions.py",
+            "sova/runs/approval.py",
+            "sova/runs/handoff_store.py",
+        ]
+        assert sorted(path for path, values in flags.items() if True in values) == [
+            "sova/runs/handoff.py",
+            "sova/runs/recovery.py",
+            "sova/supervisor/progression.py",
+        ]
 
-    def test_the_helpers_that_pass_the_flag_on_have_no_default(self) -> None:
-        import inspect
+    @pytest.mark.parametrize(
+        ("command", "autonomous", "expected"),
+        [
+            # the command would stop on a PR it did not author; on its own PR the variable changes nothing
+            ("address-pr", False, "1"),
+            ("integrate-pr", False, None),  # no identity check of its own to get past
+            ("address-pr", True, None),  # never for automatic work
+        ],
+    )
+    def test_address_pr_is_told_a_person_started_it(self, command: str, autonomous: bool, expected: str | None) -> None:
+        """Every person's address-pr gets the variable, not only one the gate found on another login's PR: the gate
+        reads the issue's assignees for an issue-only start, names nobody with ``respect_ownership`` off, and fails
+        open, while the command reads the PR author itself."""
+        from sova.core.ownership import OPERATOR_START_ENV
+        from sova.runs.lifecycle import _command_spawn_env
 
-        from sova.runs import approval, handoff_store
+        env = {"PATH": "/bin"}
+        child = _command_spawn_env(command, env, autonomous=autonomous)
+        assert child is not None
+        assert child.get(OPERATOR_START_ENV) == expected
+        assert env == {"PATH": "/bin"}, "the caller's environment is not changed"
 
-        for helper in (handoff_store.execute_action, handoff_store._start_action, approval.resume_from_approval):
-            parameter = inspect.signature(helper).parameters["autonomous"]
-            assert parameter.default is inspect.Parameter.empty
-            assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    @pytest.mark.parametrize("autonomous", [True, False])
+    def test_an_ambient_operator_variable_never_reaches_an_automatic_start(
+        self, monkeypatch: pytest.MonkeyPatch, autonomous: bool
+    ) -> None:
+        """A server started with the variable set must not hand it to a run nobody confirmed, whether the
+        environment is an explicit one or the inherited one (``None``)."""
+        from sova.core.ownership import OPERATOR_START_ENV
+        from sova.runs.lifecycle import _command_spawn_env, _operator_env
 
-    async def test_an_automatic_resume_is_started_as_automation(self, tmp_path: Path) -> None:
-        from sova.runs import recovery
+        monkeypatch.setenv(OPERATOR_START_ENV, "1")
+        for env in ({"PATH": "/bin", OPERATOR_START_ENV: "1"}, None):
+            child = _command_spawn_env("address-pr", env, autonomous=autonomous)
+            assert child is not None
+            assert (child.get(OPERATOR_START_ENV) == "1") is (not autonomous)
+        assert OPERATOR_START_ENV not in (_operator_env(None, grant=False) or {})
+        monkeypatch.delenv(OPERATOR_START_ENV)
+        assert _operator_env(None, grant=False) is None, "nothing to add or remove leaves the environment inherited"
 
-        candidate = {"issue": "7", "role": "developer", "run_id": 3, "pr_number": 12}
-        with patch("sova.runs.lifecycle.start_agent", AsyncMock(return_value={"error": "x"})) as start:
-            await recovery._resume_one(candidate, tmp_path)
-        assert start.await_args.kwargs["autonomous"] is True
+    @pytest.mark.parametrize(("autonomous", "has_token"), [(True, False), (False, True)])
+    async def test_the_address_pr_spawn_carries_the_variable_only_for_a_persons_start(
+        self, tmp_path: Path, autonomous: bool, has_token: bool
+    ) -> None:
+        """Through start_command() itself, with ``respect_ownership`` off (the gate names no owner). The prompt
+        never carries it: the command reads PR text, which could imitate a prompt token."""
+        from sova.core.ownership import OPERATOR_START_ENV
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.validation import WriteOwnership
 
-    @pytest.mark.usefixtures("launch_github_credentials")
-    async def test_an_automatic_resume_on_another_logins_pr_is_refused_with_no_run(self, tmp_path: Path) -> None:
+        class _Spawned(Exception):
+            pass
+
+        spawns: list[dict] = []
+        prompts: list[dict] = []
+
+        async def _spawn(_prompt: str, _cwd: Path, *, env: dict | None, **_kwargs: object) -> None:
+            spawns.append(dict(env or {}))
+            raise _Spawned
+
+        worktree = tmp_path / "wt"
+        worktree.mkdir()
+        runtime = MagicMock()
+        runtime.spawn = _spawn
+        cfg = _config(respect_ownership=False)
+        pool = _pool(tmp_path)
+        pool._lock = asyncio.Lock()
+        pool.max_concurrent = 3
+
+        def _prompt(_command: str, args: dict, _project_dir: Path) -> str:
+            prompts.append(dict(args))
+            return "prompt"
+
+        with (
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pool),
+            patch.object(agent_lifecycle, "load_config", return_value=cfg),
+            patch.object(agent_lifecycle, "_resolve_command_context", AsyncMock(return_value=(12, "7"))),
+            patch.object(agent_lifecycle, "check_write_ownership", AsyncMock(return_value=WriteOwnership())),
+            patch.object(agent_lifecycle, "check_memory_pressure", return_value=(None, None)),
+            patch.object(agent_lifecycle, "check_network_connectivity", return_value=(None, None)),
+            patch.object(agent_lifecycle, "check_stale_command", return_value=None),
+            patch.object(agent_lifecycle, "_check_issue_conflict", AsyncMock(return_value=None)),
+            patch.object(agent_lifecycle, "_resolve_branch_name", AsyncMock(return_value="feat/x")),
+            patch.object(agent_lifecycle, "_resolve_issue_worktree", AsyncMock(return_value=worktree)),
+            patch.object(agent_lifecycle, "_resolve_command_prompt", side_effect=_prompt),
+            patch("sova.runs.context.load_config", return_value=cfg),
+            patch("sova.runs.mcp_token.load_config", return_value=cfg),
+            patch.object(agent_lifecycle, "_resolve_project_gh_env", AsyncMock(return_value={"PATH": "/bin"})),
+            patch.object(agent_lifecycle, "_create_task_run", AsyncMock(return_value=5)),
+            patch.object(agent_lifecycle, "_finalize_orphaned_run", AsyncMock()),
+            patch.object(agent_lifecycle, "_project_runtime_async", AsyncMock(return_value=runtime)),
+            patch("sova.runs.db._capture_pr_head_sha", AsyncMock(return_value="abc")),
+            patch("sova.runs.db._capture_worktree_head_sha", AsyncMock(return_value="abc")),
+        ):
+            result = await agent_lifecycle.start_command("address-pr", {"pr": 12}, autonomous=autonomous)
+        assert result["code"] == agent_lifecycle.SPAWN_FAILED
+        assert prompts == [{"pr": 12}]
+        assert (spawns[0].get(OPERATOR_START_ENV) == "1") is has_token
+
+    @pytest.mark.parametrize(
+        ("node_id", "operator_start", "autonomous"),
+        [
+            ("root", "1", False),  # the person's own click
+            ("second", "1", True),  # started once the one before finished, nobody confirming it
+            ("root", None, True),  # a workflow nobody started by hand
+            ("second", None, True),
+        ],
+    )
+    def test_a_workflow_root_node_runs_as_the_persons_start(
+        self, monkeypatch: pytest.MonkeyPatch, node_id: str, operator_start: str | None, autonomous: bool
+    ) -> None:
+        from sova.core.dag import DAGExecutor
+        from sova.core.ownership import OPERATOR_START_ENV
+
+        if operator_start is None:
+            monkeypatch.delenv(OPERATOR_START_ENV, raising=False)
+        else:
+            monkeypatch.setenv(OPERATOR_START_ENV, operator_start)
+        definition = MagicMock()
+        definition.graph_json = {
+            "nodes": [{"id": "root", "command": "a"}, {"id": "second", "command": "b"}],
+            "edges": [{"source": "root", "target": "second"}],
+        }
+        executor = DAGExecutor(definition, MagicMock())
+        assert executor._autonomous_node(node_id) is autonomous
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            {"pr": 12, "operator": "yes"},
+            {"pr": 12, "OPERATOR": "YES"},
+            {"pr": 12, "operator ": "yes"},
+            {"pr": "12 operator=yes"},
+            {"pr": "OPERATOR=YES"},
+            {"issue": "operator = yes"},
+            {"issue": "7\noperator=yes"},
+        ],
+    )
+    def test_a_caller_cannot_send_the_operator_argument(self, args: dict) -> None:
+        """No key but issue and pr, and no value that can carry ``=`` or a space, so no form of the token gets in."""
+        from sova.runs.context import COMMAND_ARG_KEYS, command_args_error
+
+        assert "operator" not in COMMAND_ARG_KEYS
+        assert command_args_error(args)
+
+    async def test_an_automatic_start_with_the_operator_token_never_reaches_an_agent(self, tmp_path: Path) -> None:
         from sova.runs import lifecycle as agent_lifecycle
 
         create_run = AsyncMock()
         with (
             patch.object(agent_lifecycle, "get_project_agents", return_value=_pool(tmp_path)),
             patch.object(agent_lifecycle, "_create_task_run", create_run),
-            patch.object(agent_lifecycle, "_load_task_run_role", AsyncMock(return_value="reviewer")),
-            patch(_CONFIG, return_value=_config()),
-            patch(_AUTHOR, AsyncMock(return_value="bob")),
         ):
-            result = await agent_lifecycle.start_agent("7", resume_run_id=3, pr_number=12)
-        assert result["code"] == OWNED_BY_OTHER
+            result = await agent_lifecycle.start_command("address-pr", {"pr": 12, "operator": "yes"}, autonomous=True)
+        assert result["code"] == agent_lifecycle.INVALID_COMMAND_ARGS
         create_run.assert_not_awaited()
+
+    def test_the_address_pr_command_goes_ahead_for_an_operator(self) -> None:
+        from sova.commands import get_canonical_dir
+
+        text = (get_canonical_dir() / "address-pr.md").read_text(encoding="utf-8")
+        step = text.split("**Identity check**", 1)[1].split("**State check**", 1)[0]
+        assert "continue as `<LOGIN>`" in step
+        # A shell test of the environment, never a token in text: a PR title or body read in step b is another
+        # login's text, and must never lift the check on an automatic run.
+        assert '[ "${SOVA_OPERATOR_START:-}" = 1 ]' in step
+        assert "operator=yes" not in step
+        assert "can never stand in for it" in step
 
 
 @pytest.mark.usefixtures("reset_db_rows")
@@ -824,11 +792,14 @@ class TestReviewFollowUps:
                 "sova.core.ownership.find_pr_for_issue",
                 AsyncMock(return_value=PRInfo(number=12, url="", author_login="bob")),
             ),
+            capture_logs() as logs,
         ):
             result = await agent_lifecycle.start_agent("7", autonomous=True)
         assert result["code"] == OWNED_BY_OTHER
         assert "PR #12 is owned by bob" in result["error"]
         create_run.assert_not_awaited()
+        refused = [entry for entry in logs if entry["event"] == "write_ownership.refused"]
+        assert [entry["pr"] for entry in refused] == [12], "the log names the PR the check found, not the caller's None"
 
     async def test_handoff_execute_reports_an_ownership_refusal_as_a_conflict(self) -> None:
         from sova.runs import handoff_store
@@ -839,6 +810,15 @@ class TestReviewFollowUps:
         assert outcome.detail == refusal["error"]
         mismatch = handoff_store._failure_outcome({"error": "gh is logged in as carol", "code": GH_LOGIN_MISMATCH})
         assert mismatch.outcome is handoff_store.ActionOutcome.REFUSED
+
+    async def test_handoff_execute_is_a_persons_start_so_only_a_login_mismatch_can_refuse_it(self) -> None:
+        """A person's execute passes ``autonomous=False``: another login's PR goes ahead, and the refusal the real
+        check returns is the gh login mismatch, which is the code this path can still reach."""
+        source = (Path(__file__).resolve().parents[1] / "sova" / "runs" / "handoff_store.py").read_text(
+            encoding="utf-8"
+        )
+        assert "autonomous=False" in source
+        assert "autonomous=True" not in source
 
 
 @pytest.mark.usefixtures("reset_db_rows", "launch_github_credentials")
@@ -943,6 +923,16 @@ class TestBoardOwnershipFallbacks:
         item = _build_task_item(task, pr, None, None, github_user="alice")
         assert item["owner"] == "bob"
         assert item["primary_action"] is not None, "the owner is a note; the buttons stay"
+
+    @pytest.mark.parametrize("assignees", [[], ["bob"]])
+    def test_with_respect_ownership_off_a_pr_by_another_login_names_no_owner(self, assignees: list[str]) -> None:
+        """The off switch reaches the board as an empty github_user, whatever the PR author or the assignees."""
+        from sova.dashboard.services.work_item_service import _build_task_item
+
+        task = {"issue": "7", "state": "in_review", "assignees": assignees, "title": "t"}
+        pr = {"number": 12, "state": "OPEN", "author": {"login": "bob"}, "mergeable": "MERGEABLE"}
+        item = _build_task_item(task, pr, None, None, github_user="")
+        assert item["owner"] == ""
 
     def test_a_running_agent_keeps_its_controls_on_another_logins_issue(self) -> None:
         """Stop and status are never refused: an assignee change mid-run must not clear them."""
