@@ -23,9 +23,8 @@
         <h3 class="text-sm font-semibold text-gray-300">1. Select Project</h3>
         <div class="flex items-center gap-2">
           <input id="path-input" type="text" placeholder="Or type a path..."
-            class="w-64 bg-surface border border-gray-600 rounded px-2 py-1 text-xs text-gray-300 font-mono"
-            onkeydown="if(event.key==='Enter'){event.preventDefault();browseTo(this.value)}">
-          <button onclick="browseTo(document.getElementById('path-input').value)"
+            class="w-64 bg-surface border border-gray-600 rounded px-2 py-1 text-xs text-gray-300 font-mono">
+          <button data-action="setup-browse-path"
             class="sova-btn sova-btn-secondary sova-btn-xs">Go</button>
         </div>
       </div>
@@ -40,7 +39,7 @@
           <span class="w-2 h-2 rounded-full bg-accent-green"></span>
           <span class="text-sm text-gray-200">Selected: <span id="selected-name" class="font-mono text-accent-green"></span></span>
         </div>
-        <button onclick="scanProject()" id="scan-btn"
+        <button data-action="setup-scan" id="scan-btn"
           class="sova-btn sova-btn-primary">
           Scan &amp; Continue
         </button>
@@ -65,11 +64,11 @@
 
         <div class="mt-4 pt-3 border-t border-gray-700/30">
           <div class="flex items-center gap-3">
-            <button onclick="installProject(false)" id="install-btn"
+            <button data-action="setup-install" data-args="[false]" id="install-btn"
               class="sova-btn sova-btn-success sova-btn-md">
               Install SOVA
             </button>
-            <button onclick="installProject(true)" id="update-btn"
+            <button data-action="setup-install" data-args="[true]" id="update-btn"
               class="sova-btn sova-btn-primary sova-btn-md">
               Update Only
             </button>
@@ -93,7 +92,7 @@
           <div class="grid grid-cols-2 gap-4">
             <div>
               <label class="block text-xs text-gray-400 mb-1">Source</label>
-              <select name="task_source" onchange="toggleJiraSection(this.value)" class="w-full bg-surface border border-gray-600 rounded px-3 py-2 text-sm text-gray-200">
+              <select name="task_source" class="w-full bg-surface border border-gray-600 rounded px-3 py-2 text-sm text-gray-200">
                 <option value="github">GitHub Issues</option>
                 <option value="jira">JIRA</option>
                 <option value="linear">Linear</option>
@@ -126,7 +125,7 @@
               <label class="block text-xs text-gray-400 mb-1">API Token</label>
               <div class="flex gap-2">
                 <input name="jira_api_token" type="password" placeholder="Jira API token (not stored in config)" class="flex-1 bg-surface border border-gray-600 rounded px-3 py-2 text-sm text-gray-200">
-                <button type="button" onclick="testJiraConnection()" id="jira-test-btn"
+                <button type="button" data-action="setup-jira-test" id="jira-test-btn"
                   class="sova-btn sova-btn-primary whitespace-nowrap">
                   Test Connection
                 </button>
@@ -142,7 +141,7 @@
             <div class="grid grid-cols-2 gap-4">
               <div>
                 <label class="block text-xs text-gray-400 mb-1">Project</label>
-                <select name="jira_project_key" onchange="onJiraProjectSelected(this.value)" class="w-full bg-surface border border-gray-600 rounded px-3 py-2 text-sm text-gray-200">
+                <select name="jira_project_key" class="w-full bg-surface border border-gray-600 rounded px-3 py-2 text-sm text-gray-200">
                   <option value="">Select a project...</option>
                 </select>
               </div>
@@ -269,400 +268,6 @@
   </div>
 
 {% include "_core_scripts.html" %}
-<script>
-const API_PREFIX = "/api";
-let currentProjectPath = '';
-let scanData = null;
-
-async function browseTo(path) {
-  const res = await fetch(`${API_PREFIX}/setup/browse`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: path || '' }),
-  });
-  if (!res.ok) {
-    showToast(await getErrorDetail(res, 'Cannot browse that path'), 'warning');
-    return;
-  }
-  renderBrowser(await res.json());
-}
-
-function renderBrowser(data) {
-  document.getElementById('path-input').value = data.current;
-
-  const bc = document.getElementById('breadcrumb');
-  const parts = data.current.split('/').filter(Boolean);
-  const rootParts = (data.root || '/').split('/').filter(Boolean);
-  // Ancestors above the allowed root would only produce a 403, so they render as plain text.
-  const crumbBtn = (path, label) => `<button type="button" class="hover:text-gray-200" data-path="${esc(path)}">${esc(label)}</button>`;
-  const crumbText = (label) => `<span class="text-gray-600">${esc(label)}</span>`;
-  let crumbPath = '';
-  const crumbs = [rootParts.length === 0 ? crumbBtn('/', '/') : crumbText('/')];
-  parts.forEach((part, i) => {
-    crumbPath += '/' + part;
-    const reachable = i + 1 >= rootParts.length;
-    crumbs.push(`<span class="text-gray-600">/</span>${reachable ? crumbBtn(crumbPath, part) : crumbText(part)}`);
-  });
-  bc.innerHTML = crumbs.join('');
-
-  const listing = document.getElementById('dir-listing');
-  if (data.entries.length === 0) {
-    listing.innerHTML = emptyStateHtml('Empty directory');
-    return;
-  }
-
-  listing.innerHTML = data.entries.map(e => {
-    const isParent = e.name === '..';
-    const badges = [];
-    if (e.is_project) badges.push(badgeHtml('project', { color: 'blue' }));
-    if (e.has_sova) badges.push(badgeHtml('SOVA', { color: 'green' }));
-
-    return `
-      <div class="flex items-center px-4 py-2 hover:bg-surface-hover cursor-pointer border-b border-gray-700/20 group"
-           data-path="${esc(e.path)}" data-name="${esc(e.name)}" data-project="${e.is_project ? '1' : ''}">
-        <span class="text-gray-500 w-5 text-center mr-2 text-xs">${isParent ? '&larr;' : (e.is_project ? '&bull;' : '&rsaquo;')}</span>
-        <span class="flex-1 text-sm ${e.is_project ? 'text-gray-200 font-medium' : 'text-gray-400'}">${esc(e.name)}</span>
-        <span class="flex items-center gap-1.5">${badges.join('')}</span>
-      </div>`;
-  }).join('');
-}
-
-// Delegated handlers: paths and names travel in data attributes (never in inline JS), so a
-// directory name containing quotes, angle brackets or backticks cannot break out of the markup.
-document.getElementById('breadcrumb').addEventListener('click', (ev) => {
-  const crumb = ev.target.closest('[data-path]');
-  if (crumb) browseTo(crumb.dataset.path);
-});
-
-const dirListing = document.getElementById('dir-listing');
-dirListing.addEventListener('click', (ev) => {
-  const row = ev.target.closest('[data-path]');
-  if (!row) return;
-  if (row.dataset.project) selectProject(row.dataset.path, row.dataset.name);
-  else browseTo(row.dataset.path);
-});
-dirListing.addEventListener('dblclick', (ev) => {
-  const row = ev.target.closest('[data-path]');
-  if (row) browseTo(row.dataset.path);
-});
-
-function selectProject(path, name) {
-  currentProjectPath = path;
-  document.getElementById('selected-bar').classList.remove('hidden');
-  document.getElementById('selected-name').textContent = name;
-
-  document.querySelectorAll('#dir-listing > div').forEach(row => {
-    row.classList.remove('bg-accent-green/5', 'border-l-2', 'border-accent-green');
-    if (row.querySelector('span.flex-1')?.textContent === name) {
-      row.classList.add('bg-accent-green/5', 'border-l-2', 'border-accent-green');
-    }
-  });
-}
-
-async function scanProject() {
-  if (!currentProjectPath) return;
-  const btn = document.getElementById('scan-btn');
-  btn.textContent = 'Scanning...';
-  btn.disabled = true;
-
-  try {
-    const res = await fetch(`${API_PREFIX}/setup/scan`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ project_path: currentProjectPath }),
-    });
-    if (!res.ok) {
-      showToast(await getErrorDetail(res, 'Scan failed'), 'error');
-      return;
-    }
-    scanData = await res.json();
-
-    document.getElementById('scan-results').classList.remove('hidden');
-    document.getElementById('scan-name').textContent = scanData.project_name;
-    document.getElementById('scan-repo').textContent = scanData.github_repo || '-';
-    document.getElementById('scan-stack').textContent = scanData.tech_stack.join(', ') || 'none';
-    document.getElementById('scan-persona').textContent = scanData.persona || 'none';
-    document.getElementById('scan-branch').textContent = scanData.base_branch;
-    document.getElementById('scan-test').textContent = scanData.test_cmd || '-';
-
-    const badge = document.getElementById('install-status');
-    if (scanData.already_installed) {
-      badge.textContent = 'Installed';
-      badge.className = 'sova-badge ' + stateBadgeClasses('green');
-    } else {
-      badge.textContent = 'Not installed';
-      badge.className = 'sova-badge ' + stateBadgeClasses('yellow');
-    }
-
-    document.getElementById('config-section').classList.remove('hidden');
-    prefillForm(scanData);
-    document.getElementById('scan-results').scrollIntoView({ behavior: 'smooth', block: 'start' });
-  } finally {
-    btn.textContent = 'Scan & Continue';
-    btn.disabled = false;
-  }
-}
-
-function prefillForm(data) {
-  const c = data.existing_config || {};
-  const f = (name, val) => { const el = document.querySelector(`[name="${name}"]`); if (el && val) el.value = val; };
-  const fc = (name, val) => { const el = document.querySelector(`[name="${name}"]`); if (el) el.checked = val; };
-
-  f('github_repo', c['github_repo'] || data.github_repo);
-  f('base_branch', c['base_branch'] || data.base_branch);
-  f('task_source', c['task_source.type'] || 'github');
-  f('agent_model', c['agent.model']);
-  f('max_budget', c['agent.max_budget'] || '10.00');
-  f('test_cmd', c['test_cmd'] || data.test_cmd);
-  f('lint_cmd', c['lint_cmd'] || data.lint_cmd);
-  f('format_cmd', c['format_cmd'] || data.format_cmd);
-  fc('ai_coauthor', c['commit.ai_coauthor'] != null ? c['commit.ai_coauthor'] !== 'False' : c['commit.no_ai_coauthor'] !== 'True');
-  fc('pr_auto_link', c['pr.auto_link_issues'] !== 'False');
-}
-
-let installedSlug = null;
-
-async function installProject(updateOnly) {
-  if (!currentProjectPath) return;
-  const btn = document.getElementById(updateOnly ? 'update-btn' : 'install-btn');
-  const origText = btn.textContent;
-  btn.textContent = 'Installing...';
-  btn.disabled = true;
-
-  try {
-    const res = await fetch(`${API_PREFIX}/setup/install`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ project_path: currentProjectPath, update_only: updateOnly }),
-    });
-    const output = document.getElementById('install-output');
-    if (!res.ok) {
-      output.textContent = 'Failed: ' + await getErrorDetail(res, 'unknown');
-      output.className = 'text-xs text-accent-red';
-      return;
-    }
-    const result = await res.json();
-    if (result.status === 'ok') {
-      installedSlug = result.slug;
-      document.getElementById('install-status').textContent = 'Installed';
-      document.getElementById('install-status').className = 'sova-badge ' + stateBadgeClasses('green');
-      showSuccessBanner(output.parentElement, result.slug, updateOnly ? 'Updated' : 'Installed');
-    }
-  } finally {
-    btn.textContent = origText;
-    btn.disabled = false;
-  }
-}
-
-function showSuccessBanner(container, slug, action) {
-  const banner = document.createElement('div');
-  banner.className = 'mt-4 p-4 bg-accent-green/10 border border-accent-green/30 rounded-lg';
-  banner.innerHTML = `
-    <div class="flex items-center gap-2 mb-3">
-      <span class="w-2 h-2 rounded-full bg-accent-green"></span>
-      <span class="text-sm font-medium text-accent-green">${esc(action)} successfully</span>
-    </div>
-    <div class="flex items-center gap-3">
-      <a href="/p/${esc(slug)}/work"
-        class="px-4 py-2 bg-accent-green/20 text-accent-green rounded-lg hover:bg-accent-green/30 transition-colors text-sm font-medium">
-        Go to Project
-      </a>
-      <a href="/"
-        class="px-4 py-2 bg-surface-hover text-gray-300 rounded-lg hover:bg-gray-600 transition-colors text-sm font-medium">
-        Back to Projects
-      </a>
-    </div>`;
-  const existing = container.querySelector('.bg-accent-green\\/10.border');
-  if (existing) existing.remove();
-  container.appendChild(banner);
-  banner.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-}
-
-// Jira wizard functions
-
-let jiraStatusMapping = {};
-
-function toggleJiraSection(source) {
-  const jiraWizard = document.getElementById('jira-wizard');
-  const githubField = document.getElementById('github-repo-field');
-  if (source === 'jira') {
-    jiraWizard.classList.remove('hidden');
-    githubField.classList.add('hidden');
-  } else {
-    jiraWizard.classList.add('hidden');
-    githubField.classList.remove('hidden');
-  }
-}
-
-async function testJiraConnection() {
-  const btn = document.getElementById('jira-test-btn');
-  const result = document.getElementById('jira-test-result');
-  btn.textContent = 'Testing...';
-  btn.disabled = true;
-
-  try {
-    const fd = new FormData(document.getElementById('setup-form'));
-    const res = await fetch(`${API_PREFIX}/setup/jira/test`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        base_url: fd.get('jira_base_url'),
-        email: fd.get('jira_email'),
-        api_token: fd.get('jira_api_token'),
-      }),
-    });
-    const data = await res.json();
-    result.classList.remove('hidden');
-    if (data.status === 'ok') {
-      result.textContent = 'Connected as: ' + data.display_name + ' (' + data.email + ')';
-      result.className = 'mt-2 px-3 py-2 rounded text-xs bg-accent-green/10 text-accent-green';
-      await loadJiraProjects();
-    } else {
-      result.textContent = 'Connection failed: ' + (data.detail || 'unknown error');
-      result.className = 'mt-2 px-3 py-2 rounded text-xs bg-accent-red/10 text-accent-red';
-    }
-  } catch (err) {
-    result.classList.remove('hidden');
-    result.textContent = 'Request failed: ' + err.message;
-    result.className = 'mt-2 px-3 py-2 rounded text-xs bg-accent-red/10 text-accent-red';
-  } finally {
-    btn.textContent = 'Test Connection';
-    btn.disabled = false;
-  }
-}
-
-async function loadJiraProjects() {
-  const fd = new FormData(document.getElementById('setup-form'));
-  const res = await fetch(`${API_PREFIX}/setup/jira/projects`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      base_url: fd.get('jira_base_url'),
-      email: fd.get('jira_email'),
-      api_token: fd.get('jira_api_token'),
-    }),
-  });
-  const data = await res.json();
-  if (data.status !== 'ok') return;
-
-  const select = document.querySelector('[name="jira_project_key"]');
-  select.innerHTML = '<option value="">Select a project...</option>';
-  data.projects.forEach(p => {
-    const opt = document.createElement('option');
-    opt.value = p.key;
-    opt.textContent = p.key + ' - ' + p.name;
-    select.appendChild(opt);
-  });
-  document.getElementById('jira-project-section').classList.remove('hidden');
-}
-
-async function onJiraProjectSelected(projectKey) {
-  if (!projectKey) {
-    document.getElementById('jira-status-section').classList.add('hidden');
-    return;
-  }
-
-  const fd = new FormData(document.getElementById('setup-form'));
-  const res = await fetch(`${API_PREFIX}/setup/jira/statuses`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      base_url: fd.get('jira_base_url'),
-      email: fd.get('jira_email'),
-      api_token: fd.get('jira_api_token'),
-      project_key: projectKey,
-    }),
-  });
-  const data = await res.json();
-  if (data.status !== 'ok') return;
-
-  jiraStatusMapping = data.suggested_mapping || {};
-  const sovaStates = ['backlog', 'triaged', 'researched', 'in_progress', 'in_review', 'done', 'needs_spec', 'human_only'];
-  const table = document.getElementById('jira-status-table');
-  table.innerHTML = '<div class="grid grid-cols-3 gap-2 text-xs text-gray-400 mb-2 font-medium"><span>Jira Status</span><span>Category</span><span>SOVA State</span></div>';
-
-  data.statuses.forEach(s => {
-    const suggested = jiraStatusMapping[s.name] || '';
-    const row = document.createElement('div');
-    row.className = 'grid grid-cols-3 gap-2 items-center mb-1';
-    row.innerHTML = `
-      <span class="text-sm text-gray-200">${esc(s.name)}</span>
-      <span class="text-xs text-gray-400">${esc(s.category)}</span>
-      <select data-jira-status="${esc(s.name)}" class="bg-surface border border-gray-600 rounded px-2 py-1 text-xs text-gray-200"
-              onchange="jiraStatusMapping[this.dataset.jiraStatus] = this.value || undefined; if(!this.value) delete jiraStatusMapping[this.dataset.jiraStatus]">
-        <option value="">-- skip --</option>
-        ${sovaStates.map(st => `<option value="${esc(st)}" ${suggested === st ? 'selected' : ''}>${esc(st)}</option>`).join('')}
-      </select>`;
-    table.appendChild(row);
-  });
-  document.getElementById('jira-status-section').classList.remove('hidden');
-}
-
-document.getElementById('setup-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  if (!currentProjectPath) { showToast('Select and scan a project first', 'warning'); return; }
-
-  const fd = new FormData(e.target);
-  const taskSource = fd.get('task_source');
-  const body = {
-    project_path: currentProjectPath,
-    task_source: taskSource,
-    github_repo: fd.get('github_repo'),
-    base_branch: fd.get('base_branch'),
-    branch_naming: fd.get('branch_naming'),
-    commit_format: fd.get('commit_format'),
-    // An empty choice sends no model, so the saved default profile (else the built-in default) applies.
-    agent_model: fd.get('agent_model') || null,
-    max_budget: fd.get('max_budget'),
-    test_cmd: fd.get('test_cmd'),
-    lint_cmd: fd.get('lint_cmd'),
-    format_cmd: fd.get('format_cmd'),
-    ai_coauthor: !!fd.get('ai_coauthor'),
-    pr_title_format: fd.get('pr_title_format'),
-    pr_auto_link: !!fd.get('pr_auto_link'),
-  };
-
-  if (taskSource === 'jira') {
-    body.jira_base_url = fd.get('jira_base_url') || '';
-    body.jira_email = fd.get('jira_email') || '';
-    body.jira_project_key = fd.get('jira_project_key') || '';
-    body.jira_component = fd.get('jira_component') || '';
-    body.jira_track_agent_work = !!fd.get('jira_track_agent_work');
-    const mapping = {};
-    let hasMapping = false;
-    for (const [k, v] of Object.entries(jiraStatusMapping)) {
-      if (v) { mapping[k] = v; hasMapping = true; }
-    }
-    if (hasMapping) body.jira_status_mapping = mapping;
-  }
-
-  const res = await fetch(`${API_PREFIX}/setup/configure`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  const status = document.getElementById('save-status');
-  if (!res.ok) {
-    status.textContent = 'Error: ' + await getErrorDetail(res, 'unknown');
-    status.className = 'self-center text-xs text-accent-red';
-    return;
-  }
-  const result = await res.json();
-  if (result.status === 'ok') {
-    const applied = (result.profile_applied || []).length
-      ? ' Applied your default model profile: ' + result.profile_applied.join(', ') + '.'
-      : '';
-    status.textContent = (result.warning ? 'Saved to the database. ' + result.warning : 'Saved to the database') + applied;
-    status.className = 'self-center text-xs ' + (result.warning ? 'text-accent-yellow' : 'text-accent-green');
-    const slug = result.slug || installedSlug;
-    if (slug) {
-      const formEnd = document.getElementById('setup-form').parentElement;
-      showSuccessBanner(formEnd, slug, 'Configured');
-    }
-  }
-});
-
-browseTo('');
-</script>
+<script type="module" src="/static/js/pages/setup/index.js"></script>
 </body>
 </html>

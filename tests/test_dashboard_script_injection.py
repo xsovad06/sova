@@ -28,6 +28,7 @@ from urllib.parse import quote
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from tests.conftest import page_source
 from tests.core_js import core_js
 
 _DASHBOARD = Path(__file__).resolve().parents[1] / "sova" / "dashboard"
@@ -395,7 +396,7 @@ class TestScriptBlockJinjaLiterals:
 # innerHTML ratchet
 #
 # Third-party strings (directory names on disk, Jira status names) reach the DOM through
-# innerHTML in setup.html, so those sites escape with esc(). The remaining pages render
+# innerHTML on the setup page, so those sites escape with esc(). The remaining pages render
 # server-owned or already-escaped values and are not rewritten here; the ratchet only
 # stops the count of unescaped interpolations from growing.
 #
@@ -717,9 +718,11 @@ def _unescaped_interpolations(statement: str) -> list[str]:
     return found
 
 
-# Expressions in setup.html that are pre-built from escaped or literal pieces and so are audited by hand:
+# Expressions in the setup page's modules that are pre-built from escaped or literal pieces and so are audited by
+# hand:
 # `crumbs` holds only literals and esc() calls, `badges` only literals.
 _SETUP_PREBUILT = {"crumbs.join('')", "badges.join('')"}
+_SETUP_FILES = [_DASHBOARD / "templates" / "setup.html", *sorted((_DASHBOARD / "static/js/pages/setup").glob("*.js"))]
 
 
 def _innerhtml_sources() -> list[Path]:
@@ -744,9 +747,13 @@ class TestInnerHtmlRatchet:
         )
 
     def test_setup_template_has_no_unescaped_interpolations(self) -> None:
-        """setup.html renders directory names and Jira status names: no interpolation may be raw."""
-        path = _DASHBOARD / "templates" / "setup.html"
-        raw = [site for site in _unescaped_sites(path) if site.split(": ", 1)[1] not in _SETUP_PREBUILT]
+        """The setup page renders directory names and Jira status names: no interpolation may be raw."""
+        raw = [
+            site
+            for path in _SETUP_FILES
+            for site in _unescaped_sites(path)
+            if site.split(": ", 1)[1] not in _SETUP_PREBUILT
+        ]
         assert raw == []
 
     def test_one_raw_value_in_an_escaping_statement_is_counted(self) -> None:
@@ -799,22 +806,55 @@ class TestInnerHtmlRatchet:
 
     def test_setup_template_has_no_inline_handlers_built_from_data(self) -> None:
         """Paths and names ride in data attributes with delegated handlers, never in inline JS."""
-        source = (_DASHBOARD / "templates" / "setup.html").read_text(encoding="utf-8")
+        source = page_source("setup")
         assert "browseTo('${" not in source
         assert "selectProject('${" not in source
         assert "browseTo(\\'" not in source
 
     def test_setup_template_named_expressions_are_escaped(self) -> None:
-        source = (_DASHBOARD / "templates" / "setup.html").read_text(encoding="utf-8")
+        source = page_source("setup")
         for expr in ("e.name", "e.path", "s.name", "s.category", "slug", "part", "crumbPath"):
-            assert not re.search(rf"\$\{{\s*{re.escape(expr)}\s*\}}", source), f"unescaped ${{{expr}}} in setup.html"
+            assert not re.search(rf"\$\{{\s*{re.escape(expr)}\s*\}}", source), (
+                f"unescaped ${{{expr}}} in the setup page"
+            )
 
     def test_setup_template_does_not_hardcode_the_initial_browse_root(self) -> None:
         """The first browse sends an empty path so the server picks the first allowed root."""
-        source = (_DASHBOARD / "templates" / "setup.html").read_text(encoding="utf-8")
+        source = page_source("setup")
         assert "browseTo('~')" not in source
         assert "browseTo('');" in source
 
+    def test_setup_wires_the_listeners_its_markup_no_longer_names(self) -> None:
+        """The path box's Enter, the task source and the Jira project select lost their inline handlers when the
+        script moved to modules (#1278); each must be attached in setup/*.js, or picking Jira never shows the wizard."""
+        source = page_source("setup")
+        assert re.search(r"getElementById\('path-input'\)\.addEventListener\('keydown'", source)
+        assert "event.key === 'Enter'" in source
+        assert re.search(r"""querySelector\('\[name="task_source"\]'\)\.addEventListener\('change'""", source)
+        assert re.search(r"""querySelector\('\[name="jira_project_key"\]'\)\s*\.addEventListener\('change'""", source)
+        # The status mapping rows are rebuilt per project, so their change is delegated to the table.
+        assert re.search(r"getElementById\('jira-status-table'\)\.addEventListener\('change'", source)
+
+    def test_setup_install_buttons_send_a_boolean_update_only(self) -> None:
+        """Install sends update_only false and Update true: the args are JSON, and the handler coerces strictly."""
+        source = page_source("setup")
+        assert re.search(r'data-action="setup-install" data-args="\[false\]" id="install-btn"', source)
+        assert re.search(r'data-action="setup-install" data-args="\[true\]" id="update-btn"', source)
+        assert "updateOnly = updateOnly === true;" in source
+
+    def test_no_page_module_builds_an_inline_event_handler(self) -> None:
+        """A module's functions are not globals, so an `onchange="..."` in generated markup would throw a
+        ReferenceError on every event: generated controls use data-action or a delegated listener."""
+        handler = re.compile(r"\bon(?:click|dblclick|change|input|submit|keydown|keyup|blur|focus|load|error)\s*=")
+        pages = _DASHBOARD / "static" / "js" / "pages"
+        offenders = [
+            f"{path.relative_to(pages)}:{lineno}"
+            for path in sorted(pages.rglob("*.js"))
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1)
+            if handler.search(line)
+        ]
+        assert offenders == [], f"inline event handler in generated markup: {offenders}"
+
     def test_setup_breadcrumb_only_offers_reachable_ancestors(self) -> None:
-        source = (_DASHBOARD / "templates" / "setup.html").read_text(encoding="utf-8")
+        source = page_source("setup")
         assert "data.root" in source
