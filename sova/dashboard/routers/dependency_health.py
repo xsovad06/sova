@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
 
+from sova.awareness import dependency_scan
 from sova.dashboard.services import dependency_health_service
 
 router = APIRouter(prefix="/dependency-health", tags=["dependency-health"])
@@ -15,13 +16,13 @@ _ERROR_RESPONSES = {
 }
 
 
-async def _load_snapshot(*, force_refresh: bool = False) -> dependency_health_service.DependencyHealthSnapshot:
+async def _load_snapshot(*, force_refresh: bool = False) -> dependency_scan.DependencyHealthSnapshot:
     """The project's snapshot, translating the service's two expected failures into their HTTP statuses."""
     try:
         return await dependency_health_service.get_project_snapshot(force_refresh=force_refresh)
     except dependency_health_service.NoProjectSelectedError as exc:
         raise HTTPException(status_code=400, detail="No project selected") from exc
-    except dependency_health_service.ManifestUnreadableError as exc:
+    except dependency_scan.ManifestUnreadableError as exc:
         # Not a server fault and not retryable: name the file so the user knows what to re-save as UTF-8.
         raise HTTPException(status_code=422, detail=f"Cannot scan dependencies: {exc.path} is not valid UTF-8") from exc
 

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from sova.awareness import dependency_scan as scan
 from sova.dashboard.services import dependency_health_service as svc
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
@@ -27,11 +28,11 @@ def app():
         return create_app(project_dir=Path.cwd())
 
 
-def _fake_snapshot(enabled: bool = True) -> svc.DependencyHealthSnapshot:
+def _fake_snapshot(enabled: bool = True) -> scan.DependencyHealthSnapshot:
     packages = [
-        svc.PackageHealth("requests", "pypi", "2.30.0", "2.31.0", "minor", False, False, None, "Apache-2.0", 15),
+        scan.PackageHealth("requests", "pypi", "2.30.0", "2.31.0", "minor", False, False, None, "Apache-2.0", 15),
     ]
-    return svc.DependencyHealthSnapshot(
+    return scan.DependencyHealthSnapshot(
         enabled=enabled,
         generated_at="2026-01-01T00:00:00+00:00",
         ecosystems=["pypi"],
@@ -92,8 +93,10 @@ class TestDependencyHealthRouter:
         assert resp.status_code == 404
 
     async def test_package_detail_scoped_npm_name(self, app) -> None:
-        packages = [svc.PackageHealth("@scope/pkg", "npm", "1.0.0", "1.0.0", "up_to_date", False, False, None, None, 0)]
-        snapshot = svc.DependencyHealthSnapshot(
+        packages = [
+            scan.PackageHealth("@scope/pkg", "npm", "1.0.0", "1.0.0", "up_to_date", False, False, None, None, 0)
+        ]
+        snapshot = scan.DependencyHealthSnapshot(
             enabled=True,
             generated_at="2026-01-01T00:00:00+00:00",
             ecosystems=["npm"],
@@ -133,7 +136,7 @@ class TestDependencyHealthRouter:
 
     async def test_unreadable_manifest_returns_422_naming_the_file(self, app, tmp_path) -> None:
         manifest = tmp_path / "requirements.txt"
-        error = svc.ManifestUnreadableError(manifest)
+        error = scan.ManifestUnreadableError(manifest)
         with patch.object(svc, "get_snapshot", new=AsyncMock(side_effect=error)):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 client.headers.update(_csrf_request_headers(client))
@@ -145,7 +148,7 @@ class TestDependencyHealthRouter:
 
         manifest = tmp_path / "requirements-once.txt"
         manifest.write_bytes(b"\xff\xfe")
-        error = svc.ManifestUnreadableError(manifest)
+        error = scan.ManifestUnreadableError(manifest)
         with (
             patch.object(svc, "get_snapshot", new=AsyncMock(side_effect=error)),
             patch.object(svc, "log") as mock_log,

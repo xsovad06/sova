@@ -49,8 +49,8 @@ _ALLOWED_HTTP_IMPORT_USERS: dict[str, frozenset[Path]] = {
     "httpx": frozenset(
         {
             SOVA_ROOT / "adapters" / "jira.py",
+            SOVA_ROOT / "awareness" / "dependency_scan.py",
             SOVA_ROOT / "dashboard" / "routers" / "setup.py",
-            SOVA_ROOT / "dashboard" / "services" / "dependency_health_service.py",
             SOVA_ROOT / "dashboard" / "services" / "setup_service.py",
             SOVA_ROOT / "runs" / "telemetry_push.py",
             SOVA_ROOT / "ipc" / "notifications.py",

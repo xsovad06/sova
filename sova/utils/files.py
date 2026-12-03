@@ -42,7 +42,7 @@ def read_json_or_none(path: Path) -> Any | None:
     caller cannot tell that apart from a read failure. Use this only where
     "no usable value" is the whole answer. A caller that must log which
     failure it hit, tell absence from corruption, or refuse to read an
-    undecodable file as empty (``dependency_health_service``'s manifest scanners,
+    undecodable file as empty (``sova.awareness.dependency_scan``'s manifest scanners,
     ``rtk.py``, ``permissions.py``) keeps its own ``try``/``except`` on purpose.
     """
     text = read_text_or_none(path)
