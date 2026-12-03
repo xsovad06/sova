@@ -32,7 +32,7 @@ log = get_logger(component="dashboard.adopt")
 def _pool_for(project_dir: Path | None) -> ProjectAgents:
     """The agent pool that owns *project_dir*, falling back to the default pool."""
     from sova.config.registry import find_slug_for_path
-    from sova.runs.pool import _get_project_agents, list_all_pools
+    from sova.runs.pool import get_project_agents, list_all_pools
 
     if project_dir is not None:
         resolved = project_dir.resolve()
@@ -41,8 +41,8 @@ def _pool_for(project_dir: Path | None) -> ProjectAgents:
                 return pa
         slug = find_slug_for_path(resolved)
         if slug:
-            return _get_project_agents(slug)
-    return _get_project_agents(None)
+            return get_project_agents(slug)
+    return get_project_agents(None)
 
 
 # Statuses a run can end in without having failed: the pipeline finished, or stopped on purpose for a human.

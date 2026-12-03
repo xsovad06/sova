@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.config.loader import load_config
 from sova.db.models import ResourceSampleRecord, ResourceSummaryRecord, TaskRun
-from sova.runs.pool import _get_project_agents
+from sova.runs.pool import get_project_agents
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.resources")
@@ -101,7 +101,7 @@ async def get_resource_samples(
 
 def get_live_metrics(run_id: int, slug: str | None = None) -> dict | None:
     """Get live CPU/memory from the in-memory collector for a running agent."""
-    pa = _get_project_agents(slug)
+    pa = get_project_agents(slug)
     agent = pa.agents.get(run_id)
     if agent is None:
         return None
@@ -150,7 +150,7 @@ def get_system_metrics(slug: str | None = None) -> dict:
         except OSError:
             pass
 
-    pa = _get_project_agents(slug)
+    pa = get_project_agents(slug)
     agents = []
     for agent in pa.agents.values():
         agent_cpu, agent_mem = _extract_latest_metrics(agent.resource_collector)

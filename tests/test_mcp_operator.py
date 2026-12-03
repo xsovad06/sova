@@ -807,7 +807,7 @@ def served_app(dashboard_app: Any, project: Path, monkeypatch: pytest.MonkeyPatc
     # Record the module-level project dirs first, so monkeypatch puts them back after the test.
     monkeypatch.setattr(agent_pool, "_default_project_dir", agent_pool._default_project_dir)
     monkeypatch.setattr(handoff_store, "_default_project_dir", handoff_store._default_project_dir)
-    pool = agent_pool._get_project_agents(agent_pool._DEFAULT_SLUG)
+    pool = agent_pool.get_project_agents(agent_pool._DEFAULT_SLUG)
     monkeypatch.setattr(pool, "project_dir", pool.project_dir)
     monkeypatch.chdir(project)
     agent_pool.set_project_dir(project.resolve())
@@ -890,12 +890,12 @@ class TestAgainstDashboardApp:
     async def test_stop_of_a_held_run_reports_stopped(self, served_app: Any, project: Path) -> None:
         from types import SimpleNamespace
 
-        from sova.runs.pool import _get_project_agents
+        from sova.runs.pool import get_project_agents
 
         async def stop(**_kwargs: Any) -> None:
             return None
 
-        pa = _get_project_agents(None)
+        pa = get_project_agents(None)
         held = SimpleNamespace(
             process=SimpleNamespace(pid=4242, stop=stop),
             reader_task=None,

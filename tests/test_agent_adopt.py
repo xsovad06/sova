@@ -675,7 +675,7 @@ class TestPoolFor:
         with (
             patch("sova.runs.pool.list_all_pools", return_value={}),
             patch("sova.config.registry.find_slug_for_path", return_value=None),
-            patch("sova.runs.pool._get_project_agents", return_value=default) as get,
+            patch("sova.runs.pool.get_project_agents", return_value=default) as get,
         ):
             assert agent_adopt._pool_for(tmp_path) is default
         get.assert_called_once_with(None)
@@ -749,7 +749,7 @@ class TestAdoptedRunFollowUpPool:
         from sova.runs import finalize as agent_finalize
         from sova.runs import lifecycle as agent_lifecycle
         from sova.runs import pool as agent_pool
-        from sova.runs.pool import AgentState, _get_project_agents
+        from sova.runs.pool import AgentState, get_project_agents
 
         alpha, beta = tmp_path / "alpha", tmp_path / "beta"
         for d in (alpha, beta):
@@ -798,6 +798,6 @@ class TestAdoptedRunFollowUpPool:
             clear_project_context()
 
         start_agent.assert_awaited_once()
-        assert _get_project_agents(start_agent.await_args.kwargs["slug"]) is pa_beta
+        assert get_project_agents(start_agent.await_args.kwargs["slug"]) is pa_beta
         assert not (beta / ".claude" / "agent-control" / "handoff-77.json").exists()
         assert (alpha / ".claude" / "agent-control" / "handoff-77.json").exists()

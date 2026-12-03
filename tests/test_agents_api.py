@@ -445,7 +445,7 @@ class TestAgentsAPI:
             CompletedAgent(run_id=8002, issue="801", role="developer", status="done", cost=0.0)
         )
 
-        monkeypatch.setattr(agent_lifecycle, "_get_project_agents", lambda slug=None: pa)
+        monkeypatch.setattr(agent_lifecycle, "get_project_agents", lambda slug=None: pa)
 
         result = await agent_lifecycle.get_all_agents()
         assert result["agents"][0]["cost_usd"] == "0.000000"

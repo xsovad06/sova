@@ -303,7 +303,7 @@ class TestBudgetOverride:
             return await original()
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "spawn_direct", side_effect=lambda *a, **kw: mock_process),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=77),
             patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
@@ -368,7 +368,7 @@ class TestBudgetOverride:
         mock_record = AsyncMock()
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_resolve_branch_name", new_callable=AsyncMock, return_value=""),
             patch.object(
@@ -406,7 +406,7 @@ class TestBudgetOverride:
         mock_record = AsyncMock()
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "_resolve_branch_name", new_callable=AsyncMock, return_value=""),
             patch.object(
@@ -751,7 +751,7 @@ class TestMemoryPressureGate:
         mem_error = {"error": "Insufficient memory: 0.5 GB available"}
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents") as mock_gpa,
+            patch.object(agent_lifecycle, "get_project_agents") as mock_gpa,
             patch.object(agent_lifecycle, "check_memory_pressure", return_value=(mem_error, None)),
         ):
             from sova.runs.pool import ProjectAgents
@@ -773,7 +773,7 @@ class TestMemoryPressureGate:
         mock_process.pid = 99
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents") as mock_gpa,
+            patch.object(agent_lifecycle, "get_project_agents") as mock_gpa,
             patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=1),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -804,7 +804,7 @@ class TestMemoryPressureGate:
         mem_error = {"error": "Insufficient memory: 0.5 GB available"}
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents") as mock_gpa,
+            patch.object(agent_lifecycle, "get_project_agents") as mock_gpa,
             patch.object(agent_lifecycle, "check_memory_pressure", return_value=(mem_error, None)),
             patch.object(
                 agent_lifecycle, "_resolve_command_context", new_callable=AsyncMock, return_value=(None, "42")
@@ -1046,7 +1046,7 @@ class TestResourceServiceMemoryPressure:
             patch("psutil.cpu_percent", return_value=50.0),
             patch("psutil.cpu_count", return_value=8),
             patch.object(rs, "_get_memory_guard_config", return_value=guard),
-            patch.object(rs, "_get_project_agents", return_value=MagicMock(agents={}, max_concurrent=3)),
+            patch.object(rs, "get_project_agents", return_value=MagicMock(agents={}, max_concurrent=3)),
         ):
             result = rs.get_system_metrics()
 
@@ -1072,7 +1072,7 @@ class TestResourceServiceMemoryPressure:
             patch("psutil.cpu_percent", return_value=50.0),
             patch("psutil.cpu_count", return_value=8),
             patch.object(rs, "_get_memory_guard_config", return_value=guard),
-            patch.object(rs, "_get_project_agents", return_value=MagicMock(agents={}, max_concurrent=3)),
+            patch.object(rs, "get_project_agents", return_value=MagicMock(agents={}, max_concurrent=3)),
         ):
             result = rs.get_system_metrics()
 
@@ -1096,7 +1096,7 @@ class TestResourceServiceMemoryPressure:
             patch("psutil.cpu_percent", return_value=50.0),
             patch("psutil.cpu_count", return_value=8),
             patch.object(rs, "_get_memory_guard_config", return_value=guard),
-            patch.object(rs, "_get_project_agents", return_value=MagicMock(agents={}, max_concurrent=3)),
+            patch.object(rs, "get_project_agents", return_value=MagicMock(agents={}, max_concurrent=3)),
         ):
             result = rs.get_system_metrics()
 
@@ -1117,7 +1117,7 @@ class TestResourceServiceMemoryPressure:
             patch("psutil.cpu_percent", return_value=50.0),
             patch("psutil.cpu_count", return_value=8),
             patch.object(rs, "_get_memory_guard_config", return_value=None),
-            patch.object(rs, "_get_project_agents", return_value=MagicMock(agents={}, max_concurrent=3)),
+            patch.object(rs, "get_project_agents", return_value=MagicMock(agents={}, max_concurrent=3)),
         ):
             result = rs.get_system_metrics()
 

@@ -309,7 +309,7 @@ class TestMergeAwareFinalization:
         mock_process.pid = 12345
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents") as mock_gpa,
+            patch.object(agent_lifecycle, "get_project_agents") as mock_gpa,
             patch.object(
                 agent_lifecycle,
                 "get_runtime",
@@ -379,7 +379,7 @@ class TestMergeAwareFinalization:
         mock_process = MagicMock(pid=12345)
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents", return_value=ProjectAgents(project_dir=tmp_path)),
+            patch.object(agent_lifecycle, "get_project_agents", return_value=ProjectAgents(project_dir=tmp_path)),
             patch("sova.runs.context.run_shell", new=AsyncMock(return_value=failed_view)),
             patch.object(
                 agent_lifecycle, "get_runtime", return_value=MagicMock(spawn=AsyncMock(return_value=mock_process))
@@ -422,7 +422,7 @@ class TestMergeAwareFinalization:
         )
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents") as mock_gpa,
+            patch.object(agent_lifecycle, "get_project_agents") as mock_gpa,
             patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=99),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -480,7 +480,7 @@ class TestMergeAwareFinalization:
         )
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents") as mock_gpa,
+            patch.object(agent_lifecycle, "get_project_agents") as mock_gpa,
             patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=99),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
@@ -540,7 +540,7 @@ class TestMergeAwareFinalization:
         )
 
         with (
-            patch.object(agent_lifecycle, "_get_project_agents") as mock_gpa,
+            patch.object(agent_lifecycle, "get_project_agents") as mock_gpa,
             patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
             patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=99),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),

@@ -1753,7 +1753,7 @@ class TestGetWorkItems:
 
     @pytest.fixture()
     def _mock_sources(self):
-        """Patch _fetch_all_sources, fetch_sova_verdicts, and _get_project_agents."""
+        """Patch _fetch_all_sources, fetch_sova_verdicts, and get_project_agents."""
         with (
             patch(
                 "sova.dashboard.services.work_item_service._fetch_all_sources",
@@ -1764,7 +1764,7 @@ class TestGetWorkItems:
                 new_callable=AsyncMock,
             ) as mock_verdicts,
             patch(
-                "sova.runs.pool._get_project_agents",
+                "sova.runs.pool.get_project_agents",
             ) as mock_pa,
         ):
             mock_pa.return_value = MagicMock(max_concurrent=3)
@@ -3120,7 +3120,7 @@ class TestGetWorkItemsConfigLoadFailure:
             AsyncMock(return_value=([], [], [], {})),
         )
         monkeypatch.setattr(
-            "sova.runs.pool._get_project_agents",
+            "sova.runs.pool.get_project_agents",
             MagicMock(return_value=None),
         )
 
@@ -3445,7 +3445,7 @@ class TestApiHealth:
             AsyncMock(return_value=([], [], [], {"agents": [], "completed": []})),
         )
         monkeypatch.setattr(
-            "sova.runs.pool._get_project_agents",
+            "sova.runs.pool.get_project_agents",
             MagicMock(return_value=MagicMock(max_concurrent=3)),
         )
         monkeypatch.setattr(
@@ -3470,7 +3470,7 @@ class TestApiHealth:
             AsyncMock(return_value=([], [], [], {"agents": [], "completed": []})),
         )
         monkeypatch.setattr(
-            "sova.runs.pool._get_project_agents",
+            "sova.runs.pool.get_project_agents",
             MagicMock(return_value=MagicMock(max_concurrent=3)),
         )
         monkeypatch.setattr(
@@ -3493,7 +3493,7 @@ class TestApiHealth:
             AsyncMock(return_value=([], [], [], {"agents": [], "completed": []})),
         )
         monkeypatch.setattr(
-            "sova.runs.pool._get_project_agents",
+            "sova.runs.pool.get_project_agents",
             MagicMock(return_value=MagicMock(max_concurrent=3)),
         )
         monkeypatch.setattr(
@@ -3522,7 +3522,7 @@ class TestApiHealth:
             AsyncMock(return_value=([], [], [], {"agents": [], "completed": []})),
         )
         monkeypatch.setattr(
-            "sova.runs.pool._get_project_agents",
+            "sova.runs.pool.get_project_agents",
             MagicMock(return_value=MagicMock(max_concurrent=3)),
         )
         monkeypatch.setattr(
@@ -3553,7 +3553,7 @@ class TestApiHealth:
             AsyncMock(return_value=([], [], [], {"agents": [], "completed": []})),
         )
         monkeypatch.setattr(
-            "sova.runs.pool._get_project_agents",
+            "sova.runs.pool.get_project_agents",
             MagicMock(return_value=MagicMock(max_concurrent=3)),
         )
 
@@ -3599,7 +3599,7 @@ class TestJiraDisplayName:
             AsyncMock(return_value=([], [], [], {"agents": [], "completed": []})),
         )
         monkeypatch.setattr(
-            "sova.runs.pool._get_project_agents",
+            "sova.runs.pool.get_project_agents",
             MagicMock(return_value=MagicMock(max_concurrent=3)),
         )
         mock_cfg = MagicMock()
@@ -3620,7 +3620,7 @@ class TestJiraDisplayName:
             AsyncMock(return_value=([], [], [], {"agents": [], "completed": []})),
         )
         monkeypatch.setattr(
-            "sova.runs.pool._get_project_agents",
+            "sova.runs.pool.get_project_agents",
             MagicMock(return_value=MagicMock(max_concurrent=3)),
         )
         failing_load = MagicMock(side_effect=RuntimeError("config broken"))
@@ -3688,7 +3688,7 @@ class TestWorkItemSuitability:
                 new_callable=AsyncMock,
                 return_value={},
             ),
-            patch("sova.runs.pool._get_project_agents", return_value=MagicMock(max_concurrent=3)),
+            patch("sova.runs.pool.get_project_agents", return_value=MagicMock(max_concurrent=3)),
         ):
             yield mock_fetch
 
@@ -4014,7 +4014,7 @@ class TestBoundedGraphLoad:
                 new_callable=AsyncMock,
                 return_value={},
             ),
-            patch("sova.runs.pool._get_project_agents", return_value=MagicMock(max_concurrent=3)),
+            patch("sova.runs.pool.get_project_agents", return_value=MagicMock(max_concurrent=3)),
         ):
             result = await get_work_items()
             release.set()
@@ -4076,7 +4076,7 @@ class TestBoundedGraphLoad:
                 new_callable=AsyncMock,
                 return_value={},
             ),
-            patch("sova.runs.pool._get_project_agents", return_value=MagicMock(max_concurrent=3)),
+            patch("sova.runs.pool.get_project_agents", return_value=MagicMock(max_concurrent=3)),
         ):
             warm = await get_work_items()
             slow = await get_work_items()
@@ -4894,7 +4894,7 @@ class TestGraphCacheAcrossPolls:
                 new_callable=AsyncMock,
                 return_value={},
             ),
-            patch("sova.runs.pool._get_project_agents", return_value=MagicMock(max_concurrent=3)),
+            patch("sova.runs.pool.get_project_agents", return_value=MagicMock(max_concurrent=3)),
         ):
             first = await get_work_items(tmp_path)
             second = await get_work_items(tmp_path)

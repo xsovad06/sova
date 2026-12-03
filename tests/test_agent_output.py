@@ -983,7 +983,7 @@ class TestGetOutputBranches:
         mock_pa = MagicMock()
         mock_pa.agents = {42: mock_agent}
 
-        with patch("sova.runs.pool._get_project_agents", return_value=mock_pa):
+        with patch("sova.runs.pool.get_project_agents", return_value=mock_pa):
             lines, times = await get_output(since=1, run_id=42)
         assert lines == ["line1", "line2"]
         assert times == [t1, t2]
@@ -1007,7 +1007,7 @@ class TestGetOutputBranches:
         mock_pa.agents = {}
         mock_pa.project_dir = tmp_path / "fake"
 
-        with patch("sova.runs.pool._get_project_agents", return_value=mock_pa):
+        with patch("sova.runs.pool.get_project_agents", return_value=mock_pa):
             lines, times = await get_output(since=0, run_id=200)
         assert lines == ["db line"]
         assert len(times) == 1
@@ -1035,7 +1035,7 @@ class TestGetOutputBranches:
         mock_pa.agents = {}
         mock_pa.project_dir = tmp_path / "fake"
 
-        with patch("sova.runs.pool._get_project_agents", return_value=mock_pa):
+        with patch("sova.runs.pool.get_project_agents", return_value=mock_pa):
             body = await get_agent_output(run_id=201, since=0)
         assert body["lines"] == ["one", "two"]
         assert len(body["times"]) == 2
@@ -1058,7 +1058,7 @@ class TestGetOutputBranches:
         # get_output() imports read_lines when it runs, so patching it on sova.core.output takes effect: the DB read
         # is empty and the file fallback is the path under test.
         with (
-            patch("sova.runs.pool._get_project_agents", return_value=mock_pa),
+            patch("sova.runs.pool.get_project_agents", return_value=mock_pa),
             patch("sova.core.output.read_lines", return_value=([], [], 0)),
         ):
             body = await get_agent_output(run_id=202, since=0)
@@ -1080,7 +1080,7 @@ class TestGetOutputBranches:
         mock_pa.agents = {203: agent}
         mock_pa.project_dir = tmp_path
 
-        with patch("sova.runs.pool._get_project_agents", return_value=mock_pa):
+        with patch("sova.runs.pool.get_project_agents", return_value=mock_pa):
             body = await get_agent_output(run_id=203, since=1)
         assert body["lines"] == ["b", "c"]
         assert body["times"] == [None, None]
@@ -1102,7 +1102,7 @@ class TestGetOutputBranches:
         mock_pa = MagicMock()
         mock_pa.agents = {9: agent}
 
-        with patch("sova.runs.pool._get_project_agents", return_value=mock_pa):
+        with patch("sova.runs.pool.get_project_agents", return_value=mock_pa):
             everything, _ = await get_output(since=0, run_id=9)
             tail, tail_times = await get_output(since=4, run_id=9)
             ahead, _ = await get_output(since=5, run_id=9)
@@ -1131,7 +1131,7 @@ class TestGetOutputBranches:
         mock_pa = MagicMock()
         mock_pa.agents = {10: agent}
 
-        with patch("sova.runs.pool._get_project_agents", return_value=mock_pa):
+        with patch("sova.runs.pool.get_project_agents", return_value=mock_pa):
             first = await get_agent_output(run_id=10, since=0)
             second = await get_agent_output(run_id=10, since=first["total"])
             partial = await get_agent_output(run_id=10, since=4)
@@ -1151,7 +1151,7 @@ class TestGetOutputBranches:
         mock_pa = MagicMock()
         mock_pa.agents = {}
         with (
-            patch("sova.runs.pool._get_project_agents", return_value=mock_pa),
+            patch("sova.runs.pool.get_project_agents", return_value=mock_pa),
             patch("sova.core.output.read_lines", return_value=(["a", "b"], [stamp, None], 2)),
         ):
             body = await get_agent_output(run_id=204, since=0)
@@ -1174,7 +1174,7 @@ class TestGetOutputBranches:
         mock_pa.agents = {8: agent}
 
         with (
-            patch("sova.runs.pool._get_project_agents", return_value=mock_pa),
+            patch("sova.runs.pool.get_project_agents", return_value=mock_pa),
             patch.object(agent_output, "log") as mock_log,
         ):
             _, first = await agent_output.get_output(since=0, run_id=8)

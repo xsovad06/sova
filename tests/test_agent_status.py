@@ -1092,7 +1092,7 @@ async def test_get_unified_agents_dashboard_pool_branch_is_strict_subset_of_agen
     pa = ProjectAgents(project_dir=project_dir, max_concurrent=2)
     pa.agents[run.id] = agent_state
 
-    monkeypatch.setattr("sova.runs.lifecycle._get_project_agents", lambda slug=None: pa)
+    monkeypatch.setattr("sova.runs.lifecycle.get_project_agents", lambda slug=None: pa)
     monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {"fake": pa})
 
     unified = await get_unified_agents()

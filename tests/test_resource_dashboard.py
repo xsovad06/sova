@@ -183,9 +183,9 @@ class TestResourceService:
 
     def test_get_live_metrics_no_collector(self) -> None:
         from sova.dashboard.services.resource_service import get_live_metrics
-        from sova.runs.pool import AgentState, _get_project_agents
+        from sova.runs.pool import AgentState, get_project_agents
 
-        pa = _get_project_agents()
+        pa = get_project_agents()
         mock_process = MagicMock()
         mock_process.pid = 12345
         agent = AgentState(run_id=777, issue="50", role="developer", process=mock_process)
@@ -202,9 +202,9 @@ class TestResourceService:
     def test_get_live_metrics_with_collector(self) -> None:
         from sova.dashboard.services.resource_service import get_live_metrics
         from sova.monitoring.models import ResourceSample
-        from sova.runs.pool import AgentState, _get_project_agents
+        from sova.runs.pool import AgentState, get_project_agents
 
-        pa = _get_project_agents()
+        pa = get_project_agents()
         mock_process = MagicMock()
         mock_process.pid = 12345
         agent = AgentState(run_id=778, issue="51", role="developer", process=mock_process)
@@ -232,9 +232,9 @@ class TestResourceService:
 
     def test_get_live_metrics_empty_samples(self) -> None:
         from sova.dashboard.services.resource_service import get_live_metrics
-        from sova.runs.pool import AgentState, _get_project_agents
+        from sova.runs.pool import AgentState, get_project_agents
 
-        pa = _get_project_agents()
+        pa = get_project_agents()
         mock_process = MagicMock()
         mock_process.pid = 12345
         agent = AgentState(run_id=779, issue="52", role="developer", process=mock_process)
@@ -318,9 +318,9 @@ class TestNoCpuReadingYet:
 
     def test_live_metrics_report_null_cpu_with_the_memory_reading(self) -> None:
         from sova.dashboard.services.resource_service import get_live_metrics
-        from sova.runs.pool import _get_project_agents
+        from sova.runs.pool import get_project_agents
 
-        pa = _get_project_agents()
+        pa = get_project_agents()
         pa.agents[880] = self._agent_with_unmeasured_sample(880)
         try:
             result = get_live_metrics(880)
@@ -330,10 +330,10 @@ class TestNoCpuReadingYet:
 
     def test_system_metrics_report_null_agent_cpu(self) -> None:
         from sova.dashboard.services.resource_service import _metrics_cache, get_system_metrics
-        from sova.runs.pool import _get_project_agents
+        from sova.runs.pool import get_project_agents
 
         _metrics_cache.clear()
-        pa = _get_project_agents()
+        pa = get_project_agents()
         pa.agents[881] = self._agent_with_unmeasured_sample(881)
         try:
             result = get_system_metrics()
@@ -428,9 +428,9 @@ class TestNoCpuReadingYet:
     @pytest.mark.asyncio
     async def test_agent_listing_reports_null_cpu(self) -> None:
         from sova.runs.lifecycle import get_all_agents
-        from sova.runs.pool import _get_project_agents
+        from sova.runs.pool import get_project_agents
 
-        pa = _get_project_agents()
+        pa = get_project_agents()
         pa.agents[882] = self._agent_with_unmeasured_sample(882)
         try:
             result = await get_all_agents()
@@ -505,9 +505,9 @@ class TestResourceRouter:
         from unittest.mock import MagicMock
 
         from sova.monitoring.models import ResourceSample
-        from sova.runs.pool import AgentState, _get_project_agents
+        from sova.runs.pool import AgentState, get_project_agents
 
-        pa = _get_project_agents()
+        pa = get_project_agents()
         mock_process = MagicMock()
         mock_process.pid = 12345
         agent = AgentState(run_id=850, issue="80", role="developer", process=mock_process)
@@ -771,9 +771,9 @@ class TestAgentLiveMetrics:
     async def test_get_all_agents_includes_resource_fields(self) -> None:
         from sova.monitoring.models import ResourceSample
         from sova.runs.lifecycle import get_all_agents
-        from sova.runs.pool import AgentState, _get_project_agents
+        from sova.runs.pool import AgentState, get_project_agents
 
-        pa = _get_project_agents()
+        pa = get_project_agents()
         mock_process = MagicMock()
         mock_process.pid = 12345
         mock_process.returncode = None
@@ -803,9 +803,9 @@ class TestAgentLiveMetrics:
     @pytest.mark.asyncio
     async def test_get_all_agents_null_collector(self) -> None:
         from sova.runs.lifecycle import get_all_agents
-        from sova.runs.pool import AgentState, _get_project_agents
+        from sova.runs.pool import AgentState, get_project_agents
 
-        pa = _get_project_agents()
+        pa = get_project_agents()
         mock_process = MagicMock()
         mock_process.pid = 12345
         mock_process.returncode = None
@@ -875,9 +875,9 @@ class TestSystemMetricsService:
     def test_with_running_agent_and_collector(self) -> None:
         from sova.dashboard.services.resource_service import get_system_metrics
         from sova.monitoring.models import ResourceSample
-        from sova.runs.pool import AgentState, _get_project_agents
+        from sova.runs.pool import AgentState, get_project_agents
 
-        pa = _get_project_agents()
+        pa = get_project_agents()
         mock_process = MagicMock()
         mock_process.pid = 12345
         agent = AgentState(run_id=900, issue="70", role="developer", process=mock_process)
@@ -908,9 +908,9 @@ class TestSystemMetricsService:
 
     def test_with_agent_no_collector(self) -> None:
         from sova.dashboard.services.resource_service import get_system_metrics
-        from sova.runs.pool import AgentState, _get_project_agents
+        from sova.runs.pool import AgentState, get_project_agents
 
-        pa = _get_project_agents()
+        pa = get_project_agents()
         mock_process = MagicMock()
         mock_process.pid = 12345
         agent = AgentState(run_id=901, issue="71", role="triage", process=mock_process)

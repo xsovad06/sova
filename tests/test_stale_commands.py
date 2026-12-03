@@ -636,7 +636,7 @@ class TestStartCommandStaleBlock:
         capture_sha = AsyncMock()
         with (
             patch(
-                "sova.runs.lifecycle._get_project_agents",
+                "sova.runs.lifecycle.get_project_agents",
                 return_value=MagicMock(project_dir=Path("/tmp")),
             ),
             patch(
@@ -668,7 +668,7 @@ class TestStartCommandStaleBlock:
         block = {"code": "stale_command", "error": "branch copy of /address-pr is out of date"}
         create_run = AsyncMock()
         with (
-            patch("sova.runs.lifecycle._get_project_agents", return_value=pa),
+            patch("sova.runs.lifecycle.get_project_agents", return_value=pa),
             patch(
                 "sova.runs.lifecycle._resolve_command_context",
                 new_callable=AsyncMock,
