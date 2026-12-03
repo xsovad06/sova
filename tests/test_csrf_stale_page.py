@@ -99,6 +99,19 @@ ctx.showToast = (message, type, duration, action) => {
 """
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _warm_node() -> None:
+    """Pay the cold costs once per module: the first node launch on a loaded CI runner took over 9 s.
+
+    A module-scoped fixture is left out of the per-test duration budget (docs/testing-guidelines.md, "Duration
+    Budget"), so the first test of a worker measures the harness rather than the machine's cold start.
+    """
+    if shutil.which("node") is None:
+        return
+    core_js_bundle()
+    subprocess.run(["node", "-e", ""], capture_output=True, timeout=60, check=False)
+
+
 def _run(tmp_path: Path, steps: list[dict], cookie: str = "") -> dict:
     if shutil.which("node") is None:
         pytest.skip("node is required to run the core scripts")
