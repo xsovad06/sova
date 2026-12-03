@@ -528,7 +528,8 @@ def test_specs_filters_are_bound_by_the_module() -> None:
     """The search box and status filter lost their inline handlers: specs.js binds both, and its group toggles go
     through data-action, never a global function named in generated markup."""
     template = (_TEMPLATES / "specs.html").read_text(encoding="utf-8")
-    assert 'id="spec-search"' in template and 'id="spec-status-filter"' in template
+    assert 'id="spec-search"' in template
+    assert 'id="spec-status-filter"' in template
     source = (_PAGES_JS / "specs" / "specs.js").read_text(encoding="utf-8")
     assert "getElementById('spec-search').addEventListener('input', filterSpecs)" in source
     assert "getElementById('spec-status-filter').addEventListener('change', filterSpecs)" in source
