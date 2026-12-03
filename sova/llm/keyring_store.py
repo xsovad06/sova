@@ -11,8 +11,9 @@ this module.
 Only settings named in ``RESOLVED_SECRET_KEYS`` are moved into the keyring by
 the settings layer (``sova/settings/store.py``). Their
 read paths must resolve the sentinel before use: the LLM provider and
-notifications resolve at consumption, while the Jira token is resolved by
-``load_config()`` because several consumers read that config field directly.
+notifications resolve at consumption, while the Jira token and the SMTP
+password are resolved by ``load_config()`` because their consumers read those
+config fields directly.
 """
 
 from __future__ import annotations
@@ -45,14 +46,24 @@ SENTINEL = "keyring:stored"
 
 NTFY_TOKEN_KEY = "notification.ntfy_token"
 JIRA_TOKEN_KEY = "task_source.jira_api_token"
+SMTP_PASSWORD_KEY = "notification.email_smtp_password"
 # Fixed scope segment for NTFY_TOKEN_KEY: unlike llm.api_key it does not depend on the active LLM provider.
 NTFY_SCOPE = "ntfy"
 JIRA_SCOPE = "jira"
+SMTP_SCOPE = "smtp"
 
-RESOLVED_SECRET_KEYS = frozenset({"llm.api_key", NTFY_TOKEN_KEY, JIRA_TOKEN_KEY})
+RESOLVED_SECRET_KEYS = frozenset({"llm.api_key", NTFY_TOKEN_KEY, JIRA_TOKEN_KEY, SMTP_PASSWORD_KEY})
 
 # Keys whose keyring scope segment is fixed; every other key is scoped by the LLM provider.
-_FIXED_SCOPES: dict[str, str] = {NTFY_TOKEN_KEY: NTFY_SCOPE, JIRA_TOKEN_KEY: JIRA_SCOPE}
+_FIXED_SCOPES: dict[str, str] = {
+    NTFY_TOKEN_KEY: NTFY_SCOPE,
+    JIRA_TOKEN_KEY: JIRA_SCOPE,
+    SMTP_PASSWORD_KEY: SMTP_SCOPE,
+}
+
+# Keyring-backed keys that load_config() resolves, so every reader of the config field gets the value, never the
+# sentinel. The settings layer keeps the stored marker visible for these (sova/settings/store.py:_get_raw_config).
+LOADER_RESOLVED_SECRET_KEYS: tuple[str, ...] = (JIRA_TOKEN_KEY, SMTP_PASSWORD_KEY)
 
 _backend_usable: bool | None = None
 

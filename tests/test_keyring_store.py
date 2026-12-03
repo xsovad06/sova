@@ -340,3 +340,10 @@ def test_scoped_api_key_from_a_linked_worktree_reads_the_primary_checkouts_entry
     stored = {keyring_store.scoped_secret_name("llm.api_key", primary, "openai"): "sk-primary"}
     with patch.object(keyring_store, "get_secret", side_effect=stored.get):
         assert _resolve_scoped_api_key(LLMConfig(provider="openai", model="openai/x"), None) == "sk-primary"
+
+
+@pytest.mark.parametrize("key", keyring_store.LOADER_RESOLVED_SECRET_KEYS)
+def test_loader_resolved_key_is_keyring_routed_under_a_fixed_scope(key: str) -> None:
+    """load_config() looks these up under fixed_scope(); without one it misses the entry the settings layer wrote."""
+    assert key in keyring_store.RESOLVED_SECRET_KEYS
+    assert keyring_store.fixed_scope(key)
