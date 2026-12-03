@@ -177,11 +177,11 @@ class TestOversightPage:
         assert "Enable it in Settings" not in html
         assert "/settings#oversight" in html, "the page keeps its Settings link"
 
-    async def test_starting_label_is_bounded_to_a_window_after_the_enable_save(self, client: AsyncClient) -> None:
-        html = (await client.get("/oversight")).text
+    def test_starting_label_is_bounded_to_a_window_after_the_enable_save(self) -> None:
+        source = page_source("oversight")
 
-        assert "STARTING_WINDOW_MS" in html
-        assert "'Not running'" in html, "an enabled agent that is not running is shown, not left as Starting"
+        assert "STARTING_WINDOW_MS" in source
+        assert "'Not running'" in source, "an enabled agent that is not running is shown, not left as Starting"
 
 
 class TestDependenciesPage:
