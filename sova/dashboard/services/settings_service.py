@@ -19,6 +19,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from sova.config.context import resolve_project_dir_or_none
 from sova.config.loader import load_config
+from sova.config.settings_meta import GROUP_ORDER, GROUPS, get_meta, key_requires_restart, match_reload_target
 from sova.dashboard.services import daemon_registry
 from sova.db.session import get_session
 from sova.runs.pool import get_default_project_dir
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
 
     from sova.commands.distribution import DiffResult, ReverseDiffResult
     from sova.config.models import ProjectConfig
-    from sova.dashboard.settings_meta import SettingMeta
+    from sova.config.settings_meta import SettingMeta
 
 log = get_logger(component="dashboard.settings")
 
@@ -68,7 +69,7 @@ def get_config(project_dir: Path | None = None, *, raw: dict | None = None) -> d
     also call ``get_secret_locations()``) pass it in and avoid a second
     ``load_config()`` round trip; by default it is loaded here.
     """
-    from sova.dashboard.settings_meta import SECRET_KEYS
+    from sova.config.settings_meta import SECRET_KEYS
 
     result = dict(raw) if raw is not None else _get_raw_config(project_dir)
     if "_error" in result:
@@ -119,7 +120,7 @@ def get_secret_locations(project_dir: Path | None = None, *, raw: dict | None = 
     and avoid a second ``load_config()`` round trip; by default it is loaded
     here.
     """
-    from sova.dashboard.settings_meta import SECRET_KEYS
+    from sova.config.settings_meta import SECRET_KEYS
     from sova.llm import keyring_store
 
     if raw is None:
@@ -181,7 +182,7 @@ def _setting_for_row(row_key: str) -> str | None:
     A row is its own setting, or one entry of an object-valued setting stored a row per entry
     (``llm.routing.develop`` belongs to ``llm.routing``).
     """
-    from sova.dashboard.settings_meta import META_BY_KEY
+    from sova.config.settings_meta import META_BY_KEY
 
     if row_key in META_BY_KEY:
         return row_key
@@ -244,6 +245,121 @@ def _holds_entries(annotation: object) -> bool:
 _SECRET_LOOKING_KEY_PARTS = ("token", "secret", "password", "api_key", "apikey")
 
 
+def get_grouped_config(flat_config: dict, secret_locations: dict[str, str] | None = None) -> list[dict]:
+    """Transform a flat config dict into grouped sections with metadata.
+
+    Returns a list of group dicts:
+      [{"id": "agent", "label": "Agent", "settings": [...]}, ...]
+
+    Each setting in a group has: key, label, description, value, value_type, raw_key,
+    options_source. A non-empty ``options_source`` tells the settings page to render
+    the field as a dropdown fetched from that source (e.g. "llm" for
+    ``GET /api/models/available?layer=llm``) instead of a plain text input, with a
+    "Custom" fallback that keeps the underlying value free text.
+    A ``value_type="secret"`` entry additionally carries ``secret_location``
+    ("keyring"/"database"/"unset", from ``secret_locations``) and
+    ``keyring_capable`` (whether this key is actually resolved through the
+    keyring; see ``keyring_store.RESOLVED_SECRET_KEYS``), which the settings
+    page uses to decide whether to offer a "Move to keychain" action. A registered
+    ``value_type="object"`` entry carries ``json_editable``: the page edits only those
+    as JSON text and shows every other object as a read-only table.
+    Settings without a registered group go into "other".
+    """
+    secret_locations = secret_locations or {}
+    groups: dict[str, list[dict]] = {}
+
+    for key in sorted(flat_config.keys()):
+        if key == "_error":
+            continue
+
+        group_id, entry = _setting_entry(key, flat_config[key], secret_locations)
+        groups.setdefault(group_id, []).append(entry)
+
+    result = []
+    for gid in GROUP_ORDER:
+        if gid in groups:
+            result.append(
+                {
+                    "id": gid,
+                    "label": GROUPS.get(gid, gid.title()),
+                    "settings": groups.pop(gid),
+                }
+            )
+
+    for gid in sorted(groups.keys()):
+        result.append(
+            {
+                "id": gid,
+                "label": GROUPS.get(gid, gid.replace("_", " ").title()),
+                "settings": groups[gid],
+            }
+        )
+
+    return result
+
+
+def _setting_entry(key: str, value: object, secret_locations: dict[str, str]) -> tuple[str, dict]:
+    """Build one setting's display entry and the group it belongs to.
+
+    A registered key takes its label, type and options from its ``SettingMeta``;
+    an unregistered one gets a label and type inferred from the key and value.
+    """
+    meta = get_meta(key)
+    if meta is None:
+        return _infer_group(key), {
+            "key": key,
+            "label": _humanize_key(key),
+            "description": "",
+            "value": value,
+            "value_type": _infer_type(value),
+        }
+
+    entry = {
+        "key": key,
+        "label": meta.label,
+        "description": meta.description,
+        "value": value,
+        "value_type": meta.value_type,
+        "requires_restart": meta.requires_restart,
+        "options": list(meta.options),
+        "options_source": meta.options_source,
+    }
+    if meta.value_type == "object":
+        entry["json_editable"] = meta.json_editable
+    if meta.value_type == "secret":
+        from sova.llm import keyring_store
+
+        entry["secret_location"] = secret_locations.get(key, "unset")
+        entry["keyring_capable"] = key in keyring_store.RESOLVED_SECRET_KEYS
+    return meta.group, entry
+
+
+def _infer_group(key: str) -> str:
+    """Infer group from dotted key prefix."""
+    if "." in key:
+        return key.split(".")[0]
+    return "project"
+
+
+def _humanize_key(key: str) -> str:
+    """Convert a dotted config key to a human-readable label."""
+    part = key.split(".")[-1]
+    return part.replace("_", " ").capitalize()
+
+
+def _infer_type(value: object) -> str:
+    """Infer display type from Python value."""
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, list):
+        return "list"
+    if isinstance(value, dict):
+        return "object"
+    return "string"
+
+
 def get_grouped_settings(project_dir: Path | None = None) -> dict:
     """The settings page payload: every setting grouped, with its default and where its value comes from.
 
@@ -256,7 +372,6 @@ def get_grouped_settings(project_dir: Path | None = None) -> dict:
     """
     from sova.config.db_loader import read_stored_settings
     from sova.config.loader import env_override_var
-    from sova.dashboard.settings_meta import get_grouped_config
 
     raw = _get_raw_config(project_dir)
     if "_error" in raw:
@@ -361,7 +476,7 @@ async def reset_config(project_dir: Path | None = None, *, key: str) -> dict:
     "value", "deleted"}`` with the value now in effect, plus ``warning`` when a keychain entry could not be
     removed or the value in effect still differs from the default, or ``{"error": ...}``.
     """
-    from sova.dashboard.settings_meta import META_BY_KEY
+    from sova.config.settings_meta import META_BY_KEY
 
     step = routing_task(key)
     if step is not None:
@@ -837,7 +952,7 @@ async def pin_short_names(
     ``skipped``. Single-model and list settings are written in one transaction, routing rows in another.
     Returns ``{"status": "ok", "pinned": {key: value}, "skipped": [{key, reason}]}`` or ``{"error": ...}``.
     """
-    from sova.dashboard.config_errors import CONFIG_LOAD_ERRORS
+    from sova.config.db_loader import CONFIG_LOAD_ERRORS
     from sova.dashboard.services.model_map_service import short_name_settings
 
     try:
@@ -948,7 +1063,7 @@ def flatten_dict(prefix: str, obj: dict, result: dict, registered: frozenset[str
     are expanded further.
     """
     if registered is None:
-        from sova.dashboard.settings_meta import META_BY_KEY
+        from sova.config.settings_meta import META_BY_KEY
 
         registered = frozenset(META_BY_KEY)
 
@@ -980,7 +1095,7 @@ async def update_config(project_dir: Path | None = None, *, key: str, value: str
     non-secret keys. Empty (the settings-page edit of ``llm.api_key`` with
     no per-card context) falls back to the currently-active provider.
     """
-    from sova.dashboard.settings_meta import META_BY_KEY
+    from sova.config.settings_meta import META_BY_KEY
 
     if key == _ROUTING_KEY or routing_task(key) is not None:
         return await update_routing(project_dir, key=key, value=value)
@@ -1077,7 +1192,7 @@ async def update_config_many(
     write lock, and a key that changed since is refused (``conflict``) rather than overwritten with a value
     derived from the old one.
     """
-    from sova.dashboard.settings_meta import META_BY_KEY
+    from sova.config.settings_meta import META_BY_KEY
 
     casted: dict[str, object] = {}
     for key, value in updates.items():
@@ -1295,7 +1410,7 @@ async def migrate_secret_to_keyring(project_dir: Path | None, key: str) -> dict:
     provider)``-scoped keyring name ``_save_secret`` uses, so a later
     ``resolve_secret()`` scoped lookup finds it (issue #1148).
     """
-    from sova.dashboard.settings_meta import META_BY_KEY
+    from sova.config.settings_meta import META_BY_KEY
     from sova.llm import keyring_store
 
     meta = META_BY_KEY.get(key)
@@ -1457,7 +1572,7 @@ def _validate_value_type(key: str, value: str) -> str | None:
     have no ``options``/number/boolean shape to validate in practice, so this
     returns early rather than threading a redaction through every branch.
     """
-    from sova.dashboard.settings_meta import META_BY_KEY
+    from sova.config.settings_meta import META_BY_KEY
 
     meta = META_BY_KEY.get(key)
     if meta is None:
@@ -1862,29 +1977,6 @@ def build_installation_diff(project_dir: Path, cfg: ProjectConfig) -> Installati
 
 # Config reload dispatch: what a saved setting does to the running components.
 
-RESTART_REQUIRED_PREFIXES = frozenset({"server.", "watch.", "database_url"})
-
-RELOAD_PREFIX_MAP: dict[str, str] = {
-    "supervisor.": "supervisor",
-    "oversight.": "oversight",
-    "watchdog.": "watchdog",
-    "memory_guard.": "watchdog",
-    "pr_monitor.": "pr_monitor",
-    "coderabbit_quota.": "coderabbit_quota",
-    "integration.": "integration",
-    "llm.": "llm",
-    "agent.runtime": "runtime",
-    "codex.": "runtime",
-}
-
-
-def match_reload_target(key: str) -> str | None:
-    """Match a config key to a reload target via prefix lookup."""
-    for prefix, target in RELOAD_PREFIX_MAP.items():
-        if key == prefix.rstrip(".") or key.startswith(prefix):
-            return target
-    return None
-
 
 async def _start_pr_throttle_if_enabled(cfg: ProjectConfig, project_dir: Path | None) -> None:
     """Start the PR throttle loop for *project_dir* once the quota is enabled at runtime.
@@ -2024,16 +2116,6 @@ def config_value_to_str(raw: object) -> str:
     return str(raw)
 
 
-def key_requires_restart(key: str) -> bool:
-    """Return True when changing *key* only takes effect after a server restart."""
-    from sova.dashboard.settings_meta import get_meta
-
-    meta = get_meta(key)
-    if meta is not None and meta.requires_restart:
-        return True
-    return any(key == prefix or key.startswith(prefix) for prefix in RESTART_REQUIRED_PREFIXES)
-
-
 async def apply_config_update(project_dir: Path, key: str, result: dict) -> None:
     """Propagate a saved setting to running components and annotate *result*."""
     if key == "max_parallel_agents":
@@ -2115,7 +2197,7 @@ async def pin_catalog(project_dir: Path | None) -> list[str] | None:
     None also covers a config that cannot be loaded (logged here): ``pin_short_names()`` reports that as its own
     refusal, a 503 since a config the server cannot read is not a fault in the request.
     """
-    from sova.dashboard.config_errors import CONFIG_LOAD_ERRORS
+    from sova.config.db_loader import CONFIG_LOAD_ERRORS
     from sova.dashboard.services.model_map_service import short_name_settings
 
     try:

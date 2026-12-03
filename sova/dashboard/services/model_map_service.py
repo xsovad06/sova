@@ -437,7 +437,7 @@ def setting_value(cfg: ProjectConfig, key: str) -> Any:
 def _model_settings() -> tuple[list[str], list[str]]:
     """The LLM-layer model settings: (single-model keys, list keys). Runtime-layer ones name the coding agent's
     own catalog, which select_model() does not resolve, so they are left out."""
-    from sova.dashboard.settings_meta import REGISTRY
+    from sova.config.settings_meta import REGISTRY
 
     scalars = [m.key for m in REGISTRY if m.options_source == "llm" and m.value_type != "list"]
     lists = [m.key for m in REGISTRY if m.options_source == "llm" and m.value_type == "list"]

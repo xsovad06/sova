@@ -827,13 +827,13 @@ class TestOversightRunModel:
 
 class TestOversightSettingsMeta:
     def test_oversight_group_exists(self) -> None:
-        from sova.dashboard.settings_meta import GROUP_ORDER, GROUPS
+        from sova.config.settings_meta import GROUP_ORDER, GROUPS
 
         assert "oversight" in GROUPS
         assert "oversight" in GROUP_ORDER
 
     def test_oversight_meta_keys_registered(self) -> None:
-        from sova.dashboard.settings_meta import get_meta
+        from sova.config.settings_meta import get_meta
 
         expected_keys = [
             "oversight.enabled",

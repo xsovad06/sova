@@ -20,9 +20,10 @@ from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.engine import URL, make_url
-from sqlalchemy.exc import ArgumentError, OperationalError, ProgrammingError
+from sqlalchemy.exc import ArgumentError, OperationalError, ProgrammingError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.config.loader import invalidate_config_cache, load_config
@@ -31,6 +32,11 @@ from sova.db.session import _get_database_url, get_session
 from sova.utils.logging import get_logger
 
 logger = get_logger(component="config.db_loader")
+
+# The failures load_config() is expected to raise, its database read included; anything else is a bug and goes to
+# the dashboard's catch-all handler. A caller that handles a load failure itself catches this tuple, never a bare
+# ``Exception``. It lives here rather than in ``loader`` so importing the loader does not load SQLAlchemy.
+CONFIG_LOAD_ERRORS = (ValidationError, FileNotFoundError, ValueError, KeyError, OSError, SQLAlchemyError)
 
 
 async def save_setting(session: AsyncSession, key: str, value: Any) -> None:

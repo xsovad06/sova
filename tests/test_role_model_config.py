@@ -17,8 +17,8 @@ import pytest
 
 from sova.adapters.base import Task, TaskState
 from sova.config.models import LLMConfig, ProjectConfig, ReviewPanelConfig, RolesConfig, SupervisorConfig
+from sova.config.settings_meta import get_meta
 from sova.core.context import ExecutionContext
-from sova.dashboard.settings_meta import get_meta
 from sova.llm.client import _ROLE_MODEL_FIELDS, _resolve_task_type_model, resolve_model
 from sova.llm.complexity import ComplexityTier
 from sova.llm.models import LLMResult

@@ -2536,116 +2536,36 @@ def get_meta(key: str) -> SettingMeta | None:
     return META_BY_KEY.get(key)
 
 
-def get_grouped_config(flat_config: dict, secret_locations: dict[str, str] | None = None) -> list[dict]:
-    """Transform a flat config dict into grouped sections with metadata.
+# Which saved settings a running server applies live (the reload target) and which need a restart. The
+# dashboard dispatches the reloads; ``sova config set`` only warns, since it cannot reach a running server.
 
-    Returns a list of group dicts:
-      [{"id": "agent", "label": "Agent", "settings": [...]}, ...]
+RESTART_REQUIRED_PREFIXES = frozenset({"server.", "watch.", "database_url"})
 
-    Each setting in a group has: key, label, description, value, value_type, raw_key,
-    options_source. A non-empty ``options_source`` tells the settings page to render
-    the field as a dropdown fetched from that source (e.g. "llm" for
-    ``GET /api/models/available?layer=llm``) instead of a plain text input, with a
-    "Custom" fallback that keeps the underlying value free text.
-    A ``value_type="secret"`` entry additionally carries ``secret_location``
-    ("keyring"/"database"/"unset", from ``secret_locations``) and
-    ``keyring_capable`` (whether this key is actually resolved through the
-    keyring; see ``keyring_store.RESOLVED_SECRET_KEYS``), which the settings
-    page uses to decide whether to offer a "Move to keychain" action. A registered
-    ``value_type="object"`` entry carries ``json_editable``: the page edits only those
-    as JSON text and shows every other object as a read-only table.
-    Settings without a registered group go into "other".
-    """
-    secret_locations = secret_locations or {}
-    groups: dict[str, list[dict]] = {}
-
-    for key in sorted(flat_config.keys()):
-        if key == "_error":
-            continue
-
-        group_id, entry = _setting_entry(key, flat_config[key], secret_locations)
-        groups.setdefault(group_id, []).append(entry)
-
-    result = []
-    for gid in GROUP_ORDER:
-        if gid in groups:
-            result.append(
-                {
-                    "id": gid,
-                    "label": GROUPS.get(gid, gid.title()),
-                    "settings": groups.pop(gid),
-                }
-            )
-
-    for gid in sorted(groups.keys()):
-        result.append(
-            {
-                "id": gid,
-                "label": GROUPS.get(gid, gid.replace("_", " ").title()),
-                "settings": groups[gid],
-            }
-        )
-
-    return result
+RELOAD_PREFIX_MAP: dict[str, str] = {
+    "supervisor.": "supervisor",
+    "oversight.": "oversight",
+    "watchdog.": "watchdog",
+    "memory_guard.": "watchdog",
+    "pr_monitor.": "pr_monitor",
+    "coderabbit_quota.": "coderabbit_quota",
+    "integration.": "integration",
+    "llm.": "llm",
+    "agent.runtime": "runtime",
+    "codex.": "runtime",
+}
 
 
-def _setting_entry(key: str, value: object, secret_locations: dict[str, str]) -> tuple[str, dict]:
-    """Build one setting's display entry and the group it belongs to.
+def match_reload_target(key: str) -> str | None:
+    """Match a config key to a reload target via prefix lookup."""
+    for prefix, target in RELOAD_PREFIX_MAP.items():
+        if key == prefix.rstrip(".") or key.startswith(prefix):
+            return target
+    return None
 
-    A registered key takes its label, type and options from its ``SettingMeta``;
-    an unregistered one gets a label and type inferred from the key and value.
-    """
+
+def key_requires_restart(key: str) -> bool:
+    """Return True when changing *key* only takes effect after a server restart."""
     meta = get_meta(key)
-    if meta is None:
-        return _infer_group(key), {
-            "key": key,
-            "label": _humanize_key(key),
-            "description": "",
-            "value": value,
-            "value_type": _infer_type(value),
-        }
-
-    entry = {
-        "key": key,
-        "label": meta.label,
-        "description": meta.description,
-        "value": value,
-        "value_type": meta.value_type,
-        "requires_restart": meta.requires_restart,
-        "options": list(meta.options),
-        "options_source": meta.options_source,
-    }
-    if meta.value_type == "object":
-        entry["json_editable"] = meta.json_editable
-    if meta.value_type == "secret":
-        from sova.llm import keyring_store
-
-        entry["secret_location"] = secret_locations.get(key, "unset")
-        entry["keyring_capable"] = key in keyring_store.RESOLVED_SECRET_KEYS
-    return meta.group, entry
-
-
-def _infer_group(key: str) -> str:
-    """Infer group from dotted key prefix."""
-    if "." in key:
-        return key.split(".")[0]
-    return "project"
-
-
-def _humanize_key(key: str) -> str:
-    """Convert a dotted config key to a human-readable label."""
-    part = key.split(".")[-1]
-    return part.replace("_", " ").capitalize()
-
-
-def _infer_type(value: object) -> str:
-    """Infer display type from Python value."""
-    if isinstance(value, bool):
-        return "boolean"
-    if isinstance(value, (int, float)):
-        return "number"
-    if isinstance(value, list):
-        return "list"
-    if isinstance(value, dict):
-        return "object"
-    return "string"
+    if meta is not None and meta.requires_restart:
+        return True
+    return any(key == prefix or key.startswith(prefix) for prefix in RESTART_REQUIRED_PREFIXES)

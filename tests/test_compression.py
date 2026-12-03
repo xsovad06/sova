@@ -9,7 +9,7 @@ import pytest
 
 from sova.config.loader import load_config
 from sova.config.models import HeadroomConfig, ProjectConfig
-from sova.dashboard.settings_meta import get_meta
+from sova.config.settings_meta import get_meta
 from sova.llm import compression
 
 

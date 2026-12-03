@@ -370,55 +370,55 @@ class TestRestartRequiredFlag:
     """Settings update returns restart_required for non-hot-reloadable keys."""
 
     def test_server_key_returns_restart_required(self) -> None:
-        from sova.dashboard.services.settings_service import RESTART_REQUIRED_PREFIXES
+        from sova.config.settings_meta import RESTART_REQUIRED_PREFIXES
 
         assert any("server." == p or "server.".startswith(p) for p in RESTART_REQUIRED_PREFIXES)
 
     def test_supervisor_key_no_restart_required(self) -> None:
-        from sova.dashboard.services.settings_service import RESTART_REQUIRED_PREFIXES
+        from sova.config.settings_meta import RESTART_REQUIRED_PREFIXES
 
         key = "supervisor.enabled"
         assert not any(key == p or key.startswith(p) for p in RESTART_REQUIRED_PREFIXES)
 
     def test_llm_provider_key_no_restart_required(self) -> None:
         """llm.provider is now live-reloadable, not restart-required."""
-        from sova.dashboard.services.settings_service import RESTART_REQUIRED_PREFIXES
+        from sova.config.settings_meta import RESTART_REQUIRED_PREFIXES
 
         key = "llm.provider"
         assert not any(key == p or key.startswith(p) for p in RESTART_REQUIRED_PREFIXES)
 
     def test_watch_key_returns_restart_required(self) -> None:
-        from sova.dashboard.services.settings_service import RESTART_REQUIRED_PREFIXES
+        from sova.config.settings_meta import RESTART_REQUIRED_PREFIXES
 
         key = "watch.poll_interval"
         assert any(key == p or key.startswith(p) for p in RESTART_REQUIRED_PREFIXES)
 
     def test_database_url_returns_restart_required(self) -> None:
-        from sova.dashboard.services.settings_service import RESTART_REQUIRED_PREFIXES
+        from sova.config.settings_meta import RESTART_REQUIRED_PREFIXES
 
         key = "database_url"
         assert any(key == p or key.startswith(p) for p in RESTART_REQUIRED_PREFIXES)
 
     def test_key_requires_restart_from_prefix(self) -> None:
-        from sova.dashboard.services.settings_service import key_requires_restart
+        from sova.config.settings_meta import key_requires_restart
 
         assert key_requires_restart("server.port") is True
         assert key_requires_restart("database_url") is True
 
     def test_key_requires_restart_from_setting_meta(self) -> None:
-        from sova.dashboard.services.settings_service import key_requires_restart
+        from sova.config.settings_meta import key_requires_restart
 
         assert key_requires_restart("watch.interval_active") is True
 
     def test_key_requires_restart_meta_flag_outside_prefixes(self) -> None:
-        from sova.dashboard.services import settings_service
+        from sova.config import settings_meta
 
         meta = MagicMock(requires_restart=True)
-        with patch("sova.dashboard.settings_meta.get_meta", return_value=meta):
-            assert settings_service.key_requires_restart("llm.provider") is True
+        with patch("sova.config.settings_meta.get_meta", return_value=meta):
+            assert settings_meta.key_requires_restart("llm.provider") is True
 
     def test_key_requires_restart_false_for_hot_reloadable_key(self) -> None:
-        from sova.dashboard.services.settings_service import key_requires_restart
+        from sova.config.settings_meta import key_requires_restart
 
         assert key_requires_restart("llm.provider") is False
         assert key_requires_restart("unknown.key") is False
@@ -426,7 +426,7 @@ class TestRestartRequiredFlag:
     def test_supervisor_enabled_applies_without_restart(self) -> None:
         """Saving supervisor.enabled starts or stops the daemon at once (reload_daemon_config), so the
         save must not answer restart_required: the page switches would show a false warning (#1461)."""
-        from sova.dashboard.services.settings_service import key_requires_restart, match_reload_target
+        from sova.config.settings_meta import key_requires_restart, match_reload_target
 
         assert match_reload_target("supervisor.enabled") == "supervisor"
         assert key_requires_restart("supervisor.enabled") is False
@@ -907,7 +907,7 @@ class TestMatchReloadTarget:
     """match_reload_target resolves config keys to reload targets."""
 
     def test_exact_section_match(self) -> None:
-        from sova.dashboard.services.settings_service import match_reload_target
+        from sova.config.settings_meta import match_reload_target
 
         assert match_reload_target("supervisor") == "supervisor"
         assert match_reload_target("oversight") == "oversight"
@@ -915,7 +915,7 @@ class TestMatchReloadTarget:
         assert match_reload_target("llm") == "llm"
 
     def test_dotted_key_match(self) -> None:
-        from sova.dashboard.services.settings_service import match_reload_target
+        from sova.config.settings_meta import match_reload_target
 
         assert match_reload_target("supervisor.enabled") == "supervisor"
         assert match_reload_target("pr_monitor.poll_interval") == "pr_monitor"
@@ -923,14 +923,14 @@ class TestMatchReloadTarget:
         assert match_reload_target("memory_guard.runtime_action") == "watchdog"
 
     def test_runtime_prefix(self) -> None:
-        from sova.dashboard.services.settings_service import match_reload_target
+        from sova.config.settings_meta import match_reload_target
 
         assert match_reload_target("agent.runtime") == "runtime"
         assert match_reload_target("codex.model") == "runtime"
         assert match_reload_target("codex.sandbox") == "runtime"
 
     def test_no_match_returns_none(self) -> None:
-        from sova.dashboard.services.settings_service import match_reload_target
+        from sova.config.settings_meta import match_reload_target
 
         assert match_reload_target("server.host") is None
         assert match_reload_target("unknown_section") is None

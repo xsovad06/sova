@@ -1378,7 +1378,7 @@ class TestConfigIntegration:
         assert cfg.supervisor.poll_interval_seconds == 30
 
     def test_supervisor_settings_metadata(self) -> None:
-        from sova.dashboard.settings_meta import GROUP_ORDER, GROUPS, get_meta
+        from sova.config.settings_meta import GROUP_ORDER, GROUPS, get_meta
 
         assert "supervisor" in GROUPS
         assert "supervisor" in GROUP_ORDER
@@ -1461,7 +1461,7 @@ class TestMemoryGuardConfig:
         assert cfg.memory_guard.warn_threshold_gb == 4.0
 
     def test_settings_metadata(self) -> None:
-        from sova.dashboard.settings_meta import GROUP_ORDER, GROUPS, get_meta
+        from sova.config.settings_meta import GROUP_ORDER, GROUPS, get_meta
 
         assert "agent_health" in GROUPS
         assert "agent_health" in GROUP_ORDER

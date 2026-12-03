@@ -23,7 +23,7 @@ from rich.table import Table
 from sova.config.loader import load_config
 
 if TYPE_CHECKING:
-    from sova.dashboard.settings_meta import SettingMeta
+    from sova.config.settings_meta import SettingMeta
 
 console = Console(stderr=True)
 
@@ -96,8 +96,8 @@ def get_setting(
     and its `get_config()` masking, so `get` and `set` cannot drift apart on
     which keys exist or which of them are credentials.
     """
+    from sova.config.settings_meta import META_BY_KEY
     from sova.dashboard.services.settings_service import flatten_dict, get_config, routing_task
-    from sova.dashboard.settings_meta import META_BY_KEY
 
     # Both checks that depend only on the key run before the config is loaded,
     # so an unknown key reports itself as such even when the config is
@@ -166,8 +166,8 @@ def set_setting(
     """Set one configuration value in the project database."""
     import asyncio
 
+    from sova.config.settings_meta import META_BY_KEY
     from sova.dashboard.services.settings_service import update_config
-    from sova.dashboard.settings_meta import META_BY_KEY
 
     meta = META_BY_KEY.get(key)
     if value == "-" and meta is not None and meta.value_type == "secret":
@@ -207,11 +207,12 @@ def _warn_if_reload_required(key: str, meta: SettingMeta | None) -> None:
     Unlike the dashboard's `POST /settings/config`, this command runs in its own
     process and has no way to dispatch a reload into an already-running server:
     the daemons, the LLM provider singleton, and the agent runtime all live in
-    that other process's memory. Reuses the dashboard settings service's own
-    classification (never a second copy of it) so this warning cannot drift
-    from what the dashboard actually treats as live-reloadable.
+    that other process's memory. Reuses the reload classification in
+    `sova.config.settings_meta` that the dashboard dispatches on (never a
+    second copy of it), so this warning cannot drift from what the dashboard
+    actually treats as live-reloadable.
     """
-    from sova.dashboard.services.settings_service import RESTART_REQUIRED_PREFIXES, match_reload_target
+    from sova.config.settings_meta import RESTART_REQUIRED_PREFIXES, match_reload_target
 
     requires_restart = (meta is not None and meta.requires_restart) or any(
         key == prefix.rstrip(".") or key.startswith(prefix) for prefix in RESTART_REQUIRED_PREFIXES

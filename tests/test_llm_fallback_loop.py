@@ -714,7 +714,7 @@ class TestEngineOwnedFallbackFlag:
         assert load_config(tmp_path).llm.engine_owned_fallback is True
 
     def test_registered_in_settings_metadata(self) -> None:
-        from sova.dashboard.settings_meta import get_meta
+        from sova.config.settings_meta import get_meta
 
         assert get_meta("llm.engine_owned_fallback") is not None
 

@@ -2066,13 +2066,13 @@ class TestSpecConfig:
             SpecConfig(threshold="invalid")
 
     def test_settings_meta_exists(self) -> None:
-        from sova.dashboard.settings_meta import get_meta
+        from sova.config.settings_meta import get_meta
 
         assert get_meta("spec.threshold") is not None
         assert get_meta("spec.auto_approve_simple") is not None
 
     def test_settings_group_exists(self) -> None:
-        from sova.dashboard.settings_meta import GROUP_ORDER, GROUPS
+        from sova.config.settings_meta import GROUP_ORDER, GROUPS
 
         assert "spec" in GROUPS
         assert "spec" in GROUP_ORDER

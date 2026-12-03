@@ -1347,7 +1347,7 @@ class TestCIMaxFixAttemptsInSettingsMeta:
     """Verify ci.max_fix_attempts is registered in settings_meta."""
 
     def test_registered(self) -> None:
-        from sova.dashboard.settings_meta import get_meta
+        from sova.config.settings_meta import get_meta
 
         meta = get_meta("ci.max_fix_attempts")
         assert meta is not None
@@ -1367,7 +1367,7 @@ class TestRunawayGuardConfig:
         assert config.runaway.max_step_attempts == 80
 
     def test_registered_in_settings_meta(self) -> None:
-        from sova.dashboard.settings_meta import get_meta
+        from sova.config.settings_meta import get_meta
 
         for key in (
             "runaway.max_run_wall_clock_seconds",

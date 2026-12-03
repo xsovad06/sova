@@ -1,4 +1,4 @@
-"""Tests for sova.dashboard.settings_meta: settings metadata registry."""
+"""Tests for sova.config.settings_meta: settings metadata registry."""
 
 from __future__ import annotations
 
@@ -6,15 +6,12 @@ import pytest
 from pydantic_settings import BaseSettings
 
 from sova.config.models import AtlassianMCPConfig
-from sova.dashboard.settings_meta import (
-    GROUP_ORDER,
-    GROUPS,
-    REGISTRY,
+from sova.config.settings_meta import GROUP_ORDER, GROUPS, REGISTRY, get_meta
+from sova.dashboard.services.settings_service import (
     _humanize_key,
     _infer_group,
     _infer_type,
     get_grouped_config,
-    get_meta,
 )
 
 
@@ -416,7 +413,7 @@ class TestSettingsSections:
 
     def test_sections_are_the_grouping_the_issue_agreed(self) -> None:
         """#1463 named each section's groups; a regrouping must change this list deliberately, not silently."""
-        from sova.dashboard.settings_meta import SECTION_LABELS, SECTIONS
+        from sova.config.settings_meta import SECTION_LABELS, SECTIONS
 
         agreed = {
             "Overview": [],
@@ -458,20 +455,20 @@ class TestSettingsSections:
         assert list(actual) == list(agreed)
 
     def test_every_group_sits_in_exactly_one_section(self) -> None:
-        from sova.dashboard.settings_meta import SECTIONS
+        from sova.config.settings_meta import SECTIONS
 
         placed = [gid for groups in SECTIONS.values() for gid in groups]
         assert sorted(placed) == sorted(GROUP_ORDER), "a group is missing from SECTIONS or listed twice"
         assert len(placed) == len(set(placed))
 
     def test_sections_name_only_known_groups(self) -> None:
-        from sova.dashboard.settings_meta import SECTIONS
+        from sova.config.settings_meta import SECTIONS
 
         unknown = [gid for groups in SECTIONS.values() for gid in groups if gid not in GROUPS]
         assert unknown == []
 
     def test_overview_comes_first_and_holds_no_group(self) -> None:
-        from sova.dashboard.settings_meta import SECTION_LABELS, SECTIONS
+        from sova.config.settings_meta import SECTION_LABELS, SECTIONS
 
         assert next(iter(SECTIONS)) == "overview"
         assert SECTIONS["overview"] == ()
@@ -479,14 +476,14 @@ class TestSettingsSections:
 
     def test_section_ids_never_shadow_a_different_group(self) -> None:
         """`/settings#<id>` opens a section first, so a section id equal to a group id must hold that group."""
-        from sova.dashboard.settings_meta import SECTIONS
+        from sova.config.settings_meta import SECTIONS
 
         for section_id, groups in SECTIONS.items():
             if section_id in GROUPS:
                 assert section_id in groups, f"#{section_id} opens section {section_id}, not the group of that name"
 
     def test_overview_keys_are_registered_settings(self) -> None:
-        from sova.dashboard.settings_meta import OVERVIEW_KEYS
+        from sova.config.settings_meta import OVERVIEW_KEYS
 
         assert all(get_meta(key) is not None for key in OVERVIEW_KEYS)
         assert "max_parallel_agents" in OVERVIEW_KEYS
@@ -494,7 +491,7 @@ class TestSettingsSections:
         assert "oversight.enabled" in OVERVIEW_KEYS
 
     def test_overview_shows_the_13_supervisor_switches(self) -> None:
-        from sova.dashboard.settings_meta import OVERVIEW_KEYS, SUPERVISOR_SWITCH_GROUPS
+        from sova.config.settings_meta import OVERVIEW_KEYS, SUPERVISOR_SWITCH_GROUPS
 
         switches = [key for _title, keys in SUPERVISOR_SWITCH_GROUPS for key in keys]
         assert len(switches) == 13

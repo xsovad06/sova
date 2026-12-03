@@ -109,13 +109,13 @@ class TestFleetConfig:
 
 class TestSettingsMeta:
     def test_fleet_group_registered(self) -> None:
-        from sova.dashboard.settings_meta import GROUP_ORDER, GROUPS
+        from sova.config.settings_meta import GROUP_ORDER, GROUPS
 
         assert "fleet" in GROUPS
         assert "fleet" in GROUP_ORDER
 
     def test_fleet_settings_in_registry(self) -> None:
-        from sova.dashboard.settings_meta import get_meta
+        from sova.config.settings_meta import get_meta
 
         meta_ttl = get_meta("fleet.cache_ttl_seconds")
         assert meta_ttl is not None

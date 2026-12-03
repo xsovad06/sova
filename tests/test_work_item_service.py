@@ -3585,7 +3585,7 @@ class TestJiraDisplayName:
         assert cfg.jira_display_name == ""
 
     def test_settings_meta_registered(self) -> None:
-        from sova.dashboard.settings_meta import get_meta
+        from sova.config.settings_meta import get_meta
 
         meta = get_meta("task_source.jira_display_name")
         assert meta is not None

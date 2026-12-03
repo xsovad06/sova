@@ -343,7 +343,7 @@ class TestObjectSettingRoundTrip:
         assert "task_source.jira_status_mapping.Old" in await _stored_keys(tmp_path)
 
     def test_grouped_settings_flag_only_opted_in_objects_editable(self) -> None:
-        from sova.dashboard.settings_meta import get_grouped_config
+        from sova.dashboard.services.settings_service import get_grouped_config
 
         flat: dict = {"task_source.jira_priority_mapping": {}, "task_source.jira_status_mapping": {}}
         flags = {s["key"]: s.get("json_editable") for g in get_grouped_config(flat) for s in g["settings"]}
@@ -1911,8 +1911,8 @@ class TestGroupedSettingFlags:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The registry is a subset of the config: such a row is live and must not offer a removal."""
+        from sova.config.settings_meta import META_BY_KEY
         from sova.dashboard.services import settings_service
-        from sova.dashboard.settings_meta import META_BY_KEY
 
         unregistered = "agent.max_budget"
         monkeypatch.delitem(META_BY_KEY, unregistered)

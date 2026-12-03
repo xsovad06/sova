@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from sova.dashboard.settings_meta import get_meta
+from sova.config.settings_meta import get_meta
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 from tests.conftest import page_source
 

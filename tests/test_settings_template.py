@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from sova.dashboard.settings_meta import GROUP_ORDER, GROUPS, OVERVIEW_KEYS, REGISTRY, SECTION_LABELS, SECTIONS
+from sova.config.settings_meta import GROUP_ORDER, GROUPS, OVERVIEW_KEYS, REGISTRY, SECTION_LABELS, SECTIONS
 from tests.conftest import agents_page_source
 
 _PAGE_JS = Path(__file__).resolve().parents[1] / "sova" / "dashboard" / "static" / "js" / "pages" / "settings"

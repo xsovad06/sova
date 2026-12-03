@@ -773,7 +773,7 @@ class TestMonitoringConfig:
         assert cfg.monitoring.enabled is True
 
     def test_settings_meta_registered(self) -> None:
-        from sova.dashboard.settings_meta import GROUP_ORDER, GROUPS, get_meta
+        from sova.config.settings_meta import GROUP_ORDER, GROUPS, get_meta
 
         assert "agent_health" in GROUPS
         assert "agent_health" in GROUP_ORDER
