@@ -28,7 +28,6 @@ MAX_INLINE_SCRIPT_LINES = 20
 # Templates whose inline script has not moved to static/js/pages/<page>/ yet (#1278).
 _NOT_YET_MOVED: frozenset[str] = frozenset(
     {
-        "commands.html",
         "costs.html",
         "phone.html",
         "roles.html",
