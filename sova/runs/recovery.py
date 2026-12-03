@@ -1496,6 +1496,7 @@ async def _resume_one(candidate: dict, project_dir: Path | None) -> list[dict]:
         resume_run_id=candidate["run_id"],
         pr_number=candidate["pr_number"],
         slug=slug,
+        autonomous=True,
     )
 
     if result.get("error"):

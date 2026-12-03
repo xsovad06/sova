@@ -276,7 +276,9 @@ class TestMarkStepDoneAndResume:
             result = await confirm_action(proposal, preview.fingerprint, ctx)
 
         assert result.status == "executed", result.reason
-        start.assert_awaited_once_with("42", role="developer", resume_run_id=run_id, enforce_suitability=True)
+        start.assert_awaited_once_with(
+            "42", role="developer", resume_run_id=run_id, enforce_suitability=True, autonomous=False
+        )
         async with await get_session() as session:
             step = (await session.execute(_step_query(run_id, "validate"))).scalar_one()
             record = (await session.execute(_failure_query(run_id))).scalar_one()
@@ -857,7 +859,9 @@ class TestMarkStepResumeOnly:
         assert again_preview.lines[0] == f"Step validate of run #{run_id} is already marked done"
         assert second.status == "executed", second.reason
         mark.assert_not_awaited()
-        started.assert_awaited_once_with("42", role="developer", resume_run_id=run_id, enforce_suitability=True)
+        started.assert_awaited_once_with(
+            "42", role="developer", resume_run_id=run_id, enforce_suitability=True, autonomous=False
+        )
 
     async def test_an_earlier_failure_that_was_retried_is_not_the_failed_step(self, ctx: ActionContext) -> None:
         async with await get_session() as session, session.begin():

@@ -2009,7 +2009,8 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "supervisor.respect_ownership",
         "Respect ownership",
-        "Skip issues assigned to other users; claim unassigned issues on spawn",
+        "Automatic work skips issues and PRs owned by other users and claims unassigned issues on spawn. "
+        "A button you press is never refused for ownership and runs as this install's GitHub user",
         "supervisor",
         "boolean",
     ),

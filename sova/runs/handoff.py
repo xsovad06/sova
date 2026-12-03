@@ -242,14 +242,16 @@ async def _start_follow_up(
 
     if action.mode == "agent":
         result = await agent_lifecycle.start_agent(
-            target_issue, role=target_role, pr_number=pr_num, slug=slug, _skip_handoff_clear=True
+            target_issue, role=target_role, pr_number=pr_num, slug=slug, autonomous=True, _skip_handoff_clear=True
         )
         log.info("auto_handoff.agent_started", result=result, slug=slug)
         return result
     if action.mode == "claude-command":
         cmd = handoff_store.command_name(action.command)
         if cmd:
-            result = await agent_lifecycle.start_command(cmd, action.args, slug=slug, _skip_handoff_clear=True)
+            result = await agent_lifecycle.start_command(
+                cmd, action.args, slug=slug, autonomous=True, _skip_handoff_clear=True
+            )
             if handoff_store.start_succeeded(result):
                 log.info("auto_handoff.command_started", result=result)
             return result

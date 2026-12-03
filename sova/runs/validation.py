@@ -6,6 +6,7 @@ Separated from agent_lifecycle to isolate validation and guard logic.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -399,7 +400,12 @@ async def _ownership_refusal(
     task: Task | None,
     compare_assignees: bool,
 ) -> dict | None:
-    """The OWNED_BY_OTHER refusal for the issue or PR a start targets, else None (every lookup fails open, logged)."""
+    """The OWNED_BY_OTHER refusal an automatic start on this issue or PR would get, else None.
+
+    Read whatever ``supervisor.respect_ownership`` says (``check_write_ownership()`` applies the switch), so a
+    start that goes ahead still knows it acts on another login's item. The dict also carries the ``pr`` the check
+    resolved, for the caller's log. Every lookup fails open and is logged.
+    """
     from sova.core.ownership import check_ownership
 
     # Also for a PR run: check_ownership() falls back to the issue's assignees when the PR author is unknown,
@@ -418,7 +424,7 @@ async def _ownership_refusal(
                 issue or None,
                 github_user=cfg.github_user,
                 check_pr=bool(pr_number) or check_pr,
-                respect_ownership=cfg.supervisor.respect_ownership,
+                respect_ownership=True,
                 repo=cfg.github_repo,
                 pr_number=pr_number,
                 adapter=adapter,
@@ -430,54 +436,83 @@ async def _ownership_refusal(
         log.warning("write_ownership.check_timed_out", issue=issue, pr=pr_number, exc_info=True)
         return None
     if result.refused:
-        log.info("write_ownership.refused", issue=issue, pr=result.pr_number, owner=result.owner)
-        return {"error": result.detail, "code": OWNED_BY_OTHER, "owner": result.owner}
+        return {"error": result.detail, "code": OWNED_BY_OTHER, "owner": result.owner, "pr": result.pr_number}
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class WriteOwnership:
+    """What ``check_write_ownership()`` found: the *refusal* a start returns (None lets it go ahead), and whether
+    the start is *foreign*: it goes ahead on an item another login owns (a person's start, or any start while
+    ``supervisor.respect_ownership`` is off). *foreign* does not depend on the lookup naming the owner."""
+
+    refusal: dict | None = None
+    foreign: bool = False
 
 
 async def check_write_ownership(
     issue: str,
     project_dir: Path,
     *,
+    autonomous: bool,
     pr_number: int | None = None,
     check_pr: bool = False,
     task: Task | None = None,
-) -> dict | None:
-    """The refusal for a write whose PR or issue another login owns, or made through another gh login; else None.
+) -> WriteOwnership:
+    """Whether a start may write to its PR or issue, checked before any process is spawned.
 
-    Runs before any process is spawned by ``start_agent()``, ``start_command()`` and ``_process_auto_handoff()``,
-    with the same ``check_ownership()`` the supervisor gate uses. A run on *pr_number* (or with *check_pr*)
-    checks the PR author; any other run checks the issue's assignees (*task*'s when the caller read it). The gh
-    login check is independent of ``supervisor.respect_ownership``. Every lookup fails open and is logged.
+    An *autonomous* start (the supervisor, the auto-handoff chain, an automatic resume) on a PR or issue another
+    login owns is refused while ``supervisor.respect_ownership`` is on, with the same ``check_ownership()`` the
+    supervisor gate uses, so two machines serving one repository never work one PR by themselves. A start a person
+    asked for (a dashboard button, a confirmed conversation action, an operator tool calling the dashboard API) is
+    never refused for ownership and goes ahead as this install's ``github_user``, whoever opened the PR.
+    A run on *pr_number* (or with *check_pr*) reads the PR author; any other run reads the issue's assignees
+    (*task*'s when the caller read it). With the switch off only a PR run reads its author, which it needs only to
+    set *foreign*.
+
+    A gh login that differs from ``github_user`` refuses every start, autonomous or not, and whatever
+    ``supervisor.respect_ownership`` says: the run would act as the wrong account. Every lookup fails open and is
+    logged.
     """
     try:
         cfg = load_config(project_dir)
     except Exception:  # noqa: BLE001 (fail open: an unloadable config leaves the owner unknown, logged)
         log.warning("write_ownership.config_failed", issue=issue, exc_info=True)
-        return None
+        return WriteOwnership()
 
     from sova.core.ownership import assignees_are_logins
     from sova.utils.gh import gh_login_mismatch
 
+    respect = cfg.supervisor.respect_ownership
     # With neither an issue nor a PR there is no owner to read: only the gh login check below applies.
-    refusal = None
-    if issue or pr_number:
-        refusal = await _ownership_refusal(
+    owned = None
+    if (issue or pr_number) and (respect or pr_number or check_pr):
+        owned = await _ownership_refusal(
             cfg,
             issue,
             pr_number=pr_number,
             check_pr=check_pr,
             task=task,
-            compare_assignees=assignees_are_logins(cfg.task_source.type),
+            # With the switch off only the PR author matters (it sets *foreign*): no tracker read for assignees.
+            compare_assignees=respect and assignees_are_logins(cfg.task_source.type),
         )
-    if refusal:
-        return refusal
+    if owned is not None and autonomous and respect:
+        log.info("write_ownership.refused", issue=issue, pr=owned.get("pr"), owner=owned.get("owner"))
+        return WriteOwnership(refusal={key: value for key, value in owned.items() if key != "pr"})
 
     mismatch = await gh_login_mismatch(cfg.github_user)
     if mismatch:
         log.warning("write_ownership.gh_login_mismatch", issue=issue, github_user=cfg.github_user)
-        return {"error": mismatch, "code": GH_LOGIN_MISMATCH}
-    return None
+        return WriteOwnership(refusal={"error": mismatch, "code": GH_LOGIN_MISMATCH})
+    if owned is not None:
+        log.info(
+            "write_ownership.foreign_start",
+            issue=issue,
+            pr=owned.get("pr"),
+            owner=owned.get("owner"),
+            autonomous=autonomous,
+        )
+    return WriteOwnership(foreign=owned is not None)
 
 
 STATE_NOT_READY = "state_not_ready"

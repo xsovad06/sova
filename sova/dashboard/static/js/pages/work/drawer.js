@@ -197,6 +197,13 @@ function _kv(rows) {
   return html ? '<dl class="grid grid-cols-[7rem_1fr] gap-x-3 gap-y-1 text-sm">' + html + '</dl>' : '';
 }
 
+// " (actions run as <login>)" for the owner row: the account this install acts as, from the board payload.
+function _actsAs() {
+  var board = getBoard();
+  var login = (board && board.github_user) || '';
+  return login ? ' (actions run as ' + escapeHtml(login) + ')' : '';
+}
+
 function _render() {
   _redrawPending = false;
   var el = document.getElementById('work-drawer');
@@ -236,8 +243,8 @@ function _render() {
   var context = _kv([
     ['Milestone', prOnly ? '' : (entry.milestone ? _tag(entry.milestone) : '<span class="text-gray-500">None</span>')],
     ['Agent fit', entry.mode ? _tag(entry.mode.replace(/_/g, ' ')) : ''],
-    // Another login owns it (#1594): its card and this drawer offer no write action.
-    ['Owned by', entry.owner ? '<span class="break-words">' + escapeHtml(entry.owner) + ' (read-only)</span>' : ''],
+    // Another login owns it (#1594): a note only, its actions run as this install's own account.
+    ['Owned by', entry.owner ? '<span class="break-words">' + escapeHtml(entry.owner) + _actsAs() + '</span>' : ''],
     ['Last run', last ? '<span class="flex flex-wrap items-center gap-1">' + lastRunHtml(entry, true) +
       '<a class="text-accent hover:underline" href="' + escapeHtml(pageUrl('/work/' + last.run_id)) + '">details</a></span>' : ''],
   ]);

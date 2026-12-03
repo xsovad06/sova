@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 from sova.adapters.base import Task
 from sova.adapters.priority import Priority
 from sova.config.loader import load_config
-from sova.core.ownership import assignees_are_logins, issue_owned_by_other
+from sova.core.ownership import assignees_are_logins, issue_owned_by_other, pr_owned_by_other
 from sova.core.state import TaskStatus
 from sova.git.pr import PROpenState, pr_open_state_from_list
 from sova.supervisor.suitability import (
@@ -47,7 +47,6 @@ from sova.work.state import (
     compute_work_item_resolution,
     describe_reason_chain,
     get_actions,
-    owned_by_label,
     run_action,
     sort_items,
     state_color,
@@ -555,30 +554,27 @@ def _resolve_spec_review_override(
     return WorkItemState.SPEC_REVIEW, primary, [], spec_handoff_actions
 
 
-# Nothing is written on a finished item, and a running agent's Stop and status controls are never refused
-# (the resolver ranks agent_running ahead of owned_by_other too), so none of them shows an owner.
+# A finished item takes no action, and a running one shows its run: neither names an owner.
 _OWNER_EXEMPT_STATES = frozenset({WorkItemState.MERGED, WorkItemState.DONE, WorkItemState.AGENT_RUNNING})
 
 
 def _item_owner(
     state: WorkItemState, facts: PRFacts | None, assignees: list[str], *, github_user: str, compare_assignees: bool
 ) -> str:
-    """The login(s) owning an item when it is not *github_user*, ``""`` when the item is writable (#1594).
+    """The other login(s) owning an item, ``""`` when it is *github_user*'s, nobody's or unknown.
 
-    A PR the resolver found owned by another login names its author. An issue with no PR, or whose PR author
-    is unknown, is owned by others when it is assigned only to them (never on Jira, whose assignee is not a
-    GitHub login): the same fallback order as ``check_ownership()``, so the board never offers a write the
-    start path refuses. *github_user* is empty while ``supervisor.respect_ownership`` is off, which leaves
-    every item writable.
+    A PR is owned by its author. An issue with no PR, or whose PR author is unknown, is owned by others when it
+    is assigned only to them (never on Jira, whose assignee is not a GitHub login): the same order as
+    ``check_ownership()``. The owner is a note on the card, not a lock: a person's button runs as *github_user*
+    whoever owns the item, and only autonomous work leaves it alone (``check_write_ownership()``). *github_user*
+    is empty while ``supervisor.respect_ownership`` is off, which names no owner.
     """
-    if state is WorkItemState.PR_OWNED_BY_OTHER and facts is not None:
-        return facts.pr_author
-    if (
-        (facts is None or not facts.pr_author)
-        and compare_assignees
-        and state not in _OWNER_EXEMPT_STATES
-        and issue_owned_by_other(assignees, github_user)
-    ):
+    if not github_user or state in _OWNER_EXEMPT_STATES:
+        return ""
+    author = facts.pr_author if facts is not None else ""
+    if author:
+        return author if pr_owned_by_other(author, github_user) else ""
+    if compare_assignees and issue_owned_by_other(assignees, github_user):
         return ", ".join(assignees)
     return ""
 
@@ -645,7 +641,6 @@ def _build_task_item(
         external_reviews_enabled=external_reviews_enabled,
         max_address_cycles=max_address_cycles,
         closed_pr_number=closed_pr_number,
-        github_user=github_user,
         # "No PR exists" needs proof: the open-PR list was read and no PR links the issue (a PR's second linked
         # issue too), and the run history was read and holds no run or handoff (an agent's own record of one).
         label_unbacked=(
@@ -683,8 +678,6 @@ def _build_task_item(
         compare_assignees=compare_assignees,
     )
     handoff_actions = spec_handoff_actions or _extract_handoff_actions(handoff, state)
-    if owner:
-        primary, secondary, handoff_actions = None, [], []
 
     return _build_item(
         issue_number=issue_num,
@@ -741,7 +734,6 @@ def _build_pr_item(
         sova_verdict=sova_verdict,
         external_reviews_enabled=external_reviews_enabled,
         max_address_cycles=max_address_cycles,
-        github_user=github_user,
     )
     state = resolution.state
     reason_chain = _reason_chain_payload(resolution, facts)
@@ -750,7 +742,7 @@ def _build_pr_item(
     primary, secondary = _drop_integrate_while_bot_rereview(primary, secondary, facts)
     _attach_merge_blockers(primary, secondary, resolution, facts)
     owner = _item_owner(state, facts, [], github_user=github_user, compare_assignees=False)
-    handoff_actions = [] if owner else _extract_handoff_actions(handoff, state)
+    handoff_actions = _extract_handoff_actions(handoff, state)
 
     return _build_item(
         issue_number=issue_num,
@@ -945,7 +937,7 @@ async def get_work_items(project_dir: Path | None = None) -> dict:
         # 0 disables the review_budget_exhausted rule: fail open to the
         # pre-budget-cap routing rather than inventing an exhausted state.
         max_address_cycles = 0
-    # Empty turns the read-only owner display off, as supervisor.respect_ownership=false does for the gate.
+    # Empty turns the owner note off, as supervisor.respect_ownership=false turns the gate off.
     owner_check_user = cfg.github_user if cfg and cfg.supervisor.respect_ownership else ""
     is_jira = bool(cfg and cfg.task_source.type == "jira")
 
@@ -1052,8 +1044,10 @@ async def get_work_items(project_dir: Path | None = None) -> dict:
         "slots_available": max(0, max_concurrent - agents_running),
         "max_concurrent": max_concurrent,
         "agents_running": agents_running,
+        # The configured login every action runs as, which the card's owner note names ("actions run as"); never
+        # a detected gh or browser login.
         "github_user": github_user,
-        # The login the read-only owner display compares assignees with: "" while it is off or on Jira (#1594).
+        # The login the owner note compares assignees with: "" while it is off or on Jira (#1594).
         "owner_check_user": "" if is_jira else owner_check_user,
         "jira_display_name": jira_display_name,
         "api_health": api_health,
@@ -1479,9 +1473,7 @@ def _build_item(**kwargs: object) -> dict:
         "title": kwargs["title"],
         "url": kwargs["url"],
         "state": state.value,
-        "state_label": (
-            owned_by_label(owner) if state is WorkItemState.PR_OWNED_BY_OTHER and owner else state_label(state)
-        ),
+        "state_label": state_label(state),
         "state_color": state_color(state),
         "primary_action": kwargs["primary_action"],
         "secondary_actions": kwargs["secondary_actions"],

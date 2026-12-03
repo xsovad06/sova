@@ -840,6 +840,7 @@ async def start_agent(req: StartAgentRequest) -> dict:
             pr_number=req.pr_number,
             model=req.model,
             llm_model_override=req.llm_model_override,
+            autonomous=False,
         )
         if isinstance(result, dict) and ("error" in result or result.get("status") == "error"):
             # The board queues the issue on a full pool and says so; a failure on its card would contradict that.
@@ -964,7 +965,7 @@ async def resume_from_approval(run_id: int) -> dict:
     async with tracked_action(
         _action_project_dir(), kind="approve", label="Approving and starting", issue=issue, pr=pr
     ) as action:
-        result = await agent_approval.resume_from_approval(run_id)
+        result = await agent_approval.resume_from_approval(run_id, autonomous=False)
         if result.get("error") == "not_found":
             raise HTTPException(status_code=404, detail=result["detail"])
         if result.get("error") == "conflict":
@@ -1014,7 +1015,7 @@ async def run_command(req: RunCommandRequest) -> dict:
         issue=_issue_number(args.get("issue")),
         pr=pr,
     ) as action:
-        result = await agent_lifecycle.start_command(req.command, args)
+        result = await agent_lifecycle.start_command(req.command, args, autonomous=False)
         if isinstance(result, dict) and result.get("code") in COMMAND_INPUT_ERRORS:
             raise HTTPException(status_code=400, detail=result["error"])
         if isinstance(result, dict) and ("error" in result or result.get("status") == "error"):

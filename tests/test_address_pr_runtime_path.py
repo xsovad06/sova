@@ -30,10 +30,12 @@ class TestCodexAddressPrDispatch:
                 agent_lifecycle, "start_agent", new_callable=AsyncMock, return_value={"status": "started"}
             ) as start,
         ):
-            result = await agent_lifecycle.start_command("address-pr", {"pr": 1496})
+            result = await agent_lifecycle.start_command("address-pr", {"pr": 1496}, autonomous=False)
 
         assert result == {"status": "started"}
-        start.assert_awaited_once_with("1418", role="developer", pr_number=1496, slug=None, _skip_handoff_clear=False)
+        start.assert_awaited_once_with(
+            "1418", role="developer", pr_number=1496, slug=None, autonomous=False, _skip_handoff_clear=False
+        )
 
     async def test_pr_command_requires_pr_number(self, tmp_path: Path) -> None:
         from sova.runs import lifecycle as agent_lifecycle

@@ -2970,7 +2970,7 @@ class TestReviseReturnsIssueToTriaged:
 
         assert result["status"] == "revision_started"
         assert calls == ["get_state", "transition:triaged", "start_agent"]
-        start.assert_awaited_once_with("42", role="researcher")
+        start.assert_awaited_once_with("42", role="researcher", autonomous=False)
         clear.assert_called_once_with(issue="42")
         assert tracker.state == TaskState.TRIAGED
 

@@ -804,7 +804,7 @@ class TestSpecRouterDrift:
                 resp = await client.post("/api/spec/42/revise")
         assert resp.status_code == 200
         assert resp.json()["status"] == "revision_started"
-        start.assert_awaited_once_with("42", role="researcher")
+        start.assert_awaited_once_with("42", role="researcher", autonomous=False)
         assert [(c.args[0], str(c.args[1])) for c in transition.await_args_list] == expected_transitions
 
 

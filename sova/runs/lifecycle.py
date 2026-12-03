@@ -40,6 +40,7 @@ from sova.runs.approval import (
     _link_run_to_lifecycle,
 )
 from sova.runs.context import (
+    OPERATOR_START_ENV,
     LaunchCredentialError,
     _resolve_branch_name,
     _resolve_command_context,
@@ -84,6 +85,7 @@ from sova.runs.resource import (
     _start_resource_monitoring,
 )
 from sova.runs.validation import (
+    WriteOwnership,
     _check_issue_conflict,
     _transition_to_in_progress,
     canonical_role,
@@ -534,9 +536,15 @@ async def start_agent(
     pr_number: int | None = None,
     model: str | None = None,
     llm_model_override: str | None = None,
+    autonomous: bool = True,
     _skip_handoff_clear: bool = False,
 ) -> dict:
     """Start an agent process for the given issue.
+
+    *autonomous* defaults to True, so a caller that forgets to decide is treated as automation and refused on a PR
+    or issue another login owns (``check_write_ownership()``). Only a caller that knows a person asked for the
+    start (a dashboard route, a handoff button, a confirmed conversation action) passes ``autonomous=False``, and
+    that start goes ahead as this install's ``github_user``, whoever owns the item.
 
     *llm_model_override* is a per-run "Internal LLM model" choice. It is
     passed only into this run's spawned child environment and is never
@@ -663,11 +671,16 @@ async def start_agent(
 
         # Jira-only roles have no GitHub owner to check. PR writers still check the PR author,
         # including a roleless start dispatched to the reviewer.
-        ownership_error = await check_write_ownership(
-            issue, project_dir, pr_number=pr_number, check_pr=effective_role == "reviewer", task=launch_task
+        ownership = await check_write_ownership(
+            issue,
+            project_dir,
+            autonomous=autonomous,
+            pr_number=pr_number,
+            check_pr=effective_role == "reviewer",
+            task=launch_task,
         )
-        if ownership_error:
-            return ownership_error
+        if ownership.refusal:
+            return ownership.refusal
 
     if not force:
         mem_block, mem_warn = check_memory_pressure(pa.project_dir)
@@ -843,7 +856,7 @@ async def start_agent(
                 process = await runtime.spawn(
                     prompt,
                     cwd,
-                    env=with_check_worker_cap(gh_env, project_dir),
+                    env=_without_operator_flag(with_check_worker_cap(gh_env, project_dir)),
                     model=model,
                     fallback_model=fallback_model,
                     output_dir=output_dir,
@@ -1002,13 +1015,41 @@ def command_request_rejection(command: object, args: dict | None, slug: str | No
     return _command_request_rejection(command, args, get_project_agents(slug).project_dir)
 
 
+def _command_env(command: str, ownership: WriteOwnership, env: dict[str, str]) -> dict[str, str]:
+    """*env* for a command's child process, with ``OPERATOR_START_ENV`` set only for an ``address-pr`` that goes
+    ahead on a PR another login opened (``ownership.foreign``), since the command by itself stops on a PR its login
+    did not author.
+
+    The variable is removed in every other case, so a value the server inherited never reaches an automatic run,
+    and it is set only in the child's environment, never in ``os.environ``. It relaxes the command's own advisory
+    identity check only; ``check_write_ownership()`` is the gate.
+    """
+    child = _without_operator_flag(env)
+    if command == "address-pr" and ownership.foreign:
+        child[OPERATOR_START_ENV] = "1"
+    return child
+
+
+def _without_operator_flag(env: dict[str, str]) -> dict[str, str]:
+    """A copy of *env* without ``OPERATOR_START_ENV``, which only ``_command_env()`` may set for a child."""
+    return {key: value for key, value in env.items() if key != OPERATOR_START_ENV}
+
+
 async def start_command(
     command: str,
     args: dict | None = None,
     slug: str | None = None,
+    autonomous: bool = True,
     _skip_handoff_clear: bool = False,
 ) -> dict:
     """Start a Claude Code command (e.g. /agent-resume, /integrate-pr).
+
+    *autonomous* is ``start_agent()``'s flag of the same name, with the same fail-closed default. An ``address-pr``
+    that goes ahead on a PR another login opened (a person's start, or any start with
+    ``supervisor.respect_ownership`` off) gets ``OPERATOR_START_ENV`` in its child environment (``_command_env()``),
+    since the slash command by itself stops on a PR its login did not author. With ``agent.runtime = "codex"`` the
+    command runs through ``start_agent()`` and the host-owned address-review pipeline, which never runs the slash
+    command's identity check, so that path needs no flag.
 
     *command* is a catalog name without the slash (``integrate-pr``) and *args* holds only
     ``COMMAND_ARG_KEYS``; anything else is refused with ``UNKNOWN_COMMAND`` or
@@ -1037,13 +1078,18 @@ async def start_command(
             if pr_number is None:
                 return {"error": "Address PR requires a PR number"}
             return await start_agent(
-                issue, role="developer", pr_number=pr_number, slug=slug, _skip_handoff_clear=_skip_handoff_clear
+                issue,
+                role="developer",
+                pr_number=pr_number,
+                slug=slug,
+                autonomous=autonomous,
+                _skip_handoff_clear=_skip_handoff_clear,
             )
 
     # Also with no issue or PR: a project-level command still writes through gh as the acting login.
-    ownership_error = await check_write_ownership(issue, pa.project_dir, pr_number=pr_number)
-    if ownership_error:
-        return ownership_error
+    ownership = await check_write_ownership(issue, pa.project_dir, autonomous=autonomous, pr_number=pr_number)
+    if ownership.refusal:
+        return ownership.refusal
 
     mem_block, mem_warn = check_memory_pressure(pa.project_dir)
     if mem_block:
@@ -1125,6 +1171,7 @@ async def start_command(
         from sova.runs.context import merge_mcp_env
 
         gh_env = merge_mcp_env(gh_env, pre_run_id, project_dir)
+        child_env = _command_env(command, ownership, with_check_worker_cap(gh_env, project_dir))
         output_dir = project_dir / ".claude" / "agent-output"
 
         stream_parser = None
@@ -1134,7 +1181,7 @@ async def start_command(
             process = await runtime.spawn(
                 prompt,
                 cwd,
-                env=with_check_worker_cap(gh_env, project_dir),
+                env=child_env,
                 model=model,
                 fallback_model=fallback_model,
                 output_dir=output_dir,

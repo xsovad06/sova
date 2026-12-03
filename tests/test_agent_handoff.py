@@ -236,7 +236,9 @@ class TestAutoHandoffIssueMismatch:
         with patch("sova.runs.lifecycle.start_agent", mock_start):
             await _process_auto_handoff(agent)
 
-        mock_start.assert_awaited_once_with("113", role="reviewer", pr_number=130, slug=None, _skip_handoff_clear=True)
+        mock_start.assert_awaited_once_with(
+            "113", role="reviewer", pr_number=130, slug=None, autonomous=True, _skip_handoff_clear=True
+        )
         _assert_cleared(tmp_path, handoff)
         assert _read_handoff_json(tmp_path, "999") == bystander.model_dump(), "the clear must be scoped to issue 113"
 
@@ -488,7 +490,9 @@ class TestAutoHandoffCircuitBreaker:
         ):
             await _process_auto_handoff(agent)
 
-        mock_start.assert_awaited_once_with("116", role="developer", pr_number=131, slug=None, _skip_handoff_clear=True)
+        mock_start.assert_awaited_once_with(
+            "116", role="developer", pr_number=131, slug=None, autonomous=True, _skip_handoff_clear=True
+        )
         _assert_cleared(tmp_path, handoff)
 
     async def test_blocks_when_cycle_count_is_unverifiable(self, tmp_path: Path) -> None:
@@ -573,7 +577,7 @@ class TestAutoHandoffCircuitBreaker:
 
         # Should proceed without checking circuit breaker
         mock_start.assert_awaited_once_with(
-            "117", role="developer", pr_number=None, slug=None, _skip_handoff_clear=True
+            "117", role="developer", pr_number=None, slug=None, autonomous=True, _skip_handoff_clear=True
         )
         _assert_cleared(tmp_path, handoff)
 
@@ -612,7 +616,9 @@ class TestAutoHandoffCircuitBreaker:
         with patch("sova.runs.lifecycle.start_agent", mock_start):
             await _process_auto_handoff(agent)
 
-        mock_start.assert_awaited_once_with("118", role="reviewer", pr_number=132, slug=None, _skip_handoff_clear=True)
+        mock_start.assert_awaited_once_with(
+            "118", role="reviewer", pr_number=132, slug=None, autonomous=True, _skip_handoff_clear=True
+        )
         _assert_cleared(tmp_path, handoff)
 
     async def test_zero_limit_disables_breaker(self, tmp_path: Path) -> None:
@@ -655,7 +661,9 @@ class TestAutoHandoffCircuitBreaker:
         ):
             await _process_auto_handoff(agent)
 
-        mock_start.assert_awaited_once_with("119", role="developer", pr_number=133, slug=None, _skip_handoff_clear=True)
+        mock_start.assert_awaited_once_with(
+            "119", role="developer", pr_number=133, slug=None, autonomous=True, _skip_handoff_clear=True
+        )
         _assert_cleared(tmp_path, handoff)
 
 
@@ -701,7 +709,9 @@ class TestAutoHandoff:
         ) as mock_start:
             await _process_auto_handoff(agent)
 
-        mock_start.assert_awaited_once_with("42", role="reviewer", pr_number=10, slug=None, _skip_handoff_clear=True)
+        mock_start.assert_awaited_once_with(
+            "42", role="reviewer", pr_number=10, slug=None, autonomous=True, _skip_handoff_clear=True
+        )
         _assert_cleared(tmp_path, handoff)
 
     async def test_auto_handoff_skips_non_auto_actions(self, tmp_path: Path) -> None:
@@ -791,7 +801,7 @@ class TestAutoHandoff:
             await _process_auto_handoff(agent)
 
         mock_cmd.assert_awaited_once_with(
-            "integrate-pr", {"issue": "42", "pr": 10}, slug=None, _skip_handoff_clear=True
+            "integrate-pr", {"issue": "42", "pr": 10}, slug=None, autonomous=True, _skip_handoff_clear=True
         )
         _assert_cleared(tmp_path, handoff)
 
@@ -915,7 +925,9 @@ class TestAutoHandoff:
         ):
             await _process_auto_handoff(agent)
 
-        mock_start.assert_awaited_once_with("55", role="developer", pr_number=None, slug=None, _skip_handoff_clear=True)
+        mock_start.assert_awaited_once_with(
+            "55", role="developer", pr_number=None, slug=None, autonomous=True, _skip_handoff_clear=True
+        )
         _assert_cleared(tmp_path, handoff)
 
     async def test_auto_handoff_no_handoff_file(self, tmp_path: Path) -> None:
@@ -1041,7 +1053,9 @@ class TestAutoHandoff:
         ):
             await _process_auto_handoff(agent)
 
-        mock_start.assert_awaited_once_with("90", role="reviewer", pr_number=15, slug=None, _skip_handoff_clear=True)
+        mock_start.assert_awaited_once_with(
+            "90", role="reviewer", pr_number=15, slug=None, autonomous=True, _skip_handoff_clear=True
+        )
         _assert_cleared(tmp_path, handoff)
 
 

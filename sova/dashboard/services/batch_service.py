@@ -176,7 +176,7 @@ async def start_batch_run(
 
     failed: list[dict] = []
     for index, issue in enumerate(issue_ids):
-        result = await start_agent(issue=issue, enforce_suitability=True)
+        result = await start_agent(issue=issue, enforce_suitability=True, autonomous=False)
         if isinstance(result, dict) and result.get("code") == "suitability_blocked":
             log.info("batch.run_issue_blocked", issue=issue, mode=result.get("mode"))
             failed.append({"issue": issue, "error": result["error"]})

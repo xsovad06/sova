@@ -75,7 +75,7 @@ async def queue_untriaged() -> dict:
 )
 async def start_from_queue(req: StartFromQueueRequest, issue: str = Path(..., pattern=r"^\d+$")) -> dict:
     """Start an agent run for an issue from the queue."""
-    result = await start_agent(issue=issue, role=req.role, force=req.force, enforce_suitability=True)
+    result = await start_agent(issue=issue, role=req.role, force=req.force, enforce_suitability=True, autonomous=False)
     if isinstance(result, dict) and ("error" in result or result.get("status") == "error"):
         if result.get("code") == "suitability_blocked":
             raise HTTPException(status_code=409, detail=suitability_blocked_detail(result))

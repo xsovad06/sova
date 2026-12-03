@@ -57,6 +57,13 @@ _SOVA_ROOT = Path(__file__).resolve().parents[2]
 # (``handoff_to_user``, ``handoff_to_reviewer``, the reviewer role) and workflow nodes (empty
 # ``params``). A ``role`` key appears only on ``mode="agent"`` actions, which go to start_agent().
 COMMAND_ARG_KEYS = frozenset({"issue", "pr"})
+# Set only in a child process's environment by start_command() itself (``_command_env()``), never a command
+# argument, prompt text or ``os.environ``, and removed from every other child's environment:
+# ``SOVA_OPERATOR_START=1`` tells ``/address-pr`` that it goes ahead on a PR another login opened (a person's
+# start, or ``supervisor.respect_ownership`` off), so its identity check does not stop the run. That check is
+# advisory, run by the agent in its own shell: the authoritative gate is ``check_write_ownership()``, which
+# start_command() runs before any spawn.
+OPERATOR_START_ENV = "SOVA_OPERATOR_START"
 
 # An issue key or PR number (``42``, ``#42``, ``PROJ-123``, ``owner/repo#42``): nothing that can
 # carry a space or a newline. An ``owner/repo`` prefix must end in ``#``, so each part is delimited

@@ -670,7 +670,7 @@ class TaskProgressionEngine:
             action=decision.action.value,
             role=role,
         )
-        result = await start_agent(**kwargs)
+        result = await start_agent(**kwargs, autonomous=True)
         if "error" not in result:
             invalidate_graph_cache(self._repo_cache_key)
         return result
@@ -693,6 +693,7 @@ class TaskProgressionEngine:
             command,
             args={"issue": kwargs["issue"], "pr": kwargs["pr_number"]},
             slug=kwargs.get("slug"),
+            autonomous=True,
         )
         if "error" not in result:
             invalidate_graph_cache(self._repo_cache_key)

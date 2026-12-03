@@ -75,8 +75,11 @@ def _clear_handoff_for_issue(issue: str, caller: str) -> None:
         log.debug(f"{caller}.clear_handoff_failed", issue=issue, exc_info=True)
 
 
-async def resume_from_approval(run_id: int) -> dict:
+async def resume_from_approval(run_id: int, *, autonomous: bool) -> dict:
     """Resume a paused pipeline run after human approval.
+
+    *autonomous* is ``start_agent()``'s flag, required here so a caller that approves without a person (none does
+    today) cannot inherit a person's pass on another login's PR or issue.
 
     Validates that the TaskRun exists and has status ``awaiting_approval``,
     then spawns a new agent with ``resume_run_id`` pointing to the paused run.
@@ -108,6 +111,7 @@ async def resume_from_approval(run_id: int) -> dict:
         resume_run_id=run_id,
         pr_number=pr_number,
         force=True,
+        autonomous=autonomous,
         _skip_handoff_clear=True,
     )
 

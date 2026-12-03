@@ -1248,7 +1248,7 @@ class TestExecuteDecision:
             reason="Ready",
         )
         result = await engine.execute_decision(decision)
-        mock_start.assert_called_once_with(issue="42", role="researcher", slug="test-project")
+        mock_start.assert_called_once_with(issue="42", role="researcher", slug="test-project", autonomous=True)
         assert result["run_id"] == 1
 
     @pytest.mark.asyncio
@@ -1264,7 +1264,7 @@ class TestExecuteDecision:
             reason="Ready",
         )
         result = await engine.execute_decision(decision)
-        mock_start.assert_called_once_with(issue="10", role="developer", slug="test-project")
+        mock_start.assert_called_once_with(issue="10", role="developer", slug="test-project", autonomous=True)
         assert result["run_id"] == 2
 
     @pytest.mark.asyncio
@@ -1284,7 +1284,9 @@ class TestExecuteDecision:
             reason="Ready",
         )
         result = await engine.execute_decision(decision)
-        mock_command.assert_awaited_once_with("integrate-pr", args={"issue": "20", "pr": 55}, slug="test-project")
+        mock_command.assert_awaited_once_with(
+            "integrate-pr", args={"issue": "20", "pr": 55}, slug="test-project", autonomous=True
+        )
         assert result["run_id"] == 3
 
     @pytest.mark.asyncio
@@ -3742,7 +3744,9 @@ class TestExecuteDecisionAddressReview:
             pr_number=55,
         )
         result = await engine.execute_decision(decision)
-        mock_start.assert_called_once_with(issue="42", role="developer", pr_number=55, slug="test-project")
+        mock_start.assert_called_once_with(
+            issue="42", role="developer", pr_number=55, slug="test-project", autonomous=True
+        )
         assert result["run_id"] == 99
 
     @pytest.mark.asyncio
@@ -3759,7 +3763,9 @@ class TestExecuteDecisionAddressReview:
             reason="Ready",
         )
         result = await engine.execute_decision(decision)
-        mock_start.assert_called_once_with(issue="42", role="developer", pr_number=77, slug="test-project")
+        mock_start.assert_called_once_with(
+            issue="42", role="developer", pr_number=77, slug="test-project", autonomous=True
+        )
         assert result["run_id"] == 100
 
     @pytest.mark.asyncio
@@ -5293,7 +5299,9 @@ class TestExecuteDecisionReviewLoop:
         engine._find_pr_for_issue = AsyncMock(return_value=PRInfo(number=55, url=""))
         decision = ProgressionDecision(issue_number=42, action=ProgressionAction.SPAWN_REVIEWER, reason="Re-review")
         result = await engine.execute_decision(decision)
-        mock_start.assert_called_once_with(issue="42", role="reviewer", pr_number=55, slug="test-project")
+        mock_start.assert_called_once_with(
+            issue="42", role="reviewer", pr_number=55, slug="test-project", autonomous=True
+        )
         assert result["run_id"] == 7
 
     @pytest.mark.asyncio
@@ -5309,7 +5317,9 @@ class TestExecuteDecisionReviewLoop:
             issue_number=42, action=ProgressionAction.SPAWN_ADDRESS_PR, reason="External findings", pr_number=55
         )
         result = await engine.execute_decision(decision)
-        mock_command.assert_awaited_once_with("address-pr", args={"issue": "42", "pr": 55}, slug="test-project")
+        mock_command.assert_awaited_once_with(
+            "address-pr", args={"issue": "42", "pr": 55}, slug="test-project", autonomous=True
+        )
         assert result["run_id"] == 8
 
     @pytest.mark.asyncio

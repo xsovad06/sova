@@ -632,11 +632,6 @@ class PRFacts:
     github_user: str = ""
 
 
-def owned_by_label(owner: str) -> str:
-    """The label of an item another login owns, naming that login."""
-    return f"Owned by {owner}"
-
-
 @dataclass(frozen=True)
 class Resolution:
     state: WorkItemState
