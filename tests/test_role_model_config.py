@@ -724,6 +724,156 @@ class TestModelMap:
         cfg = ProjectConfig(agent={"runtime": "codex"})
         assert _steps(build_model_map(cfg, runtime_honours_model=False))["develop"]["runs_as"] == "codex"
 
+    def _develop_model(self, tier: str, *, honours: bool = True, **sections: object) -> dict:
+        from sova.dashboard.services.model_map_service import develop_model_for
+        from sova.llm.complexity import ComplexityTier
+
+        cfg = ProjectConfig(agent={"model": "claude-sonnet-5-5"}, **sections)
+        return develop_model_for(cfg, ComplexityTier(tier), runtime_honours_model=honours)
+
+    _SIZE_MODELS = {
+        "trivial": "claude-haiku-5-5",
+        "simple": "claude-sonnet-5-5",
+        "moderate": "claude-sonnet-5-5",
+        "complex": "claude-opus-5-5",
+        "epic": "claude-opus-5-5",
+    }
+
+    def test_every_issue_size_has_an_expected_develop_model(self) -> None:
+        from sova.llm.complexity import ComplexityTier
+
+        assert set(self._SIZE_MODELS) == {tier.value for tier in ComplexityTier}, "a new size needs its model here"
+
+    @pytest.mark.parametrize(("tier", "runs_as"), list(_SIZE_MODELS.items()))
+    def test_the_develop_model_of_an_issue_follows_its_size_when_nothing_else_is_set(
+        self, tier: str, runs_as: str
+    ) -> None:
+        """The Work board's spec card names the model before the run starts, from the same answer as this view."""
+        model = self._develop_model(tier)
+
+        assert (model["runs_as"], model["source"]) == (runs_as, "size")
+        assert model["why"] == f"Picked by issue size ({tier})"
+        assert "by_size" not in model, "narrowed to the one size asked about"
+
+    def test_the_develop_model_of_an_issue_agrees_with_the_models_view(self) -> None:
+        from sova.dashboard.services.model_map_service import build_model_map
+        from sova.llm.complexity import ComplexityTier
+
+        cfg = ProjectConfig(agent={"model": "claude-sonnet-5-5"}, llm={"routing": {"complex": "claude-fable-5-2"}})
+        develop = _steps(build_model_map(cfg))["develop"]
+        sizes = {entry["tier"]: entry["runs_as"] for entry in develop.get("by_size") or ()}
+
+        assert set(sizes) == {tier.value for tier in ComplexityTier}, "the Models view lists every size"
+        assert sizes["complex"] == "claude-fable-5-2", "the route for the size wins over the built-in model"
+        assert sizes["simple"] == self._SIZE_MODELS["simple"], "the other sizes keep their built-in models"
+        for tier, runs_as in sizes.items():
+            answer = self._develop_model(tier, llm={"routing": {"complex": "claude-fable-5-2"}})
+            assert (answer["runs_as"], answer["source"]) == (runs_as, develop["source"])
+
+    @pytest.mark.parametrize(
+        ("sections", "honours"),
+        [
+            ({"llm": {"routing": {"develop": "claude-opus-5-5"}}}, True),
+            ({"roles": {"developer_model": "claude-opus-5-5"}}, True),
+            ({"roles": {"developer_runtime_model": "claude-fable-5-2"}}, True),
+            ({"agent": {"runtime": "codex"}, "codex": {"model": "gpt-5-codex"}}, False),
+            ({"agent": {"runtime": "codex"}}, False),
+        ],
+    )
+    def test_a_develop_model_not_picked_by_size_is_the_models_views_develop_row(
+        self, sections: dict, honours: bool
+    ) -> None:
+        """Both read one runtime derivation (_runtime_overrides), so the card cannot name another model."""
+        from sova.dashboard.services.model_map_service import build_model_map, develop_model_for
+        from sova.llm.complexity import ComplexityTier
+
+        sections = dict(sections)
+        cfg = ProjectConfig(agent={"model": "claude-sonnet-5-5", **sections.pop("agent", {})}, **sections)
+        row = _steps(build_model_map(cfg, runtime_honours_model=honours))["develop"]
+
+        for tier in ComplexityTier:
+            answer = develop_model_for(cfg, tier, runtime_honours_model=honours)
+            assert (answer["runs_as"], answer["source"], answer["why"]) == (row["runs_as"], row["source"], row["why"])
+
+    @pytest.mark.parametrize(
+        ("sections", "honours", "runs_as", "source"),
+        [
+            ({"roles": {"developer_runtime_model": "claude-fable-5-2"}}, True, "claude-fable-5-2", "pin"),
+            ({"agent": {"runtime": "codex"}, "codex": {"model": "gpt-5-codex"}}, False, "gpt-5-codex", "runtime"),
+        ],
+    )
+    def test_a_pin_or_runtime_model_beats_the_size_models(
+        self, sections: dict, honours: bool, runs_as: str, source: str
+    ) -> None:
+        """Size models set alongside a pin or a fixed runtime never reach the card: that model runs every size."""
+        from sova.dashboard.services.model_map_service import develop_model_for
+        from sova.llm.complexity import ComplexityTier
+
+        sections = dict(sections)
+        cfg = ProjectConfig(
+            agent={"model": "claude-sonnet-5-5", **sections.pop("agent", {})},
+            llm={"routing": {"complex": "claude-opus-5-5", "simple": "claude-haiku-5-5"}},
+            **sections,
+        )
+        for tier in ComplexityTier:
+            answer = develop_model_for(cfg, tier, runtime_honours_model=honours)
+            assert (answer["runs_as"], answer["source"]) == (runs_as, source), tier.value
+
+    def test_with_no_default_model_the_develop_model_still_follows_the_size(self) -> None:
+        """No agent.model leaves the built-in size routing: the develop step never falls to a provider default."""
+        from sova.dashboard.services.model_map_service import develop_model_for
+        from sova.llm.complexity import ComplexityTier
+
+        cfg = ProjectConfig(agent={"model": ""})
+        for tier in ComplexityTier:
+            answer = develop_model_for(cfg, tier)
+            assert answer["source"] == "size"
+            assert answer["why"] == f"Picked by issue size ({tier.value})"
+            assert answer["runs_as"], "a size always names a model"
+
+    def test_every_develop_model_source_has_a_reason_the_card_shows(self) -> None:
+        """The spec card prints the answer's ``why`` (board.js specFactsHtml), so every source must carry one."""
+        from sova.dashboard.services.model_map_service import develop_model_for
+        from sova.llm.complexity import ComplexityTier
+
+        configs = [
+            (ProjectConfig(agent={"model": ""}), True),
+            (ProjectConfig(llm={"routing": {"develop": "claude-opus-5-5"}}), True),
+            (ProjectConfig(roles={"developer_model": "claude-opus-5-5"}), True),
+            (ProjectConfig(roles={"developer_runtime_model": "claude-fable-5-2"}), True),
+            (ProjectConfig(agent={"runtime": "codex"}), False),
+        ]
+        sources = set()
+        for cfg, honours in configs:
+            for tier in ComplexityTier:
+                answer = develop_model_for(cfg, tier, runtime_honours_model=honours)
+                assert answer["why"]
+                assert answer["runs_as"]
+                sources.add(answer["source"])
+        assert sources == {"size", "route", "role", "pin", "runtime"}
+
+    @pytest.mark.parametrize(
+        ("sections", "honours", "runs_as", "source"),
+        [
+            ({"llm": {"routing": {"develop": "claude-opus-5-5"}}}, True, "claude-opus-5-5", "route"),
+            ({"roles": {"developer_model": "claude-opus-5-5"}}, True, "claude-opus-5-5", "role"),
+            ({"roles": {"developer_runtime_model": "claude-fable-5-2"}}, True, "claude-fable-5-2", "pin"),
+            ({"agent": {"runtime": "codex"}, "codex": {"model": "gpt-5-codex"}}, False, "gpt-5-codex", "runtime"),
+        ],
+    )
+    def test_a_develop_model_set_some_other_way_ignores_the_issue_size(
+        self, sections: dict, honours: bool, runs_as: str, source: str
+    ) -> None:
+        sections = dict(sections)
+        agent = {"model": "claude-sonnet-5-5", **sections.pop("agent", {})}
+        from sova.dashboard.services.model_map_service import develop_model_for
+        from sova.llm.complexity import ComplexityTier
+
+        cfg = ProjectConfig(agent=agent, **sections)
+        answers = [develop_model_for(cfg, tier, runtime_honours_model=honours) for tier in ComplexityTier]
+
+        assert {(answer["runs_as"], answer["source"]) for answer in answers} == {(runs_as, source)}
+
     def test_rebase_passes_the_default_model_even_with_a_developer_model(self) -> None:
         rebase = _steps(self._payload(roles={"developer_model": "claude-opus-5-5"}))["rebase"]
         assert (rebase["runs_as"], rebase["source"]) == ("claude-sonnet-5-5", "default")

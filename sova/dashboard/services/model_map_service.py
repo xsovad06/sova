@@ -152,6 +152,15 @@ _ROLE_BLOCKS: tuple[tuple[str, str, str, str, tuple[_Step, ...]], ...] = (
     ),
 )
 
+# The step whose model a developer run is known by: the one that writes the change.
+_DEVELOP_STEP: _Step = next(
+    step
+    for role_id, _label, _what, _key, steps in _ROLE_BLOCKS
+    if role_id == _DEV
+    for step in steps
+    if step.step == "develop"
+)
+
 _WRITING_STEPS: tuple[_Step, ...] = (
     _Step("commit_message", "Commit messages", "dev_text", "developer", pipelines=(_DEV,)),
     _Step("pr_body", "PR descriptions", "dev_text", "developer", pipelines=(_DEV, _ADDRESS)),
@@ -356,6 +365,15 @@ def _role_fallbacks(cfg: ProjectConfig, role: str) -> dict[str, Any]:
     }
 
 
+def _runtime_overrides(cfg: ProjectConfig, runtime_honours_model: bool) -> tuple[str, str]:
+    """``(runtime_pin, runtime_fixed)`` for ``_effective()``: the developer pin when the runtime honours a step's
+    model, else the runtime's own model (``codex.model``, else the runtime's name). The one derivation the Models
+    view and the Work board's spec card share, so the two cannot name different models."""
+    if runtime_honours_model:
+        return cfg.roles.developer_runtime_model, ""
+    return "", cfg.codex.model or cfg.agent.runtime
+
+
 def build_model_map(cfg: ProjectConfig, *, runtime_honours_model: bool = True) -> dict[str, Any]:
     """The Models view's payload: the default model and fallbacks, one block per role with its steps, the writing
     tasks, the issue-size models and the other model settings, each step with the model it runs on and why.
@@ -365,8 +383,7 @@ def build_model_map(cfg: ProjectConfig, *, runtime_honours_model: bool = True) -
     (``codex.model``, else the runtime's name) and no fallbacks, as ``dispatch_prompt()`` runs them.
     """
     res = _Resolver(cfg)
-    runtime_pin = cfg.roles.developer_runtime_model if runtime_honours_model else ""
-    runtime_fixed = "" if runtime_honours_model else (cfg.codex.model or cfg.agent.runtime)
+    runtime_pin, runtime_fixed = _runtime_overrides(cfg, runtime_honours_model)
     roles = []
     for role_id, label, what, model_key, steps in _ROLE_BLOCKS:
         block: dict[str, Any] = {
@@ -412,3 +429,21 @@ def build_model_map(cfg: ProjectConfig, *, runtime_honours_model: bool = True) -
         ],
         "routing_keys": sorted(ROUTING_KEYS),
     }
+
+
+def develop_model_for(
+    cfg: ProjectConfig, tier: ComplexityTier, *, runtime_honours_model: bool = True
+) -> dict[str, Any]:
+    """The model a developer run's develop step runs on for an issue of size *tier*, and why.
+
+    The develop row of ``build_model_map()``, with a size-routed answer narrowed to *tier*, so a card can name the
+    model before the run starts (the Work board's spec card). ``source`` is ``runtime``, ``pin``, ``route``,
+    ``role`` or ``size``; only ``size`` depends on *tier*.
+    """
+    res = _Resolver(cfg)
+    runtime_pin, runtime_fixed = _runtime_overrides(cfg, runtime_honours_model)
+    effective = _effective(res, _DEVELOP_STEP, runtime_pin=runtime_pin, runtime_fixed=runtime_fixed)
+    for size in effective.get("by_size") or ():
+        if size["tier"] == tier.value:
+            return _outcome(size["model"], size["runs_as"], "size", f"Picked by issue size ({tier.value})")
+    return _outcome(effective["model"], effective["runs_as"], effective["source"], effective["why"])
