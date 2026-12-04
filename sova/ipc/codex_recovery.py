@@ -174,7 +174,7 @@ def _recovered_record(
         task_run_id=step.task_run_id,
         phase=step.step_name,
         issue=(task_run.issue_number or task_run.run_label or "") if task_run is not None else "",
-        model=model[:50],
+        model=model,
         cost_usd=Decimal("0"),
         cost_source=_cost_source(entry),
         model_selection_reason=f"{RECOVERED_REASON} (session {entry['session_id']})"[:200],

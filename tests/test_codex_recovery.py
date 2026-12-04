@@ -297,6 +297,21 @@ class TestReconcileCodexSpawns:
         assert SID in record.model_selection_reason
         assert (await _entries(step_id))[0]["recorded"] is True
 
+    async def test_a_long_model_id_is_kept_whole_up_to_the_column_width(self, tmp_path: Path) -> None:
+        """Recovered and live records of one session must share a model name (issue #1426), so no 50-char cut."""
+        long_id = "ollama_chat/" + "q" * 53
+        rollout = [
+            {"type": "turn_context", "payload": {"model": long_id}} if "turn_context" in str(line) else line
+            for line in _FULL_ROLLOUT
+        ]
+        _write_rollout(tmp_path, SID, rollout)
+        run_id, _ = await _seed_step([_entry(SID)])
+
+        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == 1
+
+        [record] = await _records()
+        assert record.model == long_id
+
     async def test_a_missing_rollout_writes_nothing_and_leaves_the_spawn_unrecorded(self, tmp_path: Path) -> None:
         run_id, step_id = await _seed_step([_entry(SID)])
 

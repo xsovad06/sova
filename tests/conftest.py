@@ -48,8 +48,9 @@ pytest_plugins = ["pytester", "tests.duration_budget", "tests.patch_target_guard
 
 # ``SOVA_DATABASE_URL`` is set deliberately by several test modules (at import
 # time) to route ORM access to an in-memory SQLite DB, so it must survive the
-# env-isolation fixture below.
-_PRESERVED_ENV = frozenset({"SOVA_DATABASE_URL"})
+# env-isolation fixture below. ``SOVA_TEST_POSTGRES_URL`` is no config key: it opts the
+# PostgreSQL migration tests in, and stripping it made them fail instead of running.
+_PRESERVED_ENV = frozenset({"SOVA_DATABASE_URL", "SOVA_TEST_POSTGRES_URL"})
 
 # Paths a handful of tests still default to instead of ``tmp_path`` (see
 # docs/testing-guidelines.md). Nothing should ever write through one of these

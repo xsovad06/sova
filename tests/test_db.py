@@ -13,6 +13,7 @@ from sqlalchemy import inspect, select
 from structlog.testing import capture_logs
 
 from sova.db.models import (
+    Base,
     CostRecord,
     FailureRecord,
     IssueLifecycle,
@@ -227,6 +228,52 @@ async def test_cost_record_with_model_selection_reason() -> None:
         await session.refresh(cost)
 
         assert cost.model_selection_reason == "role:triage->haiku"
+
+
+async def test_cost_record_stores_a_long_ollama_chat_model_id_unchanged() -> None:
+    """A 65 character LiteLLM ID round-trips intact (#1426); it overflowed the old VARCHAR(50).
+
+    SQLite does not enforce VARCHAR length, so the width assertion below is what keeps this test meaningful against a
+    regression to String(50); the opt-in PostgreSQL migration test covers enforcement against a real database.
+    """
+    assert CostRecord.__table__.c.model.type.length >= 65
+    model_id = "ollama_chat/" + "qwen3-coder-30b-a3b-instruct-q4-k-m-gguf-local-xx"
+    model_id += "x" * (65 - len(model_id))
+    assert len(model_id) == 65
+    async with await get_session() as session:
+        cost = CostRecord(phase="develop", issue="1426", model=model_id, cost_usd=Decimal("0"))
+        session.add(cost)
+        await session.commit()
+        cost_id = cost.id
+
+    async with await get_session() as session:
+        stored = await session.get(CostRecord, cost_id)
+        assert stored is not None
+        assert stored.model == model_id
+
+
+@pytest.mark.parametrize(
+    ("length", "truncated"),
+    [(255, False), (256, True), (400, True)],
+)
+def test_cost_record_model_is_cut_to_the_column_with_a_warning(length: int, truncated: bool) -> None:
+    model_id = "m" * (length - 1) + "z"
+    with capture_logs() as logs:
+        cost = CostRecord(phase="develop", model=model_id)
+
+    assert cost.model == model_id[:255]
+    warnings = [entry for entry in logs if entry["event"] == "cost_record.model_truncated"]
+    if truncated:
+        assert len(warnings) == 1
+        assert warnings[0]["model"] == model_id
+        assert warnings[0]["log_level"] == "warning"
+    else:
+        assert warnings == []
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_cost_record_model_validator_leaves_empty_values_alone(value: str | None) -> None:
+    assert CostRecord(phase="develop", model=value).model == value
 
 
 async def test_migration_011_column_exists_helper() -> None:
@@ -823,6 +870,163 @@ async def test_migration_047_adds_and_drops_step_codex_sessions(tmp_path: Path) 
 
     await asyncio.to_thread(command.upgrade, cfg, "047")
     assert "codex_sessions" in columns()
+
+
+async def test_migration_048_widens_and_narrows_cost_records_model(tmp_path: Path) -> None:
+    import asyncio
+    import sqlite3
+
+    from alembic import command
+
+    mod = _import_migration("048")
+    assert (mod.revision, mod.down_revision) == ("048", "047")
+
+    db_path = tmp_path / "cost_model.db"
+    cfg = _alembic_config_for(db_path)
+
+    def query(sql: str, params: tuple = ()) -> list[tuple]:
+        raw = sqlite3.connect(str(db_path))
+        try:
+            rows = raw.execute(sql, params).fetchall()
+            raw.commit()
+            return rows
+        finally:
+            raw.close()
+
+    def model_type() -> str:
+        # PRAGMA table_info rows: (cid, name, type, notnull, dflt_value, pk).
+        return {row[1]: row[2] for row in query("PRAGMA table_info(cost_records)")}["model"]
+
+    def index_names() -> list[str]:
+        # The batch rebuild must carry the table's indexes over to the new table.
+        return sorted(row[1] for row in query("PRAGMA index_list(cost_records)"))
+
+    await asyncio.to_thread(command.upgrade, cfg, "047")
+    assert model_type() == "VARCHAR(50)"
+    query("INSERT INTO cost_records (id, phase, model) VALUES (1, 'develop', 'claude-sonnet-5')")
+    before = index_names()
+    assert before == ["ix_cost_records_recorded", "ix_cost_records_task_run_id"]
+
+    await asyncio.to_thread(command.upgrade, cfg, "048")
+    assert model_type() == "VARCHAR(255)"
+    assert index_names() == before
+    long_id = "ollama_chat/" + "q" * 53
+    query("INSERT INTO cost_records (id, phase, model) VALUES (2, 'develop', ?)", (long_id,))
+
+    await asyncio.to_thread(command.downgrade, cfg, "047")
+    assert model_type() == "VARCHAR(50)"
+    assert query("SELECT id, model FROM cost_records ORDER BY id") == [(1, "claude-sonnet-5"), (2, long_id[:50])]
+
+    await asyncio.to_thread(command.upgrade, cfg, "048")
+    assert model_type() == "VARCHAR(255)"
+
+
+@pytest.mark.skipif(not os.environ.get("SOVA_TEST_POSTGRES_URL"), reason="SOVA_TEST_POSTGRES_URL not set")
+async def test_migration_048_widens_and_narrows_cost_records_model_on_postgresql(tmp_path: Path) -> None:
+    """Needs an empty PostgreSQL database (refused otherwise: the cleanup drops every table).
+
+    The chain from base runs SQLite PRAGMAs (001, 003), so the 047 schema is built from the models with the
+    column narrowed back to 50 and stamped, rather than upgraded from base.
+    """
+    import asyncio
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine, inspect, text
+
+    url = os.environ["SOVA_TEST_POSTGRES_URL"]
+    engine = create_engine(url.replace("+asyncpg", "+psycopg"))
+    assert not inspect(engine).get_table_names(), "SOVA_TEST_POSTGRES_URL must point at an empty database"
+    cfg = Config(str(Path(__file__).parent.parent / "sova" / "db" / "alembic.ini"))
+    # Alembic stores options in a ConfigParser, so a percent-encoded credential needs its "%" doubled.
+    cfg.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
+
+    def model_length() -> int:
+        return next(c["type"].length for c in inspect(engine).get_columns("cost_records") if c["name"] == "model")
+
+    def models() -> list[str]:
+        with engine.connect() as conn:
+            return list(conn.execute(text("SELECT model FROM cost_records ORDER BY id")).scalars())
+
+    long_id = "ollama_chat/" + "q" * 53
+    try:
+        Base.metadata.create_all(engine)
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE cost_records ALTER COLUMN model TYPE VARCHAR(50)"))
+        await asyncio.to_thread(command.stamp, cfg, "047")
+
+        await asyncio.to_thread(command.upgrade, cfg, "048")
+        assert model_length() == 255
+        with engine.begin() as conn:
+            # A Core insert applies the columns' client-side defaults (the token counts are NOT NULL).
+            for model_id in ("claude-sonnet-5", long_id):
+                conn.execute(CostRecord.__table__.insert(), {"phase": "develop", "issue": "1426", "model": model_id})
+        assert models() == ["claude-sonnet-5", long_id]
+
+        await asyncio.to_thread(command.downgrade, cfg, "047")
+        assert model_length() == 50
+        assert models() == ["claude-sonnet-5", long_id[:50]]
+    finally:
+        Base.metadata.drop_all(engine)
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
+        engine.dispose()
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+def test_migration_048_skips_a_schema_without_cost_records(direction: str) -> None:
+    from unittest.mock import MagicMock, patch
+
+    mod = _import_migration("048")
+    inspector = MagicMock()
+    inspector.has_table.return_value = False
+    with (
+        patch.object(mod.sa, "inspect", return_value=inspector),
+        patch.object(mod, "op") as op,
+    ):
+        getattr(mod, direction)()
+
+    op.batch_alter_table.assert_not_called()
+    op.execute.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("direction", "already_applied_length"),
+    [("upgrade", 255), ("downgrade", 50)],
+)
+def test_migration_048_skips_a_column_already_at_the_target_width(direction: str, already_applied_length: int) -> None:
+    from unittest.mock import MagicMock, patch
+
+    mod = _import_migration("048")
+    inspector = MagicMock()
+    inspector.has_table.return_value = True
+    inspector.get_columns.return_value = [{"name": "model", "type": mod.sa.String(already_applied_length)}]
+    with (
+        patch.object(mod.sa, "inspect", return_value=inspector),
+        patch.object(mod, "op") as op,
+    ):
+        getattr(mod, direction)()
+
+    op.batch_alter_table.assert_not_called()
+    op.execute.assert_not_called()
+
+
+def test_migration_048_widens_a_column_hand_altered_to_another_narrow_width() -> None:
+    from unittest.mock import MagicMock, patch
+
+    mod = _import_migration("048")
+    inspector = MagicMock()
+    inspector.has_table.return_value = True
+    inspector.get_columns.return_value = [{"name": "model", "type": mod.sa.String(64)}]
+    with (
+        patch.object(mod.sa, "inspect", return_value=inspector),
+        patch.object(mod, "op") as op,
+    ):
+        mod.upgrade()
+
+    batch_op = op.batch_alter_table.return_value.__enter__.return_value
+    batch_op.alter_column.assert_called_once()
+    assert batch_op.alter_column.call_args.kwargs["type_"].length == 255
 
 
 def _alembic_config_for(db_path: Path, **attributes: object):
