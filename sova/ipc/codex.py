@@ -269,6 +269,8 @@ class CodexStreamParser:
         self._configured_model = model
         self._last_message_text = ""
         self._last_message_truncated = False
+        # The same message redacted but not capped: see LLMResult.full_text.
+        self._last_message_full_text: str | None = None
         self._terminal_emitted = False
         # Overridable per instance: the default is a display cap for a
         # terminal stream, but a non-display consumer (e.g. the reviewer's
@@ -364,6 +366,7 @@ class CodexStreamParser:
         self._terminal_emitted = False
         self._last_message_text = ""
         self._last_message_truncated = False
+        self._last_message_full_text = None
 
     @staticmethod
     def _item_payload(data: dict[str, Any]) -> tuple[dict[str, Any], str]:
@@ -404,9 +407,14 @@ class CodexStreamParser:
 
     def _render_agent_message(self, item: dict[str, Any]) -> StreamEvent | None:
         raw_text = _str_field(item, "text")
-        rendered = _redact_and_truncate(raw_text, self._max_content_chars)
-        if not rendered:
+        # A blank message carries no answer: it must not replace an earlier real one.
+        if not raw_text.strip():
             return None
+        rendered = _redact_and_truncate(raw_text, self._max_content_chars)
+        # Recorded even when the preview comes out empty (an unbroken blob that
+        # redacts away under the boundary margin): the message still happened,
+        # so its full text must not be lost, nor the turn report an earlier
+        # message's preview and full text as its last answer.
         self._last_message_text = rendered
         # Necessary (not sufficient) condition for truncation: redaction only
         # ever shrinks text (secrets are replaced by a shorter "[REDACTED:...]"
@@ -416,6 +424,11 @@ class CodexStreamParser:
         # but that false positive is far cheaper than the false negative a
         # length check on the already-capped `rendered` text produces.
         self._last_message_truncated = len(raw_text) > self._max_content_chars
+        # Redacted as one whole string, so a secret straddling the preview cut
+        # is still caught; only the display cap is skipped.
+        self._last_message_full_text = scan_and_redact(raw_text).redacted_text
+        if not rendered:
+            return None
         return StreamEvent(type="content", text=rendered)
 
     def _render_command_completed(self, item: dict[str, Any]) -> StreamEvent:
@@ -448,9 +461,9 @@ class CodexStreamParser:
         # ``text`` is the last agent message as rendered for the stream, so it
         # is redacted and capped at ``_MAX_CONTENT_CHARS``. That diverges from
         # ``ClaudeCodeRuntime.parse_output()``, which passes its result text
-        # through verbatim. Harmless while this feeds a display stream; a
-        # consumer that treats ``LLMResult.text`` as the turn's full answer
-        # needs an untruncated copy kept alongside it.
+        # through verbatim, so a consumer that treats the result as the turn's
+        # full answer reads ``full_text``, the same message redacted but not
+        # capped.
         if self._terminal_emitted:
             log.debug("codex.duplicate_terminal_event", event_type="turn.completed")
             return None
@@ -474,6 +487,7 @@ class CodexStreamParser:
             session_id=self._thread_id,
             stop_reason="end_turn",
             truncated=self._last_message_truncated,
+            full_text=self._last_message_full_text,
         )
         return StreamEvent(type="result", text=result.text, result=result)
 

@@ -383,9 +383,19 @@ class ResearchStep(BaseStep):
             read_only=True,
         )
         ctx.add_usage(result)
-        section = extract_research_section(result.text)
+        # Codex caps `text` as a display preview; `full_text` is the whole answer.
+        output = (result.full_text if result.full_text is not None else result.text) or ""
+        if result.truncated and result.full_text is None:
+            log.warning("step.research.truncated_output", issue=ctx.issue_number, output_len=len(output))
+            return StepResult(
+                success=False,
+                summary="Research output was truncated",
+                error="Agent output was cut short and no complete copy is available; the issue was left unchanged",
+                cost_usd=result.cost_usd,
+            )
+        section = extract_research_section(output)
         if section is None:
-            log.warning("step.research.no_section", issue=ctx.issue_number, output_len=len(result.text or ""))
+            log.warning("step.research.no_section", issue=ctx.issue_number, output_len=len(output))
             return StepResult(
                 success=False,
                 summary="Research produced no assessment",

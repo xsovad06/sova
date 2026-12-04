@@ -16,7 +16,7 @@ from sova.ipc.codex import (
     CodexStreamParser,
     _redact_and_truncate,
 )
-from sova.llm.models import CostSource, LLMResult
+from sova.llm.models import CostSource, LLMResult, accumulate_llm_result
 
 
 def _line(**kwargs: object) -> str:
@@ -238,6 +238,7 @@ class TestUnknownEvents:
         assert event is not None
         assert event.result is not None
         assert event.result.text == ""
+        assert event.result.full_text is None
 
     def test_missing_type_key_treated_as_unknown(self, parser: CodexStreamParser) -> None:
         event = parser.parse_line(_line(foo="bar"))
@@ -370,12 +371,14 @@ class TestTurnCompleted:
         assert event is not None
         assert event.result is not None
         assert event.result.text == "Second"
+        assert event.result.full_text == "Second"
 
     def test_text_is_empty_when_no_agent_message_seen(self, parser: CodexStreamParser) -> None:
         event = parser.parse_line(_line(type="turn.completed", usage={}))
         assert event is not None
         assert event.result is not None
         assert event.result.text == ""
+        assert event.result.full_text is None
 
     def test_missing_usage_defaults_all_fields_to_zero(self, parser: CodexStreamParser) -> None:
         event = parser.parse_line(_line(type="turn.completed"))
@@ -484,6 +487,79 @@ class TestTurnCompleted:
             parser.parse_line(_line(type="turn.completed", usage={}))
         events = [call.args[0] for call in mock_log.debug.call_args_list]
         assert "codex.unusable_usage_value" not in events
+
+    @pytest.mark.parametrize(
+        ("length", "truncated"),
+        [(_MAX_CONTENT_CHARS - 1, False), (_MAX_CONTENT_CHARS, False), (_MAX_CONTENT_CHARS * 3, True)],
+    )
+    def test_full_text_keeps_the_whole_message_behind_the_capped_preview(
+        self, parser: CodexStreamParser, length: int, truncated: bool
+    ) -> None:
+        """The preview stays capped; ``full_text`` carries the whole answer, ending included."""
+        message = ("word " * length)[: length - 4] + " END"
+        parser.parse_line(_line(type="item.completed", item={"item_type": "agent_message", "text": message}))
+        event = parser.parse_line(_line(type="turn.completed", usage={}))
+
+        assert event is not None
+        assert event.result is not None
+        assert event.result.truncated is truncated
+        assert event.result.full_text == message
+        assert len(event.result.text) <= _MAX_CONTENT_CHARS
+        assert (event.result.text == message) is not truncated
+
+    def test_full_text_redacts_a_secret_straddling_the_preview_cut(self, parser: CodexStreamParser) -> None:
+        secret = "abcd1234efgh5678ijkl"
+        message = "x " * ((_MAX_CONTENT_CHARS - 10) // 2) + f"api_key={secret} " + "y " * 500
+        parser.parse_line(_line(type="item.completed", item={"item_type": "agent_message", "text": message}))
+        event = parser.parse_line(_line(type="turn.completed", usage={}))
+
+        assert event is not None
+        assert event.result is not None
+        assert event.result.full_text is not None
+        assert secret not in event.result.full_text
+        assert "REDACTED" in event.result.full_text
+        assert event.result.full_text.rstrip().endswith("y")
+
+    def test_full_text_kept_when_the_preview_redacts_away_to_nothing(self, parser: CodexStreamParser) -> None:
+        """An unbroken secret-led blob has no preview, yet its full text still replaces the earlier message's."""
+        blob = "api_key=" + "B" * (_MAX_CONTENT_CHARS * 2)
+        message = f"{blob} END"
+        parser.parse_line(_line(type="item.completed", item={"item_type": "agent_message", "text": "Earlier"}))
+        preview = parser.parse_line(_line(type="item.completed", item={"item_type": "agent_message", "text": message}))
+        event = parser.parse_line(_line(type="turn.completed", usage={}))
+
+        assert preview is None
+        assert event is not None
+        assert event.result is not None
+        assert event.result.text == ""
+        assert event.result.truncated is True
+        assert event.result.full_text is not None
+        assert "BBBB" not in event.result.full_text
+        assert "REDACTED" in event.result.full_text
+        assert event.result.full_text.endswith("END")
+
+    def test_blank_trailing_message_does_not_replace_an_earlier_answer(self, parser: CodexStreamParser) -> None:
+        parser.parse_line(_line(type="item.completed", item={"item_type": "agent_message", "text": "Real answer"}))
+        blank = parser.parse_line(_line(type="item.completed", item={"item_type": "agent_message", "text": "  \n "}))
+        event = parser.parse_line(_line(type="turn.completed", usage={}))
+
+        assert blank is None
+        assert event is not None
+        assert event.result is not None
+        assert event.result.text == "Real answer"
+        assert event.result.full_text == "Real answer"
+
+    def test_accumulated_result_carries_the_last_turns_full_text(self, parser: CodexStreamParser) -> None:
+        results = []
+        for text in ("turn one", "turn two"):
+            parser.parse_line(_line(type="turn.started"))
+            parser.parse_line(_line(type="item.completed", item={"item_type": "agent_message", "text": text}))
+            event = parser.parse_line(_line(type="turn.completed", usage={}))
+            assert event is not None
+            assert event.result is not None
+            results.append(event.result)
+
+        assert accumulate_llm_result(results[0], results[1]).full_text == "turn two"
 
     def test_second_turn_completed_is_suppressed(self, parser: CodexStreamParser) -> None:
         first = parser.parse_line(_line(type="turn.completed", usage={}))
