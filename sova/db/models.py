@@ -21,6 +21,10 @@ from sqlalchemy import (
 from sqlalchemy import func as sa_func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, validates
 
+from sova.utils.logging import get_logger
+
+log = get_logger(component="db.models")
+
 
 class Base(DeclarativeBase):
     """Base class for all ORM models."""
@@ -175,7 +179,7 @@ class CostRecord(Base):
     task_run_id: Mapped[int | None] = mapped_column(Integer, ForeignKey(_FK_TASK_RUNS_ID), index=True)
     phase: Mapped[str] = mapped_column(String(50), nullable=False)
     issue: Mapped[str] = mapped_column(String(50), default="")
-    model: Mapped[str] = mapped_column(String(50), nullable=False)
+    model: Mapped[str] = mapped_column(String(255), nullable=False)
     input_tokens: Mapped[int] = mapped_column(Integer, default=0)
     output_tokens: Mapped[int] = mapped_column(Integer, default=0)
     # cache_tokens: sum of cache_read_tokens + cache_write_tokens (denormalized for backward compatibility).
@@ -207,6 +211,15 @@ class CostRecord(Base):
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     task_run: Mapped["TaskRun | None"] = relationship(back_populates="cost_records")
+
+    @validates("model")
+    def _fit_model(self, _key: str, value: str | None) -> str | None:
+        """Truncate an ID longer than the column, so one long name never fails the whole step write (#1426)."""
+        limit = CostRecord.__table__.c.model.type.length
+        if value and len(value) > limit:
+            log.warning("cost_record.model_truncated", model=value, length=len(value), limit=limit)
+            return value[:limit]
+        return value
 
     __table_args__ = (Index("ix_cost_records_recorded", "recorded_at"),)
 
