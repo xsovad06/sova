@@ -60,6 +60,11 @@ class TestClassifyFailureCause:
             ),
             pytest.param("fix_llm_failed on cycle 1: bad response", "fix_llm_failed", id="fix-llm-failed"),
             pytest.param(
+                "develop_llm_timeout (budget 1135s): Command timed out after 1135s",
+                "develop_llm_timeout",
+                id="develop-llm-timeout",
+            ),
+            pytest.param(
                 "Process exited with code 1 (step=develop); last output: boom", "process_exit", id="process-exit-shape"
             ),
             # asyncio reports a signal-terminated process as a negative exit code (e.g. -9 for SIGKILL/OOM, -15
