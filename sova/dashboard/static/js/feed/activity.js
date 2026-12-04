@@ -272,7 +272,7 @@ function _uiState(list) {
   var focus = null;
   if (active && list.contains && list.contains(active) && active.getAttribute) {
     focus = { action: active.getAttribute('data-feed-action'), ref: active.getAttribute('data-feed-ref'),
-              href: active.getAttribute('href') };
+              href: active.getAttribute('href'), details: active.getAttribute('data-sova-action-details') };
   }
   return { foldOpen: !!(fold && fold.open), focus: focus };
 }
@@ -283,7 +283,8 @@ function _restoreUiState(list, state) {
   if (fold && state.foldOpen) fold.open = true;
   var want = state.focus;
   if (!want || !list.querySelectorAll) return;
-  var match = Array.prototype.find.call(list.querySelectorAll('[data-feed-action], a[href]'), function(node) {
+  var match = Array.prototype.find.call(list.querySelectorAll('[data-feed-action], a[href], [data-sova-action-details]'), function(node) {
+    if (want.details) return node.getAttribute('data-sova-action-details') === want.details;
     if (want.action) return node.getAttribute('data-feed-action') === want.action && node.getAttribute('data-feed-ref') === want.ref;
     return want.href && node.getAttribute('href') === want.href;
   });
@@ -387,7 +388,8 @@ async function _runAction(button) {
       body: JSON.stringify({ action_id: button.getAttribute('data-feed-action'), issue: ref })
     });
     if (!res.ok) throw new Error(await getErrorDetail(res.clone(), button.getAttribute('data-feed-failed-text') || ''));
-    return button.getAttribute('data-feed-started-text') || '';
+    var data = await res.json().catch(function() { return {}; });
+    return (data && data.notice) || button.getAttribute('data-feed-started-text') || '';
   });
   button.disabled = false;
   refresh();

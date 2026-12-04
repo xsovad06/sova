@@ -214,8 +214,8 @@ async function _handoffRun(el, e, ref, actionId, label, confirm) {
     title: label, confirmText: label, confirmClass: 'danger',
   }))) return;
   var result = await runTrackedAction('phone-h:' + ref, label, async function() {
-    await postJson('/handoff/execute', { action_id: actionId, issue: ref }, 'Could not run ' + label);
-    return label + ' started';
+    var res = await postJson('/handoff/execute', { action_id: actionId, issue: ref }, 'Could not run ' + label);
+    return (res && res.notice) || label + ' started';
   });
   await _afterWrite('phone-h:' + ref, _refLabel(ref), result);
 }

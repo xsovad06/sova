@@ -212,6 +212,46 @@ class TestSetupAPI:
         assert kwargs["guidelines_skipped"] == 5
         assert kwargs["guidelines_conflicts"] == ["bar.md"]
 
+    async def test_sync_commands_refreshes_worktrees_and_reports_them(
+        self, client: AsyncClient, tmp_path, monkeypatch
+    ) -> None:
+        """The sync writes the primary checkout only; idle worktrees are refreshed after it (#1516)."""
+        from unittest.mock import AsyncMock
+
+        from sova.commands.distribution import UpdateResult
+        from sova.git.artifact_refresh import WorktreeRefresh
+
+        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.commands.distribution.update_commands", lambda *a, **kw: UpdateResult(updated=1))
+        refresh = AsyncMock(return_value=WorktreeRefresh(refreshed=["feat/a"], busy=["feat/b"], committed_copy=["a"]))
+        monkeypatch.setattr("sova.git.artifact_refresh.refresh_worktree_artifacts", refresh)
+
+        resp = await client.post("/api/setup/commands/sync")
+
+        assert resp.status_code == 200
+        assert resp.json()["worktrees"] == {
+            "refreshed": ["feat/a"],
+            "busy": ["feat/b"],
+            "committed_copy": ["a"],
+            "failed": [],
+            "error": None,
+            "summary": "Worktrees: 1 refreshed, 1 busy. 1 branch keeps a committed copy until rebased: a.",
+        }
+        refresh.assert_awaited_once_with(tmp_path)
+
+    async def test_guideline_only_sync_leaves_worktrees_alone(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
+        from unittest.mock import AsyncMock
+
+        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        refresh = AsyncMock()
+        monkeypatch.setattr("sova.git.artifact_refresh.refresh_worktree_artifacts", refresh)
+
+        resp = await client.post("/api/setup/commands/sync", json={"guideline_filenames": []})
+
+        assert resp.status_code == 200
+        assert resp.json()["worktrees"] is None
+        refresh.assert_not_awaited()
+
     async def test_sync_commands_no_project(self, client: AsyncClient, monkeypatch) -> None:
         monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: None)
         resp = await client.post("/api/setup/commands/sync")
@@ -297,6 +337,8 @@ class TestSetupAPI:
         assert resp.status_code == 200
         assert resp.json()["commands"]["updated"] == 0
         assert captured["filenames"] == []
+        # Nothing was written, so no worktree is refreshed either.
+        assert resp.json()["worktrees"] is None
 
     @pytest.mark.parametrize(
         ("field", "filename"),

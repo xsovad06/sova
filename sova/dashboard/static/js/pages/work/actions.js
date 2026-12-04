@@ -129,8 +129,9 @@ function _startRole(issue, role, prNumber, label) {
 
 function _runCommand(issue, command, args) {
   return _track(issue, 'Starting /' + command, async function() {
-    await _send('POST', '/agents/command', { command: command, args: args }, 'Could not start /' + command);
-    return 'Started /' + command + (args.pr ? ' for PR #' + args.pr : '');
+    var res = await _send('POST', '/agents/command', { command: command, args: args }, 'Could not start /' + command);
+    // A stale project copy was replaced by SOVA's current recipe: the server's notice says so (#1516).
+    return (res && res.notice) || 'Started /' + command + (args.pr ? ' for PR #' + args.pr : '');
   }, args.pr);
 }
 

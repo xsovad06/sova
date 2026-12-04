@@ -15,7 +15,8 @@
      actionStateFor(key)               {status: 'running'|'done'|'failed', label, message} or null; a server
                                        failure may also carry `fix`, the work item action that remedies it
      actionIsRunning(key)              whether the row's buttons should be disabled
-     actionStatusHtml(key)             the row's status line ('' when there is nothing to show)
+     actionStatusHtml(key)             the row's status line ('' when there is nothing to show); a failure
+                                       shows its first sentence, the rest behind a "Details" toggle
      setServerActions(actions)         the server's list; a running server action shows like a local one
      actionKey(issue, pr, run)         the row key for an issue (or a PR without one, or a run with neither)
      onActionStateChange(fn)           called after every change, so the page redraws its rows */
@@ -24,6 +25,7 @@ var ACTION_SUCCESS_SHOW_MS = 6000;
 var _localActions = {};    // key -> {status, label, message, at (ms)}
 var _serverActions = {};   // key -> {status, label, message, at (ms), id, failedIds}
 var _actionStateListeners = [];
+var _openDetails = new Set();  // keys whose failure "Details" are open, so a redraw of the row keeps them open
 
 function actionKey(issue, pr, run) {
   if (issue !== null && issue !== undefined && issue !== '') return 'issue:' + issue;
@@ -101,6 +103,7 @@ function setServerActions(actions) {
 }
 
 async function runTrackedAction(key, label, fn) {
+  _openDetails.delete(key);
   _localActions[key] = { status: 'running', label: label, message: '', at: Date.now() };
   _actionStateChanged();
   var result;
@@ -121,6 +124,7 @@ async function runTrackedAction(key, label, fn) {
 }
 
 async function dismissActionState(key) {
+  _openDetails.delete(key);
   delete _localActions[key];
   var server = _serverActions[key];
   delete _serverActions[key];
@@ -147,10 +151,25 @@ function actionStatusHtml(key) {
       '<span class="w-1.5 h-1.5 rounded-full bg-accent-green shrink-0"></span>' +
       escapeHtml(state.message || 'Done') + '</span>';
   }
+  var parts = splitFirstSentence(state.message || 'Failed');
+  var details = '';
+  if (parts.rest) {
+    details = '<details class="mt-0.5"' + (_openDetails.has(key) ? ' open' : '') + '>' +
+      '<summary class="cursor-pointer select-none text-gray-500 hover:text-gray-300" data-sova-action-details="' +
+      escapeHtml(key) + '">Details</summary>' +
+      '<span class="block mt-1 text-gray-400">' + escapeHtml(parts.rest) + '</span></details>';
+  }
   return '<span class="sova-action-status flex items-start gap-1.5 text-xs text-accent-red" role="alert">' +
-    '<span class="min-w-0 break-words">' + escapeHtml(state.message || 'Failed') + '</span>' +
+    '<span class="min-w-0 break-words">' + escapeHtml(parts.first) + details + '</span>' +
     '<button type="button" class="ml-auto shrink-0 text-gray-500 hover:text-gray-300 transition-colors" ' +
     'data-sova-dismiss-action="' + escapeHtml(key) + '" aria-label="Dismiss this error">Dismiss</button></span>';
+}
+
+// A failure's first sentence, shown on the row, and the rest, behind "Details". A sentence ends at '.', '!' or '?'
+// followed by whitespace and a capital, a backtick, a quote, a bracket or an issue number ('#46'), so "/address-pr." or "3.12" never split.
+function splitFirstSentence(message) {
+  var match = /^([\s\S]*?[.!?])\s+(?=[A-Z`"'(\[#])([\s\S]+)$/.exec(message);
+  return match ? { first: match[1], rest: match[2] } : { first: message, rest: '' };
 }
 
 // The dismiss button lives in markup any page renders, so it is handled here, not by a page's dispatcher. The
@@ -160,4 +179,15 @@ document.addEventListener('click', function (e) {
   if (!btn) return;
   e.stopPropagation();
   dismissActionState(btn.getAttribute('data-sova-dismiss-action'));
+}, true);
+
+// "Details" toggles natively; this only keeps the row from reacting to the click and remembers the open state.
+document.addEventListener('click', function (e) {
+  var summary = e.target && e.target.closest ? e.target.closest('[data-sova-action-details]') : null;
+  if (!summary) return;
+  e.stopPropagation();
+  var key = summary.getAttribute('data-sova-action-details');
+  // The click runs before the native toggle, so the element's current state is the one being left.
+  if (summary.parentElement && summary.parentElement.open) _openDetails.delete(key);
+  else _openDetails.add(key);
 }, true);

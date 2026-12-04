@@ -1020,7 +1020,8 @@ async def run_command(req: RunCommandRequest) -> dict:
             raise HTTPException(status_code=400, detail=result["error"])
         if isinstance(result, dict) and ("error" in result or result.get("status") == "error"):
             raise HTTPException(status_code=409, detail=result.get("detail") or result.get("error") or "Command failed")
-        action.message = f"Started /{req.command}"
+        # A stale project copy was replaced by SOVA's current recipe: say so on the card (#1516).
+        action.message = result.get("notice") or f"Started /{req.command}"
     return result
 
 

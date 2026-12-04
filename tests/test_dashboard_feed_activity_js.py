@@ -257,6 +257,14 @@ out.runningShown = runningLine.includes('data-state="running"') && runningLine.i
 await answer(n, {});
 await flush();
 out.tracked = tracked[tracked.length - 1];
+// A start that ran SOVA's current recipe over a stale project copy says so instead of the usual words (#1516).
+n = fetches.length;
+click({ 'data-feed-action': 'address', 'data-feed-ref': '9', 'data-feed-label': 'Address', 'data-feed-confirm': '0',
+  'data-feed-started-text': 'STARTED-WORDS', 'data-feed-failed-text': 'FAILED-WORDS' });
+await flush();
+await answer(n, { notice: 'NOTICE-WORDS' });
+await flush();
+out.trackedNotice = tracked[tracked.length - 1];
 n = fetches.length;
 click({ 'data-feed-action': 'merge', 'data-feed-ref': 'pr:3', 'data-feed-label': 'Merge', 'data-feed-confirm': '0',
   'data-feed-started-text': 'STARTED-WORDS', 'data-feed-failed-text': 'FAILED-WORDS' });
@@ -637,6 +645,9 @@ class TestActions:
         # Keyed like the Work card of the same issue, so both show one running state.
         assert run["tracked"] == ["issue:8", "Approve", {"ok": True, "message": "STARTED-WORDS"}]
         assert run["runningShown"]
+
+    def test_a_start_notice_replaces_the_started_words(self, run: dict) -> None:
+        assert run["trackedNotice"] == ["issue:9", "Address", {"ok": True, "message": "NOTICE-WORDS"}]
 
     def test_a_pr_only_action_posts_the_pr_ref_the_handoff_endpoint_reads(self, run: dict) -> None:
         assert run["postPr"] == {"action_id": "merge", "issue": "pr:3"}

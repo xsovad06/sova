@@ -53,6 +53,17 @@ async function syncCommands(btn) {
     var data = await res.json();
     var msg = data.updated + ' updated, ' + data.skipped + ' unchanged';
     if (data.conflicts.length > 0) msg += ', ' + data.conflicts.length + ' conflict(s)';
+    // The sync also refreshed the worktrees' copies; the server words the line (WorktreeRefresh.summary()).
+    if (data.worktrees && data.worktrees.summary) msg += '. ' + data.worktrees.summary;
+    // A refresh that failed or skipped a busy worktree leaves the sync retryable: the primary checkout is current
+    // but a worktree is not, and a busy one is refreshed by the next sync once its agent has exited.
+    var wt = data.worktrees || {};
+    if (wt.error || (wt.failed || []).length || (wt.busy || []).length) {
+      if (status) { status.textContent = msg; status.className = 'text-xs text-accent-yellow'; }
+      if (btn) { btn.disabled = false; btn.textContent = 'Sync Commands'; }
+      showToast('Commands synced, but not every worktree was refreshed: ' + msg, 'warning');
+      return;
+    }
     if (status) { status.textContent = msg; status.className = 'text-xs text-accent-green'; }
     if (btn) btn.textContent = 'Synced';
     showToast('Commands synced: ' + msg, 'success');

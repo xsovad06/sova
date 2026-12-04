@@ -558,6 +558,23 @@ class TestAgentsAPI:
         assert data["status"] == "started"
         assert data["run_id"] == 1
 
+    async def test_run_command_notice_is_the_cards_success_line(self, client: AsyncClient) -> None:
+        """A start that ran SOVA's current recipe over a stale copy says so on the card (#1516)."""
+        from unittest.mock import AsyncMock, patch
+
+        from sova.dashboard.services import action_registry
+        from sova.runs import lifecycle as agent_lifecycle
+
+        action_registry.reset_actions()
+        notice = "Ran SOVA's current /integrate-pr; this project's copy is older."
+        started = {"status": "started", "run_id": 1, "pid": 123, "notice": notice}
+        with patch.object(agent_lifecycle, "start_command", new_callable=AsyncMock, return_value=started):
+            resp = await client.post("/api/agents/command", json={"command": "integrate-pr", "args": {"pr": 73}})
+
+        assert resp.status_code == 200
+        assert resp.json()["notice"] == notice
+        assert [a["message"] for a in action_registry.list_actions(None)] == [notice]
+
     @pytest.mark.parametrize(
         "body",
         [
