@@ -18,6 +18,8 @@ from pathlib import Path
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from sova.commands.recipes import RecipeUnavailable
+from sova.commands.staleness import StaleCopy, StaleReason
 from sova.config.loader import load_config
 from sova.config.models import RUNTIME_MODEL_PIN_ROLES
 from sova.core.output import OutputWriter
@@ -1045,6 +1047,26 @@ def _command_spawn_env(command: str, env: dict[str, str] | None, *, autonomous: 
     return _operator_env(env, grant=command == "address-pr" and not autonomous)
 
 
+_COPY_STATE = {
+    StaleReason.OUTDATED: "is older",
+    StaleReason.UNVERIFIED: "has no sync record",
+    StaleReason.UNCHECKED: "could not be checked",
+}
+
+
+def _current_recipe_notice(command: str, stale: StaleCopy, where: str) -> str:
+    """The one line saying a run used SOVA's current recipe instead of the copy *where* names.
+
+    *where* is ``"primary"`` for the primary checkout's copy, else where the replaced copy lives (``"on branch
+    feat/x"``, or ``"in worktree 42"`` when the branch is unknown). An edited copy says so, since the project's change
+    did not run either.
+    """
+    edited = "edited " if stale.customized else ""
+    subject = f"this project's {edited}copy" if where == "primary" else f"the {edited}copy {where}"
+    unused = " and was not used" if stale.customized else ""
+    return f"Ran SOVA's current /{command}; {subject} {_COPY_STATE[stale.reason]}{unused}."
+
+
 async def start_command(
     command: str,
     args: dict | None = None,
@@ -1067,7 +1089,7 @@ async def start_command(
     succeeded, like ``start_agent()``'s flag of the same name.
     """
     from sova.runs.db import _capture_pr_head_sha, _capture_worktree_head_sha
-    from sova.runs.output import _read_output, _read_stderr
+    from sova.runs.output import _buffer_line, _read_output, _read_stderr
 
     pa = get_project_agents(slug)
     rejection = _command_request_rejection(command, args, pa.project_dir)
@@ -1112,11 +1134,9 @@ async def start_command(
         log.warning("start_command.network_unreachable", command=command)
         return net_block
 
-    # Renders the canonical templates and reads the install, so keep it off the event loop.
-    stale_block = await asyncio.to_thread(check_stale_command, pa.project_dir, command)
-    if stale_block:
-        log.warning("start_command.stale_command", command=command, reason=stale_block["error"])
-        return stale_block
+    # Renders the canonical templates and reads the install, so keep it off the event loop. A stale copy no
+    # longer blocks the run: the prompt carries SOVA's current recipe instead (#1516).
+    stale = await asyncio.to_thread(check_stale_command, pa.project_dir, command)
 
     pre_run_sha = None
     if pr_number:
@@ -1148,17 +1168,35 @@ async def start_command(
 
         # The slash command resolves from the worktree, whose branch may track an
         # older copy than the primary checkout just verified.
-        if cwd.resolve() != project_dir.resolve():
-            branch_block = await asyncio.to_thread(check_stale_command, project_dir, command, cwd)
-            if branch_block:
-                log.warning("start_command.stale_branch_command", command=command, reason=branch_block["error"])
-                return branch_block
+        stale_where = "primary"
+        if stale is None and cwd.resolve() != project_dir.resolve():
+            stale = await asyncio.to_thread(check_stale_command, project_dir, command, cwd)
+            stale_where = f"on branch {branch_name}" if branch_name else f"in worktree {cwd.name}"
+
+        try:
+            # Renders recipes and diffs the run directory's copies, so keep it off the event loop.
+            command_prompt = await asyncio.to_thread(
+                _resolve_command_prompt,
+                command,
+                safe_args,
+                project_dir,
+                run_dir=cwd,
+                use_current_recipe=stale is not None,
+            )
+        except RecipeUnavailable as exc:
+            # Never the stale copy instead: running an outdated safety-critical recipe is what #1251 forbids.
+            log.error("start_command.recipe_unavailable", command=command, cause=str(exc))
+            unused = " The older copy in this project was not run." if stale is not None else ""
+            return {"code": "stale_command", "error": f"Could not load the current /{command} recipe. {exc}{unused}"}
+        prompt = command_prompt.text
+        notice = None
+        if stale is not None:
+            notice = _current_recipe_notice(command, stale, stale_where)
+            log.warning("start_command.stale_copy_replaced", command=command, reason=stale.reason, where=stale_where)
 
         pre_run_head_sha = None
         if pre_run_sha is None:
             pre_run_head_sha = await _capture_worktree_head_sha(cwd)
-
-        prompt = _resolve_command_prompt(command, safe_args, project_dir)
 
         if not _skip_handoff_clear:
             try:
@@ -1244,6 +1282,12 @@ async def start_command(
         )
         pa.agents[run_id] = agent
 
+    if notice is not None:
+        await _buffer_line(agent, f"[SOVA] {notice}")
+    if command_prompt.attached:
+        await _buffer_line(
+            agent, "[SOVA] Also attached SOVA's current " + ", ".join(f"/{n}" for n in command_prompt.attached) + "."
+        )
     agent.reader_task = asyncio.create_task(_read_output(agent))
     agent.stderr_task = asyncio.create_task(_read_stderr(agent))
     _start_resource_monitoring(agent, project_dir, process.pid)
@@ -1258,4 +1302,7 @@ async def start_command(
     wait_task.add_done_callback(lambda _task: release_lease(child_lease))
 
     log.info("command.started", command=command, pid=process.pid, run_id=run_id, cwd=str(cwd))
-    return {"status": "started", "pid": process.pid, "run_id": run_id}
+    started: dict = {"status": "started", "pid": process.pid, "run_id": run_id}
+    if notice is not None:
+        started["notice"] = notice
+    return started

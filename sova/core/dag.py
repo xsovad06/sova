@@ -55,8 +55,8 @@ class NodeResult:
 def _node_result_from_command(node_id: str, command: str, result: Any, elapsed_ms: int) -> NodeResult:
     """Translate a start_command() return value into a NodeResult.
 
-    start_command() reports a refused spawn (memory, network, stale command,
-    slot limit) as {"code", "error"} with no "status" key, the same shape the
+    start_command() reports a refused spawn (memory, network, an unrenderable
+    recipe, slot limit) as {"code", "error"} with no "status" key, the same shape the
     dashboard routers and the supervisor treat as failure, so an "error" key
     fails the node as well as an explicit error status.
     """

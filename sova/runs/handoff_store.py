@@ -463,7 +463,6 @@ def _refusal_codes() -> frozenset[str]:
             "network_unreachable",
             "budget_exceeded",
             "suitability_blocked",
-            "stale_command",
         }
     )
 

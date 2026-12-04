@@ -55,7 +55,7 @@ def read_manifest(target_dir: Path) -> Manifest | None:
 
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
         log.warning("manifest.read_error", path=str(manifest_path))
         return None
 

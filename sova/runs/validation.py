@@ -23,6 +23,7 @@ from sova.utils.formatting import decimal_to_json
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from sova.commands.staleness import StaleCopy
     from sova.config.models import ProjectConfig
     from sova.supervisor.dependency_graph import DependencyGraph
 
@@ -662,27 +663,23 @@ def check_network_connectivity(project_dir: Path) -> tuple[dict | None, str | No
     return None, None
 
 
-def check_stale_command(project_dir: Path, command: str, run_dir: Path | None = None) -> dict | None:
-    """Block a safety-critical command whose installed copy predates its canonical fix (#1251).
+def check_stale_command(project_dir: Path, command: str, run_dir: Path | None = None) -> StaleCopy | None:
+    """Whether the copy of ``command`` the run would read must be replaced by SOVA's current recipe (#1251, #1516).
 
-    The spawn-time counterpart of the supervisor's ``stale_commands`` gate,
-    and the only enforcement point for commands the supervisor never spawns
-    (``pr``, ``rearrange-commits``, ``review-full``), which reach a run only
-    through a dashboard button or handoff action. Fail-open, like the other
-    pre-spawn checks: an install or config that cannot be read must not block
-    every command. ``run_dir`` is the worktree the command will run in; see
-    ``find_stale_command()`` for why its branch's copy is judged separately.
+    ``start_command()`` calls it for the primary checkout and again for the
+    issue worktree (``run_dir``); see ``find_stale_command()`` for why the
+    branch's copy is judged separately. A verdict that cannot be reached (an
+    unreadable install or config) counts as stale: the run then uses the
+    current recipe, whose own rendering refuses the run if the config really is
+    unreadable, so an unverified copy never runs.
     """
-    try:
-        from sova.commands.staleness import find_stale_command
+    from sova.commands.staleness import StaleCopy, StaleReason, find_stale_command
 
-        reason = find_stale_command(project_dir, command, run_dir=run_dir)
-    except Exception:  # noqa: BLE001 (stale-command check is advisory when it cannot be evaluated; spawning proceeds)
+    try:
+        return find_stale_command(project_dir, command, run_dir=run_dir)
+    except Exception:  # noqa: BLE001 (an unevaluable verdict must not let an unverified safety-critical copy run)
         log.warning("stale_command.check_failed", command=command, exc_info=True)
-        return None
-    if reason is None:
-        return None
-    return {"code": "stale_command", "error": reason}
+        return StaleCopy(reason=StaleReason.UNCHECKED, customized=False)
 
 
 async def _transition_to_in_progress(issue: str, project_dir: Path) -> None:

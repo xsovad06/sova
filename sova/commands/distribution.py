@@ -564,6 +564,23 @@ def canonical_command_names(canonical_dir: Path, adapter: RuntimeAdapter | None 
     return {cmd.path.name for cmd in discover(canonical_dir) if supports(cmd)}
 
 
+def render_canonical_command(canonical_dir: Path, filename: str, cfg: ProjectConfig) -> str:
+    """One canonical command rendered exactly as an install or sync writes it into ``.claude/commands/``.
+
+    The same two passes as :func:`_install_files` (workflow references back to
+    Claude's slash syntax, then the project's template variables), so a recipe
+    inlined into a prompt matches, byte for byte, the copy a sync would install.
+    Raises ``FileNotFoundError`` when ``canonical_dir`` has no such file, and
+    ``OSError`` or ``UnicodeDecodeError`` when it cannot be read.
+    """
+    source_path = canonical_dir / filename
+    if not source_path.is_file():
+        raise FileNotFoundError(source_path)
+    workflow_names = [cmd.name for cmd in discover(canonical_dir)]
+    content = _render_workflow_references(source_path.read_text(encoding="utf-8"), workflow_names)
+    return render_command(content, build_variables(cfg))
+
+
 def install_commands(
     canonical_dir: Path,
     target_dir: Path,

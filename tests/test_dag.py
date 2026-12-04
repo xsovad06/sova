@@ -364,7 +364,7 @@ class TestDAGExecutorExecution:
         """start_command() reports a pre-spawn block as {"code", "error"} with no "status" key.
 
         Reading only "status" counted a refused spawn as a successful node and ran
-        the next one, so a stale safety-critical recipe block (#1251) was ignored.
+        the next one, so a refusal such as an unrenderable safety-critical recipe was ignored.
         """
         graph = {
             "nodes": [
@@ -374,13 +374,13 @@ class TestDAGExecutorExecution:
             "edges": [{"source": "a", "target": "b"}],
         }
         exe = self._make_executor(graph)
-        mock_cmd = AsyncMock(return_value={"code": code, "error": "Installed /address-pr is out of date"})
+        mock_cmd = AsyncMock(return_value={"code": code, "error": "Could not load the current /address-pr recipe."})
         with patch("sova.core.dag._get_start_command", return_value=mock_cmd):
             result = await exe.execute()
         assert not result.success
         assert len(result.node_results) == 1
         assert not result.node_results[0].success
-        assert "out of date" in result.error
+        assert "Could not load the current /address-pr recipe." in result.error
 
     async def test_execute_invalid_dag_returns_error(self):
         graph = {"nodes": [], "edges": []}

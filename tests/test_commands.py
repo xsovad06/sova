@@ -398,6 +398,14 @@ class TestManifest:
         assert "develop.md" in manifest.commands
         assert manifest.commands["develop.md"].hash == "abc123"
 
+    def test_read_manifest_non_utf8_file_returns_none(self, target_dir: Path) -> None:
+        """read_manifest() treats undecodable bytes like invalid JSON instead of raising."""
+        from sova.commands.manifest import MANIFEST_FILENAME, read_manifest
+
+        (target_dir / MANIFEST_FILENAME).write_bytes(b"\xff\xfe\x00 not utf-8")
+
+        assert read_manifest(target_dir) is None
+
     def test_read_manifest_missing_file(self, target_dir: Path) -> None:
         """read_manifest() returns None if manifest doesn't exist."""
         from sova.commands.manifest import read_manifest
