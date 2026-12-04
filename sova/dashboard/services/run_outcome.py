@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 
 from sova.ipc.handoff import COMMAND_SOURCE_PREFIX, SUMMARY_SOURCE_KEY
-from sova.work.state import RunAction
+from sova.work.display import RunAction
 
 # A reviewer handoff's ``next_action`` that is not "no blocking defects" and not "address the review".
 _REVIEW_GAP_TEXT = {

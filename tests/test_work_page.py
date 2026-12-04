@@ -863,12 +863,31 @@ if (scenario === 'start-no-slot') {
   window.SOVA_PROJECT_SLUG = 'proj-1';
   out.specLinkHub = board.cardParts({ number: 1620, kind: 'spec' }, 'needs').buttons;
   window.SOVA_PROJECT_SLUG = '';
+} else if (scenario === 'card-facts-registry') {
+  // The real registry reader and token classes (core/colors.js) over the server's own registry (display_payload()).
+  document.getElementById = () => null;
+  globalThis.advanceRunStatus = (run) => run;
+  globalThis.liveElapsed = (s) => 'live:' + s;
+  globalThis.runActivityFacts = () => [];
+  window.SOVA_DISPLAY = JSON.parse(process.env.SOVA_DISPLAY_JSON);
+  new Function(fs.readFileSync(path.join(staticDir, 'js', 'core', 'colors.js'), 'utf8') +
+    '; globalThis.displayRow = displayRow; globalThis.displayEntry = displayEntry;' +
+    ' globalThis.tokenClasses = tokenClasses;')();
+  const board = await work('board');
+  out.spec = board.cardParts({ number: 9, kind: 'spec', run_id: 4, reason: 'Spec awaiting approval',
+    spec: { complexity: 'complex', open_questions: 0, unanswered: 0, develop_model: null } }, 'needs').body;
 } else if (scenario === 'card-facts') {
   // A card's facts: a spec card's size, open questions and develop model, and a running card's timers, each a label
   // and a value in a fixed place; a chip never wider than its card.
   document.getElementById = () => null;
   globalThis.liveElapsed = (s) => 'live:' + s;
-  globalThis.specComplexityColor = (c) => (/^[a-z]+$/.test(c) ? 'color-' + c : 'color-unknown');  // a table lookup
+  // A registry lookup and its token's classes (core/colors.js), each marked so the card shows which it used.
+  // An unregistered value is gray, so the registry never hands back a colour built from the value.
+  globalThis.displayEntry = (table, value) => ({
+    label: table + ':' + value, color: /^[a-z]+$/.test(value) ? 'token-' + value : 'gray' });
+  // Every key the real tokenClasses() returns, so a card reading a renamed key fails rather than printing undefined.
+  globalThis.tokenClasses = (token) => ({ bg: 'bg-' + token, text: 'text-' + token, dot: 'dot-' + token,
+    border: 'border-' + token, ring: 'ring-' + token, badge: 'badge-' + token, hex: '#' + token });
   globalThis.runActivityFacts = (run) => (run
     ? [['In step', 'live:' + run.step], ['Since output', 'live:' + run.quiet]] : []);
   globalThis.advanceRunStatus = (run) => run;
@@ -2182,12 +2201,24 @@ class TestCardFacts:
 
         assert 'class="sova-work-facts"' in body
         assert '<span class="sova-work-fact-label">Complexity</span>' in body
-        assert 'class="px-1.5 rounded color-complex">complex</span>' in body
+        assert 'class="px-1.5 rounded badge-token-complex">complexities:complex</span>' in body
         assert '<span class="sova-work-fact-label">Open questions</span>' in body
         assert '<span class="text-accent-peach">2 of 3 unanswered</span>' in body, "two of three still unanswered"
         assert '<span class="sova-work-fact-label">Develop model</span>' in body
         assert ">claude-opus-x</span>" in body, "the ID the model runs as, not the short name"
         assert '<div class="sova-work-fact-note">Picked by issue size (complex)</div>' in body
+
+    def test_a_spec_card_shows_the_registry_s_own_label_and_badge_for_its_size(self, tmp_path: Path) -> None:
+        """The real registry and core/colors.js, not stubs: a complexity reads as every other page shows it."""
+        from sova.work.display import COMPLEXITIES, display_payload
+
+        env = {"SOVA_DISPLAY_JSON": json.dumps(display_payload())}
+        body = _run_node(tmp_path, "card-facts-registry", env)["spec"]
+
+        label = COMPLEXITIES["complex"].label
+        color = COMPLEXITIES["complex"].color
+        assert f'class="px-1.5 rounded bg-accent-{color}/20 text-accent-{color}">{label}</span>' in body
+        assert "undefined" not in body
 
     def test_answered_and_absent_questions_are_told_apart(self, tmp_path: Path) -> None:
         out = _run_node(tmp_path, "card-facts")

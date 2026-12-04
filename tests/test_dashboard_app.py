@@ -18,6 +18,7 @@ from httpx import ASGITransport, AsyncClient
 from sova.dashboard.app import create_app
 from sova.dashboard.security import require_same_origin_csrf
 from sova.utils.origin import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
+from sova.work.display import STEPS
 from tests.conftest import agents_page_source, closing_stand_in, page_source
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
@@ -191,7 +192,7 @@ class TestDashboardHealth:
         assert 'id="hdr-agents-running"' in resp.text
         assert 'id="phone-tabbar"' in resp.text
         assert re.search(r'<a href="/phone" class="sova-tab" aria-current="page">', resp.text)
-        assert "window.SOVA_RUN_ACTIONS = {" in resp.text
+        assert "window.SOVA_DISPLAY = {" in resp.text
         assert '<script type="module" src="/static/js/pages/phone/index.js"></script>' in resp.text
         assert re.search(r"<h1[^>]*>\s*Home\s*</h1>", resp.text)
         assert "sova_csrf=" in resp.headers["set-cookie"]
@@ -361,42 +362,20 @@ class TestDashboardHealth:
     async def test_status_badge_has_step_label_mapping(self, client: AsyncClient) -> None:
         resp = await client.get("/static/js/core/status.js")
         js = resp.text
-        assert "var STEP_LABELS = {" in js
+        assert "displayEntry('steps', step)" in js
         assert "_WAITING_STEPS" in js
         assert "_computeBadgeLabel" in js
         assert "_getBadgeColors" in js
         for step in ["monitor_ci", "wait_for_external_reviews", "handoff_to_reviewer", "handoff_to_user"]:
             assert step in js, f"waiting step {step} missing from _WAITING_STEPS"
 
-    async def test_status_badge_five_state_colors(self, client: AsyncClient) -> None:
+    async def test_awaiting_approval_is_terminal(self, client: AsyncClient) -> None:
+        """Its colour is the registry's (tests/test_display_registry.py runs the served reader under node)."""
         resp = await client.get("/static/js/core/status.js")
         js = resp.text
-        assert "done:" in js
-        # Done uses blue (accent) not green
-        done_idx = js.index("done:")
-        done_section = js[done_idx : done_idx + 120]
-        assert "bg-accent'" in done_section or "bg-accent," in done_section or "'bg-accent'" in done_section
-        # Running states use green
-        running_idx = js.index("running:")
-        running_section = js[running_idx : running_idx + 120]
-        assert "bg-accent-green" in running_section
-        # CI monitoring uses peach (waiting) via _WAITING_COLOR constant
-        assert "_WAITING_COLOR" in js
-        ci_idx = js.index("ci_monitoring:")
-        ci_section = js[ci_idx : ci_idx + 120]
-        assert "_WAITING_COLOR" in ci_section
-
-    async def test_awaiting_approval_is_terminal_with_color(self, client: AsyncClient) -> None:
-        resp = await client.get("/static/js/core/status.js")
-        js = resp.text
-        # awaiting_approval must be in _STATUS_TERMINAL
         terminal_idx = js.index("var _STATUS_TERMINAL")
-        terminal_section = js[terminal_idx : terminal_idx + 200]
+        terminal_section = js[terminal_idx : js.index("};", terminal_idx)]
         assert "awaiting_approval" in terminal_section
-        # awaiting_approval must have a color mapping in STATUS_COLORS
-        colors_idx = js.index("var STATUS_COLORS")
-        colors_section = js[colors_idx : js.index("};", colors_idx)]
-        assert "awaiting_approval" in colors_section
 
     async def test_badge_label_terminal_states_capitalized(self, client: AsyncClient) -> None:
         """Verify _computeBadgeLabel logic: terminal states produce capitalized labels."""
@@ -432,13 +411,11 @@ class TestDashboardHealth:
         resp = await client.get("/static/js/core/status.js")
         js = resp.text
         assert "'Running: '" in js or '"Running: "' in js
-        # Verify non-waiting steps like 'develop' have explicit labels
-        import re
-
-        labels_match = re.search(r"var STEP_LABELS = \{(.*?)\n\};", js, re.DOTALL)
-        assert labels_match
-        # develop runs as 'Developing', and is not in _WAITING_STEPS
-        assert re.search(r"^\s*develop:\s*\{[^}]*running: 'Developing'", labels_match.group(1), re.MULTILINE)
+        # develop runs as 'Developing' (the display registry), and is not one of the _WAITING_STEPS keys
+        assert STEPS["develop"].running == "Developing"
+        waiting = re.search(r"var _WAITING_STEPS\s*=\s*\{([^}]+)\}", js)
+        assert waiting, "_WAITING_STEPS not found"
+        assert "develop" not in re.findall(r"(\w+)\s*:", waiting.group(1))
 
     async def test_badge_fallback_label_capitalizes_first_letter(self, client: AsyncClient) -> None:
         """Verify unmapped steps get capitalized fallback labels."""
@@ -446,21 +423,6 @@ class TestDashboardHealth:
         js = resp.text
         # The fallback path should capitalize: rawLabel.charAt(0).toUpperCase()
         assert "charAt(0).toUpperCase()" in js
-
-    async def test_badge_non_terminal_states_use_green_not_blue(self, client: AsyncClient) -> None:
-        """Verify transitional states (researched, pr_created) use green, not blue."""
-        resp = await client.get("/static/js/core/status.js")
-        js = resp.text
-        import re
-
-        colors_match = re.search(r"STATUS_COLORS\s*=\s*\{(.+?)\n\};", js, re.DOTALL)
-        assert colors_match
-        colors_block = colors_match.group(1)
-        # researched and pr_created should use accent-green (running), not accent (blue/completed)
-        for status in ["researched", "pr_created"]:
-            idx = colors_block.index(f"{status}:")
-            section = colors_block[idx : idx + 120]
-            assert "bg-accent-green" in section, f"{status} should use green (running) color, not blue"
 
     async def test_ws_notifications_cover_all_terminal_states(self, client: AsyncClient) -> None:
         """Verify the agent_finished notification handler fires for all terminal states except
@@ -997,7 +959,7 @@ class TestMultiProject:
             'window.SOVA_API_PREFIX = window.SOVA_PROJECT_SLUG ? "/p/" + window.SOVA_PROJECT_SLUG + "/api"' in resp.text
         )
         assert 'href="/p/alpha/work"' in resp.text
-        assert "window.SOVA_RUN_ACTIONS = {" in resp.text
+        assert "window.SOVA_DISPLAY = {" in resp.text
         assert "sova_csrf=" in resp.headers["set-cookie"]
 
     async def test_a_project_sidebar_carries_its_prefix(self, multi_client: AsyncClient) -> None:
