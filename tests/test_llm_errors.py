@@ -16,6 +16,7 @@ from sova.llm.errors import (
     RateLimitError,
     classify_error,
     classify_exception,
+    format_develop_llm_timeout,
     format_fix_llm_failure,
     is_billing_failure,
     is_fallback_eligible,
@@ -418,6 +419,17 @@ class TestFormatFixLlmFailure:
     def test_cycle_number_is_embedded(self) -> None:
         result = format_fix_llm_failure(RuntimeError("boom"), cycle=3)
         assert "cycle 3" in result
+
+
+class TestFormatDevelopLlmTimeout:
+    def test_marker_names_the_initial_call_and_its_budget(self) -> None:
+        result = format_develop_llm_timeout(LLMTimeoutError("Command timed out after 1135s"), timeout=1135)
+        assert result == "develop_llm_timeout (budget 1135s): Command timed out after 1135s"
+
+    def test_marker_is_distinct_from_fix_loop_and_step_timeouts(self) -> None:
+        result = format_develop_llm_timeout(LLMTimeoutError("timed out"), timeout=600)
+        assert not result.startswith("fix_llm_")
+        assert "step_hard_timeout" not in result
 
 
 class TestWasContentFiltered:

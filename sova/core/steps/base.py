@@ -181,3 +181,42 @@ async def trigger_coderabbit_review(ctx: ExecutionContext, pr_number: int | None
         await ctx.adapter.post_pr_comment(pr_number, "@coderabbitai review")
     except Exception:  # noqa: BLE001 (adapter raises AdapterError/ValueError too; stay fail-open)
         log.warning("step.trigger_coderabbit_failed", step=step, pr=pr_number, exc_info=True)
+
+
+def with_partial_work_block(ctx: ExecutionContext, summary: str) -> str:
+    """Append why the partial-work commit was skipped (``ctx.partial_work_blocked``) to a timeout *summary*.
+
+    Shared by ``WorkflowEngine``'s outer step timeout and ``DevelopStep``'s own initial-call timeout, so both
+    carry the reason into the stored summary the recovery command reads.
+    """
+    blocked = ctx.partial_work_blocked
+    return f"{summary}. Partial work was not committed: {blocked}" if blocked else summary
+
+
+async def preserve_step_partial_work(ctx: ExecutionContext, step_name: str) -> bool:
+    """Stage and commit the worktree's changes after *step_name* timed out, so partial work is not lost.
+
+    Shared by ``WorkflowEngine``'s outer step timeout and a step that catches its own LLM call's
+    ``LLMTimeoutError`` (``DevelopStep``), so both commit the same way. Returns True if partial work was
+    committed. No-op before a worktree exists: ``ctx.working_dir`` falls back to ``project_dir`` in that
+    window, and staging there could capture the operator's own uncommitted edits on whatever branch they
+    have checked out in the primary checkout. Also a no-op when ``ctx.partial_work_blocked`` is set: the
+    step could not put the branch back, and a commit now would record the PR on top of that broken base.
+    """
+    if ctx.worktree_dir is None:
+        return False
+    if ctx.partial_work_blocked:
+        log.error("workflow.partial_work.blocked", step=step_name, reason=ctx.partial_work_blocked)
+        return False
+
+    from sova.core.steps.commit_convention import resolve_default_scope, resolve_default_type
+    from sova.git.worktree import preserve_partial_work
+
+    commit = ctx.config.commit
+    return await preserve_partial_work(
+        ctx.worktree_dir,
+        f"{step_name} (timeout)",
+        commit_type=resolve_default_type(commit.types, preferred="chore"),
+        scope=resolve_default_scope(commit.scopes),
+        config=ctx.config,
+    )

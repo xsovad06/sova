@@ -26,7 +26,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from sova.core.context import ADDRESS_CYCLE_KEY, ExecutionContext, TokenUsage
 from sova.core.output import OutputWriter
 from sova.core.state import TaskStatus
-from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.core.steps.base import (
+    BaseStep,
+    GateCheckResult,
+    StepResult,
+    preserve_step_partial_work,
+    with_partial_work_block,
+)
 from sova.db.models import FAILURE_ANNOUNCED_KEY, CostRecord, FailureRecord, StepExecution, TaskRun
 from sova.db.session import get_session, redact_database_url
 from sova.ipc.codex_recovery import (
@@ -751,38 +757,14 @@ class WorkflowEngine:
 
     def _with_partial_work_block(self, summary: str) -> str:
         """Append why the partial-work commit was skipped, so the recovery command reaches the stored summary."""
-        blocked = self._ctx.partial_work_blocked
-        return f"{summary}. Partial work was not committed: {blocked}" if blocked else summary
+        return with_partial_work_block(self._ctx, summary)
 
     async def _preserve_partial_work_on_timeout(self, step_name: str) -> bool:
-        """Stage and commit changes on timeout to preserve partial work.
+        """Stage and commit changes on timeout to preserve partial work (``preserve_step_partial_work()``).
 
-        Returns True if partial work was committed, False otherwise. No-op
-        before a worktree exists (e.g. during sync/assess, or for roles that
-        never create one): ctx.working_dir falls back to project_dir in that
-        window, and staging there could capture the operator's own
-        uncommitted edits on whatever branch they have checked out in the
-        primary checkout.
+        Returns True if partial work was committed, False otherwise.
         """
-        if self._ctx.worktree_dir is None:
-            return False
-        if self._ctx.partial_work_blocked:
-            # The step could not put the branch back (e.g. a reset left behind by an interrupted
-            # /rearrange-commits): a commit now would record the PR on top of that broken base.
-            log.error("workflow.partial_work.blocked", step=step_name, reason=self._ctx.partial_work_blocked)
-            return False
-
-        from sova.core.steps.commit_convention import resolve_default_scope, resolve_default_type
-        from sova.git.worktree import preserve_partial_work
-
-        commit = self._ctx.config.commit
-        return await preserve_partial_work(
-            self._ctx.worktree_dir,
-            f"{step_name} (timeout)",
-            commit_type=resolve_default_type(commit.types, preferred="chore"),
-            scope=resolve_default_scope(commit.scopes),
-            config=self._ctx.config,
-        )
+        return await preserve_step_partial_work(self._ctx, step_name)
 
     async def _persist_step_result(
         self, step_exec_id: int, result: StepResult, elapsed_ms: int, step_name: str
@@ -933,8 +915,9 @@ class WorkflowEngine:
         shared sova.llm.complexity.tier_timeout dispatch: TRIVIAL/SIMPLE/MODERATE
         (and unset/unknown complexity) use the normal-tier base, COMPLEX/EPIC use
         the complex-tier base. This is the step's outer hard timeout only;
-        DevelopStep's own /develop invocation deliberately stays on the flat
-        legacy develop.step_timeout, not this per-tier base, so the widened
+        DevelopStep's own /develop invocation is capped by the flat legacy
+        develop.step_timeout, not this per-tier base, and shortened to leave one
+        worst-case fix cycle of the remaining deadline, so the widened
         complex-tier headroom reaches the inner check/fix loop rather than being
         consumable entirely by the LLM call itself. No
         multiplier is applied on top of the selected base. That scheme

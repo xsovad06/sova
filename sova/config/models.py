@@ -393,10 +393,11 @@ class DevelopConfig(BaseSettings):
     guard_test_weakening: bool = True
     max_fix_time: int = Field(1800, gt=0)
     fix_timeout: int = Field(600, gt=0)
-    # Legacy flat timeout. Still read directly by DevelopStep for its own
-    # /develop invocation timeout (deliberately not tier-aware: the widened
-    # complex-tier headroom on step_timeout_complex below must reach the
-    # inner check/fix loop, not just the LLM call itself).
+    # Legacy flat timeout. DevelopStep's ceiling for its own /develop
+    # invocation, which is further shortened to leave one worst-case fix
+    # cycle of the step's outer deadline (deliberately not tier-aware: the
+    # widened complex-tier headroom on step_timeout_complex below must reach
+    # the inner check/fix loop, not just the LLM call itself).
     step_timeout: int = Field(2400, gt=0)
     # Per-tier bases for the develop step's outer hard timeout, read by
     # WorkflowEngine._step_timeout(). Deliberately NOT clamped by

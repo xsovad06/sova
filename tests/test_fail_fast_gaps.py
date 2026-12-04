@@ -95,6 +95,7 @@ def mock_ctx(tmp_path, mock_config):
     ctx.output_writer = None
     ctx.step_time_remaining = None
     ctx.step_deadline_is_runaway = False
+    ctx.partial_work_blocked = ""
 
     def add_cost(amount):
         ctx.cost_usd += amount
@@ -180,6 +181,227 @@ class TestCheckTimeoutForRemaining:
         mock_ctx.step_time_remaining = 10_000
 
         assert _check_timeout_for_remaining(mock_ctx, 300) == 300
+
+
+class TestInitialDevelopTimeout:
+    """_initial_develop_timeout() (issue #1064): the initial /develop call leaves
+    one worst-case fix cycle of the step's deadline, so an overlong call ends as
+    an attributable LLMTimeoutError instead of step_hard_timeout."""
+
+    @pytest.fixture(autouse=True)
+    def _check_cmd(self, mock_ctx) -> None:
+        """A configured check command, so the inner loop has a fix cycle to reserve for."""
+        mock_ctx.config.check_cmd = "make check"
+
+    @pytest.mark.parametrize(
+        ("tier_attr", "expected"),
+        [
+            # 2400 - (600 + 600 + 60) - 5
+            ("step_timeout_normal", 1135),
+            # min(2400, 3600 - 1265): the 1200s tier gap alone is under one cycle
+            ("step_timeout_complex", 2335),
+        ],
+    )
+    def test_reserves_one_worst_case_cycle_at_defaults(self, mock_ctx, tier_attr: str, expected: int) -> None:
+        from sova.core.steps.develop import _initial_develop_timeout, _worst_case_cycle_seconds
+
+        mock_ctx.config.develop = DevelopConfig()
+        step_deadline = getattr(mock_ctx.config.develop, tier_attr)
+        mock_ctx.step_time_remaining = float(step_deadline)
+
+        timeout = _initial_develop_timeout(mock_ctx)
+
+        assert timeout == expected
+        assert step_deadline - timeout >= _worst_case_cycle_seconds(mock_ctx.config.develop)
+
+    @pytest.mark.parametrize(
+        ("step_timeout", "remaining", "expected"),
+        [
+            (2400, 1200.0, 600),  # floor wins over the reserve
+            (2400, -30.0, 600),  # slow setup overran the deadline
+            (300, 1200.0, 300),  # operator's ceiling wins over the floor
+        ],
+    )
+    def test_floor_and_ceiling(self, mock_ctx, step_timeout: int, remaining: float, expected: int) -> None:
+        from sova.core.steps.develop import _initial_develop_timeout
+
+        mock_ctx.config.develop = DevelopConfig(step_timeout=step_timeout)
+        mock_ctx.step_time_remaining = remaining
+
+        assert _initial_develop_timeout(mock_ctx) == expected
+
+    @pytest.mark.parametrize(("remaining", "runaway"), [(None, False), (700.0, True)])
+    def test_keeps_step_timeout_without_engine_deadline_or_when_runaway(
+        self, mock_ctx, remaining: float | None, runaway: bool
+    ) -> None:
+        from sova.core.steps.develop import _initial_develop_timeout
+
+        mock_ctx.config.develop = DevelopConfig()
+        mock_ctx.step_time_remaining = remaining
+        mock_ctx.step_deadline_is_runaway = runaway
+
+        assert _initial_develop_timeout(mock_ctx) == 2400
+
+    def test_keeps_step_timeout_when_fix_cycles_are_disabled(self, mock_ctx) -> None:
+        """With max_fix_cycles=0 the loop runs no cycle, so nothing is reserved for one."""
+        from sova.core.steps.develop import _initial_develop_timeout
+
+        mock_ctx.config.develop = DevelopConfig(max_fix_cycles=0)
+        mock_ctx.step_time_remaining = 2400.0
+
+        assert _initial_develop_timeout(mock_ctx) == 2400
+
+    def test_keeps_step_timeout_without_a_check_command(self, mock_ctx) -> None:
+        """With no check command (none configured, no Makefile) the inner loop runs no cycle either."""
+        from sova.core.steps.develop import _initial_develop_timeout
+
+        mock_ctx.config.check_cmd = ""
+        mock_ctx.config.develop = DevelopConfig()
+        mock_ctx.step_time_remaining = 2400.0
+
+        assert _initial_develop_timeout(mock_ctx) == 2400
+
+    def test_reserves_a_cycle_for_the_makefile_fallback_check(self, mock_ctx, tmp_path) -> None:
+        """No configured check command, but a Makefile: the loop runs `make check`, so the cycle is reserved."""
+        from sova.core.steps.develop import _initial_develop_timeout
+
+        (tmp_path / "Makefile").write_text("check:\n\ttrue\n", encoding="utf-8")
+        mock_ctx.config.check_cmd = ""
+        mock_ctx.config.develop = DevelopConfig()
+        mock_ctx.step_time_remaining = 2400.0
+
+        assert _initial_develop_timeout(mock_ctx) == 1135
+
+    @pytest.mark.parametrize(("measured", "expected"), [(None, 1260.0), (2.0, 670.0), (90.0, 750.0), (5000.0, 1260.0)])
+    def test_worst_case_cycle_sizes_check_reserve_from_measurement(
+        self, measured: float | None, expected: float
+    ) -> None:
+        from sova.core.steps.develop import _worst_case_cycle_seconds
+
+        assert _worst_case_cycle_seconds(DevelopConfig(), measured) == expected
+
+    @pytest.mark.asyncio
+    async def test_long_initial_call_fails_as_attributable_develop_error(self, mock_ctx) -> None:
+        mock_ctx.config.develop = DevelopConfig()
+        mock_ctx.step_time_remaining = 2400.0
+        step = DevelopStep()
+
+        with (
+            patch(
+                "sova.core.steps.develop.dispatch_command",
+                side_effect=LLMTimeoutError("Command timed out after 1135s"),
+            ) as mock_dispatch,
+            patch(
+                "sova.core.steps.develop.preserve_step_partial_work", new=AsyncMock(return_value=True)
+            ) as mock_preserve,
+        ):
+            result = await step.execute(mock_ctx)
+
+        assert mock_dispatch.call_args.kwargs["timeout"] == 1135
+        assert not result.success
+        assert result.summary == "Development failed"
+        assert result.error == "develop_llm_timeout (budget 1135s): Command timed out after 1135s"
+        # The call ended inside the step, before the engine's outer timeout, so the step commits its partial work.
+        mock_preserve.assert_awaited_once_with(mock_ctx, "develop")
+        assert result.partial_work is True
+
+    @pytest.mark.asyncio
+    async def test_failed_partial_work_commit_keeps_the_timeout_marker(self, mock_ctx) -> None:
+        """A raising preserve call must not replace the attributable develop_llm_timeout error."""
+        mock_ctx.config.develop = DevelopConfig()
+        mock_ctx.step_time_remaining = 2400.0
+
+        with (
+            patch(
+                "sova.core.steps.develop.dispatch_command",
+                side_effect=LLMTimeoutError("Command timed out after 1135s"),
+            ),
+            patch(
+                "sova.core.steps.develop.preserve_step_partial_work",
+                new=AsyncMock(side_effect=OSError("index.lock exists")),
+            ),
+        ):
+            result = await DevelopStep().execute(mock_ctx)
+
+        assert not result.success
+        assert result.error == "develop_llm_timeout (budget 1135s): Command timed out after 1135s"
+        assert result.partial_work is False
+
+    @pytest.mark.asyncio
+    async def test_partial_work_commit_is_left_to_the_engine_near_the_outer_deadline(self, mock_ctx) -> None:
+        """With only a sliver of step time left, the engine's outer timeout commits instead of the step."""
+        from sova.core.steps.develop import _MIN_PARTIAL_WORK_COMMIT_WINDOW_SECONDS
+
+        mock_ctx.config.develop = DevelopConfig()
+        # Just above the floor: the initial call is budgeted 600s and outlives what remains of the step.
+        mock_ctx.step_time_remaining = float(_MIN_PARTIAL_WORK_COMMIT_WINDOW_SECONDS - 1)
+
+        with (
+            patch("sova.core.steps.develop.dispatch_command", side_effect=LLMTimeoutError("timed out")),
+            patch(
+                "sova.core.steps.develop.preserve_step_partial_work", new=AsyncMock(return_value=True)
+            ) as mock_preserve,
+        ):
+            result = await DevelopStep().execute(mock_ctx)
+
+        mock_preserve.assert_not_awaited()
+        assert not result.success
+        assert result.error.startswith("develop_llm_timeout (budget")
+
+    @pytest.mark.asyncio
+    async def test_blocked_partial_work_is_reported_in_the_summary(self, mock_ctx) -> None:
+        """A skipped partial-work commit is named in the summary, as the engine's outer timeout does."""
+        mock_ctx.config.develop = DevelopConfig()
+        mock_ctx.step_time_remaining = 2400.0
+        mock_ctx.partial_work_blocked = "Rearrange restore failed"
+
+        with (
+            patch("sova.core.steps.develop.dispatch_command", side_effect=LLMTimeoutError("timed out")),
+            patch("sova.core.steps.develop.preserve_step_partial_work", new=AsyncMock(return_value=False)),
+        ):
+            result = await DevelopStep().execute(mock_ctx)
+
+        assert result.summary == "Development failed. Partial work was not committed: Rearrange restore failed"
+        assert result.partial_work is False
+
+    @pytest.mark.asyncio
+    async def test_timeout_after_the_initial_call_is_not_treated_as_initial_call_timeout(self, mock_ctx) -> None:
+        """Only the initial dispatch's timeout commits partial work; one escaping the check loop stays plain."""
+        mock_ctx.config.develop = DevelopConfig()
+        mock_ctx.step_time_remaining = 2400.0
+
+        with (
+            patch(
+                "sova.core.steps.develop.dispatch_command",
+                return_value=MockLLMResult(text="done", cost_usd=Decimal("0.60"), session_id="s"),
+            ),
+            patch("sova.core.steps.develop._append_implementation_notes", new=AsyncMock()),
+            patch.object(DevelopStep, "_run_inner_check_loop", side_effect=LLMTimeoutError("fix call timed out")),
+            patch("sova.core.steps.develop.preserve_step_partial_work", new=AsyncMock()) as mock_preserve,
+        ):
+            result = await DevelopStep().execute(mock_ctx)
+
+        assert not result.success
+        assert result.error == "fix call timed out"
+        assert result.partial_work is False
+        mock_preserve.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_other_initial_call_failure_does_not_commit_partial_work(self, mock_ctx) -> None:
+        """Only a timeout preserves partial work: any other LLM failure keeps the plain failed result."""
+        mock_ctx.config.develop = DevelopConfig()
+        mock_ctx.step_time_remaining = 2400.0
+
+        with (
+            patch("sova.core.steps.develop.dispatch_command", side_effect=RuntimeError("runtime crashed")),
+            patch("sova.core.steps.develop.preserve_step_partial_work", new=AsyncMock()) as mock_preserve,
+        ):
+            result = await DevelopStep().execute(mock_ctx)
+
+        assert not result.success
+        assert result.error == "runtime crashed"
+        assert result.partial_work is False
+        mock_preserve.assert_not_awaited()
 
 
 class TestDevelopStepTimeout:
