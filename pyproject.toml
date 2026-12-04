@@ -76,7 +76,7 @@ dev = [
 sova = "sova.cli.app:app"
 
 [build-system]
-requires = ["setuptools>=84.2.1", "setuptools-scm>=8"]
+requires = ["setuptools>=84.2.1", "setuptools-scm>=10.3.4"]
 build-backend = "setuptools.build_meta"
 
 # The version comes from the nearest `vX.Y.Z` git tag (a commit past it builds as a `.devN`
