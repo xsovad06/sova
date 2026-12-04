@@ -44,6 +44,7 @@ MIN_RUNS_FOR_RATE = 10
 _STEP_TIMEOUT_MARKER = "step_hard_timeout"
 _FIX_LLM_TIMEOUT_PREFIX = "fix_llm_timeout on cycle"
 _FIX_LLM_FAILED_PREFIX = "fix_llm_failed on cycle"
+_DEVELOP_LLM_TIMEOUT_PREFIX = "develop_llm_timeout (budget"
 # Optional sign: _build_exit_failure_message() (sova/runs/db.py) is fed the raw
 # process exit_code, which can be negative under asyncio's signal-termination
 # convention (e.g. -9/-15 for SIGKILL/SIGTERM, including an OOM kill).
@@ -170,6 +171,8 @@ def classify_failure_cause(error_message: str | None) -> str:
         return "fix_llm_timeout"
     if lower.startswith(_FIX_LLM_FAILED_PREFIX):
         return "fix_llm_failed"
+    if lower.startswith(_DEVELOP_LLM_TIMEOUT_PREFIX):
+        return "develop_llm_timeout"
     if _PROCESS_EXIT_RE.match(lower):
         return "process_exit"
     if any(marker in lower for marker in _GATE_CHECK_MARKERS):
