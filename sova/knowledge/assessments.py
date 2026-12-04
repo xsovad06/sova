@@ -49,10 +49,9 @@ async def set_assessment(
 
     `estimated_complexity` is deliberately written empty rather than left to the
     model's `"moderate"` default: this row carries a suitability verdict only, and
-    the dashboard complexity endpoint treats the latest row's truthy
-    `estimated_complexity` as authoritative, skipping its own `assess_complexity()`
-    call. A default-valued column here would pin every ticket `/find-task` triaged
-    to the moderate tier.
+    the launch modal falls back to the latest non-empty `estimated_complexity` when
+    it cannot read the issue. A default-valued column here would pin every ticket
+    `/find-task` triaged to the moderate tier.
     """
     record = TaskAssessmentRecord(
         issue_number=issue_number,

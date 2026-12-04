@@ -132,6 +132,50 @@ class TestAssessStepComplexityRouting:
             assert tier_timeout(execution_context.complexity, normal=2400, complex_tier=3600) == 3600
 
     @pytest.mark.asyncio
+    async def test_assess_takes_researchs_tier_over_the_keyword_vote(
+        self, execution_context: ExecutionContext, mock_adapter: AsyncMock
+    ) -> None:
+        """Issue #1373: triage said complex and the research text says "No migration", which the keyword heuristic
+        reads as a migration; research's moderate is the tier, so the develop model is Sonnet, not Opus."""
+        mock_adapter.get_task.return_value = Task(
+            id="123",
+            title="Store only a resumed run's own spend",
+            body=(
+                "## Triage Assessment\n**Complexity**: complex\n\n"
+                "## Research\n\n**Issue**: Store only a resumed run's own spend\n**Complexity**: moderate\n\n"
+                "None required. No migration, no backfill.\n"
+            ),
+            state=TaskState.RESEARCHED,
+        )
+
+        with patch("sova.core.steps.assess.find_pr_for_issue", new_callable=AsyncMock, return_value=None):
+            result = await AssessStep().execute(execution_context)
+
+        assert result.success
+        assert (execution_context.complexity, execution_context.complexity_source) == (
+            ComplexityTier.MODERATE,
+            "research",
+        )
+        assert execution_context.resolved_model == "sonnet"
+
+    @pytest.mark.asyncio
+    async def test_assess_takes_the_spec_tier_from_the_project_dir(
+        self, execution_context: ExecutionContext, mock_adapter: AsyncMock, tmp_path: Path
+    ) -> None:
+        """The spec in the run's project dir outranks the research section, as on the spec page and the card."""
+        specs = tmp_path / ".claude" / "specs"
+        specs.mkdir(parents=True)
+        (specs / "123-feature.md").write_text("# Spec: x\n\n**Complexity**: simple\n\n## Problem\n", encoding="utf-8")
+        mock_adapter.get_task.return_value = Task(
+            id="123", title="x", body="## Research\n**Complexity**: complex\n", state=TaskState.RESEARCHED
+        )
+
+        with patch("sova.core.steps.assess.find_pr_for_issue", new_callable=AsyncMock, return_value=None):
+            await AssessStep().execute(execution_context)
+
+        assert (execution_context.complexity, execution_context.complexity_source) == (ComplexityTier.SIMPLE, "spec")
+
+    @pytest.mark.asyncio
     async def test_assess_resolves_model_from_complexity(
         self, execution_context: ExecutionContext, mock_adapter: AsyncMock
     ) -> None:

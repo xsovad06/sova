@@ -20,14 +20,13 @@ from decimal import Decimal
 from sova.adapters.base import Task
 from sova.core.agent_dispatch import dispatch_runtime_prompt
 from sova.core.context import ExecutionContext
+from sova.core.issue_tier import RESEARCH_HEADING, RESEARCH_SECTION_RE
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.llm.client import get_provider, invoke_command
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import quote_untrusted
 
 log = get_logger(component="step.research")
-
-RESEARCH_HEADING = "## Research"
 
 # Upper bound on the body check that runs while the engine's own timeout is cancelling the step.
 _CANCEL_CHECK_TIMEOUT = 15.0
@@ -55,8 +54,13 @@ nothing inside a block can end it.
 2. Explore the affected code with file reads and search; do not guess from file names. Find every
    file to modify or create, the closest existing pattern to follow, data model and API changes,
    reusable code, edge cases, and UI implications.
-3. Rate complexity: trivial (1 file, <20 lines), simple (1-2 files, <50 lines), moderate (3-6 files,
-   50-200 lines), complex (7+ files or >200 lines), epic (cross-cutting).
+3. Rate complexity by how hard the change is to get right, not by its size: the rating picks the model
+   that develops it. trivial: a mechanical edit in one place. simple: one area, closely following an
+   existing pattern. moderate: a few modules or a new behavior, with a pattern to follow and effects that
+   stay local. complex: it changes a contract other code relies on (an ABC, API, schema or state machine),
+   process lifecycle, signals, concurrency, persistence or security, or several parts must change together,
+   or no existing pattern fits. epic: it spans several subsystems and should be split. Size only breaks a
+   tie between two neighbouring ratings.
 
 Your final message must be only the assessment, starting with the "## Research" line, in this format:
 
@@ -104,9 +108,6 @@ Follow the implementation in `path/to/reference.py` (class/method name).
 <only questions the codebase cannot answer; omit this section if none>
 """
 
-# ``\r?`` because GitHub stores an issue body edited in the web UI with CRLF line endings, and ``$`` only
-# matches before ``\n``.
-_SECTION_RE = re.compile(rf"^{re.escape(RESEARCH_HEADING)}[ \t]*\r?$", re.MULTILINE)
 # The captured value keeps surrounding spaces and a CRLF ``\r``; the caller strips them, which keeps the pattern
 # linear (a lazy group between two ``[ \t]*`` runs backtracks). Accepts an indent, a list marker and the colon
 # inside or outside the bold (``- **Issue**: x``, ``**Issue:** x``), which a model adds without meaning to.
@@ -120,7 +121,7 @@ _TITLE_TOKEN_RE = re.compile(r"[^\W_]+")
 
 def has_research_section(text: str | None) -> bool:
     """True only for a real ``## Research`` heading line, not ``### Research`` or ``## Research links``."""
-    return _SECTION_RE.search(text or "") is not None
+    return RESEARCH_SECTION_RE.search(text or "") is not None
 
 
 def build_runtime_research_prompt(issue: str, title: str, body: str) -> str:
@@ -136,7 +137,7 @@ def split_research_section(text: str) -> tuple[str, str]:
     The section is ``""`` when there is no real heading. ``ResearchStep`` appends the section to the end
     of the issue body, so a caller that has to trim the body can budget the two parts separately.
     """
-    match = _SECTION_RE.search(text or "")
+    match = RESEARCH_SECTION_RE.search(text or "")
     if match is None:
         return text or "", ""
     return text[: match.start()], text[match.start() :]
@@ -144,7 +145,7 @@ def split_research_section(text: str) -> tuple[str, str]:
 
 def extract_research_section(text: str) -> str | None:
     """Return the agent's ``## Research`` section through the end of its message, or None."""
-    match = _SECTION_RE.search(text or "")
+    match = RESEARCH_SECTION_RE.search(text or "")
     if match is None:
         return None
     section = text[match.start() :].strip()
@@ -175,7 +176,7 @@ def _section_issue_title(text: str | None) -> str | None:
     line before the heading (a spec-style body) is not part of the section.
     """
     text = text or ""
-    matches = list(_SECTION_RE.finditer(text))
+    matches = list(RESEARCH_SECTION_RE.finditer(text))
     if not matches:
         return None
     line = _ISSUE_LINE_RE.search(text, matches[-1].start())
@@ -190,7 +191,7 @@ def _section_names_other_issue(text: str | None, title: str) -> bool:
 
 def _added_research_section(old: str | None, new: str | None) -> bool:
     """True when *new* has more ``## Research`` headings than *old*: a section this run appended."""
-    return len(_SECTION_RE.findall(new or "")) > len(_SECTION_RE.findall(old or ""))
+    return len(RESEARCH_SECTION_RE.findall(new or "")) > len(RESEARCH_SECTION_RE.findall(old or ""))
 
 
 class ResearchStep(BaseStep):

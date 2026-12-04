@@ -23,7 +23,7 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from sova.core.context import ADDRESS_CYCLE_KEY, ExecutionContext, TokenUsage
+from sova.core.context import ADDRESS_CYCLE_KEY, COMPLEXITY_KEY, ExecutionContext, TokenUsage
 from sova.core.output import OutputWriter
 from sova.core.state import TaskStatus
 from sova.core.steps.base import (
@@ -1130,16 +1130,27 @@ class WorkflowEngine:
                     task_run.worktree_path = str(self._ctx.worktree_dir)
                 if self._ctx.pr_number:
                     task_run.pr_number = self._ctx.pr_number
-                # Merged: the launch records its suitability check in the same column.
-                assessment = dict(task_run.assessment_json or {})
-                if self._ctx.confidence_score is not None:
-                    assessment["confidence_score"] = self._ctx.confidence_score
-                    assessment["confidence_details"] = self._ctx.confidence_details
-                address_cycle = self._ctx.address_cycle_state()
-                if address_cycle is not None:
-                    assessment[ADDRESS_CYCLE_KEY] = address_cycle
+                assessment = self._merged_assessment(task_run.assessment_json or {})
                 if assessment != (task_run.assessment_json or {}):
                     task_run.assessment_json = assessment
+
+    def _merged_assessment(self, stored: dict) -> dict:
+        """*stored* (the launch records its suitability check in the same column) with the context's own fields."""
+        assessment = dict(stored)
+        if self._ctx.confidence_score is not None:
+            assessment["confidence_score"] = self._ctx.confidence_score
+            assessment["confidence_details"] = self._ctx.confidence_details
+        # Both or neither: a tier with no source (a context restored without one) would make per-source
+        # cost comparisons lossy, so only AssessStep's complete answer is recorded.
+        if self._ctx.complexity is not None and self._ctx.complexity_source is not None:
+            assessment[COMPLEXITY_KEY] = {
+                "tier": self._ctx.complexity.value,
+                "source": self._ctx.complexity_source,
+            }
+        address_cycle = self._ctx.address_cycle_state()
+        if address_cycle is not None:
+            assessment[ADDRESS_CYCLE_KEY] = address_cycle
+        return assessment
 
     async def _finalize_task_run(self) -> None:
         """Write final state to the TaskRun after successful completion."""

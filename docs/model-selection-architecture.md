@@ -214,7 +214,7 @@ pin.
 ([assess.py:48-60](sova/core/steps/assess.py#L48-L60)), which returns the role config first,
 else the complexity route with pinning; `agent.model` is only the last-resort fallback
 (line 59). So a MODERATE issue runs on `sonnet`, a COMPLEX issue on the pinned opus, a TRIVIAL
-issue on `haiku`. Correction to the briefing and to designs 1 and 3: the backward-compat
+issue on `haiku`. The tier is `sova.core.issue_tier.resolve_issue_tier()`'s: the spec's rating, else research's, else the keyword heuristic's (docs/architecture-deep-dive.md). A `llm.routing.develop` route outranks it for the develop step, so size routing reaches develop only while that route is unset. Correction to the briefing and to designs 1 and 3: the backward-compat
 invariant is **not** "opus everywhere". Any defaults-parity test must assert the correct model
 **per complexity tier**, or it will mask a real routing regression.
 

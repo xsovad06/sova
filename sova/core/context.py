@@ -155,6 +155,9 @@ class RoutedSpend:
 
 # Key in TaskRun.assessment_json holding ExecutionContext.address_cycle_state(), so a resumed run can finish the cycle.
 ADDRESS_CYCLE_KEY = "address_cycle"
+# Key in TaskRun.assessment_json holding the run's tier and its source ({"tier": ..., "source": ...}), for analysis;
+# a resume never reads it back, because AssessStep re-runs whenever the routing state is missing.
+COMPLEXITY_KEY = "complexity"
 
 
 @dataclass
@@ -270,6 +273,9 @@ class ExecutionContext:
 
     # Complexity-based routing (set by AssessStep, used by all LLM-invoking steps)
     complexity: ComplexityTier | None = None
+    # Where AssessStep's tier came from (sova.core.issue_tier.TierSource: spec, research or heuristic), persisted
+    # with the tier so a run's cost and review rounds can be compared by the tier it was routed by.
+    complexity_source: str | None = None
     # Only WorkflowEngine._advance_fallback (llm.engine_owned_fallback=True) ever
     # writes a fallback winner back here. With the default client-owned fallback
     # loop (sova/llm/client.py:_invoke_with_fallback), a step that recovers via a

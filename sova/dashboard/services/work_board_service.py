@@ -441,11 +441,12 @@ def _fallback_entry(number: int, graph: DependencyGraph | None, stage: WorkStage
 def _spec_facts(
     number: int, task: Task | None, cfg: ProjectConfig | None, project_dir: Path, honours_model: bool
 ) -> tuple[dict, bool]:
-    """What a spec card says before Approve and start, ``{complexity, open_questions, unanswered, develop_model}``,
-    and whether every fact its source holds could be read.
+    """What a spec card says before Approve and start, ``{complexity, complexity_source, open_questions, unanswered,
+    develop_model}``, and whether every fact its source holds could be read.
 
-    ``complexity`` is the issue's size as the developer's AssessStep will read it (the same ``assess_complexity()``
-    call on the issue's title, body and labels), and ``develop_model`` the model its develop step then runs on
+    ``complexity`` is the issue's tier as the developer's AssessStep will read it (the same ``resolve_issue_tier()``
+    call: the spec's rating, else research's, else the keyword heuristic's, named by ``complexity_source``), and
+    ``develop_model`` the model its develop step then runs on
     (``develop_model_for()``: ``model``, ``runs_as``, ``source``, ``why``). ``open_questions`` counts the spec's
     Open Questions and ``unanswered`` those still without an answer (a blank one counts as none). A fact that cannot
     be read is None, never 0, and a failure leaves only its own facts None: complexity, the develop model and the
@@ -453,26 +454,20 @@ def _spec_facts(
     that is not there, not a failure. A None *cfg* (the config could not load) leaves only ``develop_model`` None
     and counts as a failure.
     """
+    from sova.core.issue_tier import resolve_issue_tier
     from sova.core.spec_utils import read_spec
     from sova.dashboard.services.model_map_service import develop_model_for
-    from sova.llm.complexity import assess_complexity
 
-    facts: dict = {"complexity": None, "open_questions": None, "unanswered": None, "develop_model": None}
+    facts: dict = {
+        "complexity": None,
+        "complexity_source": None,
+        "open_questions": None,
+        "unanswered": None,
+        "develop_model": None,
+    }
     complete = cfg is not None
-    tier = None
-    if task is not None:
-        try:
-            tier = assess_complexity(title=task.title, description=task.body, labels=task.labels)
-            facts["complexity"] = tier.value
-        except Exception:  # noqa: BLE001 (one failed fact leaves only its own key None so the card still renders)
-            log.warning("work_board.spec_complexity_failed", issue=number, exc_info=True)
-            complete = False
-    if tier is not None and cfg is not None:
-        try:
-            facts["develop_model"] = develop_model_for(cfg, tier, runtime_honours_model=honours_model)
-        except Exception:  # noqa: BLE001 (one failed fact leaves only its own key None so the card still renders)
-            log.warning("work_board.spec_develop_model_failed", issue=number, exc_info=True)
-            complete = False
+    # Read first, so the tier below derives from the same text instead of reading the file again.
+    spec = None
     try:
         spec = read_spec(str(number), project_dir)
         if spec is not None:
@@ -482,6 +477,28 @@ def _spec_facts(
     except Exception:  # noqa: BLE001 (one failed fact leaves only its own keys None so the card still renders)
         log.warning("work_board.spec_questions_failed", issue=number, exc_info=True)
         complete = False
+    tier = None
+    if task is not None:
+        try:
+            resolved = resolve_issue_tier(
+                str(number),
+                title=task.title,
+                body=task.body,
+                labels=task.labels,
+                project_dir=project_dir,
+                spec_text=spec.get("raw_content") if spec is not None else None,
+            )
+            tier = resolved.tier
+            facts["complexity"], facts["complexity_source"] = tier.value, resolved.source.value
+        except Exception:  # noqa: BLE001 (one failed fact leaves only its own key None so the card still renders)
+            log.warning("work_board.spec_complexity_failed", issue=number, exc_info=True)
+            complete = False
+    if tier is not None and cfg is not None:
+        try:
+            facts["develop_model"] = develop_model_for(cfg, tier, runtime_honours_model=honours_model)
+        except Exception:  # noqa: BLE001 (one failed fact leaves only its own key None so the card still renders)
+            log.warning("work_board.spec_develop_model_failed", issue=number, exc_info=True)
+            complete = False
     return facts, complete
 
 

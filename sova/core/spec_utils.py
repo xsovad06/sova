@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sova.config.context import get_project_dir
+from sova.llm.complexity import ComplexityTier, rated_complexity
 from sova.utils.logging import get_logger
 from sova.utils.markdown import _strip_fenced_blocks, fenced_line_flags
 from sova.utils.markdown import extract_section as _extract_section
@@ -432,6 +433,18 @@ def spec_drift_caveat(result: SpecDriftResult) -> str:
     )
 
 
+def spec_complexity(text: str) -> ComplexityTier | None:
+    """The tier on a spec's ``**Complexity**:`` line, or None when it has none or an unfilled placeholder.
+
+    Only the frontmatter (before the first ``## `` heading, fenced blocks masked) counts, so a line quoted in the
+    spec's body is never read as its rating. The tolerant ``rated_complexity()`` parse (the one research's rating
+    uses) accepts a list marker, the colon inside the bold and a reason after the tier, and rejects the
+    template's ``simple | moderate | complex`` placeholder. The spec page and ``sova.core.issue_tier`` both read it
+    here, so the page shows the tier a run routes by.
+    """
+    return rated_complexity(_frontmatter_span(text))[0]
+
+
 def read_spec(issue_number: str, project_dir: Path | None = None) -> dict | None:
     """Read and parse a spec file into a structured dict.
 
@@ -462,8 +475,8 @@ def parse_spec(text: str, path: Path, issue_number: str) -> dict:
     status_match = re.search(r"\*\*Status\*\*:\s*(\w+)", text, re.IGNORECASE)
     result["status"] = status_match.group(1).lower() if status_match else "draft"
 
-    complexity_match = re.search(r"\*\*Complexity\*\*:\s*(\w+)", text, re.IGNORECASE)
-    result["complexity"] = complexity_match.group(1).lower() if complexity_match else "unknown"
+    tier = spec_complexity(text)
+    result["complexity"] = tier.value if tier is not None else "unknown"
 
     created_match = re.search(r"\*\*Created\*\*:\s*([\d-]+)", text)
     result["created"] = created_match.group(1) if created_match else ""

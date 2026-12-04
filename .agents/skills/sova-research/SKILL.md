@@ -57,12 +57,14 @@ Be thorough and concrete. Reference actual file paths, function names, and line 
 
 ### Step 4: Estimate Complexity
 
-Based on your findings, rate complexity:
-- **trivial**: single file, <20 lines
-- **simple**: 1-2 files, <50 lines
-- **moderate**: 3-6 files, 50-200 lines
-- **complex**: 7+ files or >200 lines
-- **epic**: cross-cutting, multiple subsystems
+Rate complexity by how hard the change is to get right, not by its size. The rating picks the model that develops the issue, so a large mechanical change can be simple and a small change to signal handling can be complex:
+- **trivial**: a mechanical edit in one place (a typo, a constant, a docs line)
+- **simple**: one area, closely following an existing pattern
+- **moderate**: a few modules or a new behavior, with a pattern to follow and effects that stay local
+- **complex**: changes a contract other code relies on (an ABC, API, schema or state machine), process lifecycle, signals, concurrency, persistence or security; or several parts must change together; or no existing pattern fits
+- **epic**: spans several subsystems and should be split
+
+Size only breaks a tie between two neighbouring ratings.
 
 ### Step 5: Write Research Back to Tracker
 
