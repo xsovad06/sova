@@ -55,7 +55,7 @@ _TOJSON_LAST = re.compile(r"\|\s*tojson\s*(?:\(.*\))?\s*$", re.DOTALL)
 # last operand is serialized. Such an expression must be parenthesized before the filter: `(a if c else b)|tojson`.
 _LOOSE_OPERATOR = re.compile(r"\b(?:if|else|and|or|not)\b|[~+]")
 # The base.html globals Jinja may write without |tojson: app.py's helpers that return json.dumps() output.
-_JSON_GLOBALS = frozenset({"priorities_json()", "run_actions_json()"})
+_JSON_GLOBALS = frozenset({"display_json()"})
 
 
 def _top_level(expr: str) -> str:

@@ -73,16 +73,17 @@ export function showDrawer(node) {
   if (node.spec_meta) {
     specInfo.classList.remove('hidden');
     const sm = node.spec_meta;
-    const statusColor = sm.status === 'approved' ? 'text-accent-green' :
-                        sm.status === 'rejected'  ? 'text-accent-red'   : 'text-accent-yellow';
+    // The spec's status and size in the registry's labels and colours, as the Specs page shows them.
+    const status = displayEntry('spec_statuses', sm.status || 'draft');
+    const size = displayEntry('complexities', sm.complexity || 'unknown');
     const qBadge = sm.open_questions > 0
       ? `<span class="text-gray-600">&middot;</span><span class="text-accent-yellow">${sm.open_questions} open Q${sm.open_questions !== 1 ? 's' : ''}</span>`
       : '';
     specInfo.innerHTML =
       `<span class="text-gray-500">Spec:</span>` +
-      `<span class="${statusColor}">${esc(sm.status)}</span>` +
+      `<span class="${tokenClasses(status.color).text}">${esc(status.label)}</span>` +
       `<span class="text-gray-600">&middot;</span>` +
-      `<span class="text-gray-400">${esc(sm.complexity)}</span>` +
+      `<span class="${tokenClasses(size.color).text}">${esc(size.label)}</span>` +
       qBadge;
   } else {
     specInfo.classList.add('hidden');

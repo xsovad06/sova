@@ -3,7 +3,8 @@
 
 import { actionAttrs, registerActions } from '../../components/actions.js';
 import {
-  PHASES, PHASE_LABELS, getPhaseRecord, getPhaseStatus, renderPhaseHistory, renderPhaseRail, renderSummary,
+  PHASES, getPhaseRecord, getPhaseStatus, phaseLabel, phaseStatusLabel, phaseStatusStyle, renderPhaseHistory,
+  renderPhaseRail, renderSummary,
 } from './phases.js';
 
 var _lifecycleData = null;
@@ -39,9 +40,10 @@ function renderPhaseDetail(data, phase) {
   var record = getPhaseRecord(data, phase);
   var status = getPhaseStatus(data, phase);
   var isCurrent = data.current_phase === phase;
-  var style = phaseStatusColors(status);
+  var style = phaseStatusStyle(status);
 
-  titleEl.innerHTML = PHASE_LABELS[phase] + ' <span class="text-sm font-normal ml-2 ' + style.text + '">(' + status + ')</span>';
+  titleEl.innerHTML = escapeHtml(phaseLabel(phase)) + ' <span class="text-sm font-normal ml-2 ' + style.text + '">(' +
+    escapeHtml(phaseStatusLabel(status)) + ')</span>';
 
   var html = '';
   if (record) {
@@ -89,9 +91,9 @@ function renderPhaseDetail(data, phase) {
       actions += '<select data-force-advance class="px-3 py-1.5 text-xs bg-gray-700 text-gray-300 border border-gray-600 rounded hover:bg-gray-600">';
       actions += '<option value="">Force advance to...</option>';
       for (var j = 0; j < nextPhases.length; j++) {
-        actions += '<option value="' + nextPhases[j] + '">' + PHASE_LABELS[nextPhases[j]] + '</option>';
+        actions += '<option value="' + escapeHtml(nextPhases[j]) + '">' + escapeHtml(phaseLabel(nextPhases[j])) + '</option>';
       }
-      actions += '<option value="done">Done</option>';
+      actions += '<option value="done">' + escapeHtml(phaseLabel('done')) + '</option>';
       actions += '</select>';
     }
 
@@ -141,7 +143,7 @@ async function restartPhase(phase) {
     await fetch(apiUrl('/lifecycle/' + _lifecycleData.id + '/phase/' + phase + '/restart'), { method: 'POST' });
     _lastUpdated = null;
     loadLifecycle();
-    showToast('Phase restart ready: ' + PHASE_LABELS[phase], 'info');
+    showToast('Phase restart ready: ' + phaseLabel(phase), 'info');
   } catch (e) {
     showToast('Failed to restart phase: ' + e.message, 'error');
   }
@@ -149,13 +151,13 @@ async function restartPhase(phase) {
 
 async function skipPhase(phase) {
   if (!_lifecycleData || !_lifecycleData.id) return;
-  var ok = await sovaConfirm('Skip ' + PHASE_LABELS[phase] + '?', { confirmText: 'Skip' });
+  var ok = await sovaConfirm('Skip ' + phaseLabel(phase) + '?', { confirmText: 'Skip' });
   if (!ok) return;
   try {
     await fetch(apiUrl('/lifecycle/' + _lifecycleData.id + '/phase/' + phase + '/skip'), { method: 'POST' });
     _lastUpdated = null;
     loadLifecycle();
-    showToast('Phase skipped: ' + PHASE_LABELS[phase], 'info');
+    showToast('Phase skipped: ' + phaseLabel(phase), 'info');
   } catch (e) {
     showToast('Failed to skip phase: ' + e.message, 'error');
   }
@@ -163,7 +165,7 @@ async function skipPhase(phase) {
 
 async function forceAdvance(toPhase) {
   if (!_lifecycleData || !_lifecycleData.id || !toPhase) return;
-  var ok = await sovaConfirm('Force advance to ' + PHASE_LABELS[toPhase] + '?', { confirmText: 'Advance' });
+  var ok = await sovaConfirm('Force advance to ' + phaseLabel(toPhase) + '?', { confirmText: 'Advance' });
   if (!ok) return;
   try {
     await fetch(apiUrl('/lifecycle/' + _lifecycleData.id + '/advance'), {
@@ -173,7 +175,7 @@ async function forceAdvance(toPhase) {
     });
     _lastUpdated = null;
     loadLifecycle();
-    showToast('Advanced to ' + PHASE_LABELS[toPhase], 'info');
+    showToast('Advanced to ' + phaseLabel(toPhase), 'info');
   } catch (e) {
     showToast('Failed to advance: ' + e.message, 'error');
   }

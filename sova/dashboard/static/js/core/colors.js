@@ -1,8 +1,10 @@
-/* Catppuccin colour tokens (SOVA_COLORS, read from style.css) and the state colour tables.
+/* Colours and the display registry reader, in three parts: the Catppuccin colours (SOVA_COLORS, read from style.css);
+   the token lookups that turn a display registry colour token into badge classes, its other class forms or a hex
+   (STATE_BADGE_CLASSES, TOKEN_CLASSES, stateHex); and the readers of the registry itself (window.SOVA_DISPLAY), which
+   every registry table goes through, not only the states (displayRow, displayEntry).
 
    Exports: getCSSVar, initColors, sovaColor, window.SOVA_COLORS, STATE_BADGE_CLASSES, stateBadgeClasses, stateHex,
-   PHASE_STATUS_COLORS, phaseStatusColors, SPEC_STATUS_CONFIG, specStatusConfig, SPEC_COMPLEXITY_COLORS,
-   specComplexityColor */
+   TOKEN_CLASSES, tokenClasses, displayRow, displayEntry */
 
 function getCSSVar(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -58,9 +60,10 @@ function sovaColor(key) {
   return (window.SOVA_COLORS && window.SOVA_COLORS[key]) || _SOVA_COLOR_FALLBACK[key] || _SOVA_COLOR_FALLBACK.gray;
 }
 
-/* State colors. The API decides which token a state gets (state_color, from
-   sova/work/state.py); these two lookups only turn a token into
-   badge classes or a hex, so no page keeps its own state-to-color table. */
+/* Colour tokens. The display registry (sova/work/display.py) decides which token a value gets: per API row
+   (state_color) or in window.SOVA_DISPLAY. These lookups only turn a token into badge classes, the other class
+   forms or a hex, so no page keeps its own value-to-colour table. The four tables cover exactly
+   sova.work.display.COLOR_TOKENS (tests/test_display_registry.py). */
 var STATE_BADGE_CLASSES = {
   'gray':         'bg-gray-600/30 text-gray-400',
   'gray-dim':     'bg-gray-600/30 text-gray-500',
@@ -72,6 +75,7 @@ var STATE_BADGE_CLASSES = {
   'blue':         'bg-accent/20 text-accent',
   'red':          'bg-accent-red/20 text-accent-red',
   'lavender':     'bg-accent-lavender/20 text-accent-lavender',
+  'teal':         'bg-accent-teal/20 text-accent-teal',
 };
 
 function stateBadgeClasses(token) {
@@ -81,6 +85,7 @@ function stateBadgeClasses(token) {
 var _STATE_HEX_KEYS = {
   'gray': 'gray', 'gray-dim': 'grayDim', 'yellow': 'yellow', 'peach': 'peach', 'green': 'green',
   'green-strong': 'greenStrong', 'purple': 'purple', 'blue': 'accent', 'red': 'red', 'lavender': 'lavender',
+  'teal': 'teal',
 };
 
 function stateHex(token) {
@@ -88,37 +93,44 @@ function stateHex(token) {
   return sovaColor(key);
 }
 
-var PHASE_STATUS_COLORS = {
-  completed: { bg: 'bg-accent-green',  text: 'text-accent-green',  ring: 'ring-accent-green/30' },
-  active:    { bg: 'bg-accent',        text: 'text-accent',        ring: 'ring-accent/30' },
-  failed:    { bg: 'bg-accent-red',    text: 'text-accent-red',    ring: 'ring-accent-red/30' },
-  stopped:   { bg: 'bg-accent-purple', text: 'text-accent-purple', ring: 'ring-accent-purple/30' },
-  skipped:   { bg: 'bg-gray-600',      text: 'text-gray-500',      ring: 'ring-gray-600/30' },
-  'default': { bg: 'bg-gray-700',      text: 'text-gray-500',      ring: 'ring-gray-700/30' },
+// A token's other class forms: a soft fill (bg), its text colour, a solid dot, a border and a focus ring. bg and text
+// are the token's badge pair (STATE_BADGE_CLASSES), so a token draws one fill and one text colour on every page,
+// whichever helper draws it (tests/test_display_registry.py).
+var TOKEN_CLASSES = {
+  'gray':         { bg: 'bg-gray-600/30',          text: 'text-gray-400',          dot: 'bg-gray-500',          border: 'border-gray-600',            ring: 'ring-gray-500/30' },
+  'gray-dim':     { bg: 'bg-gray-600/30',          text: 'text-gray-500',          dot: 'bg-gray-600',          border: 'border-gray-700',            ring: 'ring-gray-600/30' },
+  'yellow':       { bg: 'bg-accent-yellow/20',     text: 'text-accent-yellow',     dot: 'bg-accent-yellow',     border: 'border-accent-yellow/40',    ring: 'ring-accent-yellow/30' },
+  'peach':        { bg: 'bg-accent-peach/20',      text: 'text-accent-peach',      dot: 'bg-accent-peach',      border: 'border-accent-peach/40',     ring: 'ring-accent-peach/30' },
+  'green':        { bg: 'bg-accent-green/20',      text: 'text-accent-green',      dot: 'bg-accent-green',      border: 'border-accent-green/40',     ring: 'ring-accent-green/30' },
+  'green-strong': { bg: 'bg-accent-green/30',      text: 'text-accent-green',      dot: 'bg-accent-green',      border: 'border-accent-green/40',     ring: 'ring-accent-green/30' },
+  'purple':       { bg: 'bg-accent-purple/20',     text: 'text-accent-purple',     dot: 'bg-accent-purple',     border: 'border-accent-purple/40',    ring: 'ring-accent-purple/30' },
+  'blue':         { bg: 'bg-accent/20',            text: 'text-accent',            dot: 'bg-accent',            border: 'border-accent/40',           ring: 'ring-accent/30' },
+  'red':          { bg: 'bg-accent-red/20',        text: 'text-accent-red',        dot: 'bg-accent-red',        border: 'border-accent-red/40',       ring: 'ring-accent-red/30' },
+  'lavender':     { bg: 'bg-accent-lavender/20',   text: 'text-accent-lavender',   dot: 'bg-accent-lavender',   border: 'border-accent-lavender/40',  ring: 'ring-accent-lavender/30' },
+  'teal':         { bg: 'bg-accent-teal/20',       text: 'text-accent-teal',       dot: 'bg-accent-teal',       border: 'border-accent-teal/40',      ring: 'ring-accent-teal/30' },
 };
 
-function phaseStatusColors(status) {
-  return Object.prototype.hasOwnProperty.call(PHASE_STATUS_COLORS, status) ? PHASE_STATUS_COLORS[status] : PHASE_STATUS_COLORS['default'];
+// Every form of a token at once: {bg, text, dot, border, ring, badge, hex}; an unknown token is gray. hex is a
+// getter, read when drawn, since SOVA_COLORS is filled by initColors() after this script loads.
+function tokenClasses(token) {
+  var key = Object.prototype.hasOwnProperty.call(TOKEN_CLASSES, token) ? token : 'gray';
+  var c = TOKEN_CLASSES[key];
+  return {
+    bg: c.bg, text: c.text, dot: c.dot, border: c.border, ring: c.ring, badge: STATE_BADGE_CLASSES[key],
+    get hex() { return stateHex(key); },
+  };
 }
 
-var SPEC_STATUS_CONFIG = {
-  draft:    { label: 'Draft',    badge: 'bg-accent-yellow/20 text-accent-yellow', border: 'border-accent-yellow/30' },
-  approved: { label: 'Approved', badge: 'bg-accent-green/20 text-accent-green',   border: 'border-accent-green/30' },
-  rejected: { label: 'Rejected', badge: 'bg-accent-red/20 text-accent-red',       border: 'border-accent-red/30' },
-};
-
-function specStatusConfig(status) {
-  return Object.prototype.hasOwnProperty.call(SPEC_STATUS_CONFIG, status) ? SPEC_STATUS_CONFIG[status] : SPEC_STATUS_CONFIG.draft;
+// One value's entry in a table of the display registry (window.SOVA_DISPLAY, emitted by base.html): {label, color,
+// ...}, or null when the table lacks the value or the page has no registry (home.html and setup.html do not extend
+// base.html).
+function displayRow(table, value) {
+  var tables = window.SOVA_DISPLAY;
+  var rows = tables && Object.prototype.hasOwnProperty.call(tables, table) ? tables[table] : null;
+  return rows && value != null && Object.prototype.hasOwnProperty.call(rows, value) ? rows[value] : null;
 }
 
-var SPEC_COMPLEXITY_COLORS = {
-  trivial:  'bg-gray-600/30 text-gray-400',
-  simple:   'bg-accent-green/20 text-accent-green',
-  moderate: 'bg-accent-yellow/20 text-accent-yellow',
-  complex:  'bg-accent-red/20 text-accent-red',
-  unknown:  'bg-gray-600/30 text-gray-500',
-};
-
-function specComplexityColor(complexity) {
-  return Object.prototype.hasOwnProperty.call(SPEC_COMPLEXITY_COLORS, complexity) ? SPEC_COMPLEXITY_COLORS[complexity] : SPEC_COMPLEXITY_COLORS.unknown;
+// displayRow(), except that a value without an entry shows itself in gray, so nothing renders blank.
+function displayEntry(table, value) {
+  return displayRow(table, value) || { label: value == null ? '' : String(value), color: 'gray' };
 }

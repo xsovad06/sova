@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from sova.work import state as work_state
+from sova.work.display import COLOR_TOKENS
 from tests.conftest import DASHBOARD_DIR
 from tests.core_js import core_js_source, require_node
 
@@ -66,12 +66,20 @@ _PRELUDE_FUNCTIONS = (
     "owlAvatarHtml",
     "statCardHtml",
     "statusBadge",
+    "runStatusColors",
+    "runStatusLabel",
+    "_humanizeName",
+    "stateHex",
+    "tokenClasses",
+    "displayRow",
+    "displayEntry",
     "setColorClasses",
 )
 _PRELUDE_VARIABLES = (
     "_SOVA_COLOR_FALLBACK",
     "STATE_BADGE_CLASSES",
-    "STATUS_BADGE_CLASSES",
+    "TOKEN_CLASSES",
+    "_STATE_HEX_KEYS",
     "SOVA_BTN_VARIANTS",
     "SOVA_BTN_SIZES",
     "SOVA_STAT_SIZES",
@@ -230,23 +238,18 @@ class TestBadgeVocabulary:
         assert "font-size: 0.75rem;" in body  # text-xs
         assert "padding: 0.125rem 0.5rem;" in body  # py-0.5 px-2
         assert "border-radius: 0.25rem;" in body  # rounded
-        status = _node("statusBadge('x', {})")
+        status = _node("statusBadge('x')")
         assert 'class="text-xs px-2 py-0.5 rounded ' in status
         assert "rounded-full" not in status
 
-    def test_the_token_set_is_the_one_work_state_emits(self) -> None:
-        """sova/work/state.py decides the state-to-color token; the macro table, STATE_BADGE_CLASSES and the hex lookup
-        must cover exactly those tokens, so a token added in Python cannot render as gray on one side only."""
-        emitted = (
-            set(work_state._STATE_COLORS.values())
-            | {color for _, color in work_state._PR_STATE_META.values()}
-            | {color for _, color in work_state._TASK_STATE_META.values()}
-            | {work_state._FALLBACK_COLOR}
-        )
-        assert set(_node("Object.keys(STATE_BADGE_CLASSES)")) == emitted
-        assert set(re.findall(r"'([\w-]+)':\s*'\w+'", _slice("var _STATE_HEX_KEYS", "};"))) == emitted
+    def test_the_token_set_is_the_registry_s(self) -> None:
+        """sova/work/display.py decides every value-to-token choice; the macro table, STATE_BADGE_CLASSES and the hex
+        lookup cover exactly its COLOR_TOKENS, so a token added in Python cannot render as gray on one side only."""
+        tokens = set(COLOR_TOKENS)
+        assert set(_node("Object.keys(STATE_BADGE_CLASSES)")) == tokens
+        assert set(re.findall(r"'([\w-]+)':\s*'\w+'", _slice("var _STATE_HEX_KEYS", "};"))) == tokens
         gray = _classes(_macro("badge", "x", color="nonsense"), "span")
-        for token in sorted(emitted - {"gray"}):
+        for token in sorted(tokens - {"gray"}):
             assert _classes(_macro("badge", "x", color=token), "span") != gray, token
 
     def test_badge_text_is_12px(self) -> None:
@@ -576,6 +579,10 @@ class TestStylesheetCoverage:
             tokens.update(self._tokens(_node(f"badgeHtml('x', {{color: {json.dumps(color)}}})"), "span"))
         for value in _node("Object.values(STATE_BADGE_CLASSES)"):
             tokens.update(value.split())
+        # Every other class form of a token (soft fill, text, dot, border, ring) that tokenClasses() hands a page.
+        for forms in _node("Object.values(TOKEN_CLASSES)"):
+            for value in forms.values():
+                tokens.update(value.split())
         for size in ("md", "sm"):
             tokens.update(_value_classes(_macro("stat_card", "x", "x-id", size=size)))
         return tokens

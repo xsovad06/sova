@@ -55,6 +55,7 @@ globalThis.prLink = () => '';
 globalThis.escapeHtml = (s) => String(s);
 globalThis.formatRole = (r) => r;
 globalThis.renderStatusBadge = () => '';
+globalThis.runStatusColors = () => ({ bg: '', text: '', dot: '', border: '', ring: '', badge: '', hex: '' });
 globalThis.priorityIconUrl = () => '';
 globalThis.dismissHandoff = () => {};
 globalThis.getErrorDetail = async () => 'error';

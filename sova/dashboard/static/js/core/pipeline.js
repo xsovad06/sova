@@ -1,6 +1,6 @@
 /* The step pipeline bar.
 
-   Exports: renderStepPipeline, initInteractivePipeline, PIPELINE_STEPS, STEP_STATUS_COLORS */
+   Exports: renderStepPipeline, initInteractivePipeline, PIPELINE_STEPS */
 
 var PIPELINE_STEPS = [
   'sync', 'assess', 'create_worktree', 'capture_baseline', 'develop', 'simplify',
@@ -9,16 +9,12 @@ var PIPELINE_STEPS = [
   'monitor_ci', 'address_sonarcloud_findings', 'confidence_score', 'extract_memory', 'handoff_to_reviewer'
 ];
 
-var STEP_STATUS_COLORS = {
-  done:        { bg: 'var(--ctp-green)',    text: 'text-accent-green' },
-  passed:      { bg: 'var(--ctp-green)',    text: 'text-accent-green' },
-  failed:      { bg: 'var(--ctp-red)',      text: 'text-accent-red' },
-  error:       { bg: 'var(--ctp-red)',      text: 'text-accent-red' },
-  gate_failed: { bg: 'var(--ctp-yellow)',   text: 'text-accent-yellow' },
-  running:     { bg: 'var(--ctp-blue)',     text: 'text-accent' },
-  in_progress: { bg: 'var(--ctp-blue)',     text: 'text-accent' },
-  skipped:     { bg: 'var(--ctp-surface1)', text: 'text-gray-500' }
-};
+// A step execution's colour on the bar, from the display registry (SOVA_DISPLAY.step_statuses). A status it has no
+// entry for (pending, awaiting_action, runaway) leaves the segment empty.
+function _stepStatusFill(status) {
+  var row = displayRow('step_statuses', status);
+  return row ? tokenClasses(row.color).hex : 'var(--ctp-surface1)';
+}
 
 function renderStepPipeline(currentStep, role, compact, pipelineVariant, opts) {
   var colors = roleColor(role);
@@ -70,8 +66,7 @@ function renderStepPipeline(currentStep, role, compact, pipelineVariant, opts) {
     var bg, cls = '', tooltip = stepLabel;
 
     if (interactive && exec) {
-      var sc = STEP_STATUS_COLORS[exec.status];
-      bg = sc ? sc.bg : 'var(--ctp-surface1)';
+      bg = _stepStatusFill(exec.status);
       if (exec.status === 'running' || exec.status === 'in_progress') {
         cls = ' sova-step-pulse';
       }

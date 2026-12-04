@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from sova.adapters.priority import Priority
-from sova.dashboard.app import priorities_json, priority_icon
+from sova.dashboard.app import priority_icon
+from sova.work.display import display_payload, priorities_payload
 from tests.conftest import DASHBOARD_DIR, agents_page_source, page_source
 from tests.core_js import core_js
 
@@ -143,45 +145,47 @@ class TestPriorityIconGlobal:
         assert "function priorityIconUrl" not in content
 
     def test_shared_helper_in_the_core(self) -> None:
-        """priorityIconUrl is defined in core/priority.js and sourced from window.SOVA_PRIORITIES."""
+        """priorityIconUrl is defined in core/priority.js and sourced from window.SOVA_DISPLAY.priorities."""
         content = core_js("priority.js")
         assert "function priorityIconUrl(" in content
-        assert "SOVA_PRIORITIES" in content
+        assert "priorities" in content
+        assert "window.SOVA_DISPLAY" in content or "displayRow(" in content
 
 
-class TestPrioritiesJson:
-    """Test the priorities_json Jinja global that feeds window.SOVA_PRIORITIES."""
+class TestPrioritiesPayload:
+    """The display registry's priority levels, emitted as window.SOVA_DISPLAY.priorities."""
 
     def test_includes_all_six_levels(self) -> None:
-        payload = json.loads(priorities_json())
-        values = {entry["value"] for entry in payload}
-        assert values == {p.value for p in Priority}
+        assert set(priorities_payload()) == {p.value for p in Priority}
 
-    def test_entries_have_expected_shape(self) -> None:
-        payload = json.loads(priorities_json())
-        for entry in payload:
-            assert set(entry) == {"value", "rank", "display_name", "icon"}
+    def test_entries_have_the_shape_every_registry_table_has_plus_rank_and_icon(self) -> None:
+        """A priority is read through displayRow() like every other value: {label, color}, plus its rank and icon."""
+        for value, entry in priorities_payload().items():
+            assert set(entry) == {"label", "color", "rank", "icon"}
+            assert entry["label"] == Priority(value).display_name
 
     def test_declaration_order_is_rank_order(self) -> None:
-        payload = json.loads(priorities_json())
-        ranks = [entry["rank"] for entry in payload]
+        ranks = [entry["rank"] for entry in priorities_payload().values()]
         assert ranks == sorted(ranks)
 
-    def test_base_html_renders_window_sova_priorities(self) -> None:
+    def test_base_html_renders_window_sova_display(self) -> None:
         base_path = Path(__file__).parent.parent / "sova" / "dashboard" / "templates" / "base.html"
         content = base_path.read_text()
-        assert "window.SOVA_PRIORITIES = " in content
+        assert "window.SOVA_DISPLAY = " in content
 
     @pytest.mark.asyncio
     async def test_rendered_page_emits_unescaped_json(self, client: AsyncClient) -> None:
-        """Jinja autoescape is on for HTML: if priorities_json() ever returned a
+        """Jinja autoescape is on for HTML: if display_json() ever returned a
         plain str instead of Markup, the page would emit HTML-escaped JSON
-        (&#34; instead of ") and silently break window.SOVA_PRIORITIES for every
+        (&#34; instead of ") and silently break window.SOVA_DISPLAY for every
         page. Render a real page and check the raw response body.
         """
         resp = await client.get("/work")
         assert resp.status_code == 200
-        assert 'window.SOVA_PRIORITIES = [{"value"' in resp.text
+        match = re.search(r"window\.SOVA_DISPLAY = (\{.*?\});\n", resp.text, re.DOTALL)
+        assert match is not None, "the page does not assign window.SOVA_DISPLAY"
+        assert "&#34;" not in match.group(1)
+        assert json.loads(match.group(1)) == display_payload()
 
 
 class TestUndefinedPriorityRendering:

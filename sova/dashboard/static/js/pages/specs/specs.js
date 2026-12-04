@@ -8,8 +8,9 @@ var specsData = [];
 var statusGroupOrder = ['draft', 'approved', 'rejected'];
 
 function renderSpecCard(spec) {
-  var cfg = specStatusConfig(spec.status);
-  var cplx = specComplexityColor(spec.complexity);
+  var shown = displayEntry('spec_statuses', spec.status);
+  var colors = tokenClasses(shown.color);
+  var cplx = displayEntry('complexities', spec.complexity || 'unknown');
 
   var questionsHtml = '';
   if (spec.has_open_questions && spec.open_questions && spec.open_questions.length > 0) {
@@ -18,14 +19,15 @@ function renderSpecCard(spec) {
   }
 
   return '<a href="' + escapeHtml(pageUrl('/spec/' + encodeURIComponent(spec.issue_number))) + '" ' +
-    'class="block bg-surface-card rounded-lg border ' + cfg.border + ' p-4 hover:bg-surface-card/80 transition-colors cursor-pointer">' +
+    'class="block bg-surface-card rounded-lg border ' + colors.border + ' p-4 hover:bg-surface-card/80 transition-colors cursor-pointer">' +
     '<div class="flex items-center gap-3">' +
       '<span class="text-sm font-medium text-accent whitespace-nowrap">#' + escapeHtml(spec.issue_number) + '</span>' +
       '<span class="text-sm text-gray-300 truncate flex-1">' + escapeHtml(spec.title) + '</span>' +
       '<div class="flex items-center gap-2 shrink-0">' +
         questionsHtml +
-        '<span class="px-1.5 py-0.5 rounded text-xs font-medium ' + cplx + '">' + escapeHtml(spec.complexity) + '</span>' +
-        '<span class="px-1.5 py-0.5 rounded text-xs ' + cfg.badge + '">' + cfg.label + '</span>' +
+        '<span class="px-1.5 py-0.5 rounded text-xs font-medium ' + tokenClasses(cplx.color).badge + '">' +
+          escapeHtml(cplx.label) + '</span>' +
+        '<span class="px-1.5 py-0.5 rounded text-xs ' + colors.badge + '">' + escapeHtml(shown.label) + '</span>' +
       '</div>' +
     '</div>' +
     (spec.created ? '<div class="mt-1.5 text-xs text-gray-600">Created ' + escapeHtml(spec.created) + '</div>' : '') +
@@ -52,14 +54,14 @@ function renderSpecs(specs) {
     var items = groups[status];
     if (!items || items.length === 0) return;
 
-    var cfg = specStatusConfig(status);
+    var groupLabel = displayEntry('spec_statuses', status).label;
     var isCollapsed = status !== 'draft';
     var collapseId = 'group-' + status;
 
     html += '<div class="mt-6 first:mt-0">' +
       '<button type="button"' + actionAttrs('specs-toggle-group', [collapseId]) + ' class="flex items-center gap-3 mb-3 w-full text-left group">' +
         '<span id="' + collapseId + '-arrow" class="text-xs text-gray-600 transition-transform' + (isCollapsed ? '' : ' rotate-90') + '">&#9654;</span>' +
-        '<h3 class="text-sm font-medium text-gray-400 whitespace-nowrap">' + cfg.label + '</h3>' +
+        '<h3 class="text-sm font-medium text-gray-400 whitespace-nowrap">' + escapeHtml(groupLabel) + '</h3>' +
         '<span class="text-xs text-gray-600">(' + items.length + ')</span>' +
         '<div class="flex-1 border-t border-gray-700/30"></div>' +
       '</button>' +

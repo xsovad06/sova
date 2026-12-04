@@ -24,6 +24,7 @@ from sova.adapters.base import Task, TaskState
 from sova.supervisor.dependency_graph import DependencyGraph
 from sova.work import pr_state
 from sova.work import state as work_state
+from sova.work.display import COLOR_TOKENS, TASK_ONLY_STATES, WORK_ITEM_STATES, display_payload
 from sova.work.state import WorkItemState, state_color, state_label
 from tests.conftest import AGENTS_PAGE_JS_DIR, DASHBOARD_DIR, WORK_PAGE_JS_DIR, page_source
 from tests.core_js import (
@@ -2431,8 +2432,8 @@ class TestPollingUsesVisibilityAwarePoll:
 class TestStateDisplayHasOneSource:
     def test_work_item_states_all_have_a_label_and_a_token(self) -> None:
         for state in WorkItemState:
-            assert state_label(state) == work_state._STATE_LABELS[state]
-            assert state_color(state) == work_state._STATE_COLORS[state]
+            assert state_label(state) == WORK_ITEM_STATES[state].label
+            assert state_color(state) == WORK_ITEM_STATES[state].color
 
     def test_pr_and_tracker_states_resolve(self) -> None:
         assert state_label("approved_ci_green") == "Ready to Merge"
@@ -2486,14 +2487,8 @@ class TestStateDisplayHasOneSource:
         assert first[0] != first[1], "a node still in review must not look finished"
         assert second[0] != second[1], "an approved PR must not look mergeable"
 
-    def test_every_color_token_work_state_emits_has_its_own_canvas_hex(self) -> None:
-        tokens = sorted(
-            {
-                *work_state._STATE_COLORS.values(),
-                *(color for _, color in work_state._PR_STATE_META.values()),
-                *(color for _, color in work_state._TASK_STATE_META.values()),
-            }
-        )
+    def test_every_color_token_has_its_own_canvas_hex(self) -> None:
+        tokens = sorted(COLOR_TOKENS)
         hexes = self._canvas_hex(tokens)
         assert all(re.fullmatch(r"#[0-9a-fA-F]{6}", h) for h in hexes), dict(zip(tokens, hexes))
         assert len(set(hexes)) == len(tokens), dict(zip(tokens, hexes))
@@ -2504,7 +2499,7 @@ class TestStateDisplayHasOneSource:
     def test_no_label_is_drawn_in_two_colors(self) -> None:
         """ "In Review" is the tracker state and "Review Addressed" the PR state: one label, one color."""
         by_label: dict[str, set[str]] = {}
-        for state in (*WorkItemState, *work_state._PR_STATE_META, *work_state._TASK_STATE_META):
+        for state in (*WorkItemState, *work_state._PR_STATE_DISPLAY, *TASK_ONLY_STATES):
             value = state.value if isinstance(state, WorkItemState) else state
             by_label.setdefault(state_label(value), set()).add(state_color(value))
         assert {label: colors for label, colors in by_label.items() if len(colors) > 1} == {}
@@ -2536,7 +2531,7 @@ class TestStateDisplayHasOneSource:
 
     def test_every_computed_pr_state_is_registered(self) -> None:
         for member in pr_state.ComputedPRState:
-            assert member.value in work_state._PR_STATE_META, member
+            assert member.value in work_state._PR_STATE_DISPLAY, member
 
     def test_every_tracker_state_is_registered(self) -> None:
         for member in TaskState:
@@ -2545,7 +2540,7 @@ class TestStateDisplayHasOneSource:
     def test_tracker_table_holds_exactly_the_states_work_item_state_lacks(self) -> None:
         """A tracker-only entry for a state the adapters never emit would read as if it flowed through the API."""
         lacking = {member.value for member in TaskState} - {member.value for member in WorkItemState}
-        assert set(work_state._TASK_STATE_META) == lacking
+        assert set(TASK_ONLY_STATES) == lacking
 
     def test_unknown_state_is_visible_not_blank(self) -> None:
         assert state_label("dependency_graph_pseudo_state") == "Dependency Graph Pseudo State"
@@ -2571,16 +2566,6 @@ class TestStateDisplayHasOneSource:
             state_label("")
             state_color("")
         assert not [entry for entry in logs if entry["event"] == "work_state.unregistered_state"]
-
-    def test_every_emitted_token_is_a_client_badge_class(self) -> None:
-        match = re.search(r"var STATE_BADGE_CLASSES = \{(.*?)\n\};", _CORE_JS, re.DOTALL)
-        assert match
-        client_tokens = set(re.findall(r"^\s*'([\w-]+)':", match.group(1), re.MULTILINE))
-        emitted = set(work_state._STATE_COLORS.values())
-        emitted |= {color for _, color in work_state._PR_STATE_META.values()}
-        emitted |= {color for _, color in work_state._TASK_STATE_META.values()}
-        emitted.add(work_state._FALLBACK_COLOR)
-        assert emitted <= client_tokens, sorted(emitted - client_tokens)
 
     def test_every_token_resolves_to_a_hex_key(self) -> None:
         match = re.search(r"var _STATE_HEX_KEYS = \{(.*?)\n\};", _CORE_JS, re.DOTALL)
@@ -2777,24 +2762,30 @@ class TestSharedHelpersHaveOneDefinition:
 
     def test_status_badge_returns_escaped_html_with_a_neutral_fallback(self) -> None:
         require_node("node is required to run the dashboard helper")
-        start = _CORE_JS.index("var STATUS_BADGE_CLASSES")
-        end = _CORE_JS.index("\n}\n", _CORE_JS.index("function statusBadge(", start)) + 3
+        names = ("escapeHtml", "sovaColor", "stateHex", "tokenClasses", "displayRow", "displayEntry")
+        names += ("runStatusColors", "runStatusLabel", "_humanizeName", "statusBadge")
+        tables = ("STATE_BADGE_CLASSES", "TOKEN_CLASSES", "_STATE_HEX_KEYS")
         script = (
-            _CORE_JS[
-                _CORE_JS.index("function escapeHtml(") : _CORE_JS.index("\n}\n", _CORE_JS.index("function escapeHtml("))
-                + 2
-            ]
-            + _CORE_JS[start:end]
-            + "\nconsole.log(JSON.stringify([statusBadge('done'), statusBadge('<b>'), statusBadge('x', {x: 'c1'}),"
-            " statusBadge('constructor')]));"
+            f"globalThis.window = globalThis; window.SOVA_DISPLAY = {json.dumps(display_payload())};\n"
+            + "".join(
+                _CORE_JS[_CORE_JS.index(f"var {t} = ") : _CORE_JS.index("\n};\n", _CORE_JS.index(f"var {t} = ")) + 4]
+                for t in tables
+            )
+            + "".join(_js_function(_CORE_JS, f"function {name}(") for name in names)
+            + "\nconsole.log(JSON.stringify([statusBadge('done'), statusBadge('<b>'), statusBadge('running'),"
+            " statusBadge('constructor'), statusBadge('error')]));"
         )
         proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
         assert proc.returncode == 0, proc.stderr
-        done, unknown, mapped, inherited = json.loads(proc.stdout)
-        assert "bg-accent-green/15 text-accent-green" in done
-        assert unknown == '<span class="text-xs px-2 py-0.5 rounded bg-gray-700/30 text-gray-400">&lt;b&gt;</span>'
-        assert 'rounded c1"' in mapped
-        assert "bg-gray-700/30" in inherited, "an Object.prototype name must not pick up an inherited class"
+        done, unknown, running, inherited, error = json.loads(proc.stdout)
+        # The registry's colour and label, the same the agent cards and the run page show for the status
+        assert done == '<span class="text-xs px-2 py-0.5 rounded bg-accent/20 text-accent">Done</span>'
+        assert (
+            running == '<span class="text-xs px-2 py-0.5 rounded bg-accent-green/20 text-accent-green">Running</span>'
+        )
+        assert error == '<span class="text-xs px-2 py-0.5 rounded bg-accent-red/20 text-accent-red">Error</span>'
+        assert unknown == '<span class="text-xs px-2 py-0.5 rounded bg-gray-600/30 text-gray-400">&lt;b&gt;</span>'
+        assert "bg-gray-600/30" in inherited, "an Object.prototype name must not pick up an inherited class"
 
     def test_spec_page_status_setter_is_not_a_second_status_badge(self) -> None:
         spec = page_source("spec")
@@ -2838,21 +2829,21 @@ class TestSharedHelpersHaveOneDefinition:
 
 
 class TestOneStepLabelTable:
-    """#1277: the status badge, the step pipeline bar and the run page read one table of step labels."""
+    """#1277, #1279: the status badge, the step pipeline bar and the run page read the registry's one step table."""
 
-    def test_only_one_step_label_table_exists(self) -> None:
+    def test_no_client_step_label_table_exists(self) -> None:
         pages = [p for p in [*_TEMPLATES.glob("*.html"), *(_STATIC / "js").rglob("*.js")] if not is_core_js(p)]
         sources = [_CORE_JS, *(p.read_text(encoding="utf-8") for p in pages)]
         tables = [name for src in sources for name in re.findall(r"\b(?:var|const|let)\s+(\w*STEP_LABELS\w*)\s*=", src)]
-        assert tables == ["STEP_LABELS"]
+        assert tables == []
         assert "labels = {" not in core_js("pipeline.js"), "the pipeline bar keeps no per-variant label map"
 
     def test_short_and_running_labels_fall_back_to_the_step_name(self) -> None:
         require_node("node is required to run the step label helpers")
-        start = _CORE_JS.index("var STEP_LABELS = {")
-        table = _CORE_JS[start : _CORE_JS.index("\n};\n", start) + 4]
-        helpers = _js_function(_CORE_JS, "function stepShortLabel(") + _js_function(
-            _CORE_JS, "function stepRunningLabel("
+        table = f"globalThis.window = globalThis;\nwindow.SOVA_DISPLAY = {json.dumps(display_payload())};\n"
+        helpers = "".join(
+            _js_function(_CORE_JS, f"function {name}(")
+            for name in ("displayRow", "displayEntry", "_humanizeName", "stepShortLabel", "stepRunningLabel")
         )
         steps = ["develop", "rearrange_commits", "address_review", "new_step", "constructor"]
         script = (
@@ -2937,9 +2928,14 @@ class TestSupervisorGraphLegend:
         # so only a declaration's leading `export ` is dropped, never one inside a string.
         model = (_STATIC / "js" / "pages" / "supervisor" / "graph-model.js").read_text(encoding="utf-8")
         const = _strip_exports(model[model.index("const GRAPH_DIM_OPACITY") : model.index("function nodeMode(")])
-        badges_start = src.index("const DRAWER_MODE_BADGES")
-        badges = src[badges_start : src.index("};\n", badges_start) + 3]
-        helpers = ["const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n"]
+        badges_start = src.index("const DRAWER_BADGE_MODES")
+        badges = src[badges_start : src.index(";\n", badges_start) + 2]
+        # The mode labels and tokens come from the display registry, as base.html emits it.
+        registry = f"globalThis.window = globalThis; window.SOVA_DISPLAY = {json.dumps(display_payload())};\n"
+        helpers = [
+            registry,
+            "const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\n",
+        ]
         # The queue button names its handler through the shared dispatcher, so its real actionAttrs() is evaluated.
         dispatcher = _DISPATCHER_JS.read_text(encoding="utf-8")
         attrs_start = dispatcher.index("export function actionAttrs(")
@@ -2947,7 +2943,15 @@ class TestSupervisorGraphLegend:
         # The drawer badges go through the core badge component, so the real one is evaluated with them.
         badge_start = _CORE_JS.index("var STATE_BADGE_CLASSES = {")
         badge_src = _CORE_JS[badge_start : _CORE_JS.index("\n};\n", badge_start) + 4]
-        for fn in ("stateBadgeClasses", "escapeHtml", "_attrsHtml", "_extraClass", "badgeHtml"):
+        for fn in (
+            "stateBadgeClasses",
+            "escapeHtml",
+            "_attrsHtml",
+            "_extraClass",
+            "badgeHtml",
+            "displayRow",
+            "displayEntry",
+        ):
             fn_start = _CORE_JS.index(f"function {fn}(")
             badge_src += _CORE_JS[fn_start : _CORE_JS.index("\n}\n", fn_start) + 2] + "\n"
         script = (
@@ -3079,10 +3083,10 @@ class TestSupervisorGraphLegend:
         ]
         assert offenders == []
 
-    def test_every_hex_in_the_page_is_a_palette_tint_or_the_blocker_color(self) -> None:
+    def test_every_hex_in_the_page_is_a_palette_tint(self) -> None:
         """Priority colors, edge strokes and arrow markers read SOVA_COLORS; only the milestone PALETTE bg/border
-        tints and blocker's orange-red (no token outranks critical's red) are literals."""
-        allowed = re.compile(r"^\s*(?:\{ bg: '#|blocker:\s*\{ hex: '#ff5630')")
+        tints are literals."""
+        allowed = re.compile(r"^\s*\{ bg: '#")
         offenders = [
             line.strip()
             for line in self._SOURCE.splitlines()
@@ -3091,12 +3095,8 @@ class TestSupervisorGraphLegend:
         ]
         assert offenders == []
 
-    def test_priority_config_edge_strokes_and_markers_read_the_shared_palette(self) -> None:
-        priority = self._SOURCE[self._SOURCE.index("const PRIORITY_CONFIG = {") :]
-        priority = priority[: priority.index("};")]
-        assert [line for line in priority.splitlines() if "colorKey:" in line and "sovaColor" in line] == []
-        assert priority.count("colorKey:") == 5
-        assert "return cfg.hex || sovaColor(cfg.colorKey);" in self._SOURCE
+    def test_priority_colors_edge_strokes_and_markers_read_the_shared_palette(self) -> None:
+        assert "return token ? stateHex(token) : null;" in self._SOURCE
         edges = re.search(r"const EDGE_COLORS = \{[^}]*\};", self._SOURCE)
         assert edges
         assert edges.group().count("sovaColor(") == 4
@@ -4947,20 +4947,31 @@ class TestLaunchModalBadgeAndTooltip:
         """No tier looks the same before and after the script runs."""
         html = _WORK_TEMPLATE.read_text(encoding="utf-8")
         start = re.search(r'<span id="launch-complexity" class="sova-badge ([^"]*)"', html)
-        fallback = re.search(r"var _COMPLEXITY_DEFAULT = '([^']*)';", _module_source("launch-modal"))
+        fallback = re.search(r"^\s*'gray':\s*'([^']*)',", _CORE_JS[_CORE_JS.index("var STATE_BADGE_CLASSES") :], re.M)
         assert start is not None
         assert fallback is not None
-        assert start.group(1) == fallback.group(1)
+        assert start.group(1) == fallback.group(1), "the template's pair is the registry's gray (unknown) badge"
 
-    def _badge_classes(self, tier: str) -> list[str]:
+    def _badge(self, tier: str | None) -> tuple[list[str], str]:
+        """The badge's classes and text after `_setComplexityBadge`, starting from the template's own span."""
         require_node("node is required to run the launch modal helpers")
+        start = re.search(r'<span id="launch-complexity" class="([^"]*)"', _WORK_TEMPLATE.read_text(encoding="utf-8"))
+        assert start is not None
         src = _module_source("launch-modal")
-        table = src[src.index("var _COMPLEXITY_COLORS = {") : src.index("var _CONFIRM_TIERS")]
+        badge = _js_function(src, "function _setComplexityBadge(")
         re_start = _CORE_JS.index("var _COLOR_CLASS_RE = ")
         color_re = _CORE_JS[re_start : _CORE_JS.index(";\n", re_start) + 2]
-        set_colors = _js_function(_CORE_JS, "function setColorClasses(")
+        core = "".join(
+            _js_function(_CORE_JS, f"function {name}(")
+            for name in ("setColorClasses", "sovaColor", "stateHex", "tokenClasses", "displayRow", "displayEntry")
+        )
+        tables = "".join(
+            _CORE_JS[_CORE_JS.index(f"var {name} = ") : _CORE_JS.index("\n};\n", _CORE_JS.index(f"var {name} = ")) + 4]
+            for name in ("STATE_BADGE_CLASSES", "TOKEN_CLASSES", "_STATE_HEX_KEYS")
+        )
+        registry = f"globalThis.window = globalThis; window.SOVA_DISPLAY = {json.dumps(display_payload())};"
         script = (
-            color_re + set_colors + table + "var names = ['sova-badge', 'bg-gray-600/30', 'text-gray-300'];"
+            registry + color_re + core + tables + badge + f"var names = {json.dumps(start.group(1).split())};"
             "var el = {textContent: '', classList: {"
             "  add: function(x) { if (names.indexOf(x) === -1) names.push(x); },"
             "  remove: function(x) { names = names.filter(function(y) { return y !== x; }); }}};"
@@ -4968,18 +4979,20 @@ class TestLaunchModalBadgeAndTooltip:
             "for (var i = 0; i < 8; i++) (function(i) {"
             "  Object.defineProperty(el.classList, i, {get: function() { return names[i]; }}); })(i);"
             f"_setComplexityBadge(el, {json.dumps(tier)});"
-            "console.log(JSON.stringify(names));"
+            "console.log(JSON.stringify([names, el.textContent]));"
         )
         proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=False)
         assert proc.returncode == 0, proc.stderr
-        return json.loads(proc.stdout)
+        names, text = json.loads(proc.stdout)
+        return names, text
 
     def test_a_known_tier_swaps_only_the_colour_pair(self) -> None:
-        assert self._badge_classes("simple") == ["sova-badge", "bg-accent-teal/20", "text-accent-teal"]
+        assert self._badge("simple") == (["sova-badge", "bg-accent-teal/20", "text-accent-teal"], "Simple")
 
-    @pytest.mark.parametrize("tier", ["", "huge"])
-    def test_an_unknown_tier_renders_gray(self, tier: str) -> None:
-        assert self._badge_classes(tier) == ["sova-badge", "bg-gray-600/30", "text-gray-300"]
+    @pytest.mark.parametrize(("tier", "text"), [(None, "Unknown"), ("", "Unknown"), ("huge", "huge")])
+    def test_an_unknown_tier_renders_gray(self, tier: str | None, text: str) -> None:
+        """A missing tier reads the registry's Unknown entry, as the Specs page and the drawer show it."""
+        assert self._badge(tier) == (["sova-badge", "bg-gray-600/30", "text-gray-400"], text)
 
 
 class TestQueueSearchFromUrl:

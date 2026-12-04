@@ -22,39 +22,7 @@ var milestoneStyles = {
   '--': { badge: 'gray-dim', border: 'border-gray-700/30' },
 };
 
-// Colour tokens for badgeHtml().
-var issueTypeStyles = {
-  Bug: 'red',
-  Story: 'blue',
-  Task: 'yellow',
-  Spike: 'purple',
-  Epic: 'purple',
-};
-
-var actionStyles = {
-  triage: 'yellow',
-  research: 'purple',
-  review_spec: 'purple',
-  develop: 'blue',
-  review: 'green',
-  resume: 'blue',
-  harden: 'purple',
-};
-
-var actionLabels = {
-  review_spec: 'review spec',
-};
-
 export const stateGroupOrder = ['in_progress', 'in_review', 'researched', 'triaged', 'backlog', 'needs_spec', 'human_only'];
-var stateGroupLabels = {
-  in_progress: 'In Progress',
-  in_review: 'In Review',
-  researched: 'Researched (Spec Review)',
-  triaged: 'Triaged',
-  backlog: 'Backlog / Triage',
-  needs_spec: 'Needs Refinement',
-  human_only: 'Human Only',
-};
 
 export const validStates = {
   triage: ['backlog'],
@@ -130,7 +98,8 @@ function renderStartButton(item) {
 
 function issueTypeBadge(type) {
   if (!type) return '';
-  return badgeHtml(type, {color: issueTypeStyles[type] || 'gray'});
+  var shown = displayEntry('issue_types', type);
+  return badgeHtml(shown.label, {color: shown.color});
 }
 
 function stateBadge(item) {
@@ -138,26 +107,22 @@ function stateBadge(item) {
 }
 
 function actionBadge(action) {
-  var label = actionLabels[action] || action;
-  return badgeHtml(label, {color: actionStyles[action] || 'gray'});
+  var shown = displayEntry('queue_actions', action);
+  return badgeHtml(shown.label, {color: shown.color});
 }
 
+// A spec status on a queue card: the registry's tag form ("Spec: Approved"), so a card names what the status is of;
+// an unregistered status shows itself in gray.
 function specStatusBadge(specStatus) {
   if (!specStatus) return '';
-  var styles = {
-    draft: 'yellow',
-    approved: 'green',
-    rejected: 'red',
-    missing: 'gray-dim',
-  };
-  var labels = {
-    draft: 'Spec: Draft',
-    approved: 'Spec: Approved',
-    rejected: 'Spec: Rejected',
-    missing: 'No Spec',
-  };
-  var label = labels[specStatus] || specStatus;
-  return badgeHtml(label, {color: styles[specStatus] || 'gray-dim'});
+  var shown = displayEntry('spec_statuses', specStatus);
+  return badgeHtml(shown.tag || shown.label, {color: shown.color});
+}
+
+// A state group's heading: the label the API attached to its rows (state_label, from the display registry), the
+// same text as each card's state badge.
+function groupStateLabel(items) {
+  return items[0].state_label || items[0].state;
 }
 
 function renderQueueCard(item) {
@@ -363,7 +328,7 @@ export function renderFilteredQueue() {
 
     html += '<div class="mt-6 first:mt-0">' +
       '<div class="flex items-center gap-3 mb-3">' +
-        '<h3 class="text-sm font-medium text-gray-400 whitespace-nowrap">' + stateGroupLabels[state] + '</h3>' +
+        '<h3 class="text-sm font-medium text-gray-400 whitespace-nowrap">' + escapeHtml(groupStateLabel(items)) + '</h3>' +
         '<span class="text-xs text-gray-600">(' + items.length + ')</span>' +
         '<div class="flex-1 border-t border-gray-700/30"></div>' +
       '</div>' +

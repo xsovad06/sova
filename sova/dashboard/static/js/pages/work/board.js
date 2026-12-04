@@ -8,7 +8,7 @@ import { clearSelection, getSelected, onSelectionChange, relationChip, relationC
 // label and color token and the payload key holding its entries. A stage whose `column` names another stage
 // is a collapsed group inside that column ("Your own work" in Needs you); one with no column (blocked) shows
 // only in the chains. The page keeps no stage table of its own: which stage an issue is in, what a stage is
-// called, its color and where it shows all come from the server (work/state.py, work_board_service.py).
+// called, its color and where it shows all come from the server (work/display.py, work_board_service.py).
 //
 // Refreshes come from the shared socket only (#1459): work_items_changed, agent_finished and
 // graph_invalidated reload the board, a handoff whose content changed reloads it (the first one after a socket
@@ -278,7 +278,7 @@ function _priorityIcon(entry, stage) {
     '<img src="' + priorityIconUrl(entry.priority) + '" alt="' + escapeHtml(name) + '" width="16" height="16"></span>';
 }
 
-// The issue's state as the server names and colors it (work/state.py), as a pill.
+// The issue's state as the server names and colors it (work/display.py), as a pill.
 export function statePill(entry) {
   if (!entry.state_label) return '';
   return '<span class="px-1.5 rounded-full text-xs max-w-full truncate ' + stateBadgeClasses(entry.state_color) + '">' +
@@ -350,20 +350,13 @@ function _prStrip(entry) {
   return _sub([prPill(pr), ciHtml(pr.ci_state), threadsHtml(pr), sizeHtml(pr), prFlags(pr)]);
 }
 
-var _RUN_STATUS_CLASSES = {
-  done: 'bg-accent-green/15 text-accent-green',
-  failed: 'bg-accent-red/15 text-accent-red',
-  error: 'bg-accent-red/15 text-accent-red',
-  running: 'bg-accent/15 text-accent',
-};
-
 // The issue's latest run: its name and color from the run-action table, its status as a pill, and when.
 export function lastRunHtml(entry, bare) {
   var last = entry.last_run;
   if (!last || !last.role) return '';
   return '<span class="inline-flex flex-wrap items-center gap-1">' + (bare ? '' : 'Last run ') +
     '<span class="' + roleColor(last.role).text + '">' + escapeHtml(formatRole(last.role)) + '</span>' +
-    statusBadge(last.status || 'unknown', _RUN_STATUS_CLASSES) +
+    statusBadge(last.status || 'unknown') +
     (last.ended_at ? '<span class="text-gray-500">' + escapeHtml(timeAgo(last.ended_at)) + '</span>' : '') + '</span>';
 }
 
@@ -494,7 +487,8 @@ export function specFactsHtml(spec) {
   if (!spec) return '';
   var rows = '';
   if (spec.complexity) {
-    rows += _fact('Complexity', '<span class="px-1.5 rounded ' + specComplexityColor(spec.complexity) + '">' + escapeHtml(spec.complexity) + '</span>');
+    var size = displayEntry('complexities', spec.complexity);
+    rows += _fact('Complexity', '<span class="px-1.5 rounded ' + tokenClasses(size.color).badge + '">' + escapeHtml(size.label) + '</span>');
   }
   if (spec.open_questions != null) {
     var open = spec.unanswered;

@@ -73,9 +73,10 @@ window.SOVA_COLORS.accent   // "#89b4fa"
 window.SOVA_COLORS.green    // "#a6e3a1"
 window.SOVA_COLORS.red      // "#f38ba8"
 
-// Run (role) colors come from the server's run action table (window.SOVA_RUN_ACTIONS):
-roleColor('developer').hex  // the action's colour token, read from SOVA_COLORS.accent
-runActionColors('teal')     // {bg, text, dot, border, hex} for a colour token
+// A value's label and colour token come from the display registry (window.SOVA_DISPLAY, sova/work/display.py):
+displayEntry('complexities', 'simple')  // {label: 'Simple', color: 'teal'}; an unknown value is {label: value, color: 'gray'}
+tokenClasses('teal')                    // {bg, text, dot, border, ring, badge, hex} for a colour token
+roleColor('developer').hex              // a run's colour, read from the registry's run action table
 ```
 
 ## Typography Scale

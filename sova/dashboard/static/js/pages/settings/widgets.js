@@ -124,13 +124,12 @@ async function syncInstallation(btn) {
 
 /* --- Review changes modal (SOVA Installation) ------------------------------------------------------------- */
 
-const STATUS_META = {
-  conflict: { label: 'Conflict', badgeClass: 'bg-accent-red/20 text-accent-red', checkable: true, defaultChecked: false },
-  local_modified: { label: 'Locally modified', badgeClass: 'bg-accent-yellow/20 text-accent-yellow', checkable: false, defaultChecked: false },
-  upstream_only: { label: 'Update available', badgeClass: 'bg-accent/20 text-accent', checkable: true, defaultChecked: true },
-  new: { label: 'New', badgeClass: 'bg-accent-green/20 text-accent-green', checkable: true, defaultChecked: true },
-  removed: { label: 'Removed upstream', badgeClass: 'bg-gray-600/30 text-gray-400', checkable: false, defaultChecked: false },
-  local_only: { label: 'Local only', badgeClass: 'bg-gray-600/30 text-gray-400', checkable: false, defaultChecked: false },
+// Which files the review offers to sync, and which it ticks to start with. A status's label and badge colour come from
+// the display registry (SOVA_DISPLAY.sync_statuses).
+const SYNC_CHOICES = {
+  conflict: { checkable: true, defaultChecked: false },
+  upstream_only: { checkable: true, defaultChecked: true },
+  new: { checkable: true, defaultChecked: true },
 };
 
 const LINE_DIFF_MAX_CELLS = 250000;
@@ -192,7 +191,8 @@ function renderDiffRows(oldText, newText) {
 }
 
 function fileDiffSectionHtml(file) {
-  const meta = STATUS_META[file.status] || { label: file.status, badgeClass: 'bg-gray-600/30 text-gray-400', checkable: false, defaultChecked: false };
+  const meta = SYNC_CHOICES[file.status] || { checkable: false, defaultChecked: false };
+  const shown = displayEntry('sync_statuses', file.status);
   const checkbox = meta.checkable
     ? '<input type="checkbox" class="review-file-checkbox" data-filename="' + escapeHtml(file.filename) + '" data-category="' + escapeHtml(file.category) + '" ' +
       'aria-label="' + escapeHtml('Sync ' + file.filename) + '"' + (meta.defaultChecked ? ' checked' : '') + '>'
@@ -205,7 +205,7 @@ function fileDiffSectionHtml(file) {
   return '<div class="border border-gray-700/30 rounded-lg overflow-hidden">' +
     '<div class="flex items-center gap-2 px-3 py-2 bg-surface-hover/20">' + checkbox +
       '<span class="text-sm font-mono text-gray-200 truncate">' + escapeHtml(file.filename) + '</span>' +
-      '<span class="text-xs px-1.5 py-0.5 rounded ' + meta.badgeClass + '">' + escapeHtml(meta.label) + '</span>' +
+      '<span class="text-xs px-1.5 py-0.5 rounded ' + stateBadgeClasses(shown.color) + '">' + escapeHtml(shown.label) + '</span>' +
       '<span class="text-xs text-gray-500 ml-auto">' + escapeHtml(file.category) + '</span></div>' +
     '<div class="max-h-56 overflow-y-auto font-mono text-xs py-1" tabindex="0" role="region" aria-label="' + escapeHtml('Diff for ' + file.filename) + '">' + body + '</div>' +
   '</div>';

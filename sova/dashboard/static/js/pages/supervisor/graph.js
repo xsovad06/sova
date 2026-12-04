@@ -4,7 +4,8 @@
 import { registerActions } from '../../components/actions.js';
 import { hideDrawer, showDrawer } from './drawer.js';
 import {
-  GRAPH_DIM_OPACITY, GRAPH_DIMMED_MODES, GRAPH_MODE_BADGES, _computeGraphKey, isDoneState, nodeMode, priorityColor,
+  GRAPH_DIM_OPACITY, GRAPH_DIMMED_MODES, badgeWidth, graphModeBadge, modeDisplay, modeTag, _computeGraphKey, isDoneState,
+  nodeMode, priorityColor,
 } from './graph-model.js';
 import { isNextUpDue, loadNextUp } from './next-up.js';
 
@@ -129,13 +130,14 @@ export async function loadGraph() {
 }
 
 // The legend is built from the label and color token the API attached to each node on screen, so it
-// lists exactly the colors the graph draws and cannot drift from them (work/state.py owns both).
+// lists exactly the colors the graph draws and cannot drift from them (the display registry, work/display.py, owns both).
 function renderStateLegend(nodes) {
   document.querySelectorAll('[data-mode-badge]').forEach(pill => {
-    // A pill the table does not know is left unstyled rather than stopping the legend and the graph after it.
-    const badge = GRAPH_MODE_BADGES[pill.dataset.modeBadge];
-    if (!badge) return;
-    const hex = stateHex(badge.token);
+    // Every mode pill (Human, Interactive, Blocked, Unclassified) takes its mode's registry colour, as the nodes do. A
+    // pill naming no registered mode is left unstyled rather than stopping the legend and the graph after it.
+    const shown = displayRow('suitability_modes', pill.dataset.modeBadge);
+    if (!shown) return;
+    const hex = stateHex(shown.color);
     pill.style.borderColor = hex;
     pill.style.backgroundColor = `color-mix(in srgb, ${hex} 20%, transparent)`;
   });
@@ -450,8 +452,8 @@ function renderGraph(data) {
 
   // --- adjacency maps ---
   const edges = data.edges || [];
-  // Constants used in node rendering
-  const EPIC_BADGE_WIDTH = 30;
+  // Constants used in node rendering. The badge widths follow their registry tags (badgeWidth()).
+  const EPIC_BADGE_WIDTH = badgeWidth(modeTag('epic'), 7.5);
   const EPIC_BADGE_HEIGHT = 16;
 
   const adjDeps = {}, adjDependents = {};
@@ -649,8 +651,8 @@ function renderGraph(data) {
     // A done node keeps its stronger dimming instead of stacking the two.
     const baseOpacity = isDone ? 0.35 : (n.suitability && GRAPH_DIMMED_MODES.has(mode) ? GRAPH_DIM_OPACITY : 1);
 
-    // The same sources the legend reads (red and peach), so a marker cannot be recolored in one place only.
-    const humanHex = stateHex('red'), interactiveHex = stateHex('peach');
+    // The registry's mode colours and node tags (modeTag()), which the drawer and the legend read too.
+    const humanHex = stateHex(modeDisplay('human').color), interactiveHex = stateHex(modeDisplay('interactive').color);
     const humanBorder = isHumanOnly ? humanHex : (isInteractive ? interactiveHex : null);
     const effectiveBorder = humanBorder || borderColor;
 
@@ -700,7 +702,7 @@ function renderGraph(data) {
 
     // Epic badge at bottom-left (similar to PR badge)
     if (isEpic) {
-      const EPIC_BADGE_COLOR = sovaColor('purple');  // Catppuccin mauve
+      const EPIC_BADGE_COLOR = stateHex(modeDisplay('epic').color);
       const epicBadgeX = pos.x + 4;
       const epicBadgeY = pos.y + NH - 18;
       g.append('rect')
@@ -710,13 +712,13 @@ function renderGraph(data) {
         .attr('x', epicBadgeX + EPIC_BADGE_WIDTH/2).attr('y', epicBadgeY + 10)
         .attr('text-anchor', 'middle')
         .attr('fill', EPIC_BADGE_COLOR).attr('font-size', '7.5px').attr('font-weight', '600').attr('font-family', 'monospace')
-        .text('EPIC');
+        .text(modeTag('epic'));
     }
 
     // Human-only / interactive-recommended badge at bottom-left (after epic badge if present)
     if (isHumanOnly) {
       const HUMAN_BADGE_COLOR = humanHex;
-      const HUMAN_BADGE_W = 42;
+      const HUMAN_BADGE_W = badgeWidth(modeTag('human'), 7);
       const hbX = isEpic ? pos.x + 4 + EPIC_BADGE_WIDTH + 4 : pos.x + 4;
       const hbY = pos.y + NH - 18;
       g.append('rect')
@@ -726,10 +728,10 @@ function renderGraph(data) {
         .attr('x', hbX + HUMAN_BADGE_W/2).attr('y', hbY + 10)
         .attr('text-anchor', 'middle')
         .attr('fill', HUMAN_BADGE_COLOR).attr('font-size', '7px').attr('font-weight', '600').attr('font-family', 'monospace')
-        .text('HUMAN');
+        .text(modeTag('human'));
     } else if (isInteractive) {
       const INTER_BADGE_COLOR = interactiveHex;
-      const INTER_BADGE_W = 60;
+      const INTER_BADGE_W = badgeWidth(modeTag('interactive'), 7);
       const ibX = isEpic ? pos.x + 4 + EPIC_BADGE_WIDTH + 4 : pos.x + 4;
       const ibY = pos.y + NH - 18;
       g.append('rect')
@@ -739,9 +741,9 @@ function renderGraph(data) {
         .attr('x', ibX + INTER_BADGE_W/2).attr('y', ibY + 10)
         .attr('text-anchor', 'middle')
         .attr('fill', INTER_BADGE_COLOR).attr('font-size', '7px').attr('font-weight', '600').attr('font-family', 'monospace')
-        .text('INTERACTIVE');
+        .text(modeTag('interactive'));
     } else if (mode === 'blocked' || mode === 'unclassified') {
-      const { label, token, width: modeW } = GRAPH_MODE_BADGES[mode];
+      const { label, token, width: modeW } = graphModeBadge(mode);
       const modeHex = stateHex(token);
       // Placed after the priority icon, which these common badges would otherwise cover.
       const mbX = (isEpic ? pos.x + 4 + EPIC_BADGE_WIDTH + 4 : pos.x + 4) + 18;
