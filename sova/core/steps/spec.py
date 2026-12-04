@@ -25,23 +25,27 @@ from decimal import Decimal
 from pathlib import Path
 
 from sova.core.context import ExecutionContext
+from sova.core.issue_tier import research_tier
 from sova.core.spec_utils import (
     _frontmatter_span,
     compute_base_commit,
     compute_issue_revision_hash,
     find_spec_file,
+    spec_complexity,
 )
 from sova.core.steps._handoff_helpers import write_step_handoff
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.ipc.handoff import HandoffAction
 from sova.llm.client import invoke
+from sova.llm.complexity import ComplexityTier, extract_explicit_complexity
 from sova.llm.guard import PromptInjectionError
 from sova.utils.logging import get_logger
 from sova.utils.markdown import extract_section as _extract_section
+from sova.utils.markdown import mask_fenced_blocks
 
 log = get_logger(component="step.spec")
 
-_COMPLEXITY_ORDER = ("always", "trivial", "simple", "moderate", "complex", "never")
+_COMPLEXITY_ORDER = ("always", "trivial", "simple", "moderate", "complex", "epic", "never")
 
 # Longer patterns first: substring matches greedily, so "already fully
 # implemented" must precede "already implemented" to avoid a short match
@@ -69,10 +73,22 @@ def _complexity_rank(level: str) -> int:
         return _COMPLEXITY_ORDER.index("moderate")
 
 
-def _extract_complexity(text: str) -> str:
-    """Extract complexity rating from markdown text containing **Complexity**: value."""
-    match = re.search(r"\*\*Complexity\*\*:\s*(\w+)", text, re.IGNORECASE)
-    return match.group(1).lower() if match else "moderate"
+def _extract_complexity(body: str) -> str:
+    """The issue body's tier for the spec threshold: research's rating, else the last explicit line, else moderate.
+
+    Research's rating is read as ``sova.core.issue_tier`` reads it, so when research rated the issue, triage's
+    earlier line never stands in for it. Without one, the last strict ``**Complexity**:`` line outside fenced blocks
+    counts (usually triage's), the line ``assess_complexity()`` reads too, and an unfilled ``{complexity}``
+    placeholder or a line quoted in a fenced example counts as none.
+    """
+    tier = research_tier(body) or extract_explicit_complexity(mask_fenced_blocks(body))
+    return tier.value if tier is not None else ComplexityTier.MODERATE.value
+
+
+def _spec_file_complexity(text: str) -> str:
+    """The written spec's own tier (``spec_complexity()``, as the spec page reads it), else moderate."""
+    tier = spec_complexity(text)
+    return tier.value if tier is not None else ComplexityTier.MODERATE.value
 
 
 def _research_says_implemented(body: str) -> bool:
@@ -296,7 +312,11 @@ instead with a rationale.
 - Keep the implementation plan concrete ("add X to Y", not "implement the feature")
 - Reference specific file paths when the issue body mentions them
 - Omit sections that don't apply (e.g., no "Data Model" for a pure UI change)
-- Complexity: simple (1-2 files, <50 lines), moderate (3-6 files, 50-200 lines), complex (7+ files or >200 lines)
+- Complexity: rate how hard the change is to get right, not its size, since it picks the model that \
+  develops the issue. simple: one area, closely following an existing pattern. moderate: a few modules or \
+  a new behavior, with a pattern to follow and local effects. complex: it changes a contract other code \
+  relies on, process lifecycle, signals, concurrency, persistence or security, or several parts must \
+  change together, or no pattern fits. Size only breaks a tie
 - Do NOT include code blocks in the spec itself (it is a planning document)
 - Return ONLY the spec document, no surrounding text
 - Do NOT end the spec with a signature or attribution footer (no "Generated with ..." line, no \
@@ -451,7 +471,7 @@ class SpecStep(BaseStep):
         # Read once, derive everything from text
         text = spec_path.read_text(encoding="utf-8")
         has_questions = _text_has_open_questions(text)
-        spec_complexity = _extract_complexity(text)
+        complexity = _spec_file_complexity(text)
 
         # Auto-approve simple specs without open questions.
         # Auto-approved specs chain directly to developer via handoff with auto_execute=True,
@@ -459,7 +479,7 @@ class SpecStep(BaseStep):
         can_auto_approve = (
             ctx.config.spec.auto_approve_simple
             and not has_questions
-            and _complexity_rank(spec_complexity) <= _complexity_rank("simple")
+            and _complexity_rank(complexity) <= _complexity_rank("simple")
         )
         if can_auto_approve:
             if not re.search(r"\*\*Status\*\*:\s*\w+", text):
@@ -482,13 +502,13 @@ class SpecStep(BaseStep):
             log.info(
                 "step.spec.auto_approved",
                 issue=ctx.issue_number,
-                complexity=spec_complexity,
+                complexity=complexity,
             )
             return await write_step_handoff(
                 ctx,
                 role="researcher",
                 phase="spec",
-                summary=f"Spec auto-approved for #{ctx.issue_number} (complexity: {spec_complexity})",
+                summary=f"Spec auto-approved for #{ctx.issue_number} (complexity: {complexity})",
                 agent_summary="Spec auto-approved, spawning developer",
                 next_action="develop",
                 actions=[
@@ -505,12 +525,12 @@ class SpecStep(BaseStep):
                 ],
                 notification_message=f"Spec auto-approved for #{ctx.issue_number}, starting developer",
                 notification_subtitle=f"Researcher finished #{ctx.issue_number}",
-                result_summary=f"Spec auto-approved (complexity: {spec_complexity}), handed off to developer",
+                result_summary=f"Spec auto-approved (complexity: {complexity}), handed off to developer",
                 cost_usd=result.cost_usd,
             )
 
         # Needs human review: write handoff and pause pipeline
-        return await self._write_approval_handoff(ctx, spec_complexity, has_questions, cost_usd=result.cost_usd)
+        return await self._write_approval_handoff(ctx, complexity, has_questions, cost_usd=result.cost_usd)
 
     async def _write_approval_handoff(
         self,

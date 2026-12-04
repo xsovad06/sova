@@ -89,7 +89,8 @@ class TestComplexityRank:
         assert _complexity_rank("trivial") < _complexity_rank("simple")
         assert _complexity_rank("simple") < _complexity_rank("moderate")
         assert _complexity_rank("moderate") < _complexity_rank("complex")
-        assert _complexity_rank("complex") < _complexity_rank("never")
+        assert _complexity_rank("complex") < _complexity_rank("epic")
+        assert _complexity_rank("epic") < _complexity_rank("never")
 
     def test_unknown_defaults_to_moderate(self) -> None:
         assert _complexity_rank("unknown") == _complexity_rank("moderate")
@@ -108,6 +109,17 @@ class TestExtractComplexity:
 
     def test_case_insensitive(self) -> None:
         body = "**complexity**: Simple"
+        assert _extract_complexity(body) == "simple"
+
+    def test_research_rating_outranks_triages_earlier_line(self) -> None:
+        body = "## Triage Assessment\n**Complexity**: complex\n\n## Research\n**Complexity**: simple\n"
+        assert _extract_complexity(body) == "simple"
+
+    def test_an_unfilled_placeholder_is_no_rating(self) -> None:
+        assert _extract_complexity("**Complexity**: {complexity rating}\n") == "moderate"
+
+    def test_without_research_a_fenced_example_never_sets_the_threshold(self) -> None:
+        body = "## Triage Assessment\n**Complexity**: simple\n\n```markdown\n**Complexity**: epic\n```\n"
         assert _extract_complexity(body) == "simple"
 
 

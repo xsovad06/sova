@@ -132,6 +132,39 @@ def extract_explicit_complexity(text: str) -> ComplexityTier | None:
         return None
 
 
+# A rating line as a model writes it without meaning to, as research.py's ``_ISSUE_LINE_RE`` is for the Issue line:
+# an indent, a list marker, the colon inside or outside the bold. The capture runs to the end of the line and
+# ``rated_complexity()`` reads the tier from its start: a lazy value followed by ``[ \t]*$`` backtracks super-linearly.
+_RATED_COMPLEXITY_RE = re.compile(
+    r"^[ \t]*(?:[-*+][ \t]+)?\*\*Complexity(?::\*\*|\*\*:)[ \t]*(\S.*)$", re.IGNORECASE | re.MULTILINE
+)
+# A tier word, then the end of the line or a separator that starts a reason: ``complex (touches signals)``,
+# ``moderate - follows the X pattern``, ``simple: one file``. A ``|`` after the word (the unfilled
+# ``simple | moderate | complex`` placeholder) and a hyphenated compound (``moderate-to-complex``) are no rating.
+_RATED_VALUE_RE = re.compile(r"([A-Za-z]+)(?=[ \t]*$|[ \t]*[(:,;.]|[ \t]*[-\u2013\u2014][ \t])")
+
+
+def rated_complexity(text: str) -> tuple[ComplexityTier | None, str | None]:
+    """The tier on the last ``**Complexity**:`` line of *text* and that line's raw value, as ``(tier, value)``.
+
+    More tolerant than :func:`extract_explicit_complexity`, for text an agent wrote after reading the code (a spec,
+    a research section): a list marker, the colon inside the bold and a reason after the tier word are accepted.
+    ``tier`` is None when there is no such line or its value does not start with a tier (a placeholder, a typo);
+    ``value`` is None only when there is no line, so a caller can name what it rejected.
+    """
+    matches = list(_RATED_COMPLEXITY_RE.finditer(text))
+    if not matches:
+        return None, None
+    value = matches[-1].group(1).strip()
+    word = _RATED_VALUE_RE.match(value)
+    if word is None:
+        return None, value
+    try:
+        return ComplexityTier(word.group(1).lower()), value
+    except ValueError:
+        return None, value
+
+
 # ---------------------------------------------------------------------------
 # File count thresholds
 # ---------------------------------------------------------------------------

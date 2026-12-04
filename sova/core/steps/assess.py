@@ -16,11 +16,11 @@ from __future__ import annotations
 
 from sova.adapters.base import TaskState
 from sova.core.context import ExecutionContext
+from sova.core.issue_tier import resolve_issue_tier
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.git.operations import DivergenceStatus, check_branch_divergence
 from sova.git.pr import find_pr_for_issue, get_pr_branch
 from sova.llm.client import resolve_model
-from sova.llm.complexity import assess_complexity
 from sova.utils.logging import get_logger
 
 log = get_logger(component="step.assess")
@@ -57,15 +57,19 @@ class AssessStep(BaseStep):
         ctx.task = task
         state = await ctx.adapter.get_state(ctx.issue_number)
 
-        # Assess complexity and resolve model for this task.
-        # file_count_estimate is intentionally omitted: the file count can only be
-        # determined from plan/spec output, which is not available at assess-time.
-        complexity = assess_complexity(
+        # The spec's or research's tier, else the keyword heuristic's (sova.core.issue_tier): the same answer the
+        # Work board's spec card and the launch modal show for this issue.
+        resolved_tier = resolve_issue_tier(
+            ctx.issue_number,
             title=task.title,
-            description=task.body,
+            body=task.body,
             labels=task.labels,
+            project_dir=ctx.project_dir,
+            log_unrated=True,
         )
+        complexity = resolved_tier.tier
         ctx.complexity = complexity
+        ctx.complexity_source = resolved_tier.source.value
 
         resolved = resolve_model(
             role=ctx.role,
@@ -85,6 +89,7 @@ class AssessStep(BaseStep):
             "step.assess.model_routing",
             issue=ctx.issue_number,
             complexity=complexity.value,
+            complexity_source=ctx.complexity_source,
             model=ctx.resolved_model,
             reason=ctx.model_selection_reason,
         )

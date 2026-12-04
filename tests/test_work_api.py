@@ -1100,12 +1100,16 @@ class TestComplexityEndpoint:
         assert resp.json()["suggested_model_id"] == "sonnet"
 
     async def test_complexity_fallback_to_adapter(self, client: AsyncClient) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
+        from unittest.mock import AsyncMock, patch
 
-        mock_task = MagicMock()
-        mock_task.title = "Refactor the authentication module"
-        mock_task.description = "Large refactor across multiple files"
-        mock_task.labels = ["complex"]
+        from sova.adapters.base import Task
+
+        mock_task = Task(
+            id="100",
+            title="Refactor the authentication module",
+            body="Large refactor across multiple files",
+            labels=["complex"],
+        )
 
         mock_adapter = AsyncMock()
         mock_adapter.get_task = AsyncMock(return_value=mock_task)
@@ -1133,31 +1137,138 @@ class TestComplexityEndpoint:
         assert data["suggested_model"] == "sonnet"
 
     async def test_complexity_survives_a_failed_assessment_lookup(self, client: AsyncClient) -> None:
-        """A database failure on the stored-assessment lookup costs the shortcut, not the launch modal."""
-        from unittest.mock import AsyncMock, MagicMock, patch
+        """With the issue unreadable, a database failure on the stored-assessment lookup costs the fallback, not
+        the launch modal: the tier is moderate."""
+        from unittest.mock import AsyncMock, patch
 
         from sqlalchemy.exc import OperationalError
 
-        mock_task = MagicMock()
-        mock_task.title = "Refactor the authentication module"
-        mock_task.description = "Large refactor across multiple files"
-        mock_task.labels = ["complex"]
-        mock_adapter = AsyncMock()
-        mock_adapter.get_task = AsyncMock(return_value=mock_task)
-
-        with (
-            patch("sova.adapters.create_adapter", return_value=mock_adapter),
-            patch(
-                "sova.dashboard.services.llm_suggestion_service.get_session",
-                new_callable=AsyncMock,
-                side_effect=OperationalError("select", {}, Exception("db is locked")),
-            ) as mock_get_session,
-        ):
+        with patch(
+            "sova.dashboard.services.llm_suggestion_service.get_session",
+            new_callable=AsyncMock,
+            side_effect=OperationalError("select", {}, Exception("db is locked")),
+        ) as mock_get_session:
             resp = await client.get("/api/agents/issue/102/complexity")
 
-        # The "complex" label gives the same answer with or without the lookup, so only the call proves it failed.
         mock_get_session.assert_awaited_once()
         assert resp.status_code == 200
+        assert resp.json()["complexity"] == "moderate"
+
+    async def test_research_rating_outranks_the_stored_triage_assessment(
+        self, client: AsyncClient, session: AsyncSession
+    ) -> None:
+        """The modal names the tier AssessStep routes the run by: research's rating, not triage's stored guess, and
+        not the keyword heuristic, which reads "No migration" as a migration."""
+        from unittest.mock import AsyncMock, patch
+
+        from sova.adapters.base import Task
+        from sova.db.models import TaskAssessmentRecord
+
+        session.add(
+            TaskAssessmentRecord(
+                issue_number="103",
+                suitability="suitable",
+                confidence=Decimal("0.8"),
+                reasoning="test",
+                estimated_complexity="complex",
+            )
+        )
+        await session.commit()
+        task = Task(
+            id="103",
+            title="Store a resumed run's own spend",
+            body="## Research\n\n**Issue**: x\n**Complexity**: moderate\n\nNo migration, no backfill.\n",
+        )
+        adapter = AsyncMock()
+        adapter.get_task = AsyncMock(return_value=task)
+
+        with patch("sova.adapters.create_adapter", return_value=adapter):
+            resp = await client.get("/api/agents/issue/103/complexity")
+
+        assert resp.json()["complexity"] == "moderate"
+        assert resp.json()["suggested_model"] == "sonnet"
+
+    async def test_a_real_spec_file_outranks_research_and_the_heuristic(
+        self, client: AsyncClient, tmp_path: Path
+    ) -> None:
+        """End to end: the spec file in the project the route resolves names the tier, over a readable issue's
+        complex research rating and the keyword heuristic. The project is a temporary directory, so no spec lands in
+        a real checkout."""
+        from unittest.mock import AsyncMock, patch
+
+        from sova.adapters.base import Task
+
+        specs = tmp_path / ".claude" / "specs"
+        specs.mkdir(parents=True)
+        (specs / "106-x.md").write_text(
+            "# Spec: x\n\n**Status**: draft\n**Complexity**: simple\n\n## Problem\n\nRedesign it.\n", encoding="utf-8"
+        )
+        task = Task(
+            id="106",
+            title="Redesign the architecture",
+            body="## Research\n\n**Issue**: x\n**Complexity**: complex\n\nA cross-cutting migration.\n",
+        )
+        adapter = AsyncMock()
+        adapter.get_task = AsyncMock(return_value=task)
+
+        with (
+            patch("sova.adapters.create_adapter", return_value=adapter),
+            patch("sova.config.context.resolve_project_dir_or_none", return_value=tmp_path),
+        ):
+            resp = await client.get("/api/agents/issue/106/complexity")
+
+        adapter.get_task.assert_awaited()
+        assert resp.json()["complexity"] == "simple"
+
+    async def test_unreadable_issue_takes_the_spec_rating_before_the_stored_assessment(
+        self, client: AsyncClient, session: AsyncSession
+    ) -> None:
+        from unittest.mock import patch
+
+        from sova.db.models import TaskAssessmentRecord
+        from sova.llm.complexity import ComplexityTier
+
+        session.add(
+            TaskAssessmentRecord(
+                issue_number="104",
+                suitability="suitable",
+                confidence=Decimal("0.8"),
+                reasoning="test",
+                estimated_complexity="complex",
+            )
+        )
+        await session.commit()
+
+        with patch("sova.core.issue_tier.spec_tier", return_value=ComplexityTier.SIMPLE) as spec_tier:
+            resp = await client.get("/api/agents/issue/104/complexity")
+
+        assert spec_tier.call_args.args[0] == "104"
+        assert resp.json()["complexity"] == "simple"
+
+    async def test_a_later_suitability_only_row_does_not_hide_triages_stored_tier(
+        self, client: AsyncClient, session: AsyncSession
+    ) -> None:
+        """/find-task's set_assessment() writes a row with no tier; the fallback skips it for triage's older one."""
+        from datetime import UTC, datetime, timedelta
+
+        from sova.db.models import TaskAssessmentRecord
+
+        triaged_at = datetime(2026, 12, 1, tzinfo=UTC)
+        for offset, tier in ((timedelta(0), "complex"), (timedelta(days=1), "")):
+            session.add(
+                TaskAssessmentRecord(
+                    issue_number="105",
+                    suitability="suitable",
+                    confidence=Decimal("0.8"),
+                    reasoning="test",
+                    estimated_complexity=tier,
+                    assessed_at=triaged_at + offset,
+                )
+            )
+        await session.commit()
+
+        resp = await client.get("/api/agents/issue/105/complexity")
+
         assert resp.json()["complexity"] == "complex"
 
     async def test_complexity_response_includes_confirm_model(self, client: AsyncClient, session: AsyncSession) -> None:
@@ -1180,14 +1291,12 @@ class TestComplexityEndpoint:
         assert data["confirm_model"] == "complex_only"
 
     async def test_complexity_confirm_model_reflects_config(self, client: AsyncClient) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
+        from unittest.mock import AsyncMock, patch
 
+        from sova.adapters.base import Task
         from sova.config.models import DashboardConfig, ProjectConfig
 
-        mock_task = MagicMock()
-        mock_task.title = "Simple fix"
-        mock_task.description = "A simple change"
-        mock_task.labels = []
+        mock_task = Task(id="202", title="Simple fix", body="A simple change")
 
         mock_adapter = AsyncMock()
         mock_adapter.get_task = AsyncMock(return_value=mock_task)

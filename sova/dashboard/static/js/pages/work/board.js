@@ -480,7 +480,14 @@ function _fact(label, valueHtml) {
 
 function _facts(html) { return html ? '<div class="sova-work-facts">' + html + '</div>' : ''; }
 
-// What approving a spec leads to (entry.spec, work_board_service._spec_facts): the issue's size as the developer
+// Where the card's complexity came from (sova.core.issue_tier.TierSource), shown on hover.
+var _COMPLEXITY_SOURCES = {
+  spec: 'Rated by the spec',
+  research: 'Rated by the research',
+  heuristic: 'Estimated from the issue text (no spec or research rating)',
+};
+
+// What approving a spec leads to (entry.spec, work_board_service._spec_facts): the issue's tier as the developer
 // run will read it, the spec's open questions, and the model the develop step then runs on with the rule that
 // picked it. A fact the server could not read is left out; with none the card shows only its buttons.
 export function specFactsHtml(spec) {
@@ -488,7 +495,11 @@ export function specFactsHtml(spec) {
   var rows = '';
   if (spec.complexity) {
     var size = displayEntry('complexities', spec.complexity);
-    rows += _fact('Complexity', '<span class="px-1.5 rounded ' + tokenClasses(size.color).badge + '">' + escapeHtml(size.label) + '</span>');
+    var source = _COMPLEXITY_SOURCES[spec.complexity_source];
+    rows += _fact('Complexity', '<span class="px-1.5 rounded ' + tokenClasses(size.color).badge + '"' +
+      // The value sits at the row's right edge, so its tooltip grows leftward (data-tooltip-end).
+      (source ? ' tabindex="0" data-tooltip="' + escapeHtml(source) + '" data-tooltip-end' : '') + '>' +
+      escapeHtml(size.label) + '</span>');
   }
   if (spec.open_questions != null) {
     var open = spec.unanswered;

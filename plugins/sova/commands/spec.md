@@ -217,7 +217,7 @@ Items that require user input before development can start: business rules, scop
 - Reference specific file paths and function names discovered in Step 3
 - Keep the implementation plan concrete: "add X to Y" not "implement the feature"
 - Each implementation step should map to roughly one commit
-- Complexity rating: simple (1-2 files, <50 lines), moderate (3-6 files, 50-200 lines), complex (7+ files or >200 lines)
+- Complexity rating: how hard the change is to get right, not its size, since it picks the model that develops the issue. simple: one area, closely following an existing pattern. moderate: a few modules or a new behavior, with a pattern to follow and local effects. complex: it changes a contract other code relies on, process lifecycle, signals, concurrency, persistence or security, or several parts must change together, or no pattern fits. Size only breaks a tie
 - Prefer reusing existing patterns over introducing new abstractions
 - If the issue has acceptance criteria, every criterion must be covered by at least one implementation step
 - When the spec has a Use Cases section, write it before the Solution, and make sure every "Done when" outcome is covered by an implementation step and named in the Testing Strategy: the use cases define what done means, and the plan only describes how to get there

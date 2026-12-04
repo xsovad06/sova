@@ -358,16 +358,29 @@ class TestSpecFacts:
         assert "spec_facts" not in board["unavailable"]
 
     async def test_the_size_is_the_one_the_developer_run_will_read(self) -> None:
-        """The same assess_complexity() call AssessStep makes, so the card's model is the model the run gets."""
-        from sova.llm.complexity import assess_complexity
+        """The same resolve_issue_tier() call AssessStep makes, so the card's model is the model the run gets."""
+        from sova.core.issue_tier import resolve_issue_tier
 
         task = self._sized_task(7, "trivial")
         board = await self._board([task], self._spec([]))
 
         facts = board["needs"][0]["spec"]
-        assert facts["complexity"] == assess_complexity(title=task.title, description=task.body, labels=task.labels)
+        expected = resolve_issue_tier("7", title=task.title, body=task.body, labels=task.labels, project_dir=PROJECT)
+        assert (facts["complexity"], facts["complexity_source"]) == (expected.tier.value, expected.source.value)
+        assert facts["complexity_source"] == "research"
         assert facts["develop_model"]["runs_as"] == "claude-haiku-5-5"
         assert (facts["open_questions"], facts["unanswered"]) == (0, 0)
+
+    async def test_the_spec_rating_outranks_research_and_names_its_source(self) -> None:
+        """The card shows the tier the spec page shows: a spec's moderate wins over research's complex."""
+        from sova.llm.complexity import ComplexityTier
+
+        with patch("sova.core.issue_tier.spec_tier", MagicMock(return_value=ComplexityTier.MODERATE)):
+            board = await self._board([self._sized_task(7, "complex")], self._spec([]))
+
+        facts = board["needs"][0]["spec"]
+        assert (facts["complexity"], facts["complexity_source"]) == ("moderate", "spec")
+        assert facts["develop_model"]["runs_as"] == "claude-sonnet-5-5"
 
     async def test_a_step_setting_decides_the_model_whatever_the_size(self) -> None:
         board = await self._board(
@@ -382,6 +395,7 @@ class TestSpecFacts:
 
         assert board["needs"][0]["spec"] == {
             "complexity": None,
+            "complexity_source": None,
             "open_questions": None,
             "unanswered": None,
             "develop_model": None,
@@ -432,7 +446,7 @@ class TestSpecFacts:
 
     async def test_a_failed_size_leaves_the_question_counts(self) -> None:
         spec = self._spec([("Which port?", "")])
-        with patch("sova.llm.complexity.assess_complexity", MagicMock(side_effect=RuntimeError("boom"))):
+        with patch("sova.core.issue_tier.resolve_issue_tier", MagicMock(side_effect=RuntimeError("boom"))):
             board = await self._board([_task(7)], spec)
 
         facts = board["needs"][0]["spec"]

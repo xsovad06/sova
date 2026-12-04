@@ -977,7 +977,8 @@ class TestComplexityEndpointSuitability:
     async def test_stored_assessment_waits_on_a_slow_tracker_only_for_the_display_timeout(
         self, client: AsyncClient
     ) -> None:
-        # The complexity comes from the DB, so only the warning depends on the tracker, and it gives up.
+        # Both the tier and the warning wait on the tracker for the display timeout only: the warning is dropped
+        # and the tier falls back to the stored assessment (no spec file here).
         async def _stall(*_args: object, **_kwargs: object) -> Task:
             await asyncio.sleep(10)
             raise AssertionError("unreachable")
@@ -1001,6 +1002,7 @@ class TestComplexityEndpointSuitability:
             elapsed = loop.time() - started
         assert resp.status_code == 200
         assert resp.json()["suitability"] is None
+        assert resp.json()["complexity"] == "simple"
         # The stall is 10s; 3s absorbs first-request setup on a slow runner yet still catches a real stall.
         assert elapsed < 3
 

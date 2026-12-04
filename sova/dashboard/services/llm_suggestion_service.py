@@ -24,7 +24,8 @@ from sova.utils.logging import get_logger
 log = get_logger(component="dashboard.llm_suggestion")
 
 # The launch modal's warning waits this long for the tracker, the dependency graph and the classification
-# together, so a slow tracker delays the modal by at most this and only loses the warning.
+# together, and the tier this long for the tracker, so a slow tracker delays the modal by at most this and costs
+# only the warning and the issue-based tier.
 _SUITABILITY_DISPLAY_TIMEOUT_S = 5.0
 
 
@@ -81,11 +82,79 @@ async def _display_suitability(
         return None
 
 
+async def _task_within_display_timeout(task_future: asyncio.Future) -> Any:
+    """The tracker issue if it arrives within ``_SUITABILITY_DISPLAY_TIMEOUT_S``, else None (the tier falls back).
+
+    Shielded, so giving up here does not cancel the fetch the suitability warning still shares.
+    """
+    try:
+        return await asyncio.wait_for(asyncio.shield(task_future), _SUITABILITY_DISPLAY_TIMEOUT_S)
+    except TimeoutError:
+        log.warning("complexity.task_fetch_timed_out", timeout_s=_SUITABILITY_DISPLAY_TIMEOUT_S)
+        return None
+
+
+async def _resolve_tier(issue_number: str, project_dir: Path | None, task: Any) -> str:
+    """The issue's tier for the launch modal: AssessStep's answer when *task* was read, else a fallback.
+
+    Without the issue, the spec's rating still answers, then triage's stored assessment, then moderate. Each
+    fallback is only a suggestion, so a failure moves on to the next rather than failing the modal.
+    """
+    from sova.core.issue_tier import resolve_issue_tier, spec_tier
+    from sova.llm.complexity import ComplexityTier
+
+    if task is not None:
+        try:
+            resolved = await asyncio.to_thread(
+                resolve_issue_tier,
+                issue_number,
+                title=task.title,
+                body=task.body or "",
+                labels=list(task.labels or []),
+                project_dir=project_dir,
+            )
+            return resolved.tier.value
+        except Exception:  # noqa: BLE001 (a suggestion must never fail the launch modal)
+            log.warning("complexity.resolve_failed", issue=issue_number, exc_info=True)
+    try:
+        from_spec = await asyncio.to_thread(spec_tier, issue_number, project_dir)
+    except Exception:  # noqa: BLE001 (a suggestion must never fail the launch modal)
+        log.warning("complexity.spec_tier_failed", issue=issue_number, exc_info=True)
+        from_spec = None
+    if from_spec is not None:
+        return from_spec.value
+    return await _recorded_tier(issue_number, project_dir) or ComplexityTier.MODERATE.value
+
+
+async def _recorded_tier(issue_number: str, project_dir: Path | None) -> str | None:
+    """Triage's latest stored tier for the issue, or None when there is none or the lookup fails."""
+    from sova.db.models import TaskAssessmentRecord
+
+    try:
+        async with await get_session(project_dir) as session:
+            return (
+                await session.execute(
+                    select(TaskAssessmentRecord.estimated_complexity)
+                    .where(
+                        TaskAssessmentRecord.issue_number == issue_number,
+                        # A /find-task suitability row stores no tier and must not hide triage's older one.
+                        TaskAssessmentRecord.estimated_complexity != "",
+                    )
+                    .order_by(TaskAssessmentRecord.assessed_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+    except (SQLAlchemyError, OSError):
+        log.warning("complexity.assessment_lookup_failed", issue=issue_number, exc_info=True)
+        return None
+
+
 async def get_issue_complexity(issue_number: str, role: str | None = None) -> dict:
     """Return complexity tier and suggested model for an issue.
 
-    Checks TaskAssessmentRecord first; falls back to on-the-fly assessment
-    via ``assess_complexity()`` using issue metadata from the adapter. ``suitability`` is the issue's
+    The tier is the one AssessStep will route the run by (``resolve_issue_tier()``: the spec's rating, else
+    research's, else the keyword heuristic's) whenever the issue can be read. When it cannot, the spec's rating
+    still answers, then the latest TaskAssessmentRecord (triage's), then moderate. ``suitability`` is the issue's
     classification (``mode`` and ``reasons``, open dependencies included) when it is anything but autonomous or
     unclassified, so the launch modal can warn before the user starts a run; null when the issue is fit or
     could not be classified within ``_SUITABILITY_DISPLAY_TIMEOUT_S``. It is resolved concurrently with the
@@ -94,8 +163,7 @@ async def get_issue_complexity(issue_number: str, role: str | None = None) -> di
     (or a nickname of them, or no role on an issue the dispatcher would route to one) ``suitability`` is null.
     """
     from sova.config.context import resolve_project_dir_or_none
-    from sova.db.models import TaskAssessmentRecord
-    from sova.llm.complexity import ComplexityTier, assess_complexity
+    from sova.llm.complexity import ComplexityTier
     from sova.llm.routing import route_model
     from sova.runs.pool import get_default_project_dir
 
@@ -103,44 +171,11 @@ async def get_issue_complexity(issue_number: str, role: str | None = None) -> di
     project_dir = resolve_project_dir_or_none(default_project_dir=get_default_project_dir())
     cfg = load_config(project_dir)
 
-    # One tracker read serves the complexity fallback and the suitability warning, started up front so the
-    # DB lookup below overlaps it.
+    # One tracker read serves the tier and the suitability warning.
     task_future = asyncio.ensure_future(_fetch_task_or_none(cfg, issue_number))
     suitability_future = asyncio.ensure_future(_display_suitability(issue_number, role, project_dir, cfg, task_future))
     try:
-        # 1. Check DB for existing assessment
-        complexity_str: str | None = None
-        try:
-            async with await get_session(project_dir) as session:
-                row = (
-                    await session.execute(
-                        select(TaskAssessmentRecord.estimated_complexity)
-                        .where(TaskAssessmentRecord.issue_number == issue_number)
-                        .order_by(TaskAssessmentRecord.assessed_at.desc())
-                        .limit(1)
-                    )
-                ).scalar_one_or_none()
-        except (SQLAlchemyError, OSError):
-            # The stored assessment is only a shortcut: without it the on-the-fly assessment below still answers.
-            log.warning("complexity.assessment_lookup_failed", issue=issue_number, exc_info=True)
-        else:
-            if row:
-                complexity_str = row
-
-        # 2. Compute on-the-fly if no DB record
-        if complexity_str is None:
-            complexity_str = ComplexityTier.MODERATE.value
-            task = await task_future
-            if task is not None:
-                try:
-                    complexity_str = assess_complexity(
-                        task.title,
-                        task.description or "",
-                        labels=list(task.labels or []),
-                    ).value
-                except Exception:  # noqa: BLE001 (complexity assessment falls back to the moderate tier)
-                    log.debug("complexity.assess_fallback_failed", issue=issue_number, exc_info=True)
-
+        complexity_str = await _resolve_tier(issue_number, project_dir, await _task_within_display_timeout(task_future))
         suitability = await suitability_future
     finally:
         for pending in (suitability_future, task_future):
