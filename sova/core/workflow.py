@@ -1113,7 +1113,7 @@ class WorkflowEngine:
             task_run = await session.get(TaskRun, self._task_run_id)
             if task_run:
                 task_run.status = status.value
-                task_run.total_cost_usd = self._ctx.cost_usd
+                task_run.total_cost_usd = self._ctx.own_cost_usd
                 if error:
                     task_run.error_message = error
                 if status in (TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.PAUSED, TaskStatus.AWAITING_APPROVAL):
@@ -1125,7 +1125,7 @@ class WorkflowEngine:
             task_run = await session.get(TaskRun, self._task_run_id)
             if task_run:
                 task_run.branch_name = self._ctx.branch_name
-                task_run.total_cost_usd = Decimal(str(self._ctx.cost_usd))
+                task_run.total_cost_usd = self._ctx.own_cost_usd
                 if self._ctx.worktree_dir:
                     task_run.worktree_path = str(self._ctx.worktree_dir)
                 if self._ctx.pr_number:
@@ -1157,7 +1157,7 @@ class WorkflowEngine:
         async with await get_session(self._ctx.project_dir) as session, session.begin():
             task_run = await session.get(TaskRun, self._task_run_id)
             if task_run:
-                task_run.total_cost_usd = self._ctx.cost_usd
+                task_run.total_cost_usd = self._ctx.own_cost_usd
                 task_run.branch_name = self._ctx.branch_name
                 task_run.pr_number = self._ctx.pr_number
                 if self._ctx.worktree_dir:
@@ -1193,7 +1193,7 @@ class WorkflowEngine:
                 summary=f"Step '{step_name}' awaiting approval: {result.summary}",
                 details={
                     "step": step_name,
-                    "cost_usd": str(self._ctx.cost_usd),
+                    "cost_usd": str(self._ctx.own_cost_usd),
                     "task_run_id": self._task_run_id,
                 },
                 next_actions=result.handoff_actions or [],

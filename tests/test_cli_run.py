@@ -202,6 +202,15 @@ class TestRunResume:
         assert result.exit_code == 1
         assert f"Cannot resume: Run #{run_id} is for issue #7, not #42" in result.stderr
 
+    def test_a_resume_cannot_reuse_the_resumed_run_as_its_own_row(self, run_project: Path) -> None:
+        # Issue #1373: the new run stores only its own spend, which would overwrite the resumed row's.
+        run_id = asyncio.run(_seed_run(run_project, issue_number="42", status="failed"))
+
+        result = _run("42", "--resume", str(run_id), "--run-id", str(run_id), project=run_project)
+
+        assert result.exit_code == 2
+        assert "--run-id must name a new run" in result.stderr
+
     def test_a_running_run_cannot_be_resumed(self, run_project: Path) -> None:
         run_id = asyncio.run(_seed_run(run_project, issue_number="42", status="running"))
 

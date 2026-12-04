@@ -183,7 +183,11 @@ class ExecutionContext:
     pr_url: str = ""
     test_baseline_path: Path | None = None
     session_id: str | None = None
+    # Cumulative across a --resume chain, so the per-run runaway guard (agent.max_budget) sees the whole chain.
     cost_usd: Decimal = Decimal("0")
+    # The resumed chain's spend that seeded cost_usd. Each earlier run's row already holds its own share, so this
+    # run stores only own_cost_usd (issue #1373); zero for a run that resumes nothing.
+    prior_cost_usd: Decimal = Decimal("0")
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -493,6 +497,12 @@ class ExecutionContext:
             turns=self.turns,
             turns_reported_calls=self.turns_reported_calls,
         )
+
+    @property
+    def own_cost_usd(self) -> Decimal:
+        """This run's own spend: cost_usd without the resumed chain's seed, the figure its TaskRun stores."""
+        # Decimal(str(...)) keeps a float cost_usd (a raw SDK total) from raising TypeError against the Decimal seed.
+        return Decimal(str(self.cost_usd)) - Decimal(str(self.prior_cost_usd))
 
     @property
     def is_budget_exceeded(self) -> bool:
