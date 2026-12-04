@@ -1395,7 +1395,18 @@ class TestResearchStep:
                 "42", f"{expected_write}\n\n## Research\n\n**Complexity**: simple\n"
             )
 
-    async def test_text_only_provider_without_section_fails_and_writes_nothing(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("text", "truncated", "error_fragment"),
+        [
+            ("I could not finish.", False, "## Research"),
+            # A known-cut preview with no complete copy must not publish a partial section.
+            ("## Research\n\n**Complexity**: simple\n\n### Risks\n\n- cut mid", True, "cut short"),
+        ],
+        ids=["no-section", "truncated-without-full-text"],
+    )
+    async def test_text_only_provider_without_usable_section_fails_and_writes_nothing(
+        self, text: str, truncated: bool, error_fragment: str, tmp_path: Path
+    ) -> None:
         from decimal import Decimal
         from unittest.mock import patch
 
@@ -1403,7 +1414,7 @@ class TestResearchStep:
         from sova.llm.models import LLMResult
 
         ctx = self._research_ctx(tmp_path, "Original body.")
-        agent_out = LLMResult(text="I could not finish.", model="m", cost_usd=Decimal("0"))
+        agent_out = LLMResult(text=text, model="m", cost_usd=Decimal("0"), truncated=truncated)
         with (
             patch("sova.core.steps.research.get_provider", return_value=self._text_only_provider()),
             patch("sova.core.steps.research.dispatch_runtime_prompt", new_callable=AsyncMock, return_value=agent_out),
@@ -1411,8 +1422,79 @@ class TestResearchStep:
             result = await ResearchStep().execute(ctx)
 
         assert not result.success
-        assert "## Research" in result.error
+        assert error_fragment in result.error
         ctx.adapter.edit_body.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("text", "full_text", "success"),
+        [
+            # A non-Codex result carries the section in `text` alone.
+            ("## Research\n\n**Complexity**: simple\n", None, True),
+            # `full_text` takes precedence: a section only in the preview is not published.
+            ("## Research\n\n**Complexity**: simple\n", "I could not finish.", False),
+            # A None `text` reports no assessment instead of raising.
+            (None, None, False),
+        ],
+        ids=["text-only", "full-text-without-section", "none-text"],
+    )
+    async def test_research_output_source_precedence(
+        self, text: str | None, full_text: str | None, success: bool, tmp_path: Path
+    ) -> None:
+        from decimal import Decimal
+        from unittest.mock import patch
+
+        from sova.core.steps.research import ResearchStep
+        from sova.llm.models import LLMResult
+
+        ctx = self._research_ctx(tmp_path, "Original body.")
+        agent_out = LLMResult(text=text, model="m", cost_usd=Decimal("0"), full_text=full_text)  # type: ignore[arg-type]
+        with (
+            patch("sova.core.steps.research.get_provider", return_value=self._text_only_provider()),
+            patch("sova.core.steps.research.dispatch_runtime_prompt", new_callable=AsyncMock, return_value=agent_out),
+        ):
+            result = await ResearchStep().execute(ctx)
+
+        assert result.success is success
+        if success:
+            ctx.adapter.edit_body.assert_awaited_once()
+        else:
+            ctx.adapter.edit_body.assert_not_awaited()
+
+    async def test_long_codex_assessment_reaches_the_tracker_whole(self, tmp_path: Path) -> None:
+        """A Codex assessment past the stream preview cap is written with its final section intact."""
+        import json
+        from unittest.mock import patch
+
+        from sova.core.steps.research import ResearchStep
+        from sova.ipc.codex import _MAX_CONTENT_CHARS, CodexStreamParser
+
+        fake_secret = "abcd1234" + "efgh5678ijkl"  # split so the secrets scan does not flag the fixture
+        assessment = (
+            "## Research\n\n**Complexity**: moderate\n\n### Findings\n\n"
+            + "- finding line about the code\n" * (_MAX_CONTENT_CHARS // 20)
+            + f"\n### Recommended Approach\n\nFinal step api_key={fake_secret} keeps its ending."
+        )
+        parser = CodexStreamParser()
+        parser.parse_line(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": assessment}}))
+        event = parser.parse_line(json.dumps({"type": "turn.completed", "usage": {}}))
+        assert event is not None
+        assert event.result is not None
+        assert event.result.truncated
+
+        ctx = self._research_ctx(tmp_path, "Original body.")
+        with (
+            patch("sova.core.steps.research.get_provider", return_value=self._text_only_provider()),
+            patch(
+                "sova.core.steps.research.dispatch_runtime_prompt", new_callable=AsyncMock, return_value=event.result
+            ),
+        ):
+            result = await ResearchStep().execute(ctx)
+
+        assert result.success
+        written = ctx.adapter.edit_body.call_args.args[1]
+        assert written.rstrip().endswith("keeps its ending.")
+        assert "### Recommended Approach" in written
+        assert fake_secret not in written
 
     @pytest.mark.parametrize(
         ("body", "success"),

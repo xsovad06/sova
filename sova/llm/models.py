@@ -133,6 +133,13 @@ class LLMResult:
     # a length-based check on `text` miss exactly the inputs it exists to
     # catch. Always False on every non-Codex result.
     truncated: bool = False
+    # Codex-only: the last agent message redacted but not capped, for a
+    # caller that treats the result as the turn's full answer (the research
+    # step) rather than a display preview. None on every non-Codex result,
+    # whose `text` is already the whole answer, and on a turn with no agent
+    # message. A result with `truncated` set and no `full_text` has lost the
+    # end of its answer.
+    full_text: str | None = None
     # Name of the model-ignoring AgentRuntime that produced this result (today
     # only Codex), set by agent_dispatch._dispatch_to_runtime. None for every
     # LLMProvider call and for a runtime that runs the model SOVA chose (Claude
@@ -262,7 +269,7 @@ def accumulate_llm_result(previous: LLMResult | None, latest: LLMResult) -> LLMR
     ``CodexStreamParser._reset_for_turn``). Keeping only the first or last
     terminal event therefore drops every other turn's spend. Descriptive
     fields (``text``, ``model``, ``session_id``, ``stop_reason``,
-    ``truncated``) come from *latest*, since those describe what just
+    ``truncated``, ``full_text``) come from *latest*, since those describe what just
     happened rather than a running total; cost, token counts, elapsed
     duration and compression counters are all summed, including
     ``tokens_saved``/``pre_compression_input_tokens``: no multi-turn source
