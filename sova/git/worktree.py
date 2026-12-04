@@ -381,6 +381,41 @@ async def resolve_worktree_conflict(
     return wt_path
 
 
+# A TaskRun in one of these states has no agent process behind it.
+_TERMINAL_RUN_STATES = frozenset({"done", "failed", "rejected", "interrupted", "paused", "stopped"})
+
+
+async def active_agent_worktrees(*, project_dir: Path | None = None) -> dict[str, int]:
+    """Map each worktree a live agent runs in (resolved path) to that agent's PID.
+
+    Reads the non-terminal TaskRun rows that name a worktree and a PID, and
+    keeps those whose process is alive. Raises ``RuntimeError`` when the
+    database cannot be read: a caller deciding whether a worktree is safe to
+    change must not read "no agent" from a failed query.
+    """
+    from sqlalchemy import select
+
+    from sova.db.models import TaskRun
+
+    active: dict[str, int] = {}
+    try:
+        async with await get_session(project_dir=project_dir) as session:
+            stmt = select(TaskRun).where(
+                TaskRun.worktree_path != "",
+                TaskRun.worktree_path.isnot(None),
+                TaskRun.status.notin_(_TERMINAL_RUN_STATES),
+                TaskRun.pid.isnot(None),
+            )
+            result = await session.execute(stmt)
+            for run_record in result.scalars().all():
+                if run_record.pid and is_process_alive(run_record.pid):
+                    active.setdefault(str(Path(run_record.worktree_path).resolve()), run_record.pid)
+    except (OSError, RuntimeError, SQLAlchemyError) as exc:
+        log.warning("worktree.active_agent_check_failed", exc_info=True)
+        raise RuntimeError(f"Cannot read which worktrees have a running agent: {exc}") from exc
+    return active
+
+
 async def check_worktree_active_agent(worktree_path: Path, *, project_dir: Path | None = None) -> int | None:
     """Check if an agent is actively using a worktree.
 
@@ -390,35 +425,13 @@ async def check_worktree_active_agent(worktree_path: Path, *, project_dir: Path 
     Returns:
         The PID of the active agent, or ``None`` if no active agent found.
     """
-    from sqlalchemy import select
-
-    from sova.db.models import TaskRun
-
-    _TERMINAL = frozenset({"done", "failed", "rejected", "interrupted", "paused", "stopped"})
-    resolved = str(worktree_path.resolve())
-
     try:
-        async with await get_session(project_dir=project_dir) as session:
-            stmt = select(TaskRun).where(
-                TaskRun.worktree_path != "",
-                TaskRun.worktree_path.isnot(None),
-                TaskRun.status.notin_(_TERMINAL),
-                TaskRun.pid.isnot(None),
-            )
-            result = await session.execute(stmt)
-            runs = result.scalars().all()
-
-            for run_record in runs:
-                run_wt = str(Path(run_record.worktree_path).resolve())
-                if run_wt == resolved and run_record.pid and is_process_alive(run_record.pid):
-                    return run_record.pid
-    except (OSError, RuntimeError, SQLAlchemyError):
-        log.warning("worktree.active_agent_check_failed", path=str(worktree_path), exc_info=True)
+        active = await active_agent_worktrees(project_dir=project_dir)
+    except RuntimeError:
         raise RuntimeError(
             f"Cannot verify worktree safety for {worktree_path}: DB query failed. Refusing to remove (fail-closed)."
-        )
-
-    return None
+        ) from None
+    return active.get(str(worktree_path.resolve()))
 
 
 async def cleanup_worktree(worktree_path: Path, *, cwd: Path | None = None) -> None:
@@ -598,8 +611,8 @@ def ensure_claude_artifacts(
     *,
     dirs: tuple[str, ...] = _CLAUDE_DIRS,
     files: tuple[str, ...] = _CLAUDE_FILES,
-) -> None:
-    """Copy .claude/ artifacts that are gitignored but needed by agents.
+) -> list[str]:
+    """Copy .claude/ artifacts that are gitignored but needed by agents, returning the ones that failed to copy.
 
     Projects that gitignore ``.claude/`` (the standard pattern for SOVA-installed
     projects) end up with worktrees missing slash commands, rules, skills, and config.
@@ -620,8 +633,11 @@ def ensure_claude_artifacts(
     Safe to call repeatedly. Called at worktree creation and after operations
     that may destroy ``.claude/`` (e.g. rebase stash pop conflicts). ``dirs``
     and ``files`` narrow what is copied, for a caller that only wants to
-    refresh part of an existing copy.
+    refresh part of an existing copy. The returned names (``commands``,
+    ``settings.json``, ``CLAUDE.md``) are the artifacts a copy failure left
+    unrefreshed, each also logged; an empty list means every copy succeeded.
     """
+    failed: list[str] = []
     root_claude_md = project_dir / "CLAUDE.md"
     wt_claude_md = worktree_path / "CLAUDE.md"
     if root_claude_md.is_file() and not wt_claude_md.is_file():
@@ -629,10 +645,11 @@ def ensure_claude_artifacts(
             shutil.copy2(root_claude_md, wt_claude_md)
         except OSError:
             log.warning("worktree.copy_claude_md.failed", exc_info=True)
+            failed.append("CLAUDE.md")
 
     claude_src = project_dir / ".claude"
     if not claude_src.is_dir():
-        return
+        return failed
 
     claude_dst = worktree_path / ".claude"
     claude_dst.mkdir(exist_ok=True)
@@ -672,6 +689,7 @@ def ensure_claude_artifacts(
                 )
             except OSError:
                 log.warning("worktree.copy_claude_dir.failed", dir=dirname, exc_info=True)
+                failed.append(dirname)
 
     for filename in files:
         src = claude_src / filename
@@ -684,8 +702,11 @@ def ensure_claude_artifacts(
                 shutil.copy2(src, claude_dst / filename)
             except OSError:
                 log.warning("worktree.copy_claude_file.failed", file=filename, exc_info=True)
+                failed.append(filename)
 
-    _mirror_runtime_skills(project_dir, worktree_path)
+    if not _mirror_runtime_skills(project_dir, worktree_path):
+        failed.append("runtime-skills")
+    return failed
 
 
 _copy_claude_artifacts = ensure_claude_artifacts
@@ -715,7 +736,7 @@ def _active_runtime_skills_dirs(project_dir: Path) -> tuple[Path, RuntimeAdapter
     return src, adapter
 
 
-def _mirror_runtime_skills(project_dir: Path, worktree_path: Path) -> None:
+def _mirror_runtime_skills(project_dir: Path, worktree_path: Path) -> bool:
     """Mirror the active runtime adapter's own skills directory into the worktree.
 
     ``.claude/skills`` is already handled by the main copy loop above (read by
@@ -726,17 +747,19 @@ def _mirror_runtime_skills(project_dir: Path, worktree_path: Path) -> None:
     agent for that runtime with zero skills, since this mirror didn't exist.
     Reuses the same tracked-and-present guard as the ``.claude/`` copy above,
     so a branch-tracked copy in the worktree is never overwritten.
+
+    Returns False when the copy failed (logged), True otherwise, including when there is nothing to mirror.
     """
     resolved = _active_runtime_skills_dirs(project_dir)
     if resolved is None:
-        return
+        return True
     src, adapter = resolved
     if not src.is_dir():
-        return
+        return True
 
     dst = adapter.skills_dir(worktree_path)
     if dst is None:
-        return
+        return True
     dst.mkdir(parents=True, exist_ok=True)
 
     root_name = src.relative_to(project_dir).parts[0]
@@ -761,6 +784,8 @@ def _mirror_runtime_skills(project_dir: Path, worktree_path: Path) -> None:
         )
     except OSError:
         log.warning("worktree.copy_runtime_skills.failed", runtime=adapter.name, exc_info=True)
+        return False
+    return True
 
 
 def _is_file_safe(path: Path) -> bool:
@@ -984,10 +1009,10 @@ async def ensure_worktree_usable(
     else:
         # Refresh even when nothing is missing: in a project that gitignores
         # .claude/, a copy made when the worktree was created is never updated
-        # by a later `sova commands update` in the primary checkout, so a
-        # reused worktree would run (and the stale-command check would block
-        # on) the recipe it was created with. Only the SOVA-rendered subset,
-        # and ensure_claude_artifacts() still skips whatever the branch tracks.
+        # by a later sync in the primary checkout unless the worktree was idle
+        # then (sova.git.artifact_refresh), so a reused worktree could run the
+        # recipe it was created with. Only the SOVA-rendered subset, and
+        # ensure_claude_artifacts() still skips whatever the branch tracks.
         dirs, files = _SOVA_RENDERED_CLAUDE_DIRS, ()
     try:
         # Runs the shutil-based copy off the event loop: repopulating
@@ -1002,7 +1027,8 @@ async def ensure_worktree_usable(
             log.error("worktree.reuse_repopulate_failed", path=str(worktree_path), exc_info=True)
             return None
         # Nothing was missing, so the worktree is still usable with its
-        # existing copies; the stale-command check judges those on its own.
+        # existing copies; start_command() replaces a stale one with SOVA's
+        # current recipe.
         # Only the mkdir of .claude/ can raise here: ensure_claude_artifacts()
         # logs its own copy failures (worktree.copy_claude_dir.failed and
         # copy_claude_file.failed), which are the signal for a copy that did
