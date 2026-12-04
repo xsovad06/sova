@@ -33,7 +33,7 @@ _FAILURE_LOG_TTL_SECONDS = 300.0
 # Keyed by Jira base URL, project key, the credentials that fetched the tickets (the token only as a hash) and
 # the mappings that shaped them, so one project's tickets never answer a row of a project that would see or
 # read them differently, and a credential or mapping edit misses instead of serving the old view.
-_CacheKey = tuple[str, str, str, str, frozenset[tuple[str, str]], frozenset[tuple[str, str]]]
+_CacheKey = tuple[str, str, str, str, tuple[tuple[str, str], ...], frozenset[tuple[str, str]]]
 # Value: (fetched at, keys requested, tickets found by key).
 _cache: dict[_CacheKey, tuple[float, frozenset[str], dict[str, Task]]] = {}
 
@@ -61,7 +61,7 @@ async def lookup_jira_tickets(cfg: ProjectConfig, keys: Collection[str]) -> dict
         ts.jira_project_key.upper(),
         ts.jira_email,
         hashlib.sha256(ts.jira_api_token.encode()).hexdigest(),
-        frozenset(ts.jira_priority_mapping.items()),
+        tuple(ts.jira_priority_mapping.items()),
         frozenset(ts.jira_status_mapping.items()),
     )
     project = f"{cache_key[0]}|{cache_key[1]}"

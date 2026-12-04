@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import itertools
+import json
 import math
 import re
 from collections.abc import Callable, Iterable
@@ -237,6 +239,20 @@ class JiraAdapter(TaskAdapter):
                 effective[jira_status] = TaskState(state_str)
         self._status_mapping = effective
         self._priority_mapping = priority_mapping or {}
+
+        # Two SOVA projects can share a Jira project key but see different issues or interpret their fields
+        # differently. Keep credentials and JQL out of the cache key itself.
+        # Priority.lookup_jira uses the first matching override, so its mapping order is significant.
+        scope = (
+            self.base_url,
+            email,
+            api_token,
+            component,
+            jql_filter,
+            sorted(effective.items()),
+            self._priority_mapping,
+        )
+        self.graph_cache_scope = hashlib.sha256(json.dumps(scope).encode("utf-8")).hexdigest()
 
         credentials = base64.b64encode(f"{email}:{api_token}".encode()).decode()
         self._headers = {

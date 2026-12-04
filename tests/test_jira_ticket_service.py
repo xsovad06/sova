@@ -65,15 +65,17 @@ class TestLookupJiraTickets:
             {"jira_api_token": "other-token"},
             {"jira_email": "other@example.test"},
             {"jira_priority_mapping": {"P1 - Urgent": "critical"}},
+            {"jira_priority_mapping": {"Urgent": "high", "P1 - Urgent": "critical"}},
             {"jira_status_mapping": {"Triage": "backlog"}},
         ],
-        ids=["token", "email", "priority-mapping", "status-mapping"],
+        ids=["token", "email", "priority-mapping", "priority-precedence", "status-mapping"],
     )
     async def test_a_different_credential_or_mapping_misses_the_cache(self, adapter: MagicMock, change: dict) -> None:
-        other = _cfg()
-        other.task_source = other.task_source.model_copy(update=change)
+        first = _cfg()
+        first.task_source.jira_priority_mapping = {"P1 - Urgent": "critical", "Urgent": "high"}
+        other = first.model_copy(update={"task_source": first.task_source.model_copy(update=change)})
 
-        await lookup_jira_tickets(_cfg(), {"ARVAC-1"})
+        await lookup_jira_tickets(first, {"ARVAC-1"})
         await lookup_jira_tickets(other, {"ARVAC-1"})
 
         assert adapter.get_tasks_by_keys.await_count == 2

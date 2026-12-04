@@ -36,7 +36,7 @@ log = get_logger(component="supervisor.dependency_graph")
 
 _GRAPH_CACHE_TTL = 180.0  # 3 minutes
 GRAPH_CACHE_TTL = _GRAPH_CACHE_TTL  # public alias: how long a consumer may see a stale graph
-_graph_cache: dict[str, tuple[float, DependencyGraph]] = {}  # repo -> (monotonic_ts, graph)
+_graph_cache: dict[str, dict[str, tuple[float, DependencyGraph]]] = {}  # repo/project -> scope -> (monotonic_ts, graph)
 # Bumped by every invalidation of a repo. A build captures it before its first await and caches only if
 # it is unchanged, so a fetch that began before an invalidation (an agent spawn or epic close) cannot put
 # its pre-invalidation snapshot back for the rest of the TTL.
@@ -162,9 +162,8 @@ class DependencyGraph:
     """DAG of issue dependencies with readiness checks and traversal.
 
     Built from issue bodies via the adapter layer, plus the tracker's native blocking relationships
-    (*native_blockers*) where the tracker has them.  No DB tables. Graphs are
-    cached per-repo for ``_GRAPH_CACHE_TTL`` seconds (180s) and invalidated
-    on agent spawn or epic close. Milestone-filtered builds bypass the cache.
+    (*native_blockers*) where the tracker has them. Graphs share a cache per repository and issue listing
+    scope. An agent spawn or epic close invalidates the repository. Milestone-filtered builds bypass the cache.
 
     *unverified* names the issues whose native relationships could not be read: their blockers are
     unknown, so `assess_suitability()` and `check_dependency_gate()` hold them as blocked.
@@ -705,17 +704,18 @@ async def build_dependency_graph(
     marked unverified on the graph. Only the listed open issues are read: every open issue is listed
     unless *milestone* narrows the build, and a closed issue is never a candidate to hold.
 
-    Results are cached per-repo for ``_GRAPH_CACHE_TTL`` seconds. Milestone-
-    filtered builds bypass the cache (rare, manual-only path).
+    Results are cached per repository and issue listing scope for ``_GRAPH_CACHE_TTL`` seconds.
+    Invalidating a repository or Jira project drops every scope. Milestone-filtered builds bypass the cache.
     """
     repo_key = getattr(adapter, "repo", "") or getattr(adapter, "project_key", "") or ""
+    scope = getattr(adapter, "graph_cache_scope", "")
     cacheable = not milestone and bool(repo_key)
     # setdefault, not get: the key must exist before the awaits below so a concurrent
     # invalidate_graph_cache() can see and bump it.
     generation = _graph_cache_generation.setdefault(repo_key, 0) if cacheable else 0
     if cacheable:
         now = time.monotonic()
-        cached = _graph_cache.get(repo_key)
+        cached = _graph_cache.get(repo_key, {}).get(scope)
         if cached is not None and (now - cached[0]) < _GRAPH_CACHE_TTL:
             log.debug("build_dependency_graph.cached", repo=repo_key, age_s=round(now - cached[0], 1))
             return cached[1]
@@ -806,5 +806,10 @@ async def build_dependency_graph(
     )
     # Still returned when an invalidation raced it: this caller asked before it, only the cache must not keep it.
     if cacheable and _graph_cache_generation.get(repo_key, 0) == generation:
-        _graph_cache[repo_key] = (time.monotonic(), graph)
+        now = time.monotonic()
+        scopes = {
+            key: entry for key, entry in _graph_cache.get(repo_key, {}).items() if now - entry[0] < _GRAPH_CACHE_TTL
+        }
+        scopes[scope] = (now, graph)
+        _graph_cache[repo_key] = scopes
     return graph
