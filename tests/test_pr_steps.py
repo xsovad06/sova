@@ -837,6 +837,23 @@ class TestHandoffToReviewerStep:
         handoff = mock_file.call_args[0][1]
         assert handoff.next_actions[0].auto_execute is False
 
+    async def test_resumed_run_handoff_carries_only_its_own_spend(self, tmp_path: Path) -> None:
+        """Issue #1373: stale-run recovery stores the handoff's cost_usd on the run, so it must exclude the seed."""
+        from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
+
+        ctx = _make_ctx(
+            tmp_path, adapter=_mock_adapter(), pr_number=42, cost_usd=Decimal("5.50"), prior_cost_usd=Decimal("4.00")
+        )
+
+        with (
+            patch("sova.core.steps._handoff_helpers.write_handoff", new_callable=AsyncMock),
+            patch("sova.core.steps._handoff_helpers.write_handoff_file") as mock_file,
+            patch("sova.core.steps._handoff_helpers.notify"),
+        ):
+            await HandoffToReviewerStep().execute(ctx)
+
+        assert mock_file.call_args[0][1].details["cost_usd"] == "1.50"
+
     async def test_can_skip_when_completed(self, tmp_path: Path) -> None:
         from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
 

@@ -18,8 +18,11 @@ from sova.db.session import get_session
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
     from sova.config.models import RolesConfig
     from sova.core.context import ExecutionContext
+    from sova.db.models import TaskRun
 
 console = Console(stderr=True)
 log = get_logger(component="cli.run")
@@ -45,6 +48,11 @@ def run_issue(
     """Run the agent workflow for a single issue or a project-scope role."""
     if not issue and not role:
         console.print("[red]Either an issue number or --role is required.[/red]")
+        raise typer.Exit(code=2)
+    if run_id is not None and run_id == resume:
+        # A resume writes the new run's own spend to --run-id and seeds the runaway guard with the resumed chain
+        # (issue #1373). The same row for both would overwrite that row's earlier spend.
+        console.print("[red]--run-id must name a new run, not the run passed to --resume.[/red]")
         raise typer.Exit(code=2)
     try:
         asyncio.run(
@@ -143,6 +151,7 @@ async def _run_workflow(
     if not issue:
         run_label = f"{actual_role}-{int(time.time())}"
 
+    seed_cost = checkpoint.get("cost_usd", Decimal("0"))
     ctx = ExecutionContext(
         project_dir=resolved_dir,
         config=config,
@@ -158,7 +167,8 @@ async def _run_workflow(
         branch_name=checkpoint.get("branch_name", ""),
         worktree_dir=checkpoint.get("worktree_dir"),
         pr_number=pr_number or checkpoint.get("pr_number"),
-        cost_usd=checkpoint.get("cost_usd", Decimal("0")),
+        cost_usd=seed_cost,
+        prior_cost_usd=seed_cost,
         task_run_id=task_run_id,
         confidence_score=checkpoint.get("confidence_score"),
         confidence_details=checkpoint.get("confidence_details"),
@@ -170,9 +180,6 @@ async def _run_workflow(
         console.print(f"[bold]Resuming workflow for {ctx.display_label} from run #{resume_run_id}[/bold]")
     else:
         console.print(f"[bold]Starting workflow for {ctx.display_label}[/bold]")
-
-    # A resume seeds ctx.cost_usd with the prior run's cost, which stays recorded on that run.
-    prior_cost = ctx.cost_usd
 
     _install_sigterm_handler(task_run_id)
 
@@ -188,13 +195,13 @@ async def _run_workflow(
         # which records the cost itself, instead of cancelling the write with nothing to replace it.
         # ctx.task_run_id, not task_run_id: dispatch() opens a TaskRun for a role outside WorkflowEngine
         # when none was passed (issue #1403), and its cost belongs there too.
-        await _persist_run_cost(ctx, ctx.task_run_id, prior_cost)
+        await _persist_run_cost(ctx, ctx.task_run_id)
     except asyncio.CancelledError:
-        await asyncio.shield(_handle_sigterm_shutdown(ctx, ctx.task_run_id, prior_cost))
+        await asyncio.shield(_handle_sigterm_shutdown(ctx, ctx.task_run_id))
         raise
     except Exception:
         # A role that raised after spending still owes its cost to the TaskRun.
-        await _persist_run_cost(ctx, ctx.task_run_id, prior_cost)
+        await _persist_run_cost(ctx, ctx.task_run_id)
         raise
     finally:
         release_lease(lease)
@@ -260,7 +267,7 @@ async def _refuse_unsuitable_issue(issue: str, role: str | None, project_dir: Pa
         raise typer.Exit(code=1)
 
 
-async def _persist_run_cost(ctx: ExecutionContext, task_run_id: int | None, prior_cost: Decimal) -> None:
+async def _persist_run_cost(ctx: ExecutionContext, task_run_id: int | None) -> None:
     """Record this run's own spend on the TaskRun after ``dispatch()`` returns or raises.
 
     WorkflowEngine writes ``total_cost_usd`` itself, but only for the roles it runs (developer,
@@ -271,13 +278,13 @@ async def _persist_run_cost(ctx: ExecutionContext, task_run_id: int | None, prio
     figure and is left untouched (no double count), and a context with no spend never zeroes a
     cost the dashboard finalizer stored from the runtime stream.
 
-    The recorded figure is ``ctx.cost_usd - prior_cost``: on ``--resume`` the context starts from the
-    prior run's cost, which that run's own row already holds, so storing the cumulative total here
-    would count it twice in the per-issue budget sum.
+    The recorded figure is ``ctx.own_cost_usd``: on ``--resume`` the context starts from the
+    resumed chain's spend, which those runs' own rows already hold, so storing the cumulative total
+    here would count it twice in the per-issue budget sum.
 
     A failed write is logged, not raised: it must not replace the role's own outcome.
     """
-    run_cost = ctx.cost_usd - prior_cost
+    run_cost = ctx.own_cost_usd
     if task_run_id is None or run_cost <= 0:
         return
 
@@ -295,17 +302,15 @@ async def _persist_run_cost(ctx: ExecutionContext, task_run_id: int | None, prio
         log.warning("run.cost_persist_failed", run_id=task_run_id, cost_usd=str(run_cost), exc_info=True)
 
 
-async def _handle_sigterm_shutdown(
-    ctx: ExecutionContext, task_run_id: int | None, prior_cost: Decimal = Decimal("0")
-) -> None:
+async def _handle_sigterm_shutdown(ctx: ExecutionContext, task_run_id: int | None) -> None:
     """Best-effort cleanup during the SIGTERM->SIGKILL grace period.
 
     Commits any partial work (tracked and new files) so a terminated process
     does not lose in-progress edits, and (when this run is DB-tracked via
     --run-id) records elapsed cost so a delayed or absent external finalizer
     still sees accurate numbers. Only this run's own spend is stored
-    (``ctx.cost_usd - prior_cost``): a resume starts from the prior run's cost,
-    which that run's row already holds. Status is deliberately left untouched here:
+    (``ctx.own_cost_usd``): a resume starts from the resumed chain's
+    spend, which those runs' rows already hold. Status is deliberately left untouched here:
     whichever process classifies the final exit (the dashboard's
     _finalize_task_run, or the liveness sweep for a standalone run with no
     dashboard) decides "stopped" vs "interrupted" vs "failed" from the exit
@@ -343,7 +348,7 @@ async def _handle_sigterm_shutdown(
         async with await get_session(ctx.project_dir) as session, session.begin():
             task_run = await session.get(TaskRun, task_run_id)
             if task_run is not None:
-                task_run.total_cost_usd = ctx.cost_usd - prior_cost
+                task_run.total_cost_usd = ctx.own_cost_usd
     except Exception:  # noqa: BLE001 (best-effort cleanup during shutdown must not raise)
         log.warning("run.sigterm_db_update_failed", run_id=task_run_id, exc_info=True)
 
@@ -420,18 +425,55 @@ async def _load_checkpoint(run_id: int, issue: str) -> dict:
                     worktree_dir = wt
 
             assessment = task_run.assessment_json or {}
+            chain_cost = await _resume_chain_cost(session, task_run)
 
             return {
                 "completed_steps": completed_steps,
                 "branch_name": task_run.branch_name or "",
                 "worktree_dir": worktree_dir,
                 "pr_number": task_run.pr_number,
-                "cost_usd": task_run.total_cost_usd or Decimal("0"),
+                "cost_usd": chain_cost,
                 "role": task_run.role,
                 "confidence_score": assessment.get("confidence_score"),
                 "confidence_details": assessment.get("confidence_details"),
                 ADDRESS_CYCLE_KEY: assessment.get(ADDRESS_CYCLE_KEY),
             }
+
+
+async def _resume_chain_cost(session: AsyncSession, task_run: TaskRun) -> Decimal:
+    """The spend of *task_run* and every run it resumed, following ``resumed_from_id`` (issue #1373).
+
+    Each run stores only its own spend, so the resumed run's row alone would hide what the runs before it spent
+    from the per-run runaway guard the sum seeds. A missing ancestor, or one recorded for another issue, ends the
+    walk with a warning (the seed then undercounts rather than failing the resume or charging another issue's
+    spend), and a cycle ends it at the first repeated run.
+    """
+    from sova.db.models import TaskRun
+
+    resumed_run_id = task_run.id
+    total = Decimal("0")
+    visited: set[int] = set()
+    run: TaskRun | None = task_run
+    while run is not None and run.id not in visited:
+        visited.add(run.id)
+        if run.total_cost_usd is not None:
+            total += run.total_cost_usd
+        parent_id = run.resumed_from_id
+        if parent_id is None:
+            break
+        run = await session.get(TaskRun, parent_id)
+        if run is None:
+            log.warning("run.resume_chain_parent_missing", run_id=resumed_run_id, missing_run_id=parent_id)
+        elif run.issue_number != task_run.issue_number:
+            log.warning(
+                "run.resume_chain_parent_other_issue",
+                run_id=resumed_run_id,
+                parent_run_id=parent_id,
+                parent_issue=run.issue_number,
+            )
+            break
+    log.info("run.resume_cost_seed", run_id=resumed_run_id, cost_usd=str(total), chain_length=len(visited))
+    return total
 
 
 def watch(

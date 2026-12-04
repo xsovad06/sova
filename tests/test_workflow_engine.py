@@ -1721,12 +1721,14 @@ class TestCheckpointResume:
         assert result.steps_skipped == 0
         assert result.steps_completed == 2
 
-    async def test_resume_preserves_cost_from_context(self, tmp_path: Path) -> None:
-        """Resumed run's budget check uses pre-loaded cost."""
+    @pytest.mark.parametrize("prior_cost_usd", [Decimal("0"), Decimal("100")], ids=["seed-unset", "seed-set"])
+    async def test_resume_preserves_cost_from_context(self, tmp_path: Path, prior_cost_usd: Decimal) -> None:
+        """Resumed run's budget check uses pre-loaded cost, whether or not it is marked as the resume seed."""
         ctx = _make_ctx(
             tmp_path,
             completed_steps=frozenset({"step_a"}),
             cost_usd=Decimal("100"),
+            prior_cost_usd=prior_cost_usd,
         )
         ctx.config.agent.max_budget = Decimal("50")
 
@@ -1739,6 +1741,73 @@ class TestCheckpointResume:
         assert not result.success
         assert result.final_status == TaskStatus.PAUSED
         assert "Budget exceeded" in (result.error or "")
+
+    async def test_resume_chain_stores_each_runs_own_spend_and_sums_once(self, tmp_path: Path) -> None:
+        """Issue #1373: runs a, b, c of one resume chain store a, b and c; the resume seed and the
+        per-issue budget sum both come to a + b + c."""
+        from sova.cli.commands.run import _load_checkpoint
+
+        spends = [Decimal("1.00"), Decimal("2.00"), Decimal("4.00")]
+        run_ids: list[int] = []
+        for i, amount in enumerate(spends):
+            resume_from = run_ids[-1] if run_ids else None
+            seed = (await _load_checkpoint(resume_from, "42"))["cost_usd"] if resume_from else Decimal("0")
+            ctx = _make_ctx(tmp_path, resume_run_id=resume_from, cost_usd=seed, prior_cost_usd=seed)
+            result = await WorkflowEngine(steps=[_SpendingStep(amount, name=f"step_{i}")], ctx=ctx).run()
+            assert result.success
+            run_ids.append(result.task_run_id)
+
+        async with await get_session() as session:
+            stored = [(await session.get(TaskRun, run_id)).total_cost_usd for run_id in run_ids]
+        assert stored == spends
+        assert (await _load_checkpoint(run_ids[-1], "42"))["cost_usd"] == Decimal("7.00")
+
+        # The per-issue check runs inside a run resumed from c, whose context holds the a + b + c seed. It sums
+        # the stored rows once: adding the seed on top would come to 14.00 and pause at either limit.
+        seed = (await _load_checkpoint(run_ids[-1], "42"))["cost_usd"]
+        for limit, paused in ((Decimal("7.00"), True), (Decimal("7.01"), False)):
+            config = _sova_commit_config()
+            config.agent.max_issue_budget = limit
+            ctx = _make_ctx(tmp_path, config=config, resume_run_id=run_ids[-1], cost_usd=seed, prior_cost_usd=seed)
+            result = await WorkflowEngine(steps=[_SpendingStep(Decimal("0.50"), name="step_d")], ctx=ctx).run()
+            assert (result.final_status == TaskStatus.PAUSED) is paused
+            if paused:
+                assert "$7.00 spent" in (result.error or "")
+            else:
+                assert result.success
+
+    async def test_resumed_run_pausing_on_run_budget_stores_only_its_own_spend(self, tmp_path: Path) -> None:
+        """Issue #1373: a resumed run that spends after the seed and then pauses on the per-run budget stores
+        only that new spend, not the seed plus the spend."""
+        seed = Decimal("5.00")
+        config = _sova_commit_config()
+        config.agent.max_budget = Decimal("5.20")
+        ctx = _make_ctx(tmp_path, config=config, cost_usd=seed, prior_cost_usd=seed)
+        steps = [_SpendingStep(Decimal("0.50"), name="step_a"), DummyStep(name="step_b")]
+        # The seed alone is under the 5.20 budget, so step_a runs; its 0.50 pushes the total over before step_b.
+        result = await WorkflowEngine(steps=steps, ctx=ctx).run()
+
+        assert result.final_status == TaskStatus.PAUSED
+        async with await get_session() as session:
+            assert (await session.get(TaskRun, result.task_run_id)).total_cost_usd == Decimal("0.50")
+
+    async def test_own_cost_usd_accepts_a_float_cost(self, tmp_path: Path) -> None:
+        """A float assigned to cost_usd must not raise against the Decimal seed."""
+        ctx = _make_ctx(tmp_path, prior_cost_usd=Decimal("1.00"))
+        ctx.cost_usd = 1.5  # type: ignore[assignment]
+        assert ctx.own_cost_usd == Decimal("0.5")
+
+
+class _SpendingStep(DummyStep):
+    """A passing step that spends *amount* on the context."""
+
+    def __init__(self, amount: Decimal, *, name: str) -> None:
+        super().__init__(name=name)
+        self._amount = amount
+
+    async def execute(self, ctx: ExecutionContext) -> StepResult:
+        ctx.add_cost(self._amount)
+        return await super().execute(ctx)
 
 
 # ---------------------------------------------------------------------------
@@ -2086,6 +2155,47 @@ class TestResumeValidation:
         assert "error" not in result
         assert result["confidence_score"] == 82
         assert result["confidence_details"] == {"risks": [], "summary": "Looks safe."}
+
+    @pytest.mark.parametrize(
+        ("parent_cost", "link", "expected"),
+        [
+            pytest.param(Decimal("1.00"), "parent", Decimal("3.00"), id="parent-counted"),
+            pytest.param(None, "parent", Decimal("2.00"), id="null-parent-cost-is-zero"),
+            pytest.param(Decimal("1.00"), "missing", Decimal("2.00"), id="missing-parent-stops-walk"),
+            pytest.param(Decimal("1.00"), "cycle", Decimal("3.00"), id="cycle-counted-once"),
+            pytest.param(Decimal("1.00"), "other-issue", Decimal("2.00"), id="other-issue-parent-stops-walk"),
+        ],
+    )
+    async def test_resume_seed_sums_the_resumed_chain(
+        self, parent_cost: Decimal | None, link: str, expected: Decimal
+    ) -> None:
+        from sova.cli.commands.run import _load_checkpoint
+
+        async with await get_session() as session:
+            async with session.begin():
+                parent = TaskRun(
+                    issue_number="7" if link == "other-issue" else "42",
+                    role="developer",
+                    status="failed",
+                    total_cost_usd=parent_cost,
+                )
+                session.add(parent)
+                await session.flush()
+                child = TaskRun(
+                    issue_number="42",
+                    role="developer",
+                    status="paused",
+                    total_cost_usd=Decimal("2.00"),
+                    resumed_from_id=parent.id if link != "missing" else parent.id + 1000,
+                )
+                session.add(child)
+                await session.flush()
+                if link == "cycle":
+                    parent.resumed_from_id = child.id
+                run_id = child.id
+
+        result = await _load_checkpoint(run_id, "42")
+        assert result["cost_usd"] == expected
 
     async def test_resume_confidence_score_absent_when_never_scored(self) -> None:
         from sova.cli.commands.run import _load_checkpoint
@@ -2503,7 +2613,7 @@ class TestRunWorkflowPersistsRoleCost:
         dispatch_mock = self._spending_dispatch("reviewer", Decimal("1.00"), RoleResult(success=True, summary="ok"))
         shutdown_calls = []
 
-        async def fake_shutdown(ctx: ExecutionContext, task_run_id: int | None, prior_cost: Decimal) -> None:
+        async def fake_shutdown(ctx: ExecutionContext, task_run_id: int | None) -> None:
             shutdown_calls.append((task_run_id, ctx.cost_usd))
 
         with self._patch_run_deps(dispatch_mock):
@@ -2515,6 +2625,30 @@ class TestRunWorkflowPersistsRoleCost:
                     await _run_workflow("1368", project_dir=tmp_path, role_name="reviewer", force=False, task_run_id=5)
 
         assert shutdown_calls == [(5, Decimal("1.00"))]
+
+    async def test_sigterm_during_a_resumed_run_stores_only_its_own_spend(self, tmp_path: Path) -> None:
+        from sova.cli.commands.run import _run_workflow
+
+        run_id = await self._seed_run("developer")
+        checkpoint = {"role": "developer", "cost_usd": Decimal("4.00"), "completed_steps": set()}
+
+        async def _dispatch(ctx: ExecutionContext, **_kwargs: object) -> tuple[object, object]:
+            ctx.add_cost(Decimal("1.50"))
+            raise asyncio.CancelledError
+
+        with self._patch_run_deps(AsyncMock(side_effect=_dispatch)):
+            with patch("sova.cli.commands.run._load_checkpoint", new=AsyncMock(return_value=checkpoint)):
+                with pytest.raises(asyncio.CancelledError):
+                    await _run_workflow(
+                        "1368",
+                        project_dir=tmp_path,
+                        role_name="developer",
+                        force=False,
+                        resume_run_id=1,
+                        task_run_id=run_id,
+                    )
+
+        assert await self._recorded_cost(run_id) == Decimal("1.50")
 
     async def test_no_task_run_id_skips_the_write(self, tmp_path: Path) -> None:
         from sova.cli.commands.run import _run_workflow
@@ -2614,7 +2748,7 @@ class TestHandleSigtermShutdown:
         ctx.partial_work_blocked = ""
         ctx.worktree_dir = tmp_path / "does-not-matter"
         ctx.project_dir = None
-        ctx.cost_usd = Decimal("1.23")
+        ctx.own_cost_usd = Decimal("1.23")
         ctx.config = _sova_commit_config()
 
         with patch("sova.git.worktree.preserve_partial_work", new=AsyncMock(return_value=True)) as mock_preserve:
@@ -2656,13 +2790,11 @@ class TestHandleSigtermShutdown:
                 await session.flush()
                 run_id = run.id
 
-        ctx = MagicMock()
-        ctx.partial_work_blocked = ""
-        ctx.worktree_dir = None
+        # Seeded with the prior run's 1.00 on resume.
+        ctx = _make_ctx(tmp_path, cost_usd=Decimal("1.50"), prior_cost_usd=Decimal("1.00"))
         ctx.project_dir = None
-        ctx.cost_usd = Decimal("1.50")  # seeded with the prior run's 1.00 on resume
 
-        await _handle_sigterm_shutdown(ctx, run_id, Decimal("1.00"))
+        await _handle_sigterm_shutdown(ctx, run_id)
 
         async with await get_session() as session:
             async with session.begin():
@@ -2725,7 +2857,7 @@ class TestRunWorkflowCancellation:
 
         shutdown_calls = []
 
-        async def fake_shutdown(ctx, task_run_id, prior_cost):
+        async def fake_shutdown(ctx, task_run_id):
             shutdown_calls.append(task_run_id)
 
         from sova.config.models import ProjectConfig
