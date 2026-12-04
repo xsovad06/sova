@@ -1685,25 +1685,18 @@ class TestConnectivityGate:
         assert mock_mem_gate.call_count == 1
 
 
-class TestStaleCommandsGateWiring:
-    """Issue #1251: a command-carried action is gated on its installed recipe being current."""
+class TestStaleCommandCopyDoesNotBlockProgression:
+    """Issue #1516: a stale installed recipe no longer stops the supervisor; start_command() decides."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("candidate", "command"),
-        [
-            (ProgressionAction.SPAWN_ADDRESS_PR, "address-pr"),
-            (ProgressionAction.SPAWN_INTEGRATE, "integrate-pr"),
-        ],
-    )
-    async def test_stale_commands_gate_blocks_command_actions(self, candidate: ProgressionAction, command: str) -> None:
-        """Issue #1251: a stale installed recipe must stop the supervisor deciding to run it."""
+    @pytest.mark.parametrize("candidate", [ProgressionAction.SPAWN_ADDRESS_PR, ProgressionAction.SPAWN_INTEGRATE])
+    async def test_command_actions_are_not_blocked_by_a_stale_copy(self, candidate: ProgressionAction) -> None:
         from sova.supervisor.dependency_graph import DependencyGraph
 
         engine = _make_engine(SupervisorConfig(respect_ownership=False))
-        stale = BlockReason(gate="stale_commands", detail="/address-pr is out of date")
+        stale = "Installed /address-pr predates the current SOVA version of it."
         with (
-            patch("sova.supervisor.progression.check_stale_commands_gate", return_value=stale) as mock_gate,
+            patch("sova.commands.staleness.find_stale_command", return_value=stale) as mock_find,
             patch("sova.supervisor.progression.check_review_completed_gate", new_callable=AsyncMock, return_value=None),
         ):
             blockers, _pr = await engine._collect_gate_blockers(
@@ -1714,24 +1707,8 @@ class TestStaleCommandsGateWiring:
                 precomputed_quota=None,
                 precomputed_slots=None,
             )
-        mock_gate.assert_called_once_with(engine._project_dir, command, engine._config)
-        assert stale in blockers
-
-    @pytest.mark.asyncio
-    async def test_stale_commands_gate_skips_agent_roles(self) -> None:
-        from sova.supervisor.dependency_graph import DependencyGraph
-
-        engine = _make_engine(SupervisorConfig(respect_ownership=False))
-        with patch("sova.supervisor.progression.check_stale_commands_gate") as mock_gate:
-            await engine._collect_gate_blockers(
-                42,
-                ProgressionAction.SPAWN_DEVELOPER,
-                DependencyGraph({}),
-                precomputed_memory=None,
-                precomputed_quota=None,
-                precomputed_slots=None,
-            )
-        mock_gate.assert_not_called()
+        mock_find.assert_not_called()
+        assert not [b for b in blockers if "stale" in b.gate]
 
 
 # ---------------------------------------------------------------------------

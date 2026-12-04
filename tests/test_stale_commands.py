@@ -4,7 +4,7 @@ The #1251 incident ran a squash recipe whose fix had shipped in SOVA but never
 reached the project, because nothing noticed that the project's installed copy
 of `/address-pr` predated it. A safety-critical command (one that rewrites,
 pushes or merges a PR branch) whose installed copy is out of date now blocks
-the run, at the supervisor's gate and at `start_command()`, instead of
+the run at `start_command()`, instead of
 silently executing the unfixed recipe. A sync that overwrites an installed
 command logs it, so the overwrite is traceable.
 
@@ -562,30 +562,6 @@ class TestBranchTemplateExemption:
         repo_root = Path(__file__).resolve().parents[1]
 
         assert (repo_root / BRANCH_TEMPLATE_DIR).resolve() == get_canonical_dir().resolve()
-
-
-class TestStaleCommandsGate:
-    def test_stale_command_blocks(self, project: Path, cfg: ProjectConfig) -> None:
-        from sova.supervisor.gates.stale_commands import check_stale_commands_gate
-
-        _age_manifest_entry(project, "address-pr.md", "old recipe\n")
-
-        block = check_stale_commands_gate(project, "address-pr", cfg)
-
-        assert block is not None
-        assert block.gate == "stale_commands"
-        assert "/address-pr" in block.detail
-
-    def test_current_command_passes(self, project: Path, cfg: ProjectConfig) -> None:
-        from sova.supervisor.gates.stale_commands import check_stale_commands_gate
-
-        assert check_stale_commands_gate(project, "integrate-pr", cfg) is None
-
-    def test_unevaluable_gate_fails_open(self, project: Path, cfg: ProjectConfig) -> None:
-        from sova.supervisor.gates.stale_commands import check_stale_commands_gate
-
-        with patch("sova.supervisor.gates.stale_commands.find_stale_command", side_effect=RuntimeError("boom")):
-            assert check_stale_commands_gate(project, "address-pr", cfg) is None
 
 
 class TestStaleCommandPreSpawnCheck:
