@@ -129,6 +129,22 @@ def same_login(first: str, second: str) -> bool:
     return first.casefold() == second.casefold()
 
 
+def is_bot_author(author: dict | str | None) -> bool:
+    """True when a PR or review *author* is a bot account (Dependabot, Renovate, any GitHub App).
+
+    *author* is an author object or a bare login. ``gh --json author`` marks a bot with ``is_bot`` and spells
+    its login ``app/<name>``; the REST API sets ``type: "Bot"`` and spells it ``<name>[bot]``; GraphQL sets
+    ``__typename: "Bot"`` and spells it ``<name>`` with no marker, so a bare GraphQL login is only known as a
+    bot by its object. Any of these counts. An ordinary login, an empty one or None is not a bot.
+    """
+    if isinstance(author, dict):
+        if author.get("is_bot") is True or "Bot" in (author.get("type"), author.get("__typename")):
+            return True
+        author = author.get("login")
+    login = (author or "").casefold() if isinstance(author, str) else ""
+    return login.startswith("app/") or login.endswith("[bot]")
+
+
 async def get_acting_gh_login(github_user: str | None) -> str | None:
     """The login SOVA's ``gh`` calls act as for *github_user*, or None when it cannot be read.
 

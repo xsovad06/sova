@@ -28,6 +28,7 @@ from sova.dashboard.services.cost_service import local_midnight, timezone_name
 from sova.dashboard.services.reliability_service import MIN_RUNS_FOR_RATE
 from sova.db.models import FailureRecord, TaskRun
 from sova.git.pr import list_merged_prs_since
+from sova.utils.gh import is_bot_author
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.overview_stats")
@@ -275,10 +276,8 @@ def _parse_merged(raw: list[dict]) -> tuple[MergedPR, ...]:
             number = int(pr["number"])
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
-        # A PR with no author data (a deleted account) is counted: it is a bot only when GitHub says so.
-        author = pr.get("author")
-        is_bot = isinstance(author, dict) and bool(author.get("is_bot"))
-        parsed.append(MergedPR(number=number, merged_at=merged_at, is_bot=is_bot))
+        # A PR with no author data (a deleted account) is counted: only a bot author (is_bot_author()) is not.
+        parsed.append(MergedPR(number=number, merged_at=merged_at, is_bot=is_bot_author(pr.get("author"))))
     return tuple(parsed)
 
 

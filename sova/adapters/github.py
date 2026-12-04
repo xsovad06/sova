@@ -21,7 +21,7 @@ from sova.adapters.base import (
 )
 from sova.adapters.label_catalog import LABEL_CATALOG, REQUIRED_LABELS
 from sova.adapters.priority import Priority
-from sova.utils.gh import resolve_gh_env
+from sova.utils.gh import is_bot_author, resolve_gh_env
 from sova.utils.logging import get_logger
 from sova.utils.shell import ShellResult, run
 
@@ -572,7 +572,7 @@ class GitHubAdapter(TaskAdapter):
                     state=state,
                     body=sanitize_external_input(r.get("body", "") or "", source="github_pr_review"),
                     submitted_at=submitted_at,
-                    is_bot=r.get("user", {}).get("type", "") == "Bot",
+                    is_bot=is_bot_author(r.get("user")),
                 )
             )
         return parsed

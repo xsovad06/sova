@@ -20,6 +20,7 @@ from sova.runs.context import CommandPrompt
 from sova.runs.validation import GH_LOGIN_MISMATCH, OWNED_BY_OTHER, check_write_ownership
 from sova.supervisor.gates.ownership import check_ownership_gate
 from sova.utils.gh import get_acting_gh_login as _real_get_acting_gh_login  # before conftest stubs it
+from sova.utils.gh import is_bot_author
 from sova.utils.shell import ShellResult
 from sova.work.state import PRFacts, WorkItemState, resolve_next_action
 
@@ -726,6 +727,23 @@ class TestResolverOwnership:
             assert item[key] == own[key], key
         assert item["primary_action"] is not None
 
+    @pytest.mark.parametrize("author", ["app/dependabot", "dependabot[bot]", "Renovate[bot]"])
+    def test_a_bot_authored_pr_with_failing_ci_offers_address_pr_to_a_person_only(self, author: str) -> None:
+        """#1322: a person's dashboard start keeps Address PR on a Dependabot PR (the command's bot exception
+        lets it through), while the supervisor, which resolves with github_user, still parks it: a bot is
+        another login, so no automatic run pushes to a dependency bot's branch."""
+        from sova.dashboard.services.work_item_service import _build_pr_item
+
+        pr = {"number": 881, "state": "OPEN", "mergeable": "MERGEABLE", "ci_status": "failed"}
+        item = _build_pr_item({**pr, "author": author, "author_is_bot": True}, None, None, "", github_user="alice")
+        assert item["state"] == WorkItemState.PR_CI_FAILED.value
+        assert item["primary_action"]["id"] == "address_pr"
+        assert item["owner"] == author
+
+        supervisor = resolve_next_action(_facts(pr_author=author, github_user="alice", ci_status="failed"))
+        assert supervisor.state is WorkItemState.PR_OWNED_BY_OTHER
+        assert supervisor.action_id is None
+
     def test_board_entry_of_another_logins_issue_keeps_its_start(self) -> None:
         from sova.dashboard.services.work_board_service import _item_entry
         from sova.dashboard.services.work_item_service import _build_task_item
@@ -944,3 +962,35 @@ class TestBoardOwnershipFallbacks:
         item = _build_task_item(task, None, running, None, github_user="alice")
         assert item["state"] == "agent_running"
         assert item["owner"] == ""
+
+
+@pytest.mark.parametrize(
+    ("author", "expected"),
+    [
+        ({"login": "app/dependabot", "is_bot": True}, True),  # gh CLI form
+        ("app/dependabot", True),  # the flattened gh login, is_bot lost
+        ("dependabot[bot]", True),  # REST form
+        ("Renovate[bot]", True),
+        ({"login": "some-app", "is_bot": True}, True),  # is_bot alone decides
+        ({"login": "dependabot[bot]", "type": "Bot"}, True),  # REST user object
+        ({"login": "renovate", "__typename": "Bot"}, True),  # GraphQL: no suffix, __typename decides
+        ({"login": "renovate", "__typename": "User"}, False),
+        ("renovate", False),  # a bare GraphQL login is indistinguishable from a person's
+        ("app", False),  # no slash
+        ("application-dev", False),
+        ("dependabot-fan", False),
+        ("my-app/x", False),  # app/ inside the login, not a prefix
+        ("bot[bot]x", False),  # [bot] inside the login, not a suffix
+        ({"login": "app"}, False),
+        ({"login": None, "is_bot": False}, False),
+        ({"login": 42}, False),  # a non-string login
+        ({"login": "alice", "is_bot": "true"}, False),  # only a real boolean counts
+        ({"login": "alice", "is_bot": False}, False),
+        ("alice", False),
+        ("", False),
+        (None, False),
+        ({}, False),
+    ],
+)
+def test_is_bot_author(author: dict | str | None, expected: bool) -> None:
+    assert is_bot_author(author) is expected
