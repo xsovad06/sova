@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import re
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from sova.config.context import get_project_dir
 from sova.llm.complexity import ComplexityTier, rated_complexity
+from sova.utils.files import write_text_atomic
 from sova.utils.logging import get_logger
 from sova.utils.markdown import _strip_fenced_blocks, fenced_line_flags
 from sova.utils.markdown import extract_section as _extract_section
@@ -445,6 +447,88 @@ def spec_complexity(text: str) -> ComplexityTier | None:
     return rated_complexity(_frontmatter_span(text))[0]
 
 
+_STATUS_LINE_RE = re.compile(r"\*\*Status\*\*:\s*(\w+)", re.IGNORECASE)
+# The spec's ``# `` title line, after which a missing status line is inserted.
+_TITLE_LINE_RE = re.compile(r"^# .*$", re.MULTILINE)
+# Serialises every status move in this process: the spec page's Approve, a card's Approve and start and a handoff
+# action all run in the dashboard server, so two approvals of one spec cannot both read "draft" and both succeed.
+_SPEC_STATUS_LOCK = threading.Lock()
+
+
+def _spec_status(text: str) -> str:
+    """The spec's frontmatter ``**Status**:`` value, lower case, or "draft" when it has none."""
+    match = _STATUS_LINE_RE.search(_frontmatter_span(text))
+    return match.group(1).lower() if match else "draft"
+
+
+def _with_status(text: str, new: str, *, expected: str) -> str:
+    """*text* with its frontmatter ``**Status**:`` set to *new*, or the error message (a ``ValueError``).
+
+    Only the frontmatter's status line is read and changed (fenced blocks masked, so an example quoted in the body
+    is never matched). A spec with no status line reads as a draft (``parse_spec()`` shows it so), so moving a
+    draft inserts the line after the title; moving any other status out of a statusless spec is an error.
+    """
+    # The frontmatter slice is a masked prefix of *text*, so an offset found in it maps 1:1 onto *text*.
+    frontmatter = _frontmatter_span(text)
+    status_match = _STATUS_LINE_RE.search(frontmatter)
+    if status_match is None:
+        if expected != "draft":
+            raise ValueError(f"has no **Status** line, cannot mark it {new}")
+        title = _TITLE_LINE_RE.search(frontmatter)
+        if title is None:
+            return f"**Status**: {new}\n{text}"
+        return f"{text[: title.end()]}\n\n**Status**: {new}{text[title.end() :]}"
+    current_status = status_match.group(1).lower()
+    if current_status != expected:
+        raise ValueError(f"is already '{current_status}', cannot mark it {new}")
+    return f"{text[: status_match.start()]}**Status**: {new}{text[status_match.end() :]}"
+
+
+def _move_spec_status(
+    issue_number: str, project_dir: Path | None, *, expected: str, new: str
+) -> tuple[str, Path] | str:
+    """Rewrite the spec's ``**Status**:`` from *expected* to *new*: ``(text, path)``, or the error message.
+
+    The read, check and write run under one lock, and the file is replaced atomically (a temp file renamed over
+    it), so a crash or a full disk mid-write never truncates the only copy of an approved spec.
+    """
+    path = find_spec_file(issue_number, project_dir)
+    if path is None:
+        return f"No spec file found for issue #{issue_number}"
+    with _SPEC_STATUS_LOCK:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            log.warning("spec.status.read_failed", issue=issue_number, new=new, exc_info=True)
+            return f"Failed to read spec file: {exc}"
+        try:
+            text = _with_status(text, new, expected=expected)
+        except ValueError as exc:
+            log.warning("spec.status.move_refused", issue=issue_number, expected=expected, new=new, reason=str(exc))
+            return f"Spec for issue #{issue_number} {exc}"
+        try:
+            write_text_atomic(path, text)
+        except (OSError, UnicodeEncodeError) as exc:
+            log.warning("spec.status.write_failed", issue=issue_number, new=new, exc_info=True)
+            return f"Failed to write spec file: {exc}"
+    log.info("spec.status_changed", issue=issue_number, path=str(path), old=expected, new=new)
+    return text, path
+
+
+def approve_spec(issue_number: str, project_dir: Path | None = None) -> dict:
+    """Mark a draft spec approved: the parsed spec, or ``{"error": ...}`` (no spec, not a draft, unreadable)."""
+    moved = _move_spec_status(issue_number, project_dir, expected="draft", new="approved")
+    if isinstance(moved, str):
+        return {"error": moved}
+    text, path = moved
+    return parse_spec(text, path, issue_number)
+
+
+def unapprove_spec(issue_number: str, project_dir: Path | None = None) -> bool:
+    """Put an approved spec back to draft, undoing ``approve_spec()`` when the developer could not start."""
+    return not isinstance(_move_spec_status(issue_number, project_dir, expected="approved", new="draft"), str)
+
+
 def read_spec(issue_number: str, project_dir: Path | None = None) -> dict | None:
     """Read and parse a spec file into a structured dict.
 
@@ -472,8 +556,8 @@ def parse_spec(text: str, path: Path, issue_number: str) -> dict:
     }
 
     # Extract frontmatter fields
-    status_match = re.search(r"\*\*Status\*\*:\s*(\w+)", text, re.IGNORECASE)
-    result["status"] = status_match.group(1).lower() if status_match else "draft"
+    # The frontmatter's line only, as approve_spec() reads it, so a status quoted in an example never shows.
+    result["status"] = _spec_status(text)
 
     tier = spec_complexity(text)
     result["complexity"] = tier.value if tier is not None else "unknown"

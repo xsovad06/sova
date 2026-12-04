@@ -1895,10 +1895,11 @@ class TestSpecService:
         spec = specs_dir / "42-test.md"
         spec.write_text("# Spec\n\n**Status**: draft\n")
 
-        with patch.object(Path, "write_text", side_effect=OSError("read-only fs")):
+        with patch("sova.core.spec_utils.write_text_atomic", side_effect=OSError("read-only fs")):
             result = approve_spec("42", project_dir=tmp_path)
         assert "error" in result
         assert "Failed to write" in result["error"]
+        assert spec.read_text(encoding="utf-8") == "# Spec\n\n**Status**: draft\n"
 
     def test_reject_spec_read_failure(self, tmp_path: Path) -> None:
         from sova.dashboard.services.spec_service import reject_spec

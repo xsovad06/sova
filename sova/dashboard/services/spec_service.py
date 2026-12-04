@@ -1,8 +1,8 @@
 """Spec service: approve, reject, answer and list spec files for the dashboard.
 
-Read-only spec operations (find, read, parse) live in ``sova.core.spec_utils``;
-callers import them from there. Dashboard-level mutations (approve, reject,
-write_answers) and the spec listings live in this module.
+Read-only spec operations (find, read, parse) and ``approve_spec()`` (re-exported here, since the run
+layer's ``resume_from_approval()`` approves a spec too) live in ``sova.core.spec_utils``. Dashboard-level
+mutations (reject, write_answers) and the spec listings live in this module.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from sova.core.spec_utils import (
     OpenQuestion,
     SpecDrift,
     SpecDriftResult,
+    approve_spec,
     check_spec_code_drift,
     find_spec_file,
     parse_open_questions_section,
@@ -43,43 +44,6 @@ __all__ = [
     "AnswerWrite",
     "spec_drift",
 ]
-
-
-def approve_spec(
-    issue_number: str,
-    project_dir: Path | None = None,
-) -> dict:
-    """Approve a spec.
-
-    Returns the updated spec dict or {"error": ...}.
-    """
-    path = find_spec_file(issue_number, project_dir)
-    if path is None:
-        return {"error": f"No spec file found for issue #{issue_number}"}
-
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        log.warning("spec.approve.read_failed", issue=issue_number, exc_info=True)
-        return {"error": f"Failed to read spec file: {exc}"}
-
-    # Guard: only approve draft specs
-    status_match = re.search(r"\*\*Status\*\*:\s*(\w+)", text, re.IGNORECASE)
-    current_status = status_match.group(1).lower() if status_match else "draft"
-    if current_status != "draft":
-        return {"error": f"Spec is already '{current_status}', cannot approve"}
-
-    # Update status to approved (count=1: only replace the first/frontmatter occurrence)
-    text = re.sub(r"\*\*Status\*\*:\s*\w+", "**Status**: approved", text, count=1)
-
-    try:
-        path.write_text(text, encoding="utf-8")
-    except (OSError, UnicodeEncodeError) as exc:
-        log.warning("spec.approve.write_failed", issue=issue_number, exc_info=True)
-        return {"error": f"Failed to write spec file: {exc}"}
-
-    log.info("spec.approved", issue=issue_number, path=str(path))
-    return parse_spec(text, path, issue_number)
 
 
 def reject_spec(issue_number: str, project_dir: Path | None = None) -> dict:
