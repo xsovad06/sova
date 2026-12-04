@@ -817,6 +817,25 @@ class TestHandoffToReviewerStep:
         assert handoff.next_actions[0].auto_execute is True
         assert handoff.next_actions[0].mode == "agent"
 
+    @pytest.mark.parametrize("warning", [None, "Diff size warning: assessed trivial, diff scores epic"])
+    async def test_diff_size_warning_reaches_details_only_when_set(self, tmp_path: Path, warning: str | None) -> None:
+        """The address-review pipeline never runs DevelopStep, so its handoff gains no diff_size_warning key."""
+        from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
+
+        ctx = _make_ctx(tmp_path, adapter=_mock_adapter(), pr_number=42)
+        ctx.diff_size_warning = warning
+
+        with (
+            patch("sova.core.steps._handoff_helpers.write_handoff", new_callable=AsyncMock),
+            patch("sova.core.steps._handoff_helpers.write_handoff_file") as mock_file,
+            patch("sova.core.steps._handoff_helpers.notify"),
+        ):
+            await HandoffToReviewerStep().execute(ctx)
+
+        details = mock_file.call_args[0][1].details
+        assert details.get("diff_size_warning") == warning
+        assert ("diff_size_warning" in details) is (warning is not None)
+
     async def test_auto_execute_disabled_by_config(self, tmp_path: Path) -> None:
         from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
 

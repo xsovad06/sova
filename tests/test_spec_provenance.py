@@ -1273,6 +1273,8 @@ def _make_ctx(
     ctx.project_dir = project_dir
     ctx.completed_steps = completed_steps or frozenset()
     ctx.pr_number = None
+    ctx.complexity = None
+    ctx.step_time_remaining = None
     ctx.cost_usd = Decimal("0")
     ctx.config = MagicMock()
     ctx.config.agent.max_budget = Decimal("5")
