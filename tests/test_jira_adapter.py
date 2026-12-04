@@ -915,6 +915,13 @@ class TestListTasksFiltering:
 
 
 class TestListTasksPagination:
+    @pytest.mark.parametrize("paginate", [False, True])
+    @respx.mock
+    async def test_missing_issue_list_is_a_read_failure(self, paginate: bool) -> None:
+        respx.post("https://test.atlassian.net/rest/api/3/search/jql").mock(return_value=Response(200, json={}))
+        with pytest.raises(AdapterError, match="unreadable issue list"):
+            await _adapter().list_tasks(TaskFilters(paginate=paginate))
+
     @respx.mock
     async def test_paginate_fetches_multiple_pages(self) -> None:
         adapter = _adapter()
@@ -966,15 +973,15 @@ class TestListTasksPagination:
             assert "startAt" not in body
 
     @respx.mock
-    async def test_paginate_stops_on_repeated_cursor(self) -> None:
+    async def test_paginate_rejects_a_repeated_cursor(self) -> None:
         adapter = _adapter()
         page = [_issue_json(key=f"TEST-{i}") for i in range(50)]
         route = respx.post("https://test.atlassian.net/rest/api/3/search/jql").mock(
             return_value=Response(200, json={"issues": page, "nextPageToken": "stuck-token"}),
         )
-        tasks = await adapter.list_tasks(TaskFilters(paginate=True))
+        with pytest.raises(AdapterError, match="repeated.*cursor"):
+            await adapter.list_tasks(TaskFilters(paginate=True))
         assert route.call_count == 2
-        assert len(tasks) == 100
 
     @respx.mock
     async def test_paginate_stops_on_empty_page(self) -> None:
@@ -990,7 +997,7 @@ class TestListTasksPagination:
         assert len(tasks) == 50
 
     @respx.mock
-    async def test_paginate_returns_empty_on_mid_pagination_failure(self) -> None:
+    async def test_paginate_reports_a_mid_pagination_failure(self) -> None:
         adapter = _adapter()
         page1 = [_issue_json(key=f"TEST-{i}") for i in range(50)]
         route = respx.post("https://test.atlassian.net/rest/api/3/search/jql")
@@ -998,8 +1005,8 @@ class TestListTasksPagination:
             Response(200, json={"issues": page1, "nextPageToken": "page2"}),
             Response(500, json={"error": "Internal Server Error"}),
         ]
-        tasks = await adapter.list_tasks(TaskFilters(paginate=True))
-        assert tasks == []
+        with pytest.raises(AdapterError, match="HTTP 500"):
+            await adapter.list_tasks(TaskFilters(paginate=True))
         assert route.call_count == 2
 
     @respx.mock

@@ -306,24 +306,6 @@ class JiraAdapter(TaskAdapter):
 
     _MAX_PAGINATED_ISSUES = 2000
 
-    async def list_tasks(self, filters: TaskFilters | None = None) -> list[Task]:
-        filters = filters or TaskFilters()
-        jql = self._build_jql(filters)
-
-        if filters.paginate:
-            return await self._list_tasks_paginated(jql)
-
-        response = await self._http.post(
-            "/search/jql",
-            json={"jql": jql, "maxResults": 50, "fields": self._SEARCH_FIELDS},
-        )
-        if response.status_code != 200:
-            log.warning("list_tasks.failed", status=response.status_code, body=response.text[:200])
-            raise AdapterError(f"Failed to fetch issues from Jira: HTTP {response.status_code}")
-
-        data = response.json()
-        return [self._parse_issue(issue) for issue in data.get("issues", [])]
-
     def _build_jql(self, filters: TaskFilters) -> str:
         safe_key = self._sanitize_jql_value(self.project_key)
         jql_parts = [f'project = "{safe_key}"']
@@ -345,46 +327,29 @@ class JiraAdapter(TaskAdapter):
 
         return " AND ".join(jql_parts)
 
-    async def _list_tasks_paginated(self, jql: str) -> list[Task]:
+    async def list_tasks(self, filters: TaskFilters | None = None) -> list[Task]:
+        filters = filters or TaskFilters()
+        body = {"jql": self._build_jql(filters), "maxResults": 50, "fields": self._SEARCH_FIELDS}
         all_tasks: list[Task] = []
-        page_size = 50
-        next_page_token: str | None = None
         seen_tokens: set[str] = set()
         while len(all_tasks) < self._MAX_PAGINATED_ISSUES:
-            body: dict = {
-                "jql": jql,
-                "maxResults": page_size,
-                "fields": self._SEARCH_FIELDS,
-            }
-            if next_page_token:
-                body["nextPageToken"] = next_page_token
-
             response = await self._http.post("/search/jql", json=body)
             if response.status_code != 200:
-                log.warning(
-                    "list_tasks.paginated_failed",
-                    status=response.status_code,
-                    page_token=next_page_token,
-                )
-                return []
+                log.warning("list_tasks.failed", status=response.status_code, issues_so_far=len(all_tasks))
+                raise AdapterError(f"Failed to fetch issues from Jira: HTTP {response.status_code}")
 
             data = response.json()
-            issues = data.get("issues", [])
-            if not issues:
-                break
+            if not isinstance(data, dict) or not isinstance(issues := data.get("issues"), list):
+                raise AdapterError("Failed to fetch issues from Jira: unreadable issue list")
             all_tasks.extend(self._parse_issue(issue) for issue in issues)
 
             next_page_token = data.get("nextPageToken")
-            if not next_page_token:
+            if not filters.paginate or not next_page_token or not issues:
                 break
             if next_page_token in seen_tokens:
-                log.warning(
-                    "list_tasks.repeated_cursor",
-                    token=next_page_token,
-                    issues_so_far=len(all_tasks),
-                )
-                break
+                raise AdapterError("Failed to fetch issues from Jira: repeated page cursor")
             seen_tokens.add(next_page_token)
+            body["nextPageToken"] = next_page_token
 
         return all_tasks
 
