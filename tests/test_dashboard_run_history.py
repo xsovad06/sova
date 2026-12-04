@@ -22,7 +22,8 @@ from sova.dashboard.services import work_service
 from sova.dashboard.services.work_service import get_work_history
 from sova.db.models import StepExecution, TaskRun
 from sova.db.session import get_session
-from sova.work.state import RUN_ACTIONS, VARIANT_ACTIONS, run_action, run_actions_payload
+from sova.work.display import COLOR_TOKENS, RUN_ACTIONS, VARIANT_ACTIONS, run_actions_payload
+from sova.work.state import run_action
 from tests.conftest import AGENTS_PAGE_JS_DIR, DASHBOARD_DIR
 from tests.core_js import core_js, core_js_source
 
@@ -53,10 +54,10 @@ _TABLE = [
     ("command:review-pr", "command", "review", "Review", "green", "Reviewing"),
     ("command:integrate-pr", "command", "integrate", "Integrate", "teal", "Integrating"),
     ("command:/integrate-pr 524", "command", "integrate", "Integrate", "teal", "Integrating"),
-    ("researcher", "researcher", "research", "Research", "mauve", "Researching"),
+    ("researcher", "researcher", "research", "Research", "purple", "Researching"),
     ("supervisor:rebase", "address_review", "rebase", "Rebase", "gray", "Rebasing"),
     ("triage", None, "triage", "Triage", "yellow", "Triaging"),
-    ("planner", None, "plan", "Plan", "mauve", "Planning"),
+    ("planner", None, "plan", "Plan", "purple", "Planning"),
     ("command:spec", "command", "spec", "Spec", "gray", "Writing Spec"),
     ("command:after-merge", "command", "after-merge", "After merge", "gray", "Cleaning up"),
     ("command:health-audit", "command", "health-audit", "Health audit", "gray", "Running"),
@@ -82,7 +83,7 @@ class TestRunActionTable:
         assert run_action("").color == "gray"
 
     def test_every_colour_is_a_token_the_page_maps(self) -> None:
-        assert {a.color for a in RUN_ACTIONS.values()} <= {"blue", "green", "mauve", "yellow", "teal", "gray"}
+        assert {a.color for a in RUN_ACTIONS.values()} <= COLOR_TOKENS
 
     def test_a_key_has_one_label_and_colour_whatever_role_names_it(self) -> None:
         roles = [r for r, *_ in _TABLE] + [f"command:{k}" for k in RUN_ACTIONS] + list(RUN_ACTIONS)
@@ -193,7 +194,7 @@ class TestHistoryRows:
             "legacy_integrate": ("integrate", "Integrate", "teal"),
             "other_command": ("health-audit", "Health audit", "gray"),
             "rebase": ("rebase", "Rebase", "gray"),
-            "research": ("research", "Research", "mauve"),
+            "research": ("research", "Research", "purple"),
             "triage": ("triage", "Triage", "yellow"),
             "address_cmd": ("address-review", "Address review", "blue"),
         }
@@ -377,14 +378,14 @@ class TestRunActionsReachThePage:
     async def test_every_page_receives_the_table_once(self, client: AsyncClient) -> None:
         resp = await client.get("/work")
         assert resp.status_code == 200
-        match = re.search(r"window\.SOVA_RUN_ACTIONS = (\{.*?\});\n", resp.text)
-        assert match, "window.SOVA_RUN_ACTIONS is not emitted"
-        assert json.loads(match.group(1)) == run_actions_payload()
-        assert resp.text.count("window.SOVA_RUN_ACTIONS =") == 1
+        match = re.search(r"window\.SOVA_DISPLAY = (\{.*?\});\n", resp.text)
+        assert match, "window.SOVA_DISPLAY is not emitted"
+        assert json.loads(match.group(1))["run_actions"] == run_actions_payload()
+        assert resp.text.count("window.SOVA_DISPLAY =") == 1
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Browser side: core/run-actions.js resolves names and colours from window.SOVA_RUN_ACTIONS; history.js draws it.
+# Browser side: core/run-actions.js resolves names and colours from SOVA_DISPLAY.run_actions; history.js draws it.
 # ---------------------------------------------------------------------------------------------------------------
 
 _STATIC = DASHBOARD_DIR / "static"
@@ -400,13 +401,6 @@ def _require_node() -> None:
 
 def _run_actions_block() -> str:
     return core_js("run-actions.js")
-
-
-def _sova_color_block() -> str:
-    """The SOVA_COLORS fallback table and sovaColor(), which runActionColors() reads its hex from."""
-    colors = core_js("colors.js")
-    start = colors.index("var _SOVA_COLOR_FALLBACK")
-    return colors[start : colors.index("\n}\n", colors.index("function sovaColor(", start)) + 3]
 
 
 def _run_node(tmp_path: Path, script: str, *, env: dict[str, str] | None = None) -> object:
@@ -427,7 +421,7 @@ def _run_node(tmp_path: Path, script: str, *, env: dict[str, str] | None = None)
 _TEXT_CLASS = {
     "blue": "text-accent",
     "green": "text-accent-green",
-    "mauve": "text-accent-purple",
+    "purple": "text-accent-purple",
     "yellow": "text-accent-yellow",
     "teal": "text-accent-teal",
     "gray": "text-gray-400",
@@ -439,8 +433,9 @@ class TestPageResolvesRunActionsFromTheTable:
         _require_node()
         cases = [[role, variant] for role, variant, *_ in _TABLE] + [[None, None]]
         script = (
-            f"globalThis.window = globalThis;\nwindow.SOVA_RUN_ACTIONS = {json.dumps(run_actions_payload())};\n"
-            f"window.SOVA_COLORS = {{}};\n{_sova_color_block()}\n{_run_actions_block()}\n"
+            "globalThis.window = globalThis;\n"
+            f"window.SOVA_DISPLAY = {{run_actions: {json.dumps(run_actions_payload())}}};\n"
+            f"{core_js('colors.js')}\n{_run_actions_block()}\n"
             f"const cases = {json.dumps(cases)};\n"
             "const out = cases.map(([r, v]) => [runActionFor(r, v).key, formatRole(r, v), roleColor(r, v).text,"
             " typeof roleColor(r, v).hex]);\n"
@@ -455,7 +450,7 @@ class TestPageResolvesRunActionsFromTheTable:
         """home.html and setup.html do not extend base.html; a helper reached there must not throw."""
         _require_node()
         script = (
-            f"globalThis.window = globalThis;\n{_run_actions_block()}\n"
+            f"globalThis.window = globalThis;\n{core_js('colors.js')}\n{_run_actions_block()}\n"
             "process.stdout.write(JSON.stringify([formatRole('command:/integrate-pr 5'), formatRole('developer'),"
             " roleColor('reviewer').text]));\n"
         )
@@ -549,11 +544,9 @@ const grab = (name) => {
 new Function(grab('escapeHtml') + grab('renderIfChanged') + grab('emptyStateHtml')
   + '; globalThis.escapeHtml = escapeHtml; globalThis.renderIfChanged = renderIfChanged;'
   + ' globalThis.emptyStateHtml = emptyStateHtml;')();
-window.SOVA_COLORS = {};
-const colorsStart = appSrc.indexOf('var _SOVA_COLOR_FALLBACK');
-(0, eval)(appSrc.slice(colorsStart, appSrc.indexOf('\n}\n', appSrc.indexOf('function sovaColor(')) + 2));
-window.SOVA_RUN_ACTIONS = JSON.parse(process.env.RUN_ACTIONS);
-(0, eval)(coreFile('run-actions.js') + '; globalThis.runActionColors = runActionColors;');
+(0, eval)(coreFile('colors.js') + '; globalThis.tokenClasses = tokenClasses;');
+window.SOVA_DISPLAY = { run_actions: JSON.parse(process.env.RUN_ACTIONS) };
+(0, eval)(coreFile('run-actions.js') + '; globalThis.runActionTable = runActionTable;');
 globalThis.statusDot = (s) => 'dot-' + s;
 globalThis.stateBadgeClasses = (token) => 'badge-' + token;
 globalThis.issueLink = (n) => '<a class="issue">#' + n + '</a>';
@@ -660,7 +653,7 @@ const groupedPage = (over) => Object.assign({ total: 60, runs_total: 90, failed_
   group('pr:10', [run(70, 'integrate', 'Integrate', 'teal', 'done', { issue_number: null, pr_number: 10 })],
     { issue_number: null, pr_number: 10, title: null }),
   // A lone run with neither issue nor PR.
-  group('run:80', [run(80, 'plan', 'Plan', 'mauve', 'done', { issue_number: null, pr_number: null })],
+  group('run:80', [run(80, 'plan', 'Plan', 'purple', 'done', { issue_number: null, pr_number: null })],
     { issue_number: null, pr_number: null, title: null }),
 ] }, over || {});
 const sections = (html) => Object.fromEntries(

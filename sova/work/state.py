@@ -14,6 +14,19 @@ from sova.adapters.base import TaskState
 from sova.core.ownership import pr_owned_by_other
 from sova.core.state import TaskStatus
 from sova.utils.logging import get_logger
+from sova.work.display import (
+    FALLBACK_COLOR,
+    HISTORY_STATES,
+    PR_ONLY_STATES,
+    ROLE_ACTIONS,
+    RUN_ACTIONS,
+    TASK_ONLY_STATES,
+    VARIANT_ACTIONS,
+    WORK_ITEM_STATES,
+    WORK_STAGES,
+    Display,
+    RunAction,
+)
 
 log = get_logger(component="dashboard.work_state")
 
@@ -64,71 +77,11 @@ class WorkItemState(StrEnum):
     HUMAN_ONLY = "human_only"
 
 
-_STATE_LABELS: dict[WorkItemState, str] = {
-    WorkItemState.BACKLOG: "Backlog",
-    WorkItemState.NEEDS_SPEC: "Needs Spec",
-    WorkItemState.TRIAGED: "Triaged",
-    WorkItemState.RESEARCHED: "Researched",
-    WorkItemState.IN_PROGRESS: "In Progress",
-    WorkItemState.AGENT_RUNNING: "Agent Running",
-    WorkItemState.PR_DRAFT: "Draft PR",
-    WorkItemState.PR_CONFLICTED: "Conflicts",
-    WorkItemState.PR_CI_RUNNING: "CI Running",
-    WorkItemState.PR_CI_FAILED: "CI Failed",
-    WorkItemState.PR_AWAITING_REVIEW: "Awaiting Review",
-    WorkItemState.PR_SOVA_CHANGES: "SOVA Changes Requested",
-    WorkItemState.PR_EXTERNAL_CHANGES: "Changes Requested",
-    WorkItemState.PR_REVIEW_ADDRESSED: "Review Addressed",
-    WorkItemState.PR_AWAITING_BOT_REREVIEW: "Awaiting Bot Re-review",
-    WorkItemState.PR_READY_TO_MERGE: "Ready to Merge",
-    WorkItemState.PR_SOVA_PENDING: "Sova Review Pending",
-    WorkItemState.PR_REVIEW_EXHAUSTED: "Review Budget Exhausted",
-    WorkItemState.PR_MERGED_ISSUE_OPEN: "PR Merged, Issue Open",
-    WorkItemState.PR_OWNED_BY_OTHER: "Owned by Another Login",
-    WorkItemState.IN_REVIEW_NO_PR: "In Review, No PR",
-    WorkItemState.SPEC_REVIEW: "Spec Review",
-    WorkItemState.MERGED: "Merged",
-    WorkItemState.DONE: "Done",
-    WorkItemState.HUMAN_ONLY: "Human Only",
-}
-
-# Color tokens, not CSS: the client resolves a token to Tailwind badge classes
-# (core/colors.js stateBadgeClasses) or to a hex for canvas/SVG use (stateHex via SOVA_COLORS),
-# so the state-to-color decision is made once, here, and the palette stays in the theme.
-_STATE_COLORS: dict[WorkItemState, str] = {
-    WorkItemState.BACKLOG: "gray",
-    WorkItemState.NEEDS_SPEC: "yellow",
-    WorkItemState.TRIAGED: "yellow",
-    WorkItemState.RESEARCHED: "purple",
-    WorkItemState.IN_PROGRESS: "blue",
-    WorkItemState.AGENT_RUNNING: "yellow",
-    WorkItemState.PR_DRAFT: "gray",
-    WorkItemState.PR_CONFLICTED: "red",
-    WorkItemState.PR_CI_RUNNING: "yellow",
-    WorkItemState.PR_CI_FAILED: "red",
-    WorkItemState.PR_AWAITING_REVIEW: "blue",
-    WorkItemState.PR_SOVA_CHANGES: "peach",
-    WorkItemState.PR_EXTERNAL_CHANGES: "peach",
-    WorkItemState.PR_REVIEW_ADDRESSED: "lavender",
-    WorkItemState.PR_AWAITING_BOT_REREVIEW: "blue",
-    WorkItemState.PR_READY_TO_MERGE: "green-strong",
-    WorkItemState.PR_SOVA_PENDING: "peach",
-    WorkItemState.PR_REVIEW_EXHAUSTED: "peach",
-    WorkItemState.PR_MERGED_ISSUE_OPEN: "gray",
-    WorkItemState.PR_OWNED_BY_OTHER: "gray-dim",
-    WorkItemState.IN_REVIEW_NO_PR: "gray",
-    WorkItemState.SPEC_REVIEW: "peach",
-    WorkItemState.MERGED: "green-strong",
-    WorkItemState.DONE: "green-strong",
-    WorkItemState.HUMAN_ONLY: "gray-dim",
-}
-
-# ComputedPRState values (pr_state.compute_pr_state) and the dependency graph's collapsed
-# pr_state strings, which are a subset of them. Each is the WorkItemState that names the same
-# condition, and its label and color are read from that member, so a PR row and the task card
-# showing that PR cannot disagree on either. "approved" (approved, CI not green yet) names no
-# WorkItemState, so it is written out below, in a shade of its own: Ready to Merge is the stronger
-# green, and the PR tracker must still tell the two apart.
+# Labels and colour tokens come from the display registry (sova.work.display); this module only decides which entry
+# a state string reads. ComputedPRState values (pr_state.compute_pr_state) and the dependency graph's collapsed
+# pr_state strings, which are a subset of them, each read the WorkItemState that names the same condition, so a PR
+# row and the task card showing that PR cannot disagree on either. A PR state naming no WorkItemState is in
+# PR_ONLY_STATES.
 _PR_STATE_WORK_ITEM: dict[str, WorkItemState] = {
     "draft": WorkItemState.PR_DRAFT,
     "conflicted": WorkItemState.PR_CONFLICTED,
@@ -141,21 +94,10 @@ _PR_STATE_WORK_ITEM: dict[str, WorkItemState] = {
     "awaiting_review": WorkItemState.PR_AWAITING_REVIEW,
     "awaiting_bot_rereview": WorkItemState.PR_AWAITING_BOT_REREVIEW,
 }
-_PR_STATE_META: dict[str, tuple[str, str]] = {
-    **{pr_state: (_STATE_LABELS[item], _STATE_COLORS[item]) for pr_state, item in _PR_STATE_WORK_ITEM.items()},
-    "approved": ("Approved", "green"),
+_PR_STATE_DISPLAY: dict[str, Display] = {
+    **{pr_state: WORK_ITEM_STATES[item.value] for pr_state, item in _PR_STATE_WORK_ITEM.items()},
+    **PR_ONLY_STATES,
 }
-
-# The TaskState values (sova/adapters/base.py) the queue, the task list and the dependency graph
-# emit that WorkItemState has no member for: it folds in_review into the PR states. Every other
-# TaskState value is a WorkItemState value too and resolves through the enum above. Neither shares
-# a token with "in_progress" (blue), the state next to it in the lifecycle.
-_TASK_STATE_META: dict[str, tuple[str, str]] = {
-    "in_review": ("In Review", "green"),
-    "on_qa": ("On QA", "peach"),
-}
-
-_FALLBACK_COLOR = "gray"
 
 # Unregistered states already reported, so a state that nobody registered is logged once rather than
 # on every poll. Capped: the domain is a handful of internal enums, never user-supplied text.
@@ -163,11 +105,10 @@ _reported_unknown_states: set[str] = set()
 _MAX_REPORTED_UNKNOWN_STATES = 64
 
 
-def _state_meta(state: str) -> tuple[str, str] | None:
-    try:
-        item = WorkItemState(state)
-    except ValueError:
-        meta = _PR_STATE_META.get(state) or _TASK_STATE_META.get(state)
+def _state_meta(state: str) -> Display | None:
+    meta = WORK_ITEM_STATES.get(state)
+    if meta is None:
+        meta = _PR_STATE_DISPLAY.get(state) or TASK_ONLY_STATES.get(state)
         if (
             meta is None
             and state
@@ -176,8 +117,7 @@ def _state_meta(state: str) -> tuple[str, str] | None:
         ):
             _reported_unknown_states.add(state)
             log.warning("work_state.unregistered_state", state=state)
-        return meta
-    return _STATE_LABELS[item], _STATE_COLORS[item]
+    return meta
 
 
 def state_label(state: str) -> str:
@@ -188,14 +128,14 @@ def state_label(state: str) -> str:
     """
     meta = _state_meta(state)
     if meta is not None:
-        return meta[0]
+        return meta.label
     return state.replace("_", " ").title() if state else "Unknown"
 
 
 def state_color(state: str) -> str:
     """Color token for any state string an API emits; an unregistered state is neutral gray."""
     meta = _state_meta(state)
-    return meta[1] if meta is not None else _FALLBACK_COLOR
+    return meta.color if meta is not None else FALLBACK_COLOR
 
 
 class WorkStage(StrEnum):
@@ -293,27 +233,14 @@ def work_stage(
     return WorkStage.NEXT
 
 
-# The name and color token each stage shows under, in the same token set as the state colors.
-_STAGE_DISPLAY: dict[WorkStage, tuple[str, str]] = {
-    WorkStage.NEXT: ("Up next", "blue"),
-    WorkStage.QUEUED: ("Queued", "lavender"),
-    WorkStage.RUNNING: ("Running", "yellow"),
-    WorkStage.REVIEW: ("In review", "purple"),
-    WorkStage.NEEDS: ("Needs you", "peach"),
-    WorkStage.YOURS: ("Your own work", "gray"),
-    WorkStage.BLOCKED: ("Blocked", "gray-dim"),
-    WorkStage.DONE: ("Done today", "green"),
-}
-
-
 def stage_label(stage: WorkStage) -> str:
     """The name a Work board stage shows under."""
-    return _STAGE_DISPLAY[stage][0]
+    return WORK_STAGES[stage].label
 
 
 def stage_color(stage: WorkStage) -> str:
     """The color token of a Work board stage."""
-    return _STAGE_DISPLAY[stage][1]
+    return WORK_STAGES[stage].color
 
 
 class HistoryState(StrEnum):
@@ -328,79 +255,18 @@ class HistoryState(StrEnum):
     FINISHED = "finished"
 
 
-# Label and colour token per history state, in the token set the state colors use.
-_HISTORY_STATE_DISPLAY: dict[HistoryState, tuple[str, str]] = {
-    HistoryState.MERGED: ("Merged", "green-strong"),
-    HistoryState.FAILED: ("Failed", "red"),
-    HistoryState.NEEDS_APPROVAL: ("Needs your approval", "peach"),
-    HistoryState.WAITING_FIXES: ("Waiting for fixes", "yellow"),
-    HistoryState.WAITING_REVIEW: ("Waiting for review", "blue"),
-    HistoryState.STOPPED: ("Stopped", "gray-dim"),
-    HistoryState.FINISHED: ("Finished", "gray"),
-}
-
-
 def history_state_label(state: HistoryState) -> str:
     """The name a grouped run history row shows its state under."""
-    return _HISTORY_STATE_DISPLAY[state][0]
+    return HISTORY_STATES[state].label
 
 
 def history_state_color(state: HistoryState) -> str:
     """The colour token of a grouped run history state."""
-    return _HISTORY_STATE_DISPLAY[state][1]
+    return HISTORY_STATES[state].color
 
 
 _SPEC_ACTION_IDS = frozenset({"approve-spec", "revise-spec", "skip-spec", "reject-spec"})
 
-
-@dataclass(frozen=True)
-class RunAction:
-    """What a kind of run is called: its action name, its running form, and its colour token."""
-
-    key: str
-    label: str
-    running: str
-    color: str
-
-
-# One name per kind of run, shown by the run history, agent cards, kanban, log viewer and run detail page. The page
-# receives the whole table as window.SOVA_RUN_ACTIONS (run_actions_payload()), so JavaScript keeps no copy. The colour
-# tokens are the role colours the agent cards already used (developer blue, reviewer green, researcher and planner
-# mauve, triage yellow); #1279 later moves this table into its display registry.
-RUN_ACTIONS: dict[str, RunAction] = {
-    a.key: a
-    for a in (
-        RunAction("develop", "Develop", "Developing", "blue"),
-        RunAction("address-review", "Address review", "Addressing", "blue"),
-        RunAction("review", "Review", "Reviewing", "green"),
-        RunAction("integrate", "Integrate", "Integrating", "teal"),
-        RunAction("research", "Research", "Researching", "mauve"),
-        RunAction("plan", "Plan", "Planning", "mauve"),
-        RunAction("rebase", "Rebase", "Rebasing", "gray"),
-        RunAction("triage", "Triage", "Triaging", "yellow"),
-        RunAction("spec", "Spec", "Writing Spec", "gray"),
-        RunAction("after-merge", "After merge", "Cleaning up", "gray"),
-    )
-}
-
-# Stored role -> action. A command role is keyed by its bare name ("command:integrate-pr"); command_role() strips the
-# leading slash and arguments an older run stored ("command:/integrate-pr 524").
-ROLE_ACTIONS: dict[str, str] = {
-    "developer": "develop",
-    "reviewer": "review",
-    "researcher": "research",
-    "planner": "plan",
-    "triage": "triage",
-    "supervisor:rebase": "rebase",
-    "command:address-pr": "address-review",
-    "command:review-pr": "review",
-    "command:integrate-pr": "integrate",
-    "command:spec": "spec",
-    "command:after-merge": "after-merge",
-}
-
-# A role whose action also depends on the run's pipeline variant: a developer run on the address-review pipeline.
-VARIANT_ACTIONS: dict[str, dict[str, str]] = {"developer": {"address_review": "address-review"}}
 
 COMMAND_PREFIX = "command:"
 
@@ -440,15 +306,6 @@ def run_action(role: str | None, variant: str | None = None) -> RunAction:
         name = normalized[len(COMMAND_PREFIX) :]
         return _unlisted_action(name, name.replace("-", " ").capitalize())
     return _unlisted_action(role, role)
-
-
-def run_actions_payload() -> dict:
-    """The table as `window.SOVA_RUN_ACTIONS`: actions by key, role -> action, and role -> variant -> action."""
-    return {
-        "actions": {k: {"label": a.label, "running": a.running, "color": a.color} for k, a in RUN_ACTIONS.items()},
-        "roles": dict(ROLE_ACTIONS),
-        "variants": {role: dict(by_variant) for role, by_variant in VARIANT_ACTIONS.items()},
-    }
 
 
 _LABEL_STATE_MAP: dict[str, WorkItemState] = {

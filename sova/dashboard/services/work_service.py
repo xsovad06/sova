@@ -29,13 +29,8 @@ from sova.runs.progress import (
 )
 from sova.utils.formatting import decimal_to_json, format_cost_usd, iso_utc
 from sova.utils.logging import get_logger
-from sova.work.state import (
-    AUTO_ACTION_KEY,
-    COMMAND_PREFIX,
-    ROLE_ACTIONS,
-    VARIANT_ACTIONS,
-    run_action,
-)
+from sova.work.display import ROLE_ACTIONS, VARIANT_ACTIONS
+from sova.work.state import AUTO_ACTION_KEY, COMMAND_PREFIX, run_action
 
 logger = get_logger(component="dashboard.work_service")
 
@@ -138,7 +133,7 @@ async def get_work_history(
     """Finished runs, newest first by start time, with the filtered count, cost and failed count.
 
     ``since`` is inclusive and ``until`` exclusive, both on ``started_at``, which is also the sort key, so a window
-    and its ordering agree. ``action`` is a key of the run action table (``sova.work.state.RUN_ACTIONS``, or a command
+    and its ordering agree. ``action`` is a key of the run action table (``sova.work.display.RUN_ACTIONS``, or a command
     name), ``number`` an issue number, tracker key or PR number (a leading ``#`` is ignored). ``failed_total`` counts
     failed runs matching every filter except ``status``, for the Failed tab. Returns ``{"tasks": [...], "total": N,
     "total_cost_usd": "...", "failed_total": N}``.
@@ -235,11 +230,11 @@ def _address_review_variant_clause() -> ColumnElement[bool]:
 
 _VARIANT_CLAUSES = {"address_review": _address_review_variant_clause}
 
-# A variant added to sova.work.state.VARIANT_ACTIONS without a SQL twin here would make every action-filtered
+# A variant added to sova.work.display.VARIANT_ACTIONS without a SQL twin here would make every action-filtered
 # request raise.
 _MISSING_VARIANT_CLAUSES = {v for by_variant in VARIANT_ACTIONS.values() for v in by_variant} - _VARIANT_CLAUSES.keys()
 if _MISSING_VARIANT_CLAUSES:  # not an assert: python -O would strip it
-    raise RuntimeError(f"no SQL clause for sova.work.state variants {sorted(_MISSING_VARIANT_CLAUSES)}")
+    raise RuntimeError(f"no SQL clause for sova.work.display variants {sorted(_MISSING_VARIANT_CLAUSES)}")
 
 
 def _role_clause(role: str) -> ColumnElement[bool]:

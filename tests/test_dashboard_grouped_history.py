@@ -21,7 +21,8 @@ from sova.dashboard.services.work_history_service import attach_titles, get_grou
 from sova.dashboard.services.work_service import get_work_history
 from sova.db.models import StepExecution, TaskRun
 from sova.db.session import get_session
-from sova.work.state import RUN_ACTIONS, run_action
+from sova.work.display import RUN_ACTIONS
+from sova.work.state import run_action
 
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
 

@@ -241,21 +241,16 @@ class TestNoStragglerPriorityTables:
 
         assert not offenders, f"Straggler priority table(s) found outside the registry: {offenders}"
 
-    def test_supervisor_priority_config_keys_subset_of_registry(self) -> None:
-        """The supervisor page's hand-kept PRIORITY_CONFIG color table must never
-        name a level the shared registry doesn't have, so a level rename or
-        removal in Priority is caught here instead of silently leaving a
-        dead or colorless key.
+    def test_supervisor_priority_colors_come_from_the_registry(self) -> None:
+        """The supervisor graph keeps no priority colour table of its own: its stripe reads the display registry's
+        token for the level (SOVA_DISPLAY.priorities), so a level rename or removal in Priority reaches it too.
         """
         repo_root = Path(__file__).parent.parent
         path = repo_root / "sova" / "dashboard" / "static" / "js" / "pages" / "supervisor" / "graph-model.js"
         text = read_text_or_none(path)
         assert text is not None
-        match = re.search(r"const PRIORITY_CONFIG\s*=\s*\{(.*?)\n\};", text, re.DOTALL)
-        assert match, "PRIORITY_CONFIG not found in pages/supervisor/graph-model.js"
-        keys = set(re.findall(r"(\w+)\s*:\s*\{", match.group(1)))
-        assert keys, "no keys parsed out of PRIORITY_CONFIG"
-        assert keys <= {p.value for p in Priority}
+        assert "PRIORITY_CONFIG" not in text
+        assert "priorityColorToken(" in text
 
 
 class TestLeafModule:

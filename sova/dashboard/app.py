@@ -9,7 +9,6 @@ Supports two modes:
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import sys
 import time
@@ -52,6 +51,7 @@ from sova.config.registry import (
 from sova.config.settings_meta import GROUPS as SETTING_GROUPS
 from sova.config.settings_meta import SECTION_LABELS, SECTIONS, SUPERVISOR_SWITCH_GROUPS, sections_page_data
 from sova.config.settings_meta import get_meta as get_setting_meta
+from sova.dashboard.display import display_json
 from sova.dashboard.navigation import NavLink, nav_links
 from sova.dashboard.rate_limit import API_RATE_LIMITER_STATE, ApiRateLimiter, rate_limit_dependency, rate_limit_key
 from sova.dashboard.routers import (
@@ -121,7 +121,6 @@ from sova.utils.logging import get_logger
 from sova.utils.origin import is_loopback_host
 from sova.utils.process import is_process_alive
 from sova.utils.version import get_code_staleness, get_version, record_startup_code_sha
-from sova.work.state import run_actions_payload
 
 log = get_logger(component="dashboard.app")
 
@@ -673,26 +672,6 @@ def priority_icon(priority: str | None, size: str = "16") -> Markup:
         f'<img src="/static/priority/{level.icon}.svg" alt="{level.display_name} priority" '
         f'width="{size}" height="{size}" class="inline-block align-middle" loading="lazy">'
     )
-
-
-def priorities_json() -> Markup:
-    """Jinja global: JSON payload for `window.SOVA_PRIORITIES` (see base.html).
-
-    Lets dashboard JS build its icon/rank lookups from the same registry
-    instead of maintaining a hand-kept copy that can drift from it.
-    """
-    payload = [{"value": p.value, "rank": p.rank, "display_name": p.display_name, "icon": p.icon} for p in Priority]
-    return Markup(json.dumps(payload))
-
-
-def run_actions_json() -> Markup:
-    """Jinja global: JSON payload for `window.SOVA_RUN_ACTIONS` (see base.html).
-
-    The run action table (`sova.work.state.RUN_ACTIONS`): one name, running form and colour per kind of run, so
-    `formatRole()` and `roleColor()` (js/core/run-actions.js) read it instead of keeping their own copy. `<` is
-    escaped so a label can never close the surrounding script element.
-    """
-    return Markup(json.dumps(run_actions_payload()).replace("<", "\\u003c"))
 
 
 async def _registry_unreadable_handler(request: Request, exc: Exception) -> Response:
@@ -1276,7 +1255,6 @@ def create_app(
     # The installed version (derived from git tags by setuptools-scm), so the footer never shows a stale literal.
     templates.env.globals["sova_version"] = get_version
     templates.env.globals["priority_icon"] = priority_icon
-    templates.env.globals["priorities_json"] = priorities_json
     # A page control's label and tooltip come from the settings registry, so they match the Settings page.
     templates.env.globals["setting_meta"] = get_setting_meta
     # The Settings page's section list and the supervisor's switch groups (Settings Overview and Supervisor page).
@@ -1285,7 +1263,7 @@ def create_app(
     templates.env.globals["settings_sections_page_data"] = sections_page_data
     templates.env.globals["setting_groups"] = SETTING_GROUPS
     templates.env.globals["supervisor_switch_groups"] = SUPERVISOR_SWITCH_GROUPS
-    templates.env.globals["run_actions_json"] = run_actions_json
+    templates.env.globals["display_json"] = display_json
     # The activity feed's fixed wording (the panel's empty and failed texts, the badge's label), so base.html and the
     # feed module carry none of their own.
     templates.env.globals["feed_labels"] = feed_narration.labels
