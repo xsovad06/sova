@@ -1597,7 +1597,9 @@ if (scenario === 'start-no-slot') {
   type('7891');
   await settle();
   const newer = answers.length - 1;
-  answers[newer]({ results: [{ number: 7891, title: 'Newer answer', state: 'triaged' }], more: 0 });
+  answers[newer]({
+    results: [{ number: 7891, jira_key: 'PROJ-7891', title: 'Newer answer', state: 'triaged' }], more: 0,
+  });
   await tick();
   answers[older]({ results: [{ number: 7890, title: 'Older answer', state: 'triaged' }], more: 0 });
   await tick();
@@ -2670,6 +2672,7 @@ class TestSearchRetiresStaleAnswers:
 
         assert out["raceHidden"] is False
         assert "Newer answer" in out["raceHtml"]
+        assert "PROJ-7891" in out["raceHtml"]
         assert "Older answer" not in out["raceHtml"], "two requests in flight: the older reply must not overwrite"
 
     def test_a_title_from_the_tracker_is_escaped_in_the_results_and_the_pr_drawer(self, tmp_path: Path) -> None:
