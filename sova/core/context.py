@@ -280,6 +280,9 @@ class ExecutionContext:
     # Where AssessStep's tier came from (sova.core.issue_tier.TierSource: spec, research or heuristic), persisted
     # with the tier so a run's cost and review rounds can be compared by the tier it was routed by.
     complexity_source: str | None = None
+    # Advisory set by DevelopStep when its diff scores two or more tiers above ``complexity``; written into the
+    # reviewer handoff's details. In memory only, so a resumed run starts without it.
+    diff_size_warning: str | None = None
     # Only WorkflowEngine._advance_fallback (llm.engine_owned_fallback=True) ever
     # writes a fallback winner back here. With the default client-owned fallback
     # loop (sova/llm/client.py:_invoke_with_fallback), a step that recovers via a

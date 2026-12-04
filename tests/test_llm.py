@@ -4484,6 +4484,42 @@ class TestComplexityScorer:
         assert result == ComplexityTier.COMPLEX
 
 
+class TestScoreDiff:
+    """Tests for sova.llm.complexity.score_diff and tier_gap."""
+
+    @pytest.mark.parametrize(
+        ("files", "lines", "expected"),
+        [
+            pytest.param(0, 0, ComplexityTier.TRIVIAL, id="empty"),
+            pytest.param(1, 20, ComplexityTier.TRIVIAL, id="trivial-upper-bounds"),
+            pytest.param(1, 21, ComplexityTier.SIMPLE, id="lines-raise-past-files"),
+            pytest.param(3, 100, ComplexityTier.SIMPLE, id="simple-upper-bounds"),
+            pytest.param(2, 400, ComplexityTier.MODERATE, id="moderate-by-lines"),
+            pytest.param(8, 10, ComplexityTier.COMPLEX, id="files-raise-past-lines"),
+            pytest.param(15, 1200, ComplexityTier.COMPLEX, id="complex-upper-bounds"),
+            pytest.param(1, 1201, ComplexityTier.EPIC, id="epic-by-lines"),
+            pytest.param(16, 0, ComplexityTier.EPIC, id="epic-by-files"),
+        ],
+    )
+    def test_score_is_higher_of_file_and_line_tier(self, files: int, lines: int, expected: ComplexityTier) -> None:
+        from sova.llm.complexity import score_diff
+
+        assert score_diff(files, lines) == expected
+
+    @pytest.mark.parametrize(
+        ("observed", "assessed", "gap"),
+        [
+            (ComplexityTier.COMPLEX, ComplexityTier.SIMPLE, 2),
+            (ComplexityTier.TRIVIAL, ComplexityTier.EPIC, -4),
+            (ComplexityTier.EPIC, ComplexityTier.EPIC, 0),
+        ],
+    )
+    def test_tier_gap_compares_tier_order(self, observed: ComplexityTier, assessed: ComplexityTier, gap: int) -> None:
+        from sova.llm.complexity import tier_gap
+
+        assert tier_gap(observed, assessed) == gap
+
+
 class TestExtractExplicitComplexity:
     """Tests for sova.llm.complexity.extract_explicit_complexity."""
 

@@ -2159,3 +2159,271 @@ class TestDevelopStepInnerCheckLoop:
         assert "duplicate failure" in summary
         assert "after 1 fix cycle(s)" in summary
         assert mock_invoke.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# DevelopStep: diff size advisory
+# ---------------------------------------------------------------------------
+
+
+async def _git(repo: Path, *args: str) -> None:
+    from sova.utils.shell import run
+
+    result = await run("git", *args, cwd=repo)
+    assert result.success, (args, result.stderr)
+
+
+async def _feature_repo(tmp_path: Path) -> Path:
+    """A repo with one commit on main and a checked-out feature branch forked from it."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    await _git(repo, "init", "-b", "main")
+    await _git(repo, "config", "user.email", "test@example.com")
+    await _git(repo, "config", "user.name", "Test User")
+    await _git(repo, "config", "commit.gpgsign", "false")
+    (repo / "base.txt").write_text("one\ntwo\n", encoding="utf-8")
+    await _git(repo, "add", "base.txt")
+    await _git(repo, "commit", "-m", "base")
+    await _git(repo, "checkout", "-b", "feat")
+    return repo
+
+
+def _write_lines(path: Path, count: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"line {i}\n" for i in range(count)), encoding="utf-8")
+
+
+async def _mixed_diff_repo(tmp_path: Path) -> Path:
+    """Committed, renamed, binary, staged, unstaged and untracked changes, plus files the score skips.
+
+    Scored: a.py (7 lines), img.bin (binary), base.txt (2 deleted), moved.txt (2 added), b.py (3), c.py (4),
+    blob.dat (not UTF-8): 7 files, 18 lines. Skipped: a test file, a lockfile and a runtime artifact.
+    """
+    repo = await _feature_repo(tmp_path)
+    _write_lines(repo / "a.py", 5)
+    (repo / "img.bin").write_bytes(b"\x00\x01\x02binary")
+    await _git(repo, "add", "a.py", "img.bin")
+    await _git(repo, "mv", "base.txt", "moved.txt")
+    await _git(repo, "commit", "-m", "feature work")
+    _write_lines(repo / "b.py", 3)
+    await _git(repo, "add", "b.py")
+    _write_lines(repo / "a.py", 7)
+    _write_lines(repo / "c.py", 4)
+    (repo / "blob.dat").write_bytes(b"\xff\xfe\xfd")
+    _write_lines(repo / "tests" / "test_c.py", 50)
+    _write_lines(repo / "package-lock.json", 500)
+    _write_lines(repo / ".claude" / "agent-control" / "handoff.json", 500)
+    return repo
+
+
+class TestDevelopStepDiffSize:
+    async def test_measures_every_change_source_since_fork_point(self, tmp_path: Path) -> None:
+        from sova.core.steps.develop import _measure_diff
+
+        repo = await _mixed_diff_repo(tmp_path)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo)
+
+        assert await _measure_diff(ctx) == (7, 18, 1, 0)
+
+    @pytest.mark.parametrize(
+        ("assessed", "warns"),
+        [
+            pytest.param("simple", False, id="one-tier-above-is-proportional"),
+            pytest.param("moderate", False, id="same-tier"),
+            pytest.param("trivial", True, id="two-tiers-above"),
+        ],
+    )
+    async def test_warns_only_two_or_more_tiers_above(self, tmp_path: Path, assessed: str, warns: bool) -> None:
+        """The mixed repo scores MODERATE: 7 files, 18 lines."""
+        from sova.core.steps.develop import _diff_size_warning
+        from sova.llm.complexity import ComplexityTier
+
+        repo = await _mixed_diff_repo(tmp_path)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo)
+        ctx.complexity = ComplexityTier(assessed)
+
+        warning = await _diff_size_warning(ctx)
+
+        if warns:
+            assert warning == (
+                "Diff size warning: assessed trivial, diff scores moderate "
+                "(7 files, 18 changed lines; test files not scored: 1)"
+            )
+        else:
+            assert warning is None
+
+    async def test_only_tests_lockfiles_and_artifacts_score_trivial(self, tmp_path: Path) -> None:
+        from sova.core.steps.develop import _diff_size_warning, _measure_diff
+        from sova.llm.complexity import ComplexityTier
+
+        repo = await _feature_repo(tmp_path)
+        for i in range(20):
+            _write_lines(repo / "tests" / f"test_mod{i}.py", 200)
+        _write_lines(repo / "poetry.lock", 3000)
+        await _git(repo, "add", "-A")
+        await _git(repo, "commit", "-m", "tests and lock")
+        _write_lines(repo / ".claude" / "agent-control" / "handoff.json", 2000)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo)
+        ctx.complexity = ComplexityTier.TRIVIAL
+
+        assert await _measure_diff(ctx) == (0, 0, 20, 0)
+        assert await _diff_size_warning(ctx) is None
+
+    def test_untracked_symlink_to_non_regular_file_counts_no_lines(self, tmp_path: Path) -> None:
+        from sova.core.steps.develop import _count_untracked_lines
+
+        link = tmp_path / "zero"
+        link.symlink_to("/dev/zero")
+
+        assert _count_untracked_lines(link) == 0
+
+    async def test_unset_tier_makes_no_git_call(self, tmp_path: Path) -> None:
+        from sova.core.steps.develop import _diff_size_warning
+
+        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path)
+        with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
+            assert await _diff_size_warning(ctx) is None
+        mock_run.assert_not_awaited()
+
+    @pytest.mark.parametrize("failure", ["missing_worktree", "missing_base_branch", "diff_fails"])
+    async def test_git_failure_means_no_warning(self, tmp_path: Path, failure: str) -> None:
+        from sova.core.steps.develop import _diff_size_warning
+        from sova.llm.complexity import ComplexityTier
+        from sova.utils.shell import ShellResult
+
+        repo = await _feature_repo(tmp_path)
+        for i in range(20):
+            _write_lines(repo / f"mod{i}.py", 100)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo)
+        ctx.complexity = ComplexityTier.TRIVIAL
+        assert await _diff_size_warning(ctx) is not None  # the same repo warns when git works
+
+        if failure == "missing_worktree":
+            ctx.worktree_dir = tmp_path / "gone"
+        elif failure == "missing_base_branch":
+            ctx.config.base_branch = "no-such-branch"
+        else:
+            from sova.utils.shell import run as real_run
+
+            async def failing_diff(*args: str, **kwargs) -> ShellResult:
+                if args[:2] == ("git", "diff"):
+                    return ShellResult(returncode=128, stdout="", stderr="fatal")
+                return await real_run(*args, **kwargs)
+
+            with patch("sova.core.steps.develop.run", side_effect=failing_diff):
+                assert await _diff_size_warning(ctx) is None
+            return
+
+        assert await _diff_size_warning(ctx) is None
+
+    @pytest.mark.parametrize("checks_passed", [True, False])
+    async def test_warning_is_advisory_in_execute(self, tmp_path: Path, checks_passed: bool) -> None:
+        from sova.core.steps.develop import DevelopStep
+        from sova.llm.complexity import ComplexityTier
+        from sova.llm.models import LLMResult
+
+        repo = await _feature_repo(tmp_path)
+        for i in range(16):
+            _write_lines(repo / f"mod{i}.py", 100)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo)
+        ctx.complexity = ComplexityTier.SIMPLE
+        step = DevelopStep()
+
+        with (
+            patch("sova.core.steps.develop.dispatch_command", new_callable=AsyncMock) as mock_invoke,
+            patch.object(
+                DevelopStep,
+                "_run_inner_check_loop",
+                new_callable=AsyncMock,
+                return_value=(checks_passed, "checks passed" if checks_passed else "checks still failing"),
+            ),
+            patch("sova.core.steps.develop.log") as mock_log,
+        ):
+            mock_invoke.return_value = LLMResult(text="Developed", model="opus", cost_usd=Decimal("1.50"))
+            result = await step.execute(ctx)
+
+        expected = (
+            "Diff size warning: assessed simple, diff scores epic "
+            "(16 files, 1600 changed lines; test files not scored: 0)"
+        )
+        assert result.success is checks_passed
+        assert result.summary.splitlines()[-1] == expected
+        assert ctx.diff_size_warning == expected
+        mock_log.warning.assert_any_call("step.develop.diff_out_of_proportion", warning=expected)
+
+    async def test_measurement_error_leaves_step_result_unchanged(self, tmp_path: Path) -> None:
+        """Any exception from the advisory measurement is logged and swallowed, never failing the step."""
+        from sova.core.steps.develop import DevelopStep
+        from sova.llm.complexity import ComplexityTier
+        from sova.llm.models import LLMResult
+
+        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path)
+        ctx.complexity = ComplexityTier.TRIVIAL
+        step = DevelopStep()
+
+        with (
+            patch("sova.core.steps.develop.dispatch_command", new_callable=AsyncMock) as mock_invoke,
+            patch.object(
+                DevelopStep, "_run_inner_check_loop", new_callable=AsyncMock, return_value=(True, "checks passed")
+            ),
+            patch(
+                "sova.core.steps.develop._measure_diff",
+                new_callable=AsyncMock,
+                side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+            ),
+            patch("sova.core.steps.develop.log") as mock_log,
+        ):
+            mock_invoke.return_value = LLMResult(text="Developed", model="opus", cost_usd=Decimal("1.50"))
+            result = await step.execute(ctx)
+
+        assert result.success is True
+        assert "Diff size warning" not in result.summary
+        assert ctx.diff_size_warning is None
+        mock_log.warning.assert_any_call("step.develop.diff_measure_failed", exc_info=True)
+
+    async def test_untracked_line_count_is_capped(self, tmp_path: Path) -> None:
+        """Untracked files beyond the cap still count as files, but their lines are not read."""
+        from sova.core.steps.develop import _measure_diff
+
+        repo = await _feature_repo(tmp_path)
+        for i in range(5):
+            _write_lines(repo / f"new{i}.py", 10)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo)
+
+        with patch("sova.core.steps.develop._UNTRACKED_LINE_COUNT_MAX_FILES", 2):
+            assert await _measure_diff(ctx) == (5, 20, 0, 3)
+
+    async def test_capped_untracked_files_add_a_generated_note_to_the_warning(self, tmp_path: Path) -> None:
+        from sova.core.steps.develop import _diff_size_warning
+        from sova.llm.complexity import ComplexityTier
+
+        repo = await _feature_repo(tmp_path)
+        for i in range(16):
+            _write_lines(repo / f"new{i}.py", 1)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo)
+        ctx.complexity = ComplexityTier.TRIVIAL
+
+        with patch("sova.core.steps.develop._UNTRACKED_LINE_COUNT_MAX_FILES", 10):
+            warning = await _diff_size_warning(ctx)
+
+        assert warning is not None
+        assert warning.endswith("; 6 untracked files past the line-count cap, likely generated)")
+
+    async def test_stale_warning_is_cleared_when_an_attempt_aborts_early(self, tmp_path: Path) -> None:
+        """A retried attempt that returns before measuring must not keep the previous attempt's warning."""
+        from sova.core.steps.develop import DevelopStep
+        from sova.llm.models import LLMResult
+
+        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path)
+        ctx.diff_size_warning = "Diff size warning: from an earlier attempt"
+        step = DevelopStep()
+
+        with (
+            patch("sova.core.steps.develop.dispatch_command", new_callable=AsyncMock) as mock_invoke,
+            patch("sova.core.steps.develop._has_any_change", new_callable=AsyncMock, return_value=False),
+        ):
+            mock_invoke.return_value = LLMResult(text="Nothing", model="opus", cost_usd=Decimal("0.10"))
+            result = await step.execute(ctx)
+
+        assert result.success is False
+        assert ctx.diff_size_warning is None
