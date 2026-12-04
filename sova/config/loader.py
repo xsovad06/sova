@@ -190,6 +190,20 @@ def load_config(project_dir: Path | None = None) -> ProjectConfig:
     return config
 
 
+def stored_settings_unavailable(project_dir: Path | None = None) -> bool:
+    """Whether the config ``load_config()`` last served for *project_dir* lacks the stored (database) settings.
+
+    ``load_config()`` returns normally when the database cannot be read: it serves the last good config, or with
+    none, the non-database layers, so a stored override (``base_branch="develop"``) silently reads as its default.
+    A caller that must not act on a default for such a setting asks right after loading. ``False`` when the load
+    cached nothing to judge by.
+    """
+    key = owning_config_dir(project_dir if project_dir is not None else Path.cwd())
+    with _cache_lock:
+        entry = _cache.get(key)
+    return entry is not None and not entry.has_db_layer
+
+
 def _store(project_dir: Path, generation: tuple[int, int], entry: _CacheEntry) -> None:
     """Cache *entry* unless an invalidation ran since *generation* was read."""
     with _cache_lock:

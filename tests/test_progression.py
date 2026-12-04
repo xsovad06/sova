@@ -1686,15 +1686,16 @@ class TestConnectivityGate:
 
 
 class TestStaleCommandCopyDoesNotBlockProgression:
-    """Issue #1516: a stale installed recipe no longer stops the supervisor; start_command() decides."""
+    """Issue #1516: a stale installed recipe no longer stops the supervisor; start_command() runs the current one."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("candidate", [ProgressionAction.SPAWN_ADDRESS_PR, ProgressionAction.SPAWN_INTEGRATE])
     async def test_command_actions_are_not_blocked_by_a_stale_copy(self, candidate: ProgressionAction) -> None:
+        from sova.commands.staleness import StaleCopy, StaleReason
         from sova.supervisor.dependency_graph import DependencyGraph
 
         engine = _make_engine(SupervisorConfig(respect_ownership=False))
-        stale = "Installed /address-pr predates the current SOVA version of it."
+        stale = StaleCopy(StaleReason.OUTDATED, customized=False)
         with (
             patch("sova.commands.staleness.find_stale_command", return_value=stale) as mock_find,
             patch("sova.supervisor.progression.check_review_completed_gate", new_callable=AsyncMock, return_value=None),

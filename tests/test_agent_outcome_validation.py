@@ -1398,7 +1398,7 @@ class TestAgentContextHelpers:
         (cmd_dir / "test-cmd.md").write_text("# Test")
 
         result = _resolve_command_prompt("test-cmd", {"issue": "42"}, tmp_path)
-        assert result == "/test-cmd issue=42"
+        assert result.text == "/test-cmd issue=42"
 
     def test_resolve_command_prompt_local_command_no_args(self, tmp_path: Path) -> None:
         """_resolve_command_prompt returns slash command without args."""
@@ -1409,14 +1409,14 @@ class TestAgentContextHelpers:
         (cmd_dir / "test-cmd.md").write_text("# Test")
 
         result = _resolve_command_prompt("test-cmd", None, tmp_path)
-        assert result == "/test-cmd"
+        assert result.text == "/test-cmd"
 
     def test_resolve_command_prompt_fallback(self, tmp_path: Path) -> None:
         """_resolve_command_prompt returns slash command when no file found."""
         from sova.runs.context import _resolve_command_prompt
 
         result = _resolve_command_prompt("nonexistent", {"x": "1"}, tmp_path)
-        assert result == "/nonexistent x=1"
+        assert result.text == "/nonexistent x=1"
 
     def test_known_command_names_includes_project_local_command(self, tmp_path: Path) -> None:
         """A command in the project's own .claude/commands/ is in the known set."""

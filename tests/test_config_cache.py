@@ -454,6 +454,22 @@ class TestConfigCache:
         assert load_config(tmp_path).base_branch == "main"
         assert events == ["loader.db_unreachable_settings_not_applied"] * 2
 
+    def test_stored_settings_unavailable_tells_a_degraded_load_from_a_good_one(self, tmp_path, monkeypatch) -> None:
+        """A load that served the non-DB layers reads stored overrides as defaults; a caller must be able to tell."""
+        project = self._project(tmp_path, monkeypatch)
+        assert loader.stored_settings_unavailable(project) is False  # nothing cached yet
+        assert load_config(project).base_branch == "one"
+        assert loader.stored_settings_unavailable(project) is False
+
+        invalidate_config_cache(project)
+
+        def locked(*args, **kwargs):
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr("sqlalchemy.create_engine", locked)
+        assert load_config(project).base_branch == "main"
+        assert loader.stored_settings_unavailable(project) is True
+
     def test_remote_database_with_toml_costs_one_engine_per_miss(self, tmp_path, monkeypatch) -> None:
         """The SQLite-only auto-migration must not open extra connections on PostgreSQL."""
         monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())

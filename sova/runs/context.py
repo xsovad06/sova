@@ -10,11 +10,14 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from sova.commands.catalog import get_canonical_dir
-from sova.config.loader import load_config
+from sova.commands.recipes import RecipeUnavailable, build_inline_recipe, follows_safety_critical_recipe, inline_prompt
+from sova.commands.staleness import SAFETY_CRITICAL_COMMANDS
+from sova.config.loader import load_config, stored_settings_unavailable
+from sova.config.models import ProjectConfig
 from sova.git.artifact_exclusions import STASH_EXCLUDED_PATHS, unstage_command
 from sova.git.untracked_collisions import (
     clear_conflicting_runtime_files,
@@ -25,9 +28,6 @@ from sova.git.worktree import ensure_worktree_usable, find_worktree_by_branch
 from sova.utils.gh import choose_pr_issue, github_title_or_branch_issue
 from sova.utils.logging import get_logger
 from sova.utils.shell import run as run_shell
-
-if TYPE_CHECKING:
-    from sova.config.models import ProjectConfig
 
 log = get_logger(component="dashboard.control.context")
 
@@ -315,9 +315,9 @@ def _strip_frontmatter(content: str) -> str:
 def known_command_names(project_dir: Path) -> frozenset[str]:
     """Collect command names `_resolve_command_prompt` can actually resolve.
 
-    Mirrors its lookup order exactly (project's own `.claude/commands/`, then
-    the SOVA root's `.claude/commands/`, then SOVA's packaged canonical
-    commands directory) and its exact
+    Covers every place it resolves from (project's own `.claude/commands/`,
+    SOVA's packaged canonical commands directory, then the SOVA root's
+    `.claude/commands/` for a command with no packaged template) and its exact
     match criterion, file existence by filename stem (`target_cmd.is_file()`),
     so a validator built from this set never rejects a command
     `_resolve_command_prompt` would have found, and never accepts one it would
@@ -359,61 +359,96 @@ def command_args_error(args: dict | None) -> str | None:
     return None
 
 
-def _render_canonical_template(content: str, project_dir: Path) -> str:
-    """Substitute `{{ var }}` placeholders in a packaged canonical command.
+@dataclass(frozen=True)
+class CommandPrompt:
+    """The prompt a command run receives, and whether it carries SOVA's current recipe instead of ``/<command>``.
 
-    `.claude/commands/` holds rendered artifacts, but the packaged canonical
-    tree holds the templates those are rendered from, so reading one straight
-    into a prompt hands the agent literal `{{ arguments }}`, `{{ test_cmd }}`
-    and friends. `{{ arguments }}` renders to `$ARGUMENTS`, which the caller
-    then replaces with the real arguments, so this has to run first.
-
-    An unloadable config still beats leaking the placeholders: fall back to
-    `ProjectConfig()`'s defaults rather than returning the raw template.
+    ``attached`` names the recipes appended after it (see
+    :func:`sova.commands.recipes.build_inline_recipe`), for the run output.
     """
-    from sova.commands.templates import build_variables, render_command
-    from sova.config.models import ProjectConfig
 
+    text: str
+    inlined: bool = False
+    attached: tuple[str, ...] = ()
+
+
+def _recipe_config(command: str, project_dir: Path) -> ProjectConfig:
+    """The config a recipe is rendered with: the project's own.
+
+    A safety-critical recipe rendered with defaults could name the wrong base
+    branch in a squash or merge, so for one of those, or for a command that
+    follows one (``/develop-full`` attaches ``/rearrange-commits``), an
+    unloadable config is a :class:`RecipeUnavailable`, and so is one that loaded
+    without the project's stored settings (the database was unreadable, so a
+    stored ``base_branch`` would read as its default). Any other command still
+    beats leaking the template's placeholders with ``ProjectConfig()``'s defaults.
+    """
+    unreadable = RecipeUnavailable(
+        "This project's config could not be read (run `sova config` to see why), and the recipe needs "
+        "its base branch and check commands."
+    )
     try:
         cfg = load_config(project_dir)
-    except (OSError, ValueError, KeyError, RuntimeError):
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        if command in SAFETY_CRITICAL_COMMANDS or follows_safety_critical_recipe(command):
+            raise unreadable from exc
         log.debug("command.canonical_config_load_failed", project_dir=str(project_dir), exc_info=True)
-        cfg = ProjectConfig()
-    return render_command(content, build_variables(cfg))
+        return ProjectConfig()
+    if stored_settings_unavailable(project_dir) and (
+        command in SAFETY_CRITICAL_COMMANDS or follows_safety_critical_recipe(command)
+    ):
+        raise unreadable
+    return cfg
 
 
-def _resolve_command_prompt(command: str, args: dict | None, project_dir: Path) -> str:
-    """Build the prompt for a Claude Code command."""
+def _resolve_command_prompt(
+    command: str,
+    args: dict | None,
+    project_dir: Path,
+    *,
+    run_dir: Path | None = None,
+    use_current_recipe: bool = False,
+) -> CommandPrompt:
+    """Build the prompt for a Claude Code command.
+
+    With an installed copy in ``project_dir`` and no ``use_current_recipe``, the
+    prompt is ``/<command>`` and the project's copy runs. Otherwise it carries
+    SOVA's current recipe rendered with this project's config
+    (:mod:`sova.commands.recipes`), never SOVA's own rendered
+    ``.claude/commands/`` copy, which was rendered with SOVA's config. Only a
+    command with no packaged template (``agent-resume``) is inlined from that
+    copy, and only when the caller did not ask for the current recipe.
+    ``use_current_recipe`` is set when the copy the run would read is stale;
+    ``run_dir`` is where the run reads the recipes it follows.
+
+    Raises :class:`sova.commands.recipes.RecipeUnavailable` when the current
+    recipe cannot be rendered; the caller refuses the run rather than send the
+    slash command to a copy it was told not to trust.
+    """
     arg_str = ""
     if args:
         arg_str = " ".join(f"{k}={v}" for k, v in args.items())
+    slash = f"/{command} {arg_str}" if arg_str else f"/{command}"
 
     target_cmd = project_dir / _CLAUDE_DIR / "commands" / f"{command}.md"
-    if target_cmd.is_file():
-        prompt = f"/{command}"
-        if arg_str:
-            prompt += " " + arg_str
-        return prompt
+    if target_cmd.is_file() and not use_current_recipe:
+        return CommandPrompt(slash)
+
+    if (get_canonical_dir() / f"{command}.md").is_file():
+        cfg = _recipe_config(command, project_dir)
+        recipe = build_inline_recipe(command, project_dir, run_dir or project_dir, cfg)
+        log.info("command.resolved_from_canonical", command=command, attached=list(recipe.attached_names))
+        return CommandPrompt(inline_prompt(recipe, arg_str), inlined=True, attached=recipe.attached_names)
+    if use_current_recipe:
+        raise RecipeUnavailable(f"SOVA has no packaged recipe for /{command}.")
 
     sova_cmd = _SOVA_ROOT / _CLAUDE_DIR / "commands" / f"{command}.md"
-    is_canonical_template = False
-    if not sova_cmd.is_file():
-        sova_cmd = get_canonical_dir() / f"{command}.md"
-        is_canonical_template = True
-
     if sova_cmd.is_file():
-        content = sova_cmd.read_text(encoding="utf-8")
-        content = _strip_frontmatter(content)
-        if is_canonical_template:
-            content = _render_canonical_template(content, project_dir)
-        content = content.replace("$ARGUMENTS", arg_str)
+        content = _strip_frontmatter(sova_cmd.read_text(encoding="utf-8")).replace("$ARGUMENTS", arg_str)
         log.info("command.resolved_from_sova", command=command, source=str(sova_cmd))
-        return content
+        return CommandPrompt(content, inlined=True)
 
-    prompt = f"/{command}"
-    if arg_str:
-        prompt += " " + arg_str
-    return prompt
+    return CommandPrompt(slash)
 
 
 async def _resolve_command_context(safe_args: dict, command: str, project_dir: Path) -> tuple[int | None, str]:

@@ -16,6 +16,7 @@ from structlog.testing import capture_logs
 from sova.config.models import ProjectConfig, SupervisorConfig
 from sova.core.ownership import Ownership, check_ownership, issue_owned_by_other, pr_owned_by_other
 from sova.ipc.handoff import DashboardHandoff
+from sova.runs.context import CommandPrompt
 from sova.runs.validation import GH_LOGIN_MISMATCH, OWNED_BY_OTHER, check_write_ownership
 from sova.supervisor.gates.ownership import check_ownership_gate
 from sova.utils.gh import get_acting_gh_login as _real_get_acting_gh_login  # before conftest stubs it
@@ -491,9 +492,9 @@ class TestAPersonsStartGoesAhead:
         pool._lock = asyncio.Lock()
         pool.max_concurrent = 3
 
-        def _prompt(_command: str, args: dict, _project_dir: Path) -> str:
+        def _prompt(_command: str, args: dict, _project_dir: Path, **_kwargs: object) -> CommandPrompt:
             prompts.append(dict(args))
-            return "prompt"
+            return CommandPrompt("prompt")
 
         with (
             patch.object(agent_lifecycle, "get_project_agents", return_value=pool),
