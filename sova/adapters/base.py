@@ -153,6 +153,9 @@ class TaskAdapter(ABC):
     # so restoring a snapshot through ``edit_body`` would degrade a description it is meant to protect.
     lossless_body: bool = True
 
+    # Distinguishes issue listings within the same repository or tracker project for dependency graph reads.
+    graph_cache_scope: str = ""
+
     def __init__(self, repo: str, github_user: str = "") -> None:
         self.repo = repo
         self.github_user = github_user

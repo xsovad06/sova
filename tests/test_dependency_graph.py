@@ -13,6 +13,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from sova.adapters.base import AdapterError, NativeRelationships, Task, TaskState
+from sova.adapters.jira import JiraAdapter
 from sova.adapters.priority import Priority
 from sova.supervisor.dependency_graph import (
     _GRAPH_ISSUE_LIMIT,
@@ -981,6 +982,46 @@ class TestBuildDependencyGraph:
         assert _builds(adapter2) == 1
         assert "org/repo-a" in _graph_cache
         assert "org/repo-b" in _graph_cache
+
+    @pytest.mark.parametrize(
+        "scope",
+        [
+            {"component": "Turnpike"},
+            {"jql_filter": 'component = "Turnpike"'},
+            {"base_url": "https://other.atlassian.net"},
+            {"email": "other@example.test"},
+            {"api_token": "other-token"},
+            {"status_mapping": {"New": "triaged"}},
+            {"priority_mapping": {"Major": "high"}},
+            {"priority_mapping": {"Urgent": "high", "P1 - Urgent": "critical"}},
+        ],
+    )
+    async def test_jira_graph_cache_separates_issue_views(self, scope: dict[str, object]) -> None:
+        settings = dict(
+            base_url="https://example.atlassian.net",
+            email="user@example.test",
+            api_token="test-token",
+            priority_mapping={"P1 - Urgent": "critical", "Urgent": "high"},
+        )
+        first = JiraAdapter(project_key="RHCLOUD", **settings)
+        second = JiraAdapter(project_key="RHCLOUD", **(settings | scope))
+        same_view = JiraAdapter(project_key="RHCLOUD", **settings)
+        with (
+            patch.object(first, "list_tasks", AsyncMock(return_value=[_task(1)])),
+            patch.object(second, "list_tasks", AsyncMock(return_value=[_task(2)])),
+            patch.object(same_view, "list_tasks", AsyncMock(side_effect=AssertionError("unexpected fetch"))),
+        ):
+            first_graph = await build_dependency_graph(first)
+            second_graph = await build_dependency_graph(second)
+            assert first_graph.nodes == [1]
+            assert second_graph.nodes == [2]
+            # Dashboard reads construct a fresh adapter from the same settings each time.
+            assert await build_dependency_graph(same_view) is first_graph
+            assert await build_dependency_graph(second) is second_graph
+
+            invalidate_graph_cache("RHCLOUD")
+            assert await build_dependency_graph(first) is not first_graph
+            assert await build_dependency_graph(second) is not second_graph
 
 
 class TestGraphCacheInvalidationRace:
