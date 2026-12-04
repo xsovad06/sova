@@ -12,7 +12,7 @@ from datetime import date
 from enum import StrEnum
 from urllib.parse import urlparse
 
-from sova.utils.gh import closing_pattern_for, resolve_gh_env
+from sova.utils.gh import closing_pattern_for, is_bot_author, resolve_gh_env
 from sova.utils.logging import get_logger
 from sova.utils.markdown import extract_section
 from sova.utils.shell import ShellResult, run
@@ -588,7 +588,7 @@ async def _fetch_pr_review_data(
             f" reviewThreads(first:100) {{ totalCount pageInfo {{ hasNextPage }} nodes {{ isResolved }} }}"
             f" reviews: latestOpinionatedReviews(last:10) {{"
             f" pageInfo {{ hasPreviousPage }}"
-            f" nodes {{ state commit {{ oid }} author {{ login }} submittedAt }} }}"
+            f" nodes {{ state commit {{ oid }} author {{ login __typename }} submittedAt }} }}"
             f" history: reviews(last:100) {{"
             f" pageInfo {{ hasPreviousPage }}"
             f" nodes {{ state body submittedAt author {{ login }} }} }} }}"
@@ -646,9 +646,11 @@ async def _fetch_pr_review_data(
             # approval must not be treated as still requesting changes.
             if rev.get("state") != "CHANGES_REQUESTED":
                 continue
-            login = ((rev.get("author") or {}).get("login") or "").lower()
-            # [bot] suffix, or a known non-suffixed bot account (e.g. CodeRabbit's classic login).
-            if not (login.endswith("[bot]") or login in DEFAULT_CODERABBIT_AUTHORS):
+            author = rev.get("author") or {}
+            login = (author.get("login") or "").lower()
+            # GraphQL bot logins carry no suffix, so __typename decides; the allowlist covers a
+            # response without it (CodeRabbit's classic login).
+            if not (is_bot_author(author) or login in DEFAULT_CODERABBIT_AUTHORS):
                 continue
             sha = (rev.get("commit") or {}).get("oid") or ""
             ts = rev.get("submittedAt") or ""

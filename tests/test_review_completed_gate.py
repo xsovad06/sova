@@ -87,11 +87,13 @@ class TestHasHumanApproval:
         }
         assert _has_human_approval(pr) is False
 
-    def test_real_gh_cli_shape_bot_suffix_login(self) -> None:
-        pr = {
-            "review_decision": "APPROVED",
-            "latest_reviews": [{"state": "APPROVED", "author": {"login": "dependabot[bot]"}}],
-        }
+    @pytest.mark.parametrize(
+        "author",
+        [{"login": "dependabot[bot]"}, {"login": "app/dependabot", "is_bot": True}],
+        ids=["rest-suffix", "gh-cli-app-form"],
+    )
+    def test_real_gh_cli_shape_bot_login(self, author: dict) -> None:
+        pr = {"review_decision": "APPROVED", "latest_reviews": [{"state": "APPROVED", "author": author}]}
         assert _has_human_approval(pr) is False
 
     def test_real_gh_cli_shape_human_login(self) -> None:

@@ -15,6 +15,7 @@ from sova.db.session import get_session
 from sova.ipc.handoff import read_handoff, read_handoff_file
 from sova.llm.guard import sanitize_external_input, scan_prompt
 from sova.llm.payload import trim_payload
+from sova.utils.gh import is_bot_author
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import quote_untrusted
 from sova.utils.review_markers import (
@@ -548,8 +549,7 @@ def _findings_from_reviews(raw_reviews: list, trusted_login: str) -> tuple[list[
         if not isinstance(r, dict):
             continue
         body = r.get("body", "") or ""
-        is_bot = (r.get("user") or {}).get("type", "") == "Bot"
-        if r.get("state", "") == "DISMISSED" or is_bot or not body.strip():
+        if r.get("state", "") == "DISMISSED" or is_bot_author(r.get("user")) or not body.strip():
             continue
         if not _is_trusted_author(r, trusted_login):
             untrusted_authors.append((r.get("user") or {}).get("login") or "")

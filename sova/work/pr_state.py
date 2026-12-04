@@ -22,7 +22,7 @@ from sova.db.session import get_session
 from sova.git.pr import OPEN_PR_LIST_LIMIT, PROpenState, get_pr_open_state
 from sova.utils.gh import BRANCH_ISSUE_RE as _BRANCH_ISSUE_RE
 from sova.utils.gh import TITLE_ISSUE_RE as _TITLE_ISSUE_RE
-from sova.utils.gh import choose_pr_issue, get_active_gh_user, parse_issue_links
+from sova.utils.gh import choose_pr_issue, get_active_gh_user, is_bot_author, parse_issue_links
 from sova.utils.logging import get_logger
 from sova.utils.markdown import extract_section, mask_fenced_blocks
 from sova.work.state import state_color, state_label
@@ -338,18 +338,12 @@ def _summarize_ci(rollup: list[dict] | None) -> str:
     return "none"
 
 
-def _is_bot_login(login: str) -> bool:
-    """Check if a login belongs to a bot account: [bot] suffix or a known CodeRabbit alias."""
+def _is_bot_review(review: dict) -> bool:
+    """Check if a review is from a bot account: ``is_bot_author()``, or a known CodeRabbit alias with no suffix."""
     from sova.adapters.external_reviews import DEFAULT_CODERABBIT_AUTHORS
 
-    login = login.lower()
-    return login.endswith("[bot]") or login in DEFAULT_CODERABBIT_AUTHORS
-
-
-def _is_bot_review(review: dict) -> bool:
-    """Check if a review is from a bot account."""
     author = review.get("author") or {}
-    return _is_bot_login(author.get("login") or "")
+    return is_bot_author(author) or (author.get("login") or "").lower() in DEFAULT_CODERABBIT_AUTHORS
 
 
 def _extract_cr_reviews(latest_reviews: list[dict]) -> list[dict]:
@@ -627,6 +621,7 @@ def _enrich_pr(raw: dict, now: float) -> dict:
         "merge_state": merge_state,
         "is_draft": is_draft,
         "author": author.get("login", ""),
+        "author_is_bot": is_bot_author(author),
         "linked_issue": linked_issues[0] if linked_issues else None,
         "linked_jira_key": extract_jira_key(raw),
         "linked_issues": linked_issues,
