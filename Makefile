@@ -44,8 +44,14 @@ test-bash: lint-bash ## Validate bash scripts (shellcheck + --help)
 test-py: ## Run pytest suite (excludes runtime/evaluation)
 	$(PYTEST) tests/ -v -m "not runtime and not evaluation" -n $(PYTEST_WORKERS)
 
-test-ci: ## Run the exact pytest invocation CI's matrix legs and `make check` all use (coverage, sys.monitoring core, full marker set)
-	COVERAGE_CORE=sysmon $(PYTEST) tests/ -n auto -q --cov=sova --cov-report=xml --cov-report=term:skip-covered --durations=25 --timeout=60
+# test-ci's coverage flags. CI's py3.14 leg runs `make test-ci TEST_CI_COVERAGE=`: only the 3.12 leg's
+# coverage.xml is uploaded, and the same tests and gates run without measuring it (issue #1622). A plain `=`, not
+# `?=`: a command-line override still wins, but an exported TEST_CI_COVERAGE in a shell or an agent environment
+# cannot silently drop coverage from `make check` or the leg that uploads coverage.xml.
+TEST_CI_COVERAGE = --cov=sova --cov-report=xml --cov-report=term:skip-covered
+
+test-ci: ## Run the pytest invocation CI's matrix legs and `make check` use (coverage by default; CI's 3.14 leg clears TEST_CI_COVERAGE)
+	COVERAGE_CORE=sysmon $(PYTEST) tests/ -n auto -q $(TEST_CI_COVERAGE) --durations=25 --timeout=60
 
 test-runtime: ## Run runtime tests (manual)
 	$(PYTEST) tests/ -v -m "runtime" --timeout=120
