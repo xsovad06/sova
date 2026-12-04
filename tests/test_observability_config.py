@@ -7,7 +7,11 @@ gitleaks dependency) so they run under the plain dev extras.
 
 from __future__ import annotations
 
+import os
 import re
+import shlex
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -23,17 +27,17 @@ MAKEFILE = REPO_ROOT / "Makefile"
 
 @pytest.fixture(scope="module")
 def ci_text() -> str:
-    return CI_WORKFLOW.read_text()
+    return CI_WORKFLOW.read_text(encoding="utf-8")
 
 
 @pytest.fixture(scope="module")
 def makefile_text() -> str:
-    return MAKEFILE.read_text()
+    return MAKEFILE.read_text(encoding="utf-8")
 
 
 @pytest.fixture(scope="module")
 def sonar_text() -> str:
-    return SONAR_WORKFLOW.read_text()
+    return SONAR_WORKFLOW.read_text(encoding="utf-8")
 
 
 def _job_block(ci_text: str, job_id: str) -> str:
@@ -45,7 +49,7 @@ def _job_block(ci_text: str, job_id: str) -> str:
 
 @pytest.fixture(scope="module")
 def hook_text() -> str:
-    return PRE_PUSH_HOOK.read_text()
+    return PRE_PUSH_HOOK.read_text(encoding="utf-8")
 
 
 def _test_ci_recipe(makefile_text: str) -> str:
@@ -60,20 +64,53 @@ def _test_ci_recipe(makefile_text: str) -> str:
     return target.group(0)
 
 
+def _test_ci_command(*overrides: str) -> list[str]:
+    """The pytest command `make test-ci` would run (a dry run), with any `VAR=value` overrides applied.
+
+    Under CI's py3.14 leg this test itself runs inside `make test-ci TEST_CI_COVERAGE=`, which hands that override
+    to every child make through MAKEFLAGS, so the parent make's state is dropped along with the variable.
+    """
+    inherited = {"TEST_CI_COVERAGE", "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "MAKELEVEL"}
+    env = {k: v for k, v in os.environ.items() if k not in inherited}
+    make = shutil.which("make")
+    assert make is not None, "`make` is not on PATH"
+    result = subprocess.run(
+        [make, "-s", "-n", "test-ci", *overrides], cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, f"`make -n test-ci` failed:\n{result.stderr}"
+    # The line that runs pytest ($(PYTEST) resolves to a path ending in `pytest`), not merely the last line printed.
+    lines = result.stdout.splitlines()
+    pytest_lines = [line for line in lines if any(Path(arg).name == "pytest" for arg in line.split())]
+    assert len(pytest_lines) == 1, f"expected one pytest command in the dry run, got:\n{result.stdout}"
+    return shlex.split(pytest_lines[0])
+
+
 class TestCoverageReporting:
-    def test_python_tests_run_with_coverage(self, makefile_text: str) -> None:
+    def test_python_tests_run_with_coverage(self) -> None:
         # ci.yml's python-test-matrix job and `make check` both delegate to
         # `make test-ci` rather than each keeping its own copy of the pytest
         # invocation (issues #1207, #1209), so the flags live in that target.
-        recipe = _test_ci_recipe(makefile_text)
-        assert "--cov=sova" in recipe
-        assert "--cov-report=xml" in recipe
+        command = _test_ci_command()
+        assert "--cov=sova" in command
+        assert "--cov-report=xml" in command
+
+    def test_the_uncovered_leg_runs_the_same_tests_and_gates_without_coverage(self) -> None:
+        # CI's py3.14 leg clears TEST_CI_COVERAGE (#1622): only the coverage flags may differ from the 3.12 leg.
+        covered = _test_ci_command()
+        uncovered = _test_ci_command("TEST_CI_COVERAGE=")
+
+        assert [arg for arg in covered if arg.startswith("--cov")], "the default must measure coverage"
+        assert not [arg for arg in uncovered if arg.startswith("--cov")]
+        assert [arg for arg in covered if not arg.startswith("--cov")] == uncovered
 
     def test_python_test_matrix_calls_the_shared_make_target(self, ci_text: str) -> None:
         job_block = _job_block(ci_text, "python-test-matrix")
-        step = re.search(r"- name: Run tests with coverage\n(?:\s+(?!- )[^\n]*\n)*?\s+run: ([^\n]*)", job_block)
-        assert step is not None, "`Run tests with coverage` step not found in python-test-matrix job"
-        assert step.group(1).strip() == "make test-ci"
+        step = re.search(r"- name: Run tests\n(?:\s+(?!- )[^\n]*\n)*?\s+run: ([^\n]*)", job_block)
+        assert step is not None, "`Run tests` step not found in python-test-matrix job"
+        # The leg with `coverage: true`, whose coverage.xml is uploaded, keeps test-ci's coverage flags; any other
+        # leg drops them. The same matrix field gates the upload (tests/test_ci_docs_only.py).
+        expected = "make test-ci ${{ !matrix.coverage && 'TEST_CI_COVERAGE=' || '' }}"
+        assert step.group(1).strip() == expected
 
     def test_check_runs_the_ci_invocation(self, makefile_text: str) -> None:
         # `make check` must run what CI runs, not a near copy of it (#1209).

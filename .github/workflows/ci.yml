@@ -225,6 +225,11 @@ jobs:
   # separate, unmatrixed aggregator that alone keeps the "Python Tests" name
   # and required-check identity; this job does the real work under its own,
   # deliberately different name.
+  #
+  # Each leg's `coverage` field names the one leg that measures coverage and
+  # uploads coverage.xml (3.12); the test step, the marker and the upload all
+  # read that field, so moving coverage to another leg is a one-field edit.
+  # The JSON carries no space after a colon, which would end the YAML plain scalar.
   python-test-matrix:
     name: Python Tests (py${{ matrix.python-version }})
     needs: changes
@@ -234,7 +239,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12", "3.14"]' || '["3.12"]') }}
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"python-version":"3.12","coverage":true},{"python-version":"3.14","coverage":false}]' || '[{"python-version":"3.12","coverage":true}]') }}
     steps:
       - name: Documentation-only change (skipping tests)
         if: needs.changes.outputs.code == 'false'
@@ -289,21 +294,24 @@ jobs:
       # Shard across every runner core and use the sys.monitoring coverage core
       # (Python 3.12+, valid because no branch coverage is configured): measured
       # 11% overhead against 47% for the default tracer, at a line rate within
-      # half a point of it. The 60s per-test cap raises pyproject's 30s global,
-      # which worker contention on a slower runner breaches. `make test-ci` is
-      # the single source of truth for this invocation (see AGENTS.md's "CI
-      # test invocation"), so both matrix legs stay identical by construction.
+      # half a point of it. The 60s per-test cap restates pyproject's global
+      # timeout. `make test-ci` is the single source of truth for this
+      # invocation (see AGENTS.md's "CI test invocation"), so both matrix legs
+      # run the same tests, markers and gates by construction. Only the leg
+      # with `coverage: true` measures coverage: its coverage.xml is the one
+      # uploaded below, and TEST_CI_COVERAGE= drops just the coverage flags on
+      # the other leg (the measurements behind that are in #1622's PR).
       # SOVA_TEST_DURATION_BUDGET fails any test whose setup, call and (when the
       # next test shares its module or class) teardown time exceeds it unless it
       # is marked `slow`; a breach shows as a teardown ERROR (tests/duration_budget.py,
       # docs/testing-guidelines.md "Duration Budget"). It is
       # set here only: local timings swing with whatever else the machine runs.
       # 8s sits well above the slowest unmarked test on a runner (about 3s).
-      - name: Run tests with coverage
+      - name: Run tests
         if: needs.changes.outputs.code != 'false'
         env:
           SOVA_TEST_DURATION_BUDGET: "8"
-        run: make test-ci
+        run: make test-ci ${{ !matrix.coverage && 'TEST_CI_COVERAGE=' || '' }}
 
       # On a documentation-only change no tests ran, so there is no
       # coverage.xml. The artifact is still published, carrying this marker
@@ -312,11 +320,11 @@ jobs:
       # downloaded", and the absence of an artifact cannot distinguish them.
       # Without the marker, an expired or failed download reported the quality
       # gate as green without SonarCloud having run at all. Restricted to the
-      # 3.12 leg, like the upload below: the artifact is scoped to the whole
+      # coverage leg, like the upload below: the artifact is scoped to the whole
       # workflow run, not to one job, so a second leg publishing the same
       # `coverage-xml` name would collide with the first.
       - name: Write the no-coverage marker (documentation-only change)
-        if: needs.changes.outputs.code == 'false' && matrix.python-version == '3.12'
+        if: needs.changes.outputs.code == 'false' && matrix.coverage
         env:
           REASON: ${{ needs.changes.outputs.reason }}
         run: echo "$REASON" > no-coverage.marker
@@ -325,15 +333,15 @@ jobs:
       # test step ran and produced no coverage.xml, which is a real failure
       # that must not reach the scan job as a silent "docs-only" success.
       #
-      # Gated to the 3.12 leg only (see the marker step above), never on the
-      # detector: a failing "Run tests with coverage" on that leg still
+      # Gated to the coverage leg only (see the marker step above), never on the
+      # detector: a failing "Run tests" on that leg still
       # reaches this step with nothing to upload, and `if-no-files-found:
       # error` is what turns that into the real failure, exactly as before
       # the matrix. A failing python-test-matrix job reports job conclusion
       # != success, which sonarcloud.yml's `CI_CONCLUSION != "success"` check
       # catches before it ever looks at whether the artifact downloaded.
       - name: Upload coverage report
-        if: matrix.python-version == '3.12'
+        if: matrix.coverage
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-xml
