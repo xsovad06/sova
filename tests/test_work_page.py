@@ -1879,9 +1879,37 @@ if (scenario === 'start-no-slot') {
   const actionState = fs.readFileSync(path.join(staticDir, 'js', 'core', 'action-state.js'), 'utf8');
   const exportsList = [
     'runTrackedAction', 'actionStateFor', 'actionIsRunning', 'actionStatusHtml', 'setServerActions', 'actionKey',
-    'dismissActionState',
+    'dismissActionState', 'onActionStateChange', 'ACTION_SUCCESS_SHOW_MS',
   ];
   new Function(actionState + exportsList.map(n => 'globalThis.' + n + ' = ' + n + ';').join(''))();
+  // A simulated clock: Date.now reads `clock`, and setTimeout holds its callback until the scenario moves the clock
+  // past it, so a success's scheduled redraw neither keeps Node alive for its 6 s nor costs a real wait. Each timer
+  // has its own id, clearTimeout cancels it as a browser would, and its extra arguments reach its callback.
+  let clock = Date.now();
+  Date.now = () => clock;
+  const timers = [];
+  let nextTimerId = 0;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    nextTimerId += 1;
+    timers.push({ id: nextTimerId, fn, args, at: clock + (ms || 0) });
+    return nextTimerId;
+  };
+  globalThis.clearTimeout = (id) => {
+    const i = timers.findIndex((t) => t.id === id);
+    if (i >= 0) timers.splice(i, 1);
+  };
+  // Runs due timers one at a time, earliest first (then by id), so a callback's clearTimeout reaches a timer that is
+  // due in the same batch, as in a browser.
+  const runDueTimers = () => {
+    for (;;) {
+      const due = timers.filter((t) => t.at <= clock).sort((a, b) => a.at - b.at || a.id - b.id);
+      if (!due.length) return;
+      timers.splice(timers.indexOf(due[0]), 1);
+      due[0].fn(...due[0].args);
+    }
+  };
+  // Each step that compares times moves the clock on, so the ordering checks below see distinct timestamps, not ties.
+  const tick = (ms = 1) => { clock += ms; };
   let release;
   const pending = runTrackedAction('issue:5', 'Rebasing', () => new Promise((resolve) => { release = resolve; }));
   out.runningState = actionStateFor('issue:5').status;
@@ -1890,16 +1918,19 @@ if (scenario === 'start-no-slot') {
   release('Rebased');
   out.result = await pending;
   out.doneState = actionStateFor('issue:5').status;
+  tick();
   out.failed = await runTrackedAction('issue:6', 'Stopping', async () => {
     throw new Error('Run 3 was started outside the dashboard');
   });
   out.failedHtml = actionStatusHtml('issue:6');
+  tick();
   setServerActions([{
     id: 'a1', issue: 7, pr: null, kind: 'rebase', label: 'Rebasing', status: 'running', started_at: Date.now() / 1000,
   }]);
   out.serverRunning = actionIsRunning('issue:7');
   out.serverHtml = actionStatusHtml('issue:7');
   out.prKey = actionKey(null, 12);
+  tick();
   // A rebase: the click's own result ("Rebase started") is newer than the server's running action, which wins.
   setServerActions([{
     id: 'r1', issue: 5, pr: null, kind: 'rebase', label: 'Rebasing', status: 'running',
@@ -1909,7 +1940,9 @@ if (scenario === 'start-no-slot') {
   // A click whose response was lost fails locally (stamped when it ended); the server's rebase then succeeds
   // later. The later result wins, though the server's start time is the earlier of the two.
   out.runKey = actionKey(null, null, 31);
+  tick(10);
   const lost = await runTrackedAction('issue:9', 'Rebasing', async () => { throw new Error('response lost'); });
+  tick(10);
   const afterLost = Date.now();
   setServerActions([{
     id: 'r9', issue: 9, pr: null, kind: 'rebase', label: 'Rebasing', status: 'done', message: 'Rebased',
@@ -1925,6 +1958,30 @@ if (scenario === 'start-no-slot') {
   ]);
   await dismissActionState('issue:8');
   out.dismissed = deleted.sort();
+  // A success leaves its row on its own: the redraw runTrackedAction schedules finds it expired and clears it.
+  // Every earlier success's redraw runs first, so the only timer left is the one issue:10's success schedules, and a
+  // redraw seen below can only be that one.
+  clock += ACTION_SUCCESS_SHOW_MS + 1000;
+  runDueTimers();
+  out.timersLeftBeforeSuccess = timers.length;
+  await runTrackedAction('issue:10', 'Starting', async () => 'Started');
+  const endedAt = clock;
+  out.successHtml = actionStatusHtml('issue:10');
+  out.successTimers = timers.length;
+  // Moved to the instant the captured timer is due, not to a copy of action-state.js's own delay.
+  const redrawAt = timers.length ? timers[0].at : null;
+  out.redrawDelay = redrawAt === null ? null : redrawAt - endedAt;
+  const redraws = [];
+  onActionStateChange(() => redraws.push(actionStatusHtml('issue:10')));
+  clock = endedAt + ACTION_SUCCESS_SHOW_MS - 1;
+  runDueTimers();
+  out.shownUntilExpiry = actionStatusHtml('issue:10');
+  out.redrawsBeforeExpiry = redraws.length;
+  if (redrawAt !== null) clock = Math.max(clock, redrawAt);
+  runDueTimers();
+  out.redrawsAfterExpiry = redraws;
+  out.timersLeft = timers.length;
+  out.successShowMs = ACTION_SUCCESS_SHOW_MS;
 } else if (scenario === 'phone-stages') {
   // Under 768 px (#1565): a chip per stage with its count, one stage on screen, a chip tap and a swipe moving it, the
   // board as tall as that stage; on a touch screen no card is draggable and nothing says to drag. `phone` and `touch`
@@ -2792,9 +2849,15 @@ class TestStartWithNoFreeSlot:
         assert action_registry.list_actions(None) == []
 
 
+@pytest.fixture(scope="class")
+def action_state(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    """The action-state scenario's results, run once for every check in the class."""
+    return _run_node(tmp_path_factory.mktemp("action-state"), "action-state")
+
+
 class TestActionStateHelper:
-    def test_an_action_shows_running_then_its_result_and_an_error_stays(self, tmp_path: Path) -> None:
-        out = _run_node(tmp_path, "action-state")
+    def test_an_action_shows_running_then_its_result_and_an_error_stays(self, action_state: dict) -> None:
+        out = action_state
 
         assert out["runningState"] == "running"
         assert out["runningDisabled"] is True
@@ -2805,28 +2868,40 @@ class TestActionStateHelper:
         assert "started outside the dashboard" in out["failedHtml"]
         assert "data-sova-dismiss-action" in out["failedHtml"]
 
-    def test_a_running_server_action_survives_a_reload(self, tmp_path: Path) -> None:
-        out = _run_node(tmp_path, "action-state")
+    def test_a_running_server_action_survives_a_reload(self, action_state: dict) -> None:
+        out = action_state
 
         assert out["serverRunning"] is True
         assert "Rebasing..." in out["serverHtml"]
         assert out["prKey"] == "pr:12"
 
-    def test_a_running_server_action_outranks_the_clicks_own_result(self, tmp_path: Path) -> None:
-        out = _run_node(tmp_path, "action-state")
+    def test_a_running_server_action_outranks_the_clicks_own_result(self, action_state: dict) -> None:
+        out = action_state
 
         assert out["serverRunningBeatsLocalDone"] is True, "the card stays running while the rebase runs"
 
-    def test_the_later_result_wins_on_the_same_time_basis_and_a_planner_run_has_a_key(self, tmp_path: Path) -> None:
-        out = _run_node(tmp_path, "action-state")
+    def test_the_later_result_wins_on_the_same_time_basis_and_a_planner_run_has_a_key(self, action_state: dict) -> None:
+        out = action_state
 
         assert out["laterServerResultWins"] == "done", "a lost response's local failure must not outlast the rebase"
         assert out["runKey"] == "run:31"
 
-    def test_one_dismiss_clears_every_failure_on_the_row(self, tmp_path: Path) -> None:
-        out = _run_node(tmp_path, "action-state")
+    def test_one_dismiss_clears_every_failure_on_the_row(self, action_state: dict) -> None:
+        out = action_state
 
         assert out["dismissed"] == ["/api/work/actions/f1", "/api/work/actions/f2"]
+
+    def test_a_success_leaves_the_row_when_its_scheduled_redraw_runs(self, action_state: dict) -> None:
+        out = action_state
+
+        assert out["timersLeftBeforeSuccess"] == 0, "earlier successes' redraws must not be mistaken for this one"
+        assert "Started" in out["successHtml"]
+        assert out["successTimers"] == 1, "the success schedules exactly one redraw"
+        assert out["redrawDelay"] >= out["successShowMs"], "the redraw is due once the success has expired"
+        assert "Started" in out["shownUntilExpiry"], "the success shows for its full time"
+        assert out["redrawsBeforeExpiry"] == 0
+        assert out["redrawsAfterExpiry"] == [""], "the scheduled redraw clears the success message"
+        assert out["timersLeft"] == 0
 
     def test_a_pr_only_cards_actions_are_keyed_by_its_pr(self) -> None:
         source = (_WORK_JS / "actions.js").read_text(encoding="utf-8")
