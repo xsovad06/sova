@@ -748,8 +748,8 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "develop.step_timeout",
         "Step timeout, legacy (s)",
-        "Timeout for the develop step's own /develop LLM invocation. Independent of the per-tier "
-        "fields below (which govern only the step's outer hard timeout); not inherited by them",
+        "Ceiling for the develop step's own /develop LLM invocation, which is shortened to leave one "
+        "fix cycle of the step's outer hard timeout. Independent of the per-tier fields below; not inherited by them",
         "develop",
         "number",
     ),

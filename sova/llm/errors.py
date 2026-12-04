@@ -365,6 +365,17 @@ def format_fix_llm_failure(exc: BaseException, cycle: int) -> str:
     return f"{marker} on cycle {cycle}: {exc}"
 
 
+def format_develop_llm_timeout(exc: BaseException, timeout: int) -> str:
+    """Format a timed-out initial /develop call with a stable "develop_llm_timeout" marker.
+
+    The develop-step counterpart of format_fix_llm_failure(): the initial call's timeout is sized to end
+    before the outer step deadline (issue #1064), and the marker keeps that failure distinguishable from a
+    fix-loop timeout and from "step_hard_timeout" without regex-guessing over free text. The number is the
+    budget the call was given, not the elapsed time (the provider chain enforces a slightly shorter wall clock).
+    """
+    return f"develop_llm_timeout (budget {timeout}s): {exc}"
+
+
 def is_billing_failure(detail: str | BaseException | None) -> bool:
     """Return True if the failure indicates a billing, rate-limit, or availability failure.
 

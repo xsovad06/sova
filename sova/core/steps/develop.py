@@ -17,22 +17,32 @@ from __future__ import annotations
 import asyncio
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from sova.core.agent_dispatch import dispatch_command, dispatch_prompt
 from sova.core.check_cache import has_recorded_pass, record_result, snapshot_untracked
 from sova.core.context import BUDGET_STOP_RETRY_THRESHOLD, ExecutionContext
 from sova.core.steps._spec_helpers import issue_criteria_for_prompt
-from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.core.steps.base import (
+    BaseStep,
+    GateCheckResult,
+    StepResult,
+    preserve_step_partial_work,
+    with_partial_work_block,
+)
 from sova.core.steps.research import split_research_section
 from sova.git.artifact_exclusions import RUNTIME_ARTIFACT_PREFIXES
 from sova.llm.client import invoke
-from sova.llm.errors import format_fix_llm_failure
+from sova.llm.errors import LLMTimeoutError, format_develop_llm_timeout, format_fix_llm_failure
 from sova.llm.payload import TRUNCATION_MARKER, trim_payload
 from sova.utils.env import scrub_check_env
 from sova.utils.issue_criteria import DEVELOP_PURPOSE
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import quote_untrusted
 from sova.utils.shell import run
+
+if TYPE_CHECKING:
+    from sova.config.models import DevelopConfig
 
 log = get_logger(component="step.develop")
 
@@ -69,6 +79,8 @@ _SPEC_CONTEXT_LIMIT = 12_000
 _SPEC_QUESTIONS_LIMIT = _SPEC_CONTEXT_LIMIT // 4
 # Most recent issue comments handed to /develop inline; older ones stay on the tracker.
 _MAX_INLINE_COMMENTS = 10
+# Step summary for every failed develop run.
+_DEVELOPMENT_FAILED = "Development failed"
 
 
 def _cap_spec_context(body: str, questions: str) -> str:
@@ -503,6 +515,63 @@ def _check_timeout_for_remaining(ctx: ExecutionContext, configured_timeout: int)
     return max(1, min(configured_timeout, int(ctx.step_time_remaining) - _CHECK_TIMEOUT_SAFETY_MARGIN_SECONDS))
 
 
+# Floor on the initial /develop call's timeout (see _initial_develop_timeout):
+# equal to the develop.fix_timeout default, so the initial call is never
+# shorter than one fix invocation. When the step deadline minus a worst-case
+# fix cycle falls below this, the floor wins over the reserve and the cycle
+# afterwards ends on _check_loop_budget()'s "step deadline approaching" path.
+_MIN_INITIAL_DEVELOP_TIMEOUT_SECONDS = 600
+
+# Below this much remaining step time, a timed-out initial /develop call leaves the partial-work commit to the
+# engine's outer timeout (see _initial_call_timeout_result): six safety margins is enough for a git add + commit.
+_MIN_PARTIAL_WORK_COMMIT_WINDOW_SECONDS = _CHECK_TIMEOUT_SAFETY_MARGIN_SECONDS * 6
+
+
+def _worst_case_cycle_seconds(develop_cfg: DevelopConfig, measured_check_duration: float | None = None) -> float:
+    """Return the worst-case wall time of one check/fix cycle.
+
+    A check reserve, plus develop.fix_timeout, plus _CYCLE_OVERHEAD_BUFFER_SECONDS.
+    The check reserve is *measured_check_duration* capped at develop.check_timeout
+    and floored at _MIN_CHECK_RESERVE_SECONDS, or the full develop.check_timeout
+    when nothing has been measured yet. Shared by _check_loop_budget() and
+    _initial_develop_timeout() so the two reserves cannot drift apart.
+    """
+    check_reserve: float = develop_cfg.check_timeout
+    if measured_check_duration is not None:
+        check_reserve = max(min(measured_check_duration, develop_cfg.check_timeout), _MIN_CHECK_RESERVE_SECONDS)
+    return check_reserve + develop_cfg.fix_timeout + _CYCLE_OVERHEAD_BUFFER_SECONDS
+
+
+def _initial_develop_timeout(ctx: ExecutionContext) -> int:
+    """Size the initial /develop call so one worst-case fix cycle still fits after it.
+
+    Returns the lesser of develop.step_timeout (the operator's ceiling) and the
+    greater of _MIN_INITIAL_DEVELOP_TIMEOUT_SECONDS and the step's remaining
+    deadline minus one unmeasured worst-case cycle and the safety margin. A call
+    that would otherwise run into the outer step deadline then ends as an
+    attributable LLMTimeoutError instead of ``step_hard_timeout``.
+
+    The reserve is one cycle, not the initial check plus one cycle: a slow
+    initial check can still leave too little for the first fix, which then ends
+    on _check_loop_budget()'s "step deadline approaching" path, also attributable.
+
+    With no engine deadline, or a deadline capped by the runaway guard,
+    develop.step_timeout is returned unchanged so the outer timeout still routes
+    to the resumable PAUSED path. With develop.max_fix_cycles at 0, or no check
+    command for _run_inner_check_loop() to run (_resolve_check_cmd()), no cycle
+    runs, so there is nothing to reserve and develop.step_timeout is returned as well.
+    """
+    configured = ctx.config.develop.step_timeout
+    remaining = ctx.step_time_remaining
+    if remaining is None or ctx.step_deadline_is_runaway or ctx.config.develop.max_fix_cycles == 0:
+        return configured
+    if _resolve_check_cmd(ctx) is None:
+        return configured
+    reserve = _worst_case_cycle_seconds(ctx.config.develop) + _CHECK_TIMEOUT_SAFETY_MARGIN_SECONDS
+    sized = max(_MIN_INITIAL_DEVELOP_TIMEOUT_SECONDS, int(remaining - reserve))
+    return min(configured, sized)
+
+
 _NON_SUBSTANTIVE_RE = re.compile(
     r"(?:"
     r"Pipfile\.lock$|package-lock\.json$|yarn\.lock$|pnpm-lock\.yaml$|"
@@ -569,20 +638,31 @@ class DevelopStep(BaseStep):
 
         args, spec_note = await _build_develop_args(ctx)
 
+        initial_timeout = _initial_develop_timeout(ctx)
+        log.info(
+            "step.develop.initial_timeout",
+            timeout=initial_timeout,
+            step_timeout=ctx.config.develop.step_timeout,
+            step_remaining=None if ctx.step_time_remaining is None else int(ctx.step_time_remaining),
+        )
+
         try:
             cost_before_develop = ctx.cost_usd
-            result = await dispatch_command(
-                self,
-                "/develop",
-                args=args,
-                model=ctx.resolved_model or ctx.config.agent.model,
-                fallback_model=ctx.get_cli_fallback_model(),
-                task_type=ctx.routing_task_type(self.TASK_TYPE),
-                cwd=ctx.working_dir,
-                max_budget_usd=ctx.config.agent.max_budget - ctx.cost_usd,
-                timeout=ctx.config.develop.step_timeout,
-                ctx=ctx,
-            )
+            try:
+                result = await dispatch_command(
+                    self,
+                    "/develop",
+                    args=args,
+                    model=ctx.resolved_model or ctx.config.agent.model,
+                    fallback_model=ctx.get_cli_fallback_model(),
+                    task_type=ctx.routing_task_type(self.TASK_TYPE),
+                    cwd=ctx.working_dir,
+                    max_budget_usd=ctx.config.agent.max_budget - ctx.cost_usd,
+                    timeout=initial_timeout,
+                    ctx=ctx,
+                )
+            except LLMTimeoutError as exc:
+                return await self._initial_call_timeout_result(ctx, exc, initial_timeout)
             ctx.add_usage(result)
             ctx.session_id = result.session_id
 
@@ -602,7 +682,7 @@ class DevelopStep(BaseStep):
                     log.warning("step.develop.early_no_change_abort", cost=result.cost_usd)
                     return StepResult(
                         success=False,
-                        summary="Development failed",
+                        summary=_DEVELOPMENT_FAILED,
                         error=error,
                         cost_usd=ctx.cost_usd - cost_before_develop,
                     )
@@ -624,7 +704,36 @@ class DevelopStep(BaseStep):
                 error=check_summary if not checks_passed else None,
             )
         except RuntimeError as exc:
-            return StepResult(success=False, summary="Development failed", error=str(exc))
+            return StepResult(success=False, summary=_DEVELOPMENT_FAILED, error=str(exc))
+
+    async def _initial_call_timeout_result(
+        self, ctx: ExecutionContext, exc: LLMTimeoutError, initial_timeout: int
+    ) -> StepResult:
+        """Fail the step after the initial /develop call timed out, committing its partial work.
+
+        Only the initial dispatch is routed here: its timeout is sized shorter than the step deadline
+        (_initial_develop_timeout()), so it expires inside the step rather than in the engine's outer
+        timeout, which is where partial work used to be committed. Commit it the same way, and report a
+        skipped commit in the summary as the engine does.
+        """
+        partial_work = False
+        remaining = ctx.step_time_remaining
+        if remaining is not None and remaining < _MIN_PARTIAL_WORK_COMMIT_WINDOW_SECONDS:
+            # Too close to the engine's outer deadline: its asyncio.timeout could cancel a git commit made here
+            # mid-flight (leaving .git/index.lock) and then run its own preservation on the same worktree.
+            log.warning("step.develop.initial_call_timeout.preserve_skipped", step_remaining=int(remaining))
+        else:
+            try:
+                partial_work = await preserve_step_partial_work(ctx, self.name)
+            except Exception as preserve_exc:  # noqa: BLE001 (a failed commit must not replace the attributable timeout)
+                log.warning("step.develop.initial_call_timeout.preserve_failed", error=str(preserve_exc), exc_info=True)
+        log.warning("step.develop.initial_call_timeout", timeout=initial_timeout, partial_work=partial_work)
+        return StepResult(
+            success=False,
+            summary=with_partial_work_block(ctx, _DEVELOPMENT_FAILED),
+            error=format_develop_llm_timeout(exc, initial_timeout),
+            partial_work=partial_work,
+        )
 
     async def _run_inner_check_loop(self, ctx: ExecutionContext) -> tuple[bool, str]:
         """Run the project's check command and fix failures via LLM.
@@ -791,14 +900,7 @@ class DevelopStep(BaseStep):
 
         step_remaining = ctx.step_time_remaining
         if step_remaining is not None and not ctx.step_deadline_is_runaway:
-            develop_cfg = ctx.config.develop
-            check_reserve = develop_cfg.check_timeout
-            if measured_check_duration is not None:
-                check_reserve = max(
-                    min(measured_check_duration, develop_cfg.check_timeout),
-                    _MIN_CHECK_RESERVE_SECONDS,
-                )
-            worst_case_cycle = check_reserve + develop_cfg.fix_timeout + _CYCLE_OVERHEAD_BUFFER_SECONDS
+            worst_case_cycle = _worst_case_cycle_seconds(ctx.config.develop, measured_check_duration)
             if step_remaining < worst_case_cycle:
                 log.warning(
                     "step.develop.step_deadline_insufficient",

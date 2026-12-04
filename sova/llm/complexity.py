@@ -214,7 +214,7 @@ def tier_timeout(tier: ComplexityTier | None, normal: int, complex_tier: int) ->
     unassessed ``None``, resolves to *normal*. Used by
     WorkflowEngine._step_timeout for each step's outer hard timeout.
     DevelopStep's inner ``/develop`` invocation deliberately does not use
-    this dispatch; it stays on the flat legacy ``develop.step_timeout``.
+    this dispatch; it is capped by the flat legacy ``develop.step_timeout``.
     """
     return complex_tier if tier in _COMPLEX_TIMEOUT_TIERS else normal
 

@@ -219,6 +219,32 @@ class TestPartialWorkPreservation:
         committed = await run("git", "diff", "--name-only", "HEAD~1", "HEAD", cwd=tmp_path)
         assert "test.txt" in committed.stdout
 
+    async def test_develop_initial_call_timeout_commits_partial_work(
+        self, ctx: ExecutionContext, tmp_path: Path
+    ) -> None:
+        """A /develop call that hits its own (shortened) timeout keeps the agent's edits, as the outer timeout does."""
+        from sova.core.steps.develop import DevelopStep
+        from sova.llm.errors import LLMTimeoutError
+        from sova.utils.shell import run
+
+        async def _edit_then_time_out(*_args: object, **_kwargs: object) -> None:
+            (tmp_path / "feature.py").write_text("x = 1\n", encoding="utf-8")
+            raise LLMTimeoutError("Agent runtime 'claude-code' timed out after 1135s")
+
+        with (
+            patch("sova.core.steps.develop._build_develop_args", new=AsyncMock(return_value=("123", ""))),
+            patch("sova.core.steps.develop.dispatch_command", side_effect=_edit_then_time_out),
+        ):
+            result = await DevelopStep().execute(ctx)
+
+        assert not result.success
+        assert result.partial_work is True
+        assert "timed out after 1135s" in (result.error or "")
+        head = await run("git", "log", "-1", "--format=%s", cwd=tmp_path)
+        assert "preserve partial work from develop (timeout)" in head.stdout
+        committed = await run("git", "show", "--name-only", "--format=", "HEAD", cwd=tmp_path)
+        assert "feature.py" in committed.stdout.split()
+
     async def test_preserve_partial_work_no_changes(self, ctx: ExecutionContext, tmp_path: Path) -> None:
         """When there are no changes, nothing is committed."""
         from sova.utils.shell import run

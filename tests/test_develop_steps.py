@@ -951,8 +951,8 @@ class TestDevelopStepExecute:
         mock_invoke.assert_awaited_once()
         assert mock_invoke.call_args.kwargs["args"] == "42"
         assert mock_invoke.call_args.kwargs["task_type"] == "develop"
-        # DevelopStep's own /develop invocation deliberately stays on the flat
-        # legacy develop.step_timeout, regardless of complexity tier: making
+        # With no engine deadline, DevelopStep's own /develop invocation stays
+        # on the flat legacy develop.step_timeout, regardless of complexity tier: making
         # it tier-aware would let a COMPLEX run's /develop invocation consume
         # the entire widened per-tier hard timeout, leaving the inner
         # check/fix loop no headroom (the exact starvation failure the
