@@ -2637,7 +2637,8 @@ span.out-text { border-left: 2px solid transparent; padding-left: 0.6rem; }
   .sova-input { min-height: 44px; }
   /* An issue search result (Work, Home) is a tap target too, and so is each button of a small toggle group (the
      Work board's Mine and All, the pull requests' filter, the run history's view and date range). */
-  .sova-work-search-row { min-height: 44px; }
+  .sova-work-search-row { min-height: 44px; flex-wrap: wrap; row-gap: 0.125rem; }
+  .sova-work-search-title { flex-basis: 100%; order: -1; }
   .sova-segment > button { min-height: 2rem; min-width: 44px; padding-inline: 0.75rem; font-size: 0.8125rem; }
   /* The Work page's own small controls are tap targets too: the milestone filter, a column's collapsed group and
      hidden list, the chain nodes, the pull requests' toggle and group headers, and the run history's tabs and

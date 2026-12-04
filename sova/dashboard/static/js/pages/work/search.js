@@ -2,7 +2,7 @@ import { statePill } from './board.js';
 import { boardColumns, showOffBoard } from './drawer.js';
 import { select } from './selection.js';
 
-// The issue search above the board: any open issue, on the board or not, by its number or words of its title
+// The issue search above the board: any open issue, on the board or not, by Jira key, number or words of its title
 // (GET /api/work/search, which reads the dependency graph the board uses). Choosing a result opens the issue's
 // details in the drawer and scrolls its card into view. An issue the board does not show opens with the search's
 // entry, whose `start` action is the run its stage calls for, so no open issue is out of reach of the page.
@@ -67,10 +67,11 @@ function _boardDescriber() {
 }
 
 function _row(entry, i, describe) {
+  var ref = entry.jira_key || '#' + entry.number;
   return '<button type="button" id="' + _prefix + '-opt-' + i + '" class="sova-work-search-row" role="option" tabindex="-1"' +
     ' aria-selected="' + (i === _active) + '" data-search-index="' + i + '">' +
-    '<span class="text-xs font-bold text-accent tabular-nums shrink-0">#' + entry.number + '</span>' +
-    '<span class="text-sm text-gray-200 truncate flex-1 min-w-0">' + escapeHtml(entry.title || '') + '</span>' +
+    '<span class="text-xs font-bold text-accent tabular-nums shrink-0">' + escapeHtml(ref) + '</span>' +
+    '<span class="sova-work-search-title text-sm text-gray-200 truncate flex-1 min-w-0">' + escapeHtml(entry.title || '') + '</span>' +
     '<span class="flex items-center gap-1 shrink-0">' + describe(entry) + '</span></button>';
 }
 

@@ -1338,38 +1338,40 @@ SEARCH_LIMIT = 20
 _NO_START_MODES = frozenset({"epic", "human"})
 
 
-def _search_matches(number: int, title: str, query: str, words: list[str]) -> int | None:
-    """How well an issue matches: 0 for its exact number, 1 for a number it starts with, 2 for a title holding
+def _search_matches(number: int, task: Task, query: str, words: list[str]) -> int | None:
+    """How well an issue matches: 0 for its exact key or number, 1 for a number it starts with, 2 for a title holding
     every word; None when it does not match."""
     if query.isdigit():
         if str(number) == query:
             return 0
         return 1 if str(number).startswith(query) else None
-    lowered = title.lower()
+    if task.metadata.get("key", "").lower() == query:
+        return 0
+    lowered = task.title.lower()
     return 2 if all(word in lowered for word in words) else None
 
 
 async def search_issues(project_dir: Path | None, query: str, limit: int = SEARCH_LIMIT) -> dict:
     """Open issues matching *query*, on the board or not: ``{"results": [entry, ...], "more": int}``.
 
-    A number (``1418`` or ``#1418``) matches that issue first, then the issues whose number starts with it; words
-    match the issues whose title holds every one, ignoring case. Newest first within each kind of match. Each entry
+    Exact Jira keys and numbers (``1418`` or ``#1418``) rank first. A number also matches issues starting with those
+    digits. Words match titles holding every word, ignoring case. Newest first within each kind of match. Each entry
     has the board entry's fields except ``stage`` (``start`` included, so the drawer can offer the run the issue's
     state calls for, and ``None`` for an epic or human issue, as on the board), plus its relations and
     milestone. Reads the dependency graph the board uses, which lists every open issue, so a search makes no
     tracker call of its own; a graph failure raises, like the board's.
     """
-    q = query.strip().lstrip("#").strip()
+    q = query.strip().lstrip("#").strip().lower()
     if not q:
         return {"results": [], "more": 0}
-    words = q.lower().split()
+    words = q.split()
     graph = await load_ranking_graph(project_dir)
     scored: list[tuple[int, int, Task]] = []
     for number in graph.nodes:
         task = graph.get_task(number)
         if task is None or task.state is TaskState.DONE:
             continue
-        score = _search_matches(number, task.title, q, words)
+        score = _search_matches(number, task, q, words)
         if score is not None:
             scored.append((score, number, task))
     scored.sort(key=lambda match: (match[0], -match[1]))

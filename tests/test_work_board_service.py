@@ -1264,6 +1264,16 @@ class TestSearchIssues:
 
         assert _numbers(result["results"]) == [14, 1418, 141], "the exact number, then the rest newest first"
 
+    async def test_jira_key_ranks_before_title_references_and_keeps_its_project_prefix(self) -> None:
+        ticket = _task(54039, jira_key="RHCLOUD-54039")
+        reference = _task(54040, jira_key="RHCLOUD-54040")
+        reference.title = "Follow up on RHCLOUD-54039"
+        with _sources(tasks=[ticket, reference]):
+            result = await board.search_issues(PROJECT, " rhcloud-54039 ")
+            other = await board.search_issues(PROJECT, "OTHER-54039")
+        assert _numbers(result["results"]) == [54039, 54040]
+        assert other["results"] == []
+
     async def test_words_match_titles_ignoring_case_and_skip_closed_issues(self) -> None:
         result = await self._search("close EVERY")
 

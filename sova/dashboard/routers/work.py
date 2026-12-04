@@ -154,7 +154,7 @@ async def get_board(milestone: str = "", owner: Literal["all", "mine"] = "all") 
     },
 )
 async def search_issues(q: Annotated[str, Query(max_length=200)] = "") -> dict:
-    """Open issues matching ``q`` (a number or words of the title), on the board or not, newest first.
+    """Open issues matching ``q`` by Jira key, number or title, with exact identifiers ranked first.
 
     Declared before ``/work/{run_id}`` so ``search`` is not parsed as a run id.
     """
