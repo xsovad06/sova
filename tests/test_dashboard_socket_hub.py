@@ -7,11 +7,13 @@ and a stubbed DOM, so the shipped functions are exercised rather than a copy of 
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 
 import pytest
 
+from sova.work.display import display_payload
 from tests.core_js import core_js_bundle
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is required to run the core scripts")
@@ -132,6 +134,8 @@ const ctx = {
 };
 ctx.document = doc;
 ctx.window = ctx;
+// What base.html emits before the core loads: the display registry (step and run status labels).
+ctx.SOVA_DISPLAY = JSON.parse(process.env.SOVA_DISPLAY_JSON);
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(appJsPath, 'utf8'), ctx);
 // Drop any timer the core itself started at load, so a scenario counts only its own.
@@ -478,6 +482,7 @@ def _run(name: str) -> dict:
         text=True,
         timeout=30,
         check=False,
+        env={**os.environ, "SOVA_DISPLAY_JSON": json.dumps(display_payload())},
     )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)

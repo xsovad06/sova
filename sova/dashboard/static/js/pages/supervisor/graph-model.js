@@ -20,12 +20,35 @@ export function _suitabilityKey(n) {
 export const GRAPH_DIM_OPACITY = 0.6;
 export const GRAPH_DIMMED_MODES = new Set(['human', 'epic', 'blocked', 'unclassified']);
 
-// The node badge for the common modes. The renderer and the legend pills both read this table, so the
-// token (a work/state.py color token resolved by stateHex()) lives in one place.
-export const GRAPH_MODE_BADGES = {
-  blocked: { label: 'BLOCKED', token: 'yellow', width: 46 },
-  unclassified: { label: 'UNCLASSIFIED', token: 'gray', width: 64 },
-};
+// A suitability mode's label and colour token, from the display registry (SOVA_DISPLAY.suitability_modes). The node
+// badges, the legend pills and the drawer all read it, so a mode cannot be recoloured in one place only.
+export function modeDisplay(mode) {
+  return displayEntry('suitability_modes', mode);
+}
+
+// A mode's tag inside a node: the registry's tag form (its label in capitals when it has none).
+export function modeTag(mode) {
+  const shown = modeDisplay(mode);
+  return shown.tag || shown.label.toUpperCase();
+}
+
+// A node badge's width for its text: the badges are monospace, so the text is about 0.6 of the font size per
+// character, plus padding. Sized from the text rather than fixed, so a renamed or longer registry tag never overflows
+// its badge.
+export function badgeWidth(text, fontPx) {
+  return Math.ceil(String(text).length * fontPx * 0.6) + 14;
+}
+
+// The node badge for the common modes: the registry's tag and token, at a width that fits the tag; null for a mode
+// drawn another way (or not at all).
+const GRAPH_BADGE_MODES = ['blocked', 'unclassified'];
+const GRAPH_MODE_BADGE_FONT_PX = 7;
+
+export function graphModeBadge(mode) {
+  if (!GRAPH_BADGE_MODES.includes(mode)) return null;
+  const label = modeTag(mode);
+  return { label, token: modeDisplay(mode).color, width: badgeWidth(label, GRAPH_MODE_BADGE_FONT_PX) };
+}
 
 export function nodeMode(n) {
   if (n.suitability) return n.suitability.mode;
@@ -37,18 +60,19 @@ export function nodeReasonLabel(r) {
   return r.source === 'dependency' ? `Waiting on #${r.value}` : String(r.value);
 }
 
-const DRAWER_MODE_BADGES = {
-  human: badgeHtml('Human Only', { color: 'red' }),
-  // The dashed outline sets the one mode a person may still take on interactively apart from the hard stops.
-  interactive: badgeHtml('Interactive Recommended', { color: 'peach', className: 'border border-dashed border-current' }),
-  blocked: badgeHtml('Blocked', { color: 'yellow' }),
-  unclassified: badgeHtml('Unclassified', { color: 'gray' }),
-};
+// The modes the drawer names with a badge.
+const DRAWER_BADGE_MODES = ['human', 'interactive', 'blocked', 'unclassified'];
 
 // The drawer's mode badge, then one chip per classifier reason for a node no agent will pick up.
 export function drawerModeBadges(node) {
   const mode = nodeMode(node);
-  let html = DRAWER_MODE_BADGES[mode] || '';
+  let html = '';
+  if (DRAWER_BADGE_MODES.includes(mode)) {
+    const shown = modeDisplay(mode);
+    // The dashed outline sets the one mode a person may still take on interactively apart from the hard stops.
+    const className = mode === 'interactive' ? 'border border-dashed border-current' : '';
+    html = badgeHtml(shown.label, { color: shown.color, className });
+  }
   if (['blocked', 'human', 'epic'].includes(mode)) {
     ((node.suitability && node.suitability.reasons) || []).forEach(r => {
       html += badgeHtml(nodeReasonLabel(r), { color: 'gray', className: 'dep-reason-chip' });
@@ -80,21 +104,11 @@ export function _computeGraphKey(data) {
   return n + '|' + e;
 }
 
-// Priority colors: a SOVA_COLORS key per priority. Blocker outranks critical, so it keeps the saturated orange-red
-// it always had: no Catppuccin token is distinct enough from critical's red (maroon is a paler pink).
-const PRIORITY_CONFIG = {
-  blocker:   { hex: '#ff5630' },
-  critical:  { colorKey: 'red' },
-  high:      { colorKey: 'peach' },
-  medium:    { colorKey: 'yellow' },
-  low:       { colorKey: 'gray' },
-  undefined: { colorKey: 'grayDim' }
-};
-
+// A priority's stripe colour, the registry's token for it (SOVA_DISPLAY.priorities, core/priority.js).
 // 'undefined' is the tracker's own level (Priority.UNDEFINED, the priority:undefined label). A node with no priority
 // (a missing field, null or '') reads as that level too, so every unprioritized node gets the same stripe.
+// A value that is no registered level draws no stripe (null), as before the registry.
 export function priorityColor(priority) {
-  const cfg = PRIORITY_CONFIG[priority || 'undefined'];
-  if (!cfg) return null;
-  return cfg.hex || sovaColor(cfg.colorKey);
+  const token = priorityColorToken(priority);
+  return token ? stateHex(token) : null;
 }

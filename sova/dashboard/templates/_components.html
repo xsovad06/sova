@@ -44,7 +44,7 @@
 </div>
 {%- endmacro -%}
 
-{#- color: a state color token (sova.work.state.state_color()); the table equals STATE_BADGE_CLASSES in js/core/colors.js and its token set equals the one sova/work/state.py emits (tests/test_dashboard_component_vocabulary.py checks both), and anything else renders as gray. cls adds extra classes; a "class" key in attrs is merged into it. -#}
+{#- color: a colour token of the display registry (sova.work.display.COLOR_TOKENS); the table equals STATE_BADGE_CLASSES in js/core/colors.js and its token set equals COLOR_TOKENS (tests/test_dashboard_component_vocabulary.py and tests/test_display_registry.py check both), and anything else renders as gray. cls adds extra classes; a "class" key in attrs is merged into it. -#}
 {%- macro badge(label, color="gray", attrs={}, cls="") -%}
 {%- set extra_class = ((cls ~ " " ~ attrs.get("class", "")) | trim) -%}
 {%- set color_classes = {
@@ -58,6 +58,7 @@
   "blue": "bg-accent/20 text-accent",
   "red": "bg-accent-red/20 text-accent-red",
   "lavender": "bg-accent-lavender/20 text-accent-lavender",
+  "teal": "bg-accent-teal/20 text-accent-teal",
 } -%}
 <span class="sova-badge {{ color_classes.get(color, color_classes["gray"]) }}{% if extra_class %} {{ extra_class }}{% endif %}"{% for name, value in attrs.items() if name != "class" %} {{ name }}="{{ value }}"{% endfor %}>{{ label }}</span>
 {%- endmacro -%}

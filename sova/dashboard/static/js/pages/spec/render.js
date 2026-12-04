@@ -7,21 +7,11 @@ export function getSpecData() {
   return _specData;
 }
 
-function complexityColor(c) {
-  switch (c) {
-    case 'trivial': return 'text-gray-400';
-    case 'simple': return 'text-accent-green';
-    case 'moderate': return 'text-accent-yellow';
-    case 'complex': return 'text-accent-red';
-    default: return 'text-gray-400';
-  }
-}
-
 function applySpecStatusBadge(status) {
   var el = document.getElementById('spec-status-badge');
-  var token = {draft: 'yellow', approved: 'green', rejected: 'red'}[status] || 'gray';
-  setColorClasses(el, stateBadgeClasses(token));
-  el.textContent = status;
+  var shown = displayEntry('spec_statuses', status);
+  setColorClasses(el, stateBadgeClasses(shown.color));
+  el.textContent = shown.label;
 }
 
 function renderMermaidBlocks(containerId) {
@@ -88,12 +78,13 @@ export function renderSpec(data) {
   _specData = data;
 
   // Metadata
-  document.getElementById('meta-status').textContent = data.status || 'draft';
+  document.getElementById('meta-status').textContent = displayEntry('spec_statuses', data.status || 'draft').label;
   setColorClasses(document.getElementById('meta-status'), '');
 
   var complexEl = document.getElementById('meta-complexity');
-  complexEl.textContent = data.complexity || 'unknown';
-  setColorClasses(complexEl, complexityColor(data.complexity));
+  var size = displayEntry('complexities', data.complexity || 'unknown');
+  complexEl.textContent = size.label;
+  setColorClasses(complexEl, tokenClasses(size.color).text);
 
   var qCount = (data.open_questions || []).length;
   var qEl = document.getElementById('meta-questions');

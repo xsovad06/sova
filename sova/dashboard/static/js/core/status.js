@@ -1,35 +1,33 @@
-/* Run status colours and badges, the step label table, and the ticking elapsed timers.
+/* Run status colours and badges and step labels (from the display registry), and the ticking elapsed timers.
 
-   Exports: STATUS_COLORS, STATUS_BADGE_CLASSES, statusBadge, statusColor, statusDot, renderStatusBadge, STEP_LABELS,
-   stepShortLabel, stepRunningLabel, sovaOutputFinished, liveElapsed, runActivityHtml, runActivityFacts,
-   advanceRunStatus, tickElapsedTimers, startElapsedTicker
+   Exports: runStatusColors, runStatusLabel, statusBadge, statusColor, statusDot,
+   renderStatusBadge, stepShortLabel, stepRunningLabel, sovaOutputFinished, liveElapsed,
+   runActivityHtml, runActivityFacts, advanceRunStatus, tickElapsedTimers, startElapsedTicker
    Read by other code: _STATUS_TERMINAL (output.js, run_detail.html, agents/live-status.js) */
 
-var _WAITING_COLOR = { dot: 'bg-accent-peach', text: 'text-accent-peach', bg: 'bg-accent-peach/20' };
+// A run status's colour forms and its label, from the display registry (SOVA_DISPLAY.run_statuses). An unregistered
+// status is gray, as pending is, and its label is the status with spaces and a capital first letter.
+function runStatusColors(status) {
+  return tokenClasses(displayEntry('run_statuses', status).color);
+}
 
-var STATUS_COLORS = {
-  pending:           { dot: 'bg-gray-500',        text: 'text-gray-400',         bg: 'bg-gray-500/20' },
-  assessing:         { dot: 'bg-accent-green',    text: 'text-accent-green',     bg: 'bg-accent-green/20' },
-  researched:        { dot: 'bg-accent-green',    text: 'text-accent-green',     bg: 'bg-accent-green/20' },
-  in_progress:       { dot: 'bg-accent-green',    text: 'text-accent-green',     bg: 'bg-accent-green/20' },
-  developing:        { dot: 'bg-accent-green',    text: 'text-accent-green',     bg: 'bg-accent-green/20' },
-  simplifying:       { dot: 'bg-accent-green',    text: 'text-accent-green',     bg: 'bg-accent-green/20' },
-  reviewing:         { dot: 'bg-accent-green',    text: 'text-accent-green',     bg: 'bg-accent-green/20' },
-  committing:        { dot: 'bg-accent-green',    text: 'text-accent-green',     bg: 'bg-accent-green/20' },
-  addressing_review: { dot: 'bg-accent-green',    text: 'text-accent-green',     bg: 'bg-accent-green/20' },
-  pushing:           { dot: 'bg-accent-green',    text: 'text-accent-green',     bg: 'bg-accent-green/20' },
-  pr_created:        { dot: 'bg-accent-green',    text: 'text-accent-green',     bg: 'bg-accent-green/20' },
-  ci_monitoring:     _WAITING_COLOR,
-  automated_review:  _WAITING_COLOR,
-  awaiting_approval: _WAITING_COLOR,
-  done:              { dot: 'bg-accent',          text: 'text-accent',           bg: 'bg-accent/20' },
-  failed:            { dot: 'bg-accent-red',      text: 'text-accent-red',       bg: 'bg-accent-red/20' },
-  rejected:          { dot: 'bg-accent-red',      text: 'text-accent-red',       bg: 'bg-accent-red/20' },
-  paused:            { dot: 'bg-accent-purple',   text: 'text-accent-purple',    bg: 'bg-accent-purple/20' },
-  interrupted:       { dot: 'bg-accent-red',      text: 'text-accent-red',       bg: 'bg-accent-red/20' },
-  stopped:           { dot: 'bg-accent-purple',   text: 'text-accent-purple',    bg: 'bg-accent-purple/20' },
-  running:           { dot: 'bg-accent-green',    text: 'text-accent-green',     bg: 'bg-accent-green/20' },
-};
+function runStatusLabel(status) {
+  var row = displayRow('run_statuses', status);
+  return row ? row.label : _humanizeName(status);
+}
+
+// A status or step name with spaces for underscores and a capital first letter ("awaiting_approval" reads
+// "Awaiting approval"): the label of a value the registry has none for.
+function _humanizeName(name) {
+  var raw = String(name == null ? '' : name).replace(/_/g, ' ');
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
+// A run waiting on a step outside it (CI, external reviews, a handoff) takes the registry's own waiting entry
+// (SOVA_DISPLAY.run_statuses.waiting), so recolouring one run status leaves the waiting steps alone.
+function _waitingColors() {
+  return runStatusColors('waiting');
+}
 
 var _STATUS_TERMINAL = { done: 1, failed: 1, rejected: 1, interrupted: 1, paused: 1, awaiting_approval: 1, stopped: 1 };
 
@@ -41,55 +39,17 @@ function sovaOutputFinished(status) {
 }
 var _STUCK_THRESHOLD_S = 300;
 
-// One entry per pipeline step, the only step label table: `short` names the step's segment of the step pipeline bar
-// and its row on the run page, `running` the step in a run's status badge ("Running: Developing").
-var STEP_LABELS = {
-  sync:                        { short: 'Sync',        running: 'Syncing' },
-  assess:                      { short: 'Assess',      running: 'Assessing' },
-  create_worktree:             { short: 'Worktree',    running: 'Creating worktree' },
-  capture_baseline:            { short: 'Baseline',    running: 'Capturing baseline' },
-  develop:                     { short: 'Develop',     running: 'Developing' },
-  simplify:                    { short: 'Simplify',    running: 'Simplifying' },
-  self_review:                 { short: 'Review',      running: 'Self-reviewing' },
-  commit:                      { short: 'Commit',      running: 'Committing' },
-  validate:                    { short: 'Validate',    running: 'Validating' },
-  push:                        { short: 'Push',        running: 'Pushing' },
-  create_pr:                   { short: 'PR',          running: 'Creating PR' },
-  wait_for_external_reviews:   { short: 'Ext Reviews', running: 'Reviews' },
-  address_external_findings:   { short: 'Address Ext', running: 'Addressing findings' },
-  monitor_ci:                  { short: 'CI',          running: 'CI checks' },
-  address_sonarcloud_findings: { short: 'Sonar',       running: 'SonarCloud findings' },
-  confidence_score:            { short: 'Confidence',  running: 'Scoring confidence' },
-  extract_memory:              { short: 'Memory',      running: 'Extracting memory' },
-  handoff_to_reviewer:         { short: 'Handoff',     running: 'Handoff' },
-  rebase:                      { short: 'Rebase',      running: 'Rebasing' },
-  address_review:              { short: 'Address',     running: 'Addressing review' },
-  resolve_external_reviews:    { short: 'Resolve',     running: 'Resolving reviews' },
-  resolve_review_threads:      { short: 'Threads',     running: 'Resolving threads' },
-  refresh_pr_body:             { short: 'PR Body',     running: 'Refreshing PR body' },
-  handoff_to_user:             { short: 'Handoff',     running: 'Handoff' },
-  fetch_task:                  { short: 'Fetch',       running: 'Fetching task' },
-  research:                    { short: 'Research',    running: 'Researching' },
-  spec:                        { short: 'Spec',        running: 'Writing spec' },
-  ensure_worktree:             { short: 'Worktree',    running: 'Ensuring worktree' },
-  rearrange_commits:           { short: 'Rearrange' },
-  scan_project:                { short: 'Scan',        running: 'Scanning project' },
-  generate_tasks:              { short: 'Generate',    running: 'Generating tasks' },
-  validate_tasks:              { short: 'Validate',    running: 'Validating tasks' },
-};
-
-// A step's short label; a step not in STEP_LABELS shows its name.
+// A step's short label (its segment of the step bar, its row on the run page), from the display registry
+// (SOVA_DISPLAY.steps); a step without an entry shows its name.
 function stepShortLabel(step) {
-  return (Object.prototype.hasOwnProperty.call(STEP_LABELS, step) && STEP_LABELS[step].short) || step;
+  return displayEntry('steps', step).label;
 }
 
-// A step's status badge label; a step with no running form shows its name with spaces and a capital first letter.
+// A step's status badge label ("Running: Developing"); a step with no running form shows its name with spaces and a
+// capital first letter.
 function stepRunningLabel(step) {
-  if (Object.prototype.hasOwnProperty.call(STEP_LABELS, step) && STEP_LABELS[step].running) {
-    return STEP_LABELS[step].running;
-  }
-  var raw = step.replace(/_/g, ' ');
-  return raw.charAt(0).toUpperCase() + raw.slice(1);
+  var row = displayRow('steps', step);
+  return row && row.running ? row.running : _humanizeName(step);
 }
 
 var _WAITING_STEPS = {
@@ -99,26 +59,19 @@ var _WAITING_STEPS = {
   handoff_to_user: 1,
 };
 
-var STATUS_BADGE_CLASSES = {
-  done:    'bg-accent-green/15 text-accent-green',
-  error:   'bg-accent-red/15 text-accent-red',
-  running: 'bg-accent/15 text-accent',
-};
-
-// Run/status pill as an HTML string. Pass a classMap to override the default done/error/running colors;
-// an unmapped status renders neutral gray, with its text escaped either way.
-function statusBadge(status, classMap) {
-  var map = classMap || STATUS_BADGE_CLASSES;
-  var cls = Object.prototype.hasOwnProperty.call(map, status) ? map[status] : 'bg-gray-700/30 text-gray-400';
-  return '<span class="text-xs px-2 py-0.5 rounded ' + cls + '">' + escapeHtml(status) + '</span>';
+// A run's status as a pill: the registry's label and badge colour (SOVA_DISPLAY.run_statuses), the colour the agent
+// cards and the run page show; an unregistered status shows itself in gray. The label is escaped either way.
+function statusBadge(status) {
+  return '<span class="text-xs px-2 py-0.5 rounded ' + runStatusColors(status).badge + '">' +
+    escapeHtml(runStatusLabel(status)) + '</span>';
 }
 
 function statusColor(status) {
-  return (STATUS_COLORS[status] || STATUS_COLORS.pending).text;
+  return runStatusColors(status).text;
 }
 
 function statusDot(status) {
-  var c = STATUS_COLORS[status] || STATUS_COLORS.pending;
+  var c = runStatusColors(status);
   var isActive = !_STATUS_TERMINAL[status];
   return c.dot + (isActive ? ' animate-pulse' : '');
 }
@@ -128,10 +81,7 @@ function _isStepLessRunning(status, currentStep, role) {
 }
 
 function _computeBadgeLabel(status, currentStep, role, pipelineVariant, elapsedSeconds) {
-  if (_STATUS_TERMINAL[status]) {
-    var label = status.replace(/_/g, ' ');
-    return label.charAt(0).toUpperCase() + label.slice(1);
-  }
+  if (_STATUS_TERMINAL[status]) return runStatusLabel(status);
   if (!currentStep || currentStep === 'agent') {
     // A run with output but no pipeline steps (a command or custom role) never reports a step: name the action
     // (renderStatusBadge adds the ticking elapsed time) rather than showing "Starting..." for its whole life.
@@ -145,11 +95,8 @@ function _computeBadgeLabel(status, currentStep, role, pipelineVariant, elapsedS
 }
 
 function _getBadgeColors(status, currentStep) {
-  if (_STATUS_TERMINAL[status]) return STATUS_COLORS[status] || STATUS_COLORS.pending;
-  if (currentStep && _WAITING_STEPS[currentStep]) {
-    return _WAITING_COLOR;
-  }
-  return STATUS_COLORS[status] || STATUS_COLORS.pending;
+  if (!_STATUS_TERMINAL[status] && currentStep && _WAITING_STEPS[currentStep]) return _waitingColors();
+  return runStatusColors(status);
 }
 
 function renderStatusBadge(status, currentStep, stepIndex, totalSteps, elapsedSeconds, aggregatedLabel, role, pipelineVariant) {

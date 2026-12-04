@@ -1,6 +1,13 @@
 // The decisions panel: the supervisor's logged decisions and activity, filtered by component and event type.
 
 
+// An entry's colour token, from the display registry: its action's (SOVA_DISPLAY.decision_actions), else its event
+// type's (decision_events), else gray.
+export function decisionTone(d) {
+  const row = displayRow('decision_actions', d.action) || displayRow('decision_events', d.event_type);
+  return row ? row.color : 'gray';
+}
+
 // Decisions / Activity Stream
 export async function loadDecisions() {
   const component = document.getElementById('filter-component').value;
@@ -21,9 +28,7 @@ export async function loadDecisions() {
     }
 
     list.innerHTML = data.decisions.map(d => {
-      const actionColor = d.action === 'error' ? 'text-accent-red' :
-                          d.action === 'throttled' ? 'text-accent-yellow' :
-                          d.event_type === 'decision' ? 'text-accent' : 'text-gray-400';
+      const actionColor = tokenClasses(decisionTone(d)).text;
       const ts = d.created_at;
       const utcTs = ts && !ts.includes('+') && !ts.endsWith('Z') ? ts + 'Z' : ts;
       const time = utcTs ? new Date(utcTs).toLocaleTimeString() : '';

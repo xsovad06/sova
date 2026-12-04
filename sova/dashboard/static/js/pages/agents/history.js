@@ -295,7 +295,7 @@ function _updateFilterControls() {
 }
 
 function _fillActionOptions() {
-  var table = window.SOVA_RUN_ACTIONS;
+  var table = runActionTable();
   var actions = (table && table.actions) || {};
   _el('filter-action').innerHTML = '<option value="">All actions</option>' + Object.keys(actions).map(
     (key) => `<option value="${escapeHtml(key)}">${escapeHtml(actions[key].label)}</option>`
@@ -473,7 +473,7 @@ function _runRows(tasks, withDays) {
     Object.keys(_dayTotals).forEach(function(key) { days[key] = _dayTotals[key]; });
   }
   return tasks.map(function(t) {
-    var colors = runActionColors(t.action_color);
+    var colors = tokenClasses(t.action_color);
     var runUrl = pageUrl('/work/' + t.id);
     var nav = actionAttrs('navigate', [runUrl]);
     var out = '';
@@ -560,7 +560,7 @@ function _segments(runsNewestFirst) {
 }
 
 function _pill(label, color, tip, failed) {
-  var colors = runActionColors(color);
+  var colors = tokenClasses(color);
   return '<span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ' + _pillBorder(failed) + ' ' +
     colors.bg + ' ' + colors.text + '"' + (tip ? ' data-tooltip="' + escapeHtml(tip) + '" data-tooltip-align="start"' : '') +
     '>' + escapeHtml(label) + '</span>';

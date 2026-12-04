@@ -55,7 +55,8 @@ export async function loadAgents() {
 
 function renderCompletedCard(agent) {
   var colors = roleColor(agent.role);
-  var borderColor = agent.status === 'done' ? 'border-accent-green/40' : 'border-accent-red/40';
+  // The border is the run status's registry colour, the same as the card's status badge.
+  var borderColor = runStatusColors(agent.status).border;
   var cost = agent.cost_usd ? '$' + parseFloat(agent.cost_usd).toFixed(4) : '$0.00';
   // liveElapsed, not a static string: with no data-field for _refreshCardMetrics
   // to patch, a static "Ns ago" froze the moment an active run's cost churn

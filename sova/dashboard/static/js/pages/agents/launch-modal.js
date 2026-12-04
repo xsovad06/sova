@@ -99,21 +99,12 @@ var _launchModalState = null; // {issue, role, force, prNumber}
 var _launchTrigger = null; // the element that opened the launch modal, for focus return
 var _launchRequestId = 0; // monotonic counter to discard stale fetch responses
 
-// A complexity tier's own colour pair. Not badgeHtml() state tokens: `simple` is teal, which has no token, so the
-// helper keeps its table (only the colour pair changes on the template's `sova-badge` span). Unknown is gray.
-var _COMPLEXITY_COLORS = {
-  trivial: 'bg-accent-green/20 text-accent-green',
-  simple: 'bg-accent-teal/20 text-accent-teal',
-  moderate: 'bg-accent-yellow/20 text-accent-yellow',
-  complex: 'bg-accent-peach/20 text-accent-peach',
-  epic: 'bg-accent-red/20 text-accent-red',
-};
-var _COMPLEXITY_DEFAULT = 'bg-gray-600/30 text-gray-300';
-
+// A complexity tier's label and badge colour, from the display registry (SOVA_DISPLAY.complexities); an unknown
+// tier is gray. Only the colour pair changes on the template's `sova-badge` span.
 function _setComplexityBadge(el, tier) {
-  el.textContent = tier;
-  var known = Object.prototype.hasOwnProperty.call(_COMPLEXITY_COLORS, tier);
-  setColorClasses(el, known ? _COMPLEXITY_COLORS[tier] : _COMPLEXITY_DEFAULT);
+  var size = displayEntry('complexities', tier || 'unknown');
+  el.textContent = size.label;
+  setColorClasses(el, tokenClasses(size.color).badge);
 }
 
 var _CONFIRM_TIERS = { complex: true, epic: true };
