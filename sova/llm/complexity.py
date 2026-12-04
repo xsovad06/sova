@@ -177,6 +177,15 @@ _FILE_COUNT_THRESHOLDS: list[tuple[int, ComplexityTier]] = [
     # >15 -> EPIC
 ]
 
+# Changed lines (added plus deleted) in a finished diff, used by score_diff().
+_LINE_COUNT_THRESHOLDS: list[tuple[int, ComplexityTier]] = [
+    (20, ComplexityTier.TRIVIAL),
+    (100, ComplexityTier.SIMPLE),
+    (400, ComplexityTier.MODERATE),
+    (1200, ComplexityTier.COMPLEX),
+    # >1200 -> EPIC
+]
+
 
 def _tier_index(tier: ComplexityTier) -> int:
     return _TIER_INDEX[tier]
@@ -221,6 +230,24 @@ def _score_file_count(file_count: int) -> ComplexityTier:
         if file_count <= threshold:
             return tier
     return ComplexityTier.EPIC
+
+
+def _score_line_count(line_count: int) -> ComplexityTier:
+    """Score based on changed (added plus deleted) lines."""
+    for threshold, tier in _LINE_COUNT_THRESHOLDS:
+        if line_count <= threshold:
+            return tier
+    return ComplexityTier.EPIC
+
+
+def score_diff(file_count: int, line_count: int) -> ComplexityTier:
+    """Score a finished diff as the higher of its file-count tier and its changed-line tier."""
+    return max(_score_file_count(file_count), _score_line_count(line_count), key=_tier_index)
+
+
+def tier_gap(observed: ComplexityTier, assessed: ComplexityTier) -> int:
+    """How many tiers *observed* sits above *assessed* (negative when below), compared by tier order."""
+    return _tier_index(observed) - _tier_index(assessed)
 
 
 # Timeout/budget scaling by complexity tier, used by the wall-clock runaway

@@ -69,6 +69,7 @@ async def write_step_handoff(
             "next_action": next_action,
             "cost_usd": str(ctx.own_cost_usd),
             **({"addressed_findings": addressed_findings} if addressed_findings else {}),
+            **({"diff_size_warning": ctx.diff_size_warning} if ctx.diff_size_warning else {}),
         },
         next_actions=actions,
     )

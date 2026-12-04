@@ -96,6 +96,7 @@ def mock_ctx(tmp_path, mock_config):
     ctx.step_time_remaining = None
     ctx.step_deadline_is_runaway = False
     ctx.partial_work_blocked = ""
+    ctx.complexity = None
 
     def add_cost(amount):
         ctx.cost_usd += amount
