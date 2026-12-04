@@ -615,10 +615,8 @@ async def _with_every_open_issue(adapter: TaskAdapter, window: list[Task], miles
     complete: an older open issue would otherwise be no node at all, could not be ranked, and
     would have its work item classified as if the graph were broken. The open issues are
     therefore always listed on their own, without that cap, and merged in. The failure of that
-    second fetch propagates, because a graph that silently lacks open issues is worse than none.
-    An empty open listing while the window holds an open issue is such a failure too: an adapter
-    that swallows a failed page returns ``[]`` (the Jira paginated path does), and that must not
-    read as "nothing is open".
+    second fetch propagates. An empty open listing that contradicts an open issue in the window
+    also fails the build, so the cache cannot record that there are no open issues.
     """
     open_tasks = await adapter.list_tasks(TaskFilters(milestone=milestone, state="open", paginate=True))
     if not open_tasks and any(t.state != TaskState.DONE for t in window):
