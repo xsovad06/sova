@@ -5,7 +5,10 @@ Split from tests/test_dashboard.py; see docs/testing-guidelines.md, "Test File L
 
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -15,6 +18,9 @@ from sova.db.models import TaskRun
 from sova.db.session import get_session
 from tests.conftest import agents_page_source
 from tests.conftest import csrf_request_headers as _csrf_request_headers
+
+# A pid no live process has (beyond any pid_max), for a run row whose process is gone.
+_DEAD_PID = 2**31 - 2
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -1595,6 +1601,412 @@ class TestResumeFromApproval:
         # Should succeed despite clear_handoff failure
         assert "error" not in result
         assert result["run_id"] == run_id + 1
+
+
+class TestApproveResearcherSpec:
+    """Approving a researcher's paused run approves the spec it paused on and starts the developer.
+
+    Resuming the run instead re-ran SpecStep, which asked the model for a new spec, overwrote the one the person
+    approved and paused again, often on a question the approved spec never had (#1426, #1064 on 2026-12-04).
+    """
+
+    _SPEC = "# Spec: Widen the model column\n\n**Status**: draft\n**Complexity**: moderate\n\n## Solution\n\nDo it.\n"
+
+    @pytest.fixture
+    def spec_file(self, tmp_path: Path):
+        from unittest.mock import patch
+
+        specs = tmp_path / ".claude" / "specs"
+        specs.mkdir(parents=True)
+        path = specs / "70-widen-the-model-column.md"
+        path.write_text(self._SPEC, encoding="utf-8")
+        # The one project dir an approval resolves and passes to every spec, tracker and config call.
+        with patch("sova.runs.approval._approval_project_dir", return_value=tmp_path):
+            yield path
+
+    @staticmethod
+    async def _paused_researcher_run(issue: str = "70") -> int:
+        async with await get_session() as session:
+            async with session.begin():
+                run = TaskRun(issue_number=issue, role="researcher", status="awaiting_approval")
+                session.add(run)
+            await session.commit()
+            return run.id
+
+    @staticmethod
+    async def _status(run_id: int) -> str:
+        async with await get_session() as session:
+            return (await session.get(TaskRun, run_id)).status
+
+    @staticmethod
+    def _approve(
+        run_id: int,
+        *,
+        start_result: dict | None = None,
+        start_error: Exception | Callable[..., Any] | None = None,
+        tracker_error: Exception | None = None,
+        prior_state: str = "triaged",
+    ):
+        from contextlib import ExitStack
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from sova.adapters.base import TaskState
+        from sova.runs.approval import resume_from_approval
+
+        tracker = MagicMock()
+        tracker.get_state = AsyncMock(return_value=TaskState(prior_state))
+        tracker.transition_state = AsyncMock(side_effect=tracker_error)
+        # An exception raises; a coroutine function runs in place of the start (a spawn that then raises).
+        start = AsyncMock(return_value=start_result or {}, side_effect=start_error)
+
+        async def run() -> dict:
+            with ExitStack() as stack:
+                stack.enter_context(patch("sova.runs.approval.load_config", return_value=MagicMock()))
+                stack.enter_context(patch("sova.adapters.create_adapter", return_value=tracker))
+                stack.enter_context(patch("sova.runs.lifecycle.start_agent", start))
+                stack.enter_context(patch("sova.core.steps.spec.invoke", side_effect=AssertionError("spec rewritten")))
+                return await resume_from_approval(run_id)
+
+        return run, start, tracker
+
+    async def test_approval_keeps_the_spec_and_starts_the_developer(self, spec_file: Path) -> None:
+        from sova.adapters.base import TaskState
+
+        run_id = await self._paused_researcher_run()
+        run, start, tracker = self._approve(run_id, start_result={"status": "started", "run_id": run_id + 1})
+
+        result = await run()
+
+        assert result == {"run_id": run_id + 1, "resumed_from": run_id, "issue": "70", "role": "developer"}
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC.replace("draft", "approved")
+        tracker.transition_state.assert_awaited_once_with("70", TaskState.RESEARCHED)
+        assert start.call_args.args == ("70",)
+        assert start.call_args.kwargs == {"role": "developer", "autonomous": False, "_skip_handoff_clear": True}
+        assert await self._status(run_id) == "done"
+
+    async def test_a_developer_that_cannot_start_puts_the_spec_and_run_back(self, spec_file: Path) -> None:
+        run_id = await self._paused_researcher_run()
+        run, _, _ = self._approve(run_id, start_result={"error": "Maximum concurrent agents reached (1)"})
+
+        result = await run()
+
+        assert result == {"error": "start_failed", "detail": "Maximum concurrent agents reached (1)"}
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_tracker_failure_starts_nothing_and_puts_the_spec_and_run_back(self, spec_file: Path) -> None:
+        from sova.adapters.base import AdapterError
+
+        run_id = await self._paused_researcher_run()
+        run, start, _ = self._approve(run_id, start_result={}, tracker_error=AdapterError("gh down"))
+
+        result = await run()
+
+        assert result["error"] == "tracker"
+        start.assert_not_awaited()
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_statusless_spec_reads_as_a_draft_and_is_approved(self, spec_file: Path) -> None:
+        """parse_spec() shows a statusless spec as a draft, so approving it must work, not fail on every retry."""
+        spec_file.write_text("# Spec: x\n\n**Complexity**: moderate\n\n## Solution\n\nDo it.\n", encoding="utf-8")
+        run_id = await self._paused_researcher_run()
+        run, start, _ = self._approve(run_id, start_result={"status": "started", "run_id": run_id + 1})
+
+        result = await run()
+
+        assert result["role"] == "developer"
+        start.assert_awaited_once()
+        assert spec_file.read_text(encoding="utf-8").startswith("# Spec: x\n\n**Status**: approved\n")
+        assert await self._status(run_id) == "done"
+
+    async def test_a_failed_tracker_move_of_an_unlisted_kind_still_puts_everything_back(self, spec_file: Path) -> None:
+        """Not only AdapterError: a KeyError or an adapter's own HTTP error must not strand the run as PENDING."""
+        run_id = await self._paused_researcher_run()
+        run, start, _ = self._approve(run_id, start_result={}, tracker_error=KeyError("labels"))
+
+        result = await run()
+
+        assert result["error"] == "tracker"
+        start.assert_not_awaited()
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_spec_read_that_raises_puts_the_run_back(self, spec_file: Path) -> None:
+        from unittest.mock import patch
+
+        run_id = await self._paused_researcher_run()
+        run, start, _ = self._approve(run_id, start_result={})
+
+        with patch("sova.core.spec_utils.read_spec", side_effect=LookupError("boom")):
+            result = await run()
+
+        assert result["error"] == "spec"
+        start.assert_not_awaited()
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_failed_start_moves_the_issue_back_to_its_earlier_tracker_state(self, spec_file: Path) -> None:
+        from sova.adapters.base import TaskState
+
+        run_id = await self._paused_researcher_run()
+        run, _, tracker = self._approve(run_id, start_result={"error": "Maximum concurrent agents reached (1)"})
+
+        await run()
+
+        assert [c.args for c in tracker.transition_state.await_args_list] == [
+            ("70", TaskState.RESEARCHED),
+            ("70", TaskState.TRIAGED),
+        ]
+
+    async def test_an_issue_already_researched_is_left_researched_when_the_start_fails(self, spec_file: Path) -> None:
+        run_id = await self._paused_researcher_run()
+        run, _, tracker = self._approve(
+            run_id, start_result={"error": "Maximum concurrent agents reached (1)"}, prior_state="researched"
+        )
+
+        await run()
+
+        tracker.transition_state.assert_awaited_once()
+
+    async def test_an_already_approved_spec_is_accepted_and_left_approved_when_the_start_fails(
+        self, spec_file: Path
+    ) -> None:
+        """A retry after a failed rollback (or the spec page's Approve) must not strand the run awaiting approval."""
+        approved = self._SPEC.replace("draft", "approved")
+        spec_file.write_text(approved, encoding="utf-8")
+        run_id = await self._paused_researcher_run()
+        run, start, _ = self._approve(run_id, start_result={"error": "Maximum concurrent agents reached (1)"})
+
+        result = await run()
+
+        assert result["error"] == "start_failed"
+        start.assert_awaited_once()
+        assert spec_file.read_text(encoding="utf-8") == approved
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_an_already_approved_spec_starts_the_developer(self, spec_file: Path) -> None:
+        spec_file.write_text(self._SPEC.replace("draft", "approved"), encoding="utf-8")
+        run_id = await self._paused_researcher_run()
+        run, _, _ = self._approve(run_id, start_result={"status": "started", "run_id": run_id + 1})
+
+        result = await run()
+
+        assert result["role"] == "developer"
+        assert await self._status(run_id) == "done"
+
+    async def test_a_start_that_raises_before_spawning_puts_the_spec_and_run_back(self, spec_file: Path) -> None:
+        run_id = await self._paused_researcher_run()
+        run, _, _ = self._approve(run_id, start_error=OSError("worktree setup failed"))
+
+        result = await run()
+
+        assert result["error"] == "start_failed"
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_start_that_raises_after_spawning_keeps_the_spec_and_the_finished_run(
+        self, spec_file: Path
+    ) -> None:
+        spawned: list[int] = []
+
+        async def spawn_then_raise(*_args: object, **_kwargs: object) -> dict:
+            async with await get_session() as session:
+                async with session.begin():
+                    developer = TaskRun(issue_number="70", role="developer", status="running", pid=os.getpid())
+                    session.add(developer)
+                await session.commit()
+                spawned.append(developer.id)
+            raise RuntimeError("bookkeeping failed after spawn")
+
+        run_id = await self._paused_researcher_run()
+        run, _, _ = self._approve(run_id, start_error=spawn_then_raise)
+
+        result = await run()
+
+        assert result == {"run_id": spawned[0], "resumed_from": run_id, "issue": "70", "role": "developer"}
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC.replace("draft", "approved")
+        assert await self._status(run_id) == "done"
+
+    async def test_a_developer_run_that_predates_the_approval_is_not_taken_for_its_start(self, spec_file: Path) -> None:
+        """An orphaned ``running`` row from a crashed process must not make a failed start look like a success."""
+        async with await get_session() as session:
+            async with session.begin():
+                session.add(TaskRun(issue_number="70", role="developer", status="running", pid=_DEAD_PID))
+            await session.commit()
+        run_id = await self._paused_researcher_run()
+        run, _, _ = self._approve(run_id, start_error=RuntimeError("failed before spawning"))
+
+        result = await run()
+
+        assert result["error"] == "start_failed"
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_run_that_cannot_be_marked_done_starts_nothing_and_puts_the_spec_back(
+        self, spec_file: Path
+    ) -> None:
+        from unittest.mock import patch
+
+        from sova.runs.approval import _set_run_status as real_set
+
+        run_id = await self._paused_researcher_run()
+        run, start, _ = self._approve(run_id, start_result={})
+
+        async def done_fails(rid: int, *, expected: str, new: str, ended: bool) -> bool:
+            if new == "done":
+                return False
+            return await real_set(rid, expected=expected, new=new, ended=ended)
+
+        with patch("sova.runs.approval._set_run_status", done_fails):
+            result = await run()
+
+        assert result["error"] == "run_status"
+        start.assert_not_awaited()
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_pending_row_left_by_a_start_that_raised_is_no_developer(self, spec_file: Path) -> None:
+        """start_agent inserts its row pending and can raise before spawning: no pid, so nothing was started."""
+
+        async def insert_then_raise(*_args: object, **_kwargs: object) -> dict:
+            async with await get_session() as session:
+                async with session.begin():
+                    session.add(TaskRun(issue_number="70", role="developer", status="pending"))
+                await session.commit()
+            raise OSError("worktree setup failed")
+
+        run_id = await self._paused_researcher_run()
+        run, _, _ = self._approve(run_id, start_error=insert_then_raise)
+
+        result = await run()
+
+        assert result["error"] == "start_failed"
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_developer_already_running_is_adopted_not_started_twice(self, spec_file: Path) -> None:
+        """The spec page's Approve started a developer but had not completed this run: no second developer."""
+        async with await get_session() as session:
+            async with session.begin():
+                developer = TaskRun(issue_number="70", role="developer", status="running", pid=os.getpid())
+                session.add(developer)
+            await session.commit()
+            developer_id = developer.id
+        run_id = await self._paused_researcher_run()
+        run, start, tracker = self._approve(run_id, start_result={})
+
+        result = await run()
+
+        assert result == {"run_id": developer_id, "resumed_from": run_id, "issue": "70", "role": "developer"}
+        start.assert_not_awaited()
+        tracker.transition_state.assert_not_awaited()
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "done"
+
+    async def test_a_missing_spec_resumes_the_run_so_a_spec_gets_written(self, spec_file: Path) -> None:
+        """No spec to approve: approving can never succeed, so resume (SpecStep writes one) instead of a dead button."""
+        spec_file.unlink()
+        run_id = await self._paused_researcher_run()
+        run, start, tracker = self._approve(run_id, start_result={"status": "started", "run_id": run_id + 1})
+
+        result = await run()
+
+        assert result["run_id"] == run_id + 1
+        assert start.call_args.kwargs["resume_run_id"] == run_id
+        tracker.transition_state.assert_not_awaited()
+
+    async def test_an_issue_past_researched_is_not_moved_back(self, spec_file: Path) -> None:
+        run_id = await self._paused_researcher_run()
+        run, start, tracker = self._approve(
+            run_id, start_result={"status": "started", "run_id": run_id + 1}, prior_state="in_progress"
+        )
+
+        result = await run()
+
+        assert result["role"] == "developer"
+        tracker.transition_state.assert_not_awaited()
+        start.assert_awaited_once()
+
+    async def test_an_unreadable_tracker_state_aborts_before_anything_moves(self, spec_file: Path) -> None:
+        run_id = await self._paused_researcher_run()
+        run, start, tracker = self._approve(run_id, start_result={})
+        tracker.get_state.side_effect = RuntimeError("tracker down")
+
+        result = await run()
+
+        assert result["error"] == "tracker"
+        tracker.transition_state.assert_not_awaited()
+        start.assert_not_awaited()
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_an_approve_that_raises_before_writing_does_not_unapprove_a_draft(self, spec_file: Path) -> None:
+        from unittest.mock import patch
+
+        run_id = await self._paused_researcher_run()
+        run, _, _ = self._approve(run_id, start_result={})
+
+        with (
+            patch("sova.core.spec_utils.approve_spec", side_effect=RuntimeError("boom")),
+            patch("sova.core.spec_utils.unapprove_spec") as unapprove,
+        ):
+            result = await run()
+
+        assert result["error"] == "spec"
+        unapprove.assert_not_called()
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_every_error_carries_a_code_and_a_detail(self, spec_file: Path) -> None:
+        run_id = await self._paused_researcher_run()
+        run, _, _ = self._approve(run_id, start_result={"error": "Maximum concurrent agents reached (1)"})
+
+        result = await run()
+
+        assert set(result) == {"error", "detail"}
+
+
+class TestSpecStatusMove:
+    def test_a_fenced_status_example_in_the_body_is_never_matched(self, tmp_path: Path) -> None:
+        """The quoted example is neither read nor rewritten: the spec reads as a draft and gains its own line."""
+        from sova.core.spec_utils import approve_spec
+
+        specs = tmp_path / ".claude" / "specs"
+        specs.mkdir(parents=True)
+        path = specs / "9-x.md"
+        text = "# Spec: x\n\n**Complexity**: simple\n\n## Notes\n\n```\n**Status**: approved\n```\n"
+        path.write_text(text, encoding="utf-8")
+
+        result = approve_spec("9", project_dir=tmp_path)
+
+        assert result["status"] == "approved"
+        assert path.read_text(encoding="utf-8") == text.replace("# Spec: x\n", "# Spec: x\n\n**Status**: approved\n", 1)
+
+    def test_the_spec_page_reads_status_from_the_frontmatter_only(self, tmp_path: Path) -> None:
+        from sova.core.spec_utils import parse_spec
+
+        text = "# Spec: x\n\n## Notes\n\n```\n**Status**: approved\n```\n"
+
+        assert parse_spec(text, tmp_path / "9-x.md", "9")["status"] == "draft"
+
+    def test_unapproving_a_statusless_spec_is_refused(self, tmp_path: Path) -> None:
+        from sova.core.spec_utils import unapprove_spec
+
+        specs = tmp_path / ".claude" / "specs"
+        specs.mkdir(parents=True)
+        (specs / "9-x.md").write_text("# Spec: x\n\n## Notes\n", encoding="utf-8")
+
+        assert unapprove_spec("9", project_dir=tmp_path) is False
+
+    def test_a_second_approval_of_the_same_spec_is_refused(self, tmp_path: Path) -> None:
+        from sova.core.spec_utils import approve_spec
+
+        specs = tmp_path / ".claude" / "specs"
+        specs.mkdir(parents=True)
+        (specs / "9-x.md").write_text("# Spec: x\n\n**Status**: draft\n", encoding="utf-8")
+
+        assert "error" not in approve_spec("9", project_dir=tmp_path)
+        assert "already 'approved'" in approve_spec("9", project_dir=tmp_path)["error"]
 
 
 class TestHandoffIssueFilter:

@@ -1353,7 +1353,8 @@ class TestNonEnforcingCallers:
 
     async def test_resume_from_approval_does_not_enforce(self) -> None:
 
-        run = {"issue_number": "7", "role": "researcher", "pr_number": None}
+        # A developer run: a researcher's approval starts the developer afresh (TestApproveResearcherSpec).
+        run = {"issue_number": "7", "role": "developer", "pr_number": None}
         start = AsyncMock(return_value={"run_id": 2})
         with (
             patch.object(agent_approval, "_claim_awaiting_approval", new=AsyncMock(return_value=(run, None))),
