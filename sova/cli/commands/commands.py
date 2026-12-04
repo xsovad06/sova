@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 from pathlib import Path
 from typing import Annotated, Callable, Optional
@@ -31,6 +32,7 @@ from sova.commands.templates import build_variables, reverse_render
 from sova.config.loader import load_config, persist_commit_lists
 from sova.config.models import ProjectConfig
 from sova.config.registry import list_projects
+from sova.git.artifact_refresh import refresh_worktree_artifacts
 from sova.utils.logging import get_logger
 
 app = typer.Typer(
@@ -143,6 +145,17 @@ def update_cmd(
             console.print(f"  ! {name}: locally modified, {reason}")
         console.print("[dim]Use --force to overwrite, or manually merge.[/dim]")
 
+    _refresh_worktrees_and_report(project_dir)
+
+
+def _refresh_worktrees_and_report(project_dir: Path, *, prefix: str = "") -> None:
+    """Bring idle worktrees' rendered commands and skills up to the just-synced primary checkout, and report it."""
+    refresh = asyncio.run(refresh_worktree_artifacts(project_dir))
+    if not refresh.summary():
+        return  # no worktrees
+    style = "yellow" if refresh.error or refresh.failed or refresh.committed_copy else "dim"
+    console.print(f"[{style}]{prefix}{refresh.summary()}[/{style}]")
+
 
 def _sync_across_projects(
     subdir: Path,
@@ -252,6 +265,7 @@ def sync_cmd(
             prune_stale=True,
             prune_force=False,
         ),
+        after=lambda project_dir, _cfg: _refresh_worktrees_and_report(project_dir, prefix="  "),
         conflict_note=lambda name: (
             ""
             if name in current

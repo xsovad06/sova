@@ -88,6 +88,25 @@ class TestUpdateAndDiff:
         assert "Skipped (unchanged):" in second.stderr
         assert _installed(project) == installed
 
+    def test_update_reports_the_worktree_refresh(self, project: Path) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sova.git.artifact_refresh import WorktreeRefresh
+
+        refresh = AsyncMock(return_value=WorktreeRefresh(refreshed=["feat/a"], committed_copy=["feat/a"]))
+        with patch("sova.cli.commands.commands.refresh_worktree_artifacts", refresh):
+            result = _commands("update", project=project)
+
+        assert result.exit_code == 0
+        refresh.assert_awaited_once_with(project.resolve())
+        assert "Worktrees: 1 refreshed. 1 branch keeps a committed copy until rebased: feat/a." in result.stderr
+
+    def test_update_without_worktrees_prints_no_worktree_line(self, project: Path) -> None:
+        result = _commands("update", project=project)
+
+        assert result.exit_code == 0
+        assert "Worktrees" not in result.stderr
+
     def test_diff_reports_an_installed_project_as_up_to_date(self, project: Path) -> None:
         _commands("update", project=project)
 
