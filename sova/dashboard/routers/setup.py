@@ -356,6 +356,7 @@ async def sync_commands(req: SyncCommandsRequest | None = None) -> dict[str, obj
     from sova.commands.catalog import get_canonical_dir, get_guidelines_dir
     from sova.commands.distribution import UpdateResult, update_commands, update_guidelines
     from sova.commands.manifest import read_manifest
+    from sova.git.artifact_refresh import refresh_worktree_artifacts
 
     project_dir = get_project_dir()
     if not project_dir or not project_dir.is_dir():
@@ -421,6 +422,11 @@ async def sync_commands(req: SyncCommandsRequest | None = None) -> dict[str, obj
     else:
         guide_result = UpdateResult()
 
+    # The sync wrote only the primary checkout; bring idle worktrees' rendered copies up to it. An explicit
+    # empty selection wrote nothing, so there is nothing to carry over.
+    refresh_worktrees = should_sync_commands and (cmd_filenames is None or bool(cmd_filenames))
+    worktrees = (await refresh_worktree_artifacts(project_dir)).payload() if refresh_worktrees else None
+
     log.info(
         "setup.commands.sync",
         project=str(project_dir),
@@ -455,6 +461,8 @@ async def sync_commands(req: SyncCommandsRequest | None = None) -> dict[str, obj
             "conflicts": guide_result.conflicts,
             "removed": guide_result.removed,
         },
+        # None when the request synced no commands; see WorktreeRefresh for the fields.
+        "worktrees": worktrees,
     }
 
 

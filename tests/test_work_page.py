@@ -1959,6 +1959,28 @@ if (scenario === 'start-no-slot') {
   });
   out.failedHtml = actionStatusHtml('issue:6');
   tick();
+  // A failure longer than one sentence: the first on the row, the rest behind "Details", which a redraw keeps open.
+  await runTrackedAction('issue:8', 'Starting /address-pr', async () => {
+    throw new Error("Could not load the current /address-pr recipe. SOVA's packaged recipe for /address-pr could " +
+      'not be read (disk gone). The older copy in this project was not run.');
+  });
+  out.longFailedHtml = actionStatusHtml('issue:8');
+  // The owned-issue refusal's second sentence starts with an issue number, and a version number never splits.
+  await runTrackedAction('issue:10', 'Starting', async () => {
+    throw new Error('No free slot. #46 is owned by bob, so it was left alone.');
+  });
+  out.issueNumberFailedHtml = actionStatusHtml('issue:10');
+  await runTrackedAction('issue:11', 'Starting', async () => { throw new Error('Needs Python 3.12 or newer.'); });
+  out.versionFailedHtml = actionStatusHtml('issue:11');
+  const summary = { getAttribute: () => 'issue:8', parentElement: { open: false } };
+  let stopped = false;
+  docListeners.filter(([t]) => t === 'click').forEach(([, fn]) => fn({
+    target: { closest: (sel) => (sel === '[data-sova-action-details]' ? summary : null) },
+    stopPropagation: () => { stopped = true; },
+  }));
+  out.detailsClickStopped = stopped;
+  out.reopenedHtml = actionStatusHtml('issue:8');
+  tick();
   setServerActions([{
     id: 'a1', issue: 7, pr: null, kind: 'rebase', label: 'Rebasing', status: 'running', started_at: Date.now() / 1000,
   }]);
@@ -2915,6 +2937,32 @@ class TestActionStateHelper:
         assert out["failed"]["ok"] is False
         assert "started outside the dashboard" in out["failedHtml"]
         assert "data-sova-dismiss-action" in out["failedHtml"]
+
+    def test_a_long_failure_shows_its_first_sentence_and_the_rest_behind_details(self, action_state: dict) -> None:
+        out = action_state
+        first, rest = out["longFailedHtml"].split("<details", 1)
+
+        assert "Could not load the current /address-pr recipe." in first
+        assert "packaged recipe" not in first
+        assert ">Details</summary>" in rest
+        assert "The older copy in this project was not run." in rest
+        assert "<details" not in out["failedHtml"], "a one-sentence failure has nothing to hide"
+
+    def test_a_failure_whose_second_sentence_starts_with_an_issue_number_still_splits(self, action_state: dict) -> None:
+        out = action_state
+        first, rest = out["issueNumberFailedHtml"].split("<details", 1)
+
+        assert "No free slot." in first
+        assert "#46" not in first
+        assert "#46 is owned by bob" in rest
+        assert "<details" not in out["versionFailedHtml"], "a decimal is not a sentence end"
+
+    def test_open_details_stay_open_across_a_redraw_and_the_click_stays_off_the_card(self, action_state: dict) -> None:
+        out = action_state
+
+        assert '<details class="mt-0.5">' in out["longFailedHtml"]
+        assert '<details class="mt-0.5" open>' in out["reopenedHtml"]
+        assert out["detailsClickStopped"] is True
 
     def test_a_running_server_action_survives_a_reload(self, action_state: dict) -> None:
         out = action_state

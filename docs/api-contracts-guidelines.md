@@ -253,6 +253,12 @@ async def propose_issue(req: ProposeIssueRequest):
 
 The 502 and 503 split is one rule, stated in docs/error-handling-guidelines.md, "Dashboard Route Failures": 502 is an action that failed, 503 is a data source that is unavailable.
 
+### Command Starts and the Command Sync
+
+- **`start_command()` result** (returned by `POST /agents/command` and, with an `action` key added, by `POST /handoff/execute`): `{"status": "started", "pid", "run_id"}`, plus `notice` (one line) when a stale project or branch copy of a safety-critical command was replaced by SOVA's current recipe, e.g. "Ran SOVA's current /address-pr; this project's copy is older." A client shows `notice` as the action's success message when present. The refusal for a recipe that cannot be rendered is `{"code": "stale_command", "error": "Could not load the current /<command> recipe. <cause>"}`, a failure (HTTP 409 on `/agents/command`, FAILED on `/handoff/execute`), never a start with the stale copy (docs/architecture-deep-dive.md, the stale-copy entry).
+- **`POST /setup/commands/sync`** adds `worktrees` to its response: `null` when the request synced no commands (an explicit empty `filenames` selection included), else `{"refreshed": [...], "busy": [...], "committed_copy": [...], "failed": [...], "error": null | str, "summary": str}`. Each list names worktrees by branch (by directory when detached): `refreshed` had their rendered commands and skills brought up to the primary checkout, `busy` have a live agent and were left alone, `committed_copy` track a rendered file that differs from the primary's (it stays until the branch is rebased), and `failed` hit a copy or git error. `error` is set, and no worktree touched, when the running agents could not be read. `summary` is the one line a status line shows ("Worktrees: 2 refreshed, 1 busy."), empty when the project has no worktrees.
+- **Card failures**: `actionStatusHtml()` (`static/js/core/action-state.js`) shows a failure's first sentence and puts the rest behind a "Details" toggle, so a server message should lead with a short sentence that stands on its own.
+
 ## gh CLI Integration
 
 ### JSON Parsing Rule

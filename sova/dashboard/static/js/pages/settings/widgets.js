@@ -111,10 +111,18 @@ async function syncInstallation(btn) {
     // 'removed' holds both deleted retired files and dropped file-less manifest entries.
     if (removed > 0) parts.push(removed + ' retired ' + (removed !== 1 ? 'entries' : 'entry') + ' cleared');
     const conflicts = [].concat((data.commands && data.commands.conflicts) || [], (data.guidelines && data.guidelines.conflicts) || []);
+    // The sync also refreshed the worktrees' copies; the server words the line (WorktreeRefresh.summary()).
+    const wt = data.worktrees || {};
+    const wtWarn = wt.error || (wt.failed || []).length || (wt.committed_copy || []).length;
+    // A busy or failed worktree is refreshed by syncing again once its agent is done, so keep that action offered.
+    const wtRetry = wt.error || (wt.failed || []).length || (wt.busy || []).length;
     el.innerHTML = '<div class="sova-settings-sync sova-settings-sync-ok" data-state="ok">Sync complete</div>' +
       '<p class="sova-settings-note">' + escapeHtml(parts.length ? parts.join(', ') : 'Already up to date') + '</p>' +
+      (wt.summary ? '<p class="sova-settings-note' + (wtWarn ? ' sova-settings-note-warn' : '') + '">' + escapeHtml(wt.summary) + '</p>' : '') +
       conflicts.map((f) => `<p class="sova-settings-note sova-settings-note-warn">${escapeHtml(f)}: changed in this project, skipped</p>`).join('') +
-      '<div class="sova-settings-actions"><button type="button" class="sova-btn sova-btn-primary" data-act="install-recheck">Check again</button></div>';
+      '<div class="sova-settings-actions">' + (wtRetry ? '<button type="button" class="sova-btn sova-btn-success" data-act="install-sync">Sync all</button>' : '') +
+      '<button type="button" class="sova-btn sova-btn-primary" data-act="install-recheck">Check again</button>' +
+      (wtRetry ? '<span class="sova-settings-status-muted" data-part="sync-status"></span>' : '') + '</div>';
   } catch (e) {
     if (status) status.textContent = 'Not synced. ' + e.message;
     btn.disabled = false;
