@@ -761,6 +761,19 @@ class TestEnrichPr:
     def test_no_author(self) -> None:
         result = _enrich_pr(self._raw_pr(author=None), time.time())
         assert result["author"] == ""
+        assert result["author_is_bot"] is False
+
+    @pytest.mark.parametrize(
+        ("author", "expected"),
+        [
+            pytest.param({"login": "app/dependabot", "is_bot": True}, True, id="dependabot-gh-form"),
+            pytest.param({"login": "dev", "is_bot": False}, False, id="human"),
+        ],
+    )
+    def test_author_is_bot(self, author: dict, expected: bool) -> None:
+        result = _enrich_pr(self._raw_pr(author=author), time.time())
+        assert result["author"] == author["login"]
+        assert result["author_is_bot"] is expected
 
     def test_no_labels(self) -> None:
         result = _enrich_pr(self._raw_pr(labels=None), time.time())
@@ -1203,6 +1216,43 @@ class TestGetPrReviewData:
         assert result[10].bot_cr_commit_sha == "old-sha"
 
     @pytest.mark.asyncio
+    async def test_get_pr_review_data_detects_graphql_bot_by_typename(self, monkeypatch) -> None:
+        """#1322: GraphQL spells a bot login with no '[bot]' suffix ('renovate'), so __typename 'Bot'
+        (requested by the query) decides, and its CHANGES_REQUESTED review populates bot_cr_commit_sha."""
+        from sova.git.pr import get_pr_review_data
+
+        graphql_response = {
+            "data": {
+                "repository": {
+                    "pr10": {
+                        "headRefOid": "new-sha",
+                        "reviewThreads": {"totalCount": 0, "nodes": []},
+                        "reviews": {
+                            "nodes": [
+                                {
+                                    "state": "CHANGES_REQUESTED",
+                                    "commit": {"oid": "old-sha"},
+                                    "author": {"login": "renovate", "__typename": "Bot"},
+                                    "submittedAt": "2026-01-01T00:00:00Z",
+                                }
+                            ]
+                        },
+                    }
+                }
+            }
+        }
+        mock_run = AsyncMock()
+        mock_run.return_value.success = True
+        mock_run.return_value.stdout = json.dumps(graphql_response)
+        monkeypatch.setattr("sova.git.pr.run", mock_run)
+        monkeypatch.setattr("sova.git.pr.resolve_gh_env", AsyncMock(return_value=None))
+
+        result = await get_pr_review_data([10], repo="owner/repo")
+        assert result[10].bot_cr_commit_sha == "old-sha"
+        assert result[10].bot_cr_superseded is True
+        assert "author { login __typename }" in mock_run.call_args.args[-1]
+
+    @pytest.mark.asyncio
     async def test_truncated_threads_page_is_unknown(self, monkeypatch) -> None:
         """More than 100 threads (hasNextPage=True) makes the whole PR unknown,
         since totalCount minus the fetched-nodes resolved count could be wrong."""
@@ -1315,6 +1365,7 @@ class TestGetPrReviewData:
         result = await get_pr_review_data([10], repo="owner/repo")
         assert result[10].bot_cr_commit_sha == "old-sha"
         assert result[10].bot_cr_superseded is True
+        assert "author { login __typename }" in mock_run.call_args.args[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -1371,6 +1422,8 @@ class TestIsBotReview:
             pytest.param({"author": None}, False, id="no-author"),
             pytest.param({"author": {"login": ""}}, False, id="empty-login"),
             pytest.param({"author": {}}, False, id="no-login-field"),
+            pytest.param({"author": {"login": "coderabbitai"}}, True, id="coderabbit-classic-login"),
+            pytest.param({"author": {"login": "app/dependabot", "is_bot": True}}, True, id="gh-cli-app-form"),
         ],
     )
     def test_is_bot_review(self, review: dict, expected: bool) -> None:

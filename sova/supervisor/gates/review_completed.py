@@ -32,6 +32,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from sova.supervisor.gates import BlockReason
+from sova.utils.gh import is_bot_author
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -141,11 +142,11 @@ def _has_human_approval(pr_data: dict | None) -> bool:
     CodeRabbit's approval alone is not sufficient. ``gh pr list --json
     latestReviews`` (the source of ``pr_data["latest_reviews"]``) does not
     return a ``type``/``__typename`` discriminator on the review author, so
-    bot detection must key off the login: GitHub App bots are conventionally
-    suffixed ``[bot]``, and CodeRabbit's classic-bot login has no suffix at
-    all, hence the explicit ``DEFAULT_CODERABBIT_AUTHORS`` allowlist. The
-    ``type``/``__typename`` checks are kept for callers that do supply a
-    richer (e.g. REST) shape.
+    bot detection mostly keys off the login (``is_bot_author()``: ``[bot]``
+    suffix or ``app/`` prefix, plus ``is_bot``/``type``/``__typename`` for a
+    caller that supplies a richer shape), and CodeRabbit's classic-bot login
+    has no suffix at all, hence the explicit ``DEFAULT_CODERABBIT_AUTHORS``
+    allowlist.
     """
     if pr_data is None:
         return False
@@ -160,10 +161,7 @@ def _has_human_approval(pr_data: dict | None) -> bool:
         if review.get("state") != "APPROVED":
             continue
         user = review.get("author", {}) or review.get("user", {}) or {}
-        if user.get("type") == "Bot" or user.get("__typename") == "Bot":
-            continue
-        login = (user.get("login") or "").lower()
-        if login.endswith("[bot]") or login in DEFAULT_CODERABBIT_AUTHORS:
+        if is_bot_author(user) or (user.get("login") or "").lower() in DEFAULT_CODERABBIT_AUTHORS:
             continue
         return True
     return False

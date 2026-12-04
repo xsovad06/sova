@@ -399,6 +399,15 @@ class TestFetchMergedPRs:
         assert (await overview_stats_service.fetch_merged_prs(None)).status == "unavailable"
         assert overview_stats_service._cache == {}
 
+    async def test_parse_merged_bot_login_without_is_bot_flag_is_a_bot(self, merged_env: AsyncMock) -> None:
+        """#1322: a bot login counts even when the payload lacks ``is_bot`` (is_bot_author())."""
+        merged_env.return_value = [
+            _pr(1, 1, author={"login": "renovate[bot]"}),
+            _pr(2, 1, author={"login": "app/dependabot", "is_bot": False}),
+        ]
+        result = await overview_stats_service.fetch_merged_prs(None)
+        assert {pr.number: pr.is_bot for pr in result.prs} == {1: True, 2: True}
+
     async def test_non_dict_author_is_not_a_bot(self, merged_env: AsyncMock) -> None:
         merged_env.return_value = [{**_pr(1, 1), "author": "x"}, {**_pr(2, 1), "author": ["is_bot"]}]
         result = await overview_stats_service.fetch_merged_prs(None)
