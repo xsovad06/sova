@@ -38,8 +38,7 @@ from sova.git.operations import (
     get_pr_head_sha,
     get_pr_title_body_state,
 )
-from sova.ipc.codex import CodexStreamParser
-from sova.ipc.codex_runtime import _codex_exec_args, _resolve_codex_api_key, _resolve_codex_cost_source
+from sova.ipc.codex_runtime import _codex_exec_args, _resolve_codex_api_key, build_codex_parser, warm_codex_pricing
 from sova.ipc.handoff import (
     AgentHandoff,
     DashboardHandoff,
@@ -552,19 +551,26 @@ class ReviewerRole(AgentRole):
         (the dashboard's row, or the one dispatch() opens for a terminal run). Non-fatal: a failed write
         must not lose the review itself.
         """
+        for llm_result in review.llm_results:
+            await self._record_call_cost(ctx, llm_result)
+
+    async def _record_call_cost(
+        self, ctx: ExecutionContext, llm_result: LLMResult, *, reason: str | None = None
+    ) -> None:
+        """Write one review-phase CostRecord for *llm_result*, linked like every other review call. Non-fatal."""
         from sova.llm.cost import record_cost
 
-        for llm_result in review.llm_results:
-            try:
-                await record_cost(
-                    llm_result,
-                    phase="review",
-                    issue=ctx.issue_number,
-                    task_run_id=ctx.task_run_id,
-                    project_dir=ctx.project_dir,
-                )
-            except (OSError, RuntimeError, SQLAlchemyError):
-                log.warning("reviewer.cost_record_failed", model=llm_result.model, exc_info=True)
+        try:
+            await record_cost(
+                llm_result,
+                phase="review",
+                issue=ctx.issue_number,
+                task_run_id=ctx.task_run_id,
+                model_selection_reason=reason,
+                project_dir=ctx.project_dir,
+            )
+        except (OSError, RuntimeError, SQLAlchemyError):
+            log.warning("reviewer.cost_record_failed", model=llm_result.model, exc_info=True)
 
     async def _clear_current_step(self, ctx: ExecutionContext) -> None:
         """Clear the current_step sentinel on the TaskRun.
@@ -1205,7 +1211,8 @@ class ReviewerRole(AgentRole):
         length check on the rendered text would miss.
 
         Returns "" (review proceeds diff-only) when the feature is
-        disabled, the ``codex`` binary is unavailable, or the sub-call fails,
+        disabled, the ``codex`` binary is unavailable, the run's budget is
+        already exhausted, or the sub-call fails,
         times out, errors, or produces no text.
 
         Deliberately not gated on ``codex.allow_unenforced_budget``: that flag
@@ -1218,12 +1225,17 @@ class ReviewerRole(AgentRole):
         explicitly-enabled feature (``review.repo_context_agent = true``) for
         any project that had no reason to ever touch a pipeline-only setting.
         The ``cost_source == UNKNOWN`` warning below remains the traceability
-        mechanism for this sub-call's otherwise-invisible spend.
+        mechanism for this sub-call's spend when its model has no price entry.
         """
         if not ctx.config.review.repo_context_agent:
             return ""
         if shutil.which("codex") is None:
             log.info("reviewer.repo_context_codex_unavailable")
+            return ""
+        # This sub-call bypasses CodexRuntime.spawn() and its exhausted-budget refusal, and its estimated cost now
+        # counts toward the run: with nothing left to spend it is skipped (the review proceeds diff-only).
+        if ctx.config.agent.max_budget - ctx.cost_usd <= 0:
+            log.info("reviewer.repo_context_budget_exhausted", cost_usd=str(ctx.cost_usd))
             return ""
 
         # Deliberately does NOT union in ``ctx.config.agent.env_passthrough``:
@@ -1266,11 +1278,8 @@ class ReviewerRole(AgentRole):
             log.info("reviewer.repo_context_timed_out")
             return ""
 
-        parser = CodexStreamParser(
-            max_content_chars=ctx.config.review.repo_context_max_chars,
-            cost_source=_resolve_codex_cost_source(ctx.config.codex.billing_mode),
-            model=ctx.config.codex.model,
-        )
+        await warm_codex_pricing(ctx.config.codex)
+        parser = build_codex_parser(ctx.config.codex, max_content_chars=ctx.config.review.repo_context_max_chars)
         text = ""
         llm_result: LLMResult | None = None
         for line in result.stdout.splitlines():
@@ -1297,23 +1306,23 @@ class ReviewerRole(AgentRole):
         # ended up unusable.
         if llm_result is not None and (llm_result.input_tokens or llm_result.output_tokens):
             ctx.add_usage(llm_result)
+            # The run total already counts it through ctx; this record puts it in the per-model and
+            # per-phase breakdowns, which sum CostRecord rows only.
+            await self._record_call_cost(ctx, llm_result, reason="review repo context")
             log.info(
                 "reviewer.repo_context_usage",
                 input_tokens=llm_result.input_tokens,
                 output_tokens=llm_result.output_tokens,
             )
-            # Codex's LLMResult always reports cost_usd=Decimal("0") (no
-            # pricing table for Codex models in this codebase), so
-            # add_usage() above adds exactly $0 to ctx.cost_usd regardless of
-            # cost_source. Both budget guards (agent.max_budget, the
-            # per-issue spend gate) compare dollars, so this sub-call's spend
-            # is structurally invisible to every budget control SOVA has.
-            # The warning below fires only when cost_source is UNKNOWN
-            # (metered or undeclared billing, see _resolve_codex_cost_source):
-            # a declared codex.billing_mode = "subscription" run has no
-            # incremental dollar cost to hide, so the warning no longer
-            # applies there. Logged distinctly so an unbudgeted run is at
-            # least traceable from the run log rather than silently unbounded.
+            # A metered spawn's result carries an ESTIMATED dollar cost
+            # (CodexStreamParser prices it from LiteLLM's table), which
+            # add_usage() above adds to ctx.cost_usd, so both budget guards
+            # (agent.max_budget, the per-issue spend gate) see it. A declared
+            # codex.billing_mode = "subscription" run has no incremental
+            # dollar cost to hide. Only a metered run on a model with no price
+            # entry is UNKNOWN: its $0 is invisible to every dollar guard, so
+            # it is logged distinctly, keeping an unbudgeted run traceable
+            # from the run log rather than silently unbounded.
             if llm_result.cost_source == CostSource.UNKNOWN:
                 log.warning(
                     "reviewer.repo_context_cost_unbudgeted",
