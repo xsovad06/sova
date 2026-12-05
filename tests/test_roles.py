@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from structlog.testing import capture_logs
 
 from sova.adapters.base import Task, TaskState
@@ -3232,10 +3232,11 @@ class TestReviewerGatherRepoContext:
         assert ctx.input_tokens == 30
         assert ctx.output_tokens == 13
 
-    async def test_usage_logged_as_unbudgeted_since_cost_is_always_zero(self, tmp_path: Path) -> None:
-        """Codex's LLMResult always reports cost_usd=$0/CostSource.UNKNOWN, so this
-        sub-call's spend is invisible to every dollar-based budget guard. A distinct
-        warning must fire so the gap is at least traceable from the run log."""
+    async def test_usage_on_an_unpriced_model_logged_as_unbudgeted(self, tmp_path: Path) -> None:
+        """A metered sub-call on a model with no price entry (here no codex.model at all)
+        reports cost_usd=$0/CostSource.UNKNOWN, so its spend is invisible to every
+        dollar-based budget guard. A distinct warning must fire so the gap is at least
+        traceable from the run log (issue #1394)."""
         from sova.config.models import CodexConfig, ProjectConfig, ReviewConfig
         from sova.roles.reviewer import ReviewerRole
         from sova.utils.shell import ShellResult
@@ -3269,6 +3270,162 @@ class TestReviewerGatherRepoContext:
 
         assert ctx.cost_usd == 0
         assert mock_log.warning.call_args.args[0] == "reviewer.repo_context_cost_unbudgeted"
+
+    async def test_metered_usage_on_a_priced_model_counts_toward_the_budget(self, tmp_path: Path) -> None:
+        """Issue #1394: a metered sub-call on a priced model adds its estimate to ctx.cost_usd,
+        which agent.max_budget and the per-issue gate read, and is not logged as unbudgeted."""
+        import sys
+        import types
+
+        from sova.config.models import CodexConfig, ProjectConfig, ReviewConfig
+        from sova.llm.models import CostSource
+        from sova.roles.reviewer import ReviewerRole
+        from sova.utils.shell import ShellResult
+
+        litellm = types.ModuleType("litellm")
+        litellm.model_cost = {  # type: ignore[attr-defined]
+            "gpt-6.1-sol": {"input_cost_per_token": 2e-06, "output_cost_per_token": 1e-05}
+        }
+        ctx = _make_ctx(
+            tmp_path,
+            role="reviewer",
+            config=ProjectConfig(
+                review=ReviewConfig(repo_context_agent=True),
+                codex=CodexConfig(allow_unenforced_budget=True, model="gpt-6.1-sol"),
+            ),
+        )
+        stdout = (
+            '{"type": "item.completed", "item": {"item_type": "agent_message", '
+            '"text": "Some background."}}\n'
+            '{"type": "turn.completed", "usage": {"input_tokens": 1000, "output_tokens": 100}}\n'
+        )
+
+        with (
+            patch.dict(sys.modules, {"litellm": litellm}),
+            patch("shutil.which", return_value="/usr/local/bin/codex"),
+            patch(
+                "sova.roles.reviewer.run_shell",
+                new_callable=AsyncMock,
+                return_value=ShellResult(returncode=0, stdout=stdout, stderr=""),
+            ),
+            patch("sova.roles.reviewer.log") as mock_log,
+            patch("sova.llm.cost.record_cost", new_callable=AsyncMock) as mock_record,
+        ):
+            await ReviewerRole()._gather_repo_context(ctx, ["a.py"])
+
+        assert ctx.cost_usd == Decimal("0.003000")
+        # The label reaches the context too, so a step-level view does not read the estimate as exact.
+        assert ctx.cost_source == CostSource.ESTIMATED
+        assert "reviewer.repo_context_cost_unbudgeted" not in [c.args[0] for c in mock_log.warning.call_args_list]
+        mock_record.assert_awaited_once()
+        recorded = mock_record.call_args.args[0]
+        assert (recorded.cost_usd, recorded.cost_source) == (Decimal("0.003000"), CostSource.ESTIMATED)
+
+    async def test_repo_context_usage_writes_a_review_cost_record(self, tmp_path: Path) -> None:
+        """The sub-call's spend reaches the per-model and per-phase breakdowns, which sum CostRecord rows only."""
+        import sys
+        import types
+
+        from sova.config.models import CodexConfig, ProjectConfig, ReviewConfig
+        from sova.roles.reviewer import ReviewerRole
+        from sova.utils.shell import ShellResult
+
+        ctx = _make_ctx(
+            tmp_path,
+            role="reviewer",
+            config=ProjectConfig(
+                review=ReviewConfig(repo_context_agent=True),
+                codex=CodexConfig(allow_unenforced_budget=True, model="gpt-6.1-sol"),
+            ),
+        )
+        stdout = (
+            '{"type": "item.completed", "item": {"item_type": "agent_message", "text": "Background."}}\n'
+            '{"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}\n'
+        )
+        mock_record = AsyncMock()
+        # A stub price table, so the pricing branch does not depend on the installed LiteLLM (or its network fetch).
+        litellm = types.ModuleType("litellm")
+        litellm.model_cost = {  # type: ignore[attr-defined]
+            "gpt-6.1-sol": {"input_cost_per_token": 2e-06, "output_cost_per_token": 1e-05}
+        }
+
+        with (
+            patch.dict(sys.modules, {"litellm": litellm}),
+            patch("shutil.which", return_value="/usr/local/bin/codex"),
+            patch(
+                "sova.roles.reviewer.run_shell",
+                new_callable=AsyncMock,
+                return_value=ShellResult(returncode=0, stdout=stdout, stderr=""),
+            ),
+            patch("sova.llm.cost.record_cost", mock_record),
+        ):
+            await ReviewerRole()._gather_repo_context(ctx, ["a.py"])
+
+        mock_record.assert_awaited_once()
+        recorded, kwargs = mock_record.call_args.args[0], mock_record.call_args.kwargs
+        assert recorded.input_tokens == 10
+        assert recorded.model == "gpt-6.1-sol"
+        assert kwargs["phase"] == "review"
+        assert kwargs["task_run_id"] == ctx.task_run_id
+        assert kwargs["model_selection_reason"] == "review repo context"
+
+    @pytest.mark.parametrize("failure", [OperationalError("x", {}, Exception("locked")), RuntimeError("boom")])
+    async def test_repo_context_cost_record_failure_keeps_the_context(self, tmp_path: Path, failure: Exception) -> None:
+        """Any failed CostRecord write is logged and never loses the gathered context."""
+        from sova.config.models import CodexConfig, ProjectConfig, ReviewConfig
+        from sova.roles.reviewer import ReviewerRole
+        from sova.utils.shell import ShellResult
+
+        ctx = _make_ctx(
+            tmp_path,
+            role="reviewer",
+            config=ProjectConfig(
+                review=ReviewConfig(repo_context_agent=True),
+                codex=CodexConfig(allow_unenforced_budget=True),
+            ),
+        )
+        stdout = (
+            '{"type": "item.completed", "item": {"item_type": "agent_message", "text": "Background."}}\n'
+            '{"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}\n'
+        )
+
+        with (
+            patch("shutil.which", return_value="/usr/local/bin/codex"),
+            patch(
+                "sova.roles.reviewer.run_shell",
+                new_callable=AsyncMock,
+                return_value=ShellResult(returncode=0, stdout=stdout, stderr=""),
+            ),
+            patch("sova.llm.cost.record_cost", AsyncMock(side_effect=failure)),
+            patch("sova.roles.reviewer.log") as mock_log,
+        ):
+            result = await ReviewerRole()._gather_repo_context(ctx, ["a.py"])
+
+        assert result == "Background."
+        assert "reviewer.cost_record_failed" in [c.args[0] for c in mock_log.warning.call_args_list]
+
+    async def test_exhausted_budget_skips_the_sub_call(self, tmp_path: Path) -> None:
+        """The sub-call bypasses CodexRuntime.spawn(), so it checks the remaining budget itself."""
+        from sova.config.models import CodexConfig, ProjectConfig, ReviewConfig
+        from sova.roles.reviewer import ReviewerRole
+
+        ctx = _make_ctx(
+            tmp_path,
+            role="reviewer",
+            config=ProjectConfig(
+                review=ReviewConfig(repo_context_agent=True),
+                codex=CodexConfig(allow_unenforced_budget=True, model="gpt-6.1-sol"),
+            ),
+        )
+        ctx.cost_usd = Decimal(str(ctx.config.agent.max_budget))
+
+        with (
+            patch("shutil.which", return_value="/usr/local/bin/codex"),
+            patch("sova.roles.reviewer.run_shell", new_callable=AsyncMock) as mock_run,
+        ):
+            assert await ReviewerRole()._gather_repo_context(ctx, ["a.py"]) == ""
+
+        mock_run.assert_not_awaited()
 
     async def test_passes_configured_codex_model(self, tmp_path: Path) -> None:
         """A project that pins codex.model for cost/availability reasons must have the
