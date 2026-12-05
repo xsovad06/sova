@@ -371,9 +371,12 @@ def summary_claims(
     active: list[ReviewFinding] = []
     retired: list[ReviewFinding] = []
     for review in reviews:
-        still_requested = review.get("state") == "CHANGES_REQUESTED"
-        for claim in _summary_findings(review, sova_login):
-            (retired if claim.ref in handled and not still_requested else active).append(claim)
+        claims = _summary_findings(review, sova_login)
+        if review.get("state") == "CHANGES_REQUESTED":
+            active.extend(claims)
+            continue
+        active.extend(c for c in claims if c.ref not in handled)
+        retired.extend(c for c in claims if c.ref in handled)
     return active, retired
 
 
@@ -802,7 +805,7 @@ async def _update_summary(repo: str, pr_number: int, review_id: int, body: str, 
             env=await resolve_gh_env(github_user),
             timeout=30,
         )
-    except Exception:  # noqa: BLE001 (a gh, environment or config error fails only the update; a rerun retries it)
+    except Exception:  # noqa: BLE001 (a gh or environment or config error fails only the update; a rerun retries it)
         log.warning("review_threads.summary_update_failed", pr=pr_number, exc_info=True)
         return SUMMARY_FAILED
     if not result.success:
@@ -1210,6 +1213,53 @@ def _record_repeat_failed(outcome: FinishOutcome, finding: ReviewFinding) -> str
     return "Open: the reply or resolve of the finding it repeats failed."
 
 
+def _open_finding_action(
+    outcome: FinishOutcome,
+    finding: ReviewFinding,
+    disposition: Disposition | None,
+    write: ThreadWrite | None,
+    blocked: set[str],
+) -> str:
+    """Record one open finding's outcome and return its summary action, adding it to ``blocked`` on a failed write.
+
+    A summary entry repeating a finding whose write failed stays open with it.
+    """
+    if finding.kind == "summary" and finding.duplicate_of in blocked:
+        blocked.add(finding.ref)
+        return _record_repeat_failed(outcome, finding)
+    if write is not None and write.failed:
+        blocked.add(finding.ref)
+    return _record_finding(outcome, finding, disposition, write)
+
+
+def _record_open(
+    outcome: FinishOutcome,
+    findings: Iterable[ReviewFinding],
+    effective: dict[str, Disposition],
+    written: Iterable[ThreadWrite],
+) -> tuple[list[dict], set[str], set[str]]:
+    """Record every open finding; return the summary rows, the blocked refs and the verified body claims.
+
+    A duplicate gets its own summary row only when its outcome differs from the original's.
+    """
+    writes = {w.thread_id: w for w in written}
+    actions: dict[str, str] = {}
+    rows: list[dict] = []
+    blocked: set[str] = set()
+    handled_claims: set[str] = set()
+    for finding in findings:
+        write = writes.get(finding.thread_id) if finding.kind == "thread" else None
+        disposition = effective.get(finding.ref)
+        action = _open_finding_action(outcome, finding, disposition, write, blocked)
+        actions[finding.ref] = action
+        verified_claim = finding.kind == "summary" and disposition is not None and disposition.verified
+        if verified_claim and finding.ref not in blocked:
+            handled_claims.add(finding.ref)
+        if not finding.duplicate_of or action != actions.get(finding.duplicate_of):
+            rows.append(_row(finding, action))
+    return rows, blocked, handled_claims
+
+
 async def apply_dispositions(
     *,
     adapter: TaskAdapter,
@@ -1243,28 +1293,7 @@ async def apply_dispositions(
     written = await reply_and_resolve(
         replies, snapshot.threads, head_sha=head_sha, github_user=github_user, sova_login=snapshot.sova_login
     )
-    writes = {w.thread_id: w for w in written}
-
-    actions: dict[str, str] = {}
-    rows: list[dict] = []
-    blocked: set[str] = set()
-    handled_claims: set[str] = set()
-    for finding in snapshot.findings:
-        write = writes.get(finding.thread_id) if finding.kind == "thread" else None
-        disposition = effective.get(finding.ref)
-        if finding.kind == "summary" and finding.duplicate_of in blocked:
-            blocked.add(finding.ref)
-            action = _record_repeat_failed(outcome, finding)
-        else:
-            if write is not None and write.failed:
-                blocked.add(finding.ref)
-            action = _record_finding(outcome, finding, disposition, write)
-        actions[finding.ref] = action
-        verified_claim = finding.kind == "summary" and disposition is not None and disposition.verified
-        if verified_claim and finding.ref not in blocked:
-            handled_claims.add(finding.ref)
-        if not finding.duplicate_of or action != actions.get(finding.duplicate_of):
-            rows.append(_row(finding, action))
+    rows, blocked, handled_claims = _record_open(outcome, snapshot.findings, effective, written)
 
     closed_rows, replied_now = await _record_closed(outcome, snapshot, dispositions, github_user=github_user)
     rows.extend(closed_rows)
@@ -1362,6 +1391,39 @@ async def _reply_only(thread_id: str, body: str, github_user: str | None) -> boo
         return False
 
 
+async def _closed_action(
+    outcome: FinishOutcome,
+    d: Disposition,
+    *,
+    earlier_round: bool,
+    thread: dict | None,
+    github_user: str | None,
+    replied: set[str],
+) -> str:
+    """Record one closed finding's disposition and return its summary action.
+
+    ``thread`` is the resolved thread to reply on (its last word is not a SOVA reply), else ``None``; a reply
+    that lands adds the ref to ``replied``.
+    """
+    note = "reported in an earlier round" if earlier_round else "thread already resolved"
+    entry = {"ref": d.ref, "status": d.status, "evidence": d.evidence, "note": note}
+    if not d.verified:
+        return _record_open_decision(outcome, d.ref, d, note=note)
+    if earlier_round:
+        outcome.handled.append(entry)
+        return "Already reported as fixed."
+    if thread is not None:
+        body = format_thread_reply(outcome.head, status=d.status, text=d.reply)
+        if not await _reply_only(str(thread["id"]), body, github_user):
+            outcome.failed.append({"ref": d.ref, "action": "reply", "error": "reply failed"})
+            outcome.remaining.append({**entry, "reason": "reply failed"})
+            return "Resolved, but the reply failed."
+        replied.add(d.ref)
+        entry = {**entry, "replied": True}
+    outcome.handled.append(entry)
+    return _ACTIONS[d.status].format(short=outcome.head[:7])
+
+
 async def _record_closed(
     outcome: FinishOutcome, snapshot: ReviewSnapshot, dispositions: Iterable[Disposition], *, github_user: str | None
 ) -> tuple[list[dict], set[str]]:
@@ -1382,26 +1444,10 @@ async def _record_closed(
             continue
         thread = snapshot.threads.get(d.ref.removeprefix("thread:")) if d.ref.startswith("thread:") else None
         finding = retired.get(d.ref) or (_thread_finding(thread, snapshot.sova_login) if thread else None)
-        note = "reported in an earlier round" if d.ref in retired else "thread already resolved"
-        entry = {"ref": d.ref, "status": d.status, "evidence": d.evidence, "note": note}
-        if not d.verified:
-            action = _record_open_decision(outcome, d.ref, d, note=note)
-        elif d.ref in retired:
-            outcome.handled.append(entry)
-            action = "Already reported as fixed."
-        elif thread is not None and not _is_sova_reply(thread, snapshot.sova_login):
-            body = format_thread_reply(outcome.head, status=d.status, text=d.reply)
-            if await _reply_only(str(thread["id"]), body, github_user):
-                replied.add(d.ref)
-                outcome.handled.append({**entry, "replied": True})
-                action = _ACTIONS[d.status].format(short=outcome.head[:7])
-            else:
-                outcome.failed.append({"ref": d.ref, "action": "reply", "error": "reply failed"})
-                outcome.remaining.append({**entry, "reason": "reply failed"})
-                action = "Resolved, but the reply failed."
-        else:
-            outcome.handled.append(entry)
-            action = _ACTIONS[d.status].format(short=outcome.head[:7])
+        reply_thread = thread if thread is not None and not _is_sova_reply(thread, snapshot.sova_login) else None
+        action = await _closed_action(
+            outcome, d, earlier_round=d.ref in retired, thread=reply_thread, github_user=github_user, replied=replied
+        )
         if finding is not None:
             rows.append(_row(finding, action))
     return rows, replied
