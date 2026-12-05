@@ -1742,7 +1742,7 @@ class TestAddressPRCapturesEarly:
         text = request.getfixturevalue(fixture)
         capture = text.index("**Apply documentation updates NOW, before the squash**")
         squash = text.index("**Squash fixes into original commits**")
-        push = text.index("**Push and wait for CI**")
+        push = text.index("**Push the fixes**")
         assert capture < squash < push
 
     @pytest.mark.parametrize("fixture", ADDRESS_FIXTURES)
