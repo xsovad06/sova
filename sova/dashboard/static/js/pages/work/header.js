@@ -115,13 +115,18 @@ function _renderSpend(stats) {
   var week = Math.round(spend.week_usd || 0);
   // No prior week is no comparison, not a comparison with $0.
   var previous = spend.previous_week_usd == null ? null : Math.round(spend.previous_week_usd);
-  setText('hdr-spend', _usd(spend.today_usd, 2));
-  _setLine('hdr-spend-detail', _usd(week, 0) + ' in 7 days',
+  // "~" marks a figure with a share SOVA estimated from token counts (a metered Codex run), as the Costs page does.
+  var todayEstimated = parseFloat(spend.today_estimated_usd || 0);
+  var weekEstimated = parseFloat(spend.week_estimated_usd || 0);
+  setText('hdr-spend', (todayEstimated > 0 ? '~' : '') + _usd(spend.today_usd, 2));
+  _setLine('hdr-spend-detail', (weekEstimated > 0 ? '~' : '') + _usd(week, 0) + ' in 7 days',
     trend(week, previous, false, function(v) { return _usd(v, 0); }));
   var zone = stats.timezone || {};
   _setTip('hdr-spend-tile', [
     'Today starts at midnight, your time (' + (zone.abbreviation || 'UTC') + ')',
     'Last 30 days: ' + _usd(spend.month_usd, 0) + ', about ' + _usd(spend.month_daily_usd, 0) + ' a day',
+    todayEstimated > 0 ? 'Today includes ' + _usd(todayEstimated, 2) + ' estimated from token counts' : '',
+    weekEstimated > 0 ? 'Includes ' + _usd(weekEstimated, 2) + ' in 7 days estimated from token counts' : '',
     // Database-only, so it shows whatever state GitHub is in, and on a project with no merged tile.
     spend.unfinished_share == null ? '' : 'Spent on runs that failed, were paused or were stopped: ' + _usd(spend.unfinished_usd, 0)
       + ' (' + _pct(spend.unfinished_share) + '%)',

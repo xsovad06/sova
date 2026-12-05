@@ -8,6 +8,19 @@ function setElementError(elementId, errorText) {
   setColorClasses(el, 'text-red-400');
 }
 
+// A summary figure with an estimated share reads "~$" and says how much of it was estimated; one without reads "$".
+function setCostFigure(elementId, costUsd, estimatedUsd) {
+  var el = document.getElementById(elementId);
+  var cost = parseFloat(costUsd || 0);
+  var estimated = parseFloat(estimatedUsd || 0);
+  el.textContent = (estimated > 0 ? '~$' : '$') + cost.toFixed(2);
+  if (estimated > 0) {
+    el.setAttribute('data-tooltip', 'Includes $' + estimated.toFixed(2) + ' estimated from token counts');
+  } else {
+    el.removeAttribute('data-tooltip');
+  }
+}
+
 async function loadSummary() {
   try {
     // "Today" starts at midnight in the browser's zone; an unreadable zone falls back to the server's UTC day.
@@ -15,14 +28,17 @@ async function loadSummary() {
     try { zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (e) { /* keep UTC */ }
     var summary = await fetchAPI(apiUrl('/costs/summary?tz=' + encodeURIComponent(zone)));
     var totalEl = document.getElementById('cost-total');
-    totalEl.textContent = '$' + parseFloat(summary.total_cost_usd || 0).toFixed(2);
+    setCostFigure('cost-total', summary.total_cost_usd, summary.estimated_cost_usd);
     // A reload after a failed one: setElementError() left the value red.
     setColorClasses(totalEl, 'text-accent-green');
-    document.getElementById('cost-today').textContent = '$' + parseFloat(summary.today_cost_usd || 0).toFixed(2);
-    document.getElementById('cost-7d').textContent = '$' + parseFloat(summary.rolling_7d_usd || 0).toFixed(2);
+    setCostFigure('cost-today', summary.today_cost_usd, summary.today_estimated_cost_usd);
+    setCostFigure('cost-7d', summary.rolling_7d_usd, summary.rolling_7d_estimated_usd);
     document.getElementById('cost-invocations').textContent = summary.total_invocations;
     var tokensSaved = parseInt(summary.tokens_saved || 0, 10);
     document.getElementById('cost-tokens-saved').textContent = formatTokenCount(tokensSaved) + ' tok';
+    // Spend SOVA priced itself from token counts (a metered Codex run) rather than read from the provider.
+    var estimatedUsd = parseFloat(summary.estimated_cost_usd || 0);
+    document.getElementById('cost-total-detail').textContent = estimatedUsd > 0 ? 'incl. ~$' + estimatedUsd.toFixed(2) + ' estimated' : '';
     var savingsUsd = parseFloat(summary.compression_savings_usd || 0);
     document.getElementById('cost-savings-detail').textContent = savingsUsd > 0 ? '~$' + savingsUsd.toFixed(2) + ' saved' : '';
   } catch (err) {
@@ -66,9 +82,10 @@ async function loadDailyChart() {
       : `<div class="flex gap-1 h-32">
           ${daily.map(d => {
             const pct = (parseFloat(d.cost_usd || 0) / maxCost) * 100;
+            const approx = parseFloat(d.estimated_cost_usd || 0) > 0 ? '~' : '';
             return `<div class="flex flex-col items-center flex-1 group">
               <div class="flex-1 flex flex-col items-center justify-end w-full">
-                <span class="text-xs text-gray-500 opacity-0 group-hover:opacity-100 transition-opacity mb-1">$${parseFloat(d.cost_usd || 0).toFixed(2)}</span>
+                <span class="text-xs text-gray-500 opacity-0 group-hover:opacity-100 transition-opacity mb-1">${approx}$${parseFloat(d.cost_usd || 0).toFixed(2)}</span>
                 <div class="w-full bg-accent/70 rounded-t transition-all" style="height: ${Math.max(pct, 2)}%"></div>
               </div>
               <span class="text-xs text-gray-600 mt-1">${escapeHtml(d.date.substring(5))}</span>
@@ -108,6 +125,14 @@ async function loadCosts() {
   ]);
 }
 
+// A cost with an estimated share (priced by SOVA from token counts, not reported by the provider) reads "~$".
+function renderCost(row) {
+  var cost = '$' + parseFloat(row.cost_usd || 0).toFixed(2);
+  var estimated = parseFloat(row.estimated_cost_usd || 0);
+  if (estimated <= 0) return cost;
+  return `<span data-tooltip="Includes $${estimated.toFixed(2)} estimated from token counts">~${cost}</span>`;
+}
+
 function renderCostTable(data, keyField) {
   return `<table class="w-full text-sm">
     <thead><tr class="text-gray-500 text-xs uppercase">
@@ -116,7 +141,7 @@ function renderCostTable(data, keyField) {
     </tr></thead>
     <tbody>${data.map(row => `<tr class="border-t border-gray-700/30">
       <td class="py-1.5 text-accent">${escapeHtml(row[keyField])}</td>
-      <td class="py-1.5 text-right text-accent-green">$${parseFloat(row.cost_usd || 0).toFixed(2)}</td>
+      <td class="py-1.5 text-right text-accent-green">${renderCost(row)}</td>
       <td class="py-1.5 text-right text-gray-400">${row.count || row.invocations || 0}</td>
     </tr>`).join('')}</tbody>
   </table>`;
