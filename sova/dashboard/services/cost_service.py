@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.config.loader import load_config
 from sova.db.models import ConversationMessage, CostRecord, TaskRun
+from sova.llm.models import CostSource
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.costs")
@@ -20,6 +21,12 @@ log = get_logger(component="dashboard.costs")
 # refused before ZoneInfo sees it, because ZoneInfo reads files named by its argument.
 _TZ_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_+\-]*(/[A-Za-z0-9_+\-]+){0,2}")
 _MAX_TZ_NAME_LENGTH = 64
+
+# The share of a group's cost SOVA estimated from token counts (CostSource.ESTIMATED, a metered Codex spawn)
+# rather than took from the provider, so the page can mark that figure as an estimate. Issue #1394.
+_ESTIMATED_COST = func.sum(
+    case((CostRecord.cost_source == CostSource.ESTIMATED.value, CostRecord.cost_usd), else_=0)
+).label("estimated")
 
 
 def resolve_timezone(tz_name: str | None) -> tzinfo:
@@ -51,6 +58,17 @@ _TURN_COST = ConversationMessage.cost_usd
 _TURN_AT = ConversationMessage.created_at
 
 
+async def estimated_since(session: AsyncSession, since: datetime | None = None) -> Decimal:
+    """The estimated share of the spend of runs started since *since* (all time when None), like the TaskRun totals.
+
+    Also read by the Work header (``overview_stats_service``), so its spend tile marks the same estimates.
+    """
+    stmt = select(_ESTIMATED_COST).join(TaskRun, TaskRun.id == CostRecord.task_run_id)
+    if since is not None:
+        stmt = stmt.where(TaskRun.started_at >= since)
+    return Decimal(await session.scalar(stmt) or 0)
+
+
 async def _turn_cost(session: AsyncSession, since: datetime | None = None) -> Decimal:
     """Conversation turn cost (feed-panel tabs, issue #1544), all time or since *since*."""
     stmt = select(func.sum(_TURN_COST))
@@ -64,7 +82,9 @@ async def get_summary(session: AsyncSession, zone: tzinfo = timezone.utc) -> dic
 
     Uses TaskRun.total_cost_usd for totals (always written, even for paused runs)
     and TaskRun count for invocations.  CostRecord is used for per-model/phase breakdowns.
-    Conversation turn cost is added to every total (``conversation_cost_usd`` shows its share).
+    Conversation turn cost is added to every total (``conversation_cost_usd`` shows its share), and
+    ``estimated_cost_usd`` (``today_estimated_cost_usd``, ``rolling_7d_estimated_usd`` for the windows) is the
+    share of recorded spend SOVA estimated from token counts.
     """
     conversation_total = await _turn_cost(session)
     total = Decimal(await session.scalar(select(func.sum(TaskRun.total_cost_usd))) or 0) + conversation_total
@@ -82,13 +102,19 @@ async def get_summary(session: AsyncSession, zone: tzinfo = timezone.utc) -> dic
     ) + await _turn_cost(session, week_ago)
 
     tokens_saved = int(await session.scalar(select(func.sum(CostRecord.tokens_saved))) or 0)
+    # Every record, run-less ones too, as the breakdown tables below count them; the windows join TaskRun like the
+    # run-based totals they sit beside.
+    estimated = Decimal(await session.scalar(select(_ESTIMATED_COST)) or 0)
 
     return {
         "total_cost_usd": round(Decimal(total or 0), 4),
         "total_invocations": count,
         "today_cost_usd": round(Decimal(today_total or 0), 4),
         "rolling_7d_usd": round(Decimal(rolling_7d or 0), 4),
+        "today_estimated_cost_usd": round(await estimated_since(session, today_start), 4),
+        "rolling_7d_estimated_usd": round(await estimated_since(session, week_ago), 4),
         "conversation_cost_usd": round(conversation_total, 4),
+        "estimated_cost_usd": round(estimated, 4),
         "tokens_saved": tokens_saved,
         "compression_savings_usd": _compression_savings_usd(tokens_saved),
     }
@@ -121,6 +147,7 @@ async def get_daily(session: AsyncSession, days: int = 14) -> list[dict]:
 
     Uses TaskRun.total_cost_usd (consistent with summary) rather than
     CostRecord, which misses costs from the dashboard's sova.runs path.
+    ``estimated_cost_usd`` is the day's share SOVA estimated from token counts (its runs' CostRecords).
     """
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     day_col = func.date(TaskRun.started_at).label("day")
@@ -141,7 +168,22 @@ async def get_daily(session: AsyncSession, days: int = 14) -> list[dict]:
     )
     for row in (await session.execute(turns)).all():
         by_day[str(row.day)] = by_day.get(str(row.day), Decimal(0)) + Decimal(row.cost or 0)
-    return [{"date": day, "cost_usd": round(cost, 4)} for day, cost in sorted(by_day.items())]
+    run_day = func.date(TaskRun.started_at).label("day")
+    estimates = (
+        select(run_day, _ESTIMATED_COST)
+        .join(TaskRun, TaskRun.id == CostRecord.task_run_id)
+        .where(TaskRun.started_at >= cutoff)
+        .group_by(run_day)
+    )
+    estimated_by_day = {str(row.day): Decimal(row.estimated or 0) for row in (await session.execute(estimates)).all()}
+    return [
+        {
+            "date": day,
+            "cost_usd": round(cost, 4),
+            "estimated_cost_usd": round(estimated_by_day.get(day, Decimal(0)), 4),
+        }
+        for day, cost in sorted(by_day.items())
+    ]
 
 
 async def get_monthly_projection(session: AsyncSession, days: int = 30) -> dict:
@@ -203,6 +245,7 @@ async def get_by_issue(session: AsyncSession) -> list[dict]:
         select(
             CostRecord.issue,
             func.sum(CostRecord.cost_usd).label("cost"),
+            _ESTIMATED_COST,
             func.count(CostRecord.id).label("invocations"),
             func.sum(CostRecord.input_tokens).label("tokens_in"),
             func.sum(CostRecord.output_tokens).label("tokens_out"),
@@ -215,6 +258,7 @@ async def get_by_issue(session: AsyncSession) -> list[dict]:
         {
             "issue": row.issue or "unknown",
             "cost_usd": round(Decimal(row.cost or 0), 4),
+            "estimated_cost_usd": round(Decimal(row.estimated or 0), 4),
             "invocations": row.invocations,
             "tokens_in": row.tokens_in,
             "tokens_out": row.tokens_out,
@@ -229,6 +273,7 @@ async def get_by_phase(session: AsyncSession) -> list[dict]:
         select(
             CostRecord.phase,
             func.sum(CostRecord.cost_usd).label("cost"),
+            _ESTIMATED_COST,
             func.count(CostRecord.id).label("count"),
         )
         .group_by(CostRecord.phase)
@@ -239,6 +284,7 @@ async def get_by_phase(session: AsyncSession) -> list[dict]:
         {
             "phase": row.phase,
             "cost_usd": round(Decimal(row.cost or 0), 4),
+            "estimated_cost_usd": round(Decimal(row.estimated or 0), 4),
             "count": row.count,
         }
         for row in result.all()
@@ -251,6 +297,7 @@ async def get_by_model(session: AsyncSession) -> list[dict]:
         select(
             CostRecord.model,
             func.sum(CostRecord.cost_usd).label("cost"),
+            _ESTIMATED_COST,
             func.count(CostRecord.id).label("count"),
             func.sum(CostRecord.input_tokens).label("tokens_in"),
             func.sum(CostRecord.output_tokens).label("tokens_out"),
@@ -263,6 +310,7 @@ async def get_by_model(session: AsyncSession) -> list[dict]:
         {
             "model": row.model,
             "cost_usd": round(Decimal(row.cost or 0), 4),
+            "estimated_cost_usd": round(Decimal(row.estimated or 0), 4),
             "count": row.count,
             "tokens_in": row.tokens_in,
             "tokens_out": row.tokens_out,
@@ -282,6 +330,7 @@ async def get_by_routing(session: AsyncSession) -> list[dict]:
         select(
             reason_col,
             func.sum(CostRecord.cost_usd).label("cost"),
+            _ESTIMATED_COST,
             func.count(CostRecord.id).label("count"),
             func.sum(CostRecord.input_tokens).label("tokens_in"),
             func.sum(CostRecord.output_tokens).label("tokens_out"),
@@ -294,6 +343,7 @@ async def get_by_routing(session: AsyncSession) -> list[dict]:
         {
             "reason": row.reason,
             "cost_usd": round(Decimal(row.cost or 0), 4),
+            "estimated_cost_usd": round(Decimal(row.estimated or 0), 4),
             "count": row.count,
             "tokens_in": row.tokens_in,
             "tokens_out": row.tokens_out,

@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.config.loader import load_config
 from sova.core.state import TASK_RUN_TERMINAL, RunOutcome, classify_run_outcome
-from sova.dashboard.services.cost_service import local_midnight, timezone_name
+from sova.dashboard.services.cost_service import estimated_since, local_midnight, timezone_name
 from sova.dashboard.services.reliability_service import MIN_RUNS_FOR_RATE
 from sova.db.models import FailureRecord, TaskRun
 from sova.git.pr import list_merged_prs_since
@@ -120,6 +120,10 @@ class RunStats:
     developer_week: OutcomeWindow
     developer_previous_week: OutcomeWindow
     paused_reasons: Counter[str]
+    # The share of today's and the 7-day spend SOVA estimated from token counts (a metered Codex run), so the
+    # header can mark those figures as estimates (issue #1394).
+    today_estimated: Decimal = Decimal("0")
+    week_estimated: Decimal = Decimal("0")
     # Filled by ``with_sova_links()`` once the merged PRs are known; empty until then.
     sova_pr_numbers: frozenset[int] = frozenset()
 
@@ -217,6 +221,8 @@ async def get_run_stats(session: AsyncSession, *, zone: tzinfo = timezone.utc, n
         developer_week=builder.developer_week,
         developer_previous_week=builder.developer_previous_week,
         paused_reasons=builder.paused_reasons,
+        today_estimated=await estimated_since(session, builder.midnight),
+        week_estimated=await estimated_since(session, builder.week_start),
     )
 
 
@@ -378,7 +384,9 @@ def build_header_stats(stats: RunStats, merged: MergedPRs, zone: tzinfo) -> dict
         "timezone": {"name": timezone_name(zone), "abbreviation": stats.now.astimezone(zone).tzname()},
         "spend": {
             "today_usd": _money(stats.today_spend),
+            "today_estimated_usd": _money(stats.today_estimated),
             "week_usd": _money(week.total_spend),
+            "week_estimated_usd": _money(stats.week_estimated),
             "previous_week_usd": _money(stats.previous_week.total_spend),
             "month_usd": _money(stats.month.total_spend),
             "month_daily_usd": _money(stats.month.total_spend / MONTH_DAYS),

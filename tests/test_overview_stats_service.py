@@ -14,7 +14,7 @@ from httpx import AsyncClient
 from sova.core.state import TASK_RUN_TERMINAL, RunOutcome, classify_run_outcome
 from sova.dashboard.services import cost_service, overview_stats_service, reliability_service
 from sova.dashboard.services.overview_stats_service import MergedPR, MergedPRs
-from sova.db.models import FailureRecord, TaskRun
+from sova.db.models import CostRecord, FailureRecord, TaskRun
 from sova.db.session import get_session
 from sova.git.pr import PRLookupError
 
@@ -146,6 +146,42 @@ class TestGetRunStats:
         assert stats.month.rated == 11
         payload = overview_stats_service.build_header_stats(stats, MergedPRs("unsupported"), PRAGUE)
         assert payload["spend"]["month_usd"] == Decimal("41")
+
+    async def test_estimated_share_of_today_and_the_week(self) -> None:
+        """A metered Codex run's estimated CostRecords mark the spend tile's figures as estimates (issue #1394)."""
+        today, earlier, old = await _seed(
+            _run("done", days_ago=0.1, cost="1"), _run("done", days_ago=3, cost="2"), _run("done", days_ago=10)
+        )
+        async with await get_session() as session:
+            session.add_all(
+                [
+                    CostRecord(
+                        task_run_id=today, phase="develop", model="m", cost_usd=Decimal("0.4"), cost_source="estimated"
+                    ),
+                    CostRecord(
+                        task_run_id=today, phase="review", model="m", cost_usd=Decimal("0.6"), cost_source="priced"
+                    ),
+                    CostRecord(
+                        task_run_id=earlier, phase="develop", model="m", cost_usd=Decimal("2"), cost_source="estimated"
+                    ),
+                    CostRecord(
+                        task_run_id=old, phase="develop", model="m", cost_usd=Decimal("1"), cost_source="estimated"
+                    ),
+                ]
+            )
+            await session.commit()
+
+        stats = await _stats()
+        spend = overview_stats_service.build_header_stats(stats, MergedPRs("unsupported"), PRAGUE)["spend"]
+
+        assert (spend["today_estimated_usd"], spend["week_estimated_usd"]) == (Decimal("0.4"), Decimal("2.4"))
+
+    async def test_no_estimated_spend_reports_zero(self) -> None:
+        await _seed(_run("done", days_ago=0.1, cost="1"))
+
+        spend = overview_stats_service.build_header_stats(await _stats(), MergedPRs("unsupported"), PRAGUE)["spend"]
+
+        assert (spend["today_estimated_usd"], spend["week_estimated_usd"]) == (Decimal("0"), Decimal("0"))
 
     async def test_today_starts_at_local_midnight(self) -> None:
         # NOW (12:00 UTC) is 13:00 in Prague, so local midnight is 23:00 UTC the day before. 23:30 UTC is inside
