@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -20,6 +20,7 @@ from sova.ipc import codex_recovery
 from sova.ipc.codex import CodexStreamParser
 from sova.ipc.codex_recovery import (
     RECOVERED_REASON,
+    Reconciled,
     mark_recorded,
     reconcile_codex_spawns,
     reconcile_codex_spawns_safely,
@@ -261,8 +262,8 @@ async def _seed_step(entries: list[dict] | None, *, step_name: str = "develop") 
         return run.id, step.id
 
 
-def _entry(session_id: str, *, recorded: bool = False) -> dict:
-    return {"session_id": session_id, "recorded": recorded, "model": "", "cost_source": "subscription"}
+def _entry(session_id: str, *, recorded: bool = False, cost_source: str = "subscription") -> dict:
+    return {"session_id": session_id, "recorded": recorded, "model": "", "cost_source": cost_source}
 
 
 async def _records() -> list[CostRecord]:
@@ -280,7 +281,7 @@ class TestReconcileCodexSpawns:
         _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
         run_id, step_id = await _seed_step([_entry(SID)])
 
-        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == 1
+        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == Reconciled(records=1)
 
         [record] = await _records()
         assert (record.task_run_id, record.phase, record.issue, record.model) == (
@@ -297,6 +298,44 @@ class TestReconcileCodexSpawns:
         assert SID in record.model_selection_reason
         assert (await _entries(step_id))[0]["recorded"] is True
 
+    @pytest.mark.parametrize(
+        ("model_cost", "expected"),
+        [
+            # 160 uncached input, 90 cached input and 30 output tokens at the pilot rates.
+            (
+                {
+                    "gpt-5-codex": {
+                        "input_cost_per_token": 2e-06,
+                        "cache_read_input_token_cost": 1e-07,
+                        "output_cost_per_token": 1e-05,
+                    }
+                },
+                (Decimal("0.000629"), "estimated"),
+            ),
+            ({}, (Decimal("0"), "unknown")),
+        ],
+    )
+    async def test_a_metered_spawn_is_priced_like_its_stream(
+        self, tmp_path: Path, model_cost: dict, expected: tuple[Decimal, str]
+    ) -> None:
+        """Issue #1394: a recovered metered spawn carries the same estimate its turn.completed would have."""
+        import sys
+        import types
+
+        litellm = types.ModuleType("litellm")
+        litellm.model_cost = model_cost  # type: ignore[attr-defined]
+        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+        run_id, _step_id = await _seed_step([_entry(SID, cost_source="estimated")])
+
+        with patch.dict(sys.modules, {"litellm": litellm}):
+            reconciled = await reconcile_codex_spawns(None, run_id, home=tmp_path)
+        expected_cost, expected_source = expected
+        assert reconciled == Reconciled(records=1, cost_usd=expected_cost)
+
+        [record] = await _records()
+        assert record.cost_usd == expected_cost
+        assert record.cost_source == expected_source
+
     async def test_a_long_model_id_is_kept_whole_up_to_the_column_width(self, tmp_path: Path) -> None:
         """Recovered and live records of one session must share a model name (issue #1426), so no 50-char cut."""
         long_id = "ollama_chat/" + "q" * 53
@@ -307,7 +346,7 @@ class TestReconcileCodexSpawns:
         _write_rollout(tmp_path, SID, rollout)
         run_id, _ = await _seed_step([_entry(SID)])
 
-        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == 1
+        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == Reconciled(records=1)
 
         [record] = await _records()
         assert record.model == long_id
@@ -316,7 +355,7 @@ class TestReconcileCodexSpawns:
         run_id, step_id = await _seed_step([_entry(SID)])
 
         with capture_logs() as logs:
-            assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == 0
+            assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == Reconciled()
 
         assert _warnings(logs, "codex_rollout.missing") == [SID]
 
@@ -327,8 +366,8 @@ class TestReconcileCodexSpawns:
         _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
         run_id, _step_id = await _seed_step([_entry(SID)])
 
-        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == 1
-        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == 0
+        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == Reconciled(records=1)
+        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == Reconciled()
 
         assert len(await _records()) == 1
 
@@ -376,7 +415,7 @@ class TestReconcileCodexSpawns:
                     timeout=5,
                 )
 
-            assert sorted(written) == [0, 1]
+            assert sorted(reconciled.records for reconciled in written) == [0, 1]
             async with await get_session(project_dir=project) as session:
                 assert len((await session.scalars(select(CostRecord))).all()) == 1
                 [step] = (await session.scalars(select(StepExecution))).all()
@@ -393,7 +432,7 @@ class TestReconcileCodexSpawns:
         _write_rollout(tmp_path, third, [_token_count(30, 3)])
         run_id, step_id = await _seed_step([_entry(SID), _entry(SID_2), _entry(third, recorded=True)])
 
-        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == 2
+        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == Reconciled(records=2)
 
         assert sorted(r.input_tokens for r in await _records()) == [10, 20]
         assert [e["recorded"] for e in await _entries(step_id)] == [True, True, True]
@@ -405,7 +444,7 @@ class TestReconcileCodexSpawnsSafely:
         _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
         run_id, _step_id = await _seed_step([_entry(SID)])
 
-        assert await reconcile_codex_spawns_safely(None, run_id) == 1
+        assert await reconcile_codex_spawns_safely(None, run_id) == Reconciled(records=1)
 
         assert len(await _records()) == 1
 
@@ -415,9 +454,9 @@ class TestReconcileCodexSpawnsSafely:
             assert await reconcile_codex_spawns_safely(None, 7) is None
 
     async def test_a_reconcile_over_the_time_bound_returns_none(self) -> None:
-        async def _slow(_project_dir: Path | None, _task_run_id: int) -> int:
+        async def _slow(_project_dir: Path | None, _task_run_id: int, **_kwargs: object) -> Reconciled:
             await asyncio.sleep(10)
-            return 1
+            return Reconciled(records=1)
 
         with (
             patch("sova.ipc.codex_recovery.RECONCILE_TIMEOUT_SECONDS", 0.01),
@@ -428,10 +467,10 @@ class TestReconcileCodexSpawnsSafely:
     async def test_an_outer_cancel_is_reraised(self) -> None:
         started = asyncio.Event()
 
-        async def _blocking(_project_dir: Path | None, _task_run_id: int) -> int:
+        async def _blocking(_project_dir: Path | None, _task_run_id: int, **_kwargs: object) -> Reconciled:
             started.set()
             await asyncio.sleep(10)
-            return 1
+            return Reconciled(records=1)
 
         with patch("sova.ipc.codex_recovery.reconcile_codex_spawns", _blocking):
             task = asyncio.create_task(reconcile_codex_spawns_safely(None, 7))
@@ -547,7 +586,7 @@ async def test_a_session_write_landing_after_the_step_flagged_its_spawns_adds_no
     assert await _entries(step_id) == [
         {"session_id": SID, "recorded": True, "model": "", "cost_source": CostSource.UNKNOWN.value}
     ]
-    assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == 0
+    assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == Reconciled()
 
 
 class _Proc:
@@ -1028,7 +1067,7 @@ class TestEngineSettlesSessionWrites:
         assert step.codex_sessions == [
             {"session_id": SID, "recorded": True, "model": "", "cost_source": CostSource.UNKNOWN.value}
         ]
-        assert await reconcile_codex_spawns(None, step.task_run_id, home=tmp_path) == 0
+        assert await reconcile_codex_spawns(None, step.task_run_id, home=tmp_path) == Reconciled()
         assert [(r.input_tokens, r.output_tokens) for r in await _records()] == [(3, 1)]
 
     async def test_a_failed_turn_is_persisted_by_the_failing_step_and_never_recovered(
@@ -1196,7 +1235,7 @@ async def test_recovering_a_dead_run_records_its_interrupted_spawn(tmp_path: Pat
         await recover_stale_runs()
 
     # The second sweep no longer sees the run; a resume of it reconciles again and must find nothing to write.
-    assert await reconcile_codex_spawns_safely(None, run_id) == 0
+    assert await reconcile_codex_spawns_safely(None, run_id) == Reconciled()
     assert [r["run_id"] for r in interrupted] == [run_id]
     [record] = await _records()
     assert (record.task_run_id, record.input_tokens, record.model) == (run_id, 250, "gpt-5-codex")
@@ -1236,3 +1275,576 @@ async def test_the_stale_run_sweep_retries_a_finished_run_whose_recovery_failed(
 
     [record] = await _records()
     assert (record.task_run_id, record.input_tokens) == (run_id, 250)
+
+
+# The pilot rates for the rollout's model: _FULL_ROLLOUT's 160 uncached, 90 cached and 30 output tokens cost $0.000629.
+_RECOVERED_COST = Decimal("0.000629")
+
+
+@pytest.fixture
+def priced_codex_model() -> Iterator[None]:
+    import sys
+    import types
+
+    litellm = types.ModuleType("litellm")
+    litellm.model_cost = {  # type: ignore[attr-defined]
+        "gpt-5-codex": {
+            "input_cost_per_token": 2e-06,
+            "cache_read_input_token_cost": 1e-07,
+            "output_cost_per_token": 1e-05,
+        }
+    }
+    with patch.dict(sys.modules, {"litellm": litellm}):
+        yield
+
+
+@pytest.mark.usefixtures("priced_codex_model")
+class TestRecoveredCostReachesTheBudgetTotals:
+    """Recovered dollars join the run and lifecycle totals once, in the commit that flags the spawn recorded."""
+
+    async def _seed_linked_run(self, entries: list[dict]) -> tuple[int, int]:
+        from sova.db.models import IssueLifecycle
+
+        async with await get_session() as session, session.begin():
+            lifecycle = IssueLifecycle(issue_number="1395", total_cost_usd=Decimal("2"))
+            session.add(lifecycle)
+            await session.flush()
+            run = TaskRun(
+                issue_number="1395",
+                role="developer",
+                status="running",
+                total_cost_usd=Decimal("1"),
+                lifecycle_id=lifecycle.id,
+            )
+            session.add(run)
+            await session.flush()
+            session.add(
+                StepExecution(task_run_id=run.id, step_name="develop", status="running", codex_sessions=entries)
+            )
+            return run.id, lifecycle.id
+
+    async def _totals(self, run_id: int, lifecycle_id: int) -> tuple[Decimal, Decimal]:
+        from sova.db.models import IssueLifecycle
+
+        async with await get_session() as session:
+            run = await session.get(TaskRun, run_id)
+            lifecycle = await session.get(IssueLifecycle, lifecycle_id)
+            return Decimal(run.total_cost_usd), Decimal(lifecycle.total_cost_usd)
+
+    async def test_recovered_dollars_are_added_to_both_totals_once(self, tmp_path: Path) -> None:
+        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+        run_id, lifecycle_id = await self._seed_linked_run([_entry(SID, cost_source="estimated")])
+
+        first = await reconcile_codex_spawns(None, run_id, home=tmp_path)
+        second = await reconcile_codex_spawns(None, run_id, home=tmp_path)
+
+        assert first == Reconciled(records=1, cost_usd=_RECOVERED_COST)
+        assert second == Reconciled()
+        run_total, lifecycle_total = await self._totals(run_id, lifecycle_id)
+        assert run_total == Decimal("1") + _RECOVERED_COST
+        assert lifecycle_total == Decimal("2") + _RECOVERED_COST
+
+    async def test_a_counted_session_gets_its_record_but_not_its_dollars(self, tmp_path: Path) -> None:
+        """A session the caller's context already billed (its step transaction rolled back) is not counted twice."""
+        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+        _write_rollout(tmp_path, SID_2, _FULL_ROLLOUT)
+        run_id, lifecycle_id = await self._seed_linked_run(
+            [_entry(SID, cost_source="estimated"), _entry(SID_2, cost_source="estimated")]
+        )
+
+        reconciled = await reconcile_codex_spawns(None, run_id, home=tmp_path, counted=frozenset({SID}))
+
+        assert reconciled == Reconciled(records=2, cost_usd=_RECOVERED_COST)
+        assert [record.cost_usd for record in await _records()] == [_RECOVERED_COST, _RECOVERED_COST]
+        # SID reaches the run row only (its stream dollars are in the context), SID_2 both totals.
+        assert await self._totals(run_id, lifecycle_id) == (
+            Decimal("1") + 2 * _RECOVERED_COST,
+            Decimal("2") + _RECOVERED_COST,
+        )
+
+    async def test_a_session_counted_only_in_context_reaches_the_run_row_but_not_the_lifecycle(
+        self, tmp_path: Path
+    ) -> None:
+        """Its dollars are in the caller's context, not yet in the run row: a crash before the next write loses them.
+
+        The step transaction rolled back, so the durable ``counted`` flag was never written. The reconcile adds the
+        recovered figure to the run row alone (the lifecycle gets stream spend from the dashboard's finalize), and
+        gives the context nothing to add again.
+        """
+        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+        run_id, lifecycle_id = await self._seed_linked_run([_entry(SID, cost_source="estimated")])
+        recovered: list[Decimal] = []
+
+        reconciled = await reconcile_codex_spawns(
+            None, run_id, home=tmp_path, counted=frozenset({SID}), on_recovered=recovered.append
+        )
+
+        assert reconciled == Reconciled(records=1)
+        assert recovered == []
+        assert await self._totals(run_id, lifecycle_id) == (Decimal("1") + _RECOVERED_COST, Decimal("2"))
+        assert await reconcile_codex_spawns(None, run_id, home=tmp_path, counted=frozenset({SID})) == Reconciled()
+
+    async def test_a_free_recovery_leaves_the_totals_alone(self, tmp_path: Path) -> None:
+        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+        run_id, lifecycle_id = await self._seed_linked_run([_entry(SID, cost_source="subscription")])
+
+        assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == Reconciled(records=1)
+
+        assert await self._totals(run_id, lifecycle_id) == (Decimal("1"), Decimal("2"))
+
+    async def test_a_run_without_a_lifecycle_still_gets_the_recovered_dollars(self, tmp_path: Path) -> None:
+        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+        run_id, _step_id = await _seed_step([_entry(SID, cost_source="estimated")])
+
+        await reconcile_codex_spawns(None, run_id, home=tmp_path)
+
+        async with await get_session() as session:
+            assert Decimal((await session.get(TaskRun, run_id)).total_cost_usd) == _RECOVERED_COST
+
+    async def test_a_failed_commit_adds_neither_records_nor_dollars(self, tmp_path: Path) -> None:
+        from sqlalchemy.exc import OperationalError
+
+        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+        run_id, lifecycle_id = await self._seed_linked_run([_entry(SID, cost_source="estimated")])
+
+        async def _fail_after_totals(*args: object, **kwargs: object) -> None:
+            await real_add(*args, **kwargs)
+            raise OperationalError("UPDATE", {}, Exception("disk I/O error"))
+
+        real_add = codex_recovery._add_to_run_totals
+        with (
+            patch.object(codex_recovery, "_add_to_run_totals", _fail_after_totals),
+            pytest.raises(OperationalError),
+        ):
+            await reconcile_codex_spawns(None, run_id, home=tmp_path)
+
+        assert await self._totals(run_id, lifecycle_id) == (Decimal("1"), Decimal("2"))
+        assert await _records() == []
+
+
+class _MeteredSpawningStep(DummyStep):
+    """Starts one metered Codex spawn that never reaches a terminal result."""
+
+    async def execute(self, ctx):  # noqa: ANN001, ANN201 (test double)
+        await record_codex_session(ctx.project_dir, ctx.step_exec_id, SID, cost_source=CostSource.ESTIMATED)
+        ctx.codex_sessions_started.add(SID)
+        return StepResult(success=True, summary="ok")
+
+
+@pytest.mark.usefixtures("priced_codex_model")
+async def test_a_finished_step_counts_the_recovered_cost_in_the_context_and_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sova.core.workflow import WorkflowEngine
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+    ctx = _make_ctx(tmp_path)
+    engine = WorkflowEngine(steps=[_MeteredSpawningStep(name="develop")], ctx=ctx)
+    await engine.run()
+
+    assert ctx.cost_usd == _RECOVERED_COST
+    async with await get_session() as session:
+        [run] = (await session.scalars(select(TaskRun))).all()
+    # The engine's later writes of the run total come from ctx, so they keep the recovered dollars.
+    assert Decimal(run.total_cost_usd) == _RECOVERED_COST
+
+
+class TestLateReconcileCost:
+    """A reconcile that lands after the step adds its recovered dollars to the run's context, and nothing else does."""
+
+    def _engine(self, tmp_path: Path):  # noqa: ANN202 (test helper)
+        from sova.core.workflow import WorkflowEngine
+
+        return WorkflowEngine(steps=[], ctx=_make_ctx(tmp_path))
+
+    async def test_a_reconcile_hands_its_dollars_to_the_context_and_skips_what_the_run_billed(
+        self, tmp_path: Path
+    ) -> None:
+        engine = self._engine(tmp_path)
+        engine._ctx.codex_sessions_counted.add(SID)
+        reconcile = AsyncMock(return_value=Reconciled(records=1, cost_usd=Decimal("0.5")))
+
+        with patch("sova.core.workflow.reconcile_codex_spawns_safely", reconcile):
+            await engine._reconcile(None, 7)
+
+        assert reconcile.call_args.kwargs["counted"] == frozenset({SID})
+        assert reconcile.call_args.kwargs["on_recovered"] == engine._ctx.add_recovered_cost
+
+    @pytest.mark.usefixtures("priced_codex_model")
+    @pytest.mark.parametrize("reconcile_first", [True, False], ids=["reconcile-then-write", "write-then-reconcile"])
+    async def test_a_run_total_write_and_a_reconcile_keep_each_others_dollars(
+        self, tmp_path: Path, reconcile_first: bool
+    ) -> None:
+        """The engine assigns the total from ctx and a reconcile increments it: neither order drops or doubles."""
+        from sova.core.state import TaskStatus
+
+        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+        run_id, _step_id = await _seed_step([_entry(SID, cost_source="estimated")])
+        engine = self._engine(tmp_path)
+        engine._task_run_id = run_id
+        engine._ctx.add_cost(Decimal("0.1"))
+
+        async def _reconcile() -> None:
+            await reconcile_codex_spawns(None, run_id, home=tmp_path, on_recovered=engine._ctx.add_recovered_cost)
+
+        if reconcile_first:
+            await _reconcile()
+            await engine._update_task_run_status(TaskStatus.DONE)
+        else:
+            await engine._update_task_run_status(TaskStatus.RUNNING)
+            await _reconcile()
+        await engine._finalize_task_run()
+
+        assert engine._ctx.cost_usd == Decimal("0.1") + _RECOVERED_COST
+        async with await get_session() as session:
+            assert Decimal((await session.get(TaskRun, run_id)).total_cost_usd) == Decimal("0.1") + _RECOVERED_COST
+
+    async def test_a_run_total_write_reads_the_context_only_under_the_lock(self, tmp_path: Path) -> None:
+        """A reconcile adds to ctx before it commits, so a value read before the lock could miss committed dollars."""
+        run_id, _step_id = await _seed_step(None)
+        order: list[str] = []
+        real_lock = codex_recovery.lock_run_cost
+
+        async def _lock(*args: object) -> None:
+            await real_lock(*args)
+            order.append("lock")
+
+        def _own_cost() -> Decimal:
+            order.append("read")
+            return Decimal("0.3")
+
+        with patch.object(codex_recovery, "lock_run_cost", _lock):
+            async with await get_session() as session, session.begin():
+                await codex_recovery.write_run_cost(session, run_id, _own_cost)
+
+        assert order == ["lock", "read"]
+
+    @pytest.mark.usefixtures("priced_codex_model")
+    async def test_a_failed_commit_takes_the_dollars_back_out_of_the_context(self, tmp_path: Path) -> None:
+        from sqlalchemy.exc import OperationalError
+        from sqlalchemy.orm import SessionTransaction
+
+        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+        run_id, _step_id = await _seed_step([_entry(SID, cost_source="estimated")])
+        engine = self._engine(tmp_path)
+        seen: list[Decimal] = []
+        # Installed by the callback, so only the reconcile's own commit (the next one) fails.
+        failing_commit = patch.object(
+            SessionTransaction, "commit", side_effect=OperationalError("COMMIT", {}, Exception("disk full"))
+        )
+
+        def _on_recovered(amount: Decimal) -> None:
+            engine._ctx.add_recovered_cost(amount)
+            seen.append(engine._ctx.cost_usd)
+            if amount > 0:
+                failing_commit.start()
+
+        try:
+            with pytest.raises(OperationalError):
+                await reconcile_codex_spawns(None, run_id, home=tmp_path, on_recovered=_on_recovered)
+        finally:
+            failing_commit.stop()
+
+        assert seen == [_RECOVERED_COST, Decimal("0")]
+        assert (engine._ctx.cost_usd, engine._ctx.recovered_cost_usd) == (Decimal("0"), Decimal("0"))
+
+    @pytest.mark.usefixtures("priced_codex_model")
+    async def test_a_cancelled_reconcile_takes_the_dollars_back_out_of_the_context(self, tmp_path: Path) -> None:
+        """A timeout cancels the reconcile between its ctx add and its commit: the compensation still runs."""
+        _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+        run_id, _step_id = await _seed_step([_entry(SID, cost_source="estimated")])
+        engine = self._engine(tmp_path)
+
+        from sqlalchemy.orm import SessionTransaction
+
+        # Installed by the callback, so only the reconcile's own commit (the next one) is cancelled.
+        cancelled_commit = patch.object(SessionTransaction, "commit", side_effect=asyncio.CancelledError)
+
+        def _on_recovered(amount: Decimal) -> None:
+            engine._ctx.add_recovered_cost(amount)
+            if amount > 0:
+                cancelled_commit.start()
+
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await reconcile_codex_spawns(None, run_id, home=tmp_path, on_recovered=_on_recovered)
+        finally:
+            cancelled_commit.stop()
+
+        assert (engine._ctx.cost_usd, engine._ctx.recovered_cost_usd) == (Decimal("0"), Decimal("0"))
+
+    async def test_a_recovery_during_a_step_attempt_is_not_that_steps_spend(self, tmp_path: Path) -> None:
+        """A late reconcile landing mid-attempt already wrote its own record; the step's delta leaves it out."""
+
+        class _Step(DummyStep):
+            async def execute(self, ctx):  # noqa: ANN001, ANN201 (test double)
+                ctx.add_cost(Decimal("0.1"))
+                ctx.add_recovered_cost(Decimal("0.5"))
+                return StepResult(success=True, summary="ok")
+
+        engine = self._engine(tmp_path)
+
+        result = await engine._run_step_with_timeout(_Step(name="develop"))
+
+        assert result.cost_usd == Decimal("0.1")
+        assert engine._ctx.cost_usd == Decimal("0.6")
+
+
+class _BilledMeteredStep(DummyStep):
+    """A metered Codex spawn whose stream reached its terminal result, billed into ctx like a real dispatch."""
+
+    async def execute(self, ctx):  # noqa: ANN001, ANN201 (test double)
+        await record_codex_session(ctx.project_dir, ctx.step_exec_id, SID, cost_source=CostSource.ESTIMATED)
+        ctx.codex_sessions_started.add(SID)
+        ctx.codex_sessions_billed.add(SID)
+        ctx.codex_sessions_counted.add(SID)
+        ctx.add_cost(_RECOVERED_COST)
+        return StepResult(success=True, summary="ok")
+
+
+async def _seed_linked_engine_run() -> tuple[int, int]:
+    """A TaskRun linked to an IssueLifecycle already holding $2, for an engine run to write into."""
+    from sova.db.models import IssueLifecycle
+
+    async with await get_session() as session, session.begin():
+        lifecycle = IssueLifecycle(issue_number="42", total_cost_usd=Decimal("2"))
+        session.add(lifecycle)
+        await session.flush()
+        run = TaskRun(issue_number="42", role="developer", status="running", lifecycle_id=lifecycle.id)
+        session.add(run)
+        await session.flush()
+        return run.id, lifecycle.id
+
+
+async def _lifecycle_total(lifecycle_id: int) -> Decimal:
+    from sova.db.models import IssueLifecycle
+
+    async with await get_session() as session:
+        return Decimal((await session.get(IssueLifecycle, lifecycle_id)).total_cost_usd)
+
+
+@pytest.mark.usefixtures("priced_codex_model")
+async def test_a_billed_spawn_is_counted_once_when_the_step_transaction_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rollback takes the step's record and flag, so the spawn is recovered, but its dollars stay counted once.
+
+    The lifecycle is left as a committed step would leave it: the engine never writes the lifecycle (its stream
+    spend reaches it only through the dashboard's finalize, outside any step transaction), so a rollback takes
+    nothing from it, and the counted session's dollars must not be added there either.
+    """
+    from sqlalchemy.exc import OperationalError
+
+    from sova.core.workflow import WorkflowEngine
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+    run_id, lifecycle_id = await _seed_linked_engine_run()
+    ctx = _make_ctx(tmp_path, task_run_id=run_id)
+    engine = WorkflowEngine(steps=[_BilledMeteredStep(name="develop")], ctx=ctx)
+    failing = AsyncMock(side_effect=OperationalError("UPDATE", {}, Exception("disk I/O error")))
+    with patch.object(engine, "_update_step_execution", failing):
+        await engine.run()
+
+    assert ctx.cost_usd == _RECOVERED_COST
+    [record] = await _records()
+    assert record.cost_usd == _RECOVERED_COST
+    async with await get_session() as session:
+        assert Decimal((await session.get(TaskRun, run_id)).total_cost_usd) == _RECOVERED_COST
+    assert await _lifecycle_total(lifecycle_id) == Decimal("2")
+
+
+@pytest.mark.usefixtures("priced_codex_model")
+async def test_a_billed_spawn_whose_reconcile_failed_is_not_counted_again_by_the_next_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The step transaction rolled back and its reconcile failed: a later attempt's reconcile skips the dollars."""
+    from sqlalchemy.exc import OperationalError
+
+    from sova.core.workflow import WorkflowEngine
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+    ctx = _make_ctx(tmp_path)
+    engine = WorkflowEngine(steps=[_BilledMeteredStep(name="develop")], ctx=ctx)
+    failing = AsyncMock(side_effect=OperationalError("UPDATE", {}, Exception("disk I/O error")))
+    with (
+        patch.object(engine, "_update_step_execution", failing),
+        patch("sova.core.workflow.reconcile_codex_spawns_safely", AsyncMock(return_value=None)),
+    ):
+        await engine.run()
+    # The next attempt resets the per-attempt billed set; the run-cumulative one keeps the session.
+    ctx.codex_sessions_billed = set()
+
+    await engine._reconcile(ctx.project_dir, engine._task_run_id)
+
+    assert ctx.cost_usd == _RECOVERED_COST
+    [record] = await _records()
+    assert record.cost_usd == _RECOVERED_COST
+    async with await get_session() as session:
+        assert Decimal((await session.get(TaskRun, engine._task_run_id)).total_cost_usd) == _RECOVERED_COST
+
+
+@pytest.mark.usefixtures("priced_codex_model")
+async def test_the_cli_run_total_write_flags_the_counted_sessions_it_holds(tmp_path: Path) -> None:
+    """``_persist_run_cost()`` writes the total itself, so it must flag the sessions it counted, like write_run_cost."""
+    from sova.cli.commands.run import _persist_run_cost
+
+    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+    run_id, step_id = await _seed_step([_entry(SID, cost_source="estimated")])
+    ctx = _make_ctx(tmp_path, task_run_id=run_id)
+    ctx.add_cost(_RECOVERED_COST)
+    ctx.codex_sessions_counted.add(SID)
+
+    await _persist_run_cost(ctx, run_id)
+
+    [entry] = await _entries(step_id)
+    assert entry["counted"] is True
+    assert await reconcile_codex_spawns(None, run_id, home=tmp_path) == Reconciled(records=1)
+    async with await get_session() as session:
+        assert Decimal((await session.get(TaskRun, run_id)).total_cost_usd) == _RECOVERED_COST
+
+
+@pytest.mark.usefixtures("priced_codex_model")
+async def test_a_run_total_holding_a_billed_spawn_flags_it_for_any_later_reconcile(tmp_path: Path) -> None:
+    """``--resume`` or a dead-run sweep has no context: the durable ``counted`` flag keeps the dollars out."""
+    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+    run_id, step_id = await _seed_step([_entry(SID, cost_source="estimated")])
+
+    async with await get_session() as session, session.begin():
+        await codex_recovery.write_run_cost(session, run_id, lambda: _RECOVERED_COST, {SID, "unknown-session"})
+    [entry] = await _entries(step_id)
+    assert entry["counted"] is True
+
+    reconciled = await reconcile_codex_spawns(None, run_id, home=tmp_path)
+
+    assert reconciled == Reconciled(records=1)
+    assert [record.cost_usd for record in await _records()] == [_RECOVERED_COST]
+    async with await get_session() as session:
+        assert Decimal((await session.get(TaskRun, run_id)).total_cost_usd) == _RECOVERED_COST
+
+
+@pytest.mark.usefixtures("priced_codex_model")
+async def test_recovered_and_finalized_stream_spend_both_reach_the_lifecycle_once(tmp_path: Path) -> None:
+    """The lifecycle takes the reconcile's increment and, at finalize, only the stream's own cost: X + Y."""
+    from sova.runs.issue_lifecycle import finalize_phase_from_run, link_task_run_to_lifecycle
+
+    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+    async with await get_session() as session, session.begin():
+        run = TaskRun(issue_number="42", role="developer", status="running")
+        session.add(run)
+        await session.flush()
+        lifecycle_id = await link_task_run_to_lifecycle(session, run)
+        session.add(
+            StepExecution(
+                task_run_id=run.id,
+                step_name="develop",
+                status="running",
+                codex_sessions=[_entry(SID, cost_source="estimated")],
+            )
+        )
+        run_id = run.id
+    assert lifecycle_id is not None
+
+    await reconcile_codex_spawns(None, run_id, home=tmp_path)
+    async with await get_session() as session, session.begin():
+        await finalize_phase_from_run(session, run_id, 0, 0.25)
+
+    assert await _lifecycle_total(lifecycle_id) == _RECOVERED_COST + Decimal("0.25")
+
+
+async def test_the_total_increments_survive_a_null_total() -> None:
+    """A database migrated from before NOT NULL (006 left the lifecycle total nullable) may hold a NULL total:
+    NULL + cost stays NULL, so both increments wrap the column in COALESCE."""
+    session = AsyncMock()
+    task_run = TaskRun(id=1, lifecycle_id=2)
+
+    await codex_recovery._add_to_run_totals(session, task_run, Decimal("0.5"))
+
+    statements = [str(call.args[0]).lower() for call in session.execute.call_args_list]
+    assert len(statements) == 2
+    assert all("coalesce(" in statement for statement in statements)
+
+
+@pytest.mark.usefixtures("priced_codex_model")
+async def test_a_finished_step_adds_the_recovered_cost_to_the_lifecycle_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine writes the run total from ctx and never touches the lifecycle, so the reconcile's increment is
+    the only one the recovered dollars get there."""
+    from sova.core.workflow import WorkflowEngine
+    from sova.db.models import IssueLifecycle
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+    async with await get_session() as session, session.begin():
+        lifecycle = IssueLifecycle(issue_number="42", total_cost_usd=Decimal("2"))
+        session.add(lifecycle)
+        await session.flush()
+        run = TaskRun(issue_number="42", role="developer", status="running", lifecycle_id=lifecycle.id)
+        session.add(run)
+        await session.flush()
+        run_id, lifecycle_id = run.id, lifecycle.id
+    ctx = _make_ctx(tmp_path, task_run_id=run_id)
+    await WorkflowEngine(steps=[_MeteredSpawningStep(name="develop")], ctx=ctx).run()
+
+    async with await get_session() as session:
+        assert Decimal((await session.get(TaskRun, run_id)).total_cost_usd) == _RECOVERED_COST
+        assert (
+            Decimal((await session.get(IssueLifecycle, lifecycle_id)).total_cost_usd) == Decimal("2") + _RECOVERED_COST
+        )
+
+
+@pytest.mark.usefixtures("priced_codex_model")
+async def test_a_sigterm_shutdown_keeps_the_recovered_cost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sova.cli.commands.run import _handle_sigterm_shutdown
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+    run_id, _step_id = await _seed_step([_entry(SID, cost_source="estimated")])
+    ctx = _make_ctx(tmp_path)
+    ctx.project_dir = None
+    ctx.cost_usd = Decimal("1")
+
+    await _handle_sigterm_shutdown(ctx, run_id)
+
+    assert ctx.cost_usd == Decimal("1") + _RECOVERED_COST
+    async with await get_session() as session:
+        assert Decimal((await session.get(TaskRun, run_id)).total_cost_usd) == Decimal("1") + _RECOVERED_COST
+
+
+@pytest.mark.usefixtures("priced_codex_model")
+async def test_a_resume_starts_from_a_cost_that_includes_the_recovered_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sova.cli.commands.run import _run_workflow
+    from sova.config.models import ProjectConfig
+
+    class _Dispatched(Exception):
+        pass
+
+    started_from: list[Decimal] = []
+
+    async def _dispatch(ctx, *args: object, **kwargs: object) -> None:  # noqa: ANN001 (test double)
+        started_from.append(ctx.cost_usd)
+        raise _Dispatched
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    _write_rollout(tmp_path, SID, _FULL_ROLLOUT)
+    run_id, _step_id = await _seed_step([_entry(SID, cost_source="estimated")])
+    async with await get_session() as session, session.begin():
+        run = await session.get(TaskRun, run_id)
+        run.status = "interrupted"
+        run.total_cost_usd = Decimal("1")
+    with (
+        patch("sova.cli.commands.run.load_config", return_value=ProjectConfig(github_repo="o/r")),
+        patch("sova.adapters.create_adapter", return_value=AsyncMock()),
+        patch("sova.db.session.init_db", new=AsyncMock()),
+        patch("sova.utils.logging.setup_logging"),
+        patch("sova.roles.dispatcher.dispatch", new=_dispatch),
+        pytest.raises(_Dispatched),
+    ):
+        await _run_workflow("1395", project_dir=tmp_path, role_name=None, force=False, resume_run_id=run_id)
+
+    assert started_from == [Decimal("1") + _RECOVERED_COST]

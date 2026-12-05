@@ -180,8 +180,44 @@ incremental per-call dollar cost) or metered per token; it defaults to
 `"unknown"` because neither a set `CODEX_API_KEY` nor `codex login
 status`'s logged-in signal is positive evidence either way, and only an
 explicit operator declaration promotes the recorded `CostSource` to
-`SUBSCRIPTION`. A `CODEX_API_KEY` env var, when set, still always wins as
-confirmed metered billing, overriding this setting.
+`SUBSCRIPTION` (recorded at $0). A `CODEX_API_KEY` env var, when set, still
+always wins as confirmed metered billing, overriding this setting.
+
+A metered spawn (a `CODEX_API_KEY`, or `billing_mode` left at `"unknown"`)
+records an estimated cost per turn,
+`(input - cached) * input_rate + cached * cached_rate + output * output_rate`,
+with rates from LiteLLM's price table (`litellm.model_cost`, so the `litellm`
+extra must be installed), and `cost_source = "estimated"`. The estimate
+counts toward `agent.max_budget` and the per-issue limit, which are checked
+between steps (Codex still cannot stop a single spawn at a cap). The opt-in
+lets one spawn overrun what is left, never start once nothing is: a spawn
+whose remaining budget (`agent.max_budget - ctx.cost_usd`) is zero or less
+is refused with a billing error, even with `codex.allow_unenforced_budget`
+set, so a retrying step cannot keep launching metered spawns past the
+budget. The Costs page marks every figure that includes an estimate (Total,
+Today, 7-Day, the daily chart and the breakdown tables) with `~$`, and the
+Work page's spend tile marks today's and the 7-day figure with `~`. Set `codex.model` for
+the estimate to work: with it unset and a stream that names no model, the
+turn cannot be priced and records $0 `unknown` (the warning says so), and a
+rollout recovery reads the model from the rollout instead. A model
+with no price entry (or no `litellm` installed), or a `turn.completed` that
+reported no usable usage (missing, not an object, or no valid token count),
+records $0 with `cost_source = "unknown"`. That is a lower bound, not a
+known zero, so the step's and the run's combined source becomes `unknown`
+too. A `turn.failed` or `error` event usually carries no usage: on a priced
+model it records a $0 estimate, and the session's real spend is read from
+its rollout file afterwards. An unpriced model also logs `codex.cost_unpriced_model` once
+per model, whatever its usage looked like. Spend recovered from a killed
+spawn's rollout file (issue #1395) is priced the same way and counted once.
+
+Upgrading from a release before issue #1394: a project that never set
+`codex.billing_mode` used to record Codex spend as $0. It is now estimated,
+so it counts toward `agent.max_budget` and the per-issue budget, and a run
+that used to finish may now pause between steps, or have a spawn refused
+with a billing error once its remaining budget is spent (the error names
+`codex.billing_mode = "subscription"` as the fix). SOVA logs
+`codex.billing_mode_undeclared` once per process when this applies. On a
+ChatGPT subscription, run `sova config set codex.billing_mode subscription`.
 
 `sova config`'s summary table does not list these keys; `sova doctor` (see
 "Verify" below) reports the resolved runtime, and the dashboard settings page

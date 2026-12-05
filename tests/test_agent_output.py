@@ -812,6 +812,36 @@ class TestParseStreamLineRuntimeParser:
         assert agent.last_result_input_tokens == 17
         assert agent.last_result_output_tokens == 8
 
+    def test_an_unpriced_turn_keeps_the_summed_estimate_unknown(self) -> None:
+        """Issue #1394: each metered turn adds its own estimate, and one turn on a model with no
+        price entry marks the sum unknown even when a priced turn comes after it."""
+        import json
+        import sys
+        import types
+        from decimal import Decimal
+        from unittest.mock import patch
+
+        from sova.ipc.codex import CodexStreamParser
+        from sova.llm.models import CostSource
+        from sova.runs.output import _parse_stream_line
+        from sova.runs.pool import AgentState
+
+        litellm = types.ModuleType("litellm")
+        litellm.model_cost = {  # type: ignore[attr-defined]
+            "gpt-6.1-sol": {"input_cost_per_token": 2e-06, "output_cost_per_token": 1e-05}
+        }
+        parser = CodexStreamParser(cost_source=CostSource.ESTIMATED, model="gpt-6.1-sol")
+        agent = AgentState(run_id=1, issue="1394", role="developer", process=None, stream_parser=parser)
+
+        with patch.dict(sys.modules, {"litellm": litellm}):
+            for model in ("gpt-unpriced", "gpt-6.1-sol"):
+                _parse_stream_line(json.dumps({"type": "turn.started"}), agent)
+                usage = {"input_tokens": 1_000_000, "output_tokens": 0}
+                _parse_stream_line(json.dumps({"type": "turn.completed", "model": model, "usage": usage}), agent)
+
+        assert Decimal(str(agent.last_result_cost)) == Decimal("2")
+        assert agent.last_result_cost_source == CostSource.UNKNOWN
+
 
 # ---------------------------------------------------------------------------
 # Output reader resilience

@@ -434,6 +434,24 @@ class TestStreamParserOnAdoption:
         assert pa.agents[11].stream_parser is None
         assert pa.agents[11].runtime_name == "claude-code"
 
+    @pytest.mark.parametrize(("cost_source", "warmed"), [("estimated", True), ("subscription", False), (None, False)])
+    def test_a_metered_codex_parser_warms_pricing_off_the_loop(self, cost_source: str | None, warmed: bool) -> None:
+        """An adopted run skips CodexRuntime.spawn(), so the setup (a worker thread) loads the price table."""
+        from sova.llm.models import CostSource
+
+        parser = MagicMock()
+        parser.cost_source = CostSource(cost_source) if cost_source else None
+        runtime = MagicMock()
+        runtime.name = "codex"
+        runtime.create_stream_parser.return_value = parser
+        with (
+            patch.object(agent_adopt, "_project_runtime", return_value=runtime),
+            patch("sova.llm.models.load_litellm_price_table") as load,
+        ):
+            assert agent_adopt._runtime_stream_setup("command:review-pr", 11)[0] is parser
+
+        assert load.called is warmed
+
 
 class TestRuntimeBuildFailureOnAdoption:
     async def test_a_runtime_that_cannot_be_built_still_adopts_the_run(self, tmp_path: Path, background) -> None:

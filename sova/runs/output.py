@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.ipc.claude_stream import claude_event_lines
+from sova.llm.models import combine_cost_sources
 from sova.runs.output_stream import get_output_stream_service
 from sova.utils.formatting import strip_ansi
 from sova.utils.logging import get_logger
@@ -147,16 +148,17 @@ def _parse_runtime_stream_line(line: str, agent: AgentState, parser: StreamParse
     can attribute spend to the model the runtime actually ran instead of
     hardcoding the Claude Code default. ``result.cost_usd``/token counts are
     likewise recorded unconditionally (even when cost is exactly zero): a
-    runtime like Codex, with no SOVA pricing table, always reports
-    ``cost_usd=Decimal("0")``, and ``_record_cost()`` needs ``last_result_cost``
-    actually set (not left at its ``None`` default) to tell "confirmed zero"
-    apart from "no terminal event ever arrived".
+    Codex subscription spawn, or a metered one on a model with no price entry,
+    reports ``cost_usd=Decimal("0")``, and ``_record_cost()`` needs
+    ``last_result_cost`` actually set (not left at its ``None`` default) to
+    tell "confirmed zero" apart from "no terminal event ever arrived".
 
     Accumulated across calls, not overwritten: a thread that runs several
     turns (``CodexStreamParser._reset_for_turn`` lifts its terminal latch for
     exactly this reason) reports each turn's own usage, not a thread-cumulative
     total, so a later ``turn.completed`` must add to the running total rather
-    than replace it.
+    than replace it. The cost source is combined the same way, so an unpriced
+    turn keeps the summed cost marked ``unknown`` whatever turn came last.
     """
     event = parser.parse_line(line)
     if event is None:
@@ -169,7 +171,7 @@ def _parse_runtime_stream_line(line: str, agent: AgentState, parser: StreamParse
         agent.runtime_session_id = result.session_id
     if result.model:
         agent.runtime_model = result.model
-    agent.last_result_cost_source = result.cost_source
+    agent.last_result_cost_source = combine_cost_sources(agent.last_result_cost_source, result.cost_source)
     agent.last_result_cost = float(result.cost_usd) + (agent.last_result_cost or 0.0)
     agent.last_result_input_tokens = result.input_tokens + (agent.last_result_input_tokens or 0)
     agent.last_result_output_tokens = result.output_tokens + (agent.last_result_output_tokens or 0)

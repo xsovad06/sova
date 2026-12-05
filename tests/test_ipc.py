@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import time
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -25,7 +26,6 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from sova.ipc.runtime import AgentRuntime, StreamParser
-    from sova.llm.models import CostSource
 
 
 # Every test in this module runs against the shared per-worker in-memory DB
@@ -2415,13 +2415,6 @@ def _codex_parser_for_api_key(rt: AgentRuntime, api_key: str | None) -> StreamPa
         return rt.create_stream_parser()
 
 
-def _parsed_cost_source(parser: StreamParser) -> CostSource:
-    """Cost source carried by the terminal result *parser* emits for one empty turn."""
-    event = parser.parse_line('{"type": "turn.completed", "usage": {}}')
-    assert event is not None and event.result is not None
-    return event.result.cost_source
-
-
 class TestNoModelProbeOnSpawnHotPath:
     """Enumeration must never run at spawn time (issue #1038 acceptance criterion).
 
@@ -2896,16 +2889,45 @@ class TestCodexRuntime:
         parser = rt.create_stream_parser()
         assert isinstance(parser, CodexStreamParser)
 
-    def test_create_stream_parser_defaults_to_unknown_without_declared_billing_mode(self) -> None:
+    def test_create_stream_parser_resolves_estimated_without_declared_billing_mode(self) -> None:
         """Absence of CODEX_API_KEY is not positive evidence of a ChatGPT subscription:
         `codex login --api-key` can store a metered key in Codex's own keyring,
-        invisible to this check, so the default (codex.billing_mode unset) must stay
-        UNKNOWN rather than assume SUBSCRIPTION (issue #1128 review)."""
+        invisible to this check, so the default (codex.billing_mode unset) is priced
+        as metered rather than assumed free (issues #1128, #1394)."""
         from sova.ipc.codex_runtime import CodexRuntime
         from sova.llm.models import CostSource
 
         parser = _codex_parser_for_api_key(CodexRuntime(), None)
-        assert _parsed_cost_source(parser) == CostSource.UNKNOWN
+        # The spawn-level resolution only; what a result records also depends on its model (below).
+        assert parser.cost_source == CostSource.ESTIMATED
+
+    def test_metered_result_without_a_priced_model_records_unknown(self) -> None:
+        """No codex.model and no model in the stream: no price entry, so the recorded result is $0 UNKNOWN."""
+        from sova.ipc.codex_runtime import CodexRuntime
+        from sova.llm.models import CostSource
+
+        parser = _codex_parser_for_api_key(CodexRuntime(), None)
+        event = parser.parse_line('{"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}')
+        assert event is not None and event.result is not None
+        assert (event.result.cost_usd, event.result.cost_source) == (Decimal("0"), CostSource.UNKNOWN)
+
+    @pytest.mark.parametrize("api_key", [None, "sk-codex-sentinel"], ids=["undeclared", "api-key"])
+    def test_metered_result_on_a_priced_model_records_an_estimate(self, api_key: str | None) -> None:
+        """A priced codex.model (the stream names none) gives each result a non-zero ESTIMATED cost."""
+        import sys
+        import types
+
+        from sova.config.models import CodexConfig
+        from sova.ipc.codex_runtime import CodexRuntime
+        from sova.llm.models import CostSource
+
+        litellm = types.ModuleType("litellm")
+        litellm.model_cost = {"gpt-6.1-sol": {"input_cost_per_token": 2e-06, "output_cost_per_token": 1e-05}}  # type: ignore[attr-defined]
+        parser = _codex_parser_for_api_key(CodexRuntime(config=CodexConfig(model="gpt-6.1-sol")), api_key)
+        with patch.dict(sys.modules, {"litellm": litellm}):
+            event = parser.parse_line('{"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}')
+        assert event is not None and event.result is not None
+        assert (event.result.cost_usd, event.result.cost_source) == (Decimal("0.000070"), CostSource.ESTIMATED)
 
     def test_create_stream_parser_reports_subscription_when_declared(self) -> None:
         """Only an explicit codex.billing_mode = "subscription" promotes cost_source to
@@ -2916,20 +2938,23 @@ class TestCodexRuntime:
 
         rt = CodexRuntime(config=CodexConfig(billing_mode="subscription"))
         parser = _codex_parser_for_api_key(rt, None)
-        assert _parsed_cost_source(parser) == CostSource.SUBSCRIPTION
+        event = parser.parse_line('{"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}')
+        assert event is not None
+        assert event.result is not None
+        assert event.result.cost_source == CostSource.SUBSCRIPTION
+        assert event.result.cost_usd == Decimal("0")
 
-    def test_create_stream_parser_reports_unknown_with_api_key(self) -> None:
-        """A configured CODEX_API_KEY means metered billing, not a flat subscription;
-        SOVA has no Codex pricing source, so the cost stays UNKNOWN rather than
-        SUBSCRIPTION, even when codex.billing_mode = "subscription" is also declared:
-        the env var always wins over the declared billing mode."""
+    def test_create_stream_parser_resolves_estimated_with_api_key(self) -> None:
+        """A configured CODEX_API_KEY means metered billing, not a flat subscription,
+        so the spawn is ESTIMATED even when codex.billing_mode = "subscription" is
+        also declared: the env var always wins over the declared billing mode."""
         from sova.config.models import CodexConfig
         from sova.ipc.codex_runtime import CodexRuntime
         from sova.llm.models import CostSource
 
         rt = CodexRuntime(config=CodexConfig(billing_mode="subscription"))
         parser = _codex_parser_for_api_key(rt, "sk-codex-sentinel")
-        assert _parsed_cost_source(parser) == CostSource.UNKNOWN
+        assert parser.cost_source == CostSource.ESTIMATED
 
     def test_create_stream_parser_threads_configured_model(self) -> None:
         """codex.model is the model SOVA passes to `codex exec --model`, so it is the
@@ -2950,7 +2975,8 @@ class TestCodexRuntime:
 
         parser = CodexRuntime().create_stream_parser()
         event = parser.parse_line('{"type": "turn.completed", "usage": {}}')
-        assert event is not None and event.result is not None
+        assert event is not None
+        assert event.result is not None
         assert event.result.model == ""
 
     def test_create_stream_parser_reflects_auth_mode_switch_between_calls(self) -> None:
@@ -2964,8 +2990,8 @@ class TestCodexRuntime:
         metered_parser = _codex_parser_for_api_key(rt, "sk-codex-sentinel")
         subscription_parser = _codex_parser_for_api_key(rt, None)
 
-        assert _parsed_cost_source(metered_parser) == CostSource.UNKNOWN
-        assert _parsed_cost_source(subscription_parser) == CostSource.SUBSCRIPTION
+        assert metered_parser.cost_source == CostSource.ESTIMATED
+        assert subscription_parser.cost_source == CostSource.SUBSCRIPTION
 
     def test_stream_reader_drain_timeout_reads_codex_config(self) -> None:
         """The dashboard's drain bound comes from CodexConfig, resolved via the runtime, not a
@@ -3440,6 +3466,51 @@ class TestCodexRuntime:
         mock_log.warning.assert_called_once()
         assert mock_log.warning.call_args[0][0] == "codex.budget_not_enforced"
         assert "secret prompt text" not in str(mock_log.warning.call_args)
+
+    @pytest.mark.parametrize("remaining", ["0", "-0.25"])
+    async def test_spawn_with_an_exhausted_budget_is_refused_even_when_opted_in(
+        self, tmp_path: Path, remaining: str
+    ) -> None:
+        """The opt-in lets one spawn overrun what is left, never spawn once nothing is left (issue #1394)."""
+        from sova.config.models import CodexConfig
+        from sova.ipc.codex_runtime import CodexRuntime
+        from sova.llm.errors import BillingError
+
+        rt = CodexRuntime(config=CodexConfig(allow_unenforced_budget=True))
+        with (
+            patch("sova.ipc.runtime.asyncio.create_subprocess_exec") as mock_exec,
+            pytest.raises(BillingError, match="exhausted"),
+        ):
+            await rt.spawn("test", tmp_path, max_budget_usd=Decimal(remaining))
+
+        mock_exec.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("billing_mode", "api_key", "warned"),
+        [("unknown", None, True), ("subscription", None, False), ("unknown", "sk-codex-sentinel", False)],
+        ids=["undeclared", "subscription", "api-key"],
+    )
+    async def test_undeclared_billing_is_named_once_per_process(
+        self, billing_mode: str, api_key: str | None, warned: bool
+    ) -> None:
+        """Issue #1394 prices an undeclared billing mode as metered; the behaviour change is logged once."""
+        from sova.config.models import CodexConfig
+        from sova.ipc import codex_runtime
+
+        env = {} if api_key is None else {"CODEX_API_KEY": api_key}
+        with (
+            patch.object(codex_runtime, "_UNDECLARED_BILLING_LOGGED", False),
+            patch.object(codex_runtime, "load_litellm_price_table"),
+            patch.dict(os.environ, env, clear=False),
+            patch("sova.ipc.codex_runtime.log") as mock_log,
+        ):
+            if api_key is None:
+                os.environ.pop("CODEX_API_KEY", None)
+            for _ in range(2):
+                await codex_runtime.warm_codex_pricing(CodexConfig(billing_mode=billing_mode))
+
+        events = [c.args[0] for c in mock_log.warning.call_args_list]
+        assert events == (["codex.billing_mode_undeclared"] if warned else [])
 
     async def test_spawn_with_budget_unset_needs_no_opt_in(self, tmp_path: Path) -> None:
         """No budget requested at all: the opt-in flag is irrelevant and nothing warns."""

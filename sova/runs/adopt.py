@@ -248,6 +248,19 @@ async def _derive_exit_code(
     return EXIT_OUTCOME_UNKNOWN
 
 
+def _warm_pricing(parser: object) -> None:
+    """Load LiteLLM's price table for a parser that prices metered turns; called from a worker thread.
+
+    An adopted run never goes through ``CodexRuntime.spawn()``, which warms the table for a new spawn, and its
+    parser prices each turn on the event loop: without this, the first priced turn would pay LiteLLM's slow
+    first import there.
+    """
+    from sova.llm.models import CostSource, load_litellm_price_table
+
+    if getattr(parser, "cost_source", None) is CostSource.ESTIMATED:
+        load_litellm_price_table()
+
+
 def _runtime_stream_setup(
     role: str, run_id: int, project_dir: Path | None = None
 ) -> tuple[object | None, float | None, str | None]:
@@ -272,6 +285,7 @@ def _runtime_stream_setup(
         parser = runtime.create_stream_parser()
         if parser is not None:
             drain_timeout = runtime.stream_reader_drain_timeout()
+            _warm_pricing(parser)
     except Exception:  # noqa: BLE001 (a parser failure must not stop a live run being adopted)
         log.warning("adopt.stream_parser_failed", run_id=run_id, runtime=runtime.name, exc_info=True)
         parser, drain_timeout = None, None

@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
+from collections.abc import Iterator
+from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
+from structlog.testing import capture_logs
 
 import sova.ipc.codex as codex_module
 from sova.ipc.codex import (
@@ -566,6 +571,128 @@ class TestTurnCompleted:
         second = parser.parse_line(_line(type="turn.completed", usage={}))
         assert first is not None
         assert second is None
+
+
+_PILOT_USAGE = {"input_tokens": 192_750, "cached_input_tokens": 142_822, "output_tokens": 887}
+
+
+@pytest.fixture
+def priced_table() -> Iterator[types.ModuleType]:
+    """A stand-in LiteLLM price table with the pilot model's rates, and a fresh "already logged" set."""
+    module = types.ModuleType("litellm")
+    module.model_cost = {  # type: ignore[attr-defined]
+        "gpt-6.1-sol": {
+            "input_cost_per_token": 2e-06,
+            "cache_read_input_token_cost": 1e-07,
+            "output_cost_per_token": 1e-05,
+        }
+    }
+    with (
+        patch.dict(sys.modules, {"litellm": module}),
+        patch.object(codex_module, "_UNPRICED_MODELS_LOGGED", set()),
+    ):
+        yield module
+
+
+@pytest.mark.usefixtures("priced_table")
+class TestMeteredPricing:
+    """A metered spawn (ESTIMATED) prices each terminal result from its own usage and model (issue #1394)."""
+
+    def test_pilot_turn_records_estimated_cost(self) -> None:
+        metered = CodexStreamParser(cost_source=CostSource.ESTIMATED, model="gpt-6.1-sol")
+        event = metered.parse_line(_line(type="turn.completed", usage=_PILOT_USAGE))
+        assert event is not None
+        assert event.result is not None
+        assert event.result.cost_usd == Decimal("0.123008")
+        assert event.result.cost_source == CostSource.ESTIMATED
+
+    @pytest.mark.parametrize("event_type", ["turn.failed", "error"])
+    def test_failed_turn_with_usage_is_priced(self, event_type: str) -> None:
+        metered = CodexStreamParser(cost_source=CostSource.ESTIMATED, model="gpt-6.1-sol")
+        event = metered.parse_line(_line(type=event_type, error={"message": "boom"}, usage=_PILOT_USAGE))
+        assert event is not None
+        assert event.result is not None
+        assert event.result.cost_usd == Decimal("0.123008")
+        assert event.result.cost_source == CostSource.ESTIMATED
+
+    def test_each_turn_is_priced_on_its_own_usage_and_model(self) -> None:
+        metered = CodexStreamParser(cost_source=CostSource.ESTIMATED)
+        metered.parse_line(_line(type="thread.started", thread_id="t-1", model="gpt-6.1-sol"))
+        first = metered.parse_line(_line(type="turn.completed", usage={"input_tokens": 1_000_000}))
+        metered.parse_line(_line(type="turn.started"))
+        second = metered.parse_line(_line(type="turn.completed", model="gpt-unpriced", usage={"output_tokens": 10}))
+        assert first is not None
+        assert first.result is not None
+        assert second is not None
+        assert second.result is not None
+        assert (first.result.cost_usd, first.result.cost_source) == (Decimal("2.000000"), CostSource.ESTIMATED)
+        assert (second.result.cost_usd, second.result.cost_source) == (Decimal("0"), CostSource.UNKNOWN)
+
+    def test_unpriced_model_is_unknown_and_logged_once(self) -> None:
+        with capture_logs() as logs:
+            for _ in range(2):
+                metered = CodexStreamParser(cost_source=CostSource.ESTIMATED, model="gpt-unpriced")
+                event = metered.parse_line(_line(type="turn.completed", usage=_PILOT_USAGE))
+                assert event is not None
+                assert event.result is not None
+                assert (event.result.cost_usd, event.result.cost_source) == (Decimal("0"), CostSource.UNKNOWN)
+        gaps = [entry for entry in logs if entry["event"] == "codex.cost_unpriced_model"]
+        assert [entry["model"] for entry in gaps] == ["gpt-unpriced"]
+
+    @pytest.mark.parametrize("usage", [None, {}, "lots", {"input_tokens": "12", "output_tokens": -1}])
+    def test_a_completed_turn_without_usage_is_unknown_not_a_zero_estimate(self, usage: object) -> None:
+        metered = CodexStreamParser(cost_source=CostSource.ESTIMATED, model="gpt-6.1-sol")
+        fields = {} if usage is None else {"usage": usage}
+        event = metered.parse_line(_line(type="turn.completed", **fields))
+        assert event is not None
+        assert event.result is not None
+        assert event.result.cost_usd == Decimal("0")
+        assert event.result.cost_source == CostSource.UNKNOWN
+
+    @pytest.mark.parametrize("event_type", ["turn.failed", "error"])
+    @pytest.mark.parametrize("usage", [None, {}, "lots", {"input_tokens": "12", "output_tokens": -1}])
+    def test_a_failure_without_usage_is_a_zero_estimate(self, event_type: str, usage: object) -> None:
+        """The spec's edge case: a failure event usually carries no usage, and must not mark the step unknown."""
+        metered = CodexStreamParser(cost_source=CostSource.ESTIMATED, model="gpt-6.1-sol")
+        fields = {} if usage is None else {"usage": usage}
+        event = metered.parse_line(_line(type=event_type, error={"message": "boom"}, **fields))
+        assert event is not None
+        assert event.result is not None
+        assert event.result.cost_usd == Decimal("0")
+        assert event.result.cost_source == CostSource.ESTIMATED
+
+    def test_unpriced_model_gap_is_logged_even_without_usage(self) -> None:
+        """Pricing runs before the usage check, so a usage-less turn still surfaces the model's missing entry."""
+        metered = CodexStreamParser(cost_source=CostSource.ESTIMATED, model="gpt-unpriced")
+        with capture_logs() as logs:
+            event = metered.parse_line(_line(type="turn.failed", error={"message": "boom"}))
+        assert event is not None
+        assert event.result is not None
+        assert (event.result.cost_usd, event.result.cost_source) == (Decimal("0"), CostSource.UNKNOWN)
+        assert [entry["model"] for entry in logs if entry["event"] == "codex.cost_unpriced_model"] == ["gpt-unpriced"]
+
+    def test_missing_litellm_records_unknown(self) -> None:
+        metered = CodexStreamParser(cost_source=CostSource.ESTIMATED, model="gpt-6.1-sol")
+        with patch.dict(sys.modules, {"litellm": None}):
+            event = metered.parse_line(_line(type="turn.completed", usage=_PILOT_USAGE))
+        assert event is not None
+        assert event.result is not None
+        assert (event.result.cost_usd, event.result.cost_source) == (Decimal("0"), CostSource.UNKNOWN)
+
+    def test_reported_zero_usage_is_a_zero_estimate(self) -> None:
+        metered = CodexStreamParser(cost_source=CostSource.ESTIMATED, model="gpt-6.1-sol")
+        event = metered.parse_line(_line(type="turn.completed", usage={"input_tokens": 0, "output_tokens": 0}))
+        assert event is not None
+        assert event.result is not None
+        assert event.result.cost_usd == Decimal("0")
+        assert event.result.cost_source == CostSource.ESTIMATED
+
+    def test_subscription_spawn_stays_free_on_a_priced_model(self) -> None:
+        subscription = CodexStreamParser(cost_source=CostSource.SUBSCRIPTION, model="gpt-6.1-sol")
+        event = subscription.parse_line(_line(type="turn.completed", usage=_PILOT_USAGE))
+        assert event is not None
+        assert event.result is not None
+        assert (event.result.cost_usd, event.result.cost_source) == (Decimal("0"), CostSource.SUBSCRIPTION)
 
 
 class TestTerminalFailure:

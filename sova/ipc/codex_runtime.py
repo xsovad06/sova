@@ -33,8 +33,8 @@ from sova.ipc.runtime import (
     _inject_agent_marker,
     _spawn_agent_process,
 )
-from sova.llm.errors import ConfigurationError
-from sova.llm.models import CostSource, StreamEvent
+from sova.llm.errors import BillingError, ConfigurationError
+from sova.llm.models import CostSource, StreamEvent, load_litellm_price_table
 from sova.utils.env import (
     ANTHROPIC_CREDENTIAL_VARS,
     ORCHESTRATOR_ONLY_VARS,
@@ -73,12 +73,14 @@ def _resolve_codex_api_key(env: Mapping[str, str] | None = None) -> str | None:
 
 
 def _resolve_codex_cost_source(billing_mode: str = "unknown") -> CostSource:
-    """Whether a Codex spawn is subscription-backed, API-metered, or unpriced.
+    """Whether a Codex spawn is subscription-backed or metered per token.
 
     A set ``CODEX_API_KEY`` is positive evidence the CLI bills per-token
-    against that key, and SOVA has no Codex pricing source to turn that into
-    a dollar figure, so that case always stays ``CostSource.UNKNOWN``
-    regardless of *billing_mode*.
+    against that key, so that case is always ``CostSource.ESTIMATED``
+    regardless of *billing_mode*: ``CodexStreamParser`` prices each terminal
+    result from its token counts and LiteLLM's price table, downgrading a
+    result to ``CostSource.UNKNOWN`` only when its model has no price entry
+    (this function knows no model). Issue #1394.
 
     Absence of that env var is NOT positive evidence of a subscription:
     ``codex login --api-key`` stores a metered API key in Codex's own
@@ -90,7 +92,9 @@ def _resolve_codex_cost_source(billing_mode: str = "unknown") -> CostSource:
     free. So the only way to reach ``CostSource.SUBSCRIPTION`` is an explicit
     operator declaration via ``codex.billing_mode = "subscription"``
     (``CodexConfig.billing_mode``); the only other value, the default
-    ``"unknown"``, stays ``CostSource.UNKNOWN``. Issue #1128.
+    ``"unknown"``, is treated as metered (``CostSource.ESTIMATED``), so an
+    undeclared spawn's spend counts against the budget rather than reading
+    as free. Issues #1128, #1394.
 
     Deliberately stateless (takes *billing_mode* as a parameter and reads
     ``os.environ`` fresh on every call, rather than caching on ``self``):
@@ -119,8 +123,72 @@ def _resolve_codex_cost_source(billing_mode: str = "unknown") -> CostSource:
     a per-spawn context into the ABC, deferred rather than guessed at here.
     """
     if _resolve_codex_api_key() is not None:
-        return CostSource.UNKNOWN
-    return CostSource.SUBSCRIPTION if billing_mode == "subscription" else CostSource.UNKNOWN
+        return CostSource.ESTIMATED
+    return CostSource.SUBSCRIPTION if billing_mode == "subscription" else CostSource.ESTIMATED
+
+
+def exhausted_budget_hint() -> str:
+    """Why Codex spend counted against an exhausted budget, and the fix that applies (issue #1394).
+
+    A set ``CODEX_API_KEY`` always bills metered and wins over ``codex.billing_mode``, so the subscription advice
+    would change nothing there and is left out.
+    """
+    if _resolve_codex_api_key() is not None:
+        return "Codex spend on the metered CODEX_API_KEY counts toward it as an estimate"
+    return (
+        "Codex spend counts toward it as an estimate unless codex.billing_mode is declared, so on a ChatGPT "
+        'subscription set codex.billing_mode = "subscription"'
+    )
+
+
+def build_codex_parser(config: CodexConfig, *, max_content_chars: int | None = None) -> CodexStreamParser:
+    """A ``CodexStreamParser`` for one spawn under *config*: its billing resolution and its configured model.
+
+    Shared by ``CodexRuntime.create_stream_parser()`` and the reviewer's repo-context sub-call, which runs the CLI
+    directly: both need the configured model as the fallback for a stream that names none, or a metered turn
+    would resolve no price entry and record $0 ``UNKNOWN``.
+    """
+    if max_content_chars is None:
+        return CodexStreamParser(cost_source=_resolve_codex_cost_source(config.billing_mode), model=config.model)
+    return CodexStreamParser(
+        max_content_chars=max_content_chars,
+        cost_source=_resolve_codex_cost_source(config.billing_mode),
+        model=config.model,
+    )
+
+
+# Whether the "billing mode undeclared, so estimated" notice was already logged in this process.
+_UNDECLARED_BILLING_LOGGED = False
+
+
+def _log_undeclared_billing_once(config: CodexConfig) -> None:
+    """Warn once per process that an undeclared billing mode is now priced as metered (issue #1394).
+
+    Before #1394 such a spawn counted $0; a ChatGPT-subscription user who never set ``codex.billing_mode`` now
+    sees estimated dollars count toward ``agent.max_budget`` and the per-issue budget, so the change is named once.
+    """
+    global _UNDECLARED_BILLING_LOGGED
+    if _UNDECLARED_BILLING_LOGGED or config.billing_mode != "unknown" or _resolve_codex_api_key() is not None:
+        return
+    _UNDECLARED_BILLING_LOGGED = True
+    log.warning(
+        "codex.billing_mode_undeclared",
+        hint="codex.billing_mode is unknown, so this Codex session's cost is estimated from its tokens and counts "
+        "toward agent.max_budget and the per-issue budget; on a ChatGPT subscription, set "
+        'codex.billing_mode = "subscription"',
+    )
+
+
+async def warm_codex_pricing(config: CodexConfig) -> None:
+    """Load LiteLLM's price table in a worker thread when a spawn under *config* is metered.
+
+    The stream parser prices each metered turn synchronously on the event loop, and LiteLLM's first import takes
+    seconds (and may fetch the remote cost map); warming it here keeps that off the loop. A no-op otherwise. Also
+    names, once per process, an undeclared billing mode being priced as metered.
+    """
+    if _resolve_codex_cost_source(config.billing_mode) is CostSource.ESTIMATED:
+        _log_undeclared_billing_once(config)
+        await asyncio.to_thread(load_litellm_price_table)
 
 
 def _codex_exec_args(prompt: str | None, *, model: str | None, sandbox: str, network_access: bool = False) -> list[str]:
@@ -678,12 +746,24 @@ class CodexRuntime(AgentRuntime):
                     f"(requested ${max_budget_usd}); set codex.allow_unenforced_budget = true "
                     "to spawn anyway with cost unbounded"
                 )
+            if max_budget_usd <= 0:
+                # The opt-in lets one spawn overrun what is left, never spawn once nothing is left: every step
+                # passes agent.max_budget - ctx.cost_usd, which now includes earlier spawns' estimated cost, so a
+                # retrying step would otherwise keep launching metered spawns past the budget (issue #1394).
+                # agent_dispatch._raise_if_budget_cap_unsupported() refuses this before the spawn on the step
+                # path; this covers a direct caller too.
+                raise BillingError(
+                    f"Remaining budget ${max_budget_usd} is exhausted and the Codex CLI cannot enforce a budget cap; "
+                    f"{exhausted_budget_hint()}"
+                )
             log.warning(
                 "codex.budget_not_enforced",
                 budget=str(max_budget_usd),
-                hint="Codex CLI does not support budget caps; cost is not limited despite "
-                "codex.allow_unenforced_budget being set",
+                hint="Codex CLI does not support budget caps; this spawn's cost is not limited despite "
+                "codex.allow_unenforced_budget being set (its estimated cost is checked between steps)",
             )
+
+        await warm_codex_pricing(self._config)
 
         sandbox = "read-only" if read_only else self._config.sandbox
         codex_model = self._config.model
@@ -791,10 +871,7 @@ class CodexRuntime(AgentRuntime):
         return self._parser.parse_line(line)
 
     def create_stream_parser(self) -> StreamParser:
-        return CodexStreamParser(
-            cost_source=_resolve_codex_cost_source(self._config.billing_mode),
-            model=self._config.model,
-        )
+        return build_codex_parser(self._config)
 
     def stream_reader_drain_timeout(self) -> float:
         return self._config.reader_drain_timeout

@@ -333,8 +333,8 @@ def _record_cost(task_run: object, run_id: int, cost: Decimal, agent: AgentState
     """Record cost for a completed task run.
 
     Gated on ``last_result_cost is not None`` (a terminal result actually
-    arrived), not on it being truthy: a Codex run's terminal result reports a
-    confirmed, verified ``$0`` (no SOVA pricing table for it), and the earlier
+    arrived), not on it being truthy: a Codex subscription run's terminal
+    result reports a confirmed, verified ``$0``, and the earlier
     ``agent.last_result_cost and agent.last_result_cost > 0`` check treated
     that falsy-but-legitimate zero the same as "no terminal event arrived",
     silently dropping the record (and the model/token data with it) for
