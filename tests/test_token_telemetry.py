@@ -156,10 +156,25 @@ class TestCombineCostSources:
             (CostSource.PRICED, CostSource.SUBSCRIPTION, CostSource.PRICED),
             (CostSource.SUBSCRIPTION, CostSource.PRICED, CostSource.PRICED),
             (CostSource.FREE_LOCAL, CostSource.SUBSCRIPTION, CostSource.PRICED),
+            # An estimated contribution keeps the complete sum visibly an estimate.
+            (CostSource.PRICED, CostSource.ESTIMATED, CostSource.ESTIMATED),
+            (CostSource.ESTIMATED, CostSource.PRICED, CostSource.ESTIMATED),
+            (CostSource.SUBSCRIPTION, CostSource.ESTIMATED, CostSource.ESTIMATED),
+            (CostSource.ESTIMATED, CostSource.SUBSCRIPTION, CostSource.ESTIMATED),
+            (CostSource.FREE_LOCAL, CostSource.ESTIMATED, CostSource.ESTIMATED),
+            # ...but an unpriced one still makes it a lower bound.
+            (CostSource.ESTIMATED, CostSource.UNKNOWN, CostSource.UNKNOWN),
+            (CostSource.UNKNOWN, CostSource.ESTIMATED, CostSource.UNKNOWN),
         ],
     )
     def test_combination(self, current: CostSource | None, new: CostSource, expected: CostSource) -> None:
         assert combine_cost_sources(current, new) == expected
+
+    @pytest.mark.parametrize("first", list(CostSource))
+    @pytest.mark.parametrize("second", list(CostSource))
+    def test_order_does_not_matter(self, first: CostSource, second: CostSource) -> None:
+        """The documented order (UNKNOWN > ESTIMATED > PRICED, any other differing pair PRICED) is symmetric."""
+        assert combine_cost_sources(first, second) == combine_cost_sources(second, first)
 
 
 class TestAddUsage:
@@ -270,6 +285,20 @@ class TestAddUsageRuntimeSplit:
         # budget checks read them.
         assert (ctx.input_tokens, ctx.output_tokens) == (1500, 650)
         assert ctx.cost_usd == Decimal("0.10")
+
+    def test_estimated_runtime_spend_counts_against_the_budget(self, ctx: ExecutionContext) -> None:
+        """Issue #1394: a metered Codex dispatch's estimate reaches ctx.cost_usd, which agent.max_budget reads."""
+        ctx.config.agent.max_budget = 1.0
+        ctx.add_usage(_llm_result(cost_usd=Decimal("0.10"), cost_source=CostSource.PRICED))
+        ctx.add_usage(_codex_result(cost_usd=Decimal("0.95"), cost_source=CostSource.ESTIMATED))
+
+        assert (ctx.runtime_cost_usd, ctx.runtime_cost_source) == (Decimal("0.95"), CostSource.ESTIMATED)
+        # cost_source labels only the provider share (its own CostRecord); the runtime share carries its own label,
+        # and the step total that sums both reads as an estimate. No single label is persisted beside cost_usd.
+        assert ctx.cost_source == CostSource.PRICED
+        assert combine_cost_sources(ctx.cost_source, ctx.runtime_cost_source) == CostSource.ESTIMATED
+        assert ctx.cost_usd == Decimal("1.05")
+        assert ctx.is_budget_exceeded
 
     def test_runtime_usage_stays_none_without_a_runtime_result(self, ctx: ExecutionContext) -> None:
         ctx.add_usage(_llm_result(cost_source=CostSource.PRICED))

@@ -198,7 +198,7 @@ class CostRecord(Base):
     num_turns: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     cost_usd: Mapped[Decimal] = mapped_column(Numeric(10, 6), default=Decimal("0"))
     # Provenance of cost_usd (sova.llm.models.CostSource's value, e.g.
-    # "priced"/"subscription"/"unknown"). NULL means legacy (pre-#1128) data
+    # "priced"/"estimated"/"subscription"/"unknown"). NULL means legacy (pre-#1128) data
     # or a writer that never set it; distinct from "unknown", which is an
     # explicit, current statement that no trustworthy dollar figure exists.
     cost_source: Mapped[str | None] = mapped_column(String(20), nullable=True, default=None)
