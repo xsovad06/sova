@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from sova.git.pr import CheckConclusion, CICheck, UnknownCommitError, get_ci_checks_for_sha
 from sova.utils.logging import get_logger
@@ -101,7 +101,7 @@ async def read_head_ci_state(sha: str, *, repo: str, github_user: str = "") -> H
     except UnknownCommitError:
         log.warning("git.head_ci.unknown_commit", sha=sha[:8])
         return HeadCiState(UNKNOWN)
-    except Exception:  # noqa: BLE001 (gh, JSON or shell errors alike: an unreadable state is unknown, logged)
+    except Exception:  # noqa: BLE001 (gh or JSON or shell errors alike; an unreadable state is logged as unknown)
         log.warning("git.head_ci.read_failed", sha=sha[:8], exc_info=True)
         return HeadCiState(UNKNOWN)
     return classify_checks(checks)
@@ -136,7 +136,13 @@ async def poll_head_ci(
             break
         if still_head is not None and not await still_head():
             log.info("git.head_ci.head_replaced", sha=sha[:8], state=state.state)
-            return replace(state, head_moved=True)
+            return HeadCiState(
+                state.state,
+                failing=state.failing,
+                pending=state.pending,
+                cancelled=state.cancelled,
+                head_moved=True,
+            )
         if state.state == FAILING:
             break
         await sleep(interval)

@@ -92,7 +92,7 @@ class ResolveExternalReviewsStep(BaseStep):
             )
             if dismissed_count:
                 log.info("step.resolve_external_reviews.reviews_dismissed", count=dismissed_count)
-        except Exception:  # noqa: BLE001 (dismissal is optional: any failure keeps the reviews, never fails the step)
+        except Exception:  # noqa: BLE001 (dismissal is optional; any failure keeps the reviews and never fails the step)
             log.warning("step.resolve_external_reviews.dismiss_failed", exc_info=True)
             dismissed_count = None
 
