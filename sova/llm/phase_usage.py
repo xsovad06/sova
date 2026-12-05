@@ -32,7 +32,9 @@ UNMARKED_PHASE = "unmarked"
 # The phase names each command prints, in file order. This is a contract:
 # reports compare these names across runs, so renaming one breaks every
 # comparison that spans the rename. tests/test_command_phase_markers.py checks
-# each command file carries exactly these markers.
+# each command file carries exactly these markers. Issue #1176 split address-pr's
+# "push-ci-wait" into "push" and "ci-wait" (the thread replies and summary now come
+# before the CI wait): runs recorded before it keep "push-ci-wait", which covers both.
 COMMAND_PHASES: dict[str, tuple[str, ...]] = {
     "integrate-pr": (
         "identify",
@@ -45,7 +47,7 @@ COMMAND_PHASES: dict[str, tuple[str, ...]] = {
         "cleanup",
         "report",
     ),
-    "address-pr": ("fix", "squash-rebase", "push-ci-wait", "threads-summary"),
+    "address-pr": ("fix", "squash-rebase", "push", "threads-summary", "ci-wait"),
 }
 
 # An `echo` of the marker as a command of its own: at a line start or after

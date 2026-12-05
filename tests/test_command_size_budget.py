@@ -41,10 +41,12 @@ _COMMAND_CAPS: dict[str, int] = {
     # Raised by 350 for the `SOVA_OPERATOR_START` exception in the identity check: a person's Address PR from the
     # dashboard goes ahead on a PR another login opened, and the command must not stop that run late. The
     # exception is a shell test of an environment variable, so text read from GitHub cannot imitate it.
-    # Issue #1322 raised this by 1,250 for dependency-bot PRs: the bot exception in the identity check, the
-    # Dependabot caveats in the guard summary, and the rule never to revert a bump that itself breaks CI (no
+    # Issue #1322 added about 1,150 characters for dependency-bot PRs: the bot exception in the identity check,
+    # the Dependabot caveats in the guard summary, and the rule never to revert a bump that itself breaks CI (no
     # retry spent on it, straight to the closing summary and the report).
-    "address-pr.md": 43_100,
+    # Issue #1176 moved the round's writes into `sova finish-address`; its CI-fix loop (`--amend-round`) and the
+    # rewritten-summary and no-checks rules take about 300 characters of that saving back.
+    "address-pr.md": 40_300,
     "find-task.md": 15_500,
     # Raised from the #1363 target of 24,000 by 2,500 for folding open issues before filing: the fold search,
     # the fold comment posted only after confirmation, and the separate `folded=` and `deferred=` tracker
