@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sova.adapters.review_threads import REPLY_MARKER, DismissOutcome, ReviewSnapshot, build_findings
+from sova.git.head_ci import PASSING, PENDING, HeadCiState
 from tests.core_helpers import _make_ctx
 
 # Every test in this module runs against the shared per-worker in-memory DB
@@ -24,13 +26,15 @@ def _no_gh_lookups():
     """Answer the gh identity and review-thread lookups without spawning gh.
 
     ``get_active_gh_user`` (``gh auth status``) reads as no account, ``resolve_gh_env`` (``gh auth token``)
-    as the ambient env, and the step's best-effort thread lookup as "lookup failed" (None). A test that
+    as the ambient env, the step's best-effort thread lookup as "lookup failed" (None), and the review list
+    the address cycle reads for its summary as no reviews. A test that
     exercises one of them patches it again inside its own ``with`` block.
     """
     with (
         patch("sova.utils.gh.get_active_gh_user", new=AsyncMock(return_value=None)),
         patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value={})),
         patch("sova.core.steps.address_review._fetch_threads_best_effort", new=AsyncMock(return_value=None)),
+        patch("sova.adapters.review_threads.fetch_pr_reviews", new=AsyncMock(return_value=[])),
     ):
         yield
 
@@ -1069,7 +1073,7 @@ class TestResolveExternalReviewsStep:
             patch(
                 "sova.core.steps.resolve_external_reviews._dismiss_bot_reviews",
                 new_callable=AsyncMock,
-                return_value=1,
+                return_value=DismissOutcome(dismissed=[5]),
             ),
         ):
             result = await step.execute(ctx)
@@ -1088,12 +1092,41 @@ class TestResolveExternalReviewsStep:
         with patch(
             "sova.core.steps.resolve_external_reviews._dismiss_bot_reviews",
             new_callable=AsyncMock,
-            return_value=0,
+            return_value=DismissOutcome(),
         ):
             result = await step.execute(ctx)
 
         assert result.success
         assert result.summary == "No bot reviews to dismiss"
+
+    async def test_kept_bot_reviews_are_reported_with_their_reason(self, tmp_path: Path) -> None:
+        """A bot review the gate keeps (unverified summary claims, red CI) says why in the step summary."""
+        from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
+
+        ctx = _make_ctx(tmp_path, pr_number=42)
+        kept = [{"review_id": 7, "reason": "unverified findings", "refs": ["review:7@abcdef12"]}]
+        with patch(
+            "sova.core.steps.resolve_external_reviews._dismiss_bot_reviews",
+            new=AsyncMock(return_value=DismissOutcome(kept=kept)),
+        ):
+            result = await ResolveExternalReviewsStep().execute(ctx)
+
+        assert result.success
+        assert result.summary == "1 bot review kept: unverified findings"
+
+    @pytest.mark.parametrize("outcome", [AsyncMock(return_value=None), AsyncMock(side_effect=RuntimeError("gh"))])
+    async def test_unchecked_dismissal_is_not_reported_as_nothing_to_dismiss(
+        self, tmp_path: Path, outcome: AsyncMock
+    ) -> None:
+        """A read failure is optional for the step, but must not read like a clean, empty check."""
+        from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
+
+        ctx = _make_ctx(tmp_path, pr_number=42)
+        with patch("sova.core.steps.resolve_external_reviews._dismiss_bot_reviews", new=outcome):
+            result = await ResolveExternalReviewsStep().execute(ctx)
+
+        assert result.success
+        assert result.summary == "Could not check bot reviews for dismissal"
 
     async def test_can_skip_without_pr(self, tmp_path: Path) -> None:
         from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
@@ -1113,52 +1146,159 @@ class TestResolveExternalReviewsStep:
 
 
 class TestDismissBotReviews:
-    async def test_dismisses_bot_changes_requested(self) -> None:
-        from sova.core.steps.resolve_external_reviews import _dismiss_bot_reviews
+    """The step's wrapper feeds the shared gate (tests/test_review_threads.py) the PR head, CI and open findings."""
 
-        reviews_json = json.dumps(
-            [
-                {"id": 1001, "state": "CHANGES_REQUESTED", "user": {"login": "coderabbitai[bot]", "type": "Bot"}},
-                {"id": 1002, "state": "APPROVED", "user": {"login": "human-dev", "type": "User"}},
-                {"id": 1003, "state": "CHANGES_REQUESTED", "user": {"login": "human-reviewer", "type": "User"}},
-            ]
+    _MOD = "sova.core.steps.resolve_external_reviews"
+
+    def _snapshot(
+        self,
+        *,
+        thread_resolved: bool,
+        resolved_with: str = f"Addressed. {REPLY_MARKER}",
+        resolver: str = "me",
+        last_author: str = "me",
+        body: str = "",
+        extra_reviews: tuple[dict, ...] = (),
+    ) -> ReviewSnapshot:
+        bot = {"id": 1001, "state": "CHANGES_REQUESTED", "user": {"login": "rabbit[bot]", "type": "Bot"}, "body": body}
+        reviews = [bot, *extra_reviews]
+        thread = {
+            "id": "T1",
+            "isResolved": thread_resolved,
+            "comments": {
+                "nodes": [
+                    {"body": "fix", "author": {"login": "rabbit[bot]"}, "pullRequestReview": {"databaseId": 1001}}
+                ]
+            },
+            "lastComment": {"nodes": [{"body": resolved_with, "author": {"login": last_author}}]},
+            "resolvedBy": {"login": resolver},
+        }
+        return ReviewSnapshot(
+            findings=build_findings([thread], reviews, sova_login="me"),
+            threads={"T1": thread},
+            reviews=reviews,
+            sova_login="me",
         )
 
-        with patch("sova.core.steps.resolve_external_reviews.run", new_callable=AsyncMock) as mock_run:
-            mock_run.side_effect = [
-                MagicMock(success=True, stdout=reviews_json),  # fetch reviews
-                MagicMock(success=True, stdout=""),  # dismiss review 1001
-            ]
-            count = await _dismiss_bot_reviews(42, repo="user/repo")
+    async def _call(self, *, head: str, snapshot: ReviewSnapshot | None, ci: HeadCiState):
+        from sova.core.steps.resolve_external_reviews import _dismiss_bot_reviews
+
+        with (
+            patch(f"{self._MOD}.get_pr_head_sha", new=AsyncMock(return_value=head)),
+            patch(f"{self._MOD}.fetch_review_snapshot", new=AsyncMock(return_value=snapshot)),
+            patch(f"{self._MOD}.read_head_ci_state", new=AsyncMock(return_value=ci)),
+            patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value=None)),
+            patch("sova.adapters.review_threads.run", new_callable=AsyncMock) as mock_run,
+        ):
+            mock_run.return_value = MagicMock(success=True, stdout="", stderr="")
+            outcome = await _dismiss_bot_reviews(42, repo="user/repo")
+        return (None if outcome is None else len(outcome.dismissed)), mock_run
+
+    async def test_dismisses_once_every_thread_is_resolved_on_green_ci(self) -> None:
+        count, mock_run = await self._call(
+            head="a" * 40, snapshot=self._snapshot(thread_resolved=True), ci=HeadCiState(PASSING)
+        )
+        assert count == 1
+        assert "repos/user/repo/pulls/42/reviews/1001/dismissals" in mock_run.call_args.args
+
+    @pytest.mark.parametrize(
+        ("ci", "resolved"),
+        [
+            (HeadCiState(PASSING), False),  # a thread the cycle did not close (unmoved head)
+            (HeadCiState(PENDING), True),  # CI not passing on the head
+        ],
+    )
+    async def test_nothing_is_dismissed_without_every_condition(self, ci: HeadCiState, resolved: bool) -> None:
+        count, mock_run = await self._call(head="a" * 40, snapshot=self._snapshot(thread_resolved=resolved), ci=ci)
+        assert count == 0
+        mock_run.assert_not_awaited()
+
+    async def test_the_pipeline_policy_authorizes_bot_reviews_only(self) -> None:
+        """Every condition met for both, yet only the bot's review is dismissed: a human one is never authorized."""
+        human = {"id": 2002, "state": "CHANGES_REQUESTED", "user": {"login": "maintainer", "type": "User"}, "body": ""}
+        snapshot = self._snapshot(thread_resolved=True, extra_reviews=(human,))
+        count, mock_run = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
 
         assert count == 1
-        dismiss_call = mock_run.call_args_list[1]
-        assert "1001" in dismiss_call[0][4]
-        assert "dismissals" in dismiss_call[0][4]
+        assert [c.args[4] for c in mock_run.await_args_list] == ["repos/user/repo/pulls/42/reviews/1001/dismissals"]
 
-    async def test_skips_human_reviews(self) -> None:
-        from sova.core.steps.resolve_external_reviews import _dismiss_bot_reviews
+    async def test_a_reply_marker_another_login_pasted_keeps_the_review(self) -> None:
+        snapshot = self._snapshot(thread_resolved=True, resolver="pr-author", last_author="pr-author")
+        count, mock_run = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
+        assert count == 0
+        mock_run.assert_not_awaited()
 
-        reviews_json = json.dumps(
-            [
-                {"id": 1001, "state": "CHANGES_REQUESTED", "user": {"login": "human", "type": "User"}},
-            ]
+    async def test_a_body_claim_restating_a_sova_resolved_thread_follows_it(self) -> None:
+        """Platex-style: the body repeats its inline item by file and wording, so the resolved thread verifies it."""
+        thread_snapshot = self._snapshot(thread_resolved=True)
+        thread = thread_snapshot.threads["T1"]
+        thread["path"] = "x.py"
+        thread["comments"]["nodes"][0]["body"] = "leaks a file handle"
+        bot = {**thread_snapshot.reviews[0], "body": "- `x.py` leaks a file handle"}
+        snapshot = ReviewSnapshot(
+            findings=build_findings([thread], [bot], sova_login="me"),
+            threads={"T1": thread},
+            reviews=[bot],
+            sova_login="me",
         )
+        count, _ = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
+        assert count == 1
 
-        with patch("sova.core.steps.resolve_external_reviews.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=True, stdout=reviews_json)
-            count = await _dismiss_bot_reviews(42, repo="user/repo")
-
+    async def test_a_body_claim_of_its_own_keeps_the_review(self) -> None:
+        """The pipeline writes no dispositions: a claim no resolved thread restates stays unverified."""
+        snapshot = self._snapshot(thread_resolved=True, body="- Add a test for the retry path")
+        count, mock_run = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
         assert count == 0
+        mock_run.assert_not_awaited()
 
-    async def test_handles_fetch_failure(self) -> None:
+    async def test_a_bot_review_whose_body_only_points_at_its_threads_is_dismissed(self) -> None:
+        snapshot = self._snapshot(thread_resolved=True, body="Found 1 issue, see inline comments.")
+        count, _ = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
+        assert count == 1
+
+    async def test_an_unexpected_dismissal_error_keeps_the_step_green(self, tmp_path: Path) -> None:
+        from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
+
+        ctx = _make_ctx(tmp_path, pr_number=42)
+        with patch(f"{self._MOD}._dismiss_bot_reviews", new=AsyncMock(side_effect=ValueError("bad data"))):
+            result = await ResolveExternalReviewsStep().execute(ctx)
+
+        assert result.success
+        assert result.summary.startswith("Could not check bot reviews for dismissal")
+
+    @pytest.mark.parametrize(("head", "has_snapshot"), [("a" * 40, False), ("", True)])
+    async def test_unreadable_state_is_reported_as_unchecked(self, head: str, has_snapshot: bool) -> None:
+        """A head or review read failure is None, not a zero that reads as "nothing to dismiss"."""
+        snapshot = self._snapshot(thread_resolved=True) if has_snapshot else None
+        count, mock_run = await self._call(head=head, snapshot=snapshot, ci=HeadCiState(PASSING))
+        assert count is None
+        mock_run.assert_not_awaited()
+
+    async def test_thread_a_person_resolved_without_a_sova_reply_keeps_the_review(self) -> None:
+        snapshot = self._snapshot(thread_resolved=True, resolved_with="won't fix", resolver="someone")
+        count, mock_run = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
+        assert count == 0
+        mock_run.assert_not_awaited()
+
+    async def test_thread_the_reviewer_resolved_itself_counts_as_verified(self) -> None:
+        snapshot = self._snapshot(thread_resolved=True, resolved_with="Thanks, fixed.", resolver="rabbit")
+        count, _ = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
+        assert count == 1
+
+    async def test_head_moved_while_ci_was_read_dismisses_nothing(self) -> None:
         from sova.core.steps.resolve_external_reviews import _dismiss_bot_reviews
 
-        with patch("sova.core.steps.resolve_external_reviews.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=False, stderr="API error")
+        with (
+            patch(f"{self._MOD}.get_pr_head_sha", new=AsyncMock(side_effect=["a" * 40, "b" * 40])),
+            patch(
+                f"{self._MOD}.fetch_review_snapshot", new=AsyncMock(return_value=self._snapshot(thread_resolved=True))
+            ),
+            patch(f"{self._MOD}.read_head_ci_state", new=AsyncMock(return_value=HeadCiState(PASSING))),
+            patch("sova.adapters.review_threads.run", new_callable=AsyncMock) as mock_run,
+        ):
             count = await _dismiss_bot_reviews(42, repo="user/repo")
-
-        assert count == 0
+        assert count is None
+        mock_run.assert_not_awaited()
 
 
 class TestFetchThreadsWithAuthorsFilter:
@@ -1268,44 +1408,6 @@ class TestFetchThreadsWithAuthorsFilter:
             result = await _fetch_coderabbit_threads("user/repo", 42, authors={"x"}, github_user="x")
 
         assert result.thread_ids == []
-
-
-class TestDismissBotReviewsEdgeCases:
-    async def test_handles_bad_json(self) -> None:
-        from sova.core.steps.resolve_external_reviews import _dismiss_bot_reviews
-
-        with patch("sova.core.steps.resolve_external_reviews.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=True, stdout="not json")
-            count = await _dismiss_bot_reviews(42, repo="user/repo")
-
-        assert count == 0
-
-    async def test_handles_non_list_response(self) -> None:
-        from sova.core.steps.resolve_external_reviews import _dismiss_bot_reviews
-
-        with patch("sova.core.steps.resolve_external_reviews.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=True, stdout='{"error": "something"}')
-            count = await _dismiss_bot_reviews(42, repo="user/repo")
-
-        assert count == 0
-
-    async def test_handles_dismiss_failure(self) -> None:
-        from sova.core.steps.resolve_external_reviews import _dismiss_bot_reviews
-
-        reviews_json = json.dumps(
-            [
-                {"id": 1001, "state": "CHANGES_REQUESTED", "user": {"login": "bot[bot]", "type": "Bot"}},
-            ]
-        )
-
-        with patch("sova.core.steps.resolve_external_reviews.run", new_callable=AsyncMock) as mock_run:
-            mock_run.side_effect = [
-                MagicMock(success=True, stdout=reviews_json),
-                MagicMock(success=False, stderr="403 Forbidden"),
-            ]
-            count = await _dismiss_bot_reviews(42, repo="user/repo")
-
-        assert count == 0
 
 
 # ---------------------------------------------------------------------------

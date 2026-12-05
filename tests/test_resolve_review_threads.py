@@ -14,30 +14,100 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.adapters.base import PRReview
+from sova.adapters.review_threads import (
+    REPLY_MARKER,
+    SUMMARY_ALREADY_POSTED,
+    SUMMARY_FAILED,
+    SUMMARY_POSTED,
+    DismissOutcome,
+    finish_address_cycle,
+    format_thread_reply,
+    thread_already_replied,
+)
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.core.steps.resolve_review_threads import (
     ResolveReviewThreadsStep,
-    _already_replied,
     _head_moved,
     _local_head,
-    _post_address_summary,
     _remote_tip,
-    _reply_and_resolve,
+    finish_cycle_for_context,
 )
 from sova.core.workflow import WorkflowEngine
+from sova.git.head_ci import PENDING, HeadCiState
 
 _BASE = "1111111111111111111111111111111111111111"
 _HEAD = "892372e3512475e42638ffe7cab9a14d0734a2b5"
 _MOD = "sova.core.steps.resolve_review_threads"
+_DISMISS = "sova.core.steps.resolve_external_reviews._dismiss_bot_reviews"
+_EXT = "sova.adapters.external_reviews"
+_ME = "xsovad06"  # the configured github_user every reply in these tests is posted as
 
 
 @pytest.fixture(autouse=True)
 def _no_gh_env_lookup():
-    """``_remote_tip`` resolves the gh identity (``gh auth token --user X``); answer None instead of spawning gh."""
-    with patch(f"{_MOD}.resolve_gh_env", new=AsyncMock(return_value=None)):
+    """``_remote_tip`` resolves the gh identity (``gh auth token --user X``); answer None instead of spawning gh.
+
+    The summary's CI line reads the head's checks through gh too; it answers "pending" here, and the review
+    list the cycle reads for its round and on-head dedup answers as no reviews (a test patches it again).
+    """
+    with (
+        patch(f"{_MOD}.resolve_gh_env", new=AsyncMock(return_value=None)),
+        patch(f"{_MOD}.read_head_ci_state", new=AsyncMock(return_value=HeadCiState(PENDING))),
+        patch("sova.adapters.review_threads.fetch_pr_reviews", new=AsyncMock(return_value=[])),
+    ):
         yield
+
+
+async def _post_address_summary(
+    ctx: ExecutionContext, head_sha: str | None, *, head_moved: bool, reviews: list[dict] | None | Exception = None
+) -> str:
+    """Run the pipeline step's own cycle (``finish_cycle_for_context``) and return the summary status it reached.
+
+    ``head_moved`` shapes the git stub (a pushed, changed head or an unchanged one); ``reviews`` is what the REST
+    review read returns (an exception fails both attempts, None leaves the autouse empty list).
+    """
+    from sova.adapters import review_threads
+
+    statuses: list[str] = []
+    real = review_threads.post_address_summary
+
+    async def spy(*args: object, **kwargs: object) -> str:
+        statuses.append(await real(*args, **kwargs))
+        return statuses[-1]
+
+    git = _git(head=head_sha, remote=head_sha, diff_rc=1) if head_moved else _git(head=head_sha, diff_rc=0)
+    fetch = AsyncMock(side_effect=reviews) if isinstance(reviews, Exception) else AsyncMock(return_value=reviews or [])
+    with (
+        patch(f"{_MOD}.run", new=git),
+        patch("sova.adapters.review_threads.post_address_summary", new=spy),
+        patch("sova.adapters.review_threads.fetch_pr_reviews", new=fetch),
+        patch(f"{_EXT}.fetch_review_threads", new=AsyncMock(return_value=[])),
+    ):
+        result = await finish_cycle_for_context(ctx)
+    if statuses:
+        return statuses[-1]
+    return SUMMARY_ALREADY_POSTED if result.success else SUMMARY_FAILED
+
+
+def _summary_review(head: str, login: str = _ME) -> dict:
+    return {"id": 9, "state": "COMMENTED", "user": {"login": login}, "body": f"<!-- sova-addressed: sha={head} -->"}
+
+
+async def _reply_and_resolve(ctx: ExecutionContext, head_sha: str) -> tuple[int, int]:
+    """The shared cycle helper on a moved head; returns (replied, resolved)."""
+    result = await finish_address_cycle(
+        adapter=ctx.adapter,
+        repo=ctx.repo,
+        pr_number=ctx.pr_number,
+        github_user=ctx.config.github_user,
+        head_sha=head_sha,
+        head_moved=True,
+        thread_ids=ctx.addressed_review_thread_ids,
+        findings=ctx.addressed_review_findings,
+    )
+    return result.replied, result.resolved
 
 
 def _ctx(findings: list[dict], tmp_path: Path, *, threads: list[str] | None = None) -> ExecutionContext:
@@ -80,8 +150,15 @@ def _git(head: str | None = _HEAD, remote: str | None = _HEAD, diff_rc: int = 1)
     return AsyncMock(side_effect=fake)
 
 
-def _thread(thread_id: str, *, resolved: bool = False, outdated: bool = False, last_body: str | None = None) -> dict:
-    last = [{"body": last_body}] if last_body is not None else []
+def _thread(
+    thread_id: str,
+    *,
+    resolved: bool = False,
+    outdated: bool = False,
+    last_body: str | None = None,
+    last_author: str = _ME,
+) -> dict:
+    last = [{"body": last_body, "author": {"login": last_author}}] if last_body is not None else []
     return {
         "id": thread_id,
         "isResolved": resolved,
@@ -191,16 +268,20 @@ class TestLocalHeadAndRemoteTip:
 
 
 class TestAlreadyReplied:
-    def test_matches_the_last_comment_body(self) -> None:
-        assert _already_replied(_thread("t1", last_body="  Addressed in `abc1234`.\n"), "Addressed in `abc1234`.")
+    def test_matches_a_last_comment_carrying_the_reply_marker(self) -> None:
+        assert thread_already_replied(_thread("t1", last_body=format_thread_reply(_HEAD)), sova_login=_ME)
 
     def test_other_last_comment_does_not_match(self) -> None:
-        assert not _already_replied(_thread("t1", last_body="please fix"), "Addressed in `abc1234`.")
+        assert not thread_already_replied(_thread("t1", last_body="Addressed in `abc1234`. please fix"), sova_login=_ME)
+
+    def test_a_marker_another_login_pasted_does_not_match(self) -> None:
+        pasted = _thread("t1", last_body=format_thread_reply(_HEAD), last_author="someone-else")
+        assert not thread_already_replied(pasted, sova_login=_ME)
 
     def test_thread_without_comments_does_not_match(self) -> None:
-        assert not _already_replied(_thread("t1"), "Addressed in `abc1234`.")
-        assert not _already_replied({"id": "t1", "lastComment": None}, "Addressed in `abc1234`.")
-        assert not _already_replied({"id": "t1", "lastComment": {"nodes": [{"body": None}]}}, "x")
+        assert not thread_already_replied(_thread("t1"), sova_login=_ME)
+        assert not thread_already_replied({"id": "t1", "lastComment": None}, sova_login=_ME)
+        assert not thread_already_replied({"id": "t1", "lastComment": {"nodes": [{"body": None}]}}, sova_login=_ME)
 
 
 class TestPostAddressSummary:
@@ -209,7 +290,7 @@ class TestPostAddressSummary:
         ctx = _ctx([{"file": "a.py", "line": 1, "severity": 5, "description": "bug"}], tmp_path)
         posted = await _post_address_summary(ctx, _HEAD, head_moved=True)
 
-        assert posted is True
+        assert posted == SUMMARY_POSTED
         ctx.adapter.post_pr_review.assert_awaited_once()
         args, kwargs = ctx.adapter.post_pr_review.call_args
         assert args[0] == 1063
@@ -222,21 +303,23 @@ class TestPostAddressSummary:
     @pytest.mark.asyncio
     async def test_round_counts_earlier_summaries(self, tmp_path: Path) -> None:
         ctx = _ctx([{"file": "a.py", "line": 1, "description": "bug"}], tmp_path)
-        ctx.adapter.get_pr_reviews = AsyncMock(
-            return_value=[
-                PRReview("me", "COMMENTED", "<!-- sova-review: revise -->", "2026-09-17T21:00:00Z", False),
-                PRReview(
-                    "me",
-                    "COMMENTED",
-                    "<!-- sova-addressed: sha=abcdef1 -->\n## Address Review: Round 1",
-                    "2026-09-17T22:00:00Z",
-                    False,
-                ),
-            ]
-        )
-        await _post_address_summary(ctx, _HEAD, head_moved=True)
+        reviews = [
+            {"id": 8, "state": "COMMENTED", "user": {"login": _ME}, "body": "<!-- sova-review: revise -->"},
+            _summary_review("abcdef1"),
+        ]
+        await _post_address_summary(ctx, _HEAD, head_moved=True, reviews=reviews)
 
         assert "## Address Review: Round 2" in ctx.adapter.post_pr_review.call_args.kwargs["body"]
+
+    @pytest.mark.asyncio
+    async def test_a_marker_another_login_pasted_neither_counts_nor_suppresses(self, tmp_path: Path) -> None:
+        ctx = _ctx([{"file": "a.py", "line": 1, "description": "bug"}], tmp_path)
+        posted = await _post_address_summary(
+            ctx, _HEAD, head_moved=True, reviews=[_summary_review(_HEAD, login="someone")]
+        )
+
+        assert posted == SUMMARY_POSTED
+        assert "## Address Review: Round 1" in ctx.adapter.post_pr_review.call_args.kwargs["body"]
 
     @pytest.mark.asyncio
     async def test_findings_free_cycle_still_posts_its_marker(self, tmp_path: Path) -> None:
@@ -244,7 +327,7 @@ class TestPostAddressSummary:
         ctx = _ctx([], tmp_path)
         posted = await _post_address_summary(ctx, _HEAD, head_moved=True)
 
-        assert posted is True
+        assert posted == SUMMARY_POSTED
         body = ctx.adapter.post_pr_review.call_args.kwargs["body"]
         assert body.startswith(f"<!-- sova-addressed: sha={_HEAD} -->")
         assert "No review findings were pending" in body
@@ -253,52 +336,64 @@ class TestPostAddressSummary:
     async def test_marker_already_on_pushed_head_is_not_posted_twice(self, tmp_path: Path) -> None:
         """A resumed run whose first attempt already posted the marker must not post a second one."""
         ctx = _ctx([{"file": "a.py", "line": 1, "description": "bug"}], tmp_path)
-        ctx.adapter.get_pr_reviews = AsyncMock(
-            return_value=[
-                PRReview("me", "COMMENTED", f"<!-- sova-addressed: sha={_HEAD} -->", "2026-09-17T22:00:00Z", False)
-            ]
-        )
-        posted = await _post_address_summary(ctx, _HEAD, head_moved=True)
+        posted = await _post_address_summary(ctx, _HEAD, head_moved=True, reviews=[_summary_review(_HEAD)])
 
-        assert posted is True
+        assert posted == SUMMARY_ALREADY_POSTED
         ctx.adapter.post_pr_review.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_unmoved_head_posts_even_with_a_marker_on_it(self, tmp_path: Path) -> None:
         """Two no-op cycles on one head are two cycles: the second must still count against the budget."""
         ctx = _ctx([], tmp_path)
-        ctx.adapter.get_pr_reviews = AsyncMock(
-            return_value=[
-                PRReview("me", "COMMENTED", f"<!-- sova-addressed: sha={_HEAD} -->", "2026-09-17T22:00:00Z", False)
-            ]
-        )
-        posted = await _post_address_summary(ctx, _HEAD, head_moved=False)
+        posted = await _post_address_summary(ctx, _HEAD, head_moved=False, reviews=[_summary_review(_HEAD)])
 
-        assert posted is True
+        assert posted == SUMMARY_POSTED
         ctx.adapter.post_pr_review.assert_awaited_once()
-        assert "## Address Review: Round 2" in ctx.adapter.post_pr_review.call_args.kwargs["body"]
+        body = ctx.adapter.post_pr_review.call_args.kwargs["body"]
+        assert "## Address Review: Round 2" in body
+        # An unpushed head is no verified PR head: its summary states no CI line.
+        assert "CI on" not in body
 
     @pytest.mark.asyncio
     async def test_post_failure_is_non_fatal_and_reported(self, tmp_path: Path) -> None:
         ctx = _ctx([{"file": "a.py", "line": 1, "description": "bug"}], tmp_path)
         ctx.adapter.post_pr_review = AsyncMock(side_effect=RuntimeError("gh exploded"))
 
-        assert await _post_address_summary(ctx, _HEAD, head_moved=True) is False
+        assert await _post_address_summary(ctx, _HEAD, head_moved=True) == SUMMARY_FAILED
 
     @pytest.mark.asyncio
-    async def test_round_lookup_failure_still_posts_the_summary(self, tmp_path: Path) -> None:
+    async def test_round_lookup_failure_still_posts_an_unpushed_cycle_summary(self, tmp_path: Path) -> None:
+        """No dedup is needed for an unmoved head, so a failed lookup only costs the round number."""
         ctx = _ctx([{"file": "a.py", "line": 1, "description": "bug"}], tmp_path)
         ctx.adapter.get_pr_reviews = AsyncMock(side_effect=RuntimeError("gh exploded"))
+        unreadable = RuntimeError("gh exploded")
 
-        assert await _post_address_summary(ctx, _HEAD, head_moved=True) is True
+        assert await _post_address_summary(ctx, _HEAD, head_moved=False, reviews=unreadable) == SUMMARY_POSTED
         ctx.adapter.post_pr_review.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_round_lookup_failure_fails_when_a_retry_must_be_recognized(self, tmp_path: Path) -> None:
+        """A moved head's summary may already be on the PR: posting blind could post it twice."""
+        ctx = _ctx([{"file": "a.py", "line": 1, "description": "bug"}], tmp_path)
+        unreadable = RuntimeError("gh exploded")
+
+        assert await _post_address_summary(ctx, _HEAD, head_moved=True, reviews=unreadable) == SUMMARY_FAILED
+        ctx.adapter.post_pr_review.assert_not_awaited()
+        assert not ctx.address_summary_posted
+
+    @pytest.mark.asyncio
+    async def test_egress_blocked_post_is_a_failure(self, tmp_path: Path) -> None:
+        ctx = _ctx([{"file": "a.py", "line": 1, "description": "bug"}], tmp_path)
+        ctx.adapter.post_pr_review = AsyncMock(return_value=False)
+
+        assert await _post_address_summary(ctx, _HEAD, head_moved=False) == SUMMARY_FAILED
 
     @pytest.mark.asyncio
     async def test_unknown_head_leaves_marker_unanchored(self, tmp_path: Path) -> None:
         ctx = _ctx([{"file": "a.py", "line": 1, "description": "bug"}], tmp_path)
         posted = await _post_address_summary(ctx, None, head_moved=False)
 
-        assert posted is True
+        assert posted == SUMMARY_POSTED
         assert ctx.adapter.post_pr_review.call_args.kwargs["body"].startswith("<!-- sova-addressed -->")
 
 
@@ -318,7 +413,7 @@ class TestReplyAndResolve:
 
         assert (replied, resolved) == (2, 2)
         assert [c.args[0] for c in reply.await_args_list] == ["t1", "t2"]
-        assert reply.await_args_list[0].args[1] == f"Addressed in `{_HEAD[:7]}`."
+        assert reply.await_args_list[0].args[1] == f"Addressed in `{_HEAD[:7]}`.\n\n{REPLY_MARKER}"
         assert [c.args[0] for c in resolve.await_args_list] == ["t1", "t2"]
 
     @pytest.mark.asyncio
@@ -380,7 +475,7 @@ class TestReplyAndResolve:
     async def test_thread_already_replied_to_is_resolved_without_a_second_reply(self, tmp_path: Path) -> None:
         """An earlier attempt replied but did not resolve: the resume resolves, it does not reply again."""
         ctx = _ctx([], tmp_path, threads=["t1", "t2"])
-        replied_body = f"Addressed in `{_HEAD[:7]}`."
+        replied_body = format_thread_reply(_HEAD)
         with (
             patch(
                 "sova.adapters.external_reviews.fetch_review_threads",
@@ -432,7 +527,7 @@ class TestStepExecute:
             result = await ResolveReviewThreadsStep().execute(ctx)
 
         assert result.success is True
-        assert result.summary == "1 threads resolved, address summary posted"
+        assert result.summary == "1 thread resolved, address summary posted"
         reply_mock.assert_awaited_once()
         resolve_mock.assert_awaited_once()
         ctx.adapter.post_pr_review.assert_awaited_once()
@@ -508,7 +603,7 @@ class TestStepExecute:
             result = await ResolveReviewThreadsStep().execute(ctx)
 
         assert result.success is True
-        assert result.summary == "address summary posted"
+        assert result.summary == "1 thread left open (the reply or resolve failed), address summary posted"
         ctx.adapter.post_pr_review.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -689,7 +784,10 @@ class TestOverrideWithoutTheStep:
         engine = WorkflowEngine(steps=[self._fake_address(), ResolveExternalReviewsStep()], ctx=ctx)
         with (
             patch(f"{_MOD}.run", new=_git()),
-            patch("sova.core.steps.resolve_external_reviews._dismiss_bot_reviews", new=AsyncMock(return_value=0)),
+            patch(
+                "sova.core.steps.resolve_external_reviews._dismiss_bot_reviews",
+                new=AsyncMock(return_value=DismissOutcome()),
+            ),
             patch(
                 "sova.adapters.external_reviews.fetch_review_threads",
                 new=AsyncMock(return_value=[_thread("t1")]),
@@ -712,12 +810,46 @@ class TestOverrideWithoutTheStep:
         ctx.adapter.post_pr_review = AsyncMock(side_effect=RuntimeError("GitHub unavailable"))
         with (
             patch(f"{_MOD}.run", new=_git()),
-            patch("sova.core.steps.resolve_external_reviews._dismiss_bot_reviews", new=AsyncMock(return_value=0)),
+            patch(
+                "sova.core.steps.resolve_external_reviews._dismiss_bot_reviews",
+                new=AsyncMock(return_value=DismissOutcome()),
+            ),
         ):
             result = await ResolveExternalReviewsStep().execute(ctx)
 
         assert result.success is False
         assert result.summary == "Could not post address summary"
+
+    @pytest.mark.asyncio
+    async def test_fallback_resolves_threads_before_bot_review_dismissal(self, tmp_path: Path) -> None:
+        """Dismissal requires every finding closed, so it must see the threads the fallback just resolved."""
+        from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
+
+        order: list[str] = []
+
+        async def resolve(*_args: object, **_kwargs: object) -> bool:
+            order.append("resolve")
+            return True
+
+        async def dismiss(*_args: object, **_kwargs: object) -> DismissOutcome:
+            order.append("dismiss")
+            return DismissOutcome()
+
+        ctx = _ctx([{"file": "a.py", "line": 1, "description": "bug"}], tmp_path, threads=["t1"])
+        with (
+            patch(f"{_MOD}.run", new=_git()),
+            patch("sova.core.steps.resolve_external_reviews._dismiss_bot_reviews", new=dismiss),
+            patch(
+                "sova.adapters.external_reviews.fetch_review_threads",
+                new=AsyncMock(return_value=[_thread("t1")]),
+            ),
+            patch("sova.adapters.external_reviews.reply_to_review_thread", new=AsyncMock(return_value=True)),
+            patch("sova.adapters.external_reviews.resolve_review_thread", new=resolve),
+        ):
+            result = await ResolveExternalReviewsStep().execute(ctx)
+
+        assert result.success is True
+        assert order == ["resolve", "dismiss"]
 
     @pytest.mark.asyncio
     async def test_default_pipeline_does_not_post_a_second_marker(self, tmp_path: Path) -> None:
@@ -726,7 +858,10 @@ class TestOverrideWithoutTheStep:
         ctx = _ctx([{"file": "a.py", "line": 1, "description": "bug"}], tmp_path, threads=["t1"])
         with (
             patch(f"{_MOD}.run", new=_git()),
-            patch("sova.core.steps.resolve_external_reviews._dismiss_bot_reviews", new=AsyncMock(return_value=0)),
+            patch(
+                "sova.core.steps.resolve_external_reviews._dismiss_bot_reviews",
+                new=AsyncMock(return_value=DismissOutcome()),
+            ),
             patch(
                 "sova.adapters.external_reviews.fetch_review_threads",
                 new=AsyncMock(return_value=[_thread("t1")]),
@@ -745,7 +880,10 @@ class TestOverrideWithoutTheStep:
 
         ctx = _ctx([], tmp_path)
         ctx.pipeline_variant = "developer"
-        with patch("sova.core.steps.resolve_external_reviews._dismiss_bot_reviews", new=AsyncMock(return_value=0)):
+        with patch(
+            "sova.core.steps.resolve_external_reviews._dismiss_bot_reviews",
+            new=AsyncMock(return_value=DismissOutcome()),
+        ):
             await ResolveExternalReviewsStep().execute(ctx)
 
         ctx.adapter.post_pr_review.assert_not_awaited()
