@@ -246,8 +246,10 @@ class TaskAdapter(ABC):
         event: str,
         comments: list[dict],
         fallback_body: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Post a review on a pull request with optional inline comments (egress-filtered).
+
+        Returns False when the egress filter blocked the post (nothing was sent), True once it was posted.
 
         ``fallback_body`` is used instead of ``body`` if the implementation needs to
         retry without inline comments (e.g. GitHub rejecting a comment's line/position):
@@ -258,14 +260,14 @@ class TaskAdapter(ABC):
         filtered_body = filter_egress(body, mode=mode, destination="post_pr_review.body")
         if filtered_body is None:
             _log.warning(_EGRESS_BLOCKED, method="post_pr_review", pr=pr_number)
-            return
+            return False
 
         filtered_fallback_body = filtered_body
         if fallback_body is not None and fallback_body != body:
             filtered_fallback_body = filter_egress(fallback_body, mode=mode, destination="post_pr_review.fallback_body")
             if filtered_fallback_body is None:
                 _log.warning(_EGRESS_BLOCKED, method="post_pr_review.fallback_body", pr=pr_number)
-                return
+                return False
 
         filtered_comments = []
         for comment in comments:
@@ -273,12 +275,13 @@ class TaskAdapter(ABC):
             filtered_comment_body = filter_egress(comment_body, mode=mode, destination="post_pr_review.comment")
             if filtered_comment_body is None:
                 _log.warning(_EGRESS_BLOCKED, method="post_pr_review.comment", pr=pr_number)
-                return
+                return False
             filtered_comments.append({**comment, "body": filtered_comment_body})
 
         await self._do_post_pr_review(
             pr_number, filtered_body, event, filtered_comments, fallback_body=filtered_fallback_body
         )
+        return True
 
     @abstractmethod
     async def _do_post_pr_review(
