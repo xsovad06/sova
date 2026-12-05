@@ -1,18 +1,21 @@
 """Step: Resolve review threads (reply to and resolve the addressed threads, post the address summary after push).
 
-Runs directly after ``push`` and before CI, and reads no CI state and calls no LLM. A pushed fix is
+Runs directly after ``push`` and before CI, never waits on CI (it reads the head's CI state only to state it in
+the summary) and calls no LLM. A pushed fix is
 what answers a finding, not a green build: ``resolve_next_action()`` ranks ``ci_failed`` above every
 thread and verdict rule, so resolving early cannot make a red PR look ready, and putting the step
-ahead of ``monitor_ci`` means a CI timeout can no longer strand the threads or the cycle record.
+ahead of ``monitor_ci`` means a CI timeout can no longer strand the threads or the cycle record. The replies,
+resolutions and summary go through ``sova.adapters.review_threads``, the same helpers ``sova finish-address`` uses.
 """
 
 from __future__ import annotations
 
+from sova.adapters.review_threads import finish_address_cycle
 from sova.core.context import ExecutionContext
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.git.head_ci import read_head_ci_state
 from sova.utils.gh import resolve_gh_env
 from sova.utils.logging import get_logger
-from sova.utils.review_markers import SOVA_ADDRESSED_MARKER_RE, format_address_summary
 from sova.utils.shell import run
 
 log = get_logger(component="step.resolve_review_threads")
@@ -84,99 +87,20 @@ async def _head_moved(ctx: ExecutionContext, head_sha: str | None) -> bool:
     return await _remote_tip(ctx) == head_sha
 
 
-def _already_replied(thread: dict, reply_body: str) -> bool:
-    """True when the thread's last comment is this cycle's reply, left by an attempt that did not resolve it."""
-    nodes = (thread.get("lastComment") or {}).get("nodes") or []
-    last = next(iter(reversed(nodes)), None)
-    return last is not None and (last.get("body") or "").strip() == reply_body
-
-
-async def _reply_and_resolve(ctx: ExecutionContext, head_sha: str) -> tuple[int, int]:
-    """Reply to and resolve each addressed thread still open. Returns (replied, resolved).
-
-    A thread a human already resolved is left alone and not counted. A failed reply or resolve is logged
-    and the loop moves on, so one bad thread cannot keep the summary from being posted. A thread whose
-    reply failed is left open rather than closed with no explanation. A thread whose last comment already is
-    this cycle's reply (an earlier attempt replied but did not resolve) is resolved without a second reply.
-    """
-    from sova.adapters.external_reviews import fetch_review_threads, reply_to_review_thread, resolve_review_thread
-
-    threads = await fetch_review_threads(ctx.repo, ctx.pr_number, github_user=ctx.config.github_user)
-    if threads is None:
-        log.warning("step.resolve_review_threads.thread_fetch_failed", pr=ctx.pr_number)
-        return 0, 0
-    open_threads = {t["id"]: t for t in threads if t.get("id") and not t.get("isResolved")}
-
-    reply_body = f"Addressed in `{head_sha[:7]}`."
-    replied = resolved = 0
-    for thread_id in ctx.addressed_review_thread_ids:
-        thread = open_threads.get(thread_id)
-        if thread is None:
-            log.info("step.resolve_review_threads.thread_not_open", thread_id=thread_id)
-            continue
-        if _already_replied(thread, reply_body):
-            log.info("step.resolve_review_threads.reply_already_posted", thread_id=thread_id)
-        elif await reply_to_review_thread(thread_id, reply_body, github_user=ctx.config.github_user):
-            replied += 1
-        else:
-            continue
-        if await resolve_review_thread(thread_id, github_user=ctx.config.github_user):
-            resolved += 1
-    return replied, resolved
-
-
-async def _post_address_summary(ctx: ExecutionContext, head_sha: str | None, *, head_moved: bool) -> bool:
-    """Post the ``## Address Review`` summary as a COMMENT-state review on the PR.
-
-    The autonomous counterpart of ``/address-pr`` step 15. The dashboard reads the marker from the PR's
-    review list to tell that the standing SOVA verdict has been addressed, so without this post a
-    pipeline-addressed PR keeps showing "SOVA Changes Requested".
-
-    Posted for every cycle, including one whose ``addressed_review_findings`` is empty (the "drained the
-    pending documentation queue" outcome) and one whose head did not move (rendered as "No changes were
-    pushed", listing no finding as addressed, with no reply and no thread resolved). The marker is what
-    ``parse_review_history()`` counts into ``address_cycles``, which bounds the Reviewer -> Developer chain
-    via ``pipeline.max_address_review_cycles``: skipping it for a cycle that changed nothing would hide that
-    cycle from the budget and let the chain repeat it forever. ``format_address_summary()`` renders the empty
-    case with its own sentence instead of an empty table.
-
-    An earlier attempt of this same cycle (a resumed run) that already posted it is recognised by the cycle's
-    ``address_summary_posted`` flag, and by a marker already on the pushed head when the head moved. Without
-    a move the head is not new and a marker on it may belong to a previous cycle, so only the flag applies.
-
-    Never raises: a failed post is logged and returns False so the caller can fail the pipeline step.
-    """
-    if ctx.address_summary_posted:
-        log.info("step.resolve_review_threads.summary_already_posted", pr=ctx.pr_number)
-        return True
-    round_no = 1
+async def _ci_line(ctx: ExecutionContext, head_sha: str | None) -> str | None:
+    """The summary's sentence on the head's CI state at posting time, or None when the head is unknown."""
+    if not head_sha:
+        return None
     try:
-        reviews = await ctx.adapter.get_pr_reviews(ctx.pr_number)
-        markers = [m for m in (SOVA_ADDRESSED_MARKER_RE.search(r.body or "") for r in reviews) if m]
-        round_no += len(markers)
-        if head_moved and head_sha and any((m.group(1) or "").lower() == head_sha.lower() for m in markers):
-            log.info("step.resolve_review_threads.summary_already_posted", pr=ctx.pr_number, head=head_sha[:7])
-            ctx.address_summary_posted = True
-            return True
-    except Exception:  # noqa: BLE001 (round numbering is cosmetic; adapter raises AdapterError/ValueError too)
-        log.debug("step.resolve_review_threads.round_lookup_failed", pr=ctx.pr_number, exc_info=True)
-
-    # A cycle whose fixes did not reach the remote branch still posts the marker (the budget counts it) but
-    # lists nothing as addressed.
-    findings = ctx.addressed_review_findings if head_moved else []
-    body = format_address_summary(findings, head_sha=head_sha, round_no=round_no, pushed=head_moved)
-    try:
-        await ctx.adapter.post_pr_review(ctx.pr_number, body=body, event="COMMENT", comments=[])
-    except Exception:  # noqa: BLE001 (adapter raises AdapterError/ValueError too; stay fail-open)
-        log.warning("step.resolve_review_threads.summary_post_failed", pr=ctx.pr_number, exc_info=True)
-        return False
-    ctx.address_summary_posted = True
-    log.info("step.resolve_review_threads.summary_posted", pr=ctx.pr_number, findings=len(findings), round=round_no)
-    return True
+        state = await read_head_ci_state(head_sha, repo=ctx.repo, github_user=ctx.config.github_user)
+    except Exception:  # noqa: BLE001 (the CI line is informational; the summary must still post)
+        log.warning("step.resolve_review_threads.ci_state_failed", exc_info=True)
+        return None
+    return state.describe(head_sha)
 
 
-async def finish_address_cycle(ctx: ExecutionContext) -> StepResult:
-    """Reply to and resolve the cycle's addressed threads and post its summary marker.
+async def finish_cycle_for_context(ctx: ExecutionContext) -> StepResult:
+    """Map the pipeline's context onto the shared ``finish_address_cycle()`` helper.
 
     Shared by ``ResolveReviewThreadsStep`` (right after ``push``) and ``ResolveExternalReviewsStep``, which
     runs it as a fallback for a persisted ``[pipelines] address_review`` override that predates this step.
@@ -198,28 +122,25 @@ async def finish_address_cycle(ctx: ExecutionContext) -> StepResult:
 
     head_sha = await _local_head(ctx)
     head_moved = await _head_moved(ctx, head_sha)
-
-    replied = resolved = 0
     if not head_moved:
         log.info("step.resolve_review_threads.head_unmoved", pr=ctx.pr_number, head=(head_sha or "")[:7])
-    elif ctx.addressed_review_thread_ids and head_sha:
-        try:
-            replied, resolved = await _reply_and_resolve(ctx, head_sha)
-        except Exception:  # noqa: BLE001 (thread resolution is best effort; the summary must still post)
-            log.warning("step.resolve_review_threads.thread_resolution_failed", pr=ctx.pr_number, exc_info=True)
-            replied = resolved = 0
-        log.info("step.resolve_review_threads.threads_resolved", replied=replied, resolved=resolved)
 
-    summary_posted = await _post_address_summary(ctx, head_sha, head_moved=head_moved)
-    if not summary_posted:
-        return StepResult(success=False, summary="Could not post address summary")
-
-    parts = []
-    if resolved:
-        parts.append(f"{resolved} threads resolved")
-    if summary_posted:
-        parts.append("address summary posted")
-    return StepResult(success=True, summary=", ".join(parts) if parts else "No review threads to resolve")
+    result = await finish_address_cycle(
+        adapter=ctx.adapter,
+        repo=ctx.repo,
+        pr_number=ctx.pr_number,
+        github_user=ctx.config.github_user,
+        head_sha=head_sha,
+        head_moved=head_moved,
+        thread_ids=list(ctx.addressed_review_thread_ids),
+        findings=list(ctx.addressed_review_findings),
+        summary_already_posted=ctx.address_summary_posted,
+        # A summary an earlier attempt posted is not posted again, so its CI line is never read.
+        ci_line=None if ctx.address_summary_posted else await _ci_line(ctx, head_sha),
+    )
+    if result.summary_posted:
+        ctx.address_summary_posted = True
+    return StepResult(success=result.success, summary=result.summary)
 
 
 class ResolveReviewThreadsStep(BaseStep):
@@ -227,7 +148,7 @@ class ResolveReviewThreadsStep(BaseStep):
     max_retries = 0
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
-        return await finish_address_cycle(ctx)
+        return await finish_cycle_for_context(ctx)
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
         return GateCheckResult(passed=True)

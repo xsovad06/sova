@@ -45,7 +45,7 @@ COMMAND_PHASES: dict[str, tuple[str, ...]] = {
         "cleanup",
         "report",
     ),
-    "address-pr": ("fix", "squash-rebase", "push-ci-wait", "threads-summary"),
+    "address-pr": ("fix", "squash-rebase", "push", "threads-summary", "ci-wait"),
 }
 
 # An `echo` of the marker as a command of its own: at a line start or after

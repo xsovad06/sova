@@ -1,0 +1,184 @@
+"""The CI state of one commit, read and awaited through head-bound check lookups.
+
+Shared by ``sova finish-address`` (the summary line and ``--wait-ci``) and the address-review pipeline's
+summary and bot-review dismissal, so both read the same answer for the same commit. Bound to a SHA through
+:func:`sova.git.pr.get_ci_checks_for_sha`, never to whatever the PR reports, so a poll right after a push
+can never see the previous commit's green checks.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+from sova.git.pr import CheckConclusion, CICheck, UnknownCommitError, get_ci_checks_for_sha
+from sova.utils.logging import get_logger
+
+log = get_logger(component="git.head_ci")
+
+# The same budget the /address-pr command has always given CI: a full test suite routinely runs longer than 15 min.
+CI_WAIT_TIMEOUT_SECONDS = 1800
+CI_POLL_INTERVAL_SECONDS = 30
+
+PASSING = "passing"
+FAILING = "failing"
+PENDING = "pending"
+UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class HeadCiState:
+    """The CI state of one commit: passing, failing, pending or unknown (the checks could not be read).
+
+    ``cancelled`` names the failing checks that were cancelled rather than failed, and ``head_moved`` says a
+    wait stopped because the commit is no longer the PR's head (its state then describes a superseded commit).
+    """
+
+    state: str
+    failing: tuple[str, ...] = ()
+    pending: tuple[str, ...] = ()
+    cancelled: tuple[str, ...] = ()
+    head_moved: bool = False
+
+    @property
+    def passing(self) -> bool:
+        return self.state == PASSING
+
+    def describe(self, head_sha: str) -> str:
+        """One sentence for the address summary, for example "CI on `abc1234`: failing (lint, test)."."""
+        short = head_sha[:7]
+        if self.state == PASSING:
+            return f"CI on `{short}`: passing."
+        if self.state == FAILING:
+            return f"CI on `{short}`: failing ({', '.join(self.failing)})."
+        if self.state == PENDING:
+            names = ", ".join(self.pending) if self.pending else "no checks reported yet"
+            return f"CI on `{short}`: pending ({names})."
+        return f"CI on `{short}`: unknown (the checks could not be read)."
+
+    def to_dict(self) -> dict:
+        data = {"state": self.state, "failing": list(self.failing), "pending": list(self.pending)}
+        if self.head_moved:
+            data["head_moved"] = True
+        return data
+
+
+def _is_cancelled(check: CICheck) -> bool:
+    return check.is_completed and check.conclusion == CheckConclusion.CANCELLED
+
+
+def _is_failing(check: CICheck) -> bool:
+    return check.is_failed or _is_cancelled(check)
+
+
+def classify_checks(checks: list[CICheck] | None) -> HeadCiState:
+    """Fold a commit's checks into one state. A failing check wins over pending ones.
+
+    ``None`` (the lookup failed) is unknown. An empty list is pending: GitHub has not registered the
+    commit's checks yet, which is not the same as having none to pass. A completed check with no conclusion
+    is pending too: it has not said it passed.
+    """
+    if checks is None:
+        return HeadCiState(UNKNOWN)
+    failing = tuple(sorted(c.name for c in checks if _is_failing(c)))
+    pending = tuple(sorted(c.name for c in checks if not c.is_completed or c.conclusion is None))
+    if failing:
+        cancelled = tuple(sorted(c.name for c in checks if _is_cancelled(c) and not c.is_failed))
+        return HeadCiState(FAILING, failing=failing, pending=pending, cancelled=cancelled)
+    if pending or not checks:
+        return HeadCiState(PENDING, pending=pending)
+    return HeadCiState(PASSING)
+
+
+async def read_head_ci_state(sha: str, *, repo: str, github_user: str = "") -> HeadCiState:
+    """The current CI state of ``sha``. Never raises: an unreadable or unknown commit is ``unknown``.
+
+    Cancellation (a ``BaseException``) still propagates, so a bounded wait can stop a read in flight.
+    """
+    try:
+        checks = await get_ci_checks_for_sha(sha, repo=repo, github_user=github_user)
+    except UnknownCommitError:
+        log.warning("git.head_ci.unknown_commit", sha=sha[:8])
+        return HeadCiState(UNKNOWN)
+    except Exception:  # noqa: BLE001 (gh or JSON or shell errors alike; an unreadable state is logged as unknown)
+        log.warning("git.head_ci.read_failed", sha=sha[:8], exc_info=True)
+        return HeadCiState(UNKNOWN)
+    return classify_checks(checks)
+
+
+async def poll_head_ci(
+    sha: str,
+    *,
+    repo: str,
+    github_user: str = "",
+    interval: float = CI_POLL_INTERVAL_SECONDS,
+    sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+    still_head: Callable[[], Awaitable[bool]] | None = None,
+    seen: list[HeadCiState] | None = None,
+) -> HeadCiState:
+    """Poll ``sha``'s checks until one fails or all pass, appending each state read to ``seen``.
+
+    Has no deadline of its own: the caller bounds it (``asyncio.timeout``). While the state is pending or
+    unknown (a commit GitHub has not recorded yet), polling goes on only while ``still_head()`` says ``sha`` is
+    still the PR's head; once it is not, the wait stops with ``head_moved`` set, since a superseded commit's
+    checks answer nothing about the PR. A failure made only of cancelled checks is checked the same way:
+    concurrency groups cancel a superseded commit's runs, which is no failure of the code.
+    """
+    while True:
+        state = await read_head_ci_state(sha, repo=repo, github_user=github_user)
+        if seen is not None:
+            seen.append(state)
+        if state.state == PASSING:
+            break
+        only_cancelled = state.state == FAILING and set(state.failing) <= set(state.cancelled)
+        if state.state == FAILING and not only_cancelled:
+            break
+        if still_head is not None and not await still_head():
+            log.info("git.head_ci.head_replaced", sha=sha[:8], state=state.state)
+            return HeadCiState(
+                state.state,
+                failing=state.failing,
+                pending=state.pending,
+                cancelled=state.cancelled,
+                head_moved=True,
+            )
+        if state.state == FAILING:
+            break
+        await sleep(interval)
+    return state
+
+
+async def wait_for_head_ci(
+    sha: str,
+    *,
+    repo: str,
+    github_user: str = "",
+    wait_seconds: float = CI_WAIT_TIMEOUT_SECONDS,
+    interval: float = CI_POLL_INTERVAL_SECONDS,
+    sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+    still_head: Callable[[], Awaitable[bool]] | None = None,
+) -> HeadCiState:
+    """Poll ``sha``'s checks until one fails, all pass, or ``wait_seconds`` run out.
+
+    Returns at once on a failing check (even with others still pending) and on an all-green head. The budget
+    bounds every sleep and check read alike; when it runs out, returns the last state that was read
+    successfully, which names the checks still pending, so one failed final read does not hide them (unknown
+    when no read succeeded).
+    """
+    seen: list[HeadCiState] = []
+    try:
+        async with asyncio.timeout(wait_seconds):
+            return await poll_head_ci(
+                sha,
+                repo=repo,
+                github_user=github_user,
+                interval=interval,
+                sleep=sleep,
+                still_head=still_head,
+                seen=seen,
+            )
+    except TimeoutError:
+        state = next((s for s in reversed(seen) if s.state != UNKNOWN), HeadCiState(UNKNOWN))
+        log.info("git.head_ci.wait_timed_out", sha=sha[:8], state=state.state, pending=list(state.pending))
+        return state

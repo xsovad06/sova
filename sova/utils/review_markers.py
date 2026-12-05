@@ -15,8 +15,9 @@ Two markers exist:
   (with a server timestamp) that the verdict scan already reads: a review body
   newer than the verdict carrying this marker means the verdict has been
   addressed. Both the autonomous address-review pipeline
-  (``ResolveReviewThreadsStep``) and the ``/address-pr`` command emit it, so
-  the two address paths are tracked the same way.
+  (``ResolveReviewThreadsStep``) and the ``/address-pr`` command (through ``sova finish-address``) emit it, so
+  the two address paths are tracked the same way. One summary is posted per
+  verified head, so a retry finds the marker for its head and posts no second one.
 """
 
 from __future__ import annotations
@@ -116,27 +117,50 @@ def _finding_cell(finding: dict) -> str:
     return f"{prefix}{description}"
 
 
+def _inert_line(text: str) -> str:
+    """Flatten ``text`` to one line that can carry no hidden marker or raw HTML (``<``/``>`` become entities).
+
+    For a line built from names SOVA does not control, such as CI check-run names a workflow author picks.
+    """
+    return " ".join(str(text).split()).replace("<", "&lt;").replace(">", "&gt;")
+
+
 def format_address_summary(
-    findings: list[dict], *, head_sha: str | None, round_no: int = 1, pushed: bool = True
+    findings: list[dict],
+    *,
+    head_sha: str | None,
+    round_no: int = 1,
+    pushed: bool = True,
+    ci_line: str | None = None,
+    docs_only: bool = False,
 ) -> str:
     """Format the summary body an address cycle posts after pushing its fixes.
 
-    Mirrors the ``## Address Review: Round N`` table the ``/address-pr``
-    command writes by hand, with the marker on the first line so the dashboard
-    can find it in the PR's review list.
+    Mirrors the ``## Address Review: Round N`` table, with the marker on the first line so the dashboard
+    can find it in the PR's review list. A finding carrying an ``action`` shows it in the Action column
+    (``sova finish-address`` gives every finding its own disposition); one without shows "Addressed in <sha>.".
 
     ``pushed=False`` renders a cycle whose fixes did not reach the branch: the marker still opens the body
     (it is what counts the cycle against the address budget) but no finding is listed as addressed.
+    ``ci_line`` states the CI state of the head at posting time; check names in it are not SOVA's, so it is
+    flattened and neutralized before it lands in a body the verdict scan reads.
+    ``docs_only`` says the push carried deferred documentation only, which a caller states only when it knows.
     """
     short = head_sha[:7] if head_sha else None
     action = f"Addressed in {short}." if short else "Addressed."
     lines = [addressed_marker(head_sha), "", f"## Address Review: Round {round_no}", ""]
     if not pushed:
         lines.append("No changes were pushed in this cycle; no finding was addressed and no thread was resolved.")
-        return "\n".join(lines)
-    if not findings:
+    elif not findings and docs_only:
         lines.append("No review findings were pending; the push carried deferred documentation only.")
-        return "\n".join(lines)
-    lines.extend(["| # | Finding | Action |", "|---|---------|--------|"])
-    lines.extend(f"| {i} | {_finding_cell(f)} | {action} |" for i, f in enumerate(findings, start=1))
+    elif not findings:
+        lines.append("No review findings were pending.")
+    else:
+        lines.extend(["| # | Finding | Action |", "|---|---------|--------|"])
+        lines.extend(
+            f"| {i} | {_finding_cell(f)} | {_cell(f.get('action') or action)} |"
+            for i, f in enumerate(findings, start=1)
+        )
+    if ci_line:
+        lines.extend(["", _inert_line(ci_line)])
     return "\n".join(lines)

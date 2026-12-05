@@ -18,6 +18,7 @@ from sova.cli.commands.commands import app as commands_app
 from sova.cli.commands.config import config_app
 from sova.cli.commands.db import app as db_app
 from sova.cli.commands.doctor import doctor
+from sova.cli.commands.finish_address import finish_address
 from sova.cli.commands.harden import harden
 from sova.cli.commands.mcp import app as mcp_app
 from sova.cli.commands.migrate import migrate_config
@@ -67,6 +68,7 @@ app.command(name="linked-issues")(linked_issues)
 app.command(name="pr-verdict")(pr_verdict)
 app.command(name="merge-subject")(merge_subject)
 app.command(name="handoff-summary")(handoff_summary)
+app.command(name="finish-address")(finish_address)
 
 # Configuration
 app.add_typer(config_app, name="config")
