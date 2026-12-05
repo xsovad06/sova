@@ -99,7 +99,7 @@ def finish_address(
     except _UsageError as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(code=2) from exc
-    except Exception as exc:  # noqa: BLE001 (gh, network or bad API data: stdout must still carry one JSON object)
+    except Exception as exc:  # noqa: BLE001 (gh or network errors or bad API data; stdout must still carry one JSON object)
         console.print(escape(traceback.format_exc()), highlight=False)
         code = _fail(None, "internal", f"finish-address stopped on an internal error: {exc}", detail=str(exc))
     raise typer.Exit(code=code)
