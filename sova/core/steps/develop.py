@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import stat
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -33,9 +34,11 @@ from sova.core.steps.base import (
 from sova.core.steps.research import split_research_section
 from sova.git.artifact_exclusions import RUNTIME_ARTIFACT_PREFIXES
 from sova.llm.client import invoke
+from sova.llm.complexity import score_diff, tier_gap
 from sova.llm.errors import LLMTimeoutError, format_develop_llm_timeout, format_fix_llm_failure
 from sova.llm.payload import TRUNCATION_MARKER, trim_payload
 from sova.utils.env import scrub_check_env
+from sova.utils.files import read_text_or_none
 from sova.utils.issue_criteria import DEVELOP_PURPOSE
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import quote_untrusted
@@ -593,6 +596,134 @@ async def _get_dirty_test_files(cwd: Path) -> set[str]:
     return {f for f in result.stdout.strip().splitlines() if _TEST_FILE_RE.search(f)}
 
 
+# An untracked file larger than this counts as a changed file with zero lines, so measuring stays cheap.
+_UNTRACKED_LINE_COUNT_MAX_BYTES = 1_000_000
+
+# Only this many untracked files have their lines counted; the rest count as files with zero lines, so an
+# un-ignored vendored tree or virtualenv cannot make every develop step read thousands of files.
+_UNTRACKED_LINE_COUNT_MAX_FILES = 500
+
+# How many tiers the diff must score above the assessed complexity before DevelopStep warns.
+_DIFF_WARNING_TIER_GAP = 2
+
+
+def _count_untracked_lines(path: Path) -> int:
+    """Lines in an untracked file, or 0 when it is not a regular file, too large, unreadable or not UTF-8."""
+    try:
+        # stat() follows a symlink, so a link to a device (st_size 0) would otherwise be read without end.
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _UNTRACKED_LINE_COUNT_MAX_BYTES:
+            return 0
+    except OSError:
+        return 0
+    text = read_text_or_none(path)
+    return len(text.splitlines()) if text else 0
+
+
+def _parse_numstat(output: str) -> list[tuple[str, int | None]]:
+    """(path, added plus deleted lines) for each ``git diff --numstat -z`` record; binary files count 0 lines."""
+    entries: list[tuple[str, int | None]] = []
+    for record in output.split("\0"):
+        parts = record.split("\t", 2)
+        if len(parts) == 3:
+            added, deleted, path = parts
+            entries.append((path, (int(added) if added.isdigit() else 0) + (int(deleted) if deleted.isdigit() else 0)))
+    return entries
+
+
+async def _measure_diff(ctx: ExecutionContext) -> tuple[int, int, int, int] | None:
+    """Return (files, changed lines, test files, untracked files not line-counted) since the fork point from
+    ``ctx.base_branch``; None on git failure.
+
+    Covers committed, staged, unstaged and untracked work. Lockfiles and runtime artifacts
+    (``_NON_SUBSTANTIVE_RE``) are skipped and test files are only counted, so neither feeds the score.
+    Binary files count as files with no lines.
+    """
+    cwd = ctx.working_dir
+    try:
+        fork_point = await run("git", "merge-base", ctx.base_branch, "HEAD", cwd=cwd)
+        if not fork_point.success or not fork_point.stdout.strip():
+            return None
+        numstat = await run("git", "diff", "--numstat", "-z", "--no-renames", fork_point.stdout.strip(), cwd=cwd)
+        untracked = await run("git", "ls-files", "-z", "--others", "--exclude-standard", cwd=cwd)
+    except OSError:
+        log.warning("step.develop.diff_measure_failed", exc_info=True)
+        return None
+    if not numstat.success or not untracked.success:
+        return None
+
+    entries = _parse_numstat(numstat.stdout)
+    entries.extend((path, None) for path in untracked.stdout.split("\0") if path)
+
+    files = lines = test_files = 0
+    untracked_paths: list[Path] = []
+    for path, changed in entries:
+        if _NON_SUBSTANTIVE_RE.search(path):
+            continue
+        if _TEST_FILE_RE.search(path):
+            test_files += 1
+            continue
+        files += 1
+        if changed is None:
+            untracked_paths.append(cwd / path)
+        else:
+            lines += changed
+    # Reading untracked files is blocking I/O, so it runs off the event loop.
+    counted = untracked_paths[:_UNTRACKED_LINE_COUNT_MAX_FILES]
+    lines += await asyncio.to_thread(lambda: sum(_count_untracked_lines(p) for p in counted))
+    return files, lines, test_files, len(untracked_paths) - len(counted)
+
+
+async def _diff_size_warning(ctx: ExecutionContext) -> str | None:
+    """An advisory line when the diff scores two or more tiers above ``ctx.complexity``, else None.
+
+    No tier assessed, or a failed git call, means no warning (and with no tier, no git call).
+    """
+    assessed = ctx.complexity
+    if assessed is None:
+        return None
+    measured = await _measure_diff(ctx)
+    if measured is None:
+        return None
+    files, lines, test_files, uncounted = measured
+    observed = score_diff(files, lines)
+    if tier_gap(observed, assessed) < _DIFF_WARNING_TIER_GAP:
+        return None
+    # Files past the line-count cap still count toward the file tier, so say so: a reviewer can discount them.
+    generated_note = f"; {uncounted} untracked files past the line-count cap, likely generated" if uncounted else ""
+    return (
+        f"Diff size warning: assessed {assessed}, diff scores {observed} "
+        f"({files} files, {lines} changed lines; test files not scored: {test_files}{generated_note})"
+    )
+
+
+async def _safe_diff_size_warning(ctx: ExecutionContext) -> str | None:
+    """``_diff_size_warning()``, logged when set, and None on any error: the warning is advisory only."""
+    try:
+        warning = await _diff_size_warning(ctx)
+    except Exception:  # noqa: BLE001 (the diff size warning is advisory and must never change the step result)
+        log.warning("step.develop.diff_measure_failed", exc_info=True)
+        return None
+    if warning:
+        log.warning("step.develop.diff_out_of_proportion", warning=warning)
+    return warning
+
+
+async def _has_any_change(ctx: ExecutionContext) -> bool:
+    """Whether the worktree has unstaged, staged, committed (ahead of the base) or untracked changes."""
+    cwd = ctx.working_dir
+    diff = await run("git", "diff", "--stat", "HEAD", cwd=cwd)
+    staged = await run("git", "diff", "--cached", "--stat", cwd=cwd)
+    log_check = await run("git", "log", f"{ctx.base_branch}..HEAD", "--oneline", cwd=cwd)
+    untracked = await run("git", "status", "--porcelain", cwd=cwd)
+    return bool(
+        (diff.success and diff.stdout.strip())
+        or (staged.success and staged.stdout.strip())
+        or (log_check.success and log_check.stdout.strip())
+        or (untracked.success and any(line.startswith("??") for line in untracked.stdout.splitlines()))
+    )
+
+
 async def _build_develop_args(ctx: ExecutionContext) -> tuple[str, str]:
     """Build the ``/develop`` arguments and return them with the spec note ("" when no spec was used).
 
@@ -634,6 +765,9 @@ class DevelopStep(BaseStep):
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         log.info("step.develop", issue=ctx.issue_number, cwd=str(ctx.working_dir))
 
+        # A retried attempt that returns early must not carry the previous attempt's warning into the handoff.
+        ctx.diff_size_warning = None
+
         await _ensure_task(ctx)
 
         args, spec_note = await _build_develop_args(ctx)
@@ -667,17 +801,7 @@ class DevelopStep(BaseStep):
             ctx.session_id = result.session_id
 
             if result.cost_usd < 0.50:
-                diff = await run("git", "diff", "--stat", "HEAD", cwd=ctx.working_dir)
-                staged = await run("git", "diff", "--cached", "--stat", cwd=ctx.working_dir)
-                log_check = await run("git", "log", f"{ctx.base_branch}..HEAD", "--oneline", cwd=ctx.working_dir)
-                untracked = await run("git", "status", "--porcelain", cwd=ctx.working_dir)
-                has_any_change = bool(
-                    (diff.success and diff.stdout.strip())
-                    or (staged.success and staged.stdout.strip())
-                    or (log_check.success and log_check.stdout.strip())
-                    or (untracked.success and any(line.startswith("??") for line in untracked.stdout.splitlines()))
-                )
-                if not has_any_change:
+                if not await _has_any_change(ctx):
                     error = f"Development produced no changes (cost ${result.cost_usd:.2f} < $0.50 threshold)"
                     log.warning("step.develop.early_no_change_abort", cost=result.cost_usd)
                     return StepResult(
@@ -696,6 +820,10 @@ class DevelopStep(BaseStep):
                 summary += f"; {spec_note}"
             if check_summary:
                 summary += f"; {check_summary}"
+
+            ctx.diff_size_warning = await _safe_diff_size_warning(ctx)
+            if ctx.diff_size_warning:
+                summary += f"\n{ctx.diff_size_warning}"
 
             return StepResult(
                 success=checks_passed,

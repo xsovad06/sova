@@ -1972,11 +1972,40 @@ class TestClaudeCodeRuntime:
         assert "sova's own" in paragraphs["COMMAND INTERPRETATION"]
 
     def test_headless_preamble_includes_context_management(self) -> None:
-        from sova.ipc.runtime import _HEADLESS_PREAMBLE
+        from sova.ipc.runtime import _HEADLESS_PREAMBLE, _HEADLESS_PREAMBLE_CLAUDE_TAIL
 
         preamble_lower = _HEADLESS_PREAMBLE.lower()
         assert "/compact" in preamble_lower
         assert "context" in preamble_lower
+        # Output discipline replaced the tail's old request to summarize command outputs.
+        assert "summarize" not in _HEADLESS_PREAMBLE_CLAUDE_TAIL.lower()
+
+    @pytest.mark.parametrize("runtime", ["claude-code", "codex"])
+    def test_headless_preamble_carries_output_discipline(self, runtime: str) -> None:
+        from sova.ipc.codex_runtime import _HEADLESS_PREAMBLE_CODEX
+        from sova.ipc.runtime import _HEADLESS_PREAMBLE
+
+        preamble = _HEADLESS_PREAMBLE if runtime == "claude-code" else _HEADLESS_PREAMBLE_CODEX
+        paragraphs = {p.split(":", 1)[0]: p.lower() for p in preamble.split("\n\n")}
+        discipline = paragraphs["OUTPUT DISCIPLINE"]
+        for rule in (
+            "do not narrate",
+            "do not restate",
+            "progress recaps",
+            "at most 5 lines",
+            "any output the instruction explicitly requires",
+            "verdict and marker lines",
+            "always produced in full",
+            "one or two lines",
+        ):
+            assert rule in discipline, rule
+
+    def test_output_discipline_paragraph_stays_within_budget(self) -> None:
+        """The core is sent on every spawn; issue #1339 allowed the output discipline paragraph 800 characters."""
+        from sova.ipc.runtime import _HEADLESS_PREAMBLE_CORE
+
+        paragraph = next(p for p in _HEADLESS_PREAMBLE_CORE.split("\n\n") if p.startswith("OUTPUT DISCIPLINE"))
+        assert len(paragraph) + len("\n\n") <= 800
 
     async def test_spawn_read_only_has_no_effect_on_argv_or_stdin(self, tmp_path: Path) -> None:
         """Claude Code has no sandbox mechanism: read_only is accepted but changes nothing."""

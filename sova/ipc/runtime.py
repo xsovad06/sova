@@ -46,8 +46,8 @@ _SUBPROCESS_LINE_LIMIT = 10 * 1024 * 1024  # 10 MB: agent JSON lines can exceed 
 
 # Provider-neutral guardrails shared by every headless runtime: pipeline
 # boundary, quoted text as data, literal execution of SOVA's own commands,
-# worktree conflict recovery, and the no-background-waiting contract. None of
-# this text assumes a specific CLI.
+# worktree conflict recovery, the no-background-waiting contract, and output
+# discipline. None of this text assumes a specific CLI.
 _HEADLESS_PREAMBLE_CORE = (
     "[HEADLESS MODE] You are running as an autonomous agent with no "
     "human operator. Do not ask for confirmation or pose questions. "
@@ -83,6 +83,15 @@ _HEADLESS_PREAMBLE_CORE = (
     "stop to 'wait' for it. Run it as a single synchronous foreground "
     "command that blocks until it finishes, and keep issuing tool calls "
     "until the entire task is actually complete.\n\n"
+    "OUTPUT DISCIPLINE: Keep your own prose short and let tool calls do "
+    "the work. Do not narrate a tool call before or after making it, do "
+    "not restate file contents, diffs or command output a tool already "
+    "returned, and do not write progress recaps between steps. Keep the "
+    "closing summary to at most 5 lines. Any output the instruction "
+    "explicitly requires (verdict and marker lines, report blocks, PR, "
+    "review or issue text, file contents to write) is always produced in "
+    "full. On a failure, name the failing command and its error in one "
+    "or two lines.\n\n"
 )
 
 # Claude Code-specific: references /compact, a Claude Code CLI command with
@@ -91,14 +100,12 @@ _HEADLESS_PREAMBLE_CLAUDE_TAIL = (
     "CONTEXT MANAGEMENT: Monitor your context window usage. When "
     "context grows large (after reading many files or long outputs), "
     "use /compact proactively to free space. Prefer reading specific "
-    "file sections (line ranges) over entire files. Summarize long "
-    "command outputs before continuing.\n\n"
+    "file sections (line ranges) over entire files.\n\n"
 )
 
 _HEADLESS_PREAMBLE_EXECUTE_SUFFIX = "Execute the following instruction exactly as specified:\n\n"
 
-# Byte-identical to the pre-split constant: ClaudeCodeRuntime.spawn() must
-# see no behavioral change from this split.
+# ClaudeCodeRuntime's preamble: the shared core plus the Claude Code-only tail.
 _HEADLESS_PREAMBLE = _HEADLESS_PREAMBLE_CORE + _HEADLESS_PREAMBLE_CLAUDE_TAIL + _HEADLESS_PREAMBLE_EXECUTE_SUFFIX
 
 # Intra-package API for sova.ipc.codex_runtime (underscore-prefixed on purpose, not public):
