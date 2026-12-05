@@ -569,7 +569,8 @@ The harness that produces those numbers lives under `tests/evaluation/`:
   `cost_per_accepted_result()` returns `None` rather than `0` when nothing was accepted, since a
   zero would read as "this model is free". `combined_cost_source()` folds each attempt's
   `LLMResult.cost_source` with `combine_cost_sources()`, so a total built from a subscription-backed
-  or unpriced turn reports `subscription`/`unknown` instead of presenting a 0.00 as a priced figure;
+  or unpriced turn reports `subscription`/`unknown` instead of presenting a 0.00 as a priced figure
+  (and one with an estimated Codex turn reports `estimated`);
   an attempt carrying `error` is excluded from the fold, since a call that never completed is a known
   zero rather than an unpriced one and must not make an otherwise fully-priced group report
   `unknown`. `run_matrix()` catches a per-call provider exception (a transient 429, a read timeout),

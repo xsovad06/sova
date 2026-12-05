@@ -243,8 +243,10 @@ class CodexConfig(BaseSettings):
     # step passes agent.max_budget - ctx.cost_usd, so a project that sets
     # agent.runtime = "codex" must set this to True to run the pipeline at
     # all, a deliberate choice rather than a default that could be missed.
-    # Set True to proceed anyway, accepting unbounded cost (logged at warning
-    # level on every such spawn). Issue #1128.
+    # Set True to proceed anyway, accepting unbounded cost within one spawn
+    # (logged at warning level on every such spawn). A metered spawn's
+    # estimated cost still lands in ctx.cost_usd, so agent.max_budget and the
+    # per-issue gate stop the run between steps. Issues #1128, #1394.
     allow_unenforced_budget: bool = False
     # Whether an authenticated Codex CLI session is billed against a flat-rate
     # ChatGPT subscription (no incremental per-call cost) or metered per token.
@@ -256,12 +258,11 @@ class CodexConfig(BaseSettings):
     # cost as free" failure CostSource.SUBSCRIPTION exists to be distinct
     # from. Only an explicit operator declaration here promotes a spawn's
     # cost_source to SUBSCRIPTION; a CODEX_API_KEY env var, if set, still
-    # always wins (confirmed metered), overriding this setting. No separate
-    # "api" value: declaring metered billing explicitly has no distinguishing
-    # effect from "unknown" today (_resolve_codex_cost_source() has no
-    # metered-specific CostSource to promote to), so offering it would let an
-    # operator believe they recorded a fact that is actually discarded.
-    # Issue #1128.
+    # always wins (confirmed metered), overriding this setting. "unknown" is
+    # priced as metered (CostSource.ESTIMATED, from LiteLLM's price table),
+    # so no separate "api" value: declaring metered billing explicitly would
+    # change nothing, and offering it would let an operator believe they
+    # recorded a fact that is actually discarded. Issues #1128, #1394.
     billing_mode: Literal["unknown", "subscription"] = "unknown"
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_CODEX_")

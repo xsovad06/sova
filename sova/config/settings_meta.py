@@ -438,7 +438,8 @@ REGISTRY: list[SettingMeta] = [
         "Allow unenforced Codex budget cap",
         "Codex CLI cannot enforce a dollar budget cap. When off (default), spawning a Codex "
         "agent with a budget cap set fails instead of silently running unbounded. Turn on to "
-        "proceed anyway; cost is not actually limited",
+        "proceed anyway; a single spawn's cost is not limited, though its estimated cost still "
+        "counts toward the run and per-issue budgets checked between steps",
         "agent",
         "boolean",
     ),
@@ -447,7 +448,8 @@ REGISTRY: list[SettingMeta] = [
         "Codex billing mode",
         "Declares whether the authenticated Codex CLI session is a flat-rate ChatGPT "
         "subscription (no incremental cost). SOVA cannot detect this automatically, so it "
-        "defaults to unknown (cost treated as unpriced) until set here",
+        "defaults to unknown, where each turn's cost is estimated from its tokens and LiteLLM's "
+        "price table (as for a CODEX_API_KEY, which always wins)",
         "agent",
         "select",
         options=("unknown", "subscription"),
@@ -652,8 +654,8 @@ REGISTRY: list[SettingMeta] = [
         "Repo context sub-agent",
         "Ask a read-only Codex sandbox for extra repository context beyond the diff, folded into "
         "the review prompt. Requires the codex CLI; never gets a GitHub token or database access. "
-        "Token usage is logged but its cost is always $0 (no Codex pricing table), so this sub-call's "
-        "spend is not covered by agent.max_budget or the per-issue budget",
+        "On a metered key its cost is estimated from LiteLLM's price table and counts toward "
+        "agent.max_budget and the per-issue budget; a model with no price entry records $0",
         "review",
         "boolean",
     ),

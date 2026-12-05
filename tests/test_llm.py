@@ -14,7 +14,7 @@ import pytest
 import respx
 
 from sova.llm import ComplexityTier, assess_complexity
-from sova.llm.models import BatchRequest, LLMResult, StreamEvent, resolve_model_alias
+from sova.llm.models import BatchRequest, CostSource, LLMResult, StreamEvent, resolve_model_alias
 
 # ---------------------------------------------------------------------------
 # LLMResult dataclass
@@ -129,6 +129,37 @@ class TestAccumulateLLMResult:
         assert merged.duration_ms == 150
         assert merged.tokens_saved == 25
         assert merged.pre_compression_input_tokens == 150
+
+    @pytest.mark.parametrize(
+        ("first", "second", "expected"),
+        [
+            (CostSource.UNKNOWN, CostSource.ESTIMATED, CostSource.UNKNOWN),
+            (CostSource.ESTIMATED, CostSource.UNKNOWN, CostSource.UNKNOWN),
+            (CostSource.ESTIMATED, CostSource.ESTIMATED, CostSource.ESTIMATED),
+        ],
+    )
+    def test_cost_source_is_combined_not_last_wins(
+        self, first: CostSource, second: CostSource, expected: CostSource
+    ) -> None:
+        """An unpriced turn (a model with no price entry) keeps the summed cost a lower bound,
+        whichever turn came last (issue #1394)."""
+        from sova.llm.models import accumulate_llm_result
+
+        merged = accumulate_llm_result(
+            LLMResult(text="one", model="gpt-6.1-sol", cost_source=first),
+            LLMResult(text="two", model="gpt-6.1-sol", cost_source=second),
+        )
+
+        assert merged.cost_source == expected
+
+    @pytest.mark.parametrize("other", [source for source in CostSource if source != CostSource.UNKNOWN])
+    def test_estimated_wins_over_every_known_source_in_either_order(self, other: CostSource) -> None:
+        """combine_cost_sources: UNKNOWN > ESTIMATED > everything else, whichever argument comes first."""
+        from sova.llm.models import combine_cost_sources
+
+        expected = CostSource.ESTIMATED
+        assert combine_cost_sources(other, CostSource.ESTIMATED) == expected
+        assert combine_cost_sources(CostSource.ESTIMATED, other) == expected
 
     def test_unreported_cache_write_stays_none_across_turns(self) -> None:
         from sova.llm.models import accumulate_llm_result
@@ -4916,6 +4947,193 @@ class TestRateCardLookup:
 
         cost, source = compute_model_cost("claude-opus-5-5", 1_000_000, 0)
         assert (cost, source) == (Decimal("4.000000"), CostSource.PRICED)
+
+
+# The pilot model's LiteLLM rates (per token), pinned here so a LiteLLM upgrade that reprices it cannot move the
+# pilot figure. A fake module stands in for LiteLLM, which is an optional extra CI may not install.
+_PILOT_RATES = {
+    "input_cost_per_token": 2e-06,
+    "cache_read_input_token_cost": 1e-07,
+    "output_cost_per_token": 1e-05,
+}
+
+
+def _fake_litellm(model_cost: dict[str, dict[str, float]]) -> object:
+    import types
+
+    module = types.ModuleType("litellm")
+    module.model_cost = model_cost  # type: ignore[attr-defined]
+    return module
+
+
+class TestEstimateOpenAICost:
+    def test_pilot_turn_costs_twelve_cents(self) -> None:
+        """192,750 input (142,822 of them cached) and 887 output tokens on gpt-6.1-sol (issue #1394)."""
+        import sys
+
+        from sova.llm.models import estimate_openai_cost
+
+        with patch.dict(sys.modules, {"litellm": _fake_litellm({"gpt-6.1-sol": _PILOT_RATES})}):
+            cost = estimate_openai_cost("gpt-6.1-sol", 192_750, 142_822, 887)
+
+        assert cost is not None
+        assert cost == Decimal("0.123008")
+        assert cost.quantize(Decimal("0.0001")) == Decimal("0.1230")
+
+    def test_pinned_pilot_rates_match_the_installed_litellm_table(self) -> None:
+        """The pinned rates are the real table's, so the pilot figure above is the one production computes.
+
+        Skipped where LiteLLM (an optional extra) is not installed or has no entry for the pilot model.
+        """
+        litellm = pytest.importorskip("litellm")
+        entry = litellm.model_cost.get("gpt-6.1-sol")
+        if not isinstance(entry, dict):
+            pytest.skip("installed LiteLLM has no gpt-6.1-sol entry")
+
+        assert {key: entry.get(key) for key in _PILOT_RATES} == _PILOT_RATES
+
+    @pytest.mark.parametrize(
+        ("model", "rates", "input_tokens", "cached", "output", "expected"),
+        [
+            # A provider prefix the table does not carry is stripped.
+            ("openai/gpt-6.1-sol", _PILOT_RATES, 1_000_000, 0, 0, Decimal("2.000000")),
+            # No cache-read rate: cached tokens bill at the input rate, never for free.
+            (
+                "gpt-6.1-sol",
+                {"input_cost_per_token": 2e-06, "output_cost_per_token": 1e-05},
+                1_000_000,
+                1_000_000,
+                0,
+                Decimal("2.000000"),
+            ),
+            # Cached above input (malformed usage) is clamped, so the uncached share is never negative.
+            ("gpt-6.1-sol", _PILOT_RATES, 1_000_000, 5_000_000, 0, Decimal("0.100000")),
+            # No usage on a priced model is a known zero, not an unpriced one.
+            ("gpt-6.1-sol", _PILOT_RATES, 0, 0, 0, Decimal("0.000000")),
+        ],
+    )
+    def test_priced_model(
+        self,
+        model: str,
+        rates: dict[str, float],
+        input_tokens: int,
+        cached: int,
+        output: int,
+        expected: Decimal,
+    ) -> None:
+        import sys
+
+        from sova.llm.models import estimate_openai_cost
+
+        with patch.dict(sys.modules, {"litellm": _fake_litellm({"gpt-6.1-sol": rates})}):
+            assert estimate_openai_cost(model, input_tokens, cached, output) == expected
+
+    @pytest.mark.parametrize("model", ["gpt-unreleased-9", "", "codex"])
+    def test_unpriced_model_is_none(self, model: str) -> None:
+        import sys
+
+        from sova.llm.models import estimate_openai_cost
+
+        with patch.dict(sys.modules, {"litellm": _fake_litellm({"gpt-6.1-sol": _PILOT_RATES})}):
+            assert estimate_openai_cost(model, 1000, 0, 1000) is None
+
+    @pytest.mark.parametrize(
+        "rates",
+        [
+            {"input_cost_per_token": "free", "output_cost_per_token": 1e-05},
+            {"input_cost_per_token": 2e-06, "output_cost_per_token": [1]},
+            {"input_cost_per_token": 2e-06, "output_cost_per_token": -1e-05},
+            {"input_cost_per_token": float("nan"), "output_cost_per_token": 1e-05},
+            {"input_cost_per_token": True, "output_cost_per_token": 1e-05},
+            {"input_cost_per_token": 2e-06, "output_cost_per_token": 1e-05, "cache_read_input_token_cost": "x"},
+        ],
+        ids=["text", "list", "negative", "nan", "bool", "bad-cache-rate"],
+    )
+    def test_a_malformed_rate_reads_as_unpriced(self, rates: dict[str, object]) -> None:
+        """The table is external data: a bad entry must degrade to unpriced, never raise inside a stream parser."""
+        import sys
+
+        from sova.llm.models import estimate_openai_cost
+
+        with patch.dict(sys.modules, {"litellm": _fake_litellm({"gpt-6.1-sol": rates})}):
+            assert estimate_openai_cost("gpt-6.1-sol", 1000, 10, 1000) is None
+
+    def test_missing_litellm_is_none(self) -> None:
+        import sys
+
+        from sova.llm.models import estimate_openai_cost
+
+        with patch.dict(sys.modules, {"litellm": None}):
+            assert estimate_openai_cost("gpt-6.1-sol", 1000, 0, 1000) is None
+
+    def test_a_failed_import_is_tried_once(self) -> None:
+        """A missing LiteLLM costs one import attempt per process, not a ``sys.path`` walk per priced turn."""
+        import builtins
+        import sys
+
+        from sova.llm.models import estimate_openai_cost
+
+        real_import = builtins.__import__
+        attempts: list[str] = []
+
+        def _import(name: str, *args: object, **kwargs: object) -> object:
+            if name == "litellm":
+                attempts.append(name)
+            return real_import(name, *args, **kwargs)
+
+        with patch.dict(sys.modules, {"litellm": None}), patch.object(builtins, "__import__", _import):
+            assert estimate_openai_cost("gpt-6.1-sol", 1000, 0, 1000) is None
+            assert estimate_openai_cost("gpt-6.1-sol", 1000, 0, 1000) is None
+
+        assert attempts == ["litellm"]
+
+    def test_a_failed_import_is_warned_once_naming_the_cause(self) -> None:
+        """Without LiteLLM every estimate is $0 unknown: the operator sees why, not a per-model warning."""
+        import sys
+
+        from sova.llm.models import estimate_openai_cost
+
+        with patch.dict(sys.modules, {"litellm": None}), patch("sova.llm.models.log") as mock_log:
+            estimate_openai_cost("gpt-6.1-sol", 1000, 0, 1000)
+            estimate_openai_cost("gpt-6.1-sol", 1000, 0, 1000)
+
+        warnings = [call.args[0] for call in mock_log.warning.call_args_list]
+        assert warnings == ["llm.litellm_price_table_unavailable"]
+
+    def test_a_malformed_exact_entry_falls_back_to_the_stripped_key(self) -> None:
+        import sys
+
+        from sova.llm.models import estimate_openai_cost
+
+        table = {
+            "openai/gpt-6.1-sol": {"input_cost_per_token": "n/a", "output_cost_per_token": 1e-05},
+            "gpt-6.1-sol": _PILOT_RATES,
+        }
+        with patch.dict(sys.modules, {"litellm": _fake_litellm(table)}):
+            assert estimate_openai_cost("openai/gpt-6.1-sol", 1_000_000, 0, 0) == Decimal("2.000000")
+
+    @pytest.mark.parametrize("model", ["ollama_chat/gpt-6.1-sol", "openrouter/gpt-6.1-sol", "openai/"])
+    def test_a_non_openai_prefix_is_not_priced_at_openai_rates(self, model: str) -> None:
+        """A local or third-party model named like an OpenAI one must not be billed at OpenAI's price."""
+        import sys
+
+        from sova.llm.models import estimate_openai_cost
+
+        with patch.dict(sys.modules, {"litellm": _fake_litellm({"gpt-6.1-sol": _PILOT_RATES})}):
+            assert estimate_openai_cost(model, 1000, 0, 1000) is None
+
+    def test_the_exact_key_wins_over_the_stripped_one(self) -> None:
+        import sys
+
+        from sova.llm.models import estimate_openai_cost
+
+        table = {
+            "azure/gpt-6.1-sol": {"input_cost_per_token": 4e-06, "output_cost_per_token": 0},
+            "gpt-6.1-sol": _PILOT_RATES,
+        }
+        with patch.dict(sys.modules, {"litellm": _fake_litellm(table)}):
+            assert estimate_openai_cost("azure/gpt-6.1-sol", 1_000_000, 0, 0) == Decimal("4.000000")
+            assert estimate_openai_cost("openai/gpt-6.1-sol", 1_000_000, 0, 0) == Decimal("2.000000")
 
 
 # ---------------------------------------------------------------------------

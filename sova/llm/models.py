@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
+from typing import Any
+
+from sova.utils.logging import get_logger
+
+log = get_logger(component="llm.models")
 
 
 class ModelFamily(StrEnum):
@@ -66,10 +71,15 @@ class CostSource(StrEnum):
     an API key) has no incremental per-call dollar cost, which is a known
     fact, not a gap in SOVA's pricing data. Conflating the two would make a
     verified-free subscription run indistinguishable from a run whose cost
-    simply could not be determined.
+    simply could not be determined. ``ESTIMATED`` is a dollar figure SOVA
+    computed itself from reported token counts and LiteLLM's public price
+    table (today: a metered Codex spawn, whose CLI reports tokens but no
+    cost), so it is counted like ``PRICED`` but shown as an estimate, never
+    as the provider's own bill.
     """
 
     PRICED = "priced"
+    ESTIMATED = "estimated"
     FREE_LOCAL = "free_local"
     SUBSCRIPTION = "subscription"
     UNKNOWN = "unknown"
@@ -82,13 +92,21 @@ def combine_cost_sources(current: CostSource | None, new: CostSource) -> CostSou
     One ``UNKNOWN`` contribution makes the sum a lower bound, so it wins over
     everything. Contributions that are all known but differ (priced dollars
     plus a subscription or local call's known zero) still sum to a complete
-    figure, which is what ``PRICED`` asserts. ``current`` is ``None`` before
-    the first contribution.
+    figure, which is what ``PRICED`` asserts, unless one of them is
+    ``ESTIMATED``: the sum is then complete but partly an estimate, and
+    ``ESTIMATED`` keeps that visible. The full order for two differing
+    sources is ``UNKNOWN`` > ``ESTIMATED`` > ``PRICED``, where ``PRICED`` is
+    also the result of any other differing pair (``SUBSCRIPTION`` or
+    ``FREE_LOCAL`` with each other or with ``PRICED``); ``SUBSCRIPTION`` plus
+    ``ESTIMATED`` is ``ESTIMATED``. The result never depends on argument order.
+    ``current`` is ``None`` before the first contribution.
     """
     if current is None or current == new:
         return new
     if CostSource.UNKNOWN in (current, new):
         return CostSource.UNKNOWN
+    if CostSource.ESTIMATED in (current, new):
+        return CostSource.ESTIMATED
     return CostSource.PRICED
 
 
@@ -271,9 +289,11 @@ def accumulate_llm_result(previous: LLMResult | None, latest: LLMResult) -> LLMR
     fields (``text``, ``model``, ``session_id``, ``stop_reason``,
     ``truncated``, ``full_text``) come from *latest*, since those describe what just
     happened rather than a running total; cost, token counts, elapsed
-    duration and compression counters are all summed, including
-    ``tokens_saved``/``pre_compression_input_tokens``: no multi-turn source
-    populates either today, but leaving them un-summed would silently
+    duration and compression counters are all summed, and ``cost_source``
+    is combined (``combine_cost_sources()``) so that a priced turn after an
+    unpriced one cannot relabel the summed cost as complete.
+    ``tokens_saved``/``pre_compression_input_tokens`` are summed too: no
+    multi-turn source populates either today, but leaving them un-summed would silently
     under-report the moment one does (issue #1128 review, round 4).
     """
     if previous is None:
@@ -281,6 +301,7 @@ def accumulate_llm_result(previous: LLMResult | None, latest: LLMResult) -> LLMR
     return replace(
         latest,
         cost_usd=previous.cost_usd + latest.cost_usd,
+        cost_source=combine_cost_sources(previous.cost_source, latest.cost_source),
         input_tokens=previous.input_tokens + latest.input_tokens,
         output_tokens=previous.output_tokens + latest.output_tokens,
         cache_read_tokens=previous.cache_read_tokens + latest.cache_read_tokens,
@@ -596,3 +617,116 @@ def compute_model_cost(
         return Decimal("0"), CostSource.UNKNOWN
     cost = compute_anthropic_cost(resolved, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens)
     return cost, CostSource.PRICED
+
+
+_OPENAI_RATE_KEYS = ("input_cost_per_token", "output_cost_per_token")
+# Provider prefixes that name OpenAI's own models (and so OpenAI's prices): only these are stripped when the bare
+# key is looked up. Any other prefix (``ollama_chat/``, ``openrouter/``) names a different provider, whose model
+# must never be priced at OpenAI's rates just because its name matches.
+_OPENAI_PREFIXES = ("openai/", "azure/")
+# Set once an ``import litellm`` has failed: a failed import is not cached in ``sys.modules``, so without this every
+# priced turn would walk ``sys.path`` again. ``reset_litellm_price_table()`` clears it (tests).
+_LITELLM_UNAVAILABLE = False
+
+
+def reset_litellm_price_table() -> None:
+    """Forget a failed LiteLLM import, so the next ``load_litellm_price_table()`` tries again (tests)."""
+    global _LITELLM_UNAVAILABLE
+    _LITELLM_UNAVAILABLE = False
+
+
+def load_litellm_price_table() -> dict[str, Any] | None:
+    """LiteLLM's ``model_cost`` table, importing LiteLLM if needed; ``None`` when it is missing or broken.
+
+    Imported here, not at module load, so that only a caller that prices something pays for importing LiteLLM
+    (an optional extra). The first import is slow (seconds) and, unless ``LITELLM_LOCAL_MODEL_COST_MAP`` is set,
+    fetches the remote cost map, so a caller on the event loop warms it first in a worker thread
+    (``asyncio.to_thread(load_litellm_price_table)``, as ``warm_codex_pricing()`` and rollout recovery do); every
+    later call is a ``sys.modules`` lookup. A failed import is remembered (and logged once), so a missing or broken
+    install costs one attempt per process, not one per priced turn. The table itself is not cached, so a test can
+    swap the module.
+    """
+    global _LITELLM_UNAVAILABLE
+    if _LITELLM_UNAVAILABLE:
+        return None
+    try:
+        import litellm  # type: ignore[import-untyped]
+    except Exception:  # noqa: BLE001 (a broken LiteLLM install raises more than ImportError)
+        _LITELLM_UNAVAILABLE = True
+        # Once per process (the flag above), at warning level: without the table every metered Codex turn reads as
+        # an unpriced $0, which a per-model warning would blame on the model.
+        log.warning(
+            "llm.litellm_price_table_unavailable",
+            hint="LiteLLM is not importable, so Codex cost cannot be estimated: install the litellm extra",
+            exc_info=True,
+        )
+        return None
+    table = getattr(litellm, "model_cost", None)
+    return table if isinstance(table, dict) else None
+
+
+def _price_lookup_keys(model: str) -> list[str]:
+    """The keys to try for *model*: the exact name first, then without an OpenAI-compatible provider prefix."""
+    for prefix in _OPENAI_PREFIXES:
+        if model.startswith(prefix) and len(model) > len(prefix):
+            return [model, model[len(prefix) :]]
+    return [model]
+
+
+def _litellm_price_entry(model: str) -> dict[str, Any] | None:
+    """LiteLLM's price entry for *model*, retried without an OpenAI prefix; ``None`` when there is none.
+
+    ``None`` too when LiteLLM is not installed, so a missing table reads as an unpriced model rather than a crash.
+    """
+    table = load_litellm_price_table()
+    if table is None:
+        return None
+    for candidate in _price_lookup_keys(model):
+        entry = table.get(candidate)
+        # A candidate with a malformed rate is skipped, so the next key (the bare name) still gets its turn.
+        if isinstance(entry, dict) and all(_rate(entry.get(key)) is not None for key in _OPENAI_RATE_KEYS):
+            return entry
+    return None
+
+
+def _rate(value: Any) -> Decimal | None:
+    """A per-token rate from the price table as a finite, non-negative Decimal; ``None`` for anything else.
+
+    The table is external data (LiteLLM may fetch it remotely), so a non-numeric or negative entry must read as
+    unpriced instead of raising inside a stream parser. ``str()`` keeps float noise out of the Decimal.
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        rate = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return rate if rate.is_finite() and rate >= 0 else None
+
+
+def estimate_openai_cost(model: str, input_tokens: int, cached_input_tokens: int, output_tokens: int) -> Decimal | None:
+    """Estimated USD cost of one call reported in OpenAI's token convention, or ``None`` for an unpriced model.
+
+    OpenAI (and the Codex CLI) count cached tokens inside ``input_tokens``, unlike Anthropic, so the cost is
+    ``(input - cached) * input_rate + cached * cached_rate + output * output_rate``, with rates from
+    ``litellm.model_cost``. Reasoning tokens are already inside ``output_tokens`` and are not billed again. A
+    cached count above the input count (a malformed payload) is clamped to it, and an entry with no cache-read
+    rate bills cached tokens at the input rate rather than for free. Long-context tier rates are not applied,
+    which is one reason this is an estimate and not the provider's bill. A malformed rate in the table (not a
+    finite, non-negative number) makes the model unpriced.
+    """
+    if not model:
+        return None
+    entry = _litellm_price_entry(model)
+    if entry is None:
+        return None
+    input_rate = _rate(entry["input_cost_per_token"])
+    output_rate = _rate(entry["output_cost_per_token"])
+    cached_raw = entry.get("cache_read_input_token_cost")
+    cached_rate = _rate(cached_raw) if cached_raw is not None else input_rate
+    if input_rate is None or output_rate is None or cached_rate is None:
+        return None
+    cached = min(max(cached_input_tokens, 0), max(input_tokens, 0))
+    uncached = max(input_tokens, 0) - cached
+    cost = uncached * input_rate + cached * cached_rate + max(output_tokens, 0) * output_rate
+    return cost.quantize(Decimal("0.000001"))
