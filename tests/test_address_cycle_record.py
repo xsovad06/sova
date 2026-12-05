@@ -40,9 +40,12 @@ from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.core.workflow import WorkflowEngine
 from sova.db.models import TaskRun
 from sova.db.session import get_session
+from sova.git.head_ci import PENDING, HeadCiState
 from sova.llm.models import LLMResult
 from sova.roles._review_format import format_review_body
 from sova.utils.shell import ShellResult
+
+_PENDING_CI = HeadCiState(PENDING)
 
 
 def _ctx(tmp_path: Path, **kwargs: object) -> ExecutionContext:
@@ -873,12 +876,15 @@ class TestResumeRestoresTheCycle:
         with (
             patch("sova.core.steps.resolve_review_threads.run", new=AsyncMock(side_effect=fake_run)),
             patch("sova.core.steps.resolve_review_threads.resolve_gh_env", new=AsyncMock(return_value=None)),
+            patch("sova.core.steps.resolve_review_threads.read_head_ci_state", new=AsyncMock(return_value=_PENDING_CI)),
             patch("sova.adapters.external_reviews.fetch_review_threads", new=AsyncMock(return_value=[thread])),
             patch("sova.adapters.external_reviews.reply_to_review_thread", new=AsyncMock(return_value=True)),
             patch("sova.adapters.external_reviews.resolve_review_thread", new=AsyncMock(return_value=True)) as resolve,
+            patch("sova.adapters.review_threads.fetch_pr_reviews", new=AsyncMock(return_value=[])),
+            patch("sova.utils.gh.get_acting_gh_login", new=AsyncMock(return_value="me")),
         ):
             result = await ResolveReviewThreadsStep().execute(ctx)
 
-        assert result.summary == "1 threads resolved, address summary posted"
+        assert result.summary == "1 thread resolved, address summary posted"
         resolve.assert_awaited_once()
         assert "a.py:1" in ctx.adapter.post_pr_review.call_args.kwargs["body"]
