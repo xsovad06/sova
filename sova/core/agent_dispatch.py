@@ -318,8 +318,17 @@ def _raise_if_budget_cap_unsupported(runtime: AgentRuntime, max_budget_usd: Deci
         return
     raise BillingError(
         f"Remaining budget ${max_budget_usd} is exhausted and agent runtime "
-        f"{runtime.name!r} cannot enforce a budget cap natively"
+        f"{runtime.name!r} cannot enforce a budget cap natively{_codex_billing_hint(runtime)}"
     )
+
+
+def _codex_billing_hint(runtime: AgentRuntime) -> str:
+    """For Codex, the fix when the spend is an estimate of a subscription session priced as metered (#1394)."""
+    if runtime.name != "codex":
+        return ""
+    from sova.ipc.codex_runtime import exhausted_budget_hint
+
+    return f"; {exhausted_budget_hint()}"
 
 
 async def _dispatch_to_runtime(
@@ -776,6 +785,7 @@ async def _run_agent_process(
         # it again: a successful one through the step's own ctx.add_usage(), a failed one through the add_usage()
         # below (persisted by the engine's failure path too).
         ctx.codex_sessions_billed.update(sessions_with_result)
+        ctx.codex_sessions_counted.update(sessions_with_result)
 
     if result is not None and not result.is_error:
         return result

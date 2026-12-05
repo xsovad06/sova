@@ -19,9 +19,11 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
+from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.core.context import ADDRESS_CYCLE_KEY, COMPLEXITY_KEY, ExecutionContext, TokenUsage
 from sova.core.output import OutputWriter
@@ -40,6 +42,7 @@ from sova.ipc.codex_recovery import (
     mark_recorded,
     reconcile_codex_spawns_safely,
     settle_session_writes,
+    write_run_cost,
 )
 from sova.ipc.notifications import NotificationKind, notify
 from sova.llm.client import running_role, start_call_counter
@@ -138,7 +141,7 @@ class WorkflowEngine:
         self._output_writer: OutputWriter | None = None
         self._run_started_at: float = 0.0
         # Strong references to the reconciles _reconcile_when_written() starts: the loop holds a task only weakly.
-        self._late_reconciles: set[asyncio.Future[int | None]] = set()
+        self._late_reconciles: set[asyncio.Task[None]] = set()
 
     async def run(self) -> WorkflowResult:
         """Execute all steps in order, respecting gates and retries.
@@ -625,7 +628,9 @@ class WorkflowEngine:
         is over, so it is reconciled now; otherwise a run that goes on to finish never would (issue #1395). When
         the step's own transaction failed (*persisted* False) the in-memory billed set cannot be trusted, so every
         started spawn is reconciled: the locked read skips one whose flag did commit. Bounded and logged, never
-        raising.
+        raising. The recovered dollars join ``ctx.cost_usd`` before the reconcile commits them to the run total
+        (``_reconcile()``). A session this run's stream already billed is passed as ``counted``: its dollars are
+        in ``ctx.cost_usd`` already, so only its rolled-back record is rewritten.
         """
         if self._task_run_id is None:
             return
@@ -633,7 +638,33 @@ class WorkflowEngine:
             return
         if not persisted and not (self._ctx.codex_sessions_started or self._ctx.codex_sessions_billed):
             return
-        await reconcile_codex_spawns_safely(self._ctx.project_dir, self._task_run_id)
+        await self._reconcile(self._ctx.project_dir, self._task_run_id)
+
+    async def _reconcile(self, project_dir: Path | None, task_run_id: int) -> None:
+        """Reconcile the run's unrecorded Codex spawns, adding what it recovers to ``ctx`` before it commits.
+
+        Through ``add_recovered_cost()``, so a step attempt running when a late reconcile lands does not take the
+        dollars for its own spend and write them into a second CostRecord. The counted set is read when the
+        reconcile starts: it is run-cumulative, so a later attempt only adds to it.
+        """
+        await reconcile_codex_spawns_safely(
+            project_dir,
+            task_run_id,
+            counted=frozenset(self._ctx.codex_sessions_counted),
+            on_recovered=self._ctx.add_recovered_cost,
+        )
+
+    async def _write_run_total(self, session: AsyncSession) -> TaskRun | None:
+        """Assign the run total from ``ctx`` under the reconcile's lock (``write_run_cost()``); first statement.
+
+        A reconcile and this write never interleave: the context is read only once the lock is held, and a
+        reconcile adds its dollars to the context before it commits, so none is overwritten or counted twice.
+        """
+        if self._task_run_id is None:
+            return None
+        return await write_run_cost(
+            session, self._task_run_id, lambda: self._ctx.own_cost_usd, self._ctx.codex_sessions_counted
+        )
 
     def _reconcile_when_written(self, writes: list[asyncio.Task[bool]]) -> None:
         """Reconcile once each session write that outlived ``settle_session_writes()`` lands.
@@ -652,7 +683,7 @@ class WorkflowEngine:
             def _on_written(done: asyncio.Task[bool]) -> None:
                 if done.cancelled():
                     return
-                task = asyncio.ensure_future(reconcile_codex_spawns_safely(project_dir, task_run_id))
+                task = asyncio.ensure_future(self._reconcile(project_dir, task_run_id))
                 self._late_reconciles.add(task)
                 task.add_done_callback(self._late_reconciles.discard)
 
@@ -683,6 +714,7 @@ class WorkflowEngine:
         timeout_seconds, runaway_deadline = self._effective_step_timeout(step.name)
         usage_before = self._ctx.usage_snapshot()
         cost_before = self._ctx.cost_usd
+        recovered_before = self._ctx.recovered_cost_usd
         self._ctx.step_deadline_seconds = timeout_seconds
         self._ctx.step_deadline_is_runaway = runaway_deadline
         self._ctx.step_started_at = time.monotonic()
@@ -749,8 +781,10 @@ class WorkflowEngine:
         # failed fix attempt the context already recorded. _update_step_execution only writes a CostRecord
         # when there is cost, token usage, or a runtime-reported model, and a record with tokens
         # but no cost would read as a priced $0 call.
+        # Recovered dollars a late reconcile added during this attempt are not its spend: the reconcile already
+        # wrote their CostRecord and added them to the run total.
         result.usage = self._ctx.usage_snapshot() - usage_before
-        step_cost = self._ctx.cost_usd - cost_before
+        step_cost = self._ctx.cost_usd - cost_before - (self._ctx.recovered_cost_usd - recovered_before)
         if step_cost > result.cost_usd:
             result.cost_usd = step_cost
         return result
@@ -1110,10 +1144,9 @@ class WorkflowEngine:
     async def _update_task_run_status(self, status: TaskStatus, *, error: str | None = None) -> None:
         """Update the TaskRun status and optional error message."""
         async with await get_session(self._ctx.project_dir) as session, session.begin():
-            task_run = await session.get(TaskRun, self._task_run_id)
+            task_run = await self._write_run_total(session)
             if task_run:
                 task_run.status = status.value
-                task_run.total_cost_usd = self._ctx.own_cost_usd
                 if error:
                     task_run.error_message = error
                 if status in (TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.PAUSED, TaskStatus.AWAITING_APPROVAL):
@@ -1122,10 +1155,9 @@ class WorkflowEngine:
     async def _sync_task_run_context(self) -> None:
         """Persist mutable context fields to the TaskRun so they survive crashes and are available on resume."""
         async with await get_session(self._ctx.project_dir) as session, session.begin():
-            task_run = await session.get(TaskRun, self._task_run_id)
+            task_run = await self._write_run_total(session)
             if task_run:
                 task_run.branch_name = self._ctx.branch_name
-                task_run.total_cost_usd = self._ctx.own_cost_usd
                 if self._ctx.worktree_dir:
                     task_run.worktree_path = str(self._ctx.worktree_dir)
                 if self._ctx.pr_number:
@@ -1155,9 +1187,8 @@ class WorkflowEngine:
     async def _finalize_task_run(self) -> None:
         """Write final state to the TaskRun after successful completion."""
         async with await get_session(self._ctx.project_dir) as session, session.begin():
-            task_run = await session.get(TaskRun, self._task_run_id)
+            task_run = await self._write_run_total(session)
             if task_run:
-                task_run.total_cost_usd = self._ctx.own_cost_usd
                 task_run.branch_name = self._ctx.branch_name
                 task_run.pr_number = self._ctx.pr_number
                 if self._ctx.worktree_dir:

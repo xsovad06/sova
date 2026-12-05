@@ -1293,6 +1293,25 @@ def _reset_config_cache() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _reset_unpriced_model_warnings() -> Iterator[None]:
+    """Forget which unpriced Codex models were already logged, and a failed LiteLLM import, between tests.
+
+    The once-per-process undeclared-billing notice starts as already logged, so a test asserting on a spawn's
+    warnings does not depend on test order; a test of the notice itself patches the flag back to False.
+    """
+    from sova.ipc import codex, codex_runtime
+    from sova.llm.models import reset_litellm_price_table
+
+    codex._UNPRICED_MODELS_LOGGED.clear()
+    # A test that hides LiteLLM leaves its failed import remembered; the next test may install a stub table.
+    reset_litellm_price_table()
+    with patch.object(codex_runtime, "_UNDECLARED_BILLING_LOGGED", True):
+        yield
+    codex._UNPRICED_MODELS_LOGGED.clear()
+    reset_litellm_price_table()
+
+
+@pytest.fixture(autouse=True)
 def _reset_work_item_graph_state() -> None:
     """Forget the work-items poll's in-flight graph builds and recorded failures.
 

@@ -835,6 +835,41 @@ class TestRuntimeBudgetCap:
                 await dispatch_command(step, "/develop", args="42", cwd=tmp_path, max_budget_usd=Decimal("0"))
         assert not runtime.spawn_calls
 
+    async def test_estimated_codex_spend_that_exhausts_the_budget_blocks_the_next_spawn(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Issue #1394: codex.allow_unenforced_budget lets one spawn overrun, not spawn past an exhausted budget.
+
+        Driven through a real step, which derives the remaining budget from ``ctx.cost_usd`` itself: an earlier
+        dispatch's estimate is in it, so the step's remaining budget is non-positive and the spawn never starts.
+        """
+        from sova.config.models import CodexConfig
+        from sova.core.steps.simplify import SimplifyStep
+        from sova.ipc.codex_runtime import CodexRuntime
+        from sova.llm.models import CostSource
+
+        monkeypatch.delenv("CODEX_API_KEY", raising=False)
+        _write_command(tmp_path, "simplify", "Simplify the change")
+        cfg = ProjectConfig(agent=AgentConfig(max_budget=1.0), codex=CodexConfig(allow_unenforced_budget=True))
+        ctx = ExecutionContext(project_dir=tmp_path, config=cfg, adapter=AsyncMock())
+        ctx.add_usage(
+            LLMResult(text="", model="gpt-6.1-sol", cost_usd=Decimal("1.2"), cost_source=CostSource.ESTIMATED)
+        )
+        runtime = CodexRuntime(config=cfg.codex)
+        with (
+            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
+            patch.object(runtime, "check_available", AsyncMock(return_value=(True, "codex 1.0"))),
+            patch("sova.ipc.runtime.asyncio.create_subprocess_exec") as mock_exec,
+            _stub_preflight(),
+        ):
+            # The step turns the dispatch's BillingError into a failed outcome carrying its text.
+            outcome = await SimplifyStep().execute(ctx)
+        assert outcome.success is False
+        error = outcome.error or ""
+        mock_exec.assert_not_called()
+        assert "exhausted" in error
+        assert 'codex.billing_mode = "subscription"' in error
+
     async def test_exhausted_budget_allowed_when_runtime_enforces_it(self, tmp_path: Path) -> None:
         _write_command(tmp_path, "develop", "Do the thing")
         step = _ToolStep()

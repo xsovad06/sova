@@ -53,10 +53,39 @@ from typing import Any
 
 from sova.ipc.claude_stream import KIND_TOOL
 from sova.llm.egress import scan_and_redact
-from sova.llm.models import CostSource, LLMResult, StreamEvent
+from sova.llm.models import CostSource, LLMResult, StreamEvent, estimate_openai_cost
 from sova.utils.logging import get_logger
 
 log = get_logger(component="ipc.codex")
+
+# Models a metered spawn ran with no LiteLLM price entry, already logged: every parser is per spawn, so a
+# per-instance set would repeat the warning on each spawn of the same unpriced model.
+_UNPRICED_MODELS_LOGGED: set[str] = set()
+
+
+def metered_cost(model: str, input_tokens: int, cached_tokens: int, output_tokens: int) -> tuple[Decimal, CostSource]:
+    """A metered Codex spawn's estimated cost and provenance: ``ESTIMATED``, or ``UNKNOWN`` at $0 when unpriced.
+
+    Shared by the stream parser and rollout recovery (``sova.ipc.codex_recovery``), so a recovered spawn is priced
+    like its own stream would have been, and a model's pricing gap is logged once per process on either path.
+    """
+    cost = estimate_openai_cost(model, input_tokens, cached_tokens, output_tokens)
+    if cost is None:
+        if model not in _UNPRICED_MODELS_LOGGED:
+            _UNPRICED_MODELS_LOGGED.add(model)
+            log.warning(
+                "codex.cost_unpriced_model",
+                model=model or "(unreported)",
+                hint=(
+                    "no LiteLLM price entry for this model, or litellm not installed (see "
+                    "llm.litellm_price_table_unavailable); cost recorded as $0 unknown"
+                    if model
+                    else "no model reported: set codex.model so the cost can be estimated; recorded as $0 unknown"
+                ),
+            )
+        return Decimal("0"), CostSource.UNKNOWN
+    return cost, CostSource.ESTIMATED
+
 
 # Margin applied to the scan window beyond the caller's own cap, so an
 # unbounded aggregated command output string (can approach the 10 MB
@@ -191,6 +220,21 @@ def _coerce_usage_int(usage: Any, key: str) -> int:
     return value
 
 
+_TOKEN_USAGE_KEYS = ("input_tokens", "output_tokens")
+
+
+def _usage_reported(usage: Any) -> bool:
+    """Whether *usage* carries a usable token count, so a priced estimate from it is a real reading.
+
+    A missing, non-dict or malformed payload coerces to zero tokens, and pricing those zeros would label an unknown
+    spend a confirmed $0 estimate. An explicit zero count is a reading.
+    """
+    if not isinstance(usage, dict):
+        return False
+    counts = (usage.get(key) for key in _TOKEN_USAGE_KEYS)
+    return any(isinstance(value, int) and not isinstance(value, bool) and value >= 0 for value in counts)
+
+
 def _coerce_reasoning_tokens(usage: Any) -> int | None:
     """Read the reasoning-token count from either shape Codex may report.
 
@@ -280,8 +324,10 @@ class CodexStreamParser:
         # CodexRuntime.create_stream_parser()), never inferred here from the
         # stream itself: the terminal event carries no cost figure to read
         # one way or the other, only token counts. Defaults to UNKNOWN so a
-        # caller that does not know or care about auth mode (tests, the
-        # reviewer's repo-context sub-call) keeps today's behavior.
+        # caller that does not know or care about auth mode (tests) keeps
+        # an unpriced $0. ESTIMATED (a metered spawn) prices each terminal
+        # result from its own usage and model (_cost_of()), falling back to
+        # UNKNOWN per result when the model has no price entry.
         self._cost_source = cost_source
 
     @property
@@ -291,8 +337,32 @@ class CodexStreamParser:
 
     @property
     def cost_source(self) -> CostSource:
-        """The cost provenance this spawn's results carry."""
+        """The cost provenance this spawn's results carry, before a per-result downgrade for an unpriced model."""
         return self._cost_source
+
+    def _cost_of(self, model: str, usage: Any, *, failure: bool = False) -> tuple[Decimal, CostSource]:
+        """The dollar cost and provenance of one terminal result's token *usage* on *model*.
+
+        Only a metered spawn (``ESTIMATED``) is priced; a subscription or unknown spawn stays at $0. A metered
+        spawn whose model has no price entry is ``UNKNOWN`` at $0. Missing or malformed usage on a priced model
+        depends on the event. A ``turn.failed`` or ``error`` (*failure*) usually carries none, and the spec's edge
+        case applies: a $0 ``ESTIMATED``, so one failed turn does not turn the step's summed estimate into a lower
+        bound; a session whose failure reported no usage is not billed, so recovery still prices it from its
+        rollout (``sova.core.agent_dispatch``). A ``turn.completed`` without usage is an anomaly and stays
+        ``UNKNOWN`` (stricter than the spec on purpose): a $0 estimate would read as a complete figure for a turn
+        that did run. The model is priced first, so an unpriced model's gap is logged whatever shape the usage has.
+        """
+        if self._cost_source is not CostSource.ESTIMATED:
+            return Decimal("0"), self._cost_source
+        cost, source = metered_cost(
+            model,
+            _coerce_usage_int(usage, "input_tokens"),
+            _coerce_usage_int(usage, "cached_input_tokens"),
+            _coerce_usage_int(usage, "output_tokens"),
+        )
+        if not _usage_reported(usage):
+            return Decimal("0"), source if failure else CostSource.UNKNOWN
+        return cost, source
 
     @property
     def model(self) -> str:
@@ -470,19 +540,24 @@ class CodexStreamParser:
         self._terminal_emitted = True
 
         usage = data.get("usage")
+        # Most specific wins: the turn's own model (covering a currently
+        # undocumented per-turn override), then the thread-level model
+        # captured at thread.started, then the configured model this spawn
+        # asked for. Observed beats configured, since a CLI that silently
+        # substituted a different model should be reported as what it ran.
+        model = _str_field(data, "model") or self._model or self._configured_model
+        input_tokens = _coerce_usage_int(usage, "input_tokens")
+        output_tokens = _coerce_usage_int(usage, "output_tokens")
+        cache_read_tokens = _coerce_usage_int(usage, "cached_input_tokens")
+        cost_usd, cost_source = self._cost_of(model, usage)
         result = LLMResult(
             text=self._last_message_text,
-            # Most specific wins: the turn's own model (covering a currently
-            # undocumented per-turn override), then the thread-level model
-            # captured at thread.started, then the configured model this spawn
-            # asked for. Observed beats configured, since a CLI that silently
-            # substituted a different model should be reported as what it ran.
-            model=_str_field(data, "model") or self._model or self._configured_model,
-            cost_usd=Decimal("0"),
-            cost_source=self._cost_source,
-            input_tokens=_coerce_usage_int(usage, "input_tokens"),
-            output_tokens=_coerce_usage_int(usage, "output_tokens"),
-            cache_read_tokens=_coerce_usage_int(usage, "cached_input_tokens"),
+            model=model,
+            cost_usd=cost_usd,
+            cost_source=cost_source,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cache_read_tokens,
             reasoning_output_tokens=_coerce_reasoning_tokens(usage),
             session_id=self._thread_id,
             stop_reason="end_turn",
@@ -517,21 +592,28 @@ class CodexStreamParser:
             raw_message = _str_field(data, "message")
         message = _redact_and_truncate(raw_message) or self._last_message_text
 
+        model = _str_field(data, "model") or self._model or self._configured_model
+        input_tokens = _coerce_usage_int(usage, "input_tokens")
+        output_tokens = _coerce_usage_int(usage, "output_tokens")
+        cache_read_tokens = _coerce_usage_int(usage, "cached_input_tokens")
+        cost_usd, cost_source = self._cost_of(model, usage, failure=True)
         result = LLMResult(
             text=message,
-            model=_str_field(data, "model") or self._model or self._configured_model,
-            cost_usd=Decimal("0"),
-            cost_source=self._cost_source,
+            model=model,
+            cost_usd=cost_usd,
+            cost_source=cost_source,
             # Read on this path too, not only on turn.completed: a turn that
             # failed or was cancelled part-way still consumed whatever tokens
             # it had already spent, and reporting zero for all of them is the
             # same "unpriced run looks free" blind spot the cost_source split
             # above exists to close. Every coercion helper tolerates a missing
             # or malformed payload, so an error event carrying no usage at all
-            # still reports 0 exactly as before.
-            input_tokens=_coerce_usage_int(usage, "input_tokens"),
-            output_tokens=_coerce_usage_int(usage, "output_tokens"),
-            cache_read_tokens=_coerce_usage_int(usage, "cached_input_tokens"),
+            # still reports 0 tokens; on a metered spawn of a priced model its
+            # cost is a $0 estimate (_cost_of()), and recovery prices the
+            # session from its rollout, since a usage-less result is unbilled.
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cache_read_tokens,
             reasoning_output_tokens=_coerce_reasoning_tokens(usage),
             session_id=self._thread_id,
             stop_reason="error",

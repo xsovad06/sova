@@ -117,12 +117,13 @@ async def _run_workflow(
 
     adapter = create_adapter(config)
 
-    checkpoint = await _resume_checkpoint(resume_run_id, issue)
     if resume_run_id is not None:
-        # The resumed run may have been killed mid-spawn with no recovery sweep since (issue #1395).
+        # The resumed run may have been killed mid-spawn with no recovery sweep since (issue #1395). Before the
+        # checkpoint is read, so the cost the resume starts from includes what this recovers.
         from sova.ipc.codex_recovery import reconcile_codex_spawns_safely
 
         await reconcile_codex_spawns_safely(resolved_dir, resume_run_id)
+    checkpoint = await _resume_checkpoint(resume_run_id, issue)
 
     if override_suitability and resume_run_id is None and task_run_id is None:
         # dispatch() has no role for a human-only issue, so an override without --role would fail after this point.
@@ -290,14 +291,22 @@ async def _persist_run_cost(ctx: ExecutionContext, task_run_id: int | None) -> N
 
     try:
         from sova.db.models import TaskRun
+        from sova.ipc.codex_recovery import flag_counted, lock_run_cost
 
         async with await get_session(ctx.project_dir) as session, session.begin():
+            # Under the reconcile's lock, so a Codex recovery still landing cannot fall between the read and the
+            # write; the context is read under it too, after any such recovery added its dollars.
+            await lock_run_cost(session, task_run_id)
             task_run = await session.get(TaskRun, task_run_id)
             if task_run is None:
                 return
+            run_cost = ctx.own_cost_usd
             recorded = task_run.total_cost_usd if task_run.total_cost_usd is not None else Decimal("0")
             if run_cost > recorded:
                 task_run.total_cost_usd = run_cost
+                # The total now holds the counted sessions' stream dollars: flag them, so a reconcile in another
+                # process (a dead-run sweep, a resume) records them without adding the dollars a second time.
+                await flag_counted(session, task_run_id, ctx.codex_sessions_counted)
     except (OSError, RuntimeError, SQLAlchemyError):
         log.warning("run.cost_persist_failed", run_id=task_run_id, cost_usd=str(run_cost), exc_info=True)
 
@@ -342,24 +351,27 @@ async def _handle_sigterm_shutdown(ctx: ExecutionContext, task_run_id: int | Non
     if task_run_id is None:
         return
 
-    try:
-        from sova.db.models import TaskRun
+    from sova.ipc.codex_recovery import reconcile_codex_spawns_safely, settle_session_writes, write_run_cost
 
+    try:
         async with await get_session(ctx.project_dir) as session, session.begin():
-            task_run = await session.get(TaskRun, task_run_id)
-            if task_run is not None:
-                task_run.total_cost_usd = ctx.own_cost_usd
+            await write_run_cost(session, task_run_id, lambda: ctx.own_cost_usd, ctx.codex_sessions_counted)
     except Exception:  # noqa: BLE001 (best-effort cleanup during shutdown must not raise)
         log.warning("run.sigterm_db_update_failed", run_id=task_run_id, exc_info=True)
 
     # The Codex spawn the cancellation just stopped never reported its usage; its rollout file did (issue #1395).
     # Its session write may still be in flight, so it is waited for first. The cancelled step never wrote its own
     # CostRecords, so a spawn billed in ctx.runtime_usage is still unrecorded on the step and is recovered from its
-    # rollout too, once. Both waits are bounded and logged, so neither can hold up the exit.
-    from sova.ipc.codex_recovery import reconcile_codex_spawns_safely, settle_session_writes
-
+    # rollout too, once; its dollars are already in ctx (and in the total written above, which flagged it
+    # counted), so only its record is written. The recovered dollars of the rest join ctx before the reconcile
+    # commits. Both waits are bounded and logged, so neither can hold up the exit.
     await settle_session_writes(ctx.codex_session_writes)
-    await reconcile_codex_spawns_safely(ctx.project_dir, task_run_id)
+    await reconcile_codex_spawns_safely(
+        ctx.project_dir,
+        task_run_id,
+        counted=frozenset(ctx.codex_sessions_counted),
+        on_recovered=ctx.add_recovered_cost,
+    )
 
 
 def _install_sigterm_handler(task_run_id: int | None) -> None:

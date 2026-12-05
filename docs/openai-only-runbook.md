@@ -197,8 +197,13 @@ the prompt alone, and SOVA logs `agent_dispatch.read_only_unenforced` when that 
   `llm.task_type_route ... model=openai/...` per routed text call.
 - Nothing should log `llm.provider.claude_code` or spawn `claude` for the run's process
   tree; grep the run's log for `claude-` model IDs to confirm.
-- `CostRecord.cost_source`: OpenAI text calls are `priced`; Codex steps record `$0.00`
-  with cost source `unknown`, which is unpriced, not free.
+- `CostRecord.cost_source`: OpenAI text calls are `priced`; Codex steps on a metered key
+  record a dollar figure with cost source `estimated` (priced by SOVA from token counts and
+  LiteLLM's table, #1394). A Codex model with no LiteLLM price entry records `$0.00` with cost
+  source `unknown`, which is unpriced, not free.
+- A project that never declared `codex.billing_mode` is priced as metered since #1394: on a
+  ChatGPT subscription its estimate can exhaust `agent.max_budget` and get a spawn refused with a
+  billing error naming `codex.billing_mode = "subscription"`; set it to stop the estimate.
 - The agent's own transcript is in the run's `output_lines` (dashboard run log, or the
   pilot database).
 
@@ -210,18 +215,23 @@ own login is untouched either way.
 
 ## Known Limitations
 
-- **No budget cap**: Codex cannot enforce `agent.max_budget`; the run proceeds only because
-  `codex.allow_unenforced_budget` accepts unbounded cost, and logs `codex.budget_not_enforced`
-  on every spawn.
+- **No budget cap within a spawn**: Codex cannot enforce `agent.max_budget`; the run proceeds only
+  because `codex.allow_unenforced_budget` accepts unbounded cost per spawn, and logs
+  `codex.budget_not_enforced` on every spawn. A metered spawn's estimated cost (#1394) still counts
+  toward `agent.max_budget` and the per-issue limit, which stop the run between steps, and a spawn
+  is refused once the remaining budget is zero or less, so the opt-in never spends past an
+  exhausted budget.
 - **No model fallback for Codex**: `agent.fallback_models` is ignored by Codex
   (`codex.fallback_model_not_supported`); only `codex.model` runs.
-- **Unpriced Codex spend**: per-step cost reads `$0.00` until #1394. The real figure is in the Codex
-  rollout logs (`~/.codex/sessions/**/*.jsonl`): each session's last `token_count` event carries its
-  cumulative `input_tokens`, `cached_input_tokens` and `output_tokens`, and `session_meta.cwd` names the
-  worktree, so a pilot's sessions can be priced at the model's rates (input includes cached input, and
-  output includes reasoning).
-- **Develop's no-change check** reports `cost $0.00 < $0.50 threshold` for every Codex
-  turn; the check itself (a diff must exist) is still the right one.
+- **Codex spend is an estimate**: since #1394 a metered Codex step records the cost SOVA computes
+  from its token counts and LiteLLM's price table (`estimated`), not OpenAI's bill; long-context tier
+  rates are not applied. A model with no price entry still reads `$0.00` (`unknown`); its real figure
+  is in the Codex rollout logs (`~/.codex/sessions/**/*.jsonl`): each session's last `token_count`
+  event carries its cumulative `input_tokens`, `cached_input_tokens` and `output_tokens`, and
+  `session_meta.cwd` names the worktree, so its sessions can be priced at the model's rates (input
+  includes cached input, and output includes reasoning).
+- **Develop's no-change check** reports `cost $0.00 < $0.50 threshold` for every subscription
+  or unpriced Codex turn; the check itself (a diff must exist) is still the right one.
 - **Stopped runs stay `pending` without a sweep**: a run stopped by SIGTERM leaves its
   status to the dashboard's liveness sweep. With an isolated pilot database no server
   watches it, so mark it `interrupted` in that copy before `sova run <issue> --resume <id>`.
@@ -233,8 +243,8 @@ small `stats` package with pytest and a pytest CI workflow) with the environment
 database outside the checkout, and `tests/test_live_pilot.py` (`SOVA_LIVE_PILOT=1`), one role per
 `sova run`. The runs used the #1396 fix (cost records labelled with the model that served them)
 through `PYTHONPATH`, before it merged. Codex spend comes from the rollout logs in `~/.codex/sessions`
-(token usage per session, at $2/M input, $0.10/M cached input, $10/M output), since SOVA records Codex
-as `$0` `unknown` until #1394; text-call spend is what LiteLLM priced.
+(token usage per session, at $2/M input, $0.10/M cached input, $10/M output), since SOVA recorded Codex
+as `$0` `unknown` before #1394 (runs since then record it as `estimated`); text-call spend is what LiteLLM priced.
 
 | Run | Role, issue | Outcome | Models (recorded) | Tokens in / out | Spend | `cost_source` |
 |---|---|---|---|---|---|---|

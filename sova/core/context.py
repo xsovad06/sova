@@ -188,6 +188,9 @@ class ExecutionContext:
     # The resumed chain's spend that seeded cost_usd. Each earlier run's row already holds its own share, so this
     # run stores only own_cost_usd (issue #1373); zero for a run that resumes nothing.
     prior_cost_usd: Decimal = Decimal("0")
+    # The part of cost_usd that Codex rollout recovery added (sova.ipc.codex_recovery): written as its own
+    # CostRecord and added to the run total by the reconcile, so a step attempt's cost delta leaves it out.
+    recovered_cost_usd: Decimal = Decimal("0")
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -212,6 +215,10 @@ class ExecutionContext:
     # them; reset with the other runtime fields before every attempt. A session missing here (killed before its
     # terminal event) stays unrecorded on the StepExecution for recovery to read from its rollout file.
     codex_sessions_billed: set[str] = field(default_factory=set)
+    # Every Codex session whose stream result this run billed into cost_usd, across all attempts (never reset).
+    # Passed to rollout recovery as already counted, so a session whose step transaction rolled back gets its
+    # record back without its dollars entering cost_usd or the run total twice (sova.ipc.codex_recovery).
+    codex_sessions_counted: set[str] = field(default_factory=set)
     # Codex sessions this step attempt recorded on its StepExecution, reset with codex_sessions_billed. One not
     # billed when the attempt ends is reconciled from its rollout file by the engine right away.
     codex_sessions_started: set[str] = field(default_factory=set)
@@ -403,6 +410,17 @@ class ExecutionContext:
     def add_cost(self, amount: Decimal) -> None:
         """Accumulate cost from an LLM invocation."""
         self.cost_usd += amount
+
+    def add_recovered_cost(self, amount: Decimal) -> None:
+        """Count dollars rollout recovery recorded and added to the run total, so the budget sees them.
+
+        Called by the reconcile before it commits (a failed commit calls it again with the negated amount).
+
+        Kept apart in ``recovered_cost_usd`` too: the engine takes a step's spend from the ``cost_usd`` delta, and
+        without the split a recovery landing mid-attempt would be written again as that step's own CostRecord.
+        """
+        self.cost_usd += amount
+        self.recovered_cost_usd += amount
 
     def add_usage(self, result: LLMResult, *, routed_reason: str | None = None) -> None:
         """Accumulate cost and token usage from one LLM invocation.

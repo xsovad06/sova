@@ -120,8 +120,8 @@ class AgentState:
     # addend; see LLMResult.reasoning_output_tokens). None on every
     # non-Codex runtime, which never populates the field at all.
     last_result_reasoning_tokens: int | None = None
-    # Provenance of last_result_cost (e.g. CostSource.SUBSCRIPTION/UNKNOWN for
-    # Codex), set alongside the token fields above. None until a terminal
+    # Provenance of last_result_cost (e.g. CostSource.ESTIMATED/SUBSCRIPTION
+    # for Codex), set alongside the token fields above. None until a terminal
     # event arrives, mirroring their own "never arrived" convention.
     last_result_cost_source: CostSource | None = None
     # The AgentRuntime this process was spawned through (e.g. "codex"), set at

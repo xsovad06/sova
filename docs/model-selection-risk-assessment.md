@@ -83,7 +83,7 @@ removes the primary runaway-loop stop for exactly the providers the migration ad
   genuine pricing gaps in both failure modes. `ProviderCapabilities` (`supports_cli_fallback`,
   `supports_budget_cap`, `reports_cost`, `dynamic_models`) was introduced in this PR rather than
   waiting on PR10 (#919, still unmerged) per the migration's "introduce it now, converge later"
-  contract; `LLMResult.cost_source` (`PRICED` / `FREE_LOCAL` / `SUBSCRIPTION` / `UNKNOWN`) makes cost provenance a
+  contract; `LLMResult.cost_source` (`PRICED` / `ESTIMATED` / `FREE_LOCAL` / `SUBSCRIPTION` / `UNKNOWN`) makes cost provenance a
   queryable property instead of a log-level heuristic. `client.py`'s `_raise_if_budget_cap_unsupported()`
   gates every `invoke()`/`invoke_command()`/`invoke_streaming()` call: when the caller's remaining
   budget (`max_budget - ctx.cost_usd`) is non-positive and the active provider's
@@ -107,22 +107,33 @@ removes the primary runaway-loop stop for exactly the providers the migration ad
   disabled an explicitly-enabled `review.repo_context_agent` feature for any project with no other
   reason to touch a pipeline-only budget setting). Cost provenance
   is reported rather than fabricated, but never inferred from auth state alone: a set
-  `CODEX_API_KEY` is positive evidence of metered per-token billing, so it always records
-  `CostSource.UNKNOWN` (SOVA has no Codex rate card). Absence of that env var is *not* positive
-  evidence of a flat-rate subscription (`codex login --api-key` can store a metered key in Codex's
-  own keyring, invisible to this check), so it stays `CostSource.UNKNOWN` too unless the operator
-  explicitly declares `codex.billing_mode = "subscription"`, the only way to reach
-  `CostSource.SUBSCRIPTION`. Neither case records a numeric price. `LLMResult.model` (the model the
+  `CODEX_API_KEY` is positive evidence of metered per-token billing. Absence of that env var is *not*
+  positive evidence of a flat-rate subscription (`codex login --api-key` can store a metered key in
+  Codex's own keyring, invisible to this check), so only an explicit
+  `codex.billing_mode = "subscription"` reaches `CostSource.SUBSCRIPTION` (recorded at $0). Since
+  #1394 every other spawn is priced: `CodexStreamParser` estimates each terminal result as
+  `(input - cached) * input_rate + cached * cached_rate + output * output_rate` from
+  `litellm.model_cost` (`sova.llm.models.estimate_openai_cost()`) and records
+  `CostSource.ESTIMATED`, so the estimate reaches `ctx.cost_usd` and both dollar guards
+  (`agent.max_budget`, the per-issue gate) count it between steps. A model with no price entry
+  records $0 and `CostSource.UNKNOWN`, its gap logged once (`codex.cost_unpriced_model`), and so
+  does a `turn.completed` with no usable usage; a `turn.failed` or `error` without usage (the usual
+  shape) is a $0 `ESTIMATED`, and its session, left unbilled, is priced from its rollout by
+  recovery. `combine_cost_sources()` ranks `UNKNOWN` over
+  `ESTIMATED` over `PRICED`; any other differing pair (`SUBSCRIPTION`, `FREE_LOCAL`, `PRICED`) is
+  `PRICED`. `codex.allow_unenforced_budget` never covers an exhausted budget: a spawn whose
+  remaining budget is zero or less is refused with `BillingError`, whose message names
+  `codex.billing_mode = "subscription"` as the fix for a subscription priced as metered. `LLMResult.model` (the model the
   runtime actually reported running) is threaded onto a step-scoped `ctx.runtime_model` for a
   runtime whose `honours_model_override` is False (`sova/core/agent_dispatch.py:_dispatch_to_runtime()`),
   deliberately not the run-wide `ctx.resolved_model` every later text-only `LLMProvider` step reads
   to pick its own model, and `WorkflowEngine._update_step_execution` writes that step's
   `CostRecord` whenever there is cost, token usage, or a reported model (not only `cost_usd > 0`,
-  which a Codex step's always-`$0` cost would never satisfy). The dashboard spawn path mirrors both
+  which a Codex subscription or unpriced step's `$0` cost would never satisfy). The dashboard spawn path mirrors both
   halves via `AgentState.runtime_model`/token fields (`sova/runs/output.py`) and
   `sova/runs/db.py:_record_cost()`, gated on `last_result_cost is not None or runtime_model is not None`.
   Net effect: a Codex-executed step's `CostRecord.model` names the model Codex ran, and the record
-  exists at all despite the $0 cost, rather than the Claude id `agent.model` resolved to before the
+  exists at all even at a $0 cost, rather than the Claude id `agent.model` resolved to before the
   runtime was even chosen, and rather than silently writing nothing.
   `CostRecord.cost_source` (nullable `String(20)`, migration 037) now persists this provenance from
   all three writers (`WorkflowEngine._update_step_execution`, `sova.runs.db._record_cost`, and
