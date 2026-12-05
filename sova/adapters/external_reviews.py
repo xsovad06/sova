@@ -329,19 +329,24 @@ query($owner: String!, $name: String!, $pr: Int!, $cursor: String) {
         nodes {
           id
           isResolved
+          resolvedBy { login }
           isOutdated
           path
           line
+          originalLine
           comments(first: 1) {
             nodes {
               databaseId
               body
-              author { login }
+              url
+              author { login __typename }
+              pullRequestReview { databaseId }
             }
           }
           lastComment: comments(last: 1) {
             nodes {
               body
+              author { login }
             }
           }
         }

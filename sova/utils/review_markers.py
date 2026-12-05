@@ -15,13 +15,22 @@ Two markers exist:
   (with a server timestamp) that the verdict scan already reads: a review body
   newer than the verdict carrying this marker means the verdict has been
   addressed. Both the autonomous address-review pipeline
-  (``ResolveReviewThreadsStep``) and the ``/address-pr`` command emit it, so
-  the two address paths are tracked the same way.
+  (``ResolveReviewThreadsStep``) and the ``/address-pr`` command (through ``sova finish-address``) emit it, so
+  the two address paths are tracked the same way. One summary is posted per
+  pushed head, so a retry finds the marker for its head and posts no second one
+  (``sova finish-address`` updates that summary in place instead); a pipeline
+  cycle that pushed nothing always posts its own marker, so the budget counts it.
+  Only a summary SOVA's own login wrote counts.
+* ``<!-- sova-handled: <ref> ... -->`` closes a ``sova finish-address`` summary
+  and names the review-body claims it recorded as verified (fixed or already
+  fixed). A later round retires exactly those claims; a declined, uncertain or
+  unprocessed claim stays listed.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 # Opens the summary of a review the model could not complete (``ReviewResult.unavailable_summary()``).
 # A review that failed outright carries exactly ``REVIEW_UNAVAILABLE_PREFIX`` followed by the causes;
@@ -46,6 +55,10 @@ SOVA_VERDICT_MARKER_RE = re.compile(
     r"<!--\s*sova-review:\s*(approve|revise|block)(?:\s+sha=([0-9a-f]{7,40}))?\s*-->",
     re.IGNORECASE,
 )
+
+# Closes a finish-address summary: the review-body claim refs (``review:<id>[#<n>]@<digest>``) it verified.
+SOVA_HANDLED_MARKER_RE = re.compile(r"<!--\s*sova-handled:([^<>]*)-->", re.IGNORECASE)
+_HANDLED_REF_RE = re.compile(r"review:\d{1,20}(?:#\d{1,9})?@[0-9a-f]{8}")
 
 # A git object id: 7 to 40 hex digits. Shared with sova.roles._review_format so
 # both markers accept exactly the same anchor.
@@ -95,6 +108,26 @@ def addressed_marker(sha: str | None = None) -> str:
     return "<!-- sova-addressed -->"
 
 
+def handled_marker(refs: Iterable[str]) -> str:
+    """The ``sova-handled`` marker naming ``refs`` (only well-formed claim refs), or "" for none."""
+    valid = sorted({str(r) for r in refs if _HANDLED_REF_RE.fullmatch(str(r))})
+    return f"<!-- sova-handled: {' '.join(valid)} -->" if valid else ""
+
+
+def parse_handled_refs(body: str) -> set[str]:
+    """The claim refs every ``sova-handled`` marker in ``body`` names."""
+    refs: set[str] = set()
+    for marker in SOVA_HANDLED_MARKER_RE.finditer(body):
+        refs.update(r for r in marker.group(1).split() if _HANDLED_REF_RE.fullmatch(r))
+    return refs
+
+
+def inert_name(text: str) -> str:
+    """A name SOVA does not control (a CI check's), made unable to mention, link or format in markdown."""
+    flat = " ".join(str(text).split())
+    return re.sub(r"([\\`*_\[\]!])", r"\\\1", flat).replace("@", "@\u200b")
+
+
 def _cell(text: str) -> str:
     """Make ``text`` safe for a single markdown table cell."""
     flat = " ".join(str(text).split())
@@ -116,27 +149,58 @@ def _finding_cell(finding: dict) -> str:
     return f"{prefix}{description}"
 
 
+def _inert_line(text: str) -> str:
+    """Flatten ``text`` to one line that can carry no hidden marker, raw HTML or @mention.
+
+    For a line built from names SOVA does not control, such as CI check-run names a workflow author picks
+    (each also escaped through :func:`inert_name` where the line is built): ``<`` and ``>`` become entities
+    and an @mention is broken, so it pings nobody.
+    """
+    flat = " ".join(str(text).split()).replace("<", "&lt;").replace(">", "&gt;")
+    return re.sub(r"@(?!\u200b)", "@\u200b", flat)
+
+
 def format_address_summary(
-    findings: list[dict], *, head_sha: str | None, round_no: int = 1, pushed: bool = True
+    findings: list[dict],
+    *,
+    head_sha: str | None,
+    round_no: int = 1,
+    pushed: bool = True,
+    ci_line: str | None = None,
+    docs_only: bool = False,
+    handled_refs: Iterable[str] = (),
 ) -> str:
     """Format the summary body an address cycle posts after pushing its fixes.
 
-    Mirrors the ``## Address Review: Round N`` table the ``/address-pr``
-    command writes by hand, with the marker on the first line so the dashboard
-    can find it in the PR's review list.
+    Mirrors the ``## Address Review: Round N`` table, with the marker on the first line so the dashboard
+    can find it in the PR's review list. A finding carrying an ``action`` shows it in the Action column
+    (``sova finish-address`` gives every finding its own disposition); one without shows "Addressed in <sha>.".
 
     ``pushed=False`` renders a cycle whose fixes did not reach the branch: the marker still opens the body
     (it is what counts the cycle against the address budget) but no finding is listed as addressed.
+    ``ci_line`` states the CI state of the head at posting time; check names in it are not SOVA's, so it is
+    flattened and neutralized before it lands in a body the verdict scan reads.
+    ``docs_only`` says the push carried deferred documentation only, which a caller states only when it knows.
+    ``handled_refs`` are the review-body claims this summary verified, closed by a hidden ``sova-handled`` marker.
     """
     short = head_sha[:7] if head_sha else None
     action = f"Addressed in {short}." if short else "Addressed."
     lines = [addressed_marker(head_sha), "", f"## Address Review: Round {round_no}", ""]
     if not pushed:
         lines.append("No changes were pushed in this cycle; no finding was addressed and no thread was resolved.")
-        return "\n".join(lines)
-    if not findings:
+    elif not findings and docs_only:
         lines.append("No review findings were pending; the push carried deferred documentation only.")
-        return "\n".join(lines)
-    lines.extend(["| # | Finding | Action |", "|---|---------|--------|"])
-    lines.extend(f"| {i} | {_finding_cell(f)} | {action} |" for i, f in enumerate(findings, start=1))
+    elif not findings:
+        lines.append("No review findings were pending.")
+    else:
+        lines.extend(["| # | Finding | Action |", "|---|---------|--------|"])
+        lines.extend(
+            f"| {i} | {_finding_cell(f)} | {_cell(f.get('action') or action)} |"
+            for i, f in enumerate(findings, start=1)
+        )
+    if ci_line:
+        lines.extend(["", _inert_line(ci_line)])
+    handled = handled_marker(handled_refs)
+    if handled:
+        lines.extend(["", handled])
     return "\n".join(lines)
