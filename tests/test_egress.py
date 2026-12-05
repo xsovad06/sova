@@ -284,7 +284,7 @@ class TestAdapterEgressIntegration:
             {"path": "config.py", "line": 5, "body": "This looks fine"},
         ]
         with patch("sova.adapters.base._get_egress_mode", return_value="warn"):
-            await mock_adapter.post_pr_review(1, "Review body", "COMMENT", comments)
+            assert await mock_adapter.post_pr_review(1, "Review body", "COMMENT", comments) is True
             mock_adapter._do_post_pr_review.assert_called_once()
             call_comments = mock_adapter._do_post_pr_review.call_args[0][3]
             assert "hunter2abc" not in call_comments[0]["body"]
@@ -294,7 +294,7 @@ class TestAdapterEgressIntegration:
     async def test_post_pr_review_blocks_if_comment_has_secret(self, mock_adapter: AsyncMock) -> None:
         comments = [{"path": "main.py", "line": 10, "body": "password=hunter2abc"}]
         with patch("sova.adapters.base._get_egress_mode", return_value="block"):
-            await mock_adapter.post_pr_review(1, "Clean body", "COMMENT", comments)
+            assert await mock_adapter.post_pr_review(1, "Clean body", "COMMENT", comments) is False
             mock_adapter._do_post_pr_review.assert_not_called()
 
     @pytest.mark.asyncio()
@@ -322,7 +322,7 @@ class TestAdapterEgressIntegration:
     @pytest.mark.asyncio()
     async def test_post_pr_review_blocks_if_body_has_secret(self, mock_adapter: AsyncMock) -> None:
         with patch("sova.adapters.base._get_egress_mode", return_value="block"):
-            await mock_adapter.post_pr_review(1, "password=hunter2abc", "COMMENT", [])
+            assert await mock_adapter.post_pr_review(1, "password=hunter2abc", "COMMENT", []) is False
             mock_adapter._do_post_pr_review.assert_not_called()
 
     @pytest.mark.asyncio()
