@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import math
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from sova.git.pr import CheckConclusion, CICheck, UnknownCommitError, get_ci_checks_for_sha
 from sova.utils.logging import get_logger
@@ -120,6 +120,40 @@ async def read_head_ci_state(sha: str, *, repo: str, github_user: str = "") -> H
     return classify_checks(checks)
 
 
+def _empty_read_limit(interval: float) -> int:
+    """How many consecutive empty reads span ``NO_CHECKS_GRACE_SECONDS`` at this poll interval (at least one)."""
+    return max(1, math.ceil(NO_CHECKS_GRACE_SECONDS / interval)) if interval > 0 else 1
+
+
+def _settled(state: HeadCiState) -> bool:
+    """Whether ``state`` ends a wait whatever the PR's head: all green, or a failure not made only of cancellations."""
+    if state.state == PASSING:
+        return True
+    return state.state == FAILING and not set(state.failing) <= set(state.cancelled)
+
+
+def _next_counts(state: HeadCiState, empty_reads: int, unknown_reads: int) -> tuple[int, int]:
+    """Advance or reset the consecutive empty-read and unknown-read counters for one more read."""
+    # PENDING with no pending names is an empty check list: GitHub registered no check for the commit.
+    empty = state.state == PENDING and not state.pending
+    return (empty_reads + 1 if empty else 0), (unknown_reads + 1 if state.state == UNKNOWN else 0)
+
+
+def _stop_state(
+    state: HeadCiState, sha: str, *, empty_reads: int, empty_limit: int, unknown_reads: int
+) -> HeadCiState | None:
+    """The state that ends a wait on a commit still at the PR's head, or ``None`` to keep polling."""
+    if state.state == FAILING:
+        return state
+    if empty_reads >= empty_limit:
+        log.info("git.head_ci.no_checks", sha=sha[:8], reads=empty_reads)
+        return HeadCiState(NO_CHECKS)
+    if unknown_reads >= MAX_UNKNOWN_READS:
+        log.warning("git.head_ci.unreadable", sha=sha[:8], reads=unknown_reads)
+        return state
+    return None
+
+
 async def poll_head_ci(
     sha: str,
     *,
@@ -141,39 +175,22 @@ async def poll_head_ci(
     checks answer nothing about the PR. A failure made only of cancelled checks is checked the same way:
     concurrency groups cancel a superseded commit's runs, which is no failure of the code.
     """
-    empty_limit = max(1, math.ceil(NO_CHECKS_GRACE_SECONDS / interval)) if interval > 0 else 1
+    empty_limit = _empty_read_limit(interval)
     empty_reads = unknown_reads = 0
     while True:
         state = await read_head_ci_state(sha, repo=repo, github_user=github_user)
         if seen is not None:
             seen.append(state)
-        if state.state == PASSING:
-            break
-        # PENDING with no pending names is an empty check list: GitHub registered no check for the commit.
-        empty_reads = empty_reads + 1 if state.state == PENDING and not state.pending else 0
-        unknown_reads = unknown_reads + 1 if state.state == UNKNOWN else 0
-        only_cancelled = state.state == FAILING and set(state.failing) <= set(state.cancelled)
-        if state.state == FAILING and not only_cancelled:
-            break
+        if _settled(state):
+            return state
+        empty_reads, unknown_reads = _next_counts(state, empty_reads, unknown_reads)
         if still_head is not None and not await still_head():
             log.info("git.head_ci.head_replaced", sha=sha[:8], state=state.state)
-            return HeadCiState(
-                state.state,
-                failing=state.failing,
-                pending=state.pending,
-                cancelled=state.cancelled,
-                head_moved=True,
-            )
-        if state.state == FAILING:
-            break
-        if empty_reads >= empty_limit:
-            log.info("git.head_ci.no_checks", sha=sha[:8], reads=empty_reads)
-            return HeadCiState(NO_CHECKS)
-        if unknown_reads >= MAX_UNKNOWN_READS:
-            log.warning("git.head_ci.unreadable", sha=sha[:8], reads=unknown_reads)
-            break
+            return replace(state, head_moved=True)
+        final = _stop_state(state, sha, empty_reads=empty_reads, empty_limit=empty_limit, unknown_reads=unknown_reads)
+        if final is not None:
+            return final
         await sleep(interval)
-    return state
 
 
 async def wait_for_head_ci(
