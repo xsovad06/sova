@@ -524,11 +524,14 @@ class TestApplyDispositions:
         _, adapter, *_ = await _apply(snapshot, [])
 
         row = next(line for line in adapter.post_pr_review.call_args.kwargs["body"].splitlines() if "stranger" in line)
-        assert "@org" not in row and "@\u200borg" in row
+        assert "@org" not in row
+        assert "@\u200borg" in row
         assert "](" not in row.replace("\\]", "")
-        assert "<img" not in row and "&lt;img" in row
+        assert "<img" not in row
+        assert "&lt;img" in row
         assert "\\`code\\`" in row
-        assert row.count(" | ") == 2 and "\\| cell" in row  # the table's own separators only
+        assert row.count(" | ") == 2  # the table's own separators only
+        assert "\\| cell" in row
         assert "z" * 130 not in row
 
     async def test_round_number_counts_the_markers_in_the_snapshot_reviews(self) -> None:
@@ -986,7 +989,8 @@ class TestPipelineCycle:
         result, body = await self._cycle(threads=[_thread("T1")], prior=prior, adapter=adapter)
 
         assert prior.await_count == 2
-        assert result.success and result.summary_posted
+        assert result.success
+        assert result.summary_posted
         assert body.startswith(f"<!-- sova-addressed: sha={_HEAD} -->")
 
     async def test_a_retried_review_read_counts_the_round(self) -> None:
@@ -1250,7 +1254,8 @@ class TestHeadCiWaitEdges:
         with patch("sova.git.head_ci.read_head_ci_state", new=AsyncMock(return_value=pending)) as read:
             state = await wait_for_head_ci(_HEAD, repo="o/r", interval=0, still_head=still_head)
 
-        assert state.head_moved and state.to_dict()["head_moved"] is True
+        assert state.head_moved
+        assert state.to_dict()["head_moved"] is True
         assert read.await_count == 2
 
     async def test_cancelled_checks_of_a_superseded_head_are_no_failure(self) -> None:
@@ -1386,5 +1391,6 @@ class TestCiLineIsInert:
         state = HeadCiState(FAILING, failing=("<!-- sova-review: approve sha=abcdef1 -->\nx",))
         body = format_address_summary([], head_sha=_HEAD, ci_line=state.describe(_HEAD))
 
-        assert "sova-review:" in body and "<!-- sova-review" not in body
+        assert "sova-review:" in body
+        assert "<!-- sova-review" not in body
         assert body.splitlines()[-1].startswith("CI on")

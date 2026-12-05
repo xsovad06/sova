@@ -628,34 +628,49 @@ async def reply_and_resolve(
     than closed with no explanation, and one thread's failure, even a raised one, never stops the rest or
     loses the record of what was already written.
     """
-    from sova.adapters import external_reviews
-
     out: list[ThreadWrite] = []
     for thread_id, body in replies:
+        write = ThreadWrite(thread_id)
+        out.append(write)
         thread = threads.get(thread_id)
         if thread is None or thread.get("isResolved"):
             log.info("review_threads.thread_not_open", thread_id=thread_id)
-            out.append(ThreadWrite(thread_id))
             continue
-        write = ThreadWrite(thread_id)
-        out.append(write)
-        replying = True
-        try:
-            if thread_already_replied(thread, head_sha, sova_login=sova_login):
-                log.info("review_threads.reply_already_posted", thread_id=thread_id)
-            else:
-                write.replied = await external_reviews.reply_to_review_thread(thread_id, body, github_user=github_user)
-                if not write.replied:
-                    continue
-            replying = False
-            write.resolved = await external_reviews.resolve_review_thread(thread_id, github_user=github_user)
-        except Exception:  # noqa: BLE001 (gh, network or parse errors alike: this thread fails, the rest go on)
-            log.warning("review_threads.thread_write_failed", thread_id=thread_id, exc_info=True)
-            if replying:
-                write.replied = False
-            else:
-                write.resolved = False
+        await _reply_and_resolve_one(
+            write, thread, body, head_sha=head_sha, github_user=github_user, sova_login=sova_login
+        )
     return out
+
+
+async def _reply_and_resolve_one(
+    write: ThreadWrite,
+    thread: dict,
+    body: str,
+    *,
+    head_sha: str | None,
+    github_user: str | None,
+    sova_login: str,
+) -> None:
+    """Reply to and resolve one open thread, recording each outcome on ``write``. Never raises."""
+    from sova.adapters import external_reviews
+
+    thread_id = write.thread_id
+    replying = True
+    try:
+        if thread_already_replied(thread, head_sha, sova_login=sova_login):
+            log.info("review_threads.reply_already_posted", thread_id=thread_id)
+        else:
+            write.replied = await external_reviews.reply_to_review_thread(thread_id, body, github_user=github_user)
+            if not write.replied:
+                return
+        replying = False
+        write.resolved = await external_reviews.resolve_review_thread(thread_id, github_user=github_user)
+    except Exception:  # noqa: BLE001 (any gh or network or parse error fails only this thread; the rest go on)
+        log.warning("review_threads.thread_write_failed", thread_id=thread_id, exc_info=True)
+        if replying:
+            write.replied = False
+        else:
+            write.resolved = False
 
 
 # ---------------------------------------------------------------------------
@@ -801,7 +816,7 @@ async def _read_prior_bodies(repo: str, pr_number: int, github_user: str | None)
     for attempt in (1, 2):
         try:
             reviews = await fetch_pr_reviews(repo, pr_number, github_user=github_user)
-        except Exception:  # noqa: BLE001 (a gh or environment failure is a failed read, retried once)
+        except Exception:  # noqa: BLE001 (a gh or environment failure is a failed read and is retried once)
             log.warning("review_threads.prior_reviews_failed", pr=pr_number, attempt=attempt, exc_info=True)
             reviews = None
         if reviews is not None:
@@ -937,7 +952,7 @@ async def dismiss_bot_reviews(
                 env=env,
                 timeout=15,
             )
-        except Exception:  # noqa: BLE001 (a raised gh or environment error is this review's failure, not the call's)
+        except Exception:  # noqa: BLE001 (a raised gh or environment error fails only this review and never the whole call)
             log.warning("review_threads.dismiss_failed", review_id=review_id, exc_info=True)
             outcome.failed.append(review_id)
             continue
