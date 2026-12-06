@@ -31,6 +31,7 @@ from sova.cli.commands.pr import (
     pr_verdict,
     review_pr,
 )
+from sova.cli.commands.pr_phases import app as pr_phases_app
 from sova.cli.commands.project import install, setup, uninstall
 from sova.cli.commands.retro import app as retro_app
 from sova.cli.commands.run import parallel, run_issue, watch
@@ -113,6 +114,9 @@ app.add_typer(audit_app)
 # Review retrospective: repeats of recorded rules per merged PR (subcommand group)
 app.add_typer(retro_app)
 
+# Mechanical /pr and /integrate-pr phases, one verdict line each (subcommand group)
+app.add_typer(pr_phases_app)
+
 console = Console(stderr=True)
 
 
@@ -120,14 +124,14 @@ console = Console(stderr=True)
 # doctor` exists to diagnose exactly that state and already reports config
 # failures as failed checks rather than crashing; `sova config set` is how the
 # operator repairs the offending key, so it must not be aborted by it either.
-# `sova audit` and `sova board` back the distributed health-audit command's gates
+# `sova audit`, `sova board` and `sova pr` back the distributed health-audit command's gates
 # and never use the LLM provider, so a broken provider setting must not block them.
 _CONFIG_TOLERANT_COMMANDS = frozenset({"doctor", "config"})
 
 # Commands that never use the LLM provider, so the callback skips provider setup for them entirely. Catching the
 # config errors is not enough: load_config() can also raise OSError, sqlite3.Error or SQLAlchemyError (an unreadable
 # sova.toml, a locked database), which would escape the callback as a traceback and take both health-audit gates down.
-_LLM_FREE_COMMANDS = frozenset({"audit", "board"})
+_LLM_FREE_COMMANDS = frozenset({"audit", "board", "pr"})
 
 
 def _init_llm_provider() -> None:

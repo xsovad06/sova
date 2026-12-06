@@ -1,0 +1,508 @@
+"""The mechanical phases of `/pr` and `/integrate-pr`, run by `sova pr` (issue #1337).
+
+Each phase ends with one verdict line whose first word(s) are a token from :data:`VERDICTS`, the one table the
+subcommands, the command prompts and the tests share. A phase never turns an unreadable answer into a pass: a
+failed lookup raises :class:`PhaseError`, which the CLI prints and exits 1 on.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from sova.config.models import IntegrationConfig
+from sova.git.merge import _build_merge_args
+from sova.git.pr import CheckConclusion, CICheck, UnknownCommitError, get_ci_checks_for_sha, sha_has_workflow_runs
+from sova.utils.gh import parse_issue_links
+from sova.utils.shell import run
+
+# Verdict token -> exit code, per subcommand. A failed lookup exits ERROR_EXIT with an "ERROR:" line instead.
+VERDICTS: dict[str, dict[str, int]] = {
+    "wait-ci": {
+        "CI PASSED": 0,
+        "CI FAILED": 10,
+        "CI CANCELED": 11,
+        "CI PENDING": 12,
+        "NO CI TRIGGERED": 13,
+        "NO CHECKS": 14,
+    },
+    "mergeability": {"MERGEABLE": 0, "UPDATE_REQUIRED": 20, "CONFLICTING": 21, "MERGED": 22, "CLOSED": 23},
+    "revert-gate": {
+        "GATE_PASS": 0,
+        "GATE_SKIPPED": 0,
+        "GATE_CONFLICT": 30,
+        "GATE_REPLAY_CONFLICT": 31,
+        "GUARD_NOT_LIVE": 32,
+        "GATE_FAIL": 33,
+        "GATE_ERROR": 34,
+    },
+    "revert-audit": {
+        "AUDIT_PASS": 0,
+        "AUDIT_SKIPPED": 0,
+        "GUARD_NOT_LIVE": 32,
+        "AUDIT_FAIL": 40,
+        "AUDIT_UNRESOLVED": 41,
+    },
+    "merge": {"MERGED": 0, "ENQUEUED": 0, "HEAD_CHANGED": 50, "POLICY_BLOCKED": 51, "MERGE_FAILED": 52},
+    "dropped-files": {"DROPPED_FILE_CHECK_PASS": 0, "DROPPED_FILE_CHECK_FAIL": 60, "DROPPED_FILE_CHECK_ERROR": 61},
+}
+ERROR_EXIT = 1
+
+# The Bash tool caps one call at 600 s, so a wait-ci call returns within this many seconds.
+WAIT_CI_BUDGET_SECONDS = 540.0
+WAIT_CI_INTERVAL_SECONDS = 30.0
+# Consecutive polls that saw no check and no workflow run before a head counts as never having triggered CI.
+NO_CI_POLLS = 5
+MERGEABILITY_RETRIES = 5
+MERGEABILITY_RETRY_SECONDS = 5.0
+# gh's answer for the rulesets endpoint on a plan that has none: no ruleset can require anything there.
+_NO_RULESETS_PLAN = "Upgrade to GitHub Pro"
+_NO_REQUIRED = ("no required checks reported", "no checks reported")
+
+
+class PhaseError(RuntimeError):
+    """A lookup failed, so the phase has no verdict. Never read as a pass."""
+
+
+@dataclass(frozen=True)
+class Verdict:
+    token: str
+    detail: str = ""
+
+    @property
+    def line(self) -> str:
+        return f"{self.token}: {self.detail}" if self.detail else self.token
+
+
+def exit_code(command: str, token: str) -> int:
+    return VERDICTS[command][token]
+
+
+def bucket(check: CICheck) -> str:
+    """gh's bucket for a check: pass, skipping, pending, cancel or fail (any other conclusion)."""
+    if not check.is_completed or check.conclusion is None:
+        return "pending"
+    if check.conclusion in (CheckConclusion.SUCCESS, CheckConclusion.NEUTRAL):
+        return "pass"
+    if check.conclusion == CheckConclusion.SKIPPED:
+        return "skipping"
+    if check.conclusion == CheckConclusion.CANCELLED:
+        return "cancel"
+    return "fail"
+
+
+async def _gh(*args: str, env: dict[str, str] | None, cwd: Path | None = None) -> tuple[bool, str, str]:
+    result = await run("gh", *args, env=env, cwd=cwd)
+    return result.success, result.stdout, result.stderr
+
+
+def _json_documents(text: str) -> list[object]:
+    """Every JSON document in *text*: `gh api --paginate` prints one array per page, back to back."""
+    decoder = json.JSONDecoder()
+    docs: list[object] = []
+    pos = 0
+    text = text.strip()
+    while pos < len(text):
+        doc, end = decoder.raw_decode(text, pos)
+        docs.append(doc)
+        pos = end
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+    return docs
+
+
+async def read_branch_rules(repo: str, base: str, *, env: dict[str, str] | None) -> list[dict]:
+    """Every rule the rulesets apply to *base* (all pages). A plan without rulesets has none."""
+    ok, out, err = await _gh("api", "--paginate", f"repos/{repo}/rules/branches/{base}?per_page=100", env=env)
+    if not ok:
+        if _NO_RULESETS_PLAN in out + err:
+            return []
+        raise PhaseError(f"Unable to read the rulesets of {base}: {err.strip() or out.strip()}")
+    try:
+        pages = _json_documents(out)
+    except json.JSONDecodeError:
+        raise PhaseError(f"Unable to parse the rulesets of {base}") from None
+    if not pages or any(not isinstance(page, list) for page in pages):
+        raise PhaseError(f"Unable to parse the rulesets of {base}: not a rule list")
+    return [rule for page in pages for rule in page if isinstance(rule, dict)]
+
+
+def required_check_names(rules: list[dict]) -> list[str]:
+    names = {
+        str(check.get("context", ""))
+        for rule in rules
+        if rule.get("type") == "required_status_checks"
+        for check in (rule.get("parameters") or {}).get("required_status_checks") or []
+    }
+    return sorted(name for name in names if name)
+
+
+def strict_policy(rules: list[dict]) -> bool:
+    return any(
+        rule.get("type") == "required_status_checks"
+        and bool((rule.get("parameters") or {}).get("strict_required_status_checks_policy"))
+        for rule in rules
+    )
+
+
+async def classic_strict_policy(repo: str, base: str, *, env: dict[str, str] | None) -> bool:
+    """Whether classic branch protection (not a ruleset) requires *base* to be up to date. Unprotected: False."""
+    ok, out, err = await _gh("api", f"repos/{repo}/branches/{base}/protection/required_status_checks", env=env)
+    if ok:
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            raise PhaseError(f"Unable to parse the branch protection of {base}") from None
+        # A 200 that is not a protection object says nothing about the policy: never read it as "not strict".
+        if not isinstance(data, dict) or not isinstance(data.get("strict"), bool):
+            raise PhaseError(f"Unexpected branch protection response for {base}")
+        return data["strict"]
+    text = out + err
+    # 404: no classic protection, or no required status checks on it. Anything else is an unreadable policy.
+    if "HTTP 404" in text or "Branch not protected" in text or "not enabled" in text:
+        return False
+    raise PhaseError(f"Unable to read the branch protection of {base}: {err.strip() or out.strip()}")
+
+
+async def pr_view(pr: int, fields: str, *, repo: str, env: dict[str, str] | None) -> dict:
+    ok, out, err = await _gh("pr", "view", str(pr), "--repo", repo, "--json", fields, env=env)
+    if not ok:
+        raise PhaseError(f"Unable to read PR #{pr}: {err.strip() or 'no error output'}")
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError:
+        raise PhaseError(f"Unable to parse PR #{pr}") from None
+    if not isinstance(data, dict):
+        raise PhaseError(f"Unable to parse PR #{pr}")
+    return data
+
+
+async def _gh_required_names(pr: int, *, repo: str, env: dict[str, str] | None) -> list[str]:
+    """The names `gh pr checks --required` reports (rulesets or classic protection), [] when it reports none."""
+    _, out, err = await _gh("pr", "checks", str(pr), "--repo", repo, "--required", "--json", "name", env=env)
+    try:
+        rows = json.loads(out) if out.strip() else None
+    except json.JSONDecodeError:
+        rows = None
+    # gh exits non-zero while a check is pending or failing and still prints the rows.
+    if isinstance(rows, list):
+        return sorted({str(row.get("name", "")) for row in rows if isinstance(row, dict)})
+    if any(marker in err for marker in _NO_REQUIRED):
+        return []
+    raise PhaseError(f"Unable to read the required checks of PR #{pr}: {err.strip() or 'no error output'}")
+
+
+async def wait_ci(
+    pr: int,
+    *,
+    repo: str,
+    env: dict[str, str] | None,
+    github_user: str = "",
+    emit: Callable[[str], None] = print,
+    budget: float = WAIT_CI_BUDGET_SECONDS,
+    interval: float = WAIT_CI_INTERVAL_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> Verdict:
+    """Poll the checks of the PR's head SHA until they decide, or until *budget* seconds are nearly used.
+
+    Every required check name of the base branch must register with bucket pass or skipping. The names
+    `gh pr checks --required` reports join the deciding set only when the rulesets name at least one check
+    (#1321 as corrected by #1434); otherwise every check decides.
+    """
+    state: dict[str, str] = {}
+    try:
+        # A lookup that starts near the deadline must not overrun it: bound the whole wait, setup included.
+        return await asyncio.wait_for(
+            _poll_ci(pr, state, repo, env, github_user, emit, budget, interval, clock, sleep), timeout=budget
+        )
+    except TimeoutError:
+        head = state.get("sha", "")
+        return Verdict("CI PENDING", f"the {budget:.0f} s wait ran out during a lookup; head {head or 'unresolved'}")
+
+
+async def _poll_ci(
+    pr: int,
+    state: dict[str, str],
+    repo: str,
+    env: dict[str, str] | None,
+    github_user: str,
+    emit: Callable[[str], None],
+    budget: float,
+    interval: float,
+    clock: Callable[[], float],
+    sleep: Callable[[float], Awaitable[None]],
+) -> Verdict:
+    deadline = clock() + budget
+    data = await pr_view(pr, "headRefOid,baseRefName", repo=repo, env=env)
+    sha, base = str(data.get("headRefOid", "")), str(data.get("baseRefName", ""))
+    if not sha or not base:
+        raise PhaseError(f"Unable to resolve the head and base of PR #{pr}")
+    state["sha"] = sha
+    ruleset_names = required_check_names(await read_branch_rules(repo, base, env=env))
+    no_ci_polls = 0
+    while True:
+        checks = await _read_checks(sha, repo=repo, github_user=github_user)
+        decide = await _deciding_names(pr, ruleset_names, repo=repo, env=env)
+        if decide and (moved := await _moved_head(pr, sha, repo=repo, env=env)):
+            # `gh pr checks --required` reads the PR's current head: names from another head must not decide this one.
+            return Verdict("CI PENDING", f"the PR head moved from {sha} to {moved} during the wait; run it again")
+        verdict, pending_detail = _judge(checks, decide, emit)
+        if verdict is not None:
+            # A pass names the head it checked, so a push that lands during a later step cannot ride on it.
+            return Verdict(verdict.token, f"{verdict.detail} (head {sha})") if verdict.token == "CI PASSED" else verdict
+        no_ci_polls = await _next_no_ci_polls(checks, sha, no_ci_polls, repo=repo, github_user=github_user, emit=emit)
+        if no_ci_polls >= NO_CI_POLLS:
+            return Verdict("NO CI TRIGGERED", f"no check and no workflow run for head {sha}")
+        if clock() + interval >= deadline:
+            return _out_of_budget(checks, pending_detail)
+        await sleep(interval)
+
+
+async def _moved_head(pr: int, sha: str, *, repo: str, env: dict[str, str] | None) -> str:
+    """The PR's current head when it is no longer *sha*, else an empty string."""
+    head = str((await pr_view(pr, "headRefOid", repo=repo, env=env)).get("headRefOid", ""))
+    return head if head and head != sha else ""
+
+
+async def _read_checks(sha: str, *, repo: str, github_user: str) -> list[CICheck]:
+    try:
+        checks = await get_ci_checks_for_sha(sha, repo=repo, github_user=github_user)
+    except UnknownCommitError:
+        raise PhaseError(f"GitHub does not know the head commit {sha}") from None
+    if checks is None:
+        raise PhaseError(f"Unable to read the checks of {sha}")
+    return checks
+
+
+async def _deciding_names(pr: int, ruleset_names: list[str], *, repo: str, env: dict[str, str] | None) -> list[str]:
+    """Without ruleset names, `--required` rows alone would let an unregistered check through: all decide ([])."""
+    if not ruleset_names:
+        return []
+    return sorted(set(ruleset_names) | set(await _gh_required_names(pr, repo=repo, env=env)))
+
+
+async def _next_no_ci_polls(
+    checks: list[CICheck], sha: str, polls: int, *, repo: str, github_user: str, emit: Callable[[str], None]
+) -> int:
+    """The count of consecutive polls with no check and no workflow run for *sha*."""
+    if checks:
+        return 0
+    runs = await sha_has_workflow_runs(sha, repo=repo, github_user=github_user)
+    if runs is None:
+        emit("Unable to list the workflow runs for the PR head")
+    return polls + 1 if runs is False else 0
+
+
+def _out_of_budget(checks: list[CICheck], pending_detail: str) -> Verdict:
+    if not checks:
+        return Verdict("NO CHECKS", "none reported on the PR head, though a workflow run exists or was unreadable")
+    return Verdict("CI PENDING", pending_detail)
+
+
+def _judge(checks: list[CICheck], decide: list[str], emit: Callable[[str], None]) -> tuple[Verdict | None, str]:
+    """The verdict for one poll, or None and the pending detail when the checks have not decided yet."""
+    for check in checks:
+        emit(f"{bucket(check)}\t{check.name}\t{check.details_url}")
+    deciding = [c for c in checks if c.name in decide] if decide else checks
+    missing = sorted(set(decide) - {c.name for c in checks})
+    for name in missing:
+        emit(f"missing\t{name}")
+    noun = "required checks" if decide else "checks"
+    buckets = [bucket(c) for c in deciding]
+    pending, failed, canceled = buckets.count("pending"), buckets.count("fail"), buckets.count("cancel")
+    total = len(deciding)
+    detail = f"{pending} of {total} {noun} still pending"
+    if missing:
+        detail += f"; {len(missing)} required not registered: {', '.join(missing)}"
+    if total and not pending:
+        if failed:
+            return Verdict("CI FAILED", f"{failed} of {total} {noun} did not pass"), detail
+        if canceled:
+            return Verdict("CI CANCELED", f"{canceled} of {total} {noun} canceled"), detail
+        if not missing:
+            return Verdict("CI PASSED", f"all {total} {noun} passed or were skipped"), detail
+    return None, detail
+
+
+async def failed_checks(pr: int, *, repo: str, env: dict[str, str] | None, github_user: str = "") -> list[CICheck]:
+    data = await pr_view(pr, "headRefOid", repo=repo, env=env)
+    checks = await get_ci_checks_for_sha(str(data.get("headRefOid", "")), repo=repo, github_user=github_user)
+    if checks is None:
+        raise PhaseError(f"Unable to read the checks of PR #{pr}")
+    return [c for c in checks if bucket(c) in ("fail", "cancel")]
+
+
+async def mergeability(
+    pr: int,
+    *,
+    repo: str,
+    env: dict[str, str] | None,
+    retries: int = MERGEABILITY_RETRIES,
+    retry_seconds: float = MERGEABILITY_RETRY_SECONDS,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> Verdict:
+    """Whether the PR can merge as it stands. BEHIND needs an update only under a strict status-check policy."""
+    for attempt in range(retries + 1):
+        data = await pr_view(pr, "state,mergeable,mergeStateStatus,baseRefName", repo=repo, env=env)
+        state = str(data.get("state", ""))
+        if state in ("MERGED", "CLOSED"):
+            return Verdict(state)
+        mergeable = str(data.get("mergeable", ""))
+        if mergeable != "UNKNOWN":
+            break
+        if attempt < retries:
+            await sleep(retry_seconds)
+    else:
+        raise PhaseError(f"GitHub still reports mergeable UNKNOWN for PR #{pr} after {retries} retries")
+    if mergeable == "CONFLICTING":
+        return Verdict("CONFLICTING", "the base branch moved and conflicts with this PR")
+    if mergeable != "MERGEABLE":
+        raise PhaseError(f"Unexpected mergeable value {mergeable!r} for PR #{pr}")
+    if str(data.get("mergeStateStatus", "")) == "BEHIND":
+        base = str(data.get("baseRefName", ""))
+        if strict_policy(await read_branch_rules(repo, base, env=env)):
+            return Verdict("UPDATE_REQUIRED", f"behind {base}, whose rulesets require an up-to-date branch")
+        if await classic_strict_policy(repo, base, env=env):
+            return Verdict("UPDATE_REQUIRED", f"behind {base}, whose branch protection requires an up-to-date branch")
+        return Verdict("MERGEABLE", f"behind {base}, but no strict status-check policy requires an update")
+    return Verdict("MERGEABLE")
+
+
+async def resolve_base(cwd: Path, *, env: dict[str, str] | None) -> str:
+    """The current branch's PR base, or the repository default only when the branch has no PR."""
+    ok, out, err = await _gh("pr", "view", "--json", "baseRefName", "--jq", ".baseRefName", env=env, cwd=cwd)
+    if ok and out.strip():
+        return out.strip()
+    if not ok and "no pull requests found" in err:
+        ok, out, err = await _gh(
+            "repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name", env=env, cwd=cwd
+        )
+        if ok and out.strip():
+            return out.strip()
+    raise PhaseError(f"Unable to resolve the base branch: {err.strip() or 'empty answer'}")
+
+
+async def merge(
+    pr: int,
+    *,
+    match_head: str,
+    subject: str,
+    cfg: IntegrationConfig,
+    use_queue: bool,
+    repo: str,
+    env: dict[str, str] | None,
+    queue_marker_dir: Path,
+    issue_number: str = "",
+) -> Verdict:
+    """Merge *pr* only at *match_head* with the configured method, or enqueue it (*use_queue*)."""
+    data = await pr_view(pr, "headRefOid,baseRefName,headRefName", repo=repo, env=env)
+    if str(data.get("headRefOid", "")) != match_head:
+        return Verdict("HEAD_CHANGED", f"the head is {data.get('headRefOid')}, not the gated {match_head}")
+    base, branch = str(data.get("baseRefName", "")), str(data.get("headRefName", ""))
+    args = _build_merge_args(pr, repo=repo, cfg=cfg, use_queue=use_queue, subject=subject)
+    if not use_queue and cfg.merge_method == "auto" and subject:
+        args += ["--squash", "--subject", subject]
+    # The queue request is bound to the gated head too: it fails when the head moved since the gate ran.
+    args += ["--match-head-commit", match_head]
+    result = await run(*args, env=env)
+    if not result.success:
+        text = result.stderr.strip() or result.stdout.strip() or "no error output"
+        reason, lowered = text.splitlines()[0], text.lower()
+        if "base branch policy prohibits the merge" in lowered:
+            return Verdict("POLICY_BLOCKED", reason)
+        if "head branch was modified" in lowered or "expected head" in lowered:
+            return Verdict("HEAD_CHANGED", reason)
+        return Verdict("MERGE_FAILED", reason)
+    if use_queue:
+        marker = {"pr_number": pr, "repo": repo, "issue_number": issue_number, "branch_name": branch}
+        marker_path = queue_marker_dir / f"merge-queue-{pr}.json"
+        try:
+            queue_marker_dir.mkdir(parents=True, exist_ok=True)
+            marker_path.write_text(json.dumps(marker), encoding="utf-8")
+        except OSError as exc:
+            # GitHub already accepted the enqueue: say so, and never advise repeating the merge request blindly.
+            return Verdict(
+                "ENQUEUED",
+                f"PR #{pr} is in the merge queue of {base}, but the marker {marker_path} could not be written "
+                f"({exc}); do NOT run the merge again: check the queue, and run `sova pr post-merge {pr}` "
+                "once the PR has merged",
+            )
+        return Verdict("ENQUEUED", f"PR #{pr} is in the merge queue of {base}")
+    return Verdict("MERGED", f"PR #{pr} merged at {match_head}")
+
+
+# /pr step 9: AI attribution, the configured identity on every commit, and no double dash used as punctuation.
+_ATTRIBUTION_RE = re.compile(r"^co-authored-by:|generated with claude|noreply@anthropic\.com|^claude <", re.I | re.M)
+_DOUBLE_DASH = " " + "-" * 2 + " "  # spelled out: the literal is what the rule flags
+_DOUBLE_DASH_EOL_RE = re.compile(" " + "-" * 2 + r"\s*$")  # the marker also matches at the end of a line
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_CODE_SPAN_RE = re.compile(r"``(?:[^`]|`[^`])*``|`[^`]*`")
+
+
+async def _git(cwd: Path, *args: str) -> str:
+    result = await run("git", *args, cwd=cwd)
+    if not result.success:
+        raise PhaseError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def _prose_lines(text: str) -> list[tuple[int, str]]:
+    """Numbered lines outside fenced blocks, with code spans removed (the no-double-dash rule's view)."""
+    lines: list[tuple[int, str]] = []
+    fence = ""  # the opening delimiter while inside a fenced block
+    for number, line in enumerate(text.splitlines(), start=1):
+        match = _FENCE_RE.match(line)
+        if fence:
+            # Only a delimiter of the same character, at least as long, and with nothing after it closes the fence.
+            closes = match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence)
+            if closes and not line.strip().strip(fence[0]):
+                fence = ""
+            continue
+        if match:
+            fence = match.group(1)
+            continue
+        lines.append((number, _CODE_SPAN_RE.sub("", line)))
+    return lines
+
+
+def _double_dash_lines(text: str) -> list[tuple[int, str]]:
+    return [
+        (number, line)
+        for number, line in _prose_lines(text)
+        if _DOUBLE_DASH in line or _DOUBLE_DASH_EOL_RE.search(line)
+    ]
+
+
+async def check_text(cwd: Path, base: str, body: str, *, issue: str = "") -> list[str]:
+    """Every step 9 hit in the branch's commits (``origin/<base>..HEAD``) and the PR body, one line each."""
+    span = f"origin/{base}..HEAD"
+    hits: list[str] = []
+    email = (await _git(cwd, "config", "user.email")).strip()
+    for record in (await _git(cwd, "log", span, "--format=%h%x1f%an <%ae>%n%cn <%ce>%n%B%x1e")).split("\x1e"):
+        if not record.strip():
+            continue
+        sha, _, text = record.strip().partition("\x1f")
+        hits += [f"attribution in commit {sha}: {m.group(0)}" for m in _ATTRIBUTION_RE.finditer(text)]
+        message = text.split("\n", 2)[2] if text.count("\n") >= 2 else ""
+        hits += [f"double dash in commit {sha}: {line.strip()}" for _, line in _double_dash_lines(message)]
+    for address in sorted(set((await _git(cwd, "log", span, "--format=%ae%n%ce")).split())):
+        if address != email:
+            hits.append(f"identity: {address} is not the configured user.email {email}")
+    hits += [f"attribution in the PR body: {m.group(0)}" for m in _ATTRIBUTION_RE.finditer(body)]
+    hits += [f"double dash in the PR body, line {n}: {line.strip()}" for n, line in _double_dash_lines(body)]
+    stray = stray_closing_links(body, issue)
+    if stray:
+        target = f"not only #{issue.lstrip('#')}" if issue else "but no issue was given"
+        hits.append(f"the PR body would close {', '.join('#' + n for n in stray)}, {target}")
+    return hits
+
+
+def stray_closing_links(body: str, issue: str) -> list[str]:
+    """Issues a closing keyword in *body* names other than *issue* (#1354): a quoted `Closes #12` still closes."""
+    return [n for n in parse_issue_links(body).closes if n != issue.lstrip("#")]

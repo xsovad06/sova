@@ -52,27 +52,12 @@ _COMMAND_CAPS: dict[str, int] = {
     # the fold comment posted only after confirmation, and the separate `folded=` and `deferred=` tracker
     # fields that keep fold targets and cap deferrals out of the created-issue and disclosure paths.
     "health-audit.md": 26_500,
-    # Issue #1321 raised this by 6,000 for the required-check name lookup in Phase 4 (fast path and poll):
-    # the rulesets (every page), the matching against the registered checks, the required-only verdict, and
-    # the union with the names `gh pr checks --required` reports (classic protection).
-    # Phase 1b (SOVA verdict gate) added 2,400: a COMMENT review is never a GitHub block, so the merge path
-    # asks the shared resolver for a standing REVISE or BLOCK on the head (issue #1436).
-    # Issue #1428's Phase 5 `sova refresh-pr-body` re-judge is gone: every PR closes its issue.
-    # Issue #1361 lowered this by 1,000 by dropping the Phase 3 check for uncaptured review learnings.
-    # Issue #1521 raised this by 1,000 for the Phase 5 PR title validation (`sova merge-subject`) and the
-    # squash `--subject` it feeds `gh pr merge`.
-    # Issue #1479 raised this by 1,700 for Phase 8: the closing summary and the `merged` marker that keeps a stopped
-    # run from reading Merged, recorded through `sova handoff-summary` on every exit (a stop in an earlier phase,
-    # a headless end after the report) and pointed at from the top of the instructions and from Error Recovery.
-    "integrate-pr.md": 69_500,
-    # Issue #1321 raised this by 3,700 for the required-check name lookup in step 15: the rulesets (every page),
-    # the matching against the registered checks, and the required-only verdict (every `--required` row decides).
-    # Issue #1361 raised this by 1,000 for the push guard (the branch step 2 recorded must still be checked out
-    # before every push) and the CI-failure evidence fallback and the canceled-run read in step 16, plus 200
-    # for the shared evidence read (step conclusions and annotations) that a canceled job gets before any re-run.
-    # Review fixes added 700 more: the stop-before-fixing rule for a never-started or timed-out failed job, the
-    # conditional push flags, and the literal PR_BRANCH rule that keeps the guard from always passing.
-    "pr.md": 37_800,
+    # Issue #1337 moved the mechanical phases (mergeability, the revert gate and audit, the dropped-file check,
+    # the CI wait, the merge and the cleanup) into `sova pr` subcommands, lowering this from 69,500.
+    "integrate-pr.md": 30_000,
+    # Issue #1337 moved the base lookup, the step 9 text checks and the step 15 CI wait into `sova pr`
+    # subcommands, lowering this from 37,800.
+    "pr.md": 23_000,
     # Issue #1383 took this over the default with the Test Coverage check that flags a diff adding far more
     # test lines than production lines, the main source of test-suite growth.
     # Issue #1361 added the most-repeated-rules pass, paid for by cutting the "Read related files as needed"

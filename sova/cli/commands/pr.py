@@ -422,7 +422,7 @@ async def _pr_state(pr: int, repo: str, env: dict[str, str] | None) -> str:
 
 
 async def _linked_issues(*, pr: int, apply: bool, mark_in_review: bool, project_dir: Path | None) -> None:
-    from sova.git.merge import handle_merged_pr_issues, read_issue_links
+    from sova.git.merge import read_issue_links
     from sova.git.worktree import get_primary_worktree_root
     from sova.utils.gh import resolve_gh_env
 
@@ -452,25 +452,35 @@ async def _linked_issues(*, pr: int, apply: bool, mark_in_review: bool, project_
     if pr_state != "MERGED":
         console.print(f"[red]PR #{pr} is not merged ({pr_state or 'state unknown'}): no issue updated.[/red]")
         raise typer.Exit(code=1)
+    lines, ok = await apply_merged_pr_issues(pr, config, root)
+    for line in lines:
+        typer.echo(line)
+    if not ok:
+        raise typer.Exit(code=1)
 
+
+async def apply_merged_pr_issues(pr: int, config: ProjectConfig, root: Path) -> tuple[list[str], bool]:
+    """Move the issues a merged PR closes to post_merge_state; one line per issue, and whether all succeeded.
+
+    The one implementation behind `sova linked-issues --apply` and `sova pr post-merge`.
+    """
     from sova.adapters import create_adapter
+    from sova.git.merge import handle_merged_pr_issues
 
     post_merge_state = config.integration.post_merge_state
     merged = await handle_merged_pr_issues(
         pr,
         post_merge_state=post_merge_state,
-        repo=repo,
+        repo=config.github_repo,
         github_user=config.github_user,
         adapter=create_adapter(config),
         project_dir=root,
     )
     if merged is None:
-        console.print(f"[red]Could not read the body of PR #{pr}: no issue updated.[/red]")
-        raise typer.Exit(code=1)
-    for line in merged.describe(post_merge_state) or [f"PR #{pr} closes no issue: no issue updated."]:
-        typer.echo(line)
-    if merged.has_failures:
-        raise typer.Exit(code=1)
+        return [f"Could not read the body of PR #{pr}: no issue updated."], False
+    return merged.describe(post_merge_state) or [
+        f"PR #{pr} closes no issue: no issue updated."
+    ], not merged.has_failures
 
 
 async def _mark_linked_issues_in_review(pr: int, config: ProjectConfig, env: dict[str, str] | None) -> None:

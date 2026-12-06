@@ -6,9 +6,9 @@ vanishes from the PR's diff, and a force-push publishes the loss. Step 4b compar
 the PR's file list and per-file changed-line counts, read from the backup ref step 2
 saved, against the rebased head.
 
-The check is an inline bash block in the command (the command is distributed to
-projects that have none of SOVA's repo scripts), so these tests extract that exact
-block from the canonical command and run it against real throwaway git repositories.
+The check is the packaged script `sova/git/scripts/dropped-file-check.sh`, which
+`sova pr dropped-files` runs (issue #1337); these tests run it against real throwaway
+git repositories.
 Each scenario builds a base branch, a PR branch, a backup ref, a moved base and a
 real ``git rebase``, so the ``BASE...BACKUP`` and ``BASE...HEAD`` diffs under test are
 the ones the command computes.
@@ -17,10 +17,9 @@ the ones the command computes.
 from __future__ import annotations
 
 import os
-import re
+import shlex
 import shutil
 import subprocess
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -42,17 +41,13 @@ def _step_4b(text: str) -> str:
     return text[text.index("4b. **Check the rebase did not drop PR content") : text.index("5. When all commits")]
 
 
-def _check_script(text: str) -> str:
-    """The step's single fenced bash block, dedented, with the placeholders filled in."""
-    match = re.search(r"```bash\n(.*?)```", _step_4b(text), re.DOTALL)
-    assert match, "step 4b has no bash block"
-    script = textwrap.dedent(match.group(1))
-    return script.replace("<PR_NUMBER>", PR_NUMBER).replace("<BASE_BRANCH>", "main")
+SCRIPT = REPO_ROOT / "sova" / "git" / "scripts" / "dropped-file-check.sh"
 
 
 @pytest.fixture(scope="module")
 def check_script() -> str:
-    return _check_script(CANONICAL.read_text(encoding="utf-8"))
+    """`sova pr dropped-files <PR> <BASE>` runs this packaged script with bash from the PR worktree."""
+    return f"bash {shlex.quote(str(SCRIPT))} {PR_NUMBER} main"
 
 
 class Repo:
@@ -488,8 +483,8 @@ class TestCommandText:
         step3 = text[
             text.index("3. **Resolve only conflicts you fully understand") : text.index("4. After each resolution")
         ]
-        assert "edit the\n   conflicting hunk" in step3
-        assert "regenerate the file from\n   the rebased manifests" in step3
+        assert "edit the conflicting hunk" in step3
+        assert "regenerate the file from the rebased manifests" in step3
         assert "`git checkout --ours <file>` or `--theirs <file>`" in step3
 
     def test_whole_file_ban_has_no_exception_for_a_sole_pr_change(self, text: str) -> None:
@@ -497,18 +492,18 @@ class TestCommandText:
             text.index("3. **Resolve only conflicts you fully understand") : text.index("4. After each resolution")
         ]
         assert "has other changes in that file" not in step3
-        assert "even when the conflicting hunk is\n   the PR's only change to it" in step3
-        assert "it cannot see the\n   `--theirs` way at all" in step3
+        assert "even when the conflicting hunk is the PR's only change to it" in step3
+        assert "it cannot see the `--theirs` way at all" in step3
 
     def test_check_adds_no_push(self, text: str) -> None:
         assert "git push" not in _step_4b(text)
+        assert "git push" not in SCRIPT.read_text(encoding="utf-8")
 
     def test_only_the_pass_marker_means_continue(self, text: str) -> None:
         step = _step_4b(text)
-        assert "`DROPPED_FILE_CHECK_PASS` on stdout: continue to\n   step 5" in step
+        assert "`DROPPED_FILE_CHECK_PASS`: continue to step 5" in step
         assert "Anything else, including no output at all, is a failure" in step
 
-    def test_block_does_not_depend_on_variables_from_an_earlier_block(self, text: str) -> None:
-        script = _check_script(text)
-        assert script.lstrip().startswith('BACKUP="refs/integrate-backup/42"')
-        assert 'BASE="origin/main"' in script
+    def test_step_passes_the_pr_and_base_rather_than_shell_state(self, text: str) -> None:
+        """Each block is a fresh shell, so the call names both values the script needs."""
+        assert "sova pr dropped-files <PR_NUMBER> <BASE_BRANCH>" in _step_4b(text)

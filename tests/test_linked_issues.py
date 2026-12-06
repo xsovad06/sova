@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
-import sys
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -21,6 +19,7 @@ from typer.testing import CliRunner
 from sova.adapters.base import TaskState
 from sova.cli.app import app
 from sova.git.merge import MergedIssues, OpenedPrIssues
+from sova.git.pr_phases import stray_closing_links
 from sova.utils.gh import (
     IssueLinks,
     choose_pr_issue,
@@ -377,7 +376,7 @@ class TestCommandsCloseOnlyOnClosingKeywords:
     def test_integrate_pr_has_no_title_fallback(self, path: str) -> None:
         text = _read(path)
         assert "or title (`#N`)" not in text
-        assert "A bare `#N` in the body or the title is a mention, not a link." in text
+        assert "a bare `#N` is a mention, not a link" in text
 
     @pytest.mark.parametrize(
         "path",
@@ -484,47 +483,12 @@ class TestCommandsCloseOnlyOnClosingKeywords:
         assert "No such command" in result.output
 
 
-_PY_HEREDOC = re.compile(r"<<'PY'\n(.*?)\n\s*PY\n", re.DOTALL)
-
-
 class TestPrCommandStopsOnStrayClosingReference:
-    """/pr step 9 runs parse_issue_links() on the body file before push or create (#1354)."""
+    """/pr step 9 (`sova pr check-text`) stops a body that would close any issue but its own (#1354)."""
 
-    @staticmethod
-    def _run_check(
-        path: str, tmp_path: Path, body: str, issue: str, *, hide_sova: bool = False
-    ) -> subprocess.CompletedProcess:
-        scripts = [m for m in _PY_HEREDOC.findall(_read(path)) if "parse_issue_links" in m]
-        assert len(scripts) == 1, f"expected exactly one closing-reference check in {path}"
-        script = scripts[0]
-        if hide_sova:
-            # A None entry in sys.modules makes the import raise ImportError, as a python3 without the install does.
-            script = 'import sys\nsys.modules["sova.utils.gh"] = None\n' + script
-        script = "\n".join(line[3:] if line.startswith("   ") else line for line in script.splitlines())
-        body_file = tmp_path / "body.md"
-        body_file.write_text(body, encoding="utf-8")
-        return subprocess.run(
-            [sys.executable, "-c", script, str(body_file), issue],
-            capture_output=True,
-            text=True,
-            check=False,
-            cwd=REPO_ROOT,
-        )
-
-    @pytest.mark.parametrize(
-        "path",
-        [
-            "sova/commands/data/commands/pr.md",
-            ".claude/commands/pr.md",
-            ".agents/skills/sova-pr/SKILL.md",
-            "plugins/sova/commands/pr.md",
-        ],
-    )
-    def test_pr_1351_body_is_stopped(self, path: str, tmp_path: Path) -> None:
+    def test_pr_1351_body_is_stopped(self) -> None:
         body = '## Review guidance\n- "does not close #12" still closes #12.\n\n## Issue\n\nCloses #1340\n'
-        result = self._run_check(path, tmp_path, body, "1340")
-        assert result.returncode == 1
-        assert "#12" in result.stdout
+        assert stray_closing_links(body, "1340") == ["12"]
 
     @pytest.mark.parametrize(
         ("body", "issue"),
@@ -535,26 +499,9 @@ class TestPrCommandStopsOnStrayClosingReference:
             ("Quoted `Closes #12` stays open.\n", ""),
         ],
     )
-    def test_safe_body_prints_nothing(self, body: str, issue: str, tmp_path: Path) -> None:
-        result = self._run_check("sova/commands/data/commands/pr.md", tmp_path, body, issue)
-        assert result.returncode == 0
-        assert result.stdout == ""
+    def test_safe_body_has_no_stray_link(self, body: str, issue: str) -> None:
+        assert stray_closing_links(body, issue) == []
 
-    def test_closing_reference_without_an_issue_argument_is_stopped(self, tmp_path: Path) -> None:
-        """With no issue given step 8 writes no closing link, so any closing reference is stray."""
-        result = self._run_check("sova/commands/data/commands/pr.md", tmp_path, "Closes #12\n", "")
-        assert result.returncode == 1
-        assert result.stdout.strip() == "STOP: the PR body would close #12, but no issue was given"
-
-    def test_unimportable_sova_is_a_distinct_skip_not_a_stop(self, tmp_path: Path) -> None:
-        """A python3 that cannot see the sova install (an active virtualenv) must not look like a stray close."""
-        result = self._run_check(
-            "sova/commands/data/commands/pr.md",
-            tmp_path,
-            "## Issue\n\nCloses #1340\n",
-            "1340",
-            hide_sova=True,
-        )
-        assert result.returncode == 2
-        assert result.stdout == ""
-        assert result.stderr.startswith("SKIP:")
+    def test_closing_reference_without_an_issue_argument_is_stopped(self) -> None:
+        """With no issue given step 7 writes no closing link, so any closing reference is stray."""
+        assert stray_closing_links("Closes #12\n", "") == ["12"]
