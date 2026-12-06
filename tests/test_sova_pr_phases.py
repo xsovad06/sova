@@ -1,0 +1,544 @@
+"""`sova pr` phase logic (issue #1337): the CI wait, mergeability, merge and base lookups against a fake GitHub.
+
+The CI wait cases are the ones `tests/test_pr_ci_wait.py` and `tests/test_integrate_pr_ci_wait.py` ran against the
+shell blocks this subcommand replaced: required names from the rulesets (every page), `--required` names joining
+them only when the rulesets name a check (#1321, #1434), the no-CI and no-check exits, and fail-closed lookups.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from sova.config.models import IntegrationConfig
+from sova.git import pr_phases
+from sova.git.pr import CheckConclusion, CheckStatus, CICheck, UnknownCommitError
+from sova.git.pr_phases import VERDICTS, PhaseError, Verdict
+
+REPO = "o/r"
+SHA = "abc123"
+SONAR = "SonarCloud Analysis"
+FIVE = ["lint", "test", "build", "docs", SONAR]
+POLLS = 10
+INTERVAL = 30.0
+_CONCLUSIONS = {
+    "pass": CheckConclusion.SUCCESS,
+    "skipping": CheckConclusion.SKIPPED,
+    "cancel": CheckConclusion.CANCELLED,
+    "fail": CheckConclusion.FAILURE,
+    "timed_out": CheckConclusion.TIMED_OUT,
+}
+NO_REQUIRED = (False, "", "no required checks reported on the 'feat/x' branch\n")
+NO_RULESETS_PLAN = (False, '{"message":"Upgrade to GitHub Pro or make this repository public"}', "HTTP 403\n")
+GH_ERROR = (False, "", "HTTP 502: Bad Gateway\n")
+
+
+def checks(*buckets: str, names: list[str] | None = None) -> list[CICheck]:
+    names = names or (FIVE if len(buckets) <= len(FIVE) else [f"check-{i}" for i in range(len(buckets))])
+    return [
+        CICheck(
+            name=name,
+            status=CheckStatus.IN_PROGRESS if b == "pending" else CheckStatus.COMPLETED,
+            conclusion=None if b == "pending" else _CONCLUSIONS[b],
+            details_url=f"https://example.invalid/{name}",
+        )
+        for name, b in zip(names, buckets, strict=False)
+    ]
+
+
+def rules(*pages: list[str], strict: bool = False) -> tuple[bool, str, str]:
+    """A paginated rulesets answer: one JSON array per page, back to back, as `gh api --paginate` prints it."""
+    out = "".join(
+        json.dumps(
+            [
+                {
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "strict_required_status_checks_policy": strict,
+                        "required_status_checks": [{"context": n} for n in page],
+                    },
+                }
+            ]
+        )
+        for page in pages
+    )
+    return True, out, ""
+
+
+def required(*names: str) -> tuple[bool, str, str]:
+    return True, json.dumps([{"name": n} for n in names]), ""
+
+
+class FakeGitHub:
+    """Serves each lookup its next scripted answer; the last answer repeats."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, **scenario: object) -> None:
+        self.scenario = scenario
+        self.calls: dict[str, int] = {"checks": 0, "required": 0, "runs": 0, "view": 0, "merge": 0}
+        self.merge_args: list[str] = []
+        self.now = 0.0
+        monkeypatch.setattr(pr_phases, "_gh", self._gh)
+        monkeypatch.setattr(pr_phases, "get_ci_checks_for_sha", self._checks)
+        monkeypatch.setattr(pr_phases, "sha_has_workflow_runs", self._runs)
+        monkeypatch.setattr(pr_phases, "run", self._run)
+
+    def _next(self, key: str, default: object) -> object:
+        answers = self.scenario.get(key, [default])
+        assert isinstance(answers, list)
+        index = self.calls.get(key, 0)
+        self.calls[key] = index + 1
+        return answers[min(index, len(answers) - 1)]
+
+    async def _gh(self, *args: str, env: object = None, cwd: object = None) -> tuple[bool, str, str]:
+        if args[0] == "api" and "/protection/" in args[1]:
+            return self._next("classic", (False, "", "gh: Branch not protected (HTTP 404)"))  # type: ignore[return-value]
+        if args[0] == "api":
+            return self._next("rules", (True, "[]", ""))  # type: ignore[return-value]
+        if args[:2] == ("pr", "checks"):
+            return self._next("required", NO_REQUIRED)  # type: ignore[return-value]
+        if args[:2] == ("pr", "view"):
+            default = {"headRefOid": SHA, "baseRefName": "main", "headRefName": "feat/x", "state": "OPEN"}
+            return self._next("view", (True, json.dumps(default), ""))  # type: ignore[return-value]
+        return self._next("repo", (True, "main\n", ""))  # type: ignore[return-value]
+
+    async def _checks(self, sha: str, *, repo: str, github_user: str = "") -> list[CICheck] | None:
+        answer = self._next("checks", [])
+        if isinstance(answer, Exception):
+            raise answer
+        return answer  # type: ignore[return-value]
+
+    async def _runs(self, sha: str, *, repo: str, github_user: str = "") -> bool | None:
+        return self._next("runs", True)  # type: ignore[return-value]
+
+    async def _run(self, *args: str, **_kwargs: object) -> object:
+        self.merge_args = list(args)
+        ok, out, err = self._next("merge", (True, "merged", ""))  # type: ignore[misc]
+        return type("R", (), {"success": ok, "stdout": out, "stderr": err})()
+
+    def clock(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+async def wait(gh: FakeGitHub, lines: list[str] | None = None) -> Verdict:
+    out = lines if lines is not None else []
+    return await pr_phases.wait_ci(
+        7,
+        repo=REPO,
+        env=None,
+        emit=out.append,
+        budget=POLLS * INTERVAL,
+        interval=INTERVAL,
+        clock=gh.clock,
+        sleep=gh.sleep,
+    )
+
+
+def test_every_wait_ci_verdict_has_its_own_exit_code() -> None:
+    codes = VERDICTS["wait-ci"]
+    assert set(codes) == {"CI PASSED", "CI FAILED", "CI CANCELED", "CI PENDING", "NO CI TRIGGERED", "NO CHECKS"}
+    assert len(set(codes.values())) == len(codes)
+    assert codes["CI PASSED"] == 0
+    assert pr_phases.ERROR_EXIT not in codes.values()
+
+
+def test_one_call_returns_within_the_bash_tool_cap() -> None:
+    assert pr_phases.WAIT_CI_BUDGET_SECONDS <= 540 < 600
+
+
+async def test_a_slow_lookup_cannot_overrun_the_budget(monkeypatch) -> None:
+    """A lookup that outlasts the whole budget ends the wait with a non-passing verdict that names the head."""
+    gh = FakeGitHub(monkeypatch, rules=[rules(["lint"])], checks=[checks("pass")])
+
+    async def slow_checks(sha: str, *, repo: str, github_user: str = "") -> list[CICheck] | None:
+        await asyncio.sleep(5)
+        return checks("pass")
+
+    monkeypatch.setattr(pr_phases, "get_ci_checks_for_sha", slow_checks)
+    verdict = await pr_phases.wait_ci(7, repo=REPO, env=None, emit=lambda _line: None, budget=0.05, interval=1)
+    assert verdict.token == "CI PENDING"
+    assert SHA in verdict.detail
+    assert gh.calls["checks"] == 0
+
+
+class TestRequiredNamesFromRulesets:
+    async def test_partial_green_list_is_never_a_pass_and_names_the_missing(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, rules=[rules(FIVE)], checks=[checks("pass", "pass", "pass")])
+        lines: list[str] = []
+        verdict = await wait(gh, lines)
+        assert verdict == Verdict(
+            "CI PENDING", f"0 of 3 required checks still pending; 2 required not registered: {SONAR}, docs"
+        )
+        assert f"missing\t{SONAR}" in lines
+        assert gh.calls["checks"] == POLLS
+        assert gh.now < POLLS * INTERVAL
+
+    @pytest.mark.parametrize("late", ["pass", "skipping"])
+    async def test_missing_checks_that_register_later_satisfy_the_wait(self, monkeypatch, late: str) -> None:
+        gh = FakeGitHub(
+            monkeypatch,
+            rules=[rules(FIVE)],
+            checks=[checks("pass", "pass", "pass"), checks("pass", "pass", "pass", "pass", late)],
+        )
+        assert await wait(gh) == Verdict("CI PASSED", f"all 5 required checks passed or were skipped (head {SHA})")
+        assert gh.calls["checks"] == 2
+
+    @pytest.mark.parametrize(
+        ("bad", "token"), [("fail", "CI FAILED"), ("cancel", "CI CANCELED"), ("timed_out", "CI FAILED")]
+    )
+    async def test_a_failure_or_cancel_wins_while_others_are_missing(self, monkeypatch, bad: str, token: str) -> None:
+        gh = FakeGitHub(monkeypatch, rules=[rules(FIVE)], checks=[checks("pass", bad, "pass")])
+        assert (await wait(gh)).token == token
+        assert gh.calls["checks"] == 1
+
+    async def test_names_with_spaces_are_matched_whole(self, monkeypatch) -> None:
+        gh = FakeGitHub(
+            monkeypatch,
+            rules=[rules(["SonarCloud Analysis", "unit tests"])],
+            checks=[checks("pass", "pass", names=["SonarCloud", "unit tests"])],
+        )
+        verdict = await wait(gh)
+        assert verdict.token == "CI PENDING"
+        assert verdict.detail.endswith("1 required not registered: SonarCloud Analysis")
+
+    async def test_every_page_is_read_and_names_are_deduplicated(self, monkeypatch) -> None:
+        gh = FakeGitHub(
+            monkeypatch,
+            rules=[rules(["lint", "test"], ["build", "docs", SONAR], ["lint"])],
+            checks=[checks("pass", "pass", "pass")],
+        )
+        assert (await wait(gh)).detail.endswith(f"2 required not registered: {SONAR}, docs")
+
+    async def test_all_required_registered_and_green_passes_on_the_first_poll(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, rules=[rules(FIVE)], checks=[checks("pass", "pass", "pass", "pass", "pass")])
+        assert (await wait(gh)).token == "CI PASSED"
+        assert gh.calls["checks"] == 1
+        assert gh.now == 0
+
+    async def test_only_non_required_checks_registered_is_never_a_pass(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, rules=[rules(["lint", "test"])], checks=[checks("pass", names=["CodeRabbit"])])
+        assert await wait(gh) == Verdict(
+            "CI PENDING", "0 of 0 required checks still pending; 2 required not registered: lint, test"
+        )
+
+    @pytest.mark.parametrize("extra", ["pending", "fail"])
+    async def test_a_non_required_check_neither_blocks_nor_fails(self, monkeypatch, extra: str) -> None:
+        gh = FakeGitHub(
+            monkeypatch, rules=[rules(["lint"])], checks=[checks("pass", extra, names=["lint", "CodeRabbit"])]
+        )
+        assert await wait(gh) == Verdict("CI PASSED", f"all 1 required checks passed or were skipped (head {SHA})")
+
+
+class TestClassicProtectionJoinsRulesetNames:
+    """A check `--required` reports but the rulesets do not list (classic protection) still decides."""
+
+    @pytest.mark.parametrize(
+        ("classic", "token"), [("fail", "CI FAILED"), ("pending", "CI PENDING"), ("pass", "CI PASSED")]
+    )
+    async def test_a_classic_required_check_decides(self, monkeypatch, classic: str, token: str) -> None:
+        gh = FakeGitHub(
+            monkeypatch,
+            rules=[rules(["lint"])],
+            required=[required("lint", "classic-required-test")],
+            checks=[checks("pass", classic, names=["lint", "classic-required-test"])],
+        )
+        assert (await wait(gh)).token == token
+
+    async def test_an_unreadable_required_lookup_stops_without_a_pass(self, monkeypatch) -> None:
+        gh = FakeGitHub(
+            monkeypatch, rules=[rules(["lint"])], required=[GH_ERROR], checks=[checks("pass", names=["lint"])]
+        )
+        with pytest.raises(PhaseError, match="required checks of PR #7"):
+            await wait(gh)
+
+
+class TestNoRulesetNames:
+    """Without ruleset names every check decides and `--required` is never consulted (#1434)."""
+
+    @pytest.mark.parametrize(
+        ("polls", "token", "detail"),
+        [
+            (
+                [checks("pending", "pass"), checks("pass", "skipping")],
+                "CI PASSED",
+                f"all 2 checks passed or were skipped (head {SHA})",
+            ),
+            ([checks("pass", "fail")], "CI FAILED", "1 of 2 checks did not pass"),
+            ([checks("pass", "timed_out")], "CI FAILED", "1 of 2 checks did not pass"),
+            ([checks("pass", "cancel")], "CI CANCELED", "1 of 2 checks canceled"),
+            ([checks("pending")], "CI PENDING", "1 of 1 checks still pending"),
+        ],
+    )
+    async def test_every_check_decides(self, monkeypatch, polls: list, token: str, detail: str) -> None:
+        gh = FakeGitHub(monkeypatch, checks=polls, required=[required("lint")])
+        assert await wait(gh) == Verdict(token, detail)
+        assert gh.calls["required"] == 0
+
+    async def test_a_plan_without_rulesets_counts_as_no_required_names(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, rules=[NO_RULESETS_PLAN], checks=[checks("pass", names=["lint"])])
+        assert (await wait(gh)).token == "CI PASSED"
+
+    @pytest.mark.parametrize(
+        "answer",
+        [GH_ERROR, (True, "not json", ""), (True, '{"message": "Not Found"}', "")],
+        ids=["http", "non-json", "non-array"],
+    )
+    async def test_a_failed_or_unparseable_rules_lookup_stops_before_reading_checks(self, monkeypatch, answer) -> None:
+        gh = FakeGitHub(monkeypatch, rules=[answer], checks=[checks("pass")])
+        with pytest.raises(PhaseError, match="rulesets of main"):
+            await wait(gh)
+        assert gh.calls["checks"] == 0
+
+
+class TestNoChecks:
+    async def test_no_check_and_no_run_ends_early_as_no_ci_triggered(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, checks=[[]], runs=[False])
+        assert await wait(gh) == Verdict("NO CI TRIGGERED", f"no check and no workflow run for head {SHA}")
+        assert gh.calls["checks"] == pr_phases.NO_CI_POLLS
+
+    async def test_zero_checks_with_required_names_still_ends_as_no_ci_triggered(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, rules=[rules(FIVE)], checks=[[]], runs=[False])
+        assert (await wait(gh)).token == "NO CI TRIGGERED"
+
+    async def test_a_run_without_checks_waits_out_the_call_as_no_checks(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, checks=[[]], runs=[True])
+        assert (await wait(gh)).token == "NO CHECKS"
+        assert gh.calls["checks"] == POLLS
+
+    async def test_a_failed_run_lookup_restarts_the_grace(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, checks=[[]], runs=[False, False, False, None, False])
+        lines: list[str] = []
+        assert (await wait(gh, lines)).token == "NO CI TRIGGERED"
+        assert "Unable to list the workflow runs for the PR head" in lines
+        assert gh.calls["runs"] == 9
+
+    async def test_checks_that_register_late_are_waited_for(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, checks=[[], [], checks("pass")], runs=[True])
+        assert (await wait(gh)).token == "CI PASSED"
+        assert gh.calls["checks"] == 3
+
+    @pytest.mark.parametrize("answer", [None, UnknownCommitError("gone")], ids=["unreadable", "unknown-commit"])
+    async def test_an_unreadable_check_list_is_an_error_never_a_pass(self, monkeypatch, answer) -> None:
+        gh = FakeGitHub(monkeypatch, checks=[answer])
+        with pytest.raises(PhaseError):
+            await wait(gh)
+
+    async def test_an_unreadable_pr_is_an_error(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, view=[GH_ERROR])
+        with pytest.raises(PhaseError, match="Unable to read PR #7"):
+            await wait(gh)
+
+
+def _view(**fields: object) -> tuple[bool, str, str]:
+    return True, json.dumps({"state": "OPEN", "baseRefName": "main", **fields}), ""
+
+
+class TestMergeability:
+    async def check(self, gh: FakeGitHub) -> Verdict:
+        return await pr_phases.mergeability(7, repo=REPO, env=None, sleep=gh.sleep)
+
+    @pytest.mark.parametrize(
+        ("view", "token"),
+        [
+            (_view(state="MERGED"), "MERGED"),
+            (_view(state="CLOSED"), "CLOSED"),
+            (_view(mergeable="CONFLICTING", mergeStateStatus="DIRTY"), "CONFLICTING"),
+            (_view(mergeable="MERGEABLE", mergeStateStatus="CLEAN"), "MERGEABLE"),
+        ],
+    )
+    async def test_states(self, monkeypatch, view, token: str) -> None:
+        assert (await self.check(FakeGitHub(monkeypatch, view=[view]))).token == token
+
+    async def test_unknown_is_re_queried_five_times_five_seconds_apart(self, monkeypatch) -> None:
+        unknown = _view(mergeable="UNKNOWN")
+        gh = FakeGitHub(monkeypatch, view=[unknown] * 5 + [_view(mergeable="MERGEABLE", mergeStateStatus="CLEAN")])
+        assert (await self.check(gh)).token == "MERGEABLE"
+        assert gh.now == 25
+
+    async def test_unknown_after_five_retries_is_an_error_not_mergeable(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, view=[_view(mergeable="UNKNOWN")])
+        with pytest.raises(PhaseError, match="UNKNOWN"):
+            await self.check(gh)
+        assert gh.calls["view"] == 6
+
+    @pytest.mark.parametrize(
+        ("answer", "token"),
+        [
+            (rules(["lint"], strict=True), "UPDATE_REQUIRED"),
+            (rules(["lint"]), "MERGEABLE"),
+            (NO_RULESETS_PLAN, "MERGEABLE"),
+        ],
+        ids=["strict", "not-strict", "no-rulesets-plan"],
+    )
+    async def test_behind_needs_an_update_only_under_a_strict_policy(self, monkeypatch, answer, token: str) -> None:
+        gh = FakeGitHub(monkeypatch, view=[_view(mergeable="MERGEABLE", mergeStateStatus="BEHIND")], rules=[answer])
+        assert (await self.check(gh)).token == token
+
+    @pytest.mark.parametrize(
+        ("classic", "token"),
+        [
+            ((True, '{"strict": true, "contexts": []}', ""), "UPDATE_REQUIRED"),
+            ((True, '{"strict": false}', ""), "MERGEABLE"),
+            ((False, "", "gh: Required status checks not enabled (HTTP 404)"), "MERGEABLE"),
+        ],
+        ids=["classic-strict", "classic-not-strict", "classic-no-checks"],
+    )
+    async def test_classic_branch_protection_can_require_an_update(self, monkeypatch, classic, token: str) -> None:
+        view = _view(mergeable="MERGEABLE", mergeStateStatus="BEHIND")
+        gh = FakeGitHub(monkeypatch, view=[view], rules=[rules(["lint"])], classic=[classic])
+        assert (await self.check(gh)).token == token
+
+    async def test_an_unreadable_classic_protection_is_an_error(self, monkeypatch) -> None:
+        view = _view(mergeable="MERGEABLE", mergeStateStatus="BEHIND")
+        gh = FakeGitHub(monkeypatch, view=[view], rules=[rules(["lint"])], classic=[(False, "", "HTTP 500")])
+        with pytest.raises(PhaseError):
+            await self.check(gh)
+
+    async def test_behind_with_an_unreadable_policy_is_an_error(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, view=[_view(mergeable="MERGEABLE", mergeStateStatus="BEHIND")], rules=[GH_ERROR])
+        with pytest.raises(PhaseError):
+            await self.check(gh)
+
+
+class TestMerge:
+    async def merge(
+        self, gh: FakeGitHub, tmp_path: Path, *, method: str = "squash", queue: bool = False, subject: str = ""
+    ) -> Verdict:
+        cfg = IntegrationConfig(merge_method=method, delete_branch=True)
+        return await pr_phases.merge(
+            7,
+            match_head=SHA,
+            subject=subject,
+            cfg=cfg,
+            use_queue=queue,
+            repo=REPO,
+            env=None,
+            queue_marker_dir=tmp_path,
+            issue_number="42",
+        )
+
+    async def test_merges_only_at_the_gated_head(self, monkeypatch, tmp_path: Path) -> None:
+        gh = FakeGitHub(monkeypatch)
+        assert (await self.merge(gh, tmp_path, subject="feat(x): y (#7)")).token == "MERGED"
+        assert gh.merge_args[-2:] == ["--match-head-commit", SHA]
+        assert gh.merge_args[6:9] == ["--squash", "--subject", "feat(x): y (#7)"]
+        assert "--delete-branch" in gh.merge_args
+
+    async def test_auto_with_a_subject_squashes(self, monkeypatch, tmp_path: Path) -> None:
+        gh = FakeGitHub(monkeypatch)
+        await self.merge(gh, tmp_path, method="auto", subject="feat(x): y (#7)")
+        assert "--squash" in gh.merge_args
+        assert "--subject" in gh.merge_args
+
+    async def test_a_moved_head_is_never_merged(self, monkeypatch, tmp_path: Path) -> None:
+        gh = FakeGitHub(monkeypatch, view=[_view(headRefOid="other")])
+        assert (await self.merge(gh, tmp_path)).token == "HEAD_CHANGED"
+        assert gh.merge_args == []
+
+    @pytest.mark.parametrize(
+        ("stderr", "token"),
+        [
+            ("GraphQL: the base branch policy prohibits the merge", "POLICY_BLOCKED"),
+            ("GraphQL: Head branch was modified. Review and try the merge again.", "HEAD_CHANGED"),
+            ("Pull request is not mergeable: the merge commit cannot be cleanly created", "MERGE_FAILED"),
+        ],
+    )
+    async def test_refusals(self, monkeypatch, tmp_path: Path, stderr: str, token: str) -> None:
+        gh = FakeGitHub(monkeypatch, merge=[(False, "", stderr)])
+        verdict = await self.merge(gh, tmp_path)
+        assert verdict == Verdict(token, stderr)
+
+    async def test_a_refusal_on_a_later_stderr_line_is_still_classified(self, monkeypatch, tmp_path: Path) -> None:
+        stderr = "X Pull request #7 is not mergeable.\nGraphQL: the base branch policy prohibits the merge"
+        gh = FakeGitHub(monkeypatch, merge=[(False, "", stderr)])
+        assert await self.merge(gh, tmp_path) == Verdict("POLICY_BLOCKED", "X Pull request #7 is not mergeable.")
+
+    async def test_enqueue_writes_the_marker_and_binds_the_head(self, monkeypatch, tmp_path: Path) -> None:
+        gh = FakeGitHub(monkeypatch)
+        assert (await self.merge(gh, tmp_path, queue=True)).token == "ENQUEUED"
+        assert not {"--squash", "--delete-branch"} & set(gh.merge_args)
+        assert gh.merge_args[gh.merge_args.index("--match-head-commit") + 1] == SHA
+        marker = json.loads((tmp_path / "merge-queue-7.json").read_text(encoding="utf-8"))
+        assert marker == {"pr_number": 7, "repo": REPO, "issue_number": "42", "branch_name": "feat/x"}
+
+    async def test_an_unwritable_marker_still_reports_the_enqueue(self, monkeypatch, tmp_path: Path) -> None:
+        gh = FakeGitHub(monkeypatch)
+        blocker = tmp_path / "agent-control"
+        blocker.write_text("a file, so the marker directory cannot be created", encoding="utf-8")
+        verdict = await self.merge(gh, blocker, queue=True)
+        assert verdict.token == "ENQUEUED"
+        assert "marker" in verdict.detail
+        assert "do NOT run the merge again" in verdict.detail
+
+
+class TestResolveBase:
+    async def base(self, gh: FakeGitHub, tmp_path: Path) -> str:
+        return await pr_phases.resolve_base(tmp_path, env=None)
+
+    async def test_the_prs_base(self, monkeypatch, tmp_path: Path) -> None:
+        assert await self.base(FakeGitHub(monkeypatch, view=[(True, "release\n", "")]), tmp_path) == "release"
+
+    async def test_the_repository_default_only_without_a_pr(self, monkeypatch, tmp_path: Path) -> None:
+        gh = FakeGitHub(
+            monkeypatch, view=[(False, "", 'no pull requests found for branch "x"')], repo=[(True, "trunk\n", "")]
+        )
+        assert await self.base(gh, tmp_path) == "trunk"
+
+    async def test_any_other_failure_is_an_error_never_the_default(self, monkeypatch, tmp_path: Path) -> None:
+        gh = FakeGitHub(monkeypatch, view=[GH_ERROR], repo=[(True, "trunk\n", "")])
+        with pytest.raises(PhaseError, match="base branch"):
+            await self.base(gh, tmp_path)
+
+
+class TestHeadBoundRequiredNames:
+    async def test_names_read_after_a_push_never_decide_the_old_head(self, monkeypatch) -> None:
+        """`gh pr checks --required` reads the PR's current head: a head that moved mid-poll discards the poll."""
+        moved = (True, json.dumps({"headRefOid": "def456", "baseRefName": "main"}), "")
+        first = (True, json.dumps({"headRefOid": SHA, "baseRefName": "main"}), "")
+        gh = FakeGitHub(
+            monkeypatch, rules=[rules(["lint"])], view=[first, moved], checks=[checks("pass", names=["lint"])]
+        )
+        verdict = await wait(gh)
+        assert verdict.token == "CI PENDING"
+        assert "def456" in verdict.detail
+
+    async def test_a_head_that_stays_put_still_passes(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, rules=[rules(["lint"])], checks=[checks("pass", names=["lint"])])
+        assert (await wait(gh)).token == "CI PASSED"
+
+
+class TestClassicProtectionResponse:
+    @pytest.mark.parametrize("body", ["[]", "null", '{"contexts": []}', '{"strict": "yes"}'])
+    async def test_a_response_that_is_not_a_protection_object_is_an_error(self, monkeypatch, body: str) -> None:
+        gh = FakeGitHub(monkeypatch, classic=[(True, body, "")])
+        with pytest.raises(PhaseError, match="branch protection"):
+            await pr_phases.classic_strict_policy(REPO, "main", env=None)
+        assert gh.calls["classic"] == 1
+
+    async def test_a_strict_flag_is_read_as_given(self, monkeypatch) -> None:
+        FakeGitHub(monkeypatch, classic=[(True, '{"strict": true}', "")])
+        assert await pr_phases.classic_strict_policy(REPO, "main", env=None) is True
+        FakeGitHub(monkeypatch, classic=[(True, '{"strict": false}', "")])
+        assert await pr_phases.classic_strict_policy(REPO, "main", env=None) is False
+
+
+DD = " " + "-" * 2  # the prose double dash, spelled out so the repo's scan does not flag this file
+
+
+class TestProseView:
+    def test_a_shorter_fence_inside_a_longer_one_stays_literal(self) -> None:
+        text = f"````\n```\nliteral{DD} dash\n```\n````\nprose{DD} dash\n"
+        assert [n for n, _ in pr_phases._double_dash_lines(text)] == [6]
+
+    def test_a_different_delimiter_does_not_close_a_fence(self) -> None:
+        text = f"```\n~~~\nliteral{DD} dash\n```\nprose{DD} dash\n"
+        assert [n for n, _ in pr_phases._double_dash_lines(text)] == [5]
+
+    def test_a_double_dash_at_the_end_of_a_line_is_flagged(self) -> None:
+        text = f"ends here{DD}\nends here{DD}  \nfine -x\n`code{DD}`\n"
+        assert [n for n, _ in pr_phases._double_dash_lines(text)] == [1, 2]

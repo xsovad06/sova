@@ -92,6 +92,7 @@ include = ["sova*"]
 "sova.db" = ["alembic.ini", "migrations/*.mako"]
 "sova.dashboard" = ["templates/*.html", "static/**/*"]
 "sova.core.schemas" = ["*.json"]
+"sova.git" = ["scripts/*.sh"]
 "sova.commands" = ["data/commands/*.md", "data/guidelines/*.md", "data/skills/**/*"]
 
 [tool.ruff]

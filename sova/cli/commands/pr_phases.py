@@ -1,0 +1,489 @@
+"""CLI commands: sova pr wait-ci, mergeability, revert-gate, revert-audit, dropped-files, merge, post-merge, base,
+check-text.
+
+The mechanical phases of `/pr` and `/integrate-pr` (issue #1337). Each prints its evidence, then one verdict line
+from ``sova.git.pr_phases.VERDICTS`` and exits with that token's code; a failed lookup prints an ``ERROR:`` line
+and exits 1, never a pass. The judgment (conflicts, CI diagnosis, PR text) stays in the prompts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from collections.abc import Awaitable
+from dataclasses import dataclass
+from importlib.resources import as_file, files
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Optional, TypeVar
+
+import typer
+from rich.console import Console
+
+from sova.config.loader import load_config
+from sova.config.models import ProjectConfig
+
+if TYPE_CHECKING:
+    from sova.git.pr_phases import Verdict
+
+app = typer.Typer(name="pr", help="Mechanical PR phases for /pr and /integrate-pr: one verdict line each.")
+console = Console(stderr=True)
+_T = TypeVar("_T")
+
+# Bounds on the child processes a phase starts, so a blocked hook or git operation still ends in a verdict or ERROR.
+_HOOK_TIMEOUT_SECONDS = 120.0
+_SCRIPT_TIMEOUT_SECONDS = 300.0
+
+_PR_ARG = typer.Argument(help="PR number.")
+_PROJECT_OPT = typer.Option("--project", "-p", help="Project directory (defaults to the primary checkout).")
+
+
+@dataclass
+class _Context:
+    root: Path
+    config: ProjectConfig
+    env: dict[str, str] | None
+
+    @property
+    def repo(self) -> str:
+        return self.config.github_repo
+
+
+async def _context(project: Path | None) -> _Context:
+    from sova.git.worktree import get_primary_worktree_root
+    from sova.utils.gh import resolve_gh_env
+
+    # A linked worktree has no sova.db, so read the primary checkout's config, as `sova linked-issues` does.
+    root = project or await get_primary_worktree_root()
+    config = load_config(root)
+    return _Context(root=root, config=config, env=await resolve_gh_env(config.github_user))
+
+
+def _run(coro: Awaitable[_T]) -> _T:
+    """Run *coro*; a failed lookup prints one ERROR line and exits 1, so it can never read as a verdict."""
+    from sova.git.pr_phases import ERROR_EXIT, PhaseError
+
+    try:
+        return asyncio.run(coro)  # type: ignore[arg-type]
+    except PhaseError as exc:
+        typer.echo(f"ERROR: {exc}")
+        raise typer.Exit(code=ERROR_EXIT) from None
+
+
+def _finish(command: str, verdict: Verdict) -> None:
+    from sova.git.pr_phases import exit_code
+
+    typer.echo(verdict.line)
+    raise typer.Exit(code=exit_code(command, verdict.token))
+
+
+async def _current_pr(cwd: Path, env: dict[str, str] | None) -> int:
+    from sova.git.pr_phases import PhaseError
+    from sova.utils.shell import run
+
+    result = await run("gh", "pr", "view", "--json", "number", "--jq", ".number", cwd=cwd, env=env)
+    if not result.success or not result.stdout.strip().isdigit():
+        raise PhaseError(f"Unable to resolve the PR of the current branch: {result.stderr.strip()}")
+    return int(result.stdout.strip())
+
+
+@app.command("wait-ci")
+def wait_ci_cmd(
+    pr: Annotated[Optional[int], typer.Argument(help="PR number (default: the current branch's PR).")] = None,
+    failure_logs: Annotated[
+        bool, typer.Option("--failure-logs", help="Print the failing checks' evidence instead of waiting.")
+    ] = False,
+    project: Annotated[Optional[Path], _PROJECT_OPT] = None,
+) -> None:
+    """Wait up to 540 s for the head's checks; ends with CI PASSED, CI FAILED, CI CANCELED, CI PENDING,
+    NO CI TRIGGERED or NO CHECKS. Re-run it on CI PENDING or NO CHECKS."""
+    _run(_wait_ci(pr, failure_logs, project))
+
+
+async def _wait_ci(pr: int | None, failure_logs: bool, project: Path | None) -> None:
+    from sova.git.pr_phases import wait_ci
+
+    ctx = await _context(project)
+    # With --project the PR is the selected project's: the caller's own branch number could name another repo's PR.
+    number = pr if pr is not None else await _current_pr(ctx.root if project else Path.cwd(), ctx.env)
+    if failure_logs:
+        await _print_failure_logs(number, ctx)
+        return
+    _finish(
+        "wait-ci",
+        await wait_ci(number, repo=ctx.repo, env=ctx.env, github_user=ctx.config.github_user, emit=typer.echo),
+    )
+
+
+async def _print_failure_logs(pr: int, ctx: _Context) -> None:
+    """The project's `.claude/scripts/ci-failures.sh` hook when it is executable and prints text, else the logs."""
+    from sova.git.pr import get_ci_failure_logs
+    from sova.git.pr_phases import failed_checks
+    from sova.utils.shell import run
+
+    hook = ctx.root / ".claude" / "scripts" / "ci-failures.sh"
+    if hook.is_file() and hook.stat().st_mode & 0o111:
+        # Bounded, and a launch error (a missing interpreter) is "no evidence" too: both fall back to the logs.
+        try:
+            result = await run(str(hook), str(pr), cwd=ctx.root, env=ctx.env, timeout=_HOOK_TIMEOUT_SECONDS)
+        except OSError as exc:
+            typer.echo(f"{hook} could not run ({exc}); reading the GitHub Actions logs")
+        else:
+            if result.success and result.stdout.strip():
+                typer.echo(result.stdout.rstrip())
+                return
+            why = "timed out" if result.timed_out else f"exit {result.returncode}"
+            typer.echo(f"{hook} gave no evidence ({why}); reading the GitHub Actions logs")
+    failed = await failed_checks(pr, repo=ctx.repo, env=ctx.env, github_user=ctx.config.github_user)
+    logs = await get_ci_failure_logs(failed, repo=ctx.repo, github_user=ctx.config.github_user) if failed else ""
+    if logs.strip():
+        typer.echo(logs)
+        return
+    for check in failed:
+        typer.echo(f"{check.name}: {check.details_url} (no log available from this source)")
+    typer.echo("NO EVIDENCE: no failure text could be read")
+    raise typer.Exit(code=1)
+
+
+@app.command("mergeability")
+def mergeability_cmd(pr: Annotated[int, _PR_ARG], project: Annotated[Optional[Path], _PROJECT_OPT] = None) -> None:
+    """MERGED, CLOSED, CONFLICTING, UPDATE_REQUIRED (behind under a strict policy) or MERGEABLE."""
+    _run(_mergeability(pr, project))
+
+
+async def _mergeability(pr: int, project: Path | None) -> None:
+    from sova.git.pr_phases import mergeability
+
+    ctx = await _context(project)
+    _finish("mergeability", await mergeability(pr, repo=ctx.repo, env=ctx.env))
+
+
+async def _run_script(command: str, script: str, args: list[str], cwd: Path, env: dict[str, str] | None = None) -> None:
+    """Run a packaged phase script, echo its output, and exit with the code of the last verdict token it printed."""
+    from sova.git.pr_phases import ERROR_EXIT, VERDICTS
+    from sova.utils.shell import run
+
+    with as_file(files("sova.git") / "scripts" / script) as path:
+        # `2>&1` inside the shell folds stderr into stdout in the script's own order, so its verdict stays last.
+        result = await run(
+            "bash",
+            "-c",
+            'exec bash "$0" "$@" 2>&1',
+            str(path),
+            *args,
+            cwd=cwd,
+            env=env,
+            timeout=_SCRIPT_TIMEOUT_SECONDS,
+        )
+    if result.timed_out:
+        typer.echo(f"ERROR: {script} did not finish within {_SCRIPT_TIMEOUT_SECONDS:.0f} s")
+        raise typer.Exit(code=ERROR_EXIT)
+    if result.stdout:
+        typer.echo(result.stdout, nl=False)
+    tokens = VERDICTS[command]
+    found = [
+        token
+        for line in result.stdout.splitlines()
+        for token in tokens
+        if line == token or line.startswith((f"{token} ", f"{token}:"))
+    ]
+    if not found:
+        typer.echo(f"ERROR: {script} printed no verdict (exit {result.returncode})")
+        raise typer.Exit(code=ERROR_EXIT)
+    raise typer.Exit(code=tokens[found[-1]])
+
+
+def _gh_scope(ctx: _Context) -> dict[str, str]:
+    """The environment a `gh` call inside a phase script needs to act as the account and repository of the Python
+    phases (the resolved login's token, and the configured repository), not whatever the ambient shell holds."""
+    scope = {**os.environ, **(ctx.env or {})}
+    if ctx.repo:
+        scope["GH_REPO"] = ctx.repo
+    return scope
+
+
+async def _gated_script(command: str, script: str, pr: int, project: Path | None) -> None:
+    ctx = await _context(project)
+    # The merge method the CLI loaded: the gate must judge what Phase 5 will land, not a default of its own.
+    scope = {**_gh_scope(ctx), "SOVA_MERGE_METHOD": str(ctx.config.integration.merge_method)}
+    await _run_script(command, script, [str(pr)], ctx.root, scope)
+
+
+@app.command("revert-gate")
+def revert_gate_cmd(pr: Annotated[int, _PR_ARG], project: Annotated[Optional[Path], _PROJECT_OPT] = None) -> None:
+    """Phase 2b: judge what the merge would land with the base branch's silent-revert guard."""
+    _run(_gated_script("revert-gate", "revert-gate.sh", pr, project))
+
+
+@app.command("revert-audit")
+def revert_audit_cmd(pr: Annotated[int, _PR_ARG], project: Annotated[Optional[Path], _PROJECT_OPT] = None) -> None:
+    """Phase 6: judge what the merge landed with the base branch's silent-revert guard."""
+    _run(_gated_script("revert-audit", "revert-audit.sh", pr, project))
+
+
+@app.command("dropped-files")
+def dropped_files_cmd(
+    pr: Annotated[int, _PR_ARG], base: Annotated[str, typer.Argument(help="The PR's base branch.")]
+) -> None:
+    """Update step 4b, run in the PR worktree: did the rebase drop content the backup ref holds?"""
+    _run(_run_script("dropped-files", "dropped-file-check.sh", [str(pr), base], Path.cwd()))
+
+
+@app.command("merge")
+def merge_cmd(
+    pr: Annotated[int, _PR_ARG],
+    match_head: Annotated[str, typer.Option("--match-head", help="The head SHA the revert gate passed.")],
+    issue: Annotated[str, typer.Option("--issue", help="Linked issue, recorded in a merge-queue marker.")] = "",
+    project: Annotated[Optional[Path], _PROJECT_OPT] = None,
+) -> None:
+    """Merge with integration.merge_method at exactly --match-head, or enqueue.
+
+    Ends with MERGED, ENQUEUED, HEAD_CHANGED, POLICY_BLOCKED or MERGE_FAILED <reason>.
+    """
+    _run(_merge(pr, match_head, issue, project))
+
+
+async def _merge(pr: int, match_head: str, issue: str, project: Path | None) -> None:
+    from sova.cli.commands.pr import MERGE_SUBJECT_INVALID_TITLE, _merge_subject
+    from sova.git.merge import should_use_merge_queue
+    from sova.git.pr_phases import Verdict, merge, pr_view
+
+    ctx = await _context(project)
+    cfg = ctx.config.integration
+    base = str((await pr_view(pr, "baseRefName", repo=ctx.repo, env=ctx.env)).get("baseRefName", ""))
+    use_queue = await should_use_merge_queue(cfg, repo=ctx.repo, base_branch=base, github_user=ctx.config.github_user)
+    try:
+        subject = await _merge_subject(pr=pr, project_dir=ctx.root, validate_only=use_queue)
+    except typer.Exit as exc:
+        if exc.exit_code == MERGE_SUBJECT_INVALID_TITLE:
+            _finish("merge", Verdict("MERGE_FAILED", "title invalid (see above): edit the PR title, then re-run"))
+        _finish("merge", Verdict("MERGE_FAILED", "the title could not be checked (see above)"))
+    verdict = await merge(
+        pr,
+        match_head=match_head,
+        subject=subject,
+        cfg=cfg,
+        use_queue=use_queue,
+        repo=ctx.repo,
+        env=ctx.env,
+        queue_marker_dir=ctx.root / ".claude" / "agent-control",
+        issue_number=issue,
+    )
+    _finish("merge", verdict)
+
+
+@app.command("post-merge")
+def post_merge_cmd(pr: Annotated[int, _PR_ARG], project: Annotated[Optional[Path], _PROJECT_OPT] = None) -> None:
+    """Clean up after a merge: one OK, KEPT, SKIPPED or FAILED line per action; any FAILED exits 1."""
+    if not _run(_post_merge(pr, project)):
+        raise typer.Exit(code=1)
+
+
+async def _git(root: Path, *args: str) -> tuple[bool, str]:
+    from sova.utils.shell import run
+
+    result = await run("git", *args, cwd=root)
+    return result.success, (result.stdout if result.success else result.stderr).strip()
+
+
+async def _post_merge(pr: int, project: Path | None) -> bool:
+    from sova.git.pr_phases import PhaseError, pr_view
+
+    ctx = await _context(project)
+    fields = "state,baseRefName,headRefName,headRefOid,isCrossRepository,mergeCommit"
+    data = await pr_view(pr, fields, repo=ctx.repo, env=ctx.env)
+    if data.get("state") != "MERGED":
+        raise PhaseError(f"PR #{pr} is not merged ({data.get('state')}): nothing cleaned up")
+    return await _PostMerge(pr, ctx, data).run()
+
+
+class _PostMerge:
+    """The post-merge cleanup actions; one failed action never stops the others."""
+
+    def __init__(self, pr: int, ctx: _Context, data: dict) -> None:
+        self.pr = pr
+        self.ctx = ctx
+        self.root = ctx.root
+        self.base = str(data["baseRefName"])
+        self.branch = str(data["headRefName"])
+        self.head_oid = str(data.get("headRefOid", ""))
+        self.cross_repository = bool(data.get("isCrossRepository"))
+        self.merge_sha = str((data.get("mergeCommit") or {}).get("oid", ""))
+
+    async def run(self) -> bool:
+        ok = True
+        for name, step in (
+            ("sync", self.sync),
+            ("worktrees", self.worktrees),
+            ("local branch", self.local_branch),
+            ("remote branch", self.remote_branch),
+            ("linked issues", self.issues),
+            ("stashes", self.stashes),
+            ("cleanup", self.cleanup),
+        ):
+            try:
+                lines = await step()
+            except Exception as exc:  # noqa: BLE001 (one failed action must not stop the others)
+                lines = [f"FAILED {name}: {exc}"]
+            for line in lines:
+                ok = ok and not line.startswith("FAILED")
+                typer.echo(line)
+        return ok
+
+    async def sync(self) -> list[str]:
+        for args in (("checkout", self.base), ("pull", "--ff-only", "origin", self.base)):
+            done, out = await _git(self.root, *args)
+            if not done:
+                return [f"FAILED sync {self.base}: git {' '.join(args)}: {out}"]
+        return [f"OK sync: the primary checkout is on an up-to-date {self.base}"]
+
+    async def worktrees(self) -> list[str]:
+        from sova.git.worktree import check_worktree_active_agent
+
+        if self.cross_repository:
+            # A fork's branch name says nothing about a local checkout: this project may have its own branch of it.
+            return [f"SKIPPED worktrees: fork PR, {self.branch} is not verified to be this PR's checkout"]
+        lines = []
+        for path in await _branch_worktrees(self.root, self.branch):
+            try:
+                pid = await check_worktree_active_agent(path, project_dir=self.root)
+            except RuntimeError as exc:
+                lines.append(f"KEPT worktree {path}: {exc}")
+                continue
+            if pid is not None:
+                lines.append(f"KEPT worktree {path}: an agent (pid {pid}) is running in it")
+                continue
+            done, out = await _git(self.root, "worktree", "remove", str(path))
+            lines.append(f"OK worktree removed: {path}" if done else f"KEPT worktree {path}: {out}")
+        await _git(self.root, "worktree", "prune")
+        return lines or [f"OK worktrees: none on {self.branch}"]
+
+    async def _tip_landed(self, tip: str) -> bool:
+        """Whether *tip* (one resolved commit) is part of what the PR merged (never `branch -d`'s upstream test)."""
+        if (await _git(self.root, "merge-base", "--is-ancestor", tip, f"origin/{self.base}"))[0]:
+            return True
+        # After a rebase or squash merge the tip is no ancestor, though the content landed: accept an empty diff.
+        for ref in (f"origin/{self.base}", self.merge_sha):
+            if ref and (await _git(self.root, "diff", "--quiet", ref, tip))[0]:
+                return True
+        return False
+
+    async def local_branch(self) -> list[str]:
+        branch = self.branch
+        if self.cross_repository:
+            return [f"SKIPPED local branch: fork PR, {branch} is not verified to be this PR's branch"]
+        ref = f"refs/heads/{branch}"
+        if not (await _git(self.root, "show-ref", "--verify", "--quiet", ref))[0]:
+            return [f"OK local branch: {branch} is already gone"]
+        # Resolve the tip once: the check and the delete both name this commit, so a branch moved in between is kept.
+        resolved, tip = await _git(self.root, "rev-parse", "--verify", f"{ref}^{{commit}}")
+        if not resolved:
+            return [f"FAILED local branch {branch}: {tip}"]
+        if not await self._tip_landed(tip):
+            return [f"KEPT local branch {branch}: its tip is not in origin/{self.base} or the merge commit"]
+        # `update-ref -d` does not refuse a checked-out branch the way `branch -D` does, so look first.
+        if await _branch_worktrees(self.root, branch, include_root=True):
+            return [f"KEPT local branch {branch}: it is checked out in a worktree"]
+        done, out = await _git(self.root, "update-ref", "-d", ref, tip)
+        if not done:
+            return [f"FAILED local branch {branch}: {out}"]
+        await _git(self.root, "config", "--remove-section", f"branch.{branch}")  # `branch -D` drops it too
+        return [f"OK local branch deleted: {branch}"]
+
+    async def remote_branch(self) -> list[str]:
+        from sova.utils.shell import run
+
+        branch = self.branch
+        if self.cross_repository:
+            return [f"SKIPPED remote branch: fork PR, {branch} names no branch of origin"]
+        if not self.ctx.config.integration.delete_branch:
+            return ["SKIPPED remote branch: integration.delete_branch is false"]
+        listed = await run("git", "ls-remote", "--exit-code", "--heads", "origin", branch, cwd=self.root)
+        if listed.returncode == 2:
+            return [f"OK remote branch: {branch} is already gone"]
+        if not listed.success:
+            return [f"FAILED remote branch {branch}: {listed.stderr.strip()}"]
+        remote_oid = listed.stdout.split()[0] if listed.stdout.split() else ""
+        if not self.head_oid or remote_oid != self.head_oid:
+            return [f"KEPT remote branch {branch}: it is at {remote_oid or 'an unknown commit'}, not the merged head"]
+        # The lease names the exact commit, so a push between the comparison and the deletion keeps the branch.
+        lease = f"--force-with-lease=refs/heads/{branch}:{self.head_oid}"
+        done, out = await _git(self.root, "push", "origin", lease, "--delete", branch)
+        return [f"OK remote branch deleted: {branch}" if done else f"FAILED remote branch {branch}: {out}"]
+
+    async def issues(self) -> list[str]:
+        from sova.cli.commands.pr import apply_merged_pr_issues
+
+        if self.ctx.config.task_source.type != "github":
+            return ["SKIPPED linked issues: not a GitHub project, move the ticket through its own workflow"]
+        lines, applied = await apply_merged_pr_issues(self.pr, self.ctx.config, self.root)
+        prefix = "OK" if applied else "FAILED"
+        return [f"{prefix} linked issues: {line}" for line in lines]
+
+    async def stashes(self) -> list[str]:
+        done, out = await _git(self.root, "stash", "list")
+        if not done:
+            return [f"FAILED stashes: {out}"]
+        named = [line for line in out.splitlines() if self.branch in line]
+        return [f"KEPT stash (drop only after a person confirms): {line}" for line in named] or ["OK stashes: none"]
+
+    async def cleanup(self) -> list[str]:
+        from sova.git.worktree import cleanup_by_issue_state
+
+        gc = await cleanup_by_issue_state(project_dir=self.root, dry_run=False, include_branches=True)
+        summary = f"removed {gc.worktrees_removed} worktree(s) and {gc.branches_removed} branch(es) of closed issues"
+        return [f"OK cleanup --all: {summary}"] + [f"FAILED cleanup --all: {err}" for err in gc.errors]
+
+
+async def _branch_worktrees(root: Path, branch: str, *, include_root: bool = False) -> list[Path]:
+    """The linked worktrees that have *branch* checked out (the checkout at *root* too with *include_root*)."""
+    done, out = await _git(root, "worktree", "list", "--porcelain")
+    if not done:
+        raise RuntimeError(f"git worktree list failed: {out}")
+    paths, current = [], None
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            current = Path(line.removeprefix("worktree "))
+        elif (
+            line == f"branch refs/heads/{branch}"
+            and current is not None
+            and (include_root or current.resolve() != root.resolve())
+        ):
+            paths.append(current)
+    return paths
+
+
+@app.command("base")
+def base_cmd() -> None:
+    """Print the current branch's PR base, or the repository default only when the branch has no PR."""
+    typer.echo(_run(_base()))
+
+
+async def _base() -> str:
+    from sova.git.pr_phases import resolve_base
+
+    ctx = await _context(None)
+    return await resolve_base(Path.cwd(), env=ctx.env)
+
+
+@app.command("check-text")
+def check_text_cmd(
+    body_file: Annotated[Path, typer.Option("--body-file", exists=True, dir_okay=False, help="The PR body file.")],
+    issue: Annotated[str, typer.Option("--issue", help="The one issue the body may close (empty: none).")] = "",
+) -> None:
+    """/pr step 9 over the branch's commits and the body: AI attribution, author identity, double dash, and
+    closing links to any issue but --issue. Prints one line per hit and exits 1 on any."""
+    hits = _run(_check_text(body_file, issue))
+    for hit in hits:
+        typer.echo(f"HIT {hit}")
+    if hits:
+        raise typer.Exit(code=1)
+    typer.echo("TEXT_OK")
+
+
+async def _check_text(body_file: Path, issue: str) -> list[str]:
+    from sova.git.pr_phases import check_text, resolve_base
+
+    ctx = await _context(None)
+    cwd = Path.cwd()
+    base = await resolve_base(cwd, env=ctx.env)
+    return await check_text(cwd, base, body_file.read_text(encoding="utf-8"), issue=issue)

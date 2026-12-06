@@ -6,7 +6,7 @@ SOVA has four main components:
 
 ### 1. CLI (`sova/cli/`)
 - Python CLI built with Typer, entry point `sova` (via pyproject.toml)
-- Subcommands: `run`, `watch`, `parallel`, `triage`, `harden`, `install`, `setup`, `uninstall`, `dashboard`, `server`, `commands`, `status`, `costs`, `cleanup`, `doctor`, `address-pr`, `maintain-pr`, `review-pr`, `linked-issues`, `pr-verdict`, `merge-subject`, `finish-address`, `handoff-summary`, `init-db`, `migrate-config`, `config` (show, `config get`, `config set`), `mcp`, `supervisor`, `briefing`, `assess` (`set`, `get`, `clear`), `db` (`db status`, `db backup`), `checks` (`checks should-skip`, `checks record`), `board` (`board add`), `audit` (`audit report-path`, `audit disclosure`), `retro` (`record`, `backfill`, `report`, `top-rules`)
+- Subcommands: `run`, `watch`, `parallel`, `triage`, `harden`, `install`, `setup`, `uninstall`, `dashboard`, `server`, `commands`, `status`, `costs`, `cleanup`, `doctor`, `address-pr`, `maintain-pr`, `review-pr`, `linked-issues`, `pr-verdict`, `merge-subject`, `finish-address`, `handoff-summary`, `init-db`, `migrate-config`, `config` (show, `config get`, `config set`), `mcp`, `supervisor`, `briefing`, `assess` (`set`, `get`, `clear`), `db` (`db status`, `db backup`), `checks` (`checks should-skip`, `checks record`), `board` (`board add`), `audit` (`audit report-path`, `audit disclosure`), `retro` (`record`, `backfill`, `report`, `top-rules`), `pr` (the `/pr` and `/integrate-pr` phases, one verdict line each)
 - Registered in `sova/cli/app.py`, implementations in `sova/cli/commands/`
 
 ### 2. Agent Core (`sova/core/`, `sova/roles/`)
@@ -121,7 +121,7 @@ Full narrative entries (the reasoning, the incident that motivated a fix, and th
 
 ## Cross-References (domain-specific details)
 
-The following topics have detailed implementation guidance in dedicated guideline docs. Architecture.md covers the architectural decisions; the guideline docs cover patterns, code examples, and gotchas.
+Detailed implementation guidance lives in dedicated guideline docs (patterns, code examples, gotchas).
 
 - **Migration system** (create_all vs Alembic, alembic_version cases, engine disposal, self-healing fallback): see `docs/database-guidelines.md`
 - **Session management** (context manager pattern, expire_on_commit, JSON column NULL): see `docs/database-guidelines.md`

@@ -1540,19 +1540,14 @@ class TestIntegratePRDoesNotPush:
     def test_rebase_is_conditional_not_unconditional(self, fixture: str, request: pytest.FixtureRequest) -> None:
         """A clean, up-to-date PR must never be rebased.
 
-        The main-protection ruleset sets strict_required_status_checks_policy
-        to true, so a branch DOES need to be up to date to merge, but that is
-        a distinct question from whether it merely has conflicts. A rebase
-        must only fire on `mergeable: CONFLICTING` or `mergeStateStatus:
-        BEHIND`, never unconditionally on every run.
+        `sova pr mergeability` decides (tests/test_sova_pr_phases.py): only CONFLICTING, or a branch behind
+        under a strict status-check policy it reads itself (#1188 turned this repository's policy off),
+        routes through the Update subroutine. The prompt must not assume the policy.
         """
         text = request.getfixturevalue(fixture)
-        assert "mergeable,mergeStateStatus" in text
-        assert "strict_required_status_checks_policy: true" in text
-        assert "`mergeable: MERGEABLE` and anything else" in text
+        assert "sova pr mergeability <PR_NUMBER>" in text
+        assert "strict_required_status_checks_policy: true" not in text
         assert "Do NOT rebase, do NOT push" in text
-        assert "`mergeable: CONFLICTING`" in text
-        assert "`mergeStateStatus: BEHIND`" in text
 
     @pytest.mark.parametrize("fixture", INTEGRATE_FIXTURES)
     def test_behind_state_is_a_push_justification(self, fixture: str, request: pytest.FixtureRequest) -> None:
@@ -1661,46 +1656,14 @@ class TestIntegratePRDoesNotPush:
         assert 'cd "$PRIMARY_ROOT"' in step8
 
     @pytest.mark.parametrize("fixture", INTEGRATE_FIXTURES)
-    def test_phase6_returns_to_primary_before_checkout(self, fixture: str, request: pytest.FixtureRequest) -> None:
+    def test_phase6_returns_to_primary_before_the_audit_and_cleanup(
+        self, fixture: str, request: pytest.FixtureRequest
+    ) -> None:
         """Phase 6 must not assume Phase 2 left it in the primary checkout."""
         text = request.getfixturevalue(fixture)
         phase6 = text[text.index("### Phase 6:") : text.index("### Phase 7:")]
-        # rindex: the phase's own prose mentions "git checkout <BASE_BRANCH>"
-        # once before the code block; the actual command is the last match.
-        checkout_idx = phase6.rindex("git checkout <BASE_BRANCH>")
         common_dir_idx = phase6.index("git rev-parse --git-common-dir")
-        assert common_dir_idx < checkout_idx
-
-    @pytest.mark.parametrize("fixture", INTEGRATE_FIXTURES)
-    def test_fork_head_branch_deletion_is_skipped(self, fixture: str, request: pytest.FixtureRequest) -> None:
-        """A fork PR's HEAD_BRANCH name must never be deleted from `origin`.
-
-        HEAD_BRANCH names a branch, not a repository; `origin` is the base
-        repository, so an unconditional delete could remove an unrelated
-        upstream branch that happens to share the fork contributor's branch
-        name.
-        """
-        text = request.getfixturevalue(fixture)
-        phase6 = text[text.index("### Phase 6:") : text.index("### Phase 7:")]
-        assert "isCrossRepository" in phase6
-        delete_idx = phase6.index("git push origin --delete <HEAD_BRANCH>")
-        guard_idx = phase6.index('if [ "$IS_FORK" != "true" ]; then')
-        assert guard_idx < delete_idx
-
-    @pytest.mark.parametrize("fixture", INTEGRATE_FIXTURES)
-    def test_phase4_fast_path(self, fixture: str, request: pytest.FixtureRequest) -> None:
-        """Phase 4 must skip the poll when nothing was re-pushed and CI is green."""
-        text = request.getfixturevalue(fixture)
-        assert 'PUSHED=$(cat "$PRIMARY_ROOT/.claude/agent-control/integrate-pushed" 2>/dev/null || echo 0)' in text
-        assert 'if [ "$PUSHED" -eq 0 ]; then' in text
-        assert "Skipping the poll" in text
-
-    @pytest.mark.parametrize("fixture", INTEGRATE_FIXTURES)
-    def test_still_polls_when_pushed(self, fixture: str, request: pytest.FixtureRequest) -> None:
-        """The full poll loop must remain for the conflict-resolved path."""
-        text = request.getfixturevalue(fixture)
-        assert "CI poll attempt" in text
-        assert "fall through to the poll" in text
+        assert common_dir_idx < phase6.index("sova pr revert-audit <PR_NUMBER>") < phase6.index("sova pr post-merge")
 
     @pytest.mark.parametrize("fixture", INTEGRATE_FIXTURES)
     def test_rule_forbids_gratuitous_push(self, fixture: str, request: pytest.FixtureRequest) -> None:
@@ -1893,7 +1856,8 @@ class TestAddressPROwnPRGuard:
 # address-pr / integrate-pr: CI failure evidence hook (issue #1216)
 # ---------------------------------------------------------------------------
 
-CI_HOOK_FIXTURES = ADDRESS_FIXTURES + INTEGRATE_FIXTURES
+# /integrate-pr reads the evidence through `sova pr wait-ci --failure-logs` (tests/test_sova_pr_git_phases.py).
+CI_HOOK_FIXTURES = ADDRESS_FIXTURES
 
 
 class TestCIFailureEvidenceHook:
