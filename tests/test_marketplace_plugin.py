@@ -11,7 +11,9 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -200,6 +202,152 @@ class TestPluginCommands:
         content = path.read_text(encoding="utf-8")
         leaked = _WORKFLOW_REFERENCE_RE.findall(content)
         assert not leaked, f"{path} has unresolved workflow cross-reference(s): {leaked!r}"
+
+
+# A `/name` slash reference to a canonical command the plugin does not bundle is a dead end for a standalone user.
+# `/verify-local` is allowed: the canonical `/pr` guards it in both directions ("If the project has a `/verify-local`
+# command" and "Skip if no `/verify-local` command exists"), so the reference is conditional, never a dead end.
+_SLASH_ALLOWLIST = frozenset({"verify-local"})
+_UNBUNDLED = sorted(
+    {p.stem for p in marketplace_export._COMMANDS_DIR.glob("*.md")} - set(marketplace_export.SELECTED_COMMANDS),
+    key=len,
+    reverse=True,
+)
+# A command token: not part of a path (`.claude/commands/integrate-pr.md`) or a longer name (`/review-full`).
+_SLASH_RE = re.compile(rf"(?<![\w./-])/({'|'.join(map(re.escape, _UNBUNDLED))})(?![\w-])")
+
+
+class TestStandaloneReferences:
+    @pytest.mark.parametrize("path", _command_files(), ids=lambda p: p.stem)
+    def test_no_slash_reference_to_an_unbundled_command(self, path: Path) -> None:
+        names = {m.group(1) for m in _SLASH_RE.finditer(path.read_text(encoding="utf-8"))} - _SLASH_ALLOWLIST
+        assert not names, (
+            f"{path} names unbundled command(s) {sorted(names)}: reword the canonical text or add a "
+            "_SUBSTITUTIONS entry in sova/commands/marketplace_export.py, then run `make marketplace`"
+        )
+
+    def test_a_path_or_a_longer_name_is_not_a_slash_reference(self) -> None:
+        text = "see `.claude/commands/integrate-pr.md` and run /review-pr-x or /integrate-pr now"
+        assert [m.group(1) for m in _SLASH_RE.finditer(text)] == ["integrate-pr"]
+
+    def test_exported_pr_runs_no_sova_pr_call(self) -> None:
+        assert "sova pr" not in (_COMMANDS_DIR / "pr.md").read_text(encoding="utf-8")
+
+    def test_every_substitution_matches_a_selected_command(self) -> None:
+        """A pattern that matches nothing is dead: the prose it targeted changed, so it silently does nothing."""
+        texts = []
+        for name in marketplace_export.SELECTED_COMMANDS:
+            text = (marketplace_export._COMMANDS_DIR / f"{name}.md").read_text(encoding="utf-8")
+            for pattern, replacement in marketplace_export._IN_PLUGIN_WORKFLOW_RE:
+                text = pattern.sub(replacement, text)
+            texts.append(text)
+        dead = []
+        for pattern, replacement in marketplace_export._SUBSTITUTIONS:
+            if not any(pattern.search(text) for text in texts):
+                dead.append(pattern.pattern[:80])
+            texts = [pattern.sub(replacement, text) for text in texts]
+        assert not dead, f"dead _SUBSTITUTIONS pattern(s), remove or update them: {dead}"
+
+    @pytest.mark.parametrize(
+        ("rows", "verdict"),
+        [
+            ('[{"name":"a","bucket":"pass","link":"x"},{"name":"b","bucket":"skipping","link":"y"}]', "CI PASSED"),
+            ('[{"name":"a","bucket":"pass","link":"x"},{"name":"b","bucket":"fail","link":"y"}]', "CI FAILED"),
+            ('[{"name":"a","bucket":"cancel","link":"x"}]', "CI CANCELED"),
+        ],
+    )
+    def test_exported_ci_wait_prints_the_verdicts_the_prompt_reads(
+        self, tmp_path: Path, rows: str, verdict: str
+    ) -> None:
+        out = self._wait_ci(tmp_path, rows)
+        assert out.splitlines()[-1].startswith(verdict), out
+
+    @staticmethod
+    def _bin(tmp_path: Path, gh_body: str) -> dict[str, str]:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        for name, body in (("gh", gh_body), ("sleep", "exit 0")):
+            fake = bin_dir / name
+            fake.write_text(f"#!/usr/bin/env bash\n{body}\n")
+            fake.chmod(0o755)
+        return {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+
+    def _wait_ci(self, tmp_path: Path, rows: str, rules: str = "[]", runs: str = "1") -> str:
+        env = self._bin(
+            tmp_path,
+            "case \"$1 $2\" in 'pr view') echo 'abc123 main' ;; 'api repos/{owner}/{repo}/rules/branches/main') "
+            f"printf '%s' '{rules}' ;; api*) echo {runs} ;; *) printf '%s' '{rows}' ;; esac",
+        )
+        result = subprocess.run(
+            ["bash", "-c", marketplace_export._GENERIC_WAIT_CI], capture_output=True, text=True, timeout=30, env=env
+        )
+        return result.stdout.strip()
+
+    def test_exported_ci_wait_never_passes_while_a_required_check_is_unregistered(self, tmp_path: Path) -> None:
+        rules = '["build","sonar"]'
+        out = self._wait_ci(tmp_path, '[{"name":"build","bucket":"pass","link":"x"}]', rules=rules)
+        assert out.splitlines()[-1].startswith("CI PENDING"), out
+        assert "missing: 1 required check(s) not registered" in out
+
+    def test_exported_ci_wait_passes_once_every_required_check_passed(self, tmp_path: Path) -> None:
+        rows = '[{"name":"build","bucket":"pass","link":"x"},{"name":"lint","bucket":"fail","link":"y"}]'
+        out = self._wait_ci(tmp_path, rows, rules='["build"]')
+        assert out.splitlines()[-1].startswith("CI PASSED"), out
+        assert "(head abc123)" in out
+
+    def test_exported_ci_wait_reports_no_ci_triggered_without_checks_or_runs(self, tmp_path: Path) -> None:
+        out = self._wait_ci(tmp_path, "[]", runs="0")
+        assert out.splitlines()[-1] == "NO CI TRIGGERED: no check and no workflow run for head abc123", out
+
+    def test_exported_ci_wait_reports_no_checks_when_a_run_exists(self, tmp_path: Path) -> None:
+        out = self._wait_ci(tmp_path, "[]", runs="1")
+        assert out.splitlines()[-1].startswith("NO CHECKS"), out
+
+    def _check_text(self, tmp_path: Path, body: str, message: str = "feat(x): add b") -> str:
+        git_env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        tmp_path.mkdir(exist_ok=True)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+
+        def git(*args: str) -> None:
+            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, env=git_env)
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "t@example.com")
+        git("commit", "-q", "--allow-empty", "-m", "base")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        git("commit", "-q", "--allow-empty", "-m", message)
+        body_file = tmp_path / "body.md"
+        body_file.write_text(body, encoding="utf-8")
+        env = {**git_env, **self._bin(tmp_path, "echo main"), "BODY_FILE": str(body_file), "ISSUE": "1340"}
+        result = subprocess.run(
+            ["bash", "-c", marketplace_export._GENERIC_CHECK_TEXT],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+            cwd=repo,
+        )
+        return result.stdout.strip()
+
+    def test_exported_text_check_flags_attribution_in_the_body(self, tmp_path: Path) -> None:
+        assert "Generated with Claude" in self._check_text(tmp_path, "Summary\n\nGenerated with Claude Code\n")
+
+    def test_exported_text_check_ignores_code_and_flags_prose(self, tmp_path: Path) -> None:
+        dd = " " + "-" * 2 + " "
+        body = f"Closes #1340\n`Closes #12`\n```bash\ngit diff{dd}file.txt\n```\n`a{dd}b`\n"
+        assert self._check_text(tmp_path, body) == ""
+        flagged = self._check_text(tmp_path / "second", f"Closes #12\nprose{dd}dash\n")
+        assert "Closes #12" in flagged
+        assert "prose" in flagged
 
 
 class TestNoDrift:

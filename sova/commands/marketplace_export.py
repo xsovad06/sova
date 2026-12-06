@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 from sova.commands.catalog import get_canonical_dir, parse_frontmatter
@@ -57,11 +58,109 @@ _EXAMPLES = {
     "test": "/sova:test",
 }
 
+# `sova pr` (issue #1337) runs the mechanical phases of the canonical `/pr`, and a project that installed only this
+# plugin has no `sova` CLI, so each call is replaced with generic shell that prints the same verdict lines.
+_GENERIC_BASE = """\
+BASE=$(gh pr view --json baseRefName --jq .baseRefName 2>&1) || { case "$BASE" in *"no pull requests found"*) \
+BASE=$(gh repo view --json defaultBranchRef --jq .defaultBranchRef.name) ;; \
+*) echo "Unable to resolve the base branch: $BASE" >&2; exit 1 ;; esac; }
+[ -n "$BASE" ] || { echo "Unable to resolve the base branch" >&2; exit 1; }
+"""
+# Prose only, as the canonical text check sees it: fenced blocks and code spans are removed before matching.
+_GENERIC_PROSE = """\
+prose() { awk '/^[[:space:]]*(```|~~~)/{f=!f; next} !f' | sed -E 's/``([^`]|`[^`])*``//g; s/`[^`]*`//g'; }
+"""
+_GENERIC_CHECK_TEXT = (
+    _GENERIC_BASE
+    + _GENERIC_PROSE
+    + """\
+ATTRIBUTION='^co-authored-by:|generated with claude|noreply@anthropic\\.com|^claude <'
+git log "origin/$BASE"..HEAD --format='%an <%ae>%n%cn <%ce>%n%B' | grep -iE "$ATTRIBUTION"
+grep -iE "$ATTRIBUTION" "$BODY_FILE"
+git log "origin/$BASE"..HEAD --format='%ae%n%ce' | sort -u | grep -vxF "$(git config user.email)"
+git log "origin/$BASE"..HEAD --format='%s%n%b' | prose | grep -nF ' -- '
+prose < "$BODY_FILE" | grep -nF ' -- '
+prose < "$BODY_FILE" | grep -noiE '\\b(close[sd]?|fix(e[sd])?|resolve[sd]?):? +#[0-9]+' | grep -vE "#$ISSUE\\$"
+"""
+)
+_GENERIC_WAIT_CI = """\
+PR_NUM=$(gh pr view --json number --jq .number) || { echo "Unable to resolve the PR number" >&2; exit 1; }
+HEAD_INFO=$(gh pr view "$PR_NUM" --json headRefOid,baseRefName --jq '"\\(.headRefOid) \\(.baseRefName)"') \\
+  || { echo "Unable to resolve the PR head" >&2; exit 1; }
+SHA=${HEAD_INFO% *}; PR_BASE=${HEAD_INFO#* }
+# Required check names from the base branch's rulesets: when any exist, only they decide and each must register.
+REQ=$(gh api "repos/{owner}/{repo}/rules/branches/$PR_BASE" --jq '[.[] | select(.type == "required_status_checks")
+  | .parameters.required_status_checks[]?.context] | unique' 2>/dev/null)
+case "$REQ" in "["*) ;; *) REQ="[]" ;; esac
+NO_CI=0
+for i in $(seq 1 16); do
+  OUT=$(gh pr checks "$PR_NUM" --json name,bucket,link 2>&1)
+  case "$OUT" in *"no checks reported"*) OUT="[]" ;; esac
+  STATS=$(jq -r --argjson req "$REQ" 'if type != "array" then error("not a check list") else
+    (if ($req | length) > 0 then map(select(.name as $n | $req | index($n))) else . end) as $d
+    | [($d | length), ($d | map(select(.bucket == "pending")) | length),
+       ($d | map(select(.bucket == "cancel")) | length),
+       ($d | map(select(.bucket != "pass" and .bucket != "skipping" and .bucket != "pending"
+                         and .bucket != "cancel")) | length),
+       (($req - map(.name)) | length), length] | @tsv end' <<<"$OUT" 2>/dev/null) \\
+    || { echo "Unable to read the PR's checks: $OUT" >&2; exit 1; }
+  IFS=$'\\t' read -r TOTAL PENDING CANCELED FAILED MISSING ALL <<<"$STATS"
+  jq -r '.[] | "\\(.bucket)\\t\\(.name)\\t\\(.link)"' <<<"$OUT"
+  [ "$MISSING" -gt 0 ] && echo "missing: $MISSING required check(s) not registered"
+  if [ "$TOTAL" -gt 0 ] && [ "$PENDING" -eq 0 ]; then
+    if [ "$FAILED" -gt 0 ]; then echo "CI FAILED: $FAILED of $TOTAL did not pass"; exit 0
+    elif [ "$CANCELED" -gt 0 ]; then echo "CI CANCELED: $CANCELED of $TOTAL canceled"; exit 0
+    elif [ "$MISSING" -eq 0 ]; then echo "CI PASSED: all $TOTAL passed or were skipped (head $SHA)"; exit 0; fi
+  fi
+  # No check at all: five polls in a row with no workflow run either means CI never triggered for this head.
+  if [ "$ALL" -eq 0 ]; then
+    RUNS=$(gh api "repos/{owner}/{repo}/actions/runs?head_sha=$SHA&per_page=1" --jq .total_count 2>/dev/null)
+    case "$RUNS" in 0) NO_CI=$((NO_CI + 1)) ;; *) NO_CI=0 ;; esac
+    if [ "$NO_CI" -ge 5 ]; then echo "NO CI TRIGGERED: no check and no workflow run for head $SHA"; exit 0; fi
+  else NO_CI=0; fi
+  [ "$i" -lt 16 ] && sleep 30
+done
+if [ "$ALL" -eq 0 ]; then echo "NO CHECKS: none reported on the PR head"
+else echo "CI PENDING: $PENDING of $TOTAL still pending"; fi
+"""
+
+_Replacement = str | Callable[[re.Match[str]], str]
+
+
+def _call_line(command: str) -> re.Pattern[str]:
+    """A shell line that is exactly *command*, at any indentation (captured as ``indent``)."""
+    return re.compile(rf"(?m)^(?P<indent>[ \t]*){re.escape(command)}\n")
+
+
+def _indented(block: str) -> Callable[[re.Match[str]], str]:
+    """Replace the matched line with *block*, each line at the matched line's indentation."""
+    return lambda match: "".join(f"{match.group('indent')}{line}\n" for line in block.splitlines())
+
+
 # Mechanical text substitutions applied to every canonical command body: SOVA template
 # variables (rendered by SOVA's own distribution system at install time, meaningless to a
 # standalone marketplace user) and SOVA-specific config file references are replaced with
 # generic, project-agnostic wording.
-_SUBSTITUTIONS: list[tuple[re.Pattern[str], str]] = [
+_SUBSTITUTIONS: list[tuple[re.Pattern[str], _Replacement]] = [
+    # The `sova pr` calls of /pr (issue #1337), each with the prose that names what only the subcommand does.
+    (_call_line('sova pr check-text --body-file "$BODY_FILE" --issue "$ISSUE"'), _indented(_GENERIC_CHECK_TEXT)),
+    (_call_line("BASE=$(sova pr base) || exit 1"), _indented(_GENERIC_BASE)),
+    (_call_line("sova pr wait-ci"), _indented(_GENERIC_WAIT_CI)),
+    (
+        re.compile(r"It waits on the PR head's checks and returns within 540 seconds\.[^\n]*never a CI result\."),
+        "It polls the PR head's checks every 30 seconds, at most 16 times (about 8 minutes). Every check must end as "
+        "`pass` or `skipping`, and an empty check list is never a pass. A line starting `Unable to` is a failed "
+        "lookup, never a CI result.",
+    ),
+    (
+        re.compile(r"read the failure logs with `sova pr wait-ci --failure-logs` \([^)]*\)"),
+        "read the failure logs (the project's `.claude/scripts/ci-failures.sh <PR>` hook when executable, else "
+        "`gh run view <run_id> --log-failed` for each failing check whose `link` is a GitHub Actions run)",
+    ),
+    (
+        re.compile(r"- \*\*`ERROR:`\*\*: a `gh` or network failure"),
+        "- **A line starting `Unable to`**: a `gh` or network failure",
+    ),
     # The pipeline-scoped full-check reuse cache (`sova checks should-skip` /
     # `sova checks record`, see sova.core.check_cache) is SOVA infrastructure:
     # the `sova` CLI does not exist in a project that installed only this
@@ -159,11 +258,8 @@ _SUBSTITUTIONS: list[tuple[re.Pattern[str], str]] = [
         "For the complete develop-test-review-pr cycle, run `/develop`, `/test`, `/review`, and `/pr` in sequence",
     ),
     (
-        re.compile(
-            r"Run the `extract-knowledge` workflow to capture any reusable patterns, gotchas, or lessons "
-            r"into the project's knowledge system\."
-        ),
-        "Document reusable patterns, gotchas, or lessons in an appropriate project knowledge document.",
+        re.compile(r"say in the report that a person can run `/extract-knowledge`\."),
+        "say in the report what a person should record in the project's knowledge documents.",
     ),
     (
         re.compile(r"the `develop-full` workflow \(Phase 2\) or manual pre-push check"),

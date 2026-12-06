@@ -216,7 +216,7 @@ Fix every `FAIL` the same way as a test failure. Never plan to bypass one with `
 
 ## 9. Knowledge (manual only)
 
-This step writes nothing to the knowledge system. If the session taught something reusable, say in the report that a person can run `/extract-knowledge`.
+This step writes nothing to the knowledge system. If the session taught something reusable, say in the report what a person should record in the project's knowledge documents.
 
 ## Cross-References
 
