@@ -69,8 +69,8 @@ test-evaluation: ## Run the model-evaluation harness against live providers (req
 
 lint: lint-bash lint-py lint-js lint-imports lint-tree ## Run all linters
 
-lint-bash: ## ShellCheck on bash scripts (invariants + CI gate scripts)
-	shellcheck invariants/*.sh .github/scripts/*.sh
+lint-bash: ## ShellCheck on bash scripts (invariants, CI gate scripts, packaged `sova pr` phase scripts)
+	shellcheck invariants/*.sh .github/scripts/*.sh sova/git/scripts/*.sh
 
 lint-py: ## Ruff lint + format check
 	$(RUFF) check sova/ tests/

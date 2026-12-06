@@ -31,6 +31,7 @@ from sova.cli.commands.pr import (
     pr_verdict,
     review_pr,
 )
+from sova.cli.commands.pr_phases import app as pr_phases_app
 from sova.cli.commands.project import install, setup, uninstall
 from sova.cli.commands.retro import app as retro_app
 from sova.cli.commands.run import parallel, run_issue, watch
@@ -112,6 +113,9 @@ app.add_typer(audit_app)
 
 # Review retrospective: repeats of recorded rules per merged PR (subcommand group)
 app.add_typer(retro_app)
+
+# Mechanical /pr and /integrate-pr phases, one verdict line each (subcommand group)
+app.add_typer(pr_phases_app)
 
 console = Console(stderr=True)
 
