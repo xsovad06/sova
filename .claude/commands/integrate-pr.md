@@ -86,7 +86,7 @@ It re-queries `UNKNOWN` up to 5 times, 5 seconds apart, and reads the base branc
 
 - **`MERGEABLE`**: nothing to do (also a branch behind its base under a non-strict policy). Do NOT rebase, do NOT push. Go to Phase 2b.
 - **`CONFLICTING`**: a PR merged into the base since this one was last pushed and the two diverge on the same lines. Run the Update subroutine; expect real conflicts.
-- **`UPDATE_REQUIRED`**: no conflicting lines, but the branch is behind and the base's ruleset requires an up-to-date branch, so GitHub refuses the merge however green the checks are. Run the Update subroutine; expect a clean rebase. This is a real, unavoidable CI cost, not a hygiene push.
+- **`UPDATE_REQUIRED`**: no conflicting lines, but the branch is behind and a strict status-check policy on the base requires an up-to-date branch, so GitHub refuses the merge however green the checks are. Run the Update subroutine; expect a clean rebase. This is a real, unavoidable CI cost, not a hygiene push.
 - **`MERGED`**: skip to Phase 6. **`CLOSED`**: STOP.
 - **`ERROR:`** (including `mergeable` still `UNKNOWN`): STOP and report; never treat it as mergeable.
 

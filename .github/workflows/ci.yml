@@ -569,3 +569,56 @@ jobs:
       # `make check` cover them locally (issue #1191 moved them out of pytest).
       - name: Run whole-tree invariant scans
         run: make lint-tree
+
+  # The main-protection ruleset is deliberately non-strict (#1188), so two PRs
+  # that each pass CI can merge into a red main. This job turns that into a
+  # visible alert: on a push to main where any other job failed, it opens one
+  # tracking issue, or comments on the open one. It is the only job with
+  # `issues: write`, and a job-level `permissions` block replaces the workflow
+  # default for that job alone. `cancelled` and `skipped` are not failures;
+  # the required jobs report success on a docs-only push, so none fires then.
+  main-red-alert:
+    name: Main Red Alert
+    needs: [changes, lint-static, python-lint, python-test-matrix, python-test, integration, secrets-scan, invariants]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(needs.*.result, 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Serialise alerts so two red pushes in quick succession cannot both miss the open issue and both create one.
+    concurrency:
+      group: main-red-alert
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      NEEDS_JSON: ${{ toJSON(needs) }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+      COMMIT_SHA: ${{ github.sha }}
+      ISSUE_TITLE: "main is red: CI failed on a push to main"
+    steps:
+      - name: Open or update the red-main issue
+        run: |
+          set -euo pipefail
+          failed=$(jq -r 'to_entries[] | select(.value.result == "failure") | "- " + .key' <<<"$NEEDS_JSON")
+          body=$(printf 'CI failed on a push to main.\n\n- Commit: %s/%s/commit/%s\n- Run: %s\n\nFailed jobs:\n%s\n' \
+            "$GITHUB_SERVER_URL" "$GH_REPO" "$COMMIT_SHA" "$RUN_URL" "$failed")
+
+          # A failed lookup must stop the job: creating an issue on a guess would risk a duplicate.
+          # List by label, not --search: the search index lags, so a just-created issue could be missed.
+          open=$(gh issue list --state open --label "priority: critical" --limit 200 --json number,title)
+          number=$(jq -r --arg t "$ISSUE_TITLE" '[.[] | select(.title == $t)][0].number // empty' <<<"$open")
+
+          if [ -n "$number" ]; then
+            # A queued alert can be replaced by a newer one, so link the range since the last recorded commit.
+            prev=$(gh issue view "$number" --json body,comments --jq '[.body, (.comments[].body)] | map(capture("/commit/(?<sha>[0-9a-f]{40})").sha?) | map(select(. != null)) | last // empty')
+            if [ -n "$prev" ] && [ "$prev" != "$COMMIT_SHA" ]; then
+              body=$(printf '%s\n- Changes since the last alert: %s/%s/compare/%s...%s\n' \
+                "$body" "$GITHUB_SERVER_URL" "$GH_REPO" "$prev" "$COMMIT_SHA")
+            fi
+            gh issue comment "$number" --body "$body"
+            echo "Commented on issue #$number"
+          else
+            gh issue create --title "$ISSUE_TITLE" --body "$body" --label "type: bug" --label "priority: critical"
+          fi
