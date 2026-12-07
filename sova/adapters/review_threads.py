@@ -726,19 +726,25 @@ def _linked_comments(reviews: Iterable[dict], comments: Iterable[dict]) -> tuple
     links: dict[int, dict] = {}
     linking: set[int] = set()
     for review in reviews:
-        for page, comment_id in _COMMENT_LINK_RE.findall(str(review.get("body") or "")):
-            comment = by_id.get(int(comment_id))
-            if comment is None or str(comment.get("html_url") or "").split("#", 1)[0] != page:
-                continue
-            if _bare_login((comment.get("user") or {}).get("login") or "") != _bare_login(
-                (review.get("user") or {}).get("login") or ""
-            ):
-                continue
+        for comment_id in _own_linked_comment_ids(review, by_id):
             linking.add(id(review))
-            owner = links.get(comment["id"])
+            owner = links.get(comment_id)
             if owner is None or owner.get("state") != "CHANGES_REQUESTED" or review.get("state") == "CHANGES_REQUESTED":
-                links[comment["id"]] = review
+                links[comment_id] = review
     return links, linking
+
+
+def _own_linked_comment_ids(review: dict, by_id: dict[int, dict]) -> list[int]:
+    """The ids of this PR's conversation comments ``review`` links to at their own URL, written by its author."""
+    author = _bare_login((review.get("user") or {}).get("login") or "")
+    ids: list[int] = []
+    for page, comment_id in _COMMENT_LINK_RE.findall(str(review.get("body") or "")):
+        comment = by_id.get(int(comment_id))
+        if comment is None or str(comment.get("html_url") or "").split("#", 1)[0] != page:
+            continue
+        if _bare_login((comment.get("user") or {}).get("login") or "") == author:
+            ids.append(comment["id"])
+    return ids
 
 
 def _handled_refs(reviews: Iterable[dict], head_sha: str | None, sova_login: str) -> set[str]:
@@ -946,7 +952,7 @@ async def _fetch_rest_list(path: str, pr_number: int, what: str, *, github_user:
         result = await run(
             "gh", "api", "--paginate", path, "--jq", ".[]", env=env, timeout=_REVIEWS_FETCH_TIMEOUT_SECONDS
         )
-    except (OSError, TimeoutError):  # gh could not be started or timed out: an unread source, never an exception
+    except OSError:  # gh could not be started or timed out (TimeoutError): an unread source, never an exception
         log.warning(f"review_threads.{what}_fetch_failed", pr=pr_number, exc_info=True)
         return None
     if not result.success:
@@ -1016,7 +1022,7 @@ async def read_review_snapshot(
         return _unreadable("reviews", pr_number)
     try:
         threads = await external_reviews.fetch_review_threads(repo, pr_number, github_user=github_user)
-    except (OSError, TimeoutError):  # gh could not be started or timed out
+    except OSError:  # gh could not be started or timed out (TimeoutError is an OSError)
         log.warning("review_threads.threads_fetch_failed", pr=pr_number, exc_info=True)
         threads = None
     if threads is None:
