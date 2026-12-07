@@ -303,3 +303,40 @@ async def test_healthz_of_a_hub_with_no_projects_opens_no_database(
     assert resp.json()["status"] == "ok"
     assert "db" not in resp.json()["checks"]
     assert _no_default_database(projects)
+
+
+async def test_the_resource_popups_machine_section_lists_the_hubs_projects_not_a_stray_dashboard(
+    client: AsyncClient, projects: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import os
+    import time
+
+    import sova.monitoring.cross_project as cross_project
+
+    metrics_dir = tmp_path / "metrics"
+    metrics_dir.mkdir()
+    stray = {"timestamp": time.time(), "pid": os.getpid(), "project_name": "stray", "agent_slots": {"used": 1}}
+    (metrics_dir / "stray.json").write_text(json.dumps(stray), encoding="utf-8")
+    monkeypatch.setattr(cross_project, "_DEFAULT_METRICS_DIR", metrics_dir)
+
+    resp = await client.get("/p/alpha/api/resources/cross-project")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["this_project"]["project_dir"] == str(projects["alpha"])
+    assert [p["project_dir"] for p in data["other_projects"]] == [str(projects["beta"])]
+    assert data["machine_totals"]["project_count"] == 2
+
+
+async def test_the_hub_does_not_start_a_cross_project_snapshot_writer(projects: dict[str, Path]) -> None:
+    """A hub's popup reads its registered projects' pools: a snapshot file for the hub would list it twice."""
+    app = create_app(multi_project=True)
+    with (
+        patch("sova.utils.logging.setup_logging"),
+        patch("sova.monitoring.cross_project.MetricsSnapshotWriter") as writer,
+    ):
+        async with app.router.lifespan_context(app):
+            pass
+
+    writer.assert_not_called()

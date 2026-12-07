@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 
-from sova.config.context import get_project_dir
+from sova.config.context import get_project_dir, get_project_slug
 from sova.dashboard.services import resource_service
 from sova.db.session import get_session
 from sova.monitoring import system_metrics as monitoring_metrics
@@ -63,11 +63,11 @@ async def system_metrics_history() -> list[dict]:
 
 
 @router.get("/cross-project", responses={500: {"description": "Internal error"}})
-async def cross_project_metrics() -> dict:
-    from sova.config.context import get_project_dir
-
-    project_dir = get_project_dir()
-    return await asyncio.to_thread(resource_service.get_cross_project_metrics, project_dir)
+async def cross_project_metrics(request: Request) -> dict:
+    # Only a multi-project hub answers from its own projects: a slug on a single-project dashboard's context
+    # (which has no hub to read) must not switch it away from the snapshot files.
+    slug = get_project_slug() if getattr(request.app.state, "multi_project", False) else None
+    return await asyncio.to_thread(resource_service.get_cross_project_metrics, get_project_dir(), slug)
 
 
 @router.get("/capacity", response_model=None, responses={500: {"description": "Internal error"}})

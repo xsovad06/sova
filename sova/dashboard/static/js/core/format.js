@@ -61,6 +61,19 @@ function formatCpuCores(value) {
   return cores.toFixed(cores < 0.995 ? 2 : 1) + ' cores';
 }
 
+// The same reading for a table whose header carries the unit ("CPU (cores)"): the bare number, or "idle" when
+// the agent keeps less than 0.01 of a core busy. null or undefined is still "no reading yet", never idle.
+// Deliberately coarser than formatCpuCores(): the popup's compact rows call a 0.4% agent "idle", where the run
+// page's "<0.01 cores" keeps it apart from a stopped one. The threshold is on the raw value, so a value shown as a
+// number is at least 0.01 and toFixed(2) can never round an idle reading up to "0.01".
+function formatCpuCoresValue(value) {
+  if (value == null) return '--';
+  var cores = Number(value) / 100;
+  if (!isFinite(cores)) return '--';
+  if (cores < 0.01) return 'idle';
+  return cores.toFixed(cores < 0.995 ? 2 : 1);
+}
+
 function setText(id, text) {
   var el = document.getElementById(id);
   if (el) el.textContent = text;

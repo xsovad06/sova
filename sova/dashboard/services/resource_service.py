@@ -102,13 +102,16 @@ def _sample_to_dict(s: ResourceSampleRecord) -> dict:
     }
 
 
-def get_cross_project_metrics(project_dir: Path | None = None) -> dict:
+def get_cross_project_metrics(project_dir: Path | None = None, slug: str | None = None) -> dict:
     """Get aggregated metrics from all SOVA dashboards on this machine.
 
-    Reads JSON snapshots written by each dashboard's MetricsSnapshotWriter.
+    Reads JSON snapshots written by each dashboard's MetricsSnapshotWriter. A request with a project *slug* comes
+    through a multi-project hub, which writes no snapshot: it answers from the hub's own projects instead.
     """
-    from sova.monitoring.cross_project import read_cross_project_metrics
+    from sova.monitoring.cross_project import read_cross_project_metrics, read_hub_metrics
 
+    if slug is not None:
+        return read_hub_metrics(slug)
     resolved = (project_dir or Path.cwd()).resolve()
     return read_cross_project_metrics(resolved)
 
