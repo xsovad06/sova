@@ -113,6 +113,8 @@ def get_system_metrics(slug: str | None = None) -> dict:
                 "run_id": agent.run_id,
                 "issue": agent.issue,
                 "role": agent.role,
+                # Set by the dashboard (resource_service.with_agent_variants): the variant needs the run's DB row.
+                "pipeline_variant": None,
                 "cpu_percent": agent_cpu,
                 "memory_rss_bytes": agent_mem,
             }

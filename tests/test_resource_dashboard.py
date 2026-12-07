@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import gc
 import os
 import re
@@ -18,7 +19,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
 
-from sova.db.models import ResourceSampleRecord, ResourceSummaryRecord, TaskRun
+from sova.db.models import ResourceSampleRecord, ResourceSummaryRecord, StepExecution, TaskRun
 from sova.db.session import get_session
 from tests.conftest import page_source
 from tests.core_js import core_js_bundle
@@ -285,6 +286,112 @@ class TestResourceService:
 
         with pytest.raises(ValueError, match="limit must be positive"):
             _downsample(list(range(10)), -5)
+
+
+class TestWithAgentVariants:
+    def setup_method(self) -> None:
+        from sova.dashboard.services import resource_service
+
+        resource_service._variant_cache.clear()
+
+    def teardown_method(self) -> None:
+        from sova.dashboard.services import resource_service
+
+        resource_service._variant_cache.clear()
+
+    @pytest.mark.asyncio
+    async def test_with_agent_variants_no_agents_returns_metrics_unchanged(self) -> None:
+        from sova.dashboard.services.resource_service import with_agent_variants
+
+        metrics = {"cpu_percent": 3.0, "agents": []}
+        assert await with_agent_variants(metrics) is metrics
+
+    @pytest.mark.asyncio
+    async def test_with_agent_variants_lookup_failure_leaves_variant_none(self) -> None:
+        from unittest.mock import patch
+
+        from sova.dashboard.services.resource_service import with_agent_variants
+
+        metrics = {"agents": [{"run_id": 5, "role": "developer"}]}
+        before = copy.deepcopy(metrics)
+        with (
+            patch("sova.db.session.get_session", side_effect=RuntimeError("db down")),
+            capture_logs() as logs,
+        ):
+            result = await with_agent_variants(metrics)
+
+        assert result["agents"] == [{"run_id": 5, "role": "developer", "pipeline_variant": None}]
+        assert result is not metrics
+        assert metrics == before, "the cached metrics dict must not gain a variant"
+        assert any(entry["event"] == "resources.agent_variants_failed" for entry in logs)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "row",
+        [
+            pytest.param({"role": "developer"}, id="no-run-id-key"),
+            pytest.param({"run_id": None, "role": "developer"}, id="run-id-none"),
+        ],
+    )
+    async def test_with_agent_variants_row_without_run_id_gets_none(self, row: dict) -> None:
+        """A row with no usable run id keeps its place in the popup instead of failing the whole response."""
+        from unittest.mock import AsyncMock, patch
+
+        from sova.dashboard.services.resource_service import with_agent_variants
+
+        metrics = {"agents": [row, {"run_id": 9, "role": "developer"}]}
+        before = copy.deepcopy(metrics)
+        lookup = AsyncMock(return_value={9: "address_review"})
+        with patch("sova.dashboard.services.work_service.get_run_variants", lookup):
+            result = await with_agent_variants(metrics)
+
+        assert [a["pipeline_variant"] for a in result["agents"]] == [None, "address_review"]
+        assert result["agents"][0]["role"] == "developer"
+        assert metrics == before, "the cached metrics dict must not gain a variant"
+        assert all(row is not original for row, original in zip(result["agents"], metrics["agents"]))
+
+    @pytest.mark.asyncio
+    async def test_with_agent_variants_only_rows_without_run_id_skips_the_lookup(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sova.dashboard.services.resource_service import with_agent_variants
+
+        lookup = AsyncMock(return_value={})
+        with patch("sova.dashboard.services.work_service.get_run_variants", lookup):
+            result = await with_agent_variants({"agents": [{"run_id": None, "role": "developer"}]})
+
+        assert result["agents"] == [{"run_id": None, "role": "developer", "pipeline_variant": None}]
+        lookup.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_with_agent_variants_reuses_a_fresh_lookup(self) -> None:
+        """Every open page polls the metrics; the same run set within the TTL costs one lookup, a new set another."""
+        from unittest.mock import AsyncMock, patch
+
+        from sova.dashboard.services.resource_service import with_agent_variants
+
+        lookup = AsyncMock(return_value={5: "developer"})
+        with patch("sova.dashboard.services.work_service.get_run_variants", lookup):
+            first = await with_agent_variants({"agents": [{"run_id": 5}]})
+            second = await with_agent_variants({"agents": [{"run_id": 5}]})
+            await with_agent_variants({"agents": [{"run_id": 5}, {"run_id": 6}]})
+
+        assert first["agents"] == second["agents"] == [{"run_id": 5, "pipeline_variant": "developer"}]
+        assert lookup.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_with_agent_variants_does_not_cache_a_failed_lookup(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sova.dashboard.services.resource_service import with_agent_variants
+
+        lookup = AsyncMock(side_effect=[RuntimeError("db down"), {5: "developer"}])
+        with patch("sova.dashboard.services.work_service.get_run_variants", lookup):
+            failed = await with_agent_variants({"agents": [{"run_id": 5}]})
+            recovered = await with_agent_variants({"agents": [{"run_id": 5}]})
+
+        assert failed["agents"][0]["pipeline_variant"] is None
+        assert recovered["agents"][0]["pipeline_variant"] == "developer"
 
 
 class TestNoCpuReadingYet:
@@ -971,6 +1078,81 @@ class TestSystemMetricsRouter:
         assert "system" in data
         assert "agents" in data
         assert "agent_slots" in data
+
+    @pytest.mark.asyncio
+    async def test_agent_rows_carry_the_pipeline_variant(self, client: AsyncClient, session: AsyncSession) -> None:
+        from sova.runs.pool import AgentState, get_project_agents
+
+        async with session.begin():
+            # At monitor_ci, a step both pipelines share: only the step history tells the address-review run apart.
+            address = TaskRun(
+                issue_number="60",
+                role="developer",
+                status="running",
+                project_slug="test",
+                current_step="monitor_ci",
+                pr_number=7,
+            )
+            plain = TaskRun(
+                issue_number="61", role="developer", status="running", project_slug="test", current_step="develop"
+            )
+            session.add_all([address, plain])
+            await session.flush()
+            session.add(StepExecution(task_run_id=address.id, step_name="rebase", status="completed"))
+        import sova.monitoring.system_metrics as rs
+        from sova.dashboard.services import resource_service
+
+        pa = get_project_agents()
+        runs = {address.id: "60", plain.id: "61", 424242: "62"}
+        # A cached metrics dict or variant map from an earlier request would hide these agents.
+        rs._metrics_cache.clear()
+        resource_service._variant_cache.clear()
+        try:
+            for run_id, issue in runs.items():
+                pa.agents[run_id] = AgentState(run_id=run_id, issue=issue, role="developer", process=MagicMock(pid=1))
+            resp = await client.get("/api/resources/system/metrics")
+        finally:
+            for run_id in runs:
+                pa.agents.pop(run_id, None)
+            rs._metrics_cache.clear()
+            resource_service._variant_cache.clear()
+        variants = {a["run_id"]: a["pipeline_variant"] for a in resp.json()["agents"]}
+        assert variants == {address.id: "address_review", plain.id: "developer", 424242: None}
+
+    @pytest.mark.asyncio
+    async def test_active_work_carries_the_variant_the_board_reads(self, session: AsyncSession) -> None:
+        """get_active_work() feeds the Work board's running entries: it must pass each run's step history on, which
+        is what settles a step both pipelines share, and leave a command run without a developer variant."""
+        from sova.dashboard.services.work_service import get_active_work
+
+        async with session.begin():
+            address = TaskRun(
+                issue_number="70",
+                role="developer",
+                status="running",
+                project_slug="test",
+                current_step="monitor_ci",
+                pr_number=7,
+            )
+            plain = TaskRun(
+                issue_number="71", role="developer", status="running", project_slug="test", current_step="develop"
+            )
+            command = TaskRun(
+                issue_number="72",
+                role="command:integrate-pr",
+                status="running",
+                project_slug="test",
+                current_step="agent",
+            )
+            session.add_all([address, plain, command])
+            await session.flush()
+            session.add(StepExecution(task_run_id=address.id, step_name="rebase", status="completed"))
+        async with session.begin():
+            active = await get_active_work(session)
+        variants = {run["id"]: run["pipeline_variant"] for run in active}
+        assert variants[address.id] == "address_review"
+        assert variants[plain.id] == "developer"
+        assert variants[command.id] == "command"
 
     @pytest.mark.asyncio
     async def test_system_metrics_endpoint_500(self, client: AsyncClient) -> None:

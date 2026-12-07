@@ -6,6 +6,7 @@ Live system metrics (psutil and the agent pool) live in ``sova.monitoring.system
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import timezone
 from decimal import Decimal
 from pathlib import Path
@@ -110,6 +111,52 @@ def get_cross_project_metrics(project_dir: Path | None = None) -> dict:
 
     resolved = (project_dir or Path.cwd()).resolve()
     return read_cross_project_metrics(resolved)
+
+
+# The popup polls /system/metrics on every open page; reuse a variant lookup for as long as the metrics cache does.
+_VARIANT_CACHE_TTL = 3.0
+_variant_cache: dict[tuple[str, frozenset[int]], tuple[float, dict[int, str]]] = {}
+
+
+async def _agent_variants(run_ids: frozenset[int], project_dir: Path | None) -> dict[int, str]:
+    """Each run's pipeline variant, cached briefly per project and run id set; a failed lookup is never cached."""
+    from sova.dashboard.services.work_service import get_run_variants
+    from sova.db.session import get_session
+
+    key = (str(project_dir), run_ids)
+    now = time.monotonic()
+    cached = _variant_cache.get(key)
+    if cached is not None and now - cached[0] < _VARIANT_CACHE_TTL:
+        return cached[1]
+    async with await get_session(project_dir=project_dir) as session, session.begin():
+        variants = await get_run_variants(session, list(run_ids), project_dir)
+    # One entry per project: a new run id set replaces the old one rather than piling up.
+    for stale in [k for k in _variant_cache if k[0] == key[0]]:
+        del _variant_cache[stale]
+    _variant_cache[key] = (now, variants)
+    return variants
+
+
+async def with_agent_variants(metrics: dict, project_dir: Path | None = None) -> dict:
+    """Return *metrics* with each agent row's ``pipeline_variant``, as the Work board's running card reads it.
+
+    A copy is returned: ``get_system_metrics()`` caches its dict, which must stay DB-free. The variant comes from
+    ``work_service.get_run_variants()``, which resolves it as the board's ``get_active_work()`` does, so the popup and
+    the card cannot disagree. The agent rows are the request project's own pool, so *project_dir* is their database.
+    A row without a run id, a run the lookup lacks, or a failed lookup leaves ``pipeline_variant`` as ``None``, so
+    the badge names the stored role instead of a guessed variant.
+    """
+    agents = metrics.get("agents")
+    if not agents:
+        return metrics
+    run_ids = frozenset(a["run_id"] for a in agents if isinstance(a.get("run_id"), int))
+    variants: dict[int, str] = {}
+    if run_ids:
+        try:
+            variants = await _agent_variants(run_ids, project_dir)
+        except Exception:  # noqa: BLE001 (the popup still lists its agents without a variant)
+            log.warning("resources.agent_variants_failed", exc_info=True)
+    return {**metrics, "agents": [{**a, "pipeline_variant": variants.get(a.get("run_id"))} for a in agents]}
 
 
 async def get_total_energy(session: AsyncSession) -> dict:

@@ -166,7 +166,7 @@
           var mem = a.memory_rss_bytes != null ? fmtBytes(a.memory_rss_bytes) : '--';
           return '<tr class="border-t border-gray-700/30">' +
             '<td class="py-1.5 px-2 text-xs">#' + escapeHtml(String(a.issue)) + '</td>' +
-            '<td class="py-1.5 px-2 text-xs text-gray-400">' + escapeHtml(a.role) + '</td>' +
+            '<td class="py-1.5 px-2 text-xs"><span class="sova-badge ' + roleColor(a.role, a.pipeline_variant).badge + '">' + escapeHtml(formatRole(a.role, a.pipeline_variant)) + '</span></td>' +
             '<td class="py-1.5 px-2 text-xs text-right">' + cpu + '</td>' +
             '<td class="py-1.5 px-2 text-xs text-right">' + mem + '</td>' +
             '</tr>';
