@@ -318,7 +318,7 @@ class TestCheckText:
         assert any(h.startswith("double dash in commit") and "add b" in h for h in hits)
         assert f"double dash in the PR body, line 2: Text{DD}prose dash" in hits
         assert "the PR body would close #12, not only #42" in hits
-        assert not any("old base commit" in h or "git log" in h or "a -- b" in h for h in hits)
+        assert not any("old base commit" in h or "git log" in h or f"a{DD}b" in h for h in hits)
         assert len(hits) == 5
 
     async def test_another_identity_is_a_hit(self, repo: Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
