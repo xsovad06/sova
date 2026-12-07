@@ -20,6 +20,7 @@ from sova.monitoring.cross_project import (
     _read_snapshot,
     _slugify,
     read_cross_project_metrics,
+    read_hub_metrics,
 )
 
 
@@ -184,6 +185,191 @@ class TestReadCrossProjectMetrics:
 
         result = read_cross_project_metrics(project_dir, metrics_dir=metrics_dir)
         assert result["other_projects"] == []
+
+
+class TestReadHubMetrics:
+    """A hub answers from its registered projects and in-memory pools, never from snapshot files."""
+
+    def setup_method(self) -> None:
+        from sova.monitoring import cross_project
+
+        cross_project._idle_limit_cache.clear()
+
+    def teardown_method(self) -> None:
+        from sova.monitoring import cross_project
+
+        cross_project._idle_limit_cache.clear()
+
+    @staticmethod
+    def _pool(*issues: str, max_concurrent: int = 3):
+        from unittest.mock import MagicMock
+
+        from sova.runs.pool import AgentState, ProjectAgents
+
+        pa = ProjectAgents(max_concurrent=max_concurrent)
+        for run_id, issue in enumerate(issues, start=1):
+            pa.agents[run_id] = AgentState(run_id=run_id, issue=issue, role="developer", process=MagicMock())
+        return pa
+
+    def _read(self, registered: dict[str, str], pools: dict, current: str = "alpha") -> dict:
+        from types import SimpleNamespace
+
+        def _load(path: Path) -> SimpleNamespace:
+            if path.name == "broken":
+                raise ValueError("bad config")
+            return SimpleNamespace(max_parallel_agents=4)
+
+        with (
+            patch("sova.monitoring.cross_project.list_projects", return_value=registered),
+            patch("sova.monitoring.cross_project.list_all_pools", return_value=pools),
+            patch("sova.monitoring.cross_project.load_config", side_effect=_load),
+        ):
+            return read_hub_metrics(current)
+
+    def test_lists_every_usable_project_with_its_agent_count(self, tmp_path: Path) -> None:
+        for name in ("alpha", "beta", "idle", "broken"):
+            (tmp_path / name).mkdir()
+        registered = {slug: str(tmp_path / slug) for slug in ("alpha", "beta", "idle", "broken")}
+        registered["gone"] = str(tmp_path / "gone")
+
+        result = self._read(registered, {"alpha": self._pool("1", "2"), "beta": self._pool("3")})
+
+        assert result["this_project"]["project_name"] == "alpha"
+        assert result["this_project"]["agent_slots"] == {"used": 2, "max": 3}
+        assert [a["issue"] for a in result["this_project"]["agents"]] == ["1", "2"]
+        others = {p["project_name"]: p["agent_slots"] for p in result["other_projects"]}
+        # A project with no pool yet still appears, with its configured limit; a missing or unloadable one is skipped.
+        assert others == {"beta": {"used": 1, "max": 3}, "idle": {"used": 0, "max": 4}}
+        totals = result["machine_totals"]
+        assert (totals["project_count"], totals["total_agents_used"], totals["total_agents_max"]) == (3, 3, 10)
+
+    def test_a_live_pool_is_listed_even_when_its_config_no_longer_loads(self, tmp_path: Path) -> None:
+        (tmp_path / "broken").mkdir()
+
+        result = self._read({"broken": str(tmp_path / "broken")}, {"broken": self._pool("7")}, current="broken")
+
+        assert result["this_project"]["agent_slots"] == {"used": 1, "max": 3}
+        assert [a["issue"] for a in result["this_project"]["agents"]] == ["7"]
+        assert result["machine_totals"]["total_agents_used"] == 1
+
+    def test_a_single_project_hub_reports_that_project(self, tmp_path: Path) -> None:
+        (tmp_path / "alpha").mkdir()
+
+        result = self._read({"alpha": str(tmp_path / "alpha")}, {})
+
+        assert result["this_project"]["agent_slots"] == {"used": 0, "max": 4}
+        assert result["other_projects"] == []
+        assert result["machine_totals"]["project_count"] == 1
+
+    def test_repeated_polls_load_an_idle_project_config_once_per_ttl(self, tmp_path: Path) -> None:
+        """Every open hub tab polls: an idle project's limit, and a broken config's failure, are remembered."""
+        from types import SimpleNamespace
+
+        for name in ("idle", "broken"):
+            (tmp_path / name).mkdir()
+        registered = {slug: str(tmp_path / slug) for slug in ("idle", "broken")}
+        calls: list[str] = []
+
+        def _load(path: Path) -> SimpleNamespace:
+            calls.append(path.name)
+            if path.name == "broken":
+                raise ValueError("bad config")
+            return SimpleNamespace(max_parallel_agents=4)
+
+        with (
+            patch("sova.monitoring.cross_project.list_projects", return_value=registered),
+            patch("sova.monitoring.cross_project.list_all_pools", return_value={}),
+            patch("sova.monitoring.cross_project.load_config", side_effect=_load),
+        ):
+            first = read_hub_metrics("idle")
+            second = read_hub_metrics("idle")
+
+        assert sorted(calls) == ["broken", "idle"]
+        assert first == second
+        assert first["this_project"]["agent_slots"] == {"used": 0, "max": 4}
+        assert first["other_projects"] == []
+
+    def test_a_skipped_current_project_leaves_this_project_none(self, tmp_path: Path) -> None:
+        """The requesting project can be missing or unloadable too: the siblings and totals are still reported."""
+        for name in ("alpha", "broken"):
+            (tmp_path / name).mkdir()
+        registered = {"alpha": str(tmp_path / "alpha"), "broken": str(tmp_path / "broken")}
+        registered["gone"] = str(tmp_path / "gone")
+
+        for current in ("broken", "gone"):
+            result = self._read(registered, {"alpha": self._pool("1")}, current=current)
+
+            assert result["this_project"] is None
+            assert [p["project_name"] for p in result["other_projects"]] == ["alpha"]
+            totals = result["machine_totals"]
+            assert (totals["project_count"], totals["total_agents_used"], totals["total_agents_max"]) == (1, 1, 3)
+
+    def test_projects_in_same_named_directories_are_shown_by_slug(self, tmp_path: Path) -> None:
+        (tmp_path / "work" / "api").mkdir(parents=True)
+        (tmp_path / "oss" / "api").mkdir(parents=True)
+        (tmp_path / "web").mkdir()
+        registered = {
+            "work-api": str(tmp_path / "work" / "api"),
+            "oss-api": str(tmp_path / "oss" / "api"),
+            "web": str(tmp_path / "web"),
+        }
+
+        result = self._read(registered, {}, current="web")
+
+        assert result["this_project"]["project_name"] == "web"
+        assert sorted(p["project_name"] for p in result["other_projects"]) == ["oss-api", "work-api"]
+
+    def test_a_skipped_project_does_not_force_a_slug_on_a_live_one_of_the_same_name(self, tmp_path: Path) -> None:
+        (tmp_path / "work" / "api").mkdir(parents=True)
+        registered = {"work-api": str(tmp_path / "work" / "api"), "gone-api": str(tmp_path / "gone" / "api")}
+
+        result = self._read(registered, {}, current="work-api")
+
+        assert result["this_project"]["project_name"] == "api"
+
+    def test_a_failed_idle_config_is_retried_after_the_ttl(self, tmp_path: Path) -> None:
+        from types import SimpleNamespace
+
+        from sova.monitoring import cross_project
+
+        (tmp_path / "flaky").mkdir()
+        registered = {"flaky": str(tmp_path / "flaky")}
+        outcomes: list[Exception | SimpleNamespace] = [ValueError("bad config"), SimpleNamespace(max_parallel_agents=5)]
+
+        def _load(_path: Path) -> SimpleNamespace:
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        with (
+            patch("sova.monitoring.cross_project.list_projects", return_value=registered),
+            patch("sova.monitoring.cross_project.list_all_pools", return_value={}),
+            patch("sova.monitoring.cross_project.load_config", side_effect=_load),
+        ):
+            assert read_hub_metrics("flaky")["this_project"] is None
+            # Within the TTL the remembered failure answers: the config is not loaded again.
+            assert read_hub_metrics("flaky")["this_project"] is None
+            assert len(outcomes) == 1
+            # Age the remembered failure past the TTL (patching time.monotonic would reach every caller of it).
+            key = ("flaky", registered["flaky"])
+            stamp, limit = cross_project._idle_limit_cache[key]
+            cross_project._idle_limit_cache[key] = (stamp - cross_project._IDLE_LIMIT_TTL - 1, limit)
+            fixed = read_hub_metrics("flaky")
+
+        assert fixed["this_project"]["agent_slots"] == {"used": 0, "max": 5}
+        assert outcomes == []
+
+    def test_the_service_routes_a_request_with_a_slug_to_the_hub_reader(self, tmp_path: Path) -> None:
+        from sova.dashboard.services.resource_service import get_cross_project_metrics
+
+        with (
+            patch("sova.monitoring.cross_project.read_hub_metrics", return_value={"hub": True}) as hub,
+            patch("sova.monitoring.cross_project.read_cross_project_metrics", return_value={"hub": False}),
+        ):
+            assert get_cross_project_metrics(tmp_path, "alpha") == {"hub": True}
+            assert get_cross_project_metrics(tmp_path) == {"hub": False}
+        hub.assert_called_once_with("alpha")
 
 
 class TestAggregateTotals:
@@ -501,6 +687,21 @@ class TestCrossProjectRouter:
         assert "other_projects" in data
         assert "machine_totals" in data
         assert isinstance(data["other_projects"], list)
+
+    @pytest.mark.asyncio
+    async def test_a_single_project_dashboard_still_reads_the_snapshots(self, client: AsyncClient) -> None:
+        """Only a hub request (one with a slug) takes the hub reader; a single-project dashboard is unchanged."""
+        with (
+            patch("sova.monitoring.cross_project.read_hub_metrics") as hub,
+            patch(
+                "sova.monitoring.cross_project.read_cross_project_metrics",
+                return_value={"this_project": None, "other_projects": [], "machine_totals": _empty_totals()},
+            ) as snapshots,
+        ):
+            resp = await client.get("/api/resources/cross-project")
+        assert resp.status_code == 200
+        snapshots.assert_called_once()
+        hub.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_cross_project_endpoint_500_on_error(self, client: AsyncClient) -> None:
