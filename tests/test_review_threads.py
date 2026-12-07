@@ -7,6 +7,7 @@ findings listing, the reply and resolve rules, the summary and the dismissal gat
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -28,8 +29,11 @@ from sova.adapters.review_threads import (
     fetch_review_snapshot,
     finish_address_cycle,
     format_thread_reply,
+    handoff_ref,
     load_dispositions,
+    merge_handoff,
     parse_dispositions,
+    read_review_snapshot,
     stale_dispositions,
     thread_already_replied,
     unknown_refs,
@@ -48,6 +52,7 @@ from sova.git.head_ci import (
     wait_for_head_ci,
 )
 from sova.git.pr import CheckConclusion, CheckStatus, CICheck, UnknownCommitError
+from sova.ipc.handoff import DashboardHandoff, read_pr_handoff, write_handoff_file
 from sova.utils.review_markers import format_address_summary
 from tests.process_fakes import FakeGh
 
@@ -115,6 +120,11 @@ def _snapshot(threads: list[dict], reviews: list[dict]) -> ReviewSnapshot:
         reviews=reviews,
         sova_login=_ME,
     )
+
+
+def _unreadable() -> ReviewSnapshot:
+    """A snapshot whose comments could not be read in full, fresh per test (callers may mutate a snapshot)."""
+    return ReviewSnapshot(findings=[], threads={}, reviews=[], unreadable="comments")
 
 
 def _disp(ref: str, status: str = "fixed", *, head: str = _HEAD, reply: str = "") -> Disposition:
@@ -751,7 +761,7 @@ def cli_env():
         patch(f"{_CLI}.load_config", return_value=config),
         patch("sova.cli.app.load_config", return_value=config),
         patch("sova.git.pr.get_pr_head_sha", new=AsyncMock(return_value=_HEAD)),
-        patch("sova.adapters.review_threads.fetch_review_snapshot", new=AsyncMock()) as snapshot,
+        patch("sova.adapters.review_threads.read_review_snapshot", new=AsyncMock()) as snapshot,
         patch("sova.adapters.review_threads.apply_dispositions", new=AsyncMock()) as apply,
         patch("sova.git.head_ci.read_head_ci_state", new=AsyncMock(return_value=HeadCiState(PENDING))),
         patch("sova.adapters.create_adapter", return_value=_adapter()),
@@ -934,6 +944,249 @@ class TestDismissAfterHeadMoved:
         assert outcome.kept_reviews == [{"review_id": 20, "reason": "the PR head moved during the call"}]
 
 
+def _comment(cid: int, login: str, body: str, *, bot: bool = False, pr: int = 7) -> dict:
+    return {
+        "id": cid,
+        "user": {"login": login, "type": "Bot" if bot else "User"},
+        "body": body,
+        "html_url": f"https://github.com/o/r/pull/{pr}#issuecomment-{cid}",
+    }
+
+
+def _fullsend_report(cid: int, items: list[tuple[str, str, str]]) -> dict:
+    """A Fullsend report comment: (finding id, file, text) per entry, encoded and listed as Fullsend does."""
+    encoded = base64.b64encode(json.dumps({"findings": [{"id": i, "file": f} for i, f, _ in items]}).encode())
+    entries = "\n".join(f"- **[bug]** `{f}` {text}" for _, f, text in items)
+    body = (
+        f"<!-- fullsend:review-agent -->\n<!-- fullsend:review-findings-v2:{encoded.decode()} -->\n\n## Review\n\n"
+        f"### Findings\n\n{entries}\n\n---\n**Next steps:**\n- `/fs-fix` agent addresses review findings\n"
+    )
+    return _comment(cid, "fullsend-ai-review[bot]", body, bot=True)
+
+
+def _fullsend_thread(tid: str, fid: str, path: str, **kwargs: object) -> dict:
+    body = f"<!-- finding:{fid} -->\n**[low]** bug\n\nInline text of {fid}."
+    return _thread(tid, author="fullsend-ai-review", bot=True, path=path, body=body, **kwargs)
+
+
+class TestCollectorEdgeCases:
+    @pytest.mark.parametrize(
+        ("login", "body", "bot"),
+        [
+            ("human", "@coderabbitai review", False),
+            ("human", "/fs-review", False),
+            ("human", "Review bot: yes RA-89d76751f77c", False),
+            ("human", "LGTM, thanks!", False),
+            (_ME, "Fixed the retry path in abc1234.", False),
+            ("coderabbitai[bot]", "<!-- walkthrough_start -->\nThe retry path changed.", True),
+            ("fullsend-ai-review[bot]", "<!-- fullsend:agent-status:1 -->\nFinished Review", True),
+            ("platex-rehor-bot", "<!-- dev-review-bot:review-approval:RA-1 -->\nReview approval required", False),
+        ],
+    )
+    def test_a_comment_that_asks_for_no_work_is_no_finding(self, login: str, body: str, bot: bool) -> None:
+        assert build_findings([], [], sova_login=_ME, comments=[_comment(30, login, body, bot=bot)]) == []
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "The retry path leaks a file handle.",
+            "@alice this breaks the retry path.",
+            "LGTM but fix the typo in retry.py.",
+            "LGTM. Please rename foo in retry.py.",
+            "/tmp is never cleaned after the retry test.",
+        ],
+    )
+    def test_a_claim_stays_visible_whoever_wrote_it(self, body: str) -> None:
+        comment = _comment(30, "acme-review[bot]", body, bot=True)
+        reviews = [_review(5, "human", "LGTM", state="COMMENTED")]
+        findings = build_findings([], reviews, sova_login=_ME, comments=[comment])
+        assert [(_bare(f.ref), f.kind, f.github_id) for f in findings] == [("comment:30", "summary", 30)]
+
+    @pytest.mark.parametrize(
+        ("link", "linked"),
+        [
+            ("https://github.com/o/r/pull/7#issuecomment-30", True),
+            ("https://github.com/o/r/pull/8#issuecomment-30", False),
+            ("https://example.com/report#issuecomment-30", False),
+        ],
+    )
+    def test_a_review_pointing_at_a_comment_on_the_same_pr_owns_its_entries(self, link: str, linked: bool) -> None:
+        report = _fullsend_report(30, [("f_1", "a.py", "Add a test for the retry path.")])
+        review = _review(20, "fullsend-ai-review[bot]", f"See the [review comment]({link}) for full details.", bot=True)
+        findings = build_findings([], [review], sova_login=_ME, comments=[report])
+
+        refs = [_bare(f.ref) for f in findings]
+        assert ("review:20" in refs) is not linked
+        report_entry = next(f for f in findings if f.ref.startswith("comment:30"))
+        assert report_entry.review_id == (20 if linked else None)
+
+    def test_report_entries_follow_their_inline_threads_by_finding_id(self) -> None:
+        """Same file and line, distinct claims: each entry follows its own thread, and an unmatched one survives."""
+        threads = [_fullsend_thread("T1", "f_1", "a.py"), _fullsend_thread("T2", "f_2", "a.py")]
+        report = _fullsend_report(
+            30, [("f_1", "a.py", "First claim."), ("f_2", "a.py", "Second claim."), ("f_3", "b.py", "Third claim.")]
+        )
+        findings = build_findings(threads, [], sova_login=_ME, comments=[report])
+
+        assert {f.ref: f.duplicate_of for f in findings} == {
+            "thread:T1": "",
+            "thread:T2": "",
+            "comment:30#f_1": "thread:T1",
+            "comment:30#f_2": "thread:T2",
+            "comment:30#f_3": "",
+        }
+
+    def test_an_edited_report_keeps_its_refs_and_an_unpaired_one_falls_back_to_text(self) -> None:
+        before = _fullsend_report(30, [("f_1", "a.py", "Old wording.")])
+        after = _fullsend_report(30, [("f_1", "a.py", "New wording.")])
+        unpaired = _fullsend_report(30, [("f_1", "a.py", "Old wording.")])
+        unpaired["body"] = unpaired["body"].replace("- **[bug]**", "- **[bug]** `a.py` extra\n- **[bug]**")
+
+        def refs(comment: dict) -> list[str]:
+            return [f.ref for f in build_findings([], [], sova_login=_ME, comments=[comment])]
+
+        assert refs(before) == refs(after) == ["comment:30#f_1"]
+        assert [r.split("@")[0] for r in refs(unpaired)] == ["comment:30#1", "comment:30#2"]
+
+    def test_a_pasted_finding_id_is_not_an_identity(self) -> None:
+        """A human comment carrying Fullsend's marker cannot make a Fullsend entry a copy of the human's thread."""
+        thread = _thread("T1", author="mallory", body="<!-- finding:f_1 -->\nunrelated")
+        report = _fullsend_report(30, [("f_1", "a.py", "Add a test for the retry path.")])
+        findings = build_findings([thread], [], sova_login=_ME, comments=[report])
+        assert [f.duplicate_of for f in findings] == ["", ""]
+
+    @pytest.mark.parametrize(("state", "retired"), [("COMMENTED", True), ("CHANGES_REQUESTED", False)])
+    def test_an_entry_follows_its_resolved_thread_unless_its_review_still_requests_changes(
+        self, state: str, retired: bool
+    ) -> None:
+        thread = _fullsend_thread("T1", "f_1", "a.py", resolved=True, review_id=20)
+        report = _fullsend_report(30, [("f_1", "a.py", "Add a test.")])
+        link = "https://github.com/o/r/pull/7#issuecomment-30"
+        review = _review(20, "fullsend-ai-review[bot]", f"See the [report]({link}).", bot=True, state=state)
+        refs = [f.ref for f in build_findings([thread], [review], sova_login=_ME, comments=[report])]
+        assert ("comment:30#f_1" not in refs) is retired
+
+    def test_a_summary_entry_matching_two_threads_stays_visible_as_ambiguous(self) -> None:
+        threads = [_thread("T1", author="platex", body="leak"), _thread("T2", author="platex", body="leak", line=9)]
+        review = _review(10, "platex", "- a.py: leak", state="COMMENTED")
+        entry = next(f for f in build_findings(threads, [review]) if f.kind == "summary")
+        assert (entry.duplicate_of, entry.ambiguous) == ("", True)
+
+    @pytest.mark.parametrize(
+        ("last_author", "resolver", "open_"),
+        [("human", "pr-author", True), ("human", "human", False), (_ME, "pr-author", False)],
+    )
+    def test_a_resolved_thread_reopened_by_its_reviewer_is_open(self, last_author: str, resolver: str, open_: bool):
+        thread = _thread("T1", resolved=True, last="Still broken on the empty input.", last_author=last_author)
+        thread["resolvedBy"] = {"login": resolver}
+        findings = build_findings([thread], [], sova_login=_ME)
+        assert [(f.ref, f.reopened) for f in findings] == ([("thread:T1", True)] if open_ else [])
+        if open_:
+            assert findings[0].reply == "Still broken on the empty input."
+
+    @pytest.mark.parametrize(
+        ("last", "last_author", "reply"),
+        [("Also the empty input.", "human", "Also the empty input."), ("Me too.", "others", ""), (None, "human", "")],
+    )
+    def test_only_the_reviewers_own_follow_up_is_the_threads_reply(
+        self, last: str | None, last_author: str, reply: str
+    ) -> None:
+        thread = _thread("T1", last=last, last_author=last_author)
+        assert build_findings([thread], [], sova_login=_ME)[0].reply == reply
+
+    def test_a_platex_table_keeps_open_rows_with_their_ids(self) -> None:
+        body = (
+            "<!-- dev-review-bot:risk -->\n### Change risk\n- Adds a flag.\n\n### Findings (3 total)\n\n"
+            "| ID | Status | Finding |\n|---|---|---|\n"
+            "| <code>F&#8288;1</code> | R&#8288;ejected | Not a defect. |\n"
+            "| <code>F&#8288;2</code> | Accepted | The retry path leaks a handle. |\n"
+            "| <code>F&#8288;3</code> | Addressed | Fixed already. |\n\n---\n- **Ask the bot:** `/review-bot`\n"
+        )
+        findings = build_findings([], [_review(10, "platex-rehor-bot", body, state="COMMENTED")])
+        assert [(f.body, f.provider_id) for f in findings] == [("The retry path leaks a handle.", "F2")]
+
+
+class TestHandoffSupplement:
+    def _snapshot(self, reviews: list[dict] | None = None) -> ReviewSnapshot:
+        thread = _thread("T1", body="**[HIGH] bug**: The retry path leaks a handle.")
+        return ReviewSnapshot(
+            findings=build_findings([thread], reviews or [], sova_login=_ME),
+            threads={"T1": thread},
+            reviews=reviews or [],
+            sova_login=_ME,
+        )
+
+    def test_the_handoff_adds_only_what_github_does_not_show(self) -> None:
+        snapshot = self._snapshot()
+        shown = {"file": "a.py", "line": 3, "description": "The retry path leaks a handle."}
+        only = {"file": "b.py", "line": 1, "description": "Pin the image."}
+
+        added = merge_handoff(snapshot, [shown, only, dict(only)])
+
+        assert [f.ref for f in added] == [handoff_ref(only)]
+        assert [f.ref for f in snapshot.findings] == ["thread:T1", handoff_ref(only)]
+        assert snapshot.handoff_items == {handoff_ref(only): only}
+
+    def test_the_same_wording_at_another_line_stays_visible(self) -> None:
+        snapshot = self._snapshot()
+        elsewhere = {"file": "a.py", "line": 40, "description": "The retry path leaks a handle."}
+
+        added = merge_handoff(snapshot, [elsewhere])
+
+        assert [f.ref for f in added] == [handoff_ref(elsewhere)]
+
+    def test_an_entry_an_earlier_summary_verified_retires(self) -> None:
+        entry = {"file": "b.py", "description": "Pin the image."}
+        body = f"<!-- sova-addressed: sha={_OLD} -->\nRound 1\n<!-- sova-handled: {handoff_ref(entry)} -->"
+        snapshot = self._snapshot([_review(9, _ME, body, state="COMMENTED")])
+        snapshot.head_sha = _HEAD
+
+        added = merge_handoff(snapshot, [entry])
+
+        assert added == []
+        assert [f.ref for f in snapshot.retired] == [handoff_ref(entry)]
+        assert [f.ref for f in snapshot.findings] == ["thread:T1"]
+
+    def test_an_unverified_entry_stays_after_a_newer_summary(self) -> None:
+        # A declined, needs-input or unreached entry: the summary lists it as remaining, GitHub never shows it.
+        summary = _review(9, _ME, f"<!-- sova-addressed: sha={_HEAD} -->\nRound 1", state="COMMENTED")
+        summary["submitted_at"] = "2026-12-07T00:00:00Z"
+        entry = {"file": "b.py", "description": "Pin the image."}
+        snapshot = self._snapshot([summary])
+
+        added = merge_handoff(snapshot, [entry])
+
+        assert [f.ref for f in added] == [handoff_ref(entry)]
+
+    @pytest.mark.parametrize("sha", [_OLD, _HEAD])
+    def test_an_unknown_head_retires_no_entry(self, sha: str) -> None:
+        # Without the head this round verifies, no summary can be told for an earlier one: the entry stays.
+        entry = {"file": "b.py", "description": "Pin the image."}
+        body = f"<!-- sova-addressed: sha={sha} -->\nRound 1\n<!-- sova-handled: {handoff_ref(entry)} -->"
+        snapshot = self._snapshot([_review(9, _ME, body, state="COMMENTED")])
+
+        assert [f.ref for f in merge_handoff(snapshot, [entry])] == [handoff_ref(entry)]
+
+    def test_this_heads_own_summary_retires_no_entry(self) -> None:
+        entry = {"file": "b.py", "description": "Pin the image."}
+        body = f"<!-- sova-addressed: sha={_HEAD} -->\nRound 1\n<!-- sova-handled: {handoff_ref(entry)} -->"
+        snapshot = self._snapshot([_review(9, _ME, body, state="COMMENTED")])
+        snapshot.head_sha = _HEAD
+
+        assert [f.ref for f in merge_handoff(snapshot, [entry])] == [handoff_ref(entry)]
+
+    def test_a_pr_handoff_is_read_only_for_its_own_pr(self, tmp_path: Path) -> None:
+        for issue, pr in (("1", 7), ("2", 8)):
+            handoff = DashboardHandoff(
+                source="reviewer", status="awaiting_action", issue=issue, pr_number=pr, summary="s"
+            )
+            write_handoff_file(tmp_path, handoff)
+        found = read_pr_handoff(tmp_path, 7)
+        assert found is not None
+        assert found.issue == "1"
+        assert read_pr_handoff(tmp_path, 9) is None
+
+
 # ---------------------------------------------------------------------------
 # Reading the snapshot
 # ---------------------------------------------------------------------------
@@ -944,12 +1197,13 @@ def _result(success: bool = True, stdout: str = "", stderr: str = "") -> MagicMo
 
 
 class TestFetchSnapshot:
-    async def _fetch(self, run_result: MagicMock, threads: list[dict] | None):
+    async def _fetch(self, reviews: MagicMock, threads: list[dict] | None, comments: MagicMock | None = None):
         order: list[str] = []
 
-        async def run(*_args: str, **_kwargs: object) -> MagicMock:
-            order.append("reviews")
-            return run_result
+        async def run(*args: str, **_kwargs: object) -> MagicMock:
+            source = "comments" if any("/comments" in a for a in args) else "reviews"
+            order.append(source)
+            return reviews if source == "reviews" else (comments or _result())
 
         async def fetch_threads(*_args: object, **_kwargs: object) -> list[dict] | None:
             order.append("threads")
@@ -960,25 +1214,47 @@ class TestFetchSnapshot:
             patch("sova.adapters.review_threads.run", new=run),
             patch(f"{_EXT}.fetch_review_threads", new=fetch_threads),
         ):
-            snapshot = await fetch_review_snapshot("o/r", 7)
+            snapshot = await read_review_snapshot("o/r", 7)
         return snapshot, order
 
-    async def test_reviews_are_read_before_threads(self) -> None:
+    async def test_reviews_threads_and_comments_are_read_in_order(self) -> None:
         review = _review(20, "bot[bot]", "- Add a test", bot=True)
-        snapshot, order = await self._fetch(_result(stdout=json.dumps(review) + "\n\n"), [_thread("T1")])
+        comment = {"id": 30, "user": {"login": "acme-review", "type": "User"}, "body": "The retry path leaks a handle."}
+        snapshot, order = await self._fetch(
+            _result(stdout=json.dumps(review) + "\n\n"), [_thread("T1")], _result(stdout=json.dumps(comment))
+        )
 
-        assert order == ["reviews", "threads"]
-        assert snapshot is not None
-        assert [_bare(f.ref) for f in snapshot.findings] == ["thread:T1", "review:20"]
+        assert order == ["reviews", "threads", "comments"]
+        assert snapshot.complete
+        assert [_bare(f.ref) for f in snapshot.findings] == ["thread:T1", "review:20", "comment:30"]
         assert set(snapshot.threads) == {"T1"}
 
-    async def test_unreadable_reviews_skip_the_thread_read(self) -> None:
-        snapshot, order = await self._fetch(_result(success=False, stderr="HTTP 502"), [_thread("T1")])
-        assert (snapshot, order) == (None, ["reviews"])
+    @pytest.mark.parametrize(
+        ("reviews", "threads", "comments", "unreadable", "order"),
+        [
+            (_result(success=False, stderr="HTTP 502"), [], None, "reviews", ["reviews"]),
+            (_result(), None, None, "threads", ["reviews", "threads"]),
+            # A failure on a later page (or a rate limit) fails the whole paginated read.
+            (_result(), [], _result(success=False, stderr="API rate limit exceeded"), "comments", None),
+        ],
+    )
+    async def test_an_unreadable_source_is_named_never_a_short_list(
+        self,
+        reviews: MagicMock,
+        threads: list[dict] | None,
+        comments: MagicMock | None,
+        unreadable: str,
+        order: list[str] | None,
+    ) -> None:
+        snapshot, seen = await self._fetch(reviews, threads, comments)
 
-    async def test_unreadable_threads_are_no_snapshot(self) -> None:
-        snapshot, order = await self._fetch(_result(stdout=""), None)
-        assert (snapshot, order) == (None, ["reviews", "threads"])
+        assert (snapshot.unreadable, snapshot.findings, snapshot.complete) == (unreadable, [], False)
+        assert seen == (order or ["reviews", "threads", "comments"])
+        with (
+            patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value=None)),
+            patch("sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(return_value=snapshot)),
+        ):
+            assert await fetch_review_snapshot("o/r", 7) is None
 
     @pytest.mark.parametrize(("stdout", "expected"), [("{not json", None), ('[1]\n{"id": 3}', [{"id": 3}])])
     async def test_review_lines(self, stdout: str, expected: list[dict] | None) -> None:
@@ -1151,13 +1427,14 @@ class TestFinishAddressCliFailures:
     @pytest.mark.parametrize("args", [("--list",), ("--dispositions",)])
     def test_unreadable_snapshot_is_a_json_failure(self, tmp_path: Path, cli_env, args: tuple[str, ...]) -> None:
         snapshot, apply = cli_env
-        snapshot.return_value = None
+        snapshot.return_value = _unreadable()
         if args == ("--dispositions",):
             args = (*args, str(_write(tmp_path, [_entry()])))
         result = self._run(tmp_path, *args)
 
         assert result.exit_code == 1
         assert _json(result.stdout)["error"] == "reviews_unreadable"
+        assert _json(result.stdout)["unreadable"] == "comments"
         apply.assert_not_awaited()
 
     def test_list_prints_findings_and_change_requests(self, tmp_path: Path, cli_env) -> None:
@@ -1209,7 +1486,7 @@ class TestFinishAddressWaitCiDismissal:
         thread["resolvedBy"] = {"login": "me" if sova_replied else "pr-author"}
         return _snapshot([thread], [_review(20, "fullsend[bot]", bot=True)])
 
-    def _run(self, tmp_path: Path, cli_env, snapshot: ReviewSnapshot | None, heads: list[str]):
+    def _run(self, tmp_path: Path, cli_env, snapshot: ReviewSnapshot, heads: list[str]):
         fetch, _ = cli_env
         fetch.return_value = snapshot
         path = _write(tmp_path, [_entry("thread:T1")])
@@ -1258,7 +1535,7 @@ class TestFinishAddressWaitCiDismissal:
         run.assert_not_awaited()
 
     def test_an_unreadable_snapshot_dismisses_nothing(self, tmp_path: Path, cli_env) -> None:
-        result, run = self._run(tmp_path, cli_env, None, [_HEAD])
+        result, run = self._run(tmp_path, cli_env, _unreadable(), [_HEAD])
 
         assert result.exit_code == 1
         assert _json(result.stdout)["error"] == "reviews_unreadable"
@@ -1278,9 +1555,10 @@ def gh_project(git_project: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return git_project
 
 
-def _script_pr(fake_gh: FakeGh, *, threads: list[dict], reviews: list[dict]) -> None:
+def _script_pr(fake_gh: FakeGh, *, threads: list[dict], reviews: list[dict], comments: tuple[dict, ...] = ()) -> None:
     fake_gh.respond_json("pr", "view", "7", "headRefOid", payload={"headRefOid": _HEAD})
     fake_gh.respond("--paginate", "pulls/7/reviews", stdout="".join(json.dumps(r) + "\n" for r in reviews))
+    fake_gh.respond("--paginate", "issues/7/comments", stdout="".join(json.dumps(c) + "\n" for c in comments))
     page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": threads}
     fake_gh.respond_json(
         "graphql", "reviewThreads(first", payload={"data": {"repository": {"pullRequest": {"reviewThreads": page}}}}
@@ -1372,6 +1650,14 @@ class TestHeadCiWaitEdges:
 
 class TestFinishAddressCliReviewFixes:
     def test_an_internal_error_still_prints_one_json_result(self, tmp_path: Path, cli_env) -> None:
+        with patch(f"{_CLI}._list", new=AsyncMock(side_effect=KeyError("id"))):
+            result = runner.invoke(app, ["finish-address", "7", "--list", "-p", str(tmp_path)])
+
+        assert result.exit_code == 1
+        assert _json(result.stdout) == {"ok": False, "head": None, "error": "internal", "detail": "'id'"}
+
+    def test_a_parsing_bug_in_the_review_read_is_an_internal_error(self, tmp_path: Path, cli_env) -> None:
+        # A KeyError is a bug, not a failed GitHub read: it is never reported as an unread source to retry.
         snapshot, _ = cli_env
         snapshot.side_effect = KeyError("id")
         result = runner.invoke(app, ["finish-address", "7", "--list", "-p", str(tmp_path)])
@@ -1601,3 +1887,56 @@ class TestHeadCiStops:
         line = HeadCiState(FAILING, failing=("@org/team [x](https://e.x)",)).describe(_HEAD)
         assert "@​org/team" in line
         assert "\\[x\\](https://e.x)" in line
+
+
+class TestCollectorFallbacks:
+    @pytest.mark.parametrize(("last_id", "reply"), [(2, "Still broken after the retry change."), (1, "")])
+    def test_reviewer_reply_tells_a_follow_up_from_the_first_comment_by_database_id(
+        self, last_id: int, reply: str
+    ) -> None:
+        thread = _thread("T1", author="human", last="Still broken after the retry change.", last_author="human")
+        thread["comments"]["nodes"][0]["databaseId"] = 1
+        thread["lastComment"]["nodes"][0]["databaseId"] = last_id
+        [finding] = build_findings([thread], [], sova_login=_ME)
+        assert finding.reply == reply
+
+    def test_a_sova_marked_comment_is_no_finding_when_the_login_is_unknown(self) -> None:
+        comment = _comment(30, "someone", "<!-- sova-addressed -->\nFix the retry path in retry.py.")
+        assert build_findings([], [], sova_login="", comments=[comment]) == []
+
+    @pytest.mark.parametrize("cid", ["30", True, None])
+    def test_a_comment_without_an_integer_id_is_no_finding(self, cid: object) -> None:
+        comment = _comment(30, "acme-review[bot]", "The retry path leaks a file handle.", bot=True)
+        comment["id"] = cid
+        assert build_findings([], [], sova_login=_ME, comments=[comment]) == []
+
+    @pytest.mark.parametrize(
+        "marker",
+        [
+            "",
+            "<!-- fullsend:review-findings-v2:!!!notbase64!!! -->",
+            f"<!-- fullsend:review-findings-v2:{base64.b64encode(b'not json').decode()} -->",
+            f"<!-- fullsend:review-findings-v2:{base64.b64encode(json.dumps({'findings': 'x'}).encode()).decode()} -->",
+        ],
+    )
+    def test_an_unreadable_encoding_keeps_the_report_entries_matched_by_text(self, marker: str) -> None:
+        body = (
+            f"<!-- fullsend:review-agent -->\n{marker}\n\n## Review\n\n### Findings\n\n"
+            "- **[bug]** `a.py` Add a test for the retry path.\n"
+        )
+        comment = _comment(30, "fullsend-ai-review[bot]", body, bot=True)
+        findings = build_findings([], [], sova_login=_ME, comments=[comment])
+        assert [_bare(f.ref) for f in findings] == ["comment:30"]
+        assert findings[0].provider_id == ""
+
+    def test_a_report_without_a_findings_heading_is_read_generically(self) -> None:
+        body = "<!-- fullsend:review-agent -->\n\n## Review\n\n- **[bug]** `a.py` Add a test for the retry path.\n"
+        comment = _comment(30, "fullsend-ai-review[bot]", body, bot=True)
+        findings = build_findings([], [], sova_login=_ME, comments=[comment])
+        assert [_bare(f.ref) for f in findings] == ["comment:30"]
+        assert "retry path" in findings[0].body
+
+    def test_a_handoff_entry_without_a_description_adds_nothing(self) -> None:
+        snapshot = _snapshot([], [])
+        assert merge_handoff(snapshot, [{"file": "b.py", "description": "  "}]) == []
+        assert snapshot.findings == []

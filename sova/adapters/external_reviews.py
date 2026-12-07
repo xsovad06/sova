@@ -339,12 +339,14 @@ query($owner: String!, $name: String!, $pr: Int!, $cursor: String) {
               databaseId
               body
               url
+              authorAssociation
               author { login __typename }
               pullRequestReview { databaseId }
             }
           }
           lastComment: comments(last: 1) {
             nodes {
+              databaseId
               body
               author { login }
             }

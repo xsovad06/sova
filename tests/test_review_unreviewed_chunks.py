@@ -10,10 +10,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.adapters.base import Task, TaskState
+from sova.adapters.review_threads import build_findings
 from sova.config.models import ProjectConfig, ReviewPanelConfig
 from sova.core.context import ExecutionContext
 from sova.core.schema_validation import ValidationError
-from sova.core.steps.address_review import _parse_finding_lines
 from sova.llm.errors import (
     BillingError,
     ConfigurationError,
@@ -149,12 +149,19 @@ class TestIncompleteReviewFinding:
         assert "(and 5 more)" in finding.description
         assert "f24.py" not in finding.description
 
-    def test_address_review_does_not_parse_it_as_a_finding(self) -> None:
+    def test_address_review_does_not_collect_it_as_a_finding(self) -> None:
+        real = ReviewFinding(
+            file="a.py", severity=7, category="bug", description="The retry path leaks a handle.", line=4
+        )
         finding = _make_incomplete_review_finding(["b.py"], revise_at=3)
-        body = _format_review_body([finding], "partial")
-        section = body.split("### Findings", 1)[1]
+        body = _format_review_body([real, finding], "partial")
+        review = {"id": 1, "state": "CHANGES_REQUESTED", "body": body, "user": {"login": "me", "type": "User"}}
 
-        assert _parse_finding_lines(section) == []
+        # SOVA's own review is read (the positive control): only the unreviewed-chunks entry is left out.
+        found = build_findings([], [review], sova_login="me")
+        assert len(found) == 1
+        assert "a.py:4" in found[0].body
+        assert "The retry path leaks a handle." in found[0].body
 
     def test_mark_unreviewed_deduplicates_in_order(self) -> None:
         review = ReviewResult()
