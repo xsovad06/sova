@@ -491,12 +491,15 @@ def compute_pr_state(
     superseded_by_new_commit: bool = False,
     sova_verdict: str | None = None,
     full_suite_owed: bool = False,
+    standing_cr_reviews: list[dict] | None = None,
 ) -> str:
     """Derive a single computed state from PR signals.
 
     ``sova_verdict`` is resolve_head_verdict()'s answer: a revise or block for the current head keeps
     the PR out of every approved state. ``full_suite_owed`` is :func:`owes_full_suite`'s answer: GitHub blocks
     such a PR until Integrate has started its full run, so BLOCKED does not hold it back.
+    ``standing_cr_reviews`` (``PRReviewData``) replaces the change requests of ``latest_reviews``, where a bot's
+    later thread reply hides the one that still blocks the merge; None (unknown) falls back to them.
     """
     if is_draft:
         return ComputedPRState.DRAFT
@@ -510,13 +513,10 @@ def compute_pr_state(
         return ComputedPRState.SOVA_CHANGES
     waits_for_full_suite = full_suite_owed and merge_state in _MERGE_STATES_BLOCKED_BY_GITHUB
     github_blocked = merge_state in _MERGE_STATES_UNMERGEABLE and not waits_for_full_suite
+    cr_reviews = standing_cr_reviews if standing_cr_reviews is not None else _extract_cr_reviews(latest_reviews or [])
     if review_decision == "CHANGES_REQUESTED":
-        if latest_reviews:
-            cr_reviews = _extract_cr_reviews(latest_reviews)
-            bot_state = _stale_bot_review_state(cr_reviews, all_threads_resolved, superseded_by_new_commit)
-            if bot_state:
-                return bot_state
-        return ComputedPRState.CHANGES_REQUESTED
+        bot_state = _stale_bot_review_state(cr_reviews, all_threads_resolved, superseded_by_new_commit)
+        return bot_state or ComputedPRState.CHANGES_REQUESTED
     if (
         review_decision == "APPROVED"
         and ci_status in ("passed", "none")
@@ -526,13 +526,10 @@ def compute_pr_state(
         return ComputedPRState.APPROVED_CI_GREEN
     if review_decision == "APPROVED":
         return ComputedPRState.APPROVED
+    if cr_reviews:
+        bot_state = _stale_bot_review_state(cr_reviews, all_threads_resolved, superseded_by_new_commit)
+        return bot_state or ComputedPRState.CHANGES_REQUESTED
     if latest_reviews:
-        cr_reviews = _extract_cr_reviews(latest_reviews)
-        if cr_reviews:
-            bot_state = _stale_bot_review_state(cr_reviews, all_threads_resolved, superseded_by_new_commit)
-            if bot_state:
-                return bot_state
-            return ComputedPRState.CHANGES_REQUESTED
         if all_threads_resolved and ci_status == "passed" and mergeable == "MERGEABLE" and not github_blocked:
             return ComputedPRState.APPROVED_CI_GREEN
         if all_threads_resolved:
@@ -643,6 +640,7 @@ def _enrich_pr(raw: dict, now: float) -> dict:
         superseded_by_new_commit=superseded_by_new_commit,
         sova_verdict=raw.get("_sova_verdict"),
         full_suite_owed=suite_owed,
+        standing_cr_reviews=raw.get("_standing_cr_reviews"),
     )
 
     author = raw.get("author") or {}
@@ -810,9 +808,11 @@ async def _fetch_open_prs_with_state(
         if rd is None:
             pr["_thread_counts"] = None
             pr["_superseded_by_new_commit"] = False
+            pr["_standing_cr_reviews"] = None
         else:
             pr["_thread_counts"] = (rd.thread_total, rd.thread_resolved)
             pr["_superseded_by_new_commit"] = rd.bot_cr_superseded
+            pr["_standing_cr_reviews"] = rd.standing_cr_reviews
         pr["_sova_verdict"] = resolve_head_verdict(
             rd,
             pr_number=pr["number"],

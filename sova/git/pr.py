@@ -534,6 +534,13 @@ class PRReviewData:
     auto-dismiss bot reviews on push and an unresolvable bot's status relative
     to head cannot be determined.
 
+    ``standing_cr_reviews`` is every author's standing CHANGES_REQUESTED review
+    from ``latestOpinionatedReviews``, or None when that window is truncated and
+    holds none (a truncated non-empty list may be incomplete, but still blocks). It
+    includes authors without write access, whom ``reviewDecision`` ignores (the
+    query leaves ``writersOnly`` at its default, false). ``latestReviews`` cannot
+    replace it: a bot's later COMMENTED thread reply hides the change request there.
+
     ``review_history`` is the last 100 reviews (any state, including DISMISSED
     and COMMENT), each as ``{"state", "body", "submitted_at", "author"}``
     (``author`` is the review's lowercased GitHub login, or ``""`` when GitHub
@@ -561,6 +568,7 @@ class PRReviewData:
     head_sha: str
     bot_cr_commit_sha: str = ""
     bot_cr_superseded: bool = False
+    standing_cr_reviews: list[dict] | None = None
     review_history: list[dict] = field(default_factory=list)
     review_history_truncated: bool = False
 
@@ -641,12 +649,14 @@ async def _fetch_pr_review_data(
         # (their latest APPROVED/CHANGES_REQUESTED review), so this grouping
         # is defense-in-depth rather than a dedup necessity.
         bot_latest_by_login: dict[str, tuple[str, str]] = {}
+        standing_cr_reviews: list[dict] = []
         for rev in reviews_conn.get("nodes", []) or []:
             # latestOpinionatedReviews returns each author's latest APPROVED or
             # CHANGES_REQUESTED review; a bot whose latest opinion is now an
             # approval must not be treated as still requesting changes.
             if rev.get("state") != "CHANGES_REQUESTED":
                 continue
+            standing_cr_reviews.append(rev)
             author = rev.get("author") or {}
             login = (author.get("login") or "").lower()
             # GraphQL bot logins carry no suffix, so __typename decides; the allowlist covers a
@@ -699,6 +709,7 @@ async def _fetch_pr_review_data(
             head_sha=head_sha,
             bot_cr_commit_sha=bot_cr_sha,
             bot_cr_superseded=bot_cr_superseded,
+            standing_cr_reviews=None if reviews_truncated and not standing_cr_reviews else standing_cr_reviews,
             review_history=review_history,
             review_history_truncated=history_truncated,
         )
