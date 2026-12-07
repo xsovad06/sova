@@ -281,6 +281,19 @@ class TestStaticJsLayout:
         assert core < base.index("{% block scripts %}")
         assert core < base.index("/static/js/components/reconnect-flow.js")
 
+    def test_every_page_with_the_resource_widget_has_the_run_kind_helpers(self) -> None:
+        """The widget's popup draws each agent's kind of run with roleColor()/formatRole() (core/run-actions.js), which
+        read window.SOVA_DISPLAY: a template that loads the widget must emit both ahead of it."""
+        widget = "/static/js/components/resource-widget.js"
+        pages = [path for path in _TEMPLATES.glob("*.html") if widget in path.read_text(encoding="utf-8")]
+        assert pages, "the premise: some template loads the widget"
+        for path in pages:
+            source = path.read_text(encoding="utf-8")
+            assert _CORE_INCLUDE in source, path.name
+            assert "window.SOVA_DISPLAY = {{ display_json() }};" in source, path.name
+            assert source.index(_CORE_INCLUDE) < source.index(widget), path.name
+        assert "/static/js/core/run-actions.js" in (_TEMPLATES / "_core_scripts.html").read_text(encoding="utf-8")
+
 
 # Imports every page module, runs each init() against a stub DOM, then drives the delegated
 # click dispatcher. Catches what the syntax check cannot: a circular import read before it is
