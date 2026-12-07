@@ -128,7 +128,7 @@ class TestChangedLinesVerdict:
                 "doc.md", f"# Title\n\n```bash\necho ok\n\nProse{_DD}violation here\n", id="markdown-unmatched-fence"
             ),
             # The end-of-options heuristic applies only outside markdown.
-            pytest.param("doc.md", "Run git checkout -- file to reset.\n", id="markdown-end-of-options-is-prose"),
+            pytest.param("doc.md", f"Run git checkout{_DD}file to reset.\n", id="markdown-end-of-options-is-prose"),
         ],
     )
     def test_fails(self, tmp_path: Path, relpath: str, content: str) -> None:
@@ -356,6 +356,20 @@ class TestWholeTreeExemptions:
             pytest.param("run.sh", f'git_in_worktree log -n 1{_DD}"$file"\n', id="shell-git-wrapper"),
             pytest.param("ci.yml", f"      - run: git diff --name-only origin/main...HEAD{_DD}docs/\n", id="yaml-cli"),
             pytest.param("app.py", "# Fixed: updated logic\nparser.add_argument('--verbose')\n", id="clean-tree"),
+            # The command word may sit after any plausible command position, indented or not.
+            pytest.param("run.sh", f"    git diff origin/main{_DD}path\n", id="indented-command"),
+            # Each line starts with a non-command word, so only the anchor under test can exempt it.
+            pytest.param("run.sh", f"echo x | grep{_DD}pattern\n", id="command-after-pipe"),
+            pytest.param("run.sh", f'test -f x && git checkout{_DD}"$file"\n', id="command-after-and"),
+            pytest.param("run.sh", f'if git diff --quiet{_DD}"$file"; then\n', id="command-after-keyword"),
+            pytest.param("run.sh", f'if ! git diff --quiet{_DD}"$file"; then\n', id="command-after-negation"),
+            pytest.param("run.sh", f'for f in *; do git add{_DD}"$f"; done\n', id="command-after-inline-keyword"),
+            pytest.param("app.py", f"# Usage: rm{_DD}-file\n", id="usage-label"),
+            # A wrapped prose line that happens to start with a command word sits in command position:
+            # accepted behaviour of the heuristic, documented in docs/invariants.md.
+            pytest.param(
+                "app.py", f"    make sure the tree is clean{_DD}otherwise it fails.\n", id="wrapped-prose-line"
+            ),
             # A real end-of-options marker at end of line stays exempt, not just the interior form.
             pytest.param(
                 "app.py", f"# Run: git checkout{_DD_EOL}\n#   then stage the usual files\n", id="end-of-options-at-eol"
@@ -383,6 +397,33 @@ class TestWholeTreeExemptions:
                 "doc.md", f"Run git checkout{_DD}file to reset.\n", None, id="markdown-end-of-options-is-prose"
             ),
             pytest.param("my notes.md", f"a{_DD}b\n", "my notes.md:1", id="filename-with-spaces"),
+            # A command word mentioned in prose, rather than in command position, is still prose.
+            pytest.param(
+                "app.py", f"# Fixed: git already tracks this{_DD}see docs\n", None, id="prose-mentions-command"
+            ),
+            pytest.param("app.py", f"# Note: the make target{_DD}see docs\n", None, id="prose-mentions-make"),
+            # The docstring line from issue #1102 that the old anywhere-on-the-line match let through.
+            pytest.param(
+                "app.py",
+                f"    for a branch git already has checked out elsewhere{_DD}and fail.\n",
+                None,
+                id="issue-1102-docstring",
+            ),
+            # A shell keyword mid-sentence is English, so it does not put the next word in command position.
+            pytest.param("app.py", f"# Retry if git fails{_DD}see docs\n", None, id="prose-keyword-before-command"),
+            # The command word must be a whole word, not the start of a longer one.
+            pytest.param("app.py", f"# catalog{_DD}and lsof output\n", None, id="command-word-substring"),
+            pytest.param("run.sh", f"catalog{_DD}foo\n", None, id="command-word-substring-line-start"),
+            # A closing HTML tag or an opening quote is not a command position.
+            pytest.param("page.html", f"<li>find the config file{_DD}then restart</li>\n", None, id="html-tag-prose"),
+            pytest.param(
+                "app.py",
+                f'raise ValueError("make sure the tree is clean{_DD}aborting")\n',
+                None,
+                id="string-literal-prose",
+            ),
+            # A continuation line holds no command word in position: accepted behaviour of the heuristic.
+            pytest.param("run.sh", f'  -e "$DD_RE"{_DD}"${{PATHSPECS[@]}}"\n', None, id="continuation-line"),
             # A soft-wrapped prose dash has no trailing space, so only the end-of-line form of the marker matches it.
             pytest.param(
                 "doc.md",
