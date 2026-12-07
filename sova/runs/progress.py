@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Collection
 from pathlib import Path
 
 from sova.config.loader import load_config
@@ -71,15 +72,22 @@ async def _resolve_pipelines(project_dir: Path | None) -> dict[str, list[str]]:
 
 # Steps that appear only in the address-review pipeline, used to recognise that
 # variant from a step name alone. handoff_to_user is kept because a project can
-# still configure it as the address pipeline's terminal step, but the built-in
-# pipeline now ends with handoff_to_reviewer, which the developer pipeline also
-# ends with. That last step is therefore ambiguous and falls through to the
-# developer variant: a cosmetic step-bar discrepancy (index 17/17 instead of
-# 10/10, same "Handoff" label) lasting only the final seconds of the run.
-# Resolving it properly needs the run's step history or a variant column on
-# TaskRun, neither of which is worth a per-poll DB read here.
+# still configure it as the address pipeline's terminal step. The steps both
+# pipelines share (validate, push, monitor_ci, address_sonarcloud_findings,
+# extract_memory, handoff_to_reviewer) are ambiguous by name alone, so a caller
+# that has the run's step history passes it as ``executed_steps``: an earlier
+# address-only step settles the variant for the rest of the run.
 _ADDRESS_REVIEW_ONLY = frozenset(
-    {"ensure_worktree", "rebase", "address_review", "rearrange_commits", "handoff_to_user"}
+    {
+        "ensure_worktree",
+        "rebase",
+        "address_review",
+        "rearrange_commits",
+        "resolve_review_threads",
+        "refresh_pr_body",
+        "resolve_external_reviews",
+        "handoff_to_user",
+    }
 )
 _STANDALONE_ROLES = frozenset({"reviewer"})
 _RESEARCHER_ONLY = frozenset({"fetch_task", "research"})
@@ -91,10 +99,12 @@ def _detect_pipeline(
     role: str | None,
     pr_number: int | None,
     pipelines: dict[str, list[str]] | None = None,
+    executed_steps: Collection[str] = (),
 ) -> tuple[list[str], str]:
     """Return (pipeline_steps, variant_name) for the given run context.
 
-    Defaults to the built-in step lists when no resolved pipelines are given.
+    Defaults to the built-in step lists when no resolved pipelines are given. ``executed_steps`` (the run's step
+    history) settles a step the developer and address-review pipelines share.
     """
     pipelines = pipelines or _BUILTIN_PIPELINES
     if role == "planner" or (current_step is not None and current_step in _PLANNER_ONLY):
@@ -102,8 +112,21 @@ def _detect_pipeline(
     if role == "researcher" or (current_step is not None and current_step in _RESEARCHER_ONLY):
         return pipelines["researcher"], "researcher"
 
-    is_address_review = (current_step in (None, "agent") and role == "developer" and pr_number is not None) or (
-        current_step is not None and current_step in _ADDRESS_REVIEW_ONLY
+    # A project may put an address-review step in its developer pipeline: that step names neither variant.
+    address_markers = _ADDRESS_REVIEW_ONLY.difference(pipelines["developer"])
+    is_address_review = (
+        (current_step in (None, "agent") and role == "developer" and pr_number is not None)
+        or (current_step is not None and current_step in address_markers)
+        or not address_markers.isdisjoint(executed_steps)
+        # A developer run cannot hold a PR before it has run a step, so a PR with no history, sitting on an
+        # address-review step the project's developer pipeline also names, is the address-review run just started.
+        or (
+            role == "developer"
+            and pr_number is not None
+            and not executed_steps
+            and current_step is not None
+            and current_step in _ADDRESS_REVIEW_ONLY
+        )
     )
     if is_address_review:
         return pipelines["address_review"], "address_review"
@@ -117,6 +140,7 @@ async def get_step_progress(
     role: str | None = None,
     pr_number: int | None = None,
     project_dir: Path | None = None,
+    executed_steps: Collection[str] = (),
 ) -> dict:
     """Compute step index from current_step name.
 
@@ -127,7 +151,9 @@ async def get_step_progress(
     positives for developer runs that created a PR.
 
     Pass project_dir to honour a project's [pipelines] config overrides;
-    without it the built-in step lists are used.
+    without it the built-in step lists are used. Pass executed_steps (the
+    run's step names so far) to tell the address-review pipeline from the
+    developer one on a step both share.
     """
     is_command = role is not None and (role.startswith("command:") or role in _STANDALONE_ROLES)
     if is_command:
@@ -138,7 +164,9 @@ async def get_step_progress(
             "pipeline_variant": "command",
         }
 
-    pipeline, variant = _detect_pipeline(current_step, role, pr_number, await _resolve_pipelines(project_dir))
+    pipeline, variant = _detect_pipeline(
+        current_step, role, pr_number, await _resolve_pipelines(project_dir), executed_steps
+    )
 
     if current_step is None or current_step == "agent":
         idx = 0

@@ -842,3 +842,69 @@ class TestDetectPipeline:
 
         _pipeline, variant = _detect_pipeline(step, role, pr_number)
         assert variant == expected
+
+    @pytest.mark.parametrize(
+        ("step", "executed", "expected"),
+        [
+            pytest.param("monitor_ci", ("rebase", "validate"), "address_review", id="shared-step-after-address-step"),
+            pytest.param("monitor_ci", ("develop", "create_pr"), "developer", id="shared-step-after-develop"),
+            pytest.param("resolve_review_threads", (), "address_review", id="address-only-late-step"),
+        ],
+    )
+    def test_step_history_settles_a_shared_step(self, step: str, executed: tuple[str, ...], expected: str) -> None:
+        from sova.runs.progress import _detect_pipeline
+
+        _pipeline, variant = _detect_pipeline(step, "developer", 7, executed_steps=executed)
+        assert variant == expected
+
+    @pytest.mark.parametrize("marker", ["resolve_review_threads", "refresh_pr_body", "resolve_external_reviews"])
+    def test_history_marker_in_developer_pipeline_stays_developer(self, marker: str) -> None:
+        """A late address-review step a project also runs in its developer pipeline does not flip the variant."""
+        from sova.runs.progress import _BUILTIN_PIPELINES, _detect_pipeline
+
+        developer = [*_BUILTIN_PIPELINES["developer"][:-1], marker, _BUILTIN_PIPELINES["developer"][-1]]
+        pipelines = {**_BUILTIN_PIPELINES, "developer": developer}
+
+        steps, variant = _detect_pipeline(
+            "monitor_ci", "developer", 7, pipelines, executed_steps=("develop", "create_pr", marker)
+        )
+        assert variant == "developer"
+        assert steps == developer
+
+    @pytest.mark.parametrize("marker", ["refresh_pr_body", "resolve_external_reviews"])
+    def test_history_with_only_a_late_marker_is_address_review(self, marker: str) -> None:
+        """With the built-in developer pipeline, a late address-only step in the history settles a shared step."""
+        from sova.runs.progress import _detect_pipeline
+
+        _steps, variant = _detect_pipeline("monitor_ci", "developer", 7, executed_steps=("validate", "push", marker))
+        assert variant == "address_review"
+
+    def test_developer_pipeline_step_is_not_an_address_review_marker(self) -> None:
+        """A project's developer pipeline that runs ensure_worktree stays on the developer variant at develop."""
+        from sova.runs.progress import _BUILTIN_PIPELINES, _detect_pipeline
+
+        developer = ["sync", "create_worktree", "ensure_worktree", "develop", "commit"]
+        pipelines = {**_BUILTIN_PIPELINES, "developer": developer}
+
+        steps, variant = _detect_pipeline(
+            "develop", "developer", None, pipelines, executed_steps=("sync", "create_worktree", "ensure_worktree")
+        )
+        assert variant == "developer"
+        assert steps == developer
+        _steps, variant = _detect_pipeline("rebase", "developer", 7, pipelines, executed_steps=("ensure_worktree",))
+        assert variant == "address_review"
+
+    def test_pr_with_no_history_on_a_shared_address_step_is_address_review(self) -> None:
+        """A developer run holding a PR before it ran any step is the address-review run just started, even when the
+        project's developer pipeline also names ensure_worktree."""
+        from sova.runs.progress import _BUILTIN_PIPELINES, _detect_pipeline
+
+        developer = ["sync", "create_worktree", "ensure_worktree", "develop", "commit"]
+        pipelines = {**_BUILTIN_PIPELINES, "developer": developer}
+
+        _steps, variant = _detect_pipeline("ensure_worktree", "developer", 7, pipelines, executed_steps=())
+        assert variant == "address_review"
+        _steps, variant = _detect_pipeline("ensure_worktree", "developer", None, pipelines, executed_steps=())
+        assert variant == "developer"
+        _steps, variant = _detect_pipeline("ensure_worktree", "developer", 7, pipelines, executed_steps=("sync",))
+        assert variant == "developer"

@@ -78,13 +78,17 @@ async def _resolve_step_positions(project_dir: Path | None) -> dict[tuple[str, s
     return _init_step_positions(pipelines)
 
 
-async def _build_run_summary(r: TaskRun, now: datetime, project_dir: Path | None = None) -> dict[str, Any]:
-    """Build a summary dict for an active (non-terminal) TaskRun."""
+async def _build_run_summary(
+    r: TaskRun, now: datetime, project_dir: Path | None = None, step_names: set[str] | None = None
+) -> dict[str, Any]:
+    """Build a summary dict for an active (non-terminal) TaskRun; *step_names* are the steps it has run so far."""
     started = r.started_at or now
     if started.tzinfo is None:
         started = started.replace(tzinfo=timezone.utc)
     elapsed = now - started
-    progress = await get_step_progress(r.current_step, role=r.role, pr_number=r.pr_number, project_dir=project_dir)
+    progress = await get_step_progress(
+        r.current_step, role=r.role, pr_number=r.pr_number, project_dir=project_dir, executed_steps=step_names or ()
+    )
     return {
         "id": r.id,
         "issue_number": r.issue_number,
@@ -109,13 +113,40 @@ async def get_active_work(session: AsyncSession, project_dir: Path | None = None
     runs = result.scalars().all()
 
     now = datetime.now(timezone.utc)
+    steps_by_run = await _batch_step_names(session, [r.id for r in runs])
     items = []
     for r in runs:
-        d = await _build_run_summary(r, now, project_dir)
+        d = await _build_run_summary(r, now, project_dir, steps_by_run.get(r.id))
         d["branch_name"] = r.branch_name
         d["pr_number"] = r.pr_number
         items.append(d)
     return items
+
+
+async def get_run_variants(
+    session: AsyncSession, run_ids: list[int], project_dir: Path | None = None
+) -> dict[int, str]:
+    """Return each listed run's pipeline variant, worked out exactly as ``get_active_work()`` does for the board.
+
+    Reads only the listed runs and their step names, so a poller that needs the variant alone skips the full summary
+    build. A run id with no TaskRun row is absent from the result.
+    """
+    if not run_ids:
+        return {}
+    stmt = select(TaskRun.id, TaskRun.role, TaskRun.current_step, TaskRun.pr_number).where(TaskRun.id.in_(run_ids))
+    rows = (await session.execute(stmt)).all()
+    steps_by_run = await _batch_step_names(session, [row.id for row in rows])
+    variants: dict[int, str] = {}
+    for row in rows:
+        progress = await get_step_progress(
+            row.current_step,
+            role=row.role,
+            pr_number=row.pr_number,
+            project_dir=project_dir,
+            executed_steps=steps_by_run.get(row.id, ()),
+        )
+        variants[row.id] = progress["pipeline_variant"]
+    return variants
 
 
 async def get_work_history(

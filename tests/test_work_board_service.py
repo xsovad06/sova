@@ -343,6 +343,22 @@ class TestColumns:
         assert result["yours"][0]["reason"] == "agent:human-only"
         assert result["yours"][0]["reason_source"] == "label"
 
+    async def test_running_entries_carry_the_runs_pipeline_variant(self) -> None:
+        items = [
+            _item(3, "agent_running", running_agent={"run_id": 7, "role": "developer", "elapsed_seconds": 90}),
+            _item(4, "agent_running", running_agent={"run_id": 8, "role": "developer", "elapsed_seconds": 10}),
+            _item(5, "agent_running", running_agent={"run_id": 9, "role": "command:integrate-pr"}),
+        ]
+        runs = {
+            "run:7": {"id": 7, "role": "developer", "current_step": "monitor_ci", "pipeline_variant": "address_review"},
+            "run:8": {"id": 8, "role": "developer", "current_step": "develop", "pipeline_variant": "developer"},
+        }
+        with _sources(items=items, tasks=[_task(n) for n in (3, 4, 5)], runs=runs):
+            result = await board.build_board(PROJECT)
+
+        variants = {e["number"]: e["pipeline_variant"] for e in result["running"]}
+        assert variants == {3: "address_review", 4: "developer", 5: None}
+
     async def test_standalone_pr_without_an_issue_is_listed_with_its_pr_number(self) -> None:
         items = [_item(None, "pr_ready_to_merge", mode=None, pr_number=77)]
         with _sources(items=items):
