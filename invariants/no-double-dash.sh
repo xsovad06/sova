@@ -69,11 +69,22 @@ strip_inline_code() {
 }
 
 # is_posix_end_of_opts: returns 0 if the dashes look like a POSIX end-of-options
-# marker rather than a prose em-dash separator.
+# marker rather than a prose em-dash separator. The command word must sit in a plausible
+# command position (line start, after a pipe, `&&`, `;`, `(`, `$(` or a backtick, after a `$`,
+# `#`, `>`, `!`, `//` or `<!--` followed by whitespace, or after a Run/Example/Usage label,
+# optionally followed by shell keywords such as `if` or `then`), so prose that merely mentions a
+# command before the marker is still flagged. A keyword counts only after another command
+# position, never on its own, since `if` or `do` mid-sentence is English. Not a shell parser: a
+# comment such as `# make sure ...`, or a wrapped prose line that starts with a command word,
+# followed by the marker stays exempt, because `# ` and line start must be command positions.
 is_posix_end_of_opts() {
   local line="$1"
+  local punct='([`|;(]|&&)[[:space:]]*|([>!#$]|//|<!--)[[:space:]]+'
+  local label='(^|[[:space:]])([Rr]un:|Example:|Usage:)[[:space:]]+'
+  local keyword='(if|then|do|else|while|until)[[:space:]]+'
+  local cmds='(git(_[a-z_]+)?|grep|sed|awk|find|rm|cp|mv|ls|cat|docker|kubectl|npm|yarn|pip|cargo|make|bash|sh|zsh|xargs|ssh|rsync|curl|wget|tar|diff|patch)'
   # Common commands (and git wrapper functions such as git_in_worktree) followed by the marker
-  grep -qE '\b(git(_[a-z_]+)?|grep|sed|awk|find|rm|cp|mv|ls|cat|docker|kubectl|npm|yarn|pip|cargo|make|bash|sh|zsh|xargs|ssh|rsync|curl|wget|tar|diff|patch)\b.*('"$DD"'|'"$DD_RE"')' <<< "$line"
+  grep -qE '(^[[:space:]]*|'"$punct"'|'"$label"')('"$punct"'|'"$label"'|'"$keyword"')*'"$cmds"'([[:space:]].*)?('"$DD"'|'"$DD_RE"')' <<< "$line"
 }
 
 # extract_added_line_numbers: parses unified diff, outputs "line_number<TAB>content"
