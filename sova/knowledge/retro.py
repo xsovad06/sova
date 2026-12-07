@@ -555,7 +555,10 @@ async def classify_findings(
 
 @dataclass(frozen=True)
 class RecordOutcome:
-    """``status`` is "recorded", "skipped" (already recorded) or "no_data" (no SOVA review on record)."""
+    """``status``: "recorded", "skipped" (already recorded), "no_data" (no SOVA review on record) or "no_rules".
+
+    "no_rules" means the catalog has bullets but none predates the review; nothing is stored for such a PR.
+    """
 
     status: str
     findings: int = 0
@@ -580,7 +583,8 @@ async def record_pr_retro(
     """Classify a merged PR's findings against the rules in force at its review and store one row.
 
     The caller has checked that the PR is merged. Raises ``RetroClassificationError`` (nothing stored) when the
-    classification fails, and ``RetroError`` when no rule was in force at the time of the review.
+    classification fails, and ``RetroError`` when the catalog has no bullets (a broken rule setup). A catalog whose
+    bullets all postdate the review returns ``no_rules`` and stores nothing.
     """
     async with await get_session(project_dir) as session:
         existing = await session.scalar(select(PrRetro.id).where(PrRetro.pr_number == pr_number))
@@ -593,7 +597,10 @@ async def record_pr_retro(
     reviewed_at = data.first_review_at or merged_at
     rules = catalog.in_force(reviewed_at, pr_number)
     if not rules:
-        raise RetroError(f"no recorded rule existed before PR #{pr_number} was reviewed ({reviewed_at:%Y-%m-%d})")
+        if not catalog.bullets:
+            raise RetroError("no recorded rules (bold-labelled bullets) in the catalog")
+        log.info("retro.no_rules", pr_number=pr_number, reviewed_at=f"{reviewed_at:%Y-%m-%d}")
+        return RecordOutcome(status="no_rules")
 
     verdicts: dict[str, Verdict] = {}
     cost = Decimal("0")
