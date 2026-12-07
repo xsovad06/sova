@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
+from sova.config.models import ProjectConfig
+from sova.git.pr import PRReviewData
 from sova.ipc.handoff import DashboardHandoff
 from sova.work.pr_state import (
     ComputedPRState,
@@ -849,6 +851,59 @@ class TestEnrichPr:
         result = _enrich_pr(raw, time.time())
         assert result["computed_state"] == ComputedPRState.AWAITING_BOT_REREVIEW
 
+    def test_bot_comment_after_its_change_request_still_awaits_rereview(self) -> None:
+        """PR #1651: CodeRabbit's thread reply is a COMMENTED review and hides its change request in latestReviews."""
+        raw = self._raw_pr(
+            reviewDecision="CHANGES_REQUESTED",
+            latestReviews=[{"state": "COMMENTED", "author": {"login": "coderabbitai"}}],
+            _thread_counts=(12, 12),
+            _superseded_by_new_commit=True,
+            _standing_cr_reviews=[
+                {"state": "CHANGES_REQUESTED", "author": {"login": "coderabbitai", "__typename": "Bot"}},
+            ],
+        )
+        result = _enrich_pr(raw, time.time())
+        assert result["computed_state"] == ComputedPRState.AWAITING_BOT_REREVIEW
+
+    def test_standing_human_change_request_stays_blocked(self) -> None:
+        """A human's standing change request hidden behind a later COMMENTED review never awaits a bot."""
+        raw = self._raw_pr(
+            reviewDecision="CHANGES_REQUESTED",
+            latestReviews=[
+                {"state": "COMMENTED", "author": {"login": "coderabbitai"}},
+                {"state": "COMMENTED", "author": {"login": "alice"}},
+            ],
+            _thread_counts=(2, 2),
+            _superseded_by_new_commit=True,
+            _standing_cr_reviews=[
+                {"state": "CHANGES_REQUESTED", "author": {"login": "coderabbitai", "__typename": "Bot"}},
+                {"state": "CHANGES_REQUESTED", "author": {"login": "alice", "__typename": "User"}},
+            ],
+        )
+        result = _enrich_pr(raw, time.time())
+        assert result["computed_state"] == ComputedPRState.CHANGES_REQUESTED
+
+    def test_standing_change_request_blocks_without_a_review_decision(self) -> None:
+        """With no reviewDecision (no required reviews), a hidden change request still does not read as approved."""
+        raw = self._raw_pr(
+            latestReviews=[{"state": "COMMENTED", "author": {"login": "alice"}}],
+            _thread_counts=(2, 2),
+            _standing_cr_reviews=[{"state": "CHANGES_REQUESTED", "author": {"login": "alice", "__typename": "User"}}],
+        )
+        result = _enrich_pr(raw, time.time())
+        assert result["computed_state"] == ComputedPRState.CHANGES_REQUESTED
+
+    def test_standing_change_request_with_a_deleted_author_stays_blocked(self) -> None:
+        """GraphQL returns a null author for a deleted account, which is never taken for a bot."""
+        raw = self._raw_pr(
+            reviewDecision="CHANGES_REQUESTED",
+            _thread_counts=(2, 2),
+            _superseded_by_new_commit=True,
+            _standing_cr_reviews=[{"state": "CHANGES_REQUESTED", "author": None}],
+        )
+        result = _enrich_pr(raw, time.time())
+        assert result["computed_state"] == ComputedPRState.CHANGES_REQUESTED
+
     def test_zero_threads_bot_cr_review_stays_blocked_without_new_commit(self) -> None:
         """Regression guard: zero threads alone must not unblock a bot review that
         has not been superseded by a new commit."""
@@ -1385,6 +1440,84 @@ class TestGetPrReviewData:
         assert result[10].bot_cr_commit_sha == "old-sha"
         assert result[10].bot_cr_superseded is True
         assert "author { login __typename }" in mock_run.call_args.args[-1]
+
+    @staticmethod
+    def _mock_review_data(monkeypatch, pr_data: dict) -> None:
+        mock_run = AsyncMock()
+        mock_run.return_value.success = True
+        mock_run.return_value.stdout = json.dumps({"data": {"repository": {"pr10": pr_data}}})
+        monkeypatch.setattr("sova.git.pr.run", mock_run)
+        monkeypatch.setattr("sova.git.pr.resolve_gh_env", AsyncMock(return_value=None))
+
+    @pytest.mark.asyncio
+    async def test_standing_cr_reviews_lists_every_author_with_a_standing_change_request(self, monkeypatch) -> None:
+        """Bot and human change requests are kept; an author whose latest opinion is an approval is left out."""
+        from sova.git.pr import get_pr_review_data
+
+        bot_cr = {
+            "state": "CHANGES_REQUESTED",
+            "commit": {"oid": "old-sha"},
+            "author": {"login": "coderabbitai", "__typename": "Bot"},
+            "submittedAt": "2026-01-01T00:00:00Z",
+        }
+        human_cr = {
+            "state": "CHANGES_REQUESTED",
+            "commit": {"oid": "new-sha"},
+            "author": {"login": "alice", "__typename": "User"},
+            "submittedAt": "2026-01-02T00:00:00Z",
+        }
+        approval = {
+            "state": "APPROVED",
+            "commit": {"oid": "new-sha"},
+            "author": {"login": "bob", "__typename": "User"},
+            "submittedAt": "2026-01-03T00:00:00Z",
+        }
+        self._mock_review_data(
+            monkeypatch,
+            {
+                "headRefOid": "new-sha",
+                "reviewThreads": {"totalCount": 0, "nodes": []},
+                "reviews": {"nodes": [bot_cr, human_cr, approval]},
+            },
+        )
+
+        result = await get_pr_review_data([10], repo="owner/repo")
+        assert result[10].standing_cr_reviews == [bot_cr, human_cr]
+
+    @pytest.mark.asyncio
+    async def test_standing_cr_reviews_is_unknown_when_the_window_is_truncated(self, monkeypatch) -> None:
+        """A truncated window can drop a standing change request, so a partial list never reads as complete."""
+        from sova.git.pr import get_pr_review_data
+
+        self._mock_review_data(
+            monkeypatch,
+            {
+                "headRefOid": "new-sha",
+                "reviewThreads": {"totalCount": 0, "nodes": []},
+                "reviews": {"pageInfo": {"hasPreviousPage": True}, "nodes": []},
+            },
+        )
+
+        result = await get_pr_review_data([10], repo="owner/repo")
+        assert result[10].standing_cr_reviews is None
+
+    @pytest.mark.asyncio
+    async def test_truncated_window_keeps_the_change_requests_it_did_see(self, monkeypatch) -> None:
+        """Truncation means the list may be incomplete, not that a visible change request stopped standing."""
+        from sova.git.pr import get_pr_review_data
+
+        human_cr = {"state": "CHANGES_REQUESTED", "author": {"login": "alice", "__typename": "User"}}
+        self._mock_review_data(
+            monkeypatch,
+            {
+                "headRefOid": "new-sha",
+                "reviewThreads": {"totalCount": 0, "nodes": []},
+                "reviews": {"pageInfo": {"hasPreviousPage": True}, "nodes": [human_cr]},
+            },
+        )
+
+        result = await get_pr_review_data([10], repo="owner/repo")
+        assert result[10].standing_cr_reviews == [human_cr]
 
 
 # ---------------------------------------------------------------------------
@@ -1981,6 +2114,41 @@ class TestListOpenPrsWithState:
         result = await list_open_prs_with_state()
 
         assert result[0]["_sova_verdict"] == "revise"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("standing", "expected"),
+        [
+            ([{"state": "CHANGES_REQUESTED", "author": {"login": "coderabbitai"}}], "awaiting_bot_rereview"),
+            (None, "changes_requested"),
+        ],
+        ids=["standing-request-known", "unknown-falls-back-to-latest-reviews"],
+    )
+    async def test_standing_change_requests_reach_pr_state(
+        self, monkeypatch, tmp_path, standing: list[dict] | None, expected: str
+    ) -> None:
+        """The listing hands standing_cr_reviews to the classifier, past a bot comment that hides the request."""
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
+        cfg = ProjectConfig(github_repo=f"owner/standing-{expected}", github_user="me")
+        monkeypatch.setattr("sova.work.pr_state.load_config", lambda _: cfg)
+        raw = {
+            "number": 10,
+            "headRefOid": "new-sha",
+            "reviewDecision": "CHANGES_REQUESTED",
+            "mergeable": "MERGEABLE",
+            "latestReviews": [{"state": "COMMENTED", "author": {"login": "coderabbitai"}}],
+        }
+        review_data = PRReviewData(
+            thread_total=2, thread_resolved=2, head_sha="new-sha", bot_cr_superseded=True, standing_cr_reviews=standing
+        )
+        monkeypatch.setattr("sova.git.pr.list_open_prs", AsyncMock(return_value=[raw]))
+        monkeypatch.setattr("sova.git.pr.get_pr_review_data", AsyncMock(return_value={10: review_data}))
+        # The two cases differ in state, which would start a database write that outlives the test.
+        monkeypatch.setattr("sova.work.pr_state._record_state_transitions", AsyncMock())
+
+        result = await list_open_prs_with_state()
+
+        assert [pr["computed_state"] for pr in result] == [expected]
 
     @pytest.mark.asyncio
     async def test_executes_without_exception_when_enriching_prs(self, monkeypatch, tmp_path) -> None:
