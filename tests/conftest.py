@@ -645,6 +645,17 @@ def no_pr_head_gh(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sova.runs.db._fetch_pr_fields", AsyncMock(return_value=(None, False)))
 
 
+# The PR head ``stub_pr_head`` answers with, which the address-review step reads before it collects the findings.
+STUB_PR_HEAD = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+
+
+@pytest.fixture
+def stub_pr_head(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Answer a PR head read (``sova.git.pr.get_pr_head_sha``) with ``STUB_PR_HEAD`` instead of running ``gh``."""
+    monkeypatch.setattr("sova.git.pr.get_pr_head_sha", AsyncMock(return_value=STUB_PR_HEAD))
+    return STUB_PR_HEAD
+
+
 @pytest.fixture
 def no_launch_gh(no_pr_head_gh: None, monkeypatch: pytest.MonkeyPatch) -> None:
     """Answer an agent start's tracker reads (the launch issue and the PR head) as unreadable instead of running ``gh``.

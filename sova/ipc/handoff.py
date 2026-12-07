@@ -15,7 +15,7 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, ValidationError
@@ -33,7 +33,12 @@ from sova.utils.dedup_log import (
 from sova.utils.files import write_text_atomic
 from sova.utils.logging import get_logger
 
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
 log = get_logger(component="ipc.handoff")
+
+_PER_ISSUE_GLOB = "handoff-*.json"
 
 
 # ---------------------------------------------------------------------------
@@ -134,7 +139,7 @@ def read_handoff_file(project_dir: Path, issue: str | None = None) -> DashboardH
             return None
         return _parse_handoff(path)
 
-    candidates = list(cdir.glob("handoff-*.json"))
+    candidates = list(cdir.glob(_PER_ISSUE_GLOB))
     legacy = cdir / "handoff.json"
     if legacy.exists():
         candidates.append(legacy)
@@ -148,6 +153,43 @@ def read_handoff_file(project_dir: Path, issue: str | None = None) -> DashboardH
         return None
     newest = max(versions, key=lambda item: item[0])[1]
     return _parse_handoff(newest)
+
+
+def handoff_findings(handoff: DashboardHandoff) -> list[dict]:
+    """The reviewer findings a handoff carries: ``pending_findings``, or the legacy ``findings`` key.
+
+    The legacy key is read only when ``pending_findings`` is absent or None: an explicitly empty pending list means
+    nothing is pending, never "fall back to the older list".
+    """
+    found = handoff.details.get("pending_findings")
+    if found is None:
+        found = handoff.details.get("findings")
+    return [item for item in found if isinstance(item, dict)] if isinstance(found, list) else []
+
+
+def read_pr_handoff(
+    project_dir: Path, pr_number: int, *, sources: Iterable[str] | None = None
+) -> DashboardHandoff | None:
+    """The most recently written handoff file that names *pr_number* (and, with *sources*, that one of those
+    roles wrote), or None.
+
+    For a caller that knows the PR but not the issue (``sova finish-address``): a handoff for another PR, or one
+    naming no PR, is never read as this PR's. *sources* lets a reader of the reviewer's findings skip a newer
+    handoff another role wrote for the same PR (the developer's, after an address cycle) and keep looking.
+    """
+    cdir = _control_dir(project_dir)
+    if not cdir.exists():
+        return None
+    candidates = [*cdir.glob(_PER_ISSUE_GLOB), cdir / "handoff.json"]
+    versions = [(version[0], p) for p in candidates if (version := file_version(p)) is not None]
+    wanted = set(sources or ())
+    for _, path in sorted(versions, key=lambda item: item[0], reverse=True):
+        handoff = _parse_handoff(path)
+        if handoff is None or handoff.pr_number != pr_number:
+            continue
+        if sources is None or handoff.source in wanted:
+            return handoff
+    return None
 
 
 def read_owned_handoff(
@@ -261,7 +303,7 @@ def read_all_handoff_files(project_dir: Path) -> list[DashboardHandoff]:
     if not cdir.exists():
         return []
 
-    candidates = list(cdir.glob("handoff-*.json"))
+    candidates = list(cdir.glob(_PER_ISSUE_GLOB))
     legacy = cdir / "handoff.json"
     if legacy.exists():
         candidates.append(legacy)

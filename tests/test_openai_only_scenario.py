@@ -44,6 +44,7 @@ from sova.llm.providers.claude_code import ClaudeCodeProvider
 from sova.roles.reviewer import ReviewerRole
 from sova.utils.diagnostics import claude_model_references
 from sova.utils.shell import ShellResult
+from tests.core_helpers import empty_review_snapshot
 
 SOL = "openai/gpt-6.1-sol"
 LUNA = "openai/gpt-6-luna"
@@ -514,7 +515,8 @@ class TestOpenAIOnlyHandoffAndRecovery:
         runtime = _ScriptedCodex(cfg.codex, "Fixed y")
         with (
             patch("sova.core.steps.address_review.run", AsyncMock(return_value=_ok("abc1234\n"))),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", AsyncMock(return_value=([], []))),
+            patch("sova.git.pr.get_pr_head_sha", AsyncMock(return_value="abc1234")),
+            patch("sova.adapters.review_threads.read_review_snapshot", AsyncMock(side_effect=empty_review_snapshot)),
             patch("sova.adapters.external_reviews.fetch_review_threads", AsyncMock(return_value=[])),
             patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
         ):

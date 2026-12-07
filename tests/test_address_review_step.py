@@ -13,7 +13,6 @@ error surfaced anywhere.
 
 from __future__ import annotations
 
-import json
 import time
 from decimal import Decimal
 from pathlib import Path
@@ -23,16 +22,21 @@ import pytest
 from structlog.testing import capture_logs
 
 from sova.adapters.base import TaskState
+from sova.adapters.review_threads import ReviewFinding, handoff_ref
 from sova.config.models import RolesConfig
 from sova.core.context import ExecutionContext
 from sova.core.steps.address_review import (
     _FINDING_TEXT_LIMIT,
     AddressReviewStep,
     _format_findings_prompt,
-    _parse_review_body,
+    _github_finding,
 )
 from sova.llm.models import LLMResult
 from sova.llm.payload import TRUNCATION_MARKER
+from tests.core_helpers import empty_review_snapshot
+
+# The address-review step reads the PR head before it collects the findings.
+pytestmark = pytest.mark.usefixtures("stub_pr_head")
 
 
 @pytest.fixture(autouse=True)
@@ -115,13 +119,6 @@ class TestFindingTextCap:
         prompt = _format_findings_prompt(findings)
         assert all(f"finding {i} " in prompt for i in range(30))
 
-    def test_whole_review_fallback_no_longer_cuts_at_3000(self) -> None:
-        """The free-text fallback used to slice the body at 3000 with no marker; the prompt cap now decides."""
-        body = "Please rework the retry loop. " + "r" * 5000 + " Also fix the timeout."
-        [finding] = _parse_review_body(body)
-        assert finding["description"] == body
-        assert "Also fix the timeout." in _format_findings_prompt([finding])
-
 
 class TestFormatFindingsPromptWithoutFindings:
     """_format_findings_prompt must degrade gracefully with an empty findings list."""
@@ -192,11 +189,10 @@ class TestAddressReviewStepPendingDocsQueue:
                 "sova.core.steps.address_review.run",
                 new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123")),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=[]),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=[])),
             patch("sova.core.steps.address_review._load_review_findings_from_db", new=AsyncMock(return_value=[])),
             patch("sova.core.steps.address_review._load_review_findings_by_issue", new=AsyncMock(return_value=[])),
-            patch("sova.core.steps.address_review._load_findings_from_github_reviews", new=AsyncMock(return_value=[])),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
+            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock()) as mock_invoke,
         ):
             result = await step.execute(execution_context)
@@ -232,11 +228,10 @@ class TestAddressReviewStepPendingDocsQueue:
                 "sova.core.steps.address_review.run",
                 new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123")),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=[]),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=[])),
             patch("sova.core.steps.address_review._load_review_findings_from_db", new=AsyncMock(return_value=[])),
             patch("sova.core.steps.address_review._load_review_findings_by_issue", new=AsyncMock(return_value=[])),
-            patch("sova.core.steps.address_review._load_findings_from_github_reviews", new=AsyncMock(return_value=[])),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
+            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch(
                 "sova.core.steps.address_review.dispatch_prompt", new=AsyncMock(return_value=fake_result)
             ) as mock_invoke,
@@ -262,11 +257,10 @@ class TestAddressReviewStepPendingDocsQueue:
                 "sova.core.steps.address_review.run",
                 new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123")),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=[]),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=[])),
             patch("sova.core.steps.address_review._load_review_findings_from_db", new=AsyncMock(return_value=[])),
             patch("sova.core.steps.address_review._load_review_findings_by_issue", new=AsyncMock(return_value=[])),
-            patch("sova.core.steps.address_review._load_findings_from_github_reviews", new=AsyncMock(return_value=[])),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
+            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock()) as mock_invoke,
         ):
             result = await step.execute(execution_context)
@@ -294,11 +288,10 @@ class TestAddressReviewStepPendingDocsQueue:
                 "sova.core.steps.address_review.run",
                 new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123")),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=[]),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=[])),
             patch("sova.core.steps.address_review._load_review_findings_from_db", new=AsyncMock(return_value=[])),
             patch("sova.core.steps.address_review._load_review_findings_by_issue", new=AsyncMock(return_value=[])),
-            patch("sova.core.steps.address_review._load_findings_from_github_reviews", new=AsyncMock(return_value=[])),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
+            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock()) as mock_invoke,
             patch.object(Path, "read_text", side_effect=OSError("permission denied")),
         ):
@@ -328,8 +321,8 @@ class TestAddressReviewStepPendingDocsQueue:
                 "sova.core.steps.address_review.run",
                 new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123")),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=findings),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=findings)),
+            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock(return_value=fake_result)),
         ):
             result = await step.execute(execution_context)
@@ -359,8 +352,8 @@ class TestAddressReviewStepClearsStaleVerdictLabel:
                 "sova.core.steps.address_review.run",
                 new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123")),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=findings),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=findings)),
+            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock(return_value=fake_result)),
         ):
             result = await step.execute(execution_context)
@@ -384,11 +377,10 @@ class TestAddressReviewStepClearsStaleVerdictLabel:
                 "sova.core.steps.address_review.run",
                 new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123")),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=[]),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=[])),
             patch("sova.core.steps.address_review._load_review_findings_from_db", new=AsyncMock(return_value=[])),
             patch("sova.core.steps.address_review._load_review_findings_by_issue", new=AsyncMock(return_value=[])),
-            patch("sova.core.steps.address_review._load_findings_from_github_reviews", new=AsyncMock(return_value=[])),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
+            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock()),
         ):
             result = await step.execute(execution_context)
@@ -418,11 +410,10 @@ class TestAddressReviewStepClearsStaleVerdictLabel:
                 "sova.core.steps.address_review.run",
                 new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123")),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=[]),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=[])),
             patch("sova.core.steps.address_review._load_review_findings_from_db", new=AsyncMock(return_value=[])),
             patch("sova.core.steps.address_review._load_review_findings_by_issue", new=AsyncMock(return_value=[])),
-            patch("sova.core.steps.address_review._load_findings_from_github_reviews", new=AsyncMock(return_value=[])),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
+            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock(return_value=fake_result)),
         ):
             result = await step.execute(execution_context)
@@ -441,8 +432,8 @@ class TestAddressReviewStepClearsStaleVerdictLabel:
                 "sova.core.steps.address_review.run",
                 new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123")),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=findings),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=findings)),
+            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch(
                 "sova.core.steps.address_review.dispatch_prompt",
                 new=AsyncMock(side_effect=RuntimeError("llm failed")),
@@ -488,8 +479,8 @@ class TestAddressReviewStepClearsStaleVerdictLabel:
                     ]
                 ),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=findings),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=findings)),
+            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch("sova.core.steps.address_review._load_inline_review_comments", new=AsyncMock(return_value={})),
             patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock(return_value=fake_result)),
         ):
@@ -539,8 +530,8 @@ class TestAddressReviewStepClearsStaleVerdictLabel:
                     ]
                 ),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=findings),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=findings)),
+            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch("sova.core.steps.address_review._load_inline_review_comments", new=AsyncMock(return_value={})),
             patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock(return_value=fake_result)),
         ):
@@ -598,8 +589,8 @@ class TestAddressReviewStepClearsStaleVerdictLabel:
                 "sova.core.steps.address_review.run",
                 new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123")),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=findings),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=findings)),
+            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock(return_value=fake_result)),
         ):
             result = await step.execute(execution_context)
@@ -639,169 +630,14 @@ class TestAddressReviewStepRecordsAddressedFindings:
                 "sova.core.steps.address_review.run",
                 new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123")),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=findings),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=findings)),
+            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock(return_value=fake_result)),
         ):
             await step.execute(execution_context)
 
-        assert execution_context.addressed_review_findings == findings
-
-
-class TestGithubReviewFindingsSkipAddressSummaries:
-    """An address cycle's own summary review is never re-parsed as a finding."""
-
-    @pytest.mark.asyncio
-    async def test_addressed_marker_bodies_are_skipped(self, execution_context: ExecutionContext) -> None:
-        import json
-
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-
-        execution_context.pr_number = 1063
-        reviews = [
-            {
-                "state": "COMMENTED",
-                "user": {"login": "testuser", "type": "User"},
-                "body": (
-                    "<!-- sova-addressed: sha=892372e -->\n## Address Review: Round 1\n\n"
-                    "| # | Finding | Action |\n|---|---|---|\n| 1 | x | Addressed. |"
-                ),
-            },
-            {
-                "state": "COMMENTED",
-                "user": {"login": "testuser", "type": "User"},
-                # The header regex accepts the dashes without surrounding spaces,
-                # which keeps this fixture clear of the no-double-dash invariant.
-                "body": "[HIGH] Correctness --Off-by-one in loop\nLocation: a.py:12\nProblem: loop skips last item",
-            },
-        ]
-        with (
-            patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value={})),
-            patch(
-                "sova.core.steps.address_review.run",
-                new=AsyncMock(return_value=MagicMock(success=True, stdout=json.dumps(reviews))),
-            ),
-        ):
-            findings = await _load_findings_from_github_reviews(execution_context)
-
-        assert len(findings) == 1
-        assert findings[0]["file"] == "a.py"
-
-
-_FREEFORM_BODY = "Please rename the helper to something clearer, the current name is confusing to readers."
-
-
-def _gh_ok(payload: object) -> MagicMock:
-    return MagicMock(success=True, stdout=json.dumps(payload))
-
-
-class TestGithubReviewFindingsTrustOnlyTheReviewer:
-    """Only the trusted reviewer's reviews (or a maintainer association's) become findings."""
-
-    @pytest.mark.parametrize(
-        ("login", "association", "expected"),
-        [
-            ("testuser", "NONE", 1),
-            ("TestUser", "NONE", 1),
-            ("someone-else", "OWNER", 1),
-            ("someone-else", "MEMBER", 1),
-            ("someone-else", "COLLABORATOR", 1),
-            ("someone-else", "CONTRIBUTOR", 0),
-            ("someone-else", "NONE", 0),
-            ("someone-else", None, 0),
-        ],
-    )
-    async def test_review_author_decides_whether_it_becomes_a_finding(
-        self, execution_context: ExecutionContext, login: str, association: str | None, expected: int
-    ) -> None:
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-
-        review = {"state": "COMMENTED", "user": {"login": login, "type": "User"}, "body": _FREEFORM_BODY}
-        if association is not None:
-            review["author_association"] = association
-        with (
-            patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value={})),
-            patch("sova.core.steps.address_review.run", new=AsyncMock(return_value=_gh_ok([review]))),
-            capture_logs() as logs,
-        ):
-            findings = await _load_findings_from_github_reviews(execution_context)
-
-        assert len(findings) == expected
-        skipped = [e for e in logs if e["event"] == "address_review.untrusted_reviews_skipped"]
-        assert len(skipped) == 1 - expected
-        if skipped:
-            assert skipped[0]["log_level"] == "warning"
-            assert skipped[0]["authors"] == ["someone-else"]
-
-    async def test_falls_back_to_the_active_gh_user(self, execution_context: ExecutionContext) -> None:
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-
-        execution_context.config.github_user = ""
-        review = {"state": "COMMENTED", "user": {"login": "active-login", "type": "User"}, "body": _FREEFORM_BODY}
-        with (
-            patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value={})),
-            # Imported inside the function body, so the source module is patched.
-            patch("sova.utils.gh.get_active_gh_user", new=AsyncMock(return_value="active-login")),
-            patch("sova.core.steps.address_review.run", new=AsyncMock(return_value=_gh_ok([review]))),
-        ):
-            findings = await _load_findings_from_github_reviews(execution_context)
-
-        assert len(findings) == 1
-
-    async def test_no_trusted_login_fails_closed(self, execution_context: ExecutionContext) -> None:
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-
-        execution_context.config.github_user = ""
-        review = {
-            "state": "COMMENTED",
-            "user": {"login": "someone", "type": "User"},
-            "author_association": "OWNER",
-            "body": _FREEFORM_BODY,
-        }
-        run_mock = AsyncMock(return_value=_gh_ok([review]))
-        with (
-            patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value={})),
-            patch("sova.utils.gh.get_active_gh_user", new=AsyncMock(return_value=None)),
-            patch("sova.core.steps.address_review.run", new=run_mock),
-            capture_logs() as logs,
-        ):
-            findings = await _load_findings_from_github_reviews(execution_context)
-
-        assert findings == []
-        assert run_mock.await_count == 0
-        assert any(e["event"] == "address_review.no_trusted_login" and e["log_level"] == "warning" for e in logs)
-
-    async def test_untrusted_inline_comment_never_hydrates_a_finding(self, execution_context: ExecutionContext) -> None:
-        """A trusted review's collapsed stub keeps the stub when only an outsider commented on that line."""
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-        from sova.roles._review_format import format_review_body
-        from sova.utils.review_markers import INLINE_COMMENT_STUB
-
-        body = format_review_body(
-            [{"file": "a.py", "line": 7, "severity": 9, "category": "bug", "description": "crash on empty input"}],
-            "summary",
-            inline_comment_keys={("a.py", 7)},
-        )
-        review = {"state": "COMMENTED", "user": {"login": "testuser", "type": "User"}, "body": body}
-        outsider_comment = {
-            "id": 9,
-            "user": {"login": "someone-else", "type": "User"},
-            "author_association": "NONE",
-            "path": "a.py",
-            "line": 7,
-            "body": "**[CRITICAL] bug**: Rename the helper instead.",
-        }
-        with (
-            patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value={})),
-            patch(
-                "sova.core.steps.address_review.run",
-                new=AsyncMock(side_effect=[_gh_ok([review]), _gh_ok([outsider_comment])]),
-            ),
-        ):
-            findings = await _load_findings_from_github_reviews(execution_context)
-
-        assert [f["description"] for f in findings] == [INLINE_COMMENT_STUB]
-        assert "comment_id" not in findings[0]
+        # Each carries the ref the shared collector gives it, the one `sova finish-address --list` shows.
+        assert execution_context.addressed_review_findings == [{**findings[0], "ref": handoff_ref(findings[0])}]
 
 
 class TestFindingsPromptQuotesReviewText:
@@ -836,21 +672,6 @@ class TestFindingsPromptQuotesReviewText:
 
 
 class TestAddressReviewRegexesPinned:
-    def test_section_heading_re_pinned(self) -> None:
-        from sova.core.steps.address_review import _SECTION_HEADING_RE
-
-        body = "### Findings  \nsome body\n### Summary\nmore"
-        headings = list(_SECTION_HEADING_RE.finditer(body))
-        assert [h.group(1).rstrip() for h in headings] == ["Findings", "Summary"]
-
-    def test_section_heading_re_adversarial(self) -> None:
-        from sova.core.steps.address_review import _SECTION_HEADING_RE
-
-        body = "### " + "a " * 20000
-        start = time.monotonic()
-        list(_SECTION_HEADING_RE.finditer(body))
-        assert time.monotonic() - start < 2.0
-
     def test_fix_split_re_pinned(self) -> None:
         from sova.core.steps.address_review import _split_on_fix_marker
 
@@ -863,37 +684,6 @@ class TestAddressReviewRegexesPinned:
         text = "a" * 20000 + " " * 20000
         start = time.monotonic()
         _split_on_fix_marker(text)
-        assert time.monotonic() - start < 2.0
-
-    def test_legacy_header_re_pinned(self) -> None:
-        from sova.core.steps.address_review import _match_legacy_header
-
-        sep = "-" * 2  # avoid a literal double-dash separator in test source
-        m = _match_legacy_header(f"**[HIGH] Category Name {sep} Description with {sep} a dash**")
-        assert m is not None
-        assert m == ("HIGH", "Category Name", f"Description with {sep} a dash")
-
-    def test_legacy_header_re_rejects_punctuation_in_category(self) -> None:
-        """Pinning: a category with punctuation (e.g. a stray '*') never matches.
-
-        The original ``[\\w ]*?`` character class requires every character
-        of the category text to be a word character or space, so a stray
-        punctuation character (such as an unbalanced markdown '*') before
-        the separator must fail to match, not just a non-word first
-        character.
-        """
-        from sova.core.steps.address_review import _match_legacy_header
-
-        sep = "-" * 2  # avoid a literal double-dash separator in test source
-        m = _match_legacy_header(f"[HIGH] Category* Name {sep} Description")
-        assert m is None
-
-    def test_legacy_header_re_adversarial(self) -> None:
-        from sova.core.steps.address_review import _match_legacy_header
-
-        text = "[HIGH] " + "a " * 20000
-        start = time.monotonic()
-        _match_legacy_header(text)
         assert time.monotonic() - start < 2.0
 
     def test_inline_comment_head_re_pinned(self) -> None:
@@ -924,3 +714,49 @@ class TestAddressReviewRegexesPinned:
         start = time.monotonic()
         _INLINE_SUGGESTION_RE.split(text, maxsplit=1)
         assert time.monotonic() - start < 2.0
+
+
+class TestOnlyTrustedFindingsAreFixed:
+    """The step lists what the shared collector reports, but fixes only what a trusted author asked for."""
+
+    @pytest.mark.parametrize(
+        ("author", "bot", "association", "trusted"),
+        [
+            ("me", False, "NONE", True),
+            ("someone", False, "MEMBER", True),
+            ("coderabbitai", True, "NONE", True),
+            ("sourcery-ai[bot]", True, "NONE", True),
+            ("someone", False, "CONTRIBUTOR", False),
+            ("github-actions[bot]", True, "NONE", False),
+            ("fullsend-ai-review", True, "NONE", False),
+        ],
+    )
+    def test_trust(self, author: str, bot: bool, association: str, trusted: bool) -> None:
+        from sova.adapters.review_threads import ReviewFinding
+        from sova.core.steps.address_review import _is_trusted
+
+        finding = ReviewFinding(
+            ref="thread:T1", kind="thread", author=author, author_is_bot=bot, body="x", author_association=association
+        )
+        assert _is_trusted(finding, {"me"}) is trusted
+
+
+class TestGithubFindingShape:
+    def test_sova_inline_thread_keeps_its_suggestion_and_the_reviewers_reply(self) -> None:
+        finding = ReviewFinding(
+            ref="thread:T1",
+            kind="thread",
+            author="sova-bot",
+            author_is_bot=True,
+            body="**[HIGH] bug**: The retry leaks a handle.\n\n**Suggestion**: Close it in finally.",
+            thread_id="T1",
+            path="a.py",
+            line=3,
+            github_id=11,
+            reply="Still leaks on timeout.",
+        )
+        out = _github_finding(finding)
+        assert out["description"] == "The retry leaks a handle.\n\nThe reviewer's latest reply: Still leaks on timeout."
+        assert out["suggestion"] == "Close it in finally."
+        assert out["thread_id"] == "T1"
+        assert out["comment_id"] == 11

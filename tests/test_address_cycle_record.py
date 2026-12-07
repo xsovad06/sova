@@ -23,6 +23,7 @@ from sova.adapters.external_reviews import (
     reply_to_review_thread,
     resolve_review_thread,
 )
+from sova.adapters.review_threads import ReviewFinding, ReviewSnapshot
 from sova.config.models import PipelineDefinitions, ProjectConfig
 from sova.core.context import ADDRESS_CYCLE_KEY, ExecutionContext
 from sova.core.steps import STEP_REGISTRY
@@ -31,8 +32,6 @@ from sova.core.steps.address_review import (
     _addressed_thread_ids,
     _has_pending_docs,
     _inline_comment_entry,
-    _load_all_findings,
-    _load_findings_from_github_reviews,
     _load_inline_review_comments,
     _thread_ids_for_comments,
 )
@@ -42,8 +41,11 @@ from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.git.head_ci import PENDING, HeadCiState
 from sova.llm.models import LLMResult
-from sova.roles._review_format import format_review_body
 from sova.utils.shell import ShellResult
+from tests.core_helpers import empty_review_snapshot
+
+# The address-review step reads the PR head before it collects the findings.
+pytestmark = pytest.mark.usefixtures("stub_pr_head")
 
 _PENDING_CI = HeadCiState(PENDING)
 
@@ -207,43 +209,6 @@ class TestThreadIdsForComments:
             assert await _thread_ids_for_comments(_ctx(tmp_path), {11}) == []
 
 
-class TestHydrationRecordsCommentId:
-    @pytest.fixture(autouse=True)
-    def _no_gh_env_lookup(self):
-        """Hydration resolves the gh identity (``gh auth token --user X``); answer {} instead of spawning gh."""
-        with patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value={})):
-            yield
-
-    @pytest.mark.asyncio
-    async def test_hydrated_finding_carries_the_inline_comment_id(self, tmp_path: Path) -> None:
-        body = format_review_body(
-            [{"file": "a.py", "line": 7, "severity": 9, "category": "bug", "description": "crash on empty input"}],
-            "summary",
-            inline_comment_keys={("a.py", 7)},
-        )
-        reviews = json.dumps([{"user": {"login": "xsovad06", "type": "User"}, "state": "COMMENTED", "body": body}])
-        comments = json.dumps(
-            [
-                {
-                    "id": 555,
-                    "user": {"login": "xsovad06", "type": "User"},
-                    "path": "a.py",
-                    "line": 7,
-                    "body": "**[CRITICAL] bug**: crash on empty input",
-                }
-            ]
-        )
-        with patch(
-            "sova.core.steps.address_review.run",
-            new=AsyncMock(
-                side_effect=[MagicMock(success=True, stdout=reviews), MagicMock(success=True, stdout=comments)]
-            ),
-        ):
-            findings = await _load_findings_from_github_reviews(_ctx(tmp_path))
-
-        assert [f["comment_id"] for f in findings] == [555]
-
-
 class TestAddressReviewRecordsTheCycle:
     @pytest.fixture(autouse=True)
     def _no_thread_lookup(self):
@@ -252,16 +217,32 @@ class TestAddressReviewRecordsTheCycle:
             yield
 
     @staticmethod
-    def _patches(findings: list[dict], cr: tuple[list[dict], list[str]] = ([], [])):
+    def _cr(path: str, line: int, body: str, thread_id: str) -> ReviewFinding:
+        """An open CodeRabbit thread as the shared collector reports it."""
+        return ReviewFinding(
+            ref=f"thread:{thread_id}",
+            kind="thread",
+            author="coderabbitai",
+            author_is_bot=True,
+            body=body,
+            thread_id=thread_id,
+            path=path,
+            line=line,
+        )
+
+    @staticmethod
+    def _patches(findings: list[dict], cr: tuple[ReviewFinding, ...] = ()):
         handoff = MagicMock()
         handoff.details = {"findings": findings}
+        handoff.created_at = ""
+        snapshot = ReviewSnapshot(findings=list(cr), threads={}, reviews=[])
         return (
             patch(
                 "sova.core.steps.address_review.run",
                 new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123\n")),
             ),
-            patch("sova.core.steps.address_review.read_handoff_file", return_value=handoff),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=cr)),
+            patch("sova.core.review_findings.read_pr_handoff", return_value=handoff),
+            patch("sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(return_value=snapshot)),
             patch(
                 "sova.core.steps.address_review.dispatch_prompt",
                 new=AsyncMock(return_value=LLMResult(text="Fixed", model="sonnet", cost_usd=Decimal("0.01"))),
@@ -275,8 +256,7 @@ class TestAddressReviewRecordsTheCycle:
             {"file": "a.py", "line": 1, "severity": 7, "description": "from SOVA review", "comment_id": 11},
             {"file": "b.py", "line": 2, "severity": 6, "description": "no thread, review body only"},
         ]
-        cr = ([{"file": "c.py", "line": 3, "description": "cr", "source": "coderabbit"}], ["PRRT_cr", ""])
-        p_run, p_handoff, p_cr, p_dispatch = self._patches(findings, cr)
+        p_run, p_handoff, p_cr, p_dispatch = self._patches(findings, (self._cr("c.py", 3, "cr", "PRRT_cr"),))
         with (
             p_run,
             p_handoff,
@@ -302,9 +282,8 @@ class TestAddressReviewRecordsTheCycle:
             {"file": "a.py", "line": 1, "severity": 7, "description": injection, "comment_id": 11},
             {"file": "b.py", "line": 2, "severity": 7, "description": "plain bug", "comment_id": 22},
         ]
-        cr_bad = {"file": "c.py", "line": 3, "description": injection, "source": "coderabbit", "thread_id": "PRRT_bad"}
-        cr_ok = {"file": "d.py", "line": 4, "description": "plain", "source": "coderabbit", "thread_id": "PRRT_ok"}
-        p_run, p_handoff, p_cr, p_dispatch = self._patches(findings, ([cr_bad, cr_ok], ["PRRT_bad", "PRRT_ok"]))
+        cr = (self._cr("c.py", 3, injection, "PRRT_bad"), self._cr("d.py", 4, "plain", "PRRT_ok"))
+        p_run, p_handoff, p_cr, p_dispatch = self._patches(findings, cr)
         mapped = AsyncMock(side_effect=lambda _ctx, comment_ids, _threads: [f"PRRT_{c}" for c in sorted(comment_ids)])
         with (
             p_run,
@@ -317,7 +296,12 @@ class TestAddressReviewRecordsTheCycle:
 
         assert result.success
         assert ctx.addressed_review_thread_ids == ["PRRT_ok", "PRRT_22"]
-        assert [f["description"] for f in ctx.addressed_review_findings] == ["plain bug", "plain"]
+        acted = [f for f in ctx.addressed_review_findings if not f.get("needs_assessment")]
+        assert [f["description"] for f in acted] == ["plain", "plain bug"]
+        # The withheld findings stay visible as open rows asking for the operator's assessment.
+        held = [f for f in ctx.addressed_review_findings if f.get("needs_assessment")]
+        assert [f["description"] for f in held] == [injection, injection]
+        assert all(f["action"].startswith("Open: needs operator assessment") for f in held)
 
     @pytest.mark.asyncio
     async def test_rerun_keeps_the_base_head_already_recorded(self, tmp_path: Path) -> None:
@@ -344,7 +328,6 @@ class TestAddressReviewRecordsTheCycle:
             p_dispatch,
             patch("sova.core.steps.address_review._load_review_findings_from_db", new=AsyncMock(return_value=[])),
             patch("sova.core.steps.address_review._load_review_findings_by_issue", new=AsyncMock(return_value=[])),
-            patch("sova.core.steps.address_review._load_findings_from_github_reviews", new=AsyncMock(return_value=[])),
         ):
             result = await AddressReviewStep().execute(ctx)
 
@@ -687,7 +670,7 @@ class TestAddressedThreadIdsFromHandoffFindings:
 
     @pytest.mark.asyncio
     async def test_end_to_end_from_the_reviewer_task_run(self, tmp_path: Path) -> None:
-        """Findings loaded from the latest reviewer run (the normal chain) still reach addressed_review_thread_ids."""
+        """Findings loaded from the PR's latest reviewer run (the normal chain) reach addressed_review_thread_ids."""
         ctx = _ctx(tmp_path, worktree_dir=tmp_path / "wt")
         findings = [{"file": "a.py", "line": 3, "severity": 8, "description": "bug"}]
         inline = {("a.py", 3): [("bug", "", True, 101)]}
@@ -698,13 +681,11 @@ class TestAddressedThreadIdsFromHandoffFindings:
                 "sova.core.steps.address_review.run",
                 new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123\n")),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=[]),
-            patch("sova.core.steps.address_review._load_review_findings_from_db", new=AsyncMock(return_value=[])),
+            patch("sova.core.review_findings.read_pr_handoff", return_value=None),
+            patch("sova.core.review_findings._db_reviewer_findings", new=AsyncMock(return_value=findings)),
             patch(
-                "sova.core.steps.address_review._load_review_findings_by_issue",
-                new=AsyncMock(return_value=findings),
+                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
             ),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
             patch("sova.core.steps.address_review._load_inline_review_comments", new=AsyncMock(return_value=inline)),
             patch("sova.adapters.external_reviews.fetch_review_threads", new=AsyncMock(return_value=threads)),
             patch(
@@ -727,8 +708,10 @@ class TestAddressedThreadIdsFromHandoffFindings:
                 "sova.core.steps.address_review.run",
                 new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123\n")),
             ),
-            patch("sova.core.steps.address_review._load_review_findings", return_value=findings),
-            patch("sova.core.steps.address_review._load_coderabbit_findings", new=AsyncMock(return_value=([], []))),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=findings)),
+            patch(
+                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
+            ),
             patch("sova.core.steps.address_review._thread_ids_for_comments", new=AsyncMock(return_value=["PRRT_101"])),
             patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock(side_effect=RuntimeError("boom"))),
         ):
@@ -766,47 +749,6 @@ class TestAddressedThreadIds:
         with patch("sova.core.steps.address_review._thread_ids_for_comments", new=AsyncMock()) as mock_map:
             assert await _addressed_thread_ids(_ctx(tmp_path), [{"file": "a.py"}], ["t1"]) == ["t1"]
         mock_map.assert_not_awaited()
-
-
-class TestLoadAllFindings:
-    @pytest.mark.asyncio
-    async def test_first_non_empty_source_wins_and_coderabbit_is_appended(self, tmp_path: Path) -> None:
-        with (
-            patch("sova.core.steps.address_review._load_review_findings", return_value=[]),
-            patch("sova.core.steps.address_review._load_review_findings_from_db", new=AsyncMock(return_value=[])),
-            patch(
-                "sova.core.steps.address_review._load_review_findings_by_issue",
-                new=AsyncMock(return_value=[{"id": "issue"}]),
-            ),
-            patch("sova.core.steps.address_review._load_findings_from_github_reviews", new=AsyncMock()) as gh,
-            patch(
-                "sova.core.steps.address_review._load_coderabbit_findings",
-                new=AsyncMock(return_value=([{"id": "cr"}], ["t1"])),
-            ),
-        ):
-            findings, thread_ids = await _load_all_findings(_ctx(tmp_path))
-        assert findings == [{"id": "issue"}, {"id": "cr"}]
-        assert thread_ids == ["t1"]
-        gh.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_falls_back_to_github_reviews(self, tmp_path: Path) -> None:
-        with (
-            patch("sova.core.steps.address_review._load_review_findings", return_value=[]),
-            patch("sova.core.steps.address_review._load_review_findings_from_db", new=AsyncMock(return_value=[])),
-            patch("sova.core.steps.address_review._load_review_findings_by_issue", new=AsyncMock(return_value=[])),
-            patch(
-                "sova.core.steps.address_review._load_findings_from_github_reviews",
-                new=AsyncMock(return_value=[{"id": "gh"}]),
-            ),
-            patch(
-                "sova.core.steps.address_review._load_coderabbit_findings",
-                new=AsyncMock(return_value=([], [])),
-            ),
-        ):
-            findings, thread_ids = await _load_all_findings(_ctx(tmp_path))
-        assert findings == [{"id": "gh"}]
-        assert thread_ids == []
 
 
 class TestResumeRestoresTheCycle:

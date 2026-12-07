@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
+from tests.core_helpers import empty_review_snapshot
+
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
@@ -1232,10 +1234,8 @@ async def test_address_review_logs_spec_compression(tmp_path: Path) -> None:
         patch("sova.core.steps.address_review.run", new_callable=AsyncMock) as mock_run,
         patch("sova.core.steps.address_review.dispatch_prompt", new_callable=AsyncMock, return_value=mock_result),
         patch(
-            "sova.core.steps.address_review._load_coderabbit_findings",
-            new_callable=AsyncMock,
-            return_value=([], []),
-        ),
+            "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
+        ) as snapshot,
         patch(
             "sova.core.steps.address_review._load_review_findings",
             return_value=[{"file": "a.py", "severity": 5, "category": "bug", "description": "Issue"}],
@@ -1246,6 +1246,8 @@ async def test_address_review_logs_spec_compression(tmp_path: Path) -> None:
 
     assert result.success is True
     assert "Addressed 1 review finding" in result.summary
+    # A run with no PR reads only the handoff: GitHub is never asked.
+    snapshot.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

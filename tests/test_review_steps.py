@@ -12,13 +12,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from sova.adapters.review_threads import REPLY_MARKER, DismissOutcome, ReviewSnapshot, build_findings
+from sova.adapters.review_threads import REPLY_MARKER, DismissOutcome, ReviewFinding, ReviewSnapshot, build_findings
 from sova.git.head_ci import PASSING, PENDING, HeadCiState
-from tests.core_helpers import _make_ctx
+from tests.core_helpers import _make_ctx, empty_review_snapshot
 
 # Every test in this module runs against the shared per-worker in-memory DB
 # (see ``tests/conftest.py:reset_db_rows``).
-pytestmark = pytest.mark.usefixtures("reset_db_rows")
+pytestmark = pytest.mark.usefixtures("reset_db_rows", "stub_pr_head")
 
 
 @pytest.fixture(autouse=True)
@@ -50,9 +50,7 @@ class TestAddressReviewStep:
         with (
             patch("sova.core.steps.address_review.run", new_callable=AsyncMock) as mock_run,
             patch(
-                "sova.core.steps.address_review._load_coderabbit_findings",
-                new_callable=AsyncMock,
-                return_value=([], []),
+                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
             ),
         ):
             mock_run.return_value = MagicMock(success=True, stdout="abc123")
@@ -60,589 +58,6 @@ class TestAddressReviewStep:
 
         assert result.success
         assert "No review findings" in result.summary
-
-
-class TestParseReviewBody:
-    """Tests for _parse_review_body, which parses the ### Findings / ### Advisory
-
-    markdown format emitted by sova.roles._review_format.format_review_body().
-    """
-
-    def test_structured_finding(self) -> None:
-        from sova.core.steps.address_review import _parse_review_body
-        from sova.roles._review_format import format_review_body
-
-        body = format_review_body(
-            [
-                {
-                    "file": "sova/core/steps/commit.py",
-                    "line": 42,
-                    "severity": 9,
-                    "category": "correctness",
-                    "description": "The variable could be None when accessed.",
-                    "suggestion": "Add an explicit None check before use.",
-                }
-            ],
-            "summary",
-        )
-        findings = _parse_review_body(body)
-        assert len(findings) == 1
-        assert findings[0]["severity"] == 9
-        assert findings[0]["category"] == "correctness"
-        assert findings[0]["file"] == "sova/core/steps/commit.py"
-        assert findings[0]["line"] == 42
-        assert "None" in findings[0]["description"]
-        assert "check" in findings[0]["suggestion"]
-
-    def test_critical_severity(self) -> None:
-        from sova.core.steps.address_review import _parse_review_body
-        from sova.roles._review_format import format_review_body
-
-        body = format_review_body(
-            [{"file": "app.py", "line": 10, "severity": 10, "category": "security", "description": "SQL injection"}],
-            "summary",
-        )
-        findings = _parse_review_body(body)
-        assert len(findings) == 1
-        assert findings[0]["severity"] == 10
-
-    def test_unstructured_fallback(self) -> None:
-        from sova.core.steps.address_review import _parse_review_body
-
-        body = "This code has several issues that need addressing. " * 3
-        findings = _parse_review_body(body)
-        assert len(findings) == 1
-        assert findings[0]["category"] == "review"
-        assert findings[0]["severity"] == 7
-
-    def test_short_body_returns_empty(self) -> None:
-        from sova.core.steps.address_review import _parse_review_body
-
-        findings = _parse_review_body("LGTM")
-        assert findings == []
-
-    def test_empty_body_returns_empty(self) -> None:
-        from sova.core.steps.address_review import _parse_review_body
-
-        findings = _parse_review_body("")
-        assert findings == []
-
-    def test_no_findings_structured_body_returns_empty_not_fallback(self) -> None:
-        """A body with a ### Findings section but zero findings parses empty, not the single-finding fallback."""
-        from sova.core.steps.address_review import _parse_review_body
-        from sova.roles._review_format import format_review_body
-
-        body = format_review_body([], "Review of changes.")
-        assert "No issues found after thorough review." in body
-        findings = _parse_review_body(body)
-        assert findings == []
-
-    def test_advisory_only_findings_still_parsed(self) -> None:
-        """A body with only advisory findings (no blocking ones) must still parse them."""
-        from sova.core.steps.address_review import _parse_review_body
-        from sova.roles._review_format import format_review_body
-
-        body = format_review_body(
-            [{"file": "a.py", "line": 1, "severity": 1, "category": "style", "description": "nitpick"}],
-            "summary",
-        )
-        findings = _parse_review_body(body)
-        assert len(findings) == 1
-        assert findings[0]["description"] == "nitpick"
-        assert findings[0]["severity"] == 1
-
-    def test_colon_in_windows_style_file_path_does_not_break_location(self) -> None:
-        from sova.core.steps.address_review import _parse_review_body
-        from sova.roles._review_format import format_review_body
-
-        body = format_review_body(
-            [
-                {
-                    "file": r"C:\repo\foo.py",
-                    "line": None,
-                    "severity": 9,
-                    "category": "correctness",
-                    "description": "Something is wrong.",
-                }
-            ],
-            "summary",
-        )
-        findings = _parse_review_body(body)
-        assert len(findings) == 1
-        assert findings[0]["file"] == r"C:\repo\foo.py"
-        assert findings[0]["line"] is None
-
-    def test_multiple_findings(self) -> None:
-        from sova.core.steps.address_review import _parse_review_body
-        from sova.roles._review_format import format_review_body
-
-        body = format_review_body(
-            [
-                {"file": "a.py", "line": 1, "severity": 9, "category": "correctness", "description": "First issue"},
-                {"file": "b.py", "line": 2, "severity": 1, "category": "style", "description": "Second issue"},
-            ],
-            "summary",
-        )
-        findings = _parse_review_body(body)
-        assert len(findings) == 2
-        severities = {f["severity"] for f in findings}
-        assert severities == {9, 1}
-
-    def test_multi_word_category(self) -> None:
-        from sova.core.steps.address_review import _parse_review_body
-        from sova.roles._review_format import format_review_body
-
-        body = format_review_body(
-            [
-                {
-                    "file": "sova/core/context.py",
-                    "line": 55,
-                    "severity": 9,
-                    "category": "type safety",
-                    "description": "Missing type annotation",
-                }
-            ],
-            "summary",
-        )
-        findings = _parse_review_body(body)
-        assert len(findings) == 1
-        assert findings[0]["category"] == "type safety"
-        assert findings[0]["severity"] == 9
-
-    def test_collapsed_inline_comment_reference_still_parses(self) -> None:
-        """A one-line 'see inline comment above' entry still yields a finding dict."""
-        from sova.core.steps.address_review import _parse_review_body
-        from sova.roles._review_format import format_review_body
-
-        body = format_review_body(
-            [{"file": "a.py", "line": 10, "severity": 9, "category": "bug", "description": "crash"}],
-            "summary",
-            inline_comment_keys={("a.py", 10)},
-        )
-        findings = _parse_review_body(body)
-        assert len(findings) == 1
-        assert findings[0]["file"] == "a.py"
-        assert findings[0]["line"] == 10
-        assert findings[0]["severity"] == 9
-
-    def test_line_range_location_preserves_file_path(self) -> None:
-        """A legacy 'Location: foo.py:10-15' keeps the file path and leaves the line unknown."""
-        from sova.core.steps.address_review import _parse_review_body
-
-        # The legacy format's separator is a literal dash pair, assembled here
-        # because invariants/no-double-dash.sh rejects it as added prose.
-        sep = "-" * 2
-        body = f"[HIGH] Correctness {sep} Range location\nLocation: foo.py:10-15\nProblem: Something is wrong."
-        findings = _parse_review_body(body)
-        assert len(findings) == 1
-        assert findings[0]["file"] == "foo.py"
-        assert findings[0]["line"] is None
-
-    def test_human_findings_heading_is_not_silently_dropped(self) -> None:
-        """A non-SOVA body using a '### Findings' heading falls back instead of parsing to zero."""
-        from sova.core.steps.address_review import _parse_review_body
-
-        body = (
-            "### Findings\n\n"
-            "* The retry loop never resets its counter, so a transient failure "
-            "permanently exhausts the budget.\n"
-            "* The new config key is not registered in settings_meta.py.\n"
-        )
-        findings = _parse_review_body(body)
-        assert len(findings) == 1
-        assert "retry loop never resets" in findings[0]["description"]
-
-    def test_sova_body_with_no_findings_is_trusted_as_empty(self) -> None:
-        """The marker proves SOVA wrote the body, so an empty Findings section means empty."""
-        from sova.core.steps.address_review import _parse_review_body
-        from sova.roles._review_format import format_review_body
-
-        body = format_review_body([], "A long enough summary to clear the 50-character fallback threshold.")
-        assert "<!-- sova-review:" in body
-        assert _parse_review_body(body) == []
-
-
-# ---------------------------------------------------------------------------
-def _gh_reviews_json(*reviews: dict) -> str:
-    """Build a JSON string mimicking ``gh api repos/.../pulls/N/reviews``."""
-    return json.dumps(reviews)
-
-
-class TestHydrateCollapsedFindings:
-    """Tests for recovering collapsed finding text from inline PR review comments."""
-
-    @pytest.fixture(autouse=True)
-    def _trust_dev(self):
-        """Reviews and inline comments by ``dev`` are the trusted reviewer's (the loader imports the helper inside
-        its body, so the source module is patched)."""
-        with patch("sova.utils.gh.get_active_gh_user", new=AsyncMock(return_value="dev")):
-            yield
-
-    def test_parse_inline_comment_body_splits_sova_shape(self) -> None:
-        from sova.core.steps.address_review import _parse_inline_comment_body
-
-        description, suggestion = _parse_inline_comment_body(
-            "**[CRITICAL] bug**: The counter is never reset.\n\n**Suggestion**: Reset it in the finally block."
-        )
-        assert description == "The counter is never reset."
-        assert suggestion == "Reset it in the finally block."
-
-    def test_parse_inline_comment_body_keeps_human_text_whole(self) -> None:
-        from sova.core.steps.address_review import _parse_inline_comment_body
-
-        description, suggestion = _parse_inline_comment_body("This looks wrong to me, can you double check?")
-        assert description == "This looks wrong to me, can you double check?"
-        assert suggestion == ""
-
-    async def test_collapsed_finding_is_hydrated_from_inline_comment(self, tmp_path: Path) -> None:
-        """A 'see inline comment above' body entry gets its real text back from the inline comment."""
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-        from sova.roles._review_format import format_review_body
-
-        ctx = _make_ctx(tmp_path, pr_number=11)
-        body = format_review_body(
-            [{"file": "a.py", "line": 7, "severity": 9, "category": "bug", "description": "crash on empty input"}],
-            "summary",
-            inline_comment_keys={("a.py", 7)},
-        )
-        reviews_json = _gh_reviews_json({"user": {"login": "dev", "type": "User"}, "state": "COMMENTED", "body": body})
-        comments_json = json.dumps(
-            [
-                {
-                    "user": {"login": "dev", "type": "User"},
-                    "path": "a.py",
-                    "line": 7,
-                    "body": "**[CRITICAL] bug**: crash on empty input\n\n**Suggestion**: guard the empty case",
-                },
-                {
-                    "user": {"login": "coderabbitai", "type": "Bot"},
-                    "path": "a.py",
-                    "line": 7,
-                    "body": "bot noise that must not win",
-                },
-            ]
-        )
-        with patch(
-            "sova.core.steps.address_review.run",
-            new_callable=AsyncMock,
-            side_effect=[
-                MagicMock(success=True, stdout=reviews_json),
-                MagicMock(success=True, stdout=comments_json),
-            ],
-        ):
-            findings = await _load_findings_from_github_reviews(ctx)
-
-        assert len(findings) == 1
-        assert findings[0]["description"] == "crash on empty input"
-        assert findings[0]["suggestion"] == "guard the empty case"
-
-    async def test_unhydratable_stub_keeps_its_reference(self, tmp_path: Path) -> None:
-        """A stub with no matching inline comment keeps the stub rather than becoming empty."""
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-        from sova.roles._review_format import format_review_body
-        from sova.utils.review_markers import INLINE_COMMENT_STUB
-
-        ctx = _make_ctx(tmp_path, pr_number=12)
-        body = format_review_body(
-            [{"file": "a.py", "line": 7, "severity": 9, "category": "bug", "description": "crash"}],
-            "summary",
-            inline_comment_keys={("a.py", 7)},
-        )
-        reviews_json = _gh_reviews_json({"user": {"login": "dev", "type": "User"}, "state": "COMMENTED", "body": body})
-        with patch(
-            "sova.core.steps.address_review.run",
-            new_callable=AsyncMock,
-            side_effect=[
-                MagicMock(success=True, stdout=reviews_json),
-                MagicMock(success=False, stdout=""),
-            ],
-        ):
-            findings = await _load_findings_from_github_reviews(ctx)
-
-        assert len(findings) == 1
-        assert findings[0]["description"] == INLINE_COMMENT_STUB
-
-    async def test_no_stub_means_no_inline_comment_fetch(self, tmp_path: Path) -> None:
-        """An uncollapsed body never spends a second API call on inline comments."""
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-        from sova.roles._review_format import format_review_body
-
-        ctx = _make_ctx(tmp_path, pr_number=13)
-        body = format_review_body(
-            [{"file": "a.py", "line": 7, "severity": 9, "category": "bug", "description": "crash"}],
-            "summary",
-        )
-        reviews_json = _gh_reviews_json({"user": {"login": "dev", "type": "User"}, "state": "COMMENTED", "body": body})
-        mock_run = AsyncMock(return_value=MagicMock(success=True, stdout=reviews_json))
-        with patch("sova.core.steps.address_review.run", mock_run):
-            findings = await _load_findings_from_github_reviews(ctx)
-
-        assert mock_run.await_count == 1
-        assert findings[0]["description"] == "crash"
-
-    async def test_hydrates_from_concatenated_paginated_comments(self, tmp_path: Path) -> None:
-        """`gh api --paginate` emits one JSON array per page; a >30-comment PR concatenates them."""
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-        from sova.roles._review_format import format_review_body
-
-        ctx = _make_ctx(tmp_path, pr_number=14)
-        body = format_review_body(
-            [{"file": "a.py", "line": 7, "severity": 9, "category": "bug", "description": "crash"}],
-            "summary",
-            inline_comment_keys={("a.py", 7)},
-        )
-        reviews_json = _gh_reviews_json({"user": {"login": "dev", "type": "User"}, "state": "COMMENTED", "body": body})
-        page_one = json.dumps(
-            [{"user": {"login": "noise", "type": "User"}, "path": "b.py", "line": 1, "body": "unrelated"}]
-        )
-        page_two = json.dumps(
-            [{"user": {"login": "dev", "type": "User"}, "path": "a.py", "line": 7, "body": "**[CRITICAL] bug**: crash"}]
-        )
-        with patch(
-            "sova.core.steps.address_review.run",
-            new_callable=AsyncMock,
-            side_effect=[
-                MagicMock(success=True, stdout=reviews_json),
-                MagicMock(success=True, stdout=page_one + page_two),
-            ],
-        ):
-            findings = await _load_findings_from_github_reviews(ctx)
-
-        assert findings[0]["description"] == "crash"
-
-    def test_parse_paginated_gh_json_keeps_pages_before_truncation(self) -> None:
-        """A truncated trailing page must not discard the earlier, fully-decoded pages."""
-        from sova.core.steps.address_review import _parse_paginated_gh_json
-
-        page_one = json.dumps([{"id": 1}])
-        truncated_page_two = '[{"id": 2}'
-
-        result = _parse_paginated_gh_json(page_one + truncated_page_two)
-
-        assert result == [{"id": 1}]
-
-    async def test_hydrates_despite_null_user_comment(self, tmp_path: Path) -> None:
-        """A `"user": null` comment (deleted/ghost author) must not abort hydration for the whole PR."""
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-        from sova.roles._review_format import format_review_body
-
-        ctx = _make_ctx(tmp_path, pr_number=15)
-        body = format_review_body(
-            [{"file": "a.py", "line": 7, "severity": 9, "category": "bug", "description": "crash"}],
-            "summary",
-            inline_comment_keys={("a.py", 7)},
-        )
-        reviews_json = _gh_reviews_json({"user": {"login": "dev", "type": "User"}, "state": "COMMENTED", "body": body})
-        comments_json = json.dumps(
-            [
-                {"user": None, "path": "b.py", "line": 3, "body": "ghost author comment"},
-                {
-                    "user": {"login": "dev", "type": "User"},
-                    "path": "a.py",
-                    "line": 7,
-                    "body": "**[CRITICAL] bug**: crash",
-                },
-            ]
-        )
-        with patch(
-            "sova.core.steps.address_review.run",
-            new_callable=AsyncMock,
-            side_effect=[
-                MagicMock(success=True, stdout=reviews_json),
-                MagicMock(success=True, stdout=comments_json),
-            ],
-        ):
-            findings = await _load_findings_from_github_reviews(ctx)
-
-        assert findings[0]["description"] == "crash"
-
-    async def test_sova_shaped_comment_wins_over_human_note_at_same_location(self, tmp_path: Path) -> None:
-        """A human's top-level note at the same (path, line) must not outrank SOVA's own comment."""
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-        from sova.roles._review_format import format_review_body
-
-        ctx = _make_ctx(tmp_path, pr_number=16)
-        body = format_review_body(
-            [{"file": "a.py", "line": 7, "severity": 9, "category": "bug", "description": "crash"}],
-            "summary",
-            inline_comment_keys={("a.py", 7)},
-        )
-        reviews_json = _gh_reviews_json({"user": {"login": "dev", "type": "User"}, "state": "COMMENTED", "body": body})
-        comments_json = json.dumps(
-            [
-                {
-                    "user": {"login": "human", "type": "User"},
-                    "author_association": "COLLABORATOR",
-                    "path": "a.py",
-                    "line": 7,
-                    "body": "unrelated note",
-                },
-                {
-                    "user": {"login": "dev", "type": "User"},
-                    "path": "a.py",
-                    "line": 7,
-                    "body": "**[CRITICAL] bug**: crash",
-                },
-            ]
-        )
-        with patch(
-            "sova.core.steps.address_review.run",
-            new_callable=AsyncMock,
-            side_effect=[
-                MagicMock(success=True, stdout=reviews_json),
-                MagicMock(success=True, stdout=comments_json),
-            ],
-        ):
-            findings = await _load_findings_from_github_reviews(ctx)
-
-        assert findings[0]["description"] == "crash"
-
-    async def test_two_matching_comments_at_same_location_stay_ambiguous(self, tmp_path: Path) -> None:
-        """Two distinct findings landing on the same (path, line) keep the stub rather than guess."""
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-        from sova.roles._review_format import format_review_body
-        from sova.utils.review_markers import INLINE_COMMENT_STUB
-
-        ctx = _make_ctx(tmp_path, pr_number=17)
-        body = format_review_body(
-            [{"file": "a.py", "line": 7, "severity": 9, "category": "bug", "description": "crash"}],
-            "summary",
-            inline_comment_keys={("a.py", 7)},
-        )
-        reviews_json = _gh_reviews_json({"user": {"login": "dev", "type": "User"}, "state": "COMMENTED", "body": body})
-        comments_json = json.dumps(
-            [
-                {
-                    "user": {"login": "dev", "type": "User"},
-                    "path": "a.py",
-                    "line": 7,
-                    "body": "**[CRITICAL] bug**: crash",
-                },
-                {
-                    "user": {"login": "dev", "type": "User"},
-                    "path": "a.py",
-                    "line": 7,
-                    "body": "**[HIGH] security**: leak",
-                },
-            ]
-        )
-        with patch(
-            "sova.core.steps.address_review.run",
-            new_callable=AsyncMock,
-            side_effect=[
-                MagicMock(success=True, stdout=reviews_json),
-                MagicMock(success=True, stdout=comments_json),
-            ],
-        ):
-            findings = await _load_findings_from_github_reviews(ctx)
-
-        assert findings[0]["description"] == INLINE_COMMENT_STUB
-
-
-class TestLoadFindingsFromGithubReviews:
-    """Tests for _load_findings_from_github_reviews (calls gh api directly)."""
-
-    @pytest.fixture(autouse=True)
-    def _trust_dev(self):
-        """Reviews and inline comments by ``dev`` are the trusted reviewer's (the loader imports the helper inside
-        its body, so the source module is patched)."""
-        with patch("sova.utils.gh.get_active_gh_user", new=AsyncMock(return_value="dev")):
-            yield
-
-    def _patch_run(self, gh_json: str):
-        return patch(
-            "sova.core.steps.address_review.run",
-            new_callable=AsyncMock,
-            return_value=MagicMock(success=True, stdout=gh_json),
-        )
-
-    async def test_filters_bot_reviews(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-        from sova.roles._review_format import format_review_body
-
-        ctx = _make_ctx(tmp_path, pr_number=10)
-        real_body = format_review_body(
-            [{"file": "a.py", "line": 1, "severity": 9, "category": "bug", "description": "real issue"}],
-            "summary",
-        )
-        gh_json = _gh_reviews_json(
-            {"user": {"login": "bot", "type": "Bot"}, "state": "COMMENTED", "body": real_body},
-            {
-                "user": {"login": "dev", "type": "User"},
-                "state": "COMMENTED",
-                "body": real_body,
-            },
-        )
-        with self._patch_run(gh_json):
-            findings = await _load_findings_from_github_reviews(ctx)
-        assert len(findings) == 1
-        assert findings[0]["description"] == "real issue"
-
-    async def test_filters_dismissed_reviews(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-        from sova.roles._review_format import format_review_body
-
-        ctx = _make_ctx(tmp_path, pr_number=10)
-        body = format_review_body(
-            [{"file": "a.py", "line": 1, "severity": 9, "category": "bug", "description": "old issue"}],
-            "summary",
-        )
-        gh_json = _gh_reviews_json(
-            {"user": {"login": "dev", "type": "User"}, "state": "DISMISSED", "body": body},
-        )
-        with self._patch_run(gh_json):
-            findings = await _load_findings_from_github_reviews(ctx)
-        assert findings == []
-
-    async def test_filters_empty_body(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-
-        ctx = _make_ctx(tmp_path, pr_number=10)
-        gh_json = _gh_reviews_json(
-            {"user": {"login": "dev", "type": "User"}, "state": "COMMENTED", "body": "  "},
-        )
-        with self._patch_run(gh_json):
-            findings = await _load_findings_from_github_reviews(ctx)
-        assert findings == []
-
-    async def test_gh_api_failure_returns_empty(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-
-        ctx = _make_ctx(tmp_path, pr_number=10)
-        mock_result = MagicMock(success=False, stdout="", stderr="API error")
-        with patch(
-            "sova.core.steps.address_review.run",
-            new_callable=AsyncMock,
-            return_value=mock_result,
-        ):
-            findings = await _load_findings_from_github_reviews(ctx)
-        assert findings == []
-
-    async def test_freeform_human_review_falls_back_to_single_finding(self, tmp_path: Path) -> None:
-        """A human reviewer's free-text comment (no ### Findings section) is not
-        structured, so it degrades to the single-finding fallback rather than
-        being silently dropped."""
-        from sova.core.steps.address_review import _load_findings_from_github_reviews
-
-        ctx = _make_ctx(tmp_path, pr_number=10)
-        body = (
-            "This has an XSS vulnerability in app.py:42 where unsanitized input "
-            "reaches the response. Please use escape() before rendering it."
-        )
-        gh_json = _gh_reviews_json(
-            {
-                "user": {"login": "reviewer", "type": "User"},
-                "author_association": "COLLABORATOR",
-                "state": "COMMENTED",
-                "body": body,
-            },
-        )
-        with self._patch_run(gh_json):
-            findings = await _load_findings_from_github_reviews(ctx)
-        assert len(findings) == 1
-        assert findings[0]["severity"] == 7
-        assert findings[0]["category"] == "review"
-        assert "XSS" in findings[0]["description"]
 
 
 # ---------------------------------------------------------------------------
@@ -666,11 +81,9 @@ class TestAddressReviewStepExecute:
 
         with (
             patch("sova.core.steps.address_review.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.core.steps.address_review.read_handoff_file", return_value=mock_handoff),
+            patch("sova.core.review_findings.read_pr_handoff", return_value=mock_handoff),
             patch(
-                "sova.core.steps.address_review._load_coderabbit_findings",
-                new_callable=AsyncMock,
-                return_value=([], []),
+                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
             ),
             patch("sova.core.steps.address_review.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
         ):
@@ -695,32 +108,34 @@ class TestAddressReviewStepExecute:
         from sova.llm.models import LLMResult
 
         ctx = _make_ctx(tmp_path, pr_number=42, worktree_dir=tmp_path / "worktree")
+        # A known login of its own: without one the step trusts no GitHub author, CodeRabbit included.
+        ctx.config.github_user = "sova-bot"
         step = AddressReviewStep()
 
         sova_findings = [
             {"file": "foo.py", "severity": 7, "category": "bug", "description": "SOVA finding"},
         ]
         cr_findings = [
-            {
-                "file": "bar.py",
-                "line": 5,
-                "severity": 6,
-                "category": "external-review",
-                "description": "CodeRabbit finding",
-                "suggestion": "",
-                "source": "coderabbit",
-            },
+            ReviewFinding(
+                ref="thread:T1",
+                kind="thread",
+                author="coderabbitai",
+                author_is_bot=True,
+                body="CodeRabbit finding",
+                thread_id="T1",
+                path="bar.py",
+                line=5,
+            )
         ]
         mock_handoff = MagicMock()
         mock_handoff.details = {"findings": sova_findings}
 
         with (
             patch("sova.core.steps.address_review.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.core.steps.address_review.read_handoff_file", return_value=mock_handoff),
+            patch("sova.core.review_findings.read_pr_handoff", return_value=mock_handoff),
             patch(
-                "sova.core.steps.address_review._load_coderabbit_findings",
-                new_callable=AsyncMock,
-                return_value=(cr_findings, ["thread-1"]),
+                "sova.adapters.review_threads.read_review_snapshot",
+                new=AsyncMock(return_value=ReviewSnapshot(findings=cr_findings, threads={}, reviews=[])),
             ),
             patch("sova.core.steps.address_review.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
         ):
@@ -748,11 +163,9 @@ class TestAddressReviewStepExecute:
 
         with (
             patch("sova.core.steps.address_review.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.core.steps.address_review.read_handoff_file", return_value=mock_handoff),
+            patch("sova.core.review_findings.read_pr_handoff", return_value=mock_handoff),
             patch(
-                "sova.core.steps.address_review._load_coderabbit_findings",
-                new_callable=AsyncMock,
-                return_value=([], []),
+                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
             ),
             patch("sova.core.steps.address_review.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
         ):
@@ -776,19 +189,14 @@ class TestAddressReviewStepExecute:
 
         with (
             patch("sova.core.steps.address_review.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.core.steps.address_review.read_handoff_file", return_value=None),
-            patch("sova.core.steps.address_review.read_handoff", new_callable=AsyncMock) as mock_db,
+            patch("sova.core.review_findings.read_pr_handoff", return_value=None),
+            patch("sova.core.review_findings._db_reviewer_findings", new=AsyncMock(return_value=db_findings)),
             patch(
-                "sova.core.steps.address_review._load_coderabbit_findings",
-                new_callable=AsyncMock,
-                return_value=([], []),
+                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
             ),
             patch("sova.core.steps.address_review.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
         ):
             mock_run.return_value = MagicMock(success=True, stdout="abc123")
-            mock_db_handoff = MagicMock()
-            mock_db_handoff.pending_findings = db_findings
-            mock_db.return_value = mock_db_handoff
             mock_invoke.return_value = LLMResult(
                 text="Fixed",
                 model="sonnet",
@@ -813,11 +221,9 @@ class TestAddressReviewStepExecute:
 
         with (
             patch("sova.core.steps.address_review.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.core.steps.address_review.read_handoff_file", return_value=mock_handoff),
+            patch("sova.core.review_findings.read_pr_handoff", return_value=mock_handoff),
             patch(
-                "sova.core.steps.address_review._load_coderabbit_findings",
-                new_callable=AsyncMock,
-                return_value=([], []),
+                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
             ),
             patch("sova.core.steps.address_review.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
         ):
@@ -992,8 +398,8 @@ class TestAddressReviewHelpers:
         assert len(findings) == 1
         assert findings[0]["file"] == "a.py"
 
-    async def test_execute_falls_back_to_issue_query(self, tmp_path: Path) -> None:
-        """When file and resume_run_id both miss, finds reviewer run by issue."""
+    async def test_execute_falls_back_to_the_prs_reviewer_run(self, tmp_path: Path) -> None:
+        """With no handoff file naming the PR, the PR's most recent reviewer run in the database supplies it."""
         from datetime import datetime, timezone
 
         from sova.core.steps.address_review import AddressReviewStep
@@ -1006,6 +412,7 @@ class TestAddressReviewHelpers:
             session.add(
                 TaskRun(
                     issue_number="201",
+                    pr_number=42,
                     role="reviewer",
                     status="failed",
                     handoff_json={
@@ -1025,11 +432,9 @@ class TestAddressReviewHelpers:
 
         with (
             patch("sova.core.steps.address_review.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.core.steps.address_review.read_handoff_file", return_value=None),
+            patch("sova.core.review_findings.read_pr_handoff", return_value=None),
             patch(
-                "sova.core.steps.address_review._load_coderabbit_findings",
-                new_callable=AsyncMock,
-                return_value=([], []),
+                "sova.adapters.review_threads.read_review_snapshot", new=AsyncMock(side_effect=empty_review_snapshot)
             ),
             patch("sova.core.steps.address_review.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
         ):
@@ -1408,63 +813,3 @@ class TestFetchThreadsWithAuthorsFilter:
             result = await _fetch_coderabbit_threads("user/repo", 42, authors={"x"}, github_user="x")
 
         assert result.thread_ids == []
-
-
-# ---------------------------------------------------------------------------
-# AddressReviewStep: _load_coderabbit_findings
-# ---------------------------------------------------------------------------
-
-
-class TestLoadCoderabbitFindings:
-    @pytest.mark.parametrize(
-        ("rating", "score"),
-        [("CRITICAL", 9), ("MAJOR", 6), ("MINOR", 3), ("TRIVIAL", 2), ("UNEXPECTED", 6)],
-    )
-    async def test_returns_findings_from_external_reviews(self, tmp_path: Path, rating: str, score: int) -> None:
-        from sova.adapters.external_reviews import ExternalFinding
-        from sova.core.steps.address_review import _load_coderabbit_findings
-
-        ctx = _make_ctx(tmp_path, pr_number=42)
-
-        mock_result = MagicMock()
-        mock_result.findings = [
-            ExternalFinding("coderabbit", "foo.py", 10, rating, "Fix this", tool_id="t1"),
-        ]
-        mock_result.thread_ids = ["t1"]
-
-        with patch(
-            "sova.adapters.external_reviews._fetch_coderabbit_threads",
-            new_callable=AsyncMock,
-            return_value=mock_result,
-        ):
-            findings, thread_ids = await _load_coderabbit_findings(ctx)
-
-        assert len(findings) == 1
-        assert findings[0]["file"] == "foo.py"
-        assert findings[0]["source"] == "coderabbit"
-        assert findings[0]["severity"] == score
-        assert thread_ids == ["t1"]
-
-    async def test_returns_empty_without_pr(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import _load_coderabbit_findings
-
-        ctx = _make_ctx(tmp_path)
-        ctx.pr_number = None
-        findings, thread_ids = await _load_coderabbit_findings(ctx)
-        assert findings == []
-        assert thread_ids == []
-
-    async def test_returns_empty_on_exception(self, tmp_path: Path) -> None:
-        from sova.core.steps.address_review import _load_coderabbit_findings
-
-        ctx = _make_ctx(tmp_path, pr_number=42)
-
-        with patch(
-            "sova.adapters.external_reviews._fetch_coderabbit_threads",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("Network error"),
-        ):
-            findings, thread_ids = await _load_coderabbit_findings(ctx)
-
-        assert findings == []
-        assert thread_ids == []

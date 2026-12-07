@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import TypeGuard
+from typing import TYPE_CHECKING, TypeGuard
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -12,19 +12,15 @@ from sova.core.agent_dispatch import dispatch_prompt
 from sova.core.context import ExecutionContext
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.db.session import get_session
-from sova.ipc.handoff import read_handoff, read_handoff_file
+from sova.ipc.handoff import handoff_findings, read_handoff, read_handoff_file
 from sova.llm.guard import sanitize_external_input, scan_prompt
 from sova.llm.payload import trim_payload
-from sova.utils.gh import is_bot_author
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import quote_untrusted
-from sova.utils.review_markers import (
-    INCOMPLETE_REVIEW_CATEGORY,
-    INLINE_COMMENT_STUB,
-    SOVA_ADDRESSED_MARKER_RE,
-    SOVA_VERDICT_MARKER_RE,
-)
 from sova.utils.shell import run
+
+if TYPE_CHECKING:
+    from sova.adapters.review_threads import ReviewFinding, ReviewSnapshot
 
 log = get_logger(component="step.address_review")
 
@@ -37,23 +33,39 @@ log = get_logger(component="step.address_review")
 # one to be addressed.
 _FINDING_TEXT_LIMIT = 8000
 
-# GitHub author associations whose PR reviews count as findings besides the
-# trusted reviewer's own. OWNER and COLLABORATOR have been granted access to the
-# repository; MEMBER means only membership of the owning organization (no push
-# access implied). MEMBER stays because an organization's own reviewers appear
-# as MEMBER when their access comes through a team, and dropping them would
-# discard their reviews; their text is still quoted as data in the fix prompt.
+# GitHub author associations whose findings this step fixes besides its own login's and the named review bots'.
+# OWNER and COLLABORATOR have been granted access to the repository; MEMBER means only membership of the owning
+# organization (no push access implied), kept so an organization's team reviewers count. Every other author's
+# finding is still collected and listed (the shared collector reports one list), but is not acted on here.
 _TRUSTED_REVIEW_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+# The review bots /address-pr trusts by name; any other bot can echo text a PR author controls.
+_TRUSTED_REVIEW_BOTS = frozenset({"coderabbitai", "coderabbit", "sourcery-ai"})
+_CODERABBIT_LOGINS = frozenset({"coderabbitai", "coderabbit"})
+# The severity a finding with no score of its own gets (a person's or an unfamiliar reviewer's), as the whole-body
+# reader gave before; a reviewer's own [low]/[medium]/[high]/[critical] tag maps to a score.
+_DEFAULT_SEVERITY = 7
+# Read from the body's first line once leading HTML comments are removed: Fullsend's inline comment opens with
+# ``<!-- finding:f_... -->`` before its ``**[low]**`` tag.
+_SEVERITY_TAG_RE = re.compile(r"^\W{0,4}\[(critical|high|medium|low)\]", re.IGNORECASE)
+_LEADING_HTML_COMMENTS_RE = re.compile(r"^(?:\s*<!--.*?-->)*\s*", re.DOTALL)
+_SEVERITY_TAGS = {"critical": 9, "high": 7, "medium": 5, "low": 3}
+# A category token placed in the prompt's header line, outside the quoted finding text.
+_CATEGORY_RE = re.compile(r"[a-z0-9][a-z0-9 _-]{0,31}")
+
+
+def _bare_login(login: str) -> str:
+    """A login compared without case or the ``[bot]`` suffix REST gives an app (GraphQL omits it)."""
+    return login.lower().removesuffix("[bot]")
+
+
+def _is_coderabbit(login: str) -> bool:
+    return _bare_login(login) in _CODERABBIT_LOGINS
 
 
 def _load_review_findings(project_dir: Path, issue: str = "") -> list[dict]:
-    """Load review findings from the reviewer's handoff file."""
+    """Load review findings from the reviewer's handoff file (a run with no PR; a PR's handoff is read by PR)."""
     handoff = read_handoff_file(project_dir, issue=issue or None)
-    if handoff is None:
-        return []
-    # "pending_findings" is the canonical key written by ReviewerRole.
-    # "findings" is kept as a legacy fallback for older handoff files.
-    return handoff.details.get("pending_findings") or handoff.details.get("findings", [])
+    return handoff_findings(handoff) if handoff is not None else []
 
 
 async def _load_review_findings_from_db(task_run_id: int | None) -> list[dict]:
@@ -104,7 +116,7 @@ async def _load_review_findings_by_issue(issue_number: str) -> list[dict]:
     return []
 
 
-# Matches a finding line emitted by sova.roles._review_format._format_finding_line():
+# Matches a finding entry of SOVA's own review body, as sova.roles._review_format._format_finding_line() emits it:
 #   - **[HIGH 7/10]** [bug] `path/to/file.py:42`: Description text Fix: suggestion
 # or, for a file-level finding with no line number:
 #   - **[HIGH 7/10]** [bug] `path/to/file.py`: Description text
@@ -112,7 +124,6 @@ _FINDING_LINE_RE = re.compile(
     r"^-\s+\*\*\[\w+\s+(?P<severity>\d+)/10\]\*\*\s*"
     r"\[(?P<category>[^\]]*)\]\s*`(?P<location>[^`]*)`:\s*(?P<rest>.*)$"
 )
-_SECTION_HEADING_RE = re.compile(r"^###\s+(.*)$", re.MULTILINE)
 
 
 _LINE_RANGE_RE = re.compile(r"^\d+\s*-\s*\d+$")
@@ -151,174 +162,6 @@ def _split_location(location: str) -> tuple[str, int | None]:
     if sep and _LINE_RANGE_RE.match(maybe_line):
         return file_path, None
     return location, None
-
-
-def _extract_markdown_sections(body: str) -> dict[str, list[str]]:
-    """Split a markdown body into ``### Heading`` -> list of body-text sections.
-
-    A heading can repeat (e.g. a human-authored summary field that embeds its
-    own ``### Findings`` heading above the real one): accumulating into a list
-    per heading means a duplicate adds findings rather than silently shadowing
-    the genuine section.
-    """
-    headings = list(_SECTION_HEADING_RE.finditer(body))
-    sections: dict[str, list[str]] = {}
-    for i, m in enumerate(headings):
-        start = m.end()
-        end = headings[i + 1].start() if i + 1 < len(headings) else len(body)
-        sections.setdefault(m.group(1).rstrip(), []).append(body[start:end])
-    return sections
-
-
-def _parse_finding_lines(section_text: str) -> list[dict]:
-    """Parse every ``- **[LABEL N/10]** ...`` entry out of one section's text."""
-    findings: list[dict] = []
-    for line in section_text.splitlines():
-        m = _FINDING_LINE_RE.match(line.strip())
-        if not m:
-            continue
-        category = m.group("category").strip().lower()
-        if category == INCOMPLETE_REVIEW_CATEGORY:
-            # A review gap, not a code defect: a developer run cannot fix an unreviewed chunk.
-            continue
-        file_path, line_num = _split_location(m.group("location"))
-        description, suggestion = _split_on_fix_marker(m.group("rest"))
-        findings.append(
-            {
-                "file": file_path,
-                "line": line_num,
-                "severity": int(m.group("severity")),
-                "category": category,
-                "description": description.strip(),
-                "suggestion": suggestion.strip(),
-                "source": "github-review",
-            }
-        )
-    return findings
-
-
-_LEGACY_SEVERITY_MAP = {"CRITICAL": 10, "HIGH": 9, "MEDIUM": 6, "LOW": 3}
-
-# Matches the pre-markdown review shape still found on older PRs and in
-# hand-written human reviews that follow SOVA's original documented layout:
-# a bracketed severity, a category, a dash-dash separator, a description,
-# then optional "Location:", "Problem:", and "Suggestion:" fields.
-_LEGACY_HEADER_PREFIX_RE = re.compile(r"\*{0,2}\[(\w+)\]\s*")
-_LEGACY_BLOCK_SPLIT_RE = re.compile(r"\n(?=\*{0,2}\[(?:CRITICAL|HIGH|MEDIUM|LOW)\])")
-_LEGACY_LOCATION_RE = re.compile(r"Location:\s*(\S+?)(?:\n|$)")
-_LEGACY_PROBLEM_RE = re.compile(r"Problem:\s*(.*?)(?:\nSuggestion:|\Z)", re.DOTALL)
-_LEGACY_SUGGESTION_RE = re.compile(r"Suggestion:\s*(.*?)(?:\n\[|```|\Z)", re.DOTALL)
-
-
-def _match_legacy_header(line: str) -> tuple[str, str, str] | None:
-    """Match ``[SEVERITY] category -- description`` on a single line.
-
-    A single backtracking regex for this (lazy category text followed by an
-    atomic whitespace run before the ``--`` separator) rescans a long space
-    run from every position once it fails to find ``--``, which is O(n^2)
-    for a header with no separator. A direct ``str.find`` for the literal
-    ``--`` is unambiguous here and O(n).
-    """
-    prefix_m = _LEGACY_HEADER_PREFIX_RE.match(line)
-    if not prefix_m:
-        return None
-    rest = line[prefix_m.end() :]
-    sep_idx = rest.find("--")
-    if sep_idx == -1:
-        return None
-    category = rest[:sep_idx].strip()
-    if not category or not all(c.isalnum() or c in " _" for c in category):
-        return None
-    description = rest[sep_idx + 2 :].strip().rstrip("*").strip()
-    return prefix_m.group(1), category, description
-
-
-def _parse_legacy_review_body(body: str) -> list[dict]:
-    """Parse the pre-markdown finding shape out of a review body.
-
-    SOVA no longer emits this layout, but review bodies posted before the
-    markdown format landed are still live on open PRs, and a human reviewer
-    may write it by hand. Parsing it is strictly better than degrading the
-    whole body to one opaque finding.
-    """
-    findings: list[dict] = []
-    for block in _LEGACY_BLOCK_SPLIT_RE.split(body):
-        first_line = block.strip().split("\n", 1)[0]
-        header = _match_legacy_header(first_line)
-        if not header:
-            continue
-        severity_key, category, description_fallback = header
-
-        file_path = ""
-        line_num = None
-        loc_m = _LEGACY_LOCATION_RE.search(block)
-        if loc_m:
-            file_path, line_num = _split_location(loc_m.group(1))
-
-        problem_m = _LEGACY_PROBLEM_RE.search(block)
-        suggestion_m = _LEGACY_SUGGESTION_RE.search(block)
-        findings.append(
-            {
-                "file": file_path,
-                "line": line_num,
-                "severity": _LEGACY_SEVERITY_MAP.get(severity_key.upper(), 5),
-                "category": category.lower(),
-                "description": problem_m.group(1).strip() if problem_m else description_fallback,
-                "suggestion": suggestion_m.group(1).strip() if suggestion_m else "",
-                "source": "github-review",
-            }
-        )
-    return findings
-
-
-def _parse_review_body(body: str) -> list[dict]:
-    """Parse structured findings from a single review body.
-
-    Expects the ``### Findings`` / ``### Advisory (not blocking)`` markdown
-    format emitted by ``sova.roles._review_format.format_review_body()``
-    (used for both SOVA's own re-review and the ``/review-pr`` command).
-
-    When no such section is present, the older pre-markdown layout is tried
-    next (see ``_parse_legacy_review_body``), and only a body that matches
-    neither degrades to a single finding carrying the whole text (e.g. a
-    free-text human review comment).
-
-    A section that parses to zero findings is trusted as genuinely empty
-    (e.g. "No issues found after thorough review.") only when the body
-    carries SOVA's own ``<!-- sova-review: -->`` marker, proving the
-    formatter wrote it. A human who happens to write a ``### Findings``
-    heading above prose bullets still falls through to the whole-body
-    fallback rather than having their entire review silently dropped.
-    """
-    sections = _extract_markdown_sections(body)
-    structured_headings = [h for h in sections if h == "Findings" or h.startswith("Advisory")]
-
-    findings: list[dict] = []
-    for heading in structured_headings:
-        for section_text in sections[heading]:
-            findings.extend(_parse_finding_lines(section_text))
-    if findings:
-        return findings
-
-    if structured_headings and SOVA_VERDICT_MARKER_RE.search(body):
-        return []
-
-    legacy = _parse_legacy_review_body(body)
-    if legacy:
-        return legacy
-    if len(body) > 50:
-        return [
-            {
-                "file": "",
-                "line": None,
-                "severity": 7,
-                "category": "review",
-                "description": body,
-                "suggestion": "",
-                "source": "github-review",
-            }
-        ]
-    return []
 
 
 # Matches the inline-comment shape sova.roles._review_comments._format_inline_comment()
@@ -381,23 +224,6 @@ def _is_plain_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-async def _trusted_reviewer_login(ctx: ExecutionContext) -> str:
-    """The lowercased login whose PR reviews are findings, or "" when none resolves.
-
-    Resolved as every ``parse_review_history(trusted_login=...)`` caller does: the configured
-    ``github_user``, else the active gh account.
-    """
-    from sova.utils.gh import get_active_gh_user
-
-    return (ctx.config.github_user or await get_active_gh_user() or "").lower()
-
-
-def _is_trusted_author(item: dict, trusted_login: str) -> bool:
-    """True when a REST review or review comment comes from *trusted_login* or a maintainer association."""
-    login = ((item.get("user") or {}).get("login") or "").lower()
-    return login == trusted_login or item.get("author_association") in _TRUSTED_REVIEW_ASSOCIATIONS
-
-
 def _inline_comment_entry(
     c: object,
 ) -> tuple[tuple[str, int], tuple[str, str, bool, int | None]] | None:
@@ -427,20 +253,11 @@ def _inline_comment_entry(
 
 async def _load_inline_review_comments(
     ctx: ExecutionContext,
-    *,
-    trusted_login: str | None = None,
 ) -> dict[tuple[str, int], list[tuple[str, str, bool, int | None]]]:
     """Fetch non-bot inline PR review comments, keyed by ``(path, line)``.
 
-    With ``trusted_login``, a comment from any other author (outside the maintainer
-    associations) is dropped, because its text would become a finding's text. Only the
-    thread-id lookup passes None: it reads ids, never text, and ``_thread_ids_for_comments()``
+    The thread-id lookup reads their ids, never their text, and ``_thread_ids_for_comments()``
     limits it to this pipeline's own threads.
-
-    A review body collapses any finding that already has its own inline
-    comment down to ``INLINE_COMMENT_STUB``, so the body alone no longer
-    carries that finding's text. This is the other half of that trade: the
-    full text is read back out of the inline comments it was moved into.
 
     Each location maps to a *list* of matches rather than the last one seen:
     two distinct findings can land on the same ``(path, line)``, and a human's
@@ -470,8 +287,6 @@ async def _load_inline_review_comments(
 
         by_location: dict[tuple[str, int], list[tuple[str, str, bool, int | None]]] = {}
         for c in raw:
-            if trusted_login is not None and isinstance(c, dict) and not _is_trusted_author(c, trusted_login):
-                continue
             entry = _inline_comment_entry(c)
             if entry is not None:
                 location, match = entry
@@ -480,182 +295,6 @@ async def _load_inline_review_comments(
     except Exception:  # noqa: BLE001 (best-effort enrichment; the body text still stands in)
         log.warning("address_review.inline_comment_fetch_failed", exc_info=True)
         return {}
-
-
-async def _hydrate_collapsed_findings(ctx: ExecutionContext, findings: list[dict], *, trusted_login: str) -> None:
-    """Replace every ``INLINE_COMMENT_STUB`` description with its inline comment text.
-
-    Only comments by *trusted_login* or a maintainer association are candidates, the same
-    rule the review bodies passed.
-
-    Mutates *findings* in place, also recording the source comment's id as
-    ``comment_id`` so the finding's review thread can be resolved once it is
-    fixed. A stub with no matching inline comment (the
-    comment was deleted, or its line no longer resolves) keeps the stub: it at
-    least tells the addressing agent where to look, which is strictly better
-    than an empty description.
-    """
-    stubs = [f for f in findings if f.get("description") == INLINE_COMMENT_STUB]
-    if not stubs:
-        return
-
-    inline = await _load_inline_review_comments(ctx, trusted_login=trusted_login)
-    if not inline:
-        log.warning("address_review.collapsed_findings_unhydrated", count=len(stubs))
-        return
-
-    hydrated = 0
-    for f in stubs:
-        matches = inline.get((f.get("file") or "", f.get("line")))
-        if not matches:
-            continue
-        # Prefer comments shaped like SOVA's own inline comment: a same-location
-        # human note (which never matches the shape) must not outrank it.
-        sova_shaped = [m for m in matches if m[2]]
-        candidates = sova_shaped or matches
-        if len(candidates) > 1:
-            # Ambiguous: more than one comment landed on this exact (file, line),
-            # so there is no safe way to tell which one belongs to this finding.
-            # Keep the stub rather than risk attributing the wrong text to it.
-            log.warning(
-                "address_review.ambiguous_inline_location",
-                file=f.get("file"),
-                line=f.get("line"),
-                candidates=len(candidates),
-            )
-            continue
-        description, suggestion, _, comment_id = candidates[0]
-        if not description:
-            continue
-        f["description"] = description
-        if comment_id is not None:
-            f["comment_id"] = comment_id
-        if suggestion:
-            f["suggestion"] = suggestion
-        hydrated += 1
-    log.info("address_review.hydrated_collapsed_findings", hydrated=hydrated, total=len(stubs))
-
-
-def _findings_from_reviews(raw_reviews: list, trusted_login: str) -> tuple[list[dict], list[str]]:
-    """Parse findings out of the trusted human reviews in *raw_reviews*.
-
-    Returns ``(findings, untrusted_authors)``: dismissed, bot and empty reviews are
-    dropped silently, a review by an untrusted author is dropped and its login
-    returned so the caller can log it.
-    """
-    findings: list[dict] = []
-    untrusted_authors: list[str] = []
-    for r in raw_reviews:
-        if not isinstance(r, dict):
-            continue
-        body = r.get("body", "") or ""
-        if r.get("state", "") == "DISMISSED" or is_bot_author(r.get("user")) or not body.strip():
-            continue
-        if not _is_trusted_author(r, trusted_login):
-            untrusted_authors.append((r.get("user") or {}).get("login") or "")
-            continue
-        # An address cycle's own summary is posted as a COMMENT review; it
-        # reports fixes, it does not request any, so it is never a finding.
-        if not SOVA_ADDRESSED_MARKER_RE.search(body):
-            findings.extend(_parse_review_body(body))
-    return findings, untrusted_authors
-
-
-async def _load_findings_from_github_reviews(ctx: ExecutionContext) -> list[dict]:
-    """Fetch review findings from GitHub PR review bodies.
-
-    Calls ``gh api`` directly (bypassing the adapter) so this works for
-    both GitHub-Issues and JIRA task sources: PRs always live on GitHub.
-
-    Only a review by the trusted reviewer (``_trusted_reviewer_login()``) or by an
-    ``OWNER``/``MEMBER``/``COLLABORATOR`` becomes a finding: on a public repository
-    anyone can post a review. Each review skipped for its author is logged, and with
-    no trusted login at all nothing is fetched (fail closed, as the verdict resolver does).
-    """
-    if not ctx.pr_number:
-        return []
-    try:
-        from sova.utils.gh import resolve_gh_env
-
-        trusted_login = await _trusted_reviewer_login(ctx)
-        if not trusted_login:
-            log.warning("address_review.no_trusted_login", pr=ctx.pr_number)
-            return []
-
-        env = await resolve_gh_env(ctx.config.github_user)
-        result = await run(
-            "gh",
-            "api",
-            f"repos/{ctx.repo}/pulls/{ctx.pr_number}/reviews",
-            "--paginate",
-            cwd=ctx.working_dir,
-            env=env,
-        )
-        if not result.success or not result.stdout.strip():
-            return []
-
-        raw_reviews = _parse_paginated_gh_json(result.stdout)
-        findings, untrusted_authors = _findings_from_reviews(raw_reviews, trusted_login)
-
-        if untrusted_authors:
-            log.warning(
-                "address_review.untrusted_reviews_skipped",
-                pr=ctx.pr_number,
-                count=len(untrusted_authors),
-                authors=sorted(set(untrusted_authors)),
-            )
-
-        # Findings whose body entry was collapsed to a stub live in the inline
-        # comments instead; pull their real text back in before returning.
-        await _hydrate_collapsed_findings(ctx, findings, trusted_login=trusted_login)
-
-        if findings:
-            log.info("address_review.github_review_findings", count=len(findings))
-        return findings
-    except Exception:  # noqa: BLE001 (one of four finding sources; failure falls through to the others)
-        log.warning("address_review.github_review_fetch_failed", exc_info=True)
-        return []
-
-
-async def _load_coderabbit_findings(ctx: ExecutionContext) -> tuple[list[dict], list[str]]:
-    """Fetch unresolved CodeRabbit findings from the PR.
-
-    Returns (findings_as_dicts, thread_ids).
-    """
-    if not ctx.pr_number:
-        return [], []
-    try:
-        from sova.adapters.external_reviews import (
-            CODERABBIT_DEFAULT_SEVERITY,
-            CODERABBIT_SEVERITY_SCORES,
-            _fetch_coderabbit_threads,
-        )
-
-        cr_result = await _fetch_coderabbit_threads(
-            ctx.repo,
-            ctx.pr_number,
-            github_user=ctx.config.github_user,
-        )
-        default_score = CODERABBIT_SEVERITY_SCORES[CODERABBIT_DEFAULT_SEVERITY]
-        findings = [
-            {
-                "file": f.file_path,
-                "line": f.line,
-                "severity": CODERABBIT_SEVERITY_SCORES.get(f.severity, default_score),
-                "category": "external-review",
-                "description": f.message,
-                "suggestion": "",
-                "source": "coderabbit",
-                "thread_id": f.tool_id,
-            }
-            for f in cr_result.findings
-        ]
-        if findings:
-            log.info("address_review.coderabbit_findings", count=len(findings))
-        return findings, cr_result.thread_ids
-    except Exception:  # noqa: BLE001 (one of four finding sources; failure falls through to the others)
-        log.warning("address_review.coderabbit_fetch_failed", exc_info=True)
-        return [], []
 
 
 async def _fetch_threads_best_effort(ctx: ExecutionContext) -> list[dict] | None:
@@ -905,25 +544,191 @@ def _format_findings_prompt(
     return "\n".join(lines)
 
 
+class IncompleteReviewRead(RuntimeError):
+    """A review source of the PR could not be read in full, so no fix may rest on part of the feedback."""
+
+    def __init__(self, source: str) -> None:
+        what = "head commit" if source == "head" else f"review {source} in full"
+        super().__init__(f"Could not read the PR's {what}; nothing was addressed")
+        self.source = source
+
+
+def _github_finding(finding: ReviewFinding) -> dict:
+    """A collected GitHub finding in the shape the fix prompt and the address summary read.
+
+    SOVA's own review entry (``**[HIGH 7/10]** [bug] `file:line`: text Fix: suggestion``) and inline comment keep
+    their severity, category, location and suggestion; CodeRabbit's comment is condensed as before; anything
+    else is quoted whole.
+    """
+    from sova.adapters.external_reviews import (
+        CODERABBIT_DEFAULT_SEVERITY,
+        CODERABBIT_SEVERITY_SCORES,
+        condense_coderabbit_comment,
+        parse_coderabbit_severity,
+    )
+
+    tag = _SEVERITY_TAG_RE.match(_LEADING_HTML_COMMENTS_RE.sub("", finding.body, count=1))
+    out: dict = {
+        "file": finding.path,
+        "line": finding.line or finding.original_line,
+        # Always an int: the summary renders [N/10] and the prompt orders by it.
+        "severity": _SEVERITY_TAGS[tag.group(1).lower()] if tag else _DEFAULT_SEVERITY,
+        "category": "external-review" if finding.author_is_bot else "review",
+        "description": finding.body,
+        "suggestion": "",
+        # Categorical, as every other finding source; the login is its own key.
+        "source": "github-review",
+        "author": finding.author,
+        "ref": finding.ref,
+    }
+    if finding.kind == "thread":
+        out["thread_id"] = finding.thread_id
+        if finding.github_id is not None:
+            out["comment_id"] = finding.github_id
+    entry = _FINDING_LINE_RE.match(f"- {finding.body}") if finding.kind == "summary" else None
+    if _is_coderabbit(finding.author):
+        body = condense_coderabbit_comment(finding.body)
+        severity = parse_coderabbit_severity(body) or CODERABBIT_DEFAULT_SEVERITY
+        score = CODERABBIT_SEVERITY_SCORES.get(severity, CODERABBIT_SEVERITY_SCORES[CODERABBIT_DEFAULT_SEVERITY])
+        out.update(description=body, source="coderabbit", severity=score)
+    elif entry is not None:
+        file_path, line = _split_location(entry.group("location"))
+        description, suggestion = _split_on_fix_marker(entry.group("rest"))
+        # The category lands in the prompt's header, outside the quoted text: only a plain token is kept.
+        category = entry.group("category").strip().lower()
+        out.update(
+            file=file_path,
+            line=line,
+            severity=min(int(entry.group("severity")), 10),
+            category=category if _CATEGORY_RE.fullmatch(category) else out["category"],
+            description=description.strip(),
+            suggestion=suggestion.strip(),
+        )
+    elif finding.kind == "thread" and _INLINE_COMMENT_HEAD_RE.match(finding.body):
+        description, suggestion = _parse_inline_comment_body(finding.body)
+        out.update(description=description, suggestion=suggestion)
+    if finding.reply:
+        out["description"] = f"{out['description']}\n\nThe reviewer's latest reply: {finding.reply}"
+    return out
+
+
+def _is_trusted(finding: ReviewFinding, own_logins: set[str]) -> bool:
+    """True when this step may fix ``finding``: its own login's, a maintainer's, or a named review bot's."""
+    login = _bare_login(finding.author)
+    return (
+        login in own_logins
+        or finding.author_association in _TRUSTED_REVIEW_ASSOCIATIONS
+        or (finding.author_is_bot and login in _TRUSTED_REVIEW_BOTS)
+    )
+
+
+async def _load_handoff_findings(ctx: ExecutionContext) -> list[dict]:
+    """The reviewer handoff's findings for a run with no PR: the handoff file, the resumed run, then the most
+    recent reviewer for this issue. A PR's handoff is read by PR instead (:func:`read_address_snapshot`).
+    """
+    findings = _load_review_findings(ctx.project_dir, issue=ctx.issue_number)
+    if findings:
+        return findings
+    findings = await _load_review_findings_from_db(ctx.resume_run_id)
+    if not findings:
+        findings = await _load_review_findings_by_issue(ctx.issue_number)
+    return findings
+
+
 async def _load_all_findings(ctx: ExecutionContext) -> tuple[list[dict], list[str]]:
     """Load the findings to address, plus the review thread ids of the CodeRabbit findings among them.
 
-    The first non-empty source wins: the findings file, the resumed run, the most recent reviewer for
-    this issue, then the PR's review bodies on GitHub (covering reviews not posted through SOVA's own
-    handoff). CodeRabbit findings are always appended on top.
+    The PR's findings come from the loader ``sova finish-address --list`` reads too
+    (:func:`sova.core.review_findings.read_address_snapshot`): every page of the threads, reviews and
+    conversation comments, each claim once, plus the PR's own reviewer handoff entries GitHub does not show, so
+    both routes list the same refs. Without a PR the handoff is all there is. A finding from an author this
+    step does not trust carries ``untrusted``: it is listed for assessment, never fixed here. A claim repeated
+    by several authors is acted on once, through its first trusted copy. Raises :class:`IncompleteReviewRead`
+    when a source could not be read in full.
     """
-    findings = _load_review_findings(ctx.project_dir, issue=ctx.issue_number)
-    if not findings:
-        findings = await _load_review_findings_from_db(ctx.resume_run_id)
-    if not findings:
-        findings = await _load_review_findings_by_issue(ctx.issue_number)
-    if not findings:
-        findings = await _load_findings_from_github_reviews(ctx)
+    from sova.core.review_findings import read_address_snapshot
+    from sova.git.pr import get_pr_head_sha
 
-    cr_findings, cr_thread_ids = await _load_coderabbit_findings(ctx)
-    if cr_findings:
-        findings.extend(cr_findings)
-    return findings, cr_thread_ids
+    if not ctx.pr_number:
+        return list(await _load_handoff_findings(ctx)), []
+    # The PR's current head, as ``sova finish-address --list`` reads it: a summary already on that head is
+    # treated alike by both routes (it retires nothing), so for the same PR, head and handoff both list the
+    # same refs. An unreadable head stops the cycle, as it stops finish-address, rather than guessing.
+    head = await get_pr_head_sha(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user or "")
+    if not head:
+        raise IncompleteReviewRead("head")
+    snapshot = await read_address_snapshot(
+        ctx.repo, ctx.pr_number, github_user=ctx.config.github_user, head_sha=head, project_dir=ctx.project_dir
+    )
+    if not snapshot.complete:
+        raise IncompleteReviewRead(snapshot.unreadable)
+    findings, thread_ids = _select_snapshot_findings(snapshot, ctx.config.github_user)
+    handoff = len(snapshot.handoff_items)
+    log.info("address_review.findings_collected", pr=ctx.pr_number, count=len(findings), handoff=handoff)
+    return findings, thread_ids
+
+
+def _claim_root(finding: ReviewFinding, by_ref: dict[str, ReviewFinding]) -> str:
+    """The ref of the claim ``finding`` repeats: its ``duplicate_of`` chain followed to a finding that repeats none."""
+    seen = {finding.ref}
+    while finding.duplicate_of in by_ref and finding.duplicate_of not in seen:
+        finding = by_ref[finding.duplicate_of]
+        seen.add(finding.ref)
+    return finding.ref
+
+
+def _select_snapshot_findings(snapshot: ReviewSnapshot, github_user: str | None) -> tuple[list[dict], list[str]]:
+    """The snapshot's findings to address, one row per claim, plus the CodeRabbit thread ids among the trusted ones.
+
+    Each row carries its claim's own ref (the copy no other repeats), so the step's refs are exactly the claims
+    ``sova finish-address --list`` reports. A claim with a trusted copy is acted on through the first such copy's
+    text, also when an untrusted author made it first, and records every copy's ref as handled
+    (``duplicate_refs``), so none of them comes back on the next read. A claim no trusted author made is kept with
+    ``untrusted`` set, for assessment only. With no login of its own known, this step trusts no GitHub author.
+    """
+    # The login SOVA writes as, which the collector already resolved: its own findings are trusted.
+    own = {login.lower() for login in (github_user, snapshot.sova_login) if login}
+    if not own:
+        log.warning("address_review.no_trusted_login", refs=[f.ref for f in snapshot.findings])
+    trusted = {f.ref: f.kind == "handoff" or (bool(own) and _is_trusted(f, own)) for f in snapshot.findings}
+    by_ref = {f.ref: f for f in snapshot.findings}
+    copies: dict[str, list[ReviewFinding]] = {}
+    for finding in snapshot.findings:
+        copies.setdefault(_claim_root(finding, by_ref), []).append(finding)
+    order = {f.ref: n for n, f in enumerate(snapshot.findings)}
+    findings: list[dict] = []
+    thread_ids: list[str] = []
+    for claim, group in sorted(copies.items(), key=lambda item: order[item[0]]):
+        canonical = by_ref.get(claim, group[0])
+        source = next((f for f in group if trusted[f.ref]), None) or canonical
+        if source.kind == "handoff":
+            row = {**snapshot.handoff_items[source.ref], "ref": source.ref}
+        else:
+            row = _github_finding(source)
+        row["ref"] = canonical.ref
+        if canonical.kind == "thread" and source is not canonical:
+            # The thread the claim lives in is the one a fix replies to and resolves.
+            row["thread_id"] = canonical.thread_id
+            row.pop("comment_id", None)
+            if canonical.github_id is not None:
+                row["comment_id"] = canonical.github_id
+        others = [f.ref for f in group if f.ref != canonical.ref]
+        if others:
+            row["duplicate_refs"] = others
+        findings.append(row)
+        if not trusted[source.ref]:
+            row["untrusted"] = True
+            continue
+        thread = canonical if canonical.kind == "thread" else source
+        if thread.kind == "thread" and _is_coderabbit(thread.author):
+            thread_ids.append(thread.thread_id)
+    return findings, thread_ids
+
+
+def _assessment_row(finding: dict, reason: str) -> dict:
+    """A finding this cycle did not act on, as an open summary row that asks the operator to assess it."""
+    row = {k: v for k, v in finding.items() if k != "untrusted"}
+    return {**row, "needs_assessment": True, "action": f"Open: {reason}"}
 
 
 def _has_pending_docs(pending_docs: Path) -> bool:
@@ -1009,17 +814,35 @@ class AddressReviewStep(BaseStep):
             ctx.address_cycle_base_head = self._head_before_llm or ""
         ctx.address_cycle_recorded = True
 
-        findings, cr_thread_ids = await _load_all_findings(ctx)
+        try:
+            findings, cr_thread_ids = await _load_all_findings(ctx)
+        except IncompleteReviewRead as exc:
+            # Editing on part of the feedback would report the rest as addressed: fail the step instead.
+            log.warning("step.address_review.incomplete_read", pr=ctx.pr_number, source=exc.source)
+            return StepResult(success=False, summary=str(exc), error=str(exc))
         # Recorded before the LLM runs: if the dispatch then fails or times out after committing fixes,
         # the persisted record still carries what this cycle was given, so a resume (which may skip this
         # step once it is marked done) does not post an empty "no findings pending" summary over them.
         # A finding the prompt formatter withholds (its text tripped the prompt guard) is never seen by the
         # LLM, so it is neither reported as addressed nor has its thread replied to or resolved.
+        untrusted = [f for f in findings if f.get("untrusted")]
+        if untrusted:
+            # Review text is data: an author this step does not trust cannot ask it for a change (security
+            # guideline), as /address-pr leaves such a comment for NEEDS_HUMAN_INPUT. It stays visible as an
+            # open summary row asking for the operator's assessment, never in the fix prompt.
+            log.warning(
+                "address_review.untrusted_findings_skipped", pr=ctx.pr_number, refs=[f["ref"] for f in untrusted]
+            )
+            findings = [f for f in findings if not f.get("untrusted")]
         withheld = _withheld_findings(findings, threshold=ctx.config.security.prompt_guard_threshold)
         withheld_ids = {id(f) for f in withheld}
         addressable = [f for f in findings if id(f) not in withheld_ids]
         withheld_threads = {f["thread_id"] for f in withheld if f.get("thread_id")}
-        ctx.addressed_review_findings = addressable
+        ctx.addressed_review_findings = [
+            *addressable,
+            *(_assessment_row(f, "needs operator assessment (author not trusted).") for f in untrusted),
+            *(_assessment_row(f, "needs operator assessment (text withheld by the prompt guard).") for f in withheld),
+        ]
         ctx.addressed_review_thread_ids = await _addressed_thread_ids(
             ctx, addressable, [t for t in cr_thread_ids if t not in withheld_threads]
         )

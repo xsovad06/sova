@@ -39,7 +39,9 @@ async def write_step_handoff(
     awaiting_approval: bool = False,
 ) -> StepResult:
     """Write both DB and file handoffs, send notification, return StepResult."""
-    addressed_findings = [*ctx.addressed_external_findings, *ctx.addressed_review_findings]
+    # An open row that only asks for the operator's assessment was not addressed.
+    addressed_review = [f for f in ctx.addressed_review_findings if not f.get("needs_assessment")]
+    addressed_findings = [*ctx.addressed_external_findings, *addressed_review]
     agent_handoff = AgentHandoff(
         role=role,
         phase=phase,

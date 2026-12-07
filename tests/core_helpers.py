@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 from sova.adapters.base import Task, TaskState
+from sova.adapters.review_threads import ReviewSnapshot
 from sova.config.models import (
     DEFAULT_COMMIT_SCOPES,
     DEFAULT_COMMIT_TYPES,
@@ -84,3 +85,8 @@ class DummyStep(BaseStep):
 
     async def can_skip(self, ctx: ExecutionContext) -> bool:
         return self.name in ctx.completed_steps or self._skip
+
+
+def empty_review_snapshot(*_args: object, **_kwargs: object) -> ReviewSnapshot:
+    """A complete review snapshot of a PR with no findings, fresh per call (a handoff merge extends it)."""
+    return ReviewSnapshot(findings=[], threads={}, reviews=[])
