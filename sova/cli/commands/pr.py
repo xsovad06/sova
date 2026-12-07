@@ -24,7 +24,11 @@ def address_pr(
     pr: Annotated[int, typer.Argument(help="PR number to address.")],
     project: Annotated[Optional[Path], typer.Option("--project", "-p", help="Project directory.")] = None,
 ) -> None:
-    """Address review comments on a pull request."""
+    """Address review comments on a pull request through the /address-pr workflow.
+
+    Like the command, this replies to and resolves the verified review threads and posts the round's
+    address summary on the PR (through ``sova finish-address``), not only edits the code.
+    """
     asyncio.run(_address_pr(pr=pr, project_dir=project))
 
 
@@ -33,14 +37,23 @@ async def _address_pr(*, pr: int, project_dir: Path | None) -> None:
 
     resolved_dir = project_dir or Path.cwd()
     config = load_config(resolved_dir)
+    if not (resolved_dir / ".claude" / "commands" / "address-pr.md").is_file():
+        # A project whose installed commands predate /address-pr: say how to get it, rather than a provider error.
+        console.print(
+            "[red]The /address-pr command is not installed in this project.[/red] "
+            f"Run `sova commands update -p {escape(str(resolved_dir))}` to install it, then retry."
+        )
+        raise typer.Exit(code=1)
 
     console.print(f"[bold]Addressing review comments on PR #{pr}...[/bold]")
 
-    # No task_type: this is a dynamic user-invoked CLI command, not a pipeline
-    # step, so it inherits config.agent.model and client-level fallback only.
+    # The /address-pr workflow, so this route reads the PR's findings through the same shared collector
+    # (`sova finish-address --list`) as the command, its skill and the dashboard. No task_type: this is a
+    # dynamic user-invoked CLI command, not a pipeline step, so it inherits config.agent.model and
+    # client-level fallback only.
     result = await invoke_command(
-        "/develop",
-        f"Address all review comments on PR #{pr}",
+        "/address-pr",
+        str(pr),
         cwd=resolved_dir,
         model=config.agent.model,
         max_budget_usd=config.agent.max_budget,

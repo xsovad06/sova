@@ -58,7 +58,14 @@ SOVA_VERDICT_MARKER_RE = re.compile(
 
 # Closes a finish-address summary: the review-body claim refs (``review:<id>[#<n>]@<digest>``) it verified.
 SOVA_HANDLED_MARKER_RE = re.compile(r"<!--\s*sova-handled:([^<>]*)-->", re.IGNORECASE)
-_HANDLED_REF_RE = re.compile(r"review:\d{1,20}(?:#\d{1,9})?@[0-9a-f]{8}")
+# A verified claim ref: a review-body claim, a conversation comment's claim (by position and digest, or by the
+# reviewer's own finding id, which never starts with a digit: a positional ``comment:<id>#<n>`` counts only with its
+# digest, which binds it to the claim's text), or a reviewer handoff entry GitHub does not show.
+_HANDLED_REF_RE = re.compile(
+    r"review:\d{1,20}(?:#\d{1,9})?@[0-9a-f]{8}"
+    r"|comment:\d{1,20}(?:#\d{1,9})?@[0-9a-f]{8}|comment:\d{1,20}#[A-Za-z_][\w-]{0,63}"
+    r"|handoff:[0-9a-f]{12}"
+)
 
 # A git object id: 7 to 40 hex digits. Shared with sova.roles._review_format so
 # both markers accept exactly the same anchor.
@@ -137,11 +144,17 @@ def _cell(text: str) -> str:
 
 
 def _finding_cell(finding: dict) -> str:
-    location = str(finding.get("file") or "").strip()
+    """One finding's table cell. Its text is reviewer data: no hidden marker (a ``sova-handled`` comment an
+    outsider wrote would retire other claims once SOVA posts it), raw HTML or @mention survives, and an open
+    assessment row (a finding from an untrusted author, or one the prompt guard withheld) is also stripped of
+    markdown, so it cannot dress itself up as SOVA's own text.
+    """
+    location = _inert_line(str(finding.get("file") or "").strip().replace("`", "'"))
     line = finding.get("line")
     if location and line:
         location = f"{location}:{line}"
-    description = _cell(finding.get("description") or "")
+    text = _inert_line(finding.get("description") or "")
+    description = _cell(inert_name(text) if finding.get("needs_assessment") else text)
     severity = finding.get("severity")
     prefix = f"[{severity}/10] " if isinstance(severity, int) and not isinstance(severity, bool) else ""
     if location:

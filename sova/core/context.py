@@ -155,6 +155,9 @@ class RoutedSpend:
 
 # Key in TaskRun.assessment_json holding ExecutionContext.address_cycle_state(), so a resumed run can finish the cycle.
 ADDRESS_CYCLE_KEY = "address_cycle"
+# The keys of an addressed finding a resume needs to post its summary: its refs (its own and its other copies'),
+# its thread, and its action or open assessment row.
+_PERSISTED_FINDING_KEYS = ("ref", "thread_id", "action", "needs_assessment", "duplicate_refs")
 # Key in TaskRun.assessment_json holding the run's tier and its source ({"tier": ..., "source": ...}), for analysis;
 # a resume never reads it back, because AssessStep re-runs whenever the routing state is missing.
 COMPLEXITY_KEY = "complexity"
@@ -639,6 +642,8 @@ class ExecutionContext:
                     "line": f.get("line"),
                     "severity": f.get("severity"),
                     "description": str(f.get("description") or "")[:200],
+                    # The summary's verified claim refs and its open assessment rows survive a resume.
+                    **{k: f[k] for k in _PERSISTED_FINDING_KEYS if f.get(k)},
                 }
                 for f in self.addressed_review_findings
             ],

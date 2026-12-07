@@ -88,7 +88,7 @@ class HandoffToReviewerStep(BaseStep):
         )
 
         if rereview:
-            addressed = len(ctx.addressed_review_findings)
+            addressed = sum(1 for f in ctx.addressed_review_findings if not f.get("needs_assessment"))
             phase = "address_review"
             summary = f"PR #{ctx.pr_number} findings addressed ({addressed}), handing to Reviewer for re-review"
             agent_summary = f"Review findings addressed for {label}, PR #{ctx.pr_number} ready for re-review"

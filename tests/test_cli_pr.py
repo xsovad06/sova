@@ -43,12 +43,12 @@ def _invoke(*args: str, project: Path) -> object:
 
 
 class TestAddressPr:
-    def test_runs_the_develop_command_and_reports_its_cost(
+    def test_runs_the_address_pr_command_and_reports_its_cost(
         self, pr_project: Path, fake_provider: FakeLLMProvider
     ) -> None:
         commands = pr_project / ".claude" / "commands"
         commands.mkdir(parents=True)
-        (commands / "develop.md").write_text("---\nname: develop\n---\nDevelop.\n", encoding="utf-8")
+        (commands / "address-pr.md").write_text("---\nname: address-pr\n---\nAddress.\n", encoding="utf-8")
 
         result = _invoke("address-pr", "10", project=pr_project)
 
@@ -56,10 +56,11 @@ class TestAddressPr:
         assert "Addressing review comments on PR #10" in result.output
         assert "Done. Cost: $0.0123" in result.output
         (call,) = fake_provider.calls
-        assert call["prompt"] == "/develop Address all review comments on PR #10"
+        # The /address-pr workflow, which lists the findings through the shared collector (finish-address --list).
+        assert call["prompt"] == "/address-pr 10"
         assert call["cwd"] == pr_project
 
-    def test_a_missing_develop_command_fails_before_the_provider_is_called(
+    def test_a_missing_address_pr_command_fails_before_the_provider_is_called(
         self, pr_project: Path, fake_provider: FakeLLMProvider
     ) -> None:
         result = _invoke("address-pr", "10", project=pr_project)

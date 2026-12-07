@@ -1,6 +1,9 @@
 """``sova finish-address``: the only writer of an /address-pr round's replies, resolutions, summary and dismissals.
 
 The agent lists the PR's findings (``--list``), verifies each at the current head and writes a dispositions file.
+The listing is the shared collector's (``review_threads.read_review_snapshot``, what the address-review pipeline
+reads too): every page of the threads, reviews and conversation comments, plus the reviewer handoff's entries
+GitHub does not show. A source that cannot be read in full fails the call, never a shorter list.
 Phase 1 (the default) applies it once the remote head is verified, whatever the CI state: replies to and
 resolves the verified threads and posts the ``sova-addressed`` summary (a rerun on the same head rewrites that
 summary; ``--amend-round``, after a CI fix pushed a new head, moves this round's summary to it rather than
@@ -198,8 +201,10 @@ async def _finish_address(
     )
     dispositions = _load(dispositions_path, pr)
 
-    # A linked worktree has no sova.db of its own: read the configuration from the primary checkout.
-    config = load_config(project_dir or await get_primary_worktree_root())
+    # A linked worktree has no sova.db of its own: read the configuration (and the handoff) from the primary checkout,
+    # also when --project names a linked worktree.
+    root = await get_primary_worktree_root(project_dir)
+    config = load_config(root)
     if not config.github_repo:
         raise _UsageError("no github_repo configured")
     head = await _read_head(config, pr)
@@ -207,7 +212,7 @@ async def _finish_address(
         return _fail(None, "head_unreadable", f"Could not read the head commit of PR #{pr}; nothing was written.")
 
     if list_findings:
-        return await _list(config, pr, head)
+        return await _list(config, pr, head, root)
     if dispositions is not None:
         from sova.adapters.review_threads import stale_dispositions
 
@@ -216,14 +221,21 @@ async def _finish_address(
             message = f"Head is now {head[:7]}: re-verify {', '.join(stale)}. Nothing was written."
             return _fail(head, "stale", message, stale=stale)
     if wait_ci or dispositions is None:
-        return await _wait_ci(config, pr, head, dispositions, allow_dismiss, wait_seconds)
-    return await _phase_one(config, pr, head, dispositions, allow_dismiss, amend_round=amend_round)
+        return await _wait_ci(config, pr, head, dispositions, allow_dismiss, wait_seconds, root=root)
+    return await _phase_one(config, pr, head, dispositions, allow_dismiss, amend_round=amend_round, root=root)
 
 
-async def _snapshot(config: ProjectConfig, pr: int, head: str) -> ReviewSnapshot | None:
-    from sova.adapters.review_threads import fetch_review_snapshot
+async def _snapshot(config: ProjectConfig, pr: int, head: str, root: Path | None = None) -> ReviewSnapshot:
+    """The PR's findings at ``head``, plus its reviewer handoff's entries GitHub does not show (with ``root``).
 
-    return await fetch_review_snapshot(config.github_repo, pr, github_user=config.github_user, head_sha=head)
+    The same loader the address-review pipeline's step reads (:func:`sova.core.review_findings.read_address_snapshot`),
+    so both routes list the same refs.
+    """
+    from sova.core.review_findings import read_address_snapshot
+
+    return await read_address_snapshot(
+        config.github_repo, pr, github_user=config.github_user, head_sha=head, project_dir=root
+    )
 
 
 async def _unpushed(head: str, pr_branch: str = "") -> bool:
@@ -261,14 +273,15 @@ async def _pr_branch(config: ProjectConfig, pr: int) -> str:
     return branch
 
 
-def _snapshot_failed(pr: int, head: str, done: str = "nothing was written") -> int:
-    return _fail(head, "reviews_unreadable", f"Could not read the review threads and reviews of PR #{pr}; {done}.")
+def _snapshot_failed(pr: int, head: str, source: str, done: str = "nothing was written") -> int:
+    message = f"Could not read every page of the review {source} of PR #{pr}; {done}."
+    return _fail(head, "reviews_unreadable", message, unreadable=source)
 
 
-async def _list(config: ProjectConfig, pr: int, head: str) -> int:
-    snapshot = await _snapshot(config, pr, head)
-    if snapshot is None:
-        return _snapshot_failed(pr, head, "nothing was listed")
+async def _list(config: ProjectConfig, pr: int, head: str, root: Path | None = None) -> int:
+    snapshot = await _snapshot(config, pr, head, root)
+    if not snapshot.complete:
+        return _snapshot_failed(pr, head, snapshot.unreadable, "nothing was listed")
     change_requests = [
         {
             "review_id": r["id"],
@@ -297,6 +310,7 @@ async def _phase_one(
     allow_dismiss: tuple[int, ...],
     *,
     amend_round: bool = False,
+    root: Path | None = None,
 ) -> int:
     from sova.adapters import create_adapter
     from sova.adapters.review_threads import apply_dispositions, unknown_refs
@@ -308,9 +322,9 @@ async def _phase_one(
     if await _unpushed(head, await _pr_branch(config, pr)):
         message = f"This checkout's HEAD has changes that PR #{pr} (at {head[:7]}) does not: push them first."
         return _fail(head, "unpushed", message)
-    snapshot = await _snapshot(config, pr, head)
-    if snapshot is None:
-        return _snapshot_failed(pr, head)
+    snapshot = await _snapshot(config, pr, head, root)
+    if not snapshot.complete:
+        return _snapshot_failed(pr, head, snapshot.unreadable)
     unknown = unknown_refs(dispositions, snapshot)
     if unknown:
         message = f"No finding or thread matches {', '.join(unknown)}; nothing was written."
@@ -371,6 +385,8 @@ async def _wait_ci(
     dispositions: list[Disposition] | None,
     allow_dismiss: tuple[int, ...],
     wait_seconds: int,
+    *,
+    root: Path | None = None,
 ) -> int:
     from sova.adapters.review_threads import dismiss_verified_reviews
     from sova.git.head_ci import wait_for_head_ci
@@ -393,9 +409,10 @@ async def _wait_ci(
         reason = "the PR head moved during the wait" if ci.head_moved else "CI is not passing on the verified head"
         result["kept_reviews"] = [{"review_id": review_id, "reason": reason} for review_id in allow_dismiss]
     elif allow_dismiss and dispositions is not None:
-        snapshot = await _snapshot(config, pr, head)
-        if snapshot is None:
-            return _snapshot_failed(pr, head, "no review was dismissed")
+        # The same list phase 1 applied, handoff entries included, so the dismissal gate reads what was verified.
+        snapshot = await _snapshot(config, pr, head, root)
+        if not snapshot.complete:
+            return _snapshot_failed(pr, head, snapshot.unreadable, "no review was dismissed")
         moved = await _head_moved(config, pr, head)
         if moved is not None:
             message = f"The head of PR #{pr} moved from {head[:7]}; no review was dismissed."
