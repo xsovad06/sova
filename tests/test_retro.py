@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import subprocess
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -37,6 +41,7 @@ from sova.knowledge.retro import (
     with_rule_text,
 )
 from sova.llm.models import LLMResult
+from tests.process_fakes import FakeGh, FakeLLMProvider, git
 
 runner = CliRunner()
 
@@ -53,6 +58,12 @@ def _finding(fid: str, round_: int | None, *, severity: str = "medium", source: 
 
 def _catalog(*rules: RuleBullet) -> RuleCatalog:
     return RuleCatalog(bullets=list(rules), first_seen={(r.file, r.raw_label): _T0 - timedelta(days=30) for r in rules})
+
+
+_LATE_RULE = _rule("AGENTS.md", "Late rule")
+_LATE_CATALOG = RuleCatalog(
+    bullets=[_LATE_RULE], first_seen={(_LATE_RULE.file, _LATE_RULE.raw_label): _T0 + timedelta(days=30)}
+)
 
 
 def _llm(payload: object, cost: str = "0.01") -> LLMResult:
@@ -122,8 +133,6 @@ class TestRuleCatalog:
 
 
 async def test_load_rule_catalog_dates_tracked_bullets_from_git_and_reads_untracked_mistakes(tmp_path: Path) -> None:
-    import os
-    import subprocess
 
     def git(*args: str, date: str = "") -> None:
         env = {"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date} if date else {}
@@ -168,7 +177,14 @@ async def test_load_rule_bullets_reads_the_bullets_without_calling_git(tmp_path:
     assert [(b.file, b.label) for b in bullets] == [("AGENTS.md", "First rule")]
 
 
-async def _seed_runs(pr: int = 7) -> None:
+async def test_load_rule_bullets_raises_for_a_root_without_bold_labelled_bullets(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_text("- a plain bullet, no bold label\n", encoding="utf-8")
+
+    with pytest.raises(RetroError, match="no recorded rules"):
+        await load_rule_bullets(tmp_path)
+
+
+async def _seed_runs(pr: int = 7, *, start: datetime = _T0, project_dir: Path | None = None) -> None:
     def run(role: str, minute: int, handoff: dict | None, cost: str = "1") -> TaskRun:
         return TaskRun(
             role=role,
@@ -176,7 +192,7 @@ async def _seed_runs(pr: int = 7) -> None:
             pr_number=pr,
             handoff_json=handoff,
             total_cost_usd=Decimal(cost),
-            started_at=_T0 + timedelta(minutes=minute),
+            started_at=start + timedelta(minutes=minute),
         )
 
     review1 = {
@@ -207,7 +223,7 @@ async def _seed_runs(pr: int = 7) -> None:
         "phase": "develop",
         "addressed_findings": [{"file": "d.py", "severity": 6, "source": "coderabbit", "description": "old shape"}],
     }
-    async with await get_session() as session:
+    async with await get_session(project_dir) as session:
         session.add_all(
             [
                 run("developer", 0, legacy_rabbit),
@@ -352,13 +368,13 @@ class TestRecordPrRetro:
         ]
     }
 
-    async def _record(self, invoke: AsyncMock, *, force: bool = False, pr: int = 7):
+    async def _record(self, invoke: AsyncMock, *, force: bool = False, pr: int = 7, catalog: RuleCatalog | None = None):
         with patch("sova.knowledge.retro.invoke", invoke):
             return await record_pr_retro(
                 Path.cwd(),
                 pr,
                 merged_at=_T0 + timedelta(days=2),
-                catalog=self._CATALOG,
+                catalog=catalog if catalog is not None else self._CATALOG,
                 model="claude-haiku-5-5",
                 force=force,
             )
@@ -432,6 +448,31 @@ class TestRecordPrRetro:
 
         assert outcome.status == "no_data"
         assert await self._rows() == []
+
+    async def test_pr_reviewed_before_any_rule_existed_returns_no_rules_and_stores_nothing(self) -> None:
+        await _seed_runs()
+        invoke = AsyncMock()
+
+        outcome = await self._record(invoke, catalog=_LATE_CATALOG)
+
+        assert outcome.status == "no_rules"
+        invoke.assert_not_called()
+        assert await self._rows() == []
+
+    async def test_no_rules_leaves_an_existing_row_untouched_under_force(self) -> None:
+        await _seed_runs()
+        await self._record(AsyncMock(return_value=_llm(self._REPLY)))
+
+        outcome = await self._record(AsyncMock(), catalog=_LATE_CATALOG, force=True)
+
+        assert outcome.status == "no_rules"
+        assert len(await self._rows()) == 1
+
+    async def test_a_catalog_without_bullets_still_raises(self) -> None:
+        await _seed_runs()
+
+        with pytest.raises(RetroError):
+            await self._record(AsyncMock(), catalog=_catalog())
 
 
 def _row(pr: int, month: int, findings: list[dict], **kw: object) -> PrRetro:
@@ -655,3 +696,117 @@ class TestRetroCli:
         assert "2026-09     2     2        1   50.0%" in out
         assert "repeating a recorded rule: 1 of 2 (50.0%)" in out
         assert "1  AGENTS.md: Fan-out audit (PRs #1)" in out
+
+
+class TestRetroNoRuleInForceCli:
+    """`record` and `backfill` unpatched: a real git project whose only rule was committed after PR 7's review,
+    its own SQLite file, a scripted `gh` and the fake provider."""
+
+    _RULE_ADDED = "2026-11-01T00:00:00+00:00"
+
+    @pytest.fixture(autouse=True)
+    def _environment(
+        self,
+        git_project: Path,
+        fake_gh: FakeGh,
+        fake_provider: FakeLLMProvider,
+        monkeypatch: pytest.MonkeyPatch,
+        quiet_logs: None,
+        _dispose_project_engines: None,
+    ):
+        from sova.db import session as db_session
+
+        # The command's init_db() rebinds these module globals to this test's engine. Restore them afterwards, so a
+        # later test is not handed a disposed engine whose next checkout opens a connection nothing ever closes.
+        monkeypatch.setattr(db_session, "_engine", db_session._engine)
+        monkeypatch.setattr(db_session, "_session_factory", db_session._session_factory)
+        monkeypatch.setenv("SOVA_DATABASE_URL", f"sqlite+aiosqlite:///{git_project.parent / 'retro-test.db'}")
+        monkeypatch.setenv("SOVA_GITHUB_REPO", "owner/repo")
+        monkeypatch.setenv("SOVA_GITHUB_USER", "")
+        (git_project / "AGENTS.md").write_text("- **Late rule**: added after PR 7's review\n", encoding="utf-8")
+        git(git_project, "add", "AGENTS.md")
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "docs(docs): add a rule"],
+            cwd=git_project,
+            check=True,
+            capture_output=True,
+            env={**os.environ, "GIT_AUTHOR_DATE": self._RULE_ADDED, "GIT_COMMITTER_DATE": self._RULE_ADDED},
+        )
+        self.project, self.gh, self.provider = git_project, fake_gh, fake_provider
+
+    async def _dispose_engines(self) -> None:
+        """Dispose this project's engines in the loop that used them.
+
+        A pooled aiosqlite connection left for a later loop is garbage collected unclosed, which surfaces as an
+        unraisable warning in whichever test runs next.
+        """
+        from sova.db import session as db_session
+
+        for url in [u for u in db_session._engines if str(self.project.parent) in str(u)]:
+            engine, _factory = db_session._engines.pop(url)
+            await engine.dispose()
+
+    def _run(self, coro: Any) -> Any:
+        return asyncio.run(self._scoped(coro))
+
+    def _invoke(self, *args: str) -> Any:
+        real_run = asyncio.run
+        with patch("sova.cli.commands.retro.asyncio.run", lambda coro: real_run(self._scoped(coro))):
+            return runner.invoke(retro_app, list(args))
+
+    async def _scoped(self, coro: Any) -> Any:
+        try:
+            return await coro
+        finally:
+            await self._dispose_engines()
+
+    def _seed(self, *prs: tuple[int, datetime]) -> None:
+        async def seed() -> None:
+            for pr, start in prs:
+                await _seed_runs(pr, start=start, project_dir=self.project)
+
+        self._run(seed())
+
+    def _rows(self) -> list[int]:
+        async def rows() -> list[int]:
+            async with await get_session(self.project) as session:
+                return list((await session.execute(select(PrRetro.pr_number))).scalars())
+
+        return self._run(rows())
+
+    def test_record_reports_no_rule_in_force_and_exits_zero(self) -> None:
+        self._seed((7, _T0))
+        self.gh.respond_json("pr", "view", "7", payload={"state": "MERGED", "mergedAt": "2026-10-03T00:00:00Z"})
+
+        result = self._invoke("record", "7", "--project", str(self.project))
+
+        assert result.exit_code == 0, result.output
+        assert "no rule was in force" in result.stdout
+        assert self.provider.calls == [] and self._rows() == []
+
+    def test_backfill_exits_zero_when_the_only_unrecorded_prs_have_no_rules(self) -> None:
+        self._seed((7, _T0))
+        self.gh.respond_json("pr", "list", payload=[{"number": 7, "mergedAt": "2026-10-03T00:00:00Z"}])
+
+        result = self._invoke("backfill", "--project", str(self.project))
+
+        assert result.exit_code == 0, result.output
+        assert "failed 0" in result.stdout and "no rule in force 1" in result.stdout
+        assert "$0.0000 ($0.0000 per PR)" in result.stdout
+        assert self.provider.calls == [] and self._rows() == []
+
+    def test_backfill_counts_no_rules_and_a_failure_in_their_own_buckets(self) -> None:
+        self._seed((7, _T0), (11, _T0 + timedelta(days=45)))
+        merged = [
+            {"number": 7, "mergedAt": "2026-10-03T00:00:00Z"},
+            {"number": 11, "mergedAt": "2026-11-17T00:00:00Z"},
+        ]
+        self.gh.respond_json("pr", "list", payload=merged)
+
+        result = self._invoke("backfill", "--project", str(self.project))
+
+        assert result.exit_code == 1
+        assert "failed 1" in result.stdout and "no rule in force 1" in result.stdout
+        # Only PR 11, reviewed after the rule was committed, reaches the classifier (whose reply is unparseable).
+        assert len(self.provider.calls) == 1 and "#11" in result.stderr
+        assert self._rows() == []

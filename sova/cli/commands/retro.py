@@ -140,6 +140,8 @@ async def _record(*, pr: int, force: bool, project: Path | None) -> None:
         typer.echo(f"PR #{pr}: already recorded, skipped (use --force to re-record).")
     elif outcome.status == "no_data":
         typer.echo(f"PR #{pr}: no SOVA review on record, nothing recorded.")
+    elif outcome.status == "no_rules":
+        typer.echo(f"PR #{pr}: no rule was in force at its review, nothing recorded.")
     else:
         typer.echo(
             f"PR #{pr}: recorded {outcome.findings} finding(s), {outcome.repeats} repeat a recorded rule "
@@ -189,7 +191,7 @@ async def _backfill(
         return
 
     semaphore = asyncio.Semaphore(concurrency)
-    counts = {"recorded": 0, "skipped": 0, "no_data": 0, "failed": 0}
+    counts = {"recorded": 0, "skipped": 0, "no_data": 0, "no_rules": 0, "failed": 0}
     total_cost = Decimal("0")
 
     async def one(number: int) -> None:
@@ -219,7 +221,8 @@ async def _backfill(
     per_pr = total_cost / classified if classified else Decimal("0")
     typer.echo(
         f"Backfill: recorded {counts['recorded']}, skipped {counts['skipped']}, failed {counts['failed']}, "
-        f"no review data {counts['no_data']}. Classification cost ${total_cost:.4f} (${per_pr:.4f} per PR)."
+        f"no review data {counts['no_data']}, no rule in force {counts['no_rules']}. "
+        f"Classification cost ${total_cost:.4f} (${per_pr:.4f} per PR)."
     )
     if counts["failed"]:
         raise typer.Exit(code=1)
