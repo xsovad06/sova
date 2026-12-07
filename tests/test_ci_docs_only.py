@@ -47,6 +47,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -1914,3 +1915,120 @@ class TestIngestReviewFallsThroughOnNoFindings:
     def test_finding_parse_step_is_skippable(self, fixture: str, request: pytest.FixtureRequest) -> None:
         text = request.getfixturevalue(fixture)
         assert "skip this step if step 2 returned `NO_FINDINGS`" in text
+
+
+# ---------------------------------------------------------------------------
+# main-red-alert: one tracking issue per red main (issue #1188)
+# ---------------------------------------------------------------------------
+
+ALERT_TITLE = "main is red: CI failed on a push to main"
+
+
+class TestMainRedAlert:
+    @pytest.fixture
+    def jobs(self, ci_text: str) -> dict:
+        return yaml.safe_load(ci_text)["jobs"]
+
+    def test_waits_for_every_other_job(self, jobs: dict) -> None:
+        assert set(jobs["main-red-alert"]["needs"]) == set(jobs) - {"main-red-alert"}
+
+    def test_runs_only_for_a_failure_on_a_push_to_main(self, jobs: dict) -> None:
+        condition = jobs["main-red-alert"]["if"]
+        # Without a status-check function the implicit success() gate skips the job whenever a need failed.
+        assert condition.startswith("always() && ")
+        assert "github.event_name == 'push'" in condition
+        assert "github.ref == 'refs/heads/main'" in condition
+        assert "contains(needs.*.result, 'failure')" in condition
+        assert "cancelled" not in condition
+
+    def test_alerts_are_serialised_without_cancelling(self, jobs: dict) -> None:
+        assert jobs["main-red-alert"]["concurrency"] == {"group": "main-red-alert", "cancel-in-progress": False}
+
+    def test_no_other_job_declares_write_permission_in_yaml(self, ci_text: str, jobs: dict) -> None:
+        # Checks the YAML only: jobs without a permissions block inherit the repository's
+        # default token permission, which this file cannot see (docs/workflow-history.md).
+        assert jobs["main-red-alert"]["permissions"] == {"contents": "read", "issues": "write"}
+        assert "permissions" not in yaml.safe_load(ci_text)
+        others = [name for name in jobs if name != "main-red-alert"]
+        assert all("write" not in str(jobs[name].get("permissions", "")) for name in others)
+
+    def test_run_url_names_the_attempt(self, ci_text: str) -> None:
+        env = yaml.safe_load(ci_text)["jobs"]["main-red-alert"]["env"]
+        assert env["RUN_URL"].endswith("/attempts/${{ github.run_attempt }}")
+
+    def test_untrusted_values_reach_the_script_through_env(self, ci_text: str) -> None:
+        script = _step_script(ci_text, "Open or update the red-main issue")
+        assert "${{" not in script
+
+    @pytest.mark.skipif(not shutil.which("jq"), reason="jq not installed")
+    @pytest.mark.parametrize(
+        ("open_issues", "lookup_ok", "expected_call"),
+        [
+            ([{"number": 7, "title": ALERT_TITLE}, {"number": 9, "title": "other"}], True, "issue comment 7"),
+            ([{"number": 9, "title": ALERT_TITLE + " (copy)"}], True, "issue create"),
+            ([], True, "issue create"),
+            ([], False, None),
+        ],
+        ids=["comments-on-open-issue", "ignores-near-title", "creates-when-none", "lookup-failure-is-loud"],
+    )
+    def test_script_opens_or_updates_exactly_one_issue(
+        self,
+        ci_text: str,
+        tmp_path: Path,
+        open_issues: list[dict],
+        lookup_ok: bool,
+        expected_call: str | None,
+    ) -> None:
+        calls = tmp_path / "calls.log"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        gh = bin_dir / "gh"
+        gh.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$*" | tr "\\n" " " >> "{calls}"; echo >> "{calls}"\n'
+            'if [ "$1 $2" = "issue list" ]; then\n'
+            # The search index lags; a consistent label listing is the only safe lookup.
+            '  case "$*" in *--search*) exit 3 ;; esac\n'
+            f"  {'cat <<JSON' if lookup_ok else 'exit 1'}\n"
+            + (f"{json.dumps(open_issues)}\nJSON\n" if lookup_ok else "")
+            + "fi\n"
+            # The real call filters with --jq; the stub returns that filter's output (the last alerted commit).
+            + 'if [ "$1 $2" = "issue view" ]; then echo "${PREV_SHA:-}"; fi\n'
+        )
+        gh.chmod(0o755)
+        script = tmp_path / "alert.sh"
+        script.write_text(_step_script(ci_text, "Open or update the red-main issue"))
+        needs = {"python-lint": {"result": "failure"}, "invariants": {"result": "success"}}
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "NEEDS_JSON": json.dumps(needs),
+            "ISSUE_TITLE": ALERT_TITLE,
+            "RUN_URL": "https://example.test/run/1/attempts/2",
+            "COMMIT_SHA": "abc123",
+            "PREV_SHA": "def456",
+            "GH_REPO": "o/r",
+            "GITHUB_SERVER_URL": "https://example.test",
+        }
+        result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
+        logged = calls.read_text().splitlines()
+        if expected_call is None:
+            assert result.returncode != 0
+            assert not any(line.startswith("issue create") or line.startswith("issue comment") for line in logged)
+            return
+        assert result.returncode == 0, result.stderr
+        lookups = [line for line in logged if line.startswith("issue list")]
+        assert len(lookups) == 1
+        assert "--label priority: critical" in lookups[0]
+        writes = [line for line in logged if not line.startswith(("issue list", "issue view"))]
+        assert len(writes) == 1
+        assert writes[0].startswith(expected_call)
+        assert "https://example.test/o/r/commit/abc123" in writes[0]
+        assert "https://example.test/run/1/attempts/2" in writes[0]
+        compare = "Changes since the last alert: https://example.test/o/r/compare/def456...abc123"
+        # Only a comment reports the range: a new issue has no earlier alert to compare against.
+        assert (compare in writes[0]) == (expected_call == "issue comment 7")
+        assert "- python-lint" in writes[0]
+        assert "invariants" not in writes[0]
+        if expected_call == "issue create":
+            assert "--label type: bug --label priority: critical" in writes[0]
