@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -1169,7 +1169,16 @@ class TestSystemMetricsHistory:
     def setup_method(self) -> None:
         import sova.monitoring.system_metrics as rs
 
+        # The machine reading is cached under _MACHINE_CACHE_KEY and appends to the history: start every test without
+        # either, so no test depends on what an earlier one (in any order, on any worker) left within the TTL.
         rs._metrics_cache.clear()
+        rs._system_metrics_history.clear()
+
+    def teardown_method(self) -> None:
+        import sova.monitoring.system_metrics as rs
+
+        rs._metrics_cache.clear()
+        rs._system_metrics_history.clear()
 
     def test_expired_cache_entries_are_evicted(self) -> None:
         import time
@@ -1178,7 +1187,72 @@ class TestSystemMetricsHistory:
 
         rs._metrics_cache["other-project"] = (time.monotonic() - rs._METRICS_CACHE_TTL - 1, {})
         rs.get_system_metrics("this-project")
-        assert set(rs._metrics_cache) == {"this-project"}
+        assert set(rs._metrics_cache) == {"this-project", rs._MACHINE_CACHE_KEY}
+
+    def test_each_hub_project_gets_its_own_cached_answer(self) -> None:
+        import sova.monitoring.system_metrics as rs
+        from sova.config.context import clear_project_context, set_project_context
+        from sova.runs import pool
+        from sova.runs.pool import get_project_agents
+
+        agent = MagicMock(run_id=901, issue="1", role="developer", resource_collector=None)
+        get_project_agents("cache-alpha").agents[901] = agent
+        try:
+            set_project_context(Path.cwd(), "cache-alpha")
+            alpha = rs.get_system_metrics()
+            set_project_context(Path.cwd(), "cache-beta")
+            beta = rs.get_system_metrics()
+        finally:
+            clear_project_context()
+            pool._projects.pop("cache-alpha", None)
+            pool._projects.pop("cache-beta", None)
+            rs._metrics_cache.clear()
+        assert [a["run_id"] for a in alpha["agents"]] == [901]
+        assert beta["agents"] == []
+
+    def test_hub_projects_polled_within_the_ttl_share_one_machine_reading(self) -> None:
+        """Each project caches its own answer, but psutil is read and the history appended once per TTL
+        machine-wide: N open project tabs must not fill the sparkline history N times faster."""
+        import sova.monitoring.system_metrics as rs
+
+        rs._system_metrics_history.clear()
+        with patch.object(rs.psutil, "cpu_percent", wraps=rs.psutil.cpu_percent) as cpu_percent:
+            try:
+                alpha = rs.get_system_metrics("share-alpha")
+                beta = rs.get_system_metrics("share-beta")
+            finally:
+                rs._metrics_cache.clear()
+                rs._system_metrics_history.clear()
+        assert cpu_percent.call_count == 1
+        assert alpha["system"] == beta["system"]
+
+    def test_a_project_answer_expires_with_the_machine_reading_it_reuses(self) -> None:
+        """A project polled late in the machine reading's TTL must not serve that reading for another full TTL."""
+
+        import sova.monitoring.system_metrics as rs
+
+        rs.get_system_metrics("stamp-alpha")
+        machine_stamp = rs._metrics_cache[rs._MACHINE_CACHE_KEY][0]
+        # Age the reading to just inside the TTL, then poll a project that has no cached answer yet.
+        rs._metrics_cache[rs._MACHINE_CACHE_KEY] = (
+            machine_stamp - rs._METRICS_CACHE_TTL + 0.5,
+            rs._metrics_cache[rs._MACHINE_CACHE_KEY][1],
+        )
+        rs.get_system_metrics("stamp-beta")
+        assert rs._metrics_cache["stamp-beta"][0] == rs._metrics_cache[rs._MACHINE_CACHE_KEY][0]
+
+    def test_hub_projects_add_one_history_entry_per_ttl(self) -> None:
+        import sova.monitoring.system_metrics as rs
+
+        rs._system_metrics_history.clear()
+        try:
+            rs.get_system_metrics("share-alpha")
+            rs.get_system_metrics("share-beta")
+            history = rs.get_system_metrics_history()
+        finally:
+            rs._metrics_cache.clear()
+            rs._system_metrics_history.clear()
+        assert len(history) == 1
 
     def test_history_accumulates(self) -> None:
         import sova.monitoring.system_metrics as rs
@@ -1613,6 +1687,21 @@ class TestCrossProjectRouter:
             resp = await client.get("/api/resources/cross-project")
         assert resp.status_code == 500
 
+    @pytest.mark.asyncio
+    async def test_a_single_project_dashboard_never_takes_the_hub_path_even_with_a_slug_in_context(
+        self, client: AsyncClient
+    ) -> None:
+        from unittest.mock import patch
+
+        target = "sova.dashboard.routers.resources.resource_service.get_cross_project_metrics"
+        with (
+            patch(target, return_value={}) as service,
+            patch("sova.dashboard.routers.resources.get_project_slug", return_value="alpha"),
+        ):
+            resp = await client.get("/api/resources/cross-project")
+        assert resp.status_code == 200
+        assert service.call_args.args[1] is None
+
 
 class TestCo2GramsColumn:
     """Regression tests for co2_grams column missing from migration 017."""
@@ -1784,6 +1873,147 @@ class TestCpuRenderingInTheClient:
     def test_a_barely_busy_agent_is_not_shown_as_idle(self) -> None:
         assert self._format([0.4]) == ["<0.01 cores"]
 
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (None, "--"),
+            ("n/a", "--"),
+            (0, "idle"),
+            (0.4, "idle"),
+            (0.5, "idle"),
+            (0.99, "idle"),
+            (0.995, "idle"),
+            (1, "0.01"),
+            (45, "0.45"),
+            (250.04, "2.5"),
+        ],
+    )
+    def test_the_popup_rows_show_a_bare_number_or_idle(self, value: float | None, expected: str) -> None:
+        assert self._format([value], "formatCpuCoresValue") == [expected]
+
+    @staticmethod
+    def _widget_call(expression: str, *, hub: bool = False) -> object:
+        """Evaluate *expression* inside resource-widget.js's Machine-section helpers with node.
+
+        The script slices the helpers (``machineProjects`` to ``agentLabel``) out of the widget source, failing with a
+        message naming the marker when one is renamed or moved, and runs them with ``isHub()`` answering *hub*.
+        """
+        import json
+        import shutil
+        import subprocess
+
+        if shutil.which("node") is None:
+            if os.environ.get("CI"):
+                pytest.fail("node is required in CI: the Machine section's helpers are evaluated with node")
+            pytest.skip("node is not installed")
+        widget = TestCpuRenderingInTheClient._STATIC / "js" / "components" / "resource-widget.js"
+        script = (
+            "const src = require('fs').readFileSync(process.argv[1], 'utf8');\n"
+            "const first = 'function machineProjects(';\n"
+            "const last = 'function agentLabel(';\n"
+            "const start = src.indexOf(first);\n"
+            "const end = src.indexOf(last, start);\n"
+            "if (start < 0 || end < 0) {\n"
+            "  throw new Error('resource-widget.js lost the marker ' + (start < 0 ? first : last));\n"
+            "}\n"
+            "const body = src.slice(start, end);\n"
+            "const run = new Function('isHub', body + '; return ' + process.argv[2] + ';');\n"
+            "console.log(JSON.stringify(run(() => process.argv[3] === 'hub')));\n"
+        )
+        result = subprocess.run(
+            ["node", "-e", script, str(widget), expression, "hub" if hub else "single"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    @classmethod
+    def _machine_rows(cls, projects: list[dict]) -> list[dict]:
+        import json
+
+        return cls._widget_call(f"machineProjectRows({json.dumps(projects)})")  # type: ignore[return-value]
+
+    @staticmethod
+    def _project(name: str, used: int) -> dict:
+        return {"project_name": name, "agent_slots": {"used": used, "max": 8}}
+
+    def test_a_single_idle_project_keeps_its_own_name(self) -> None:
+        assert self._machine_rows([self._project("idle-a", 0)]) == [{"label": "idle-a", "agents": 0}]
+
+    def test_a_small_hub_lists_every_project_by_name_busy_first(self) -> None:
+        projects = [self._project("zeta", 0), self._project("alpha", 0), self._project("busy", 2)]
+        assert self._machine_rows(projects) == [
+            {"label": "busy", "agents": 2},
+            {"label": "alpha", "agents": 0},
+            {"label": "zeta", "agents": 0},
+        ]
+
+    def test_exactly_the_cap_plus_one_projects_are_all_named(self) -> None:
+        projects = [self._project(f"p{i}", 0) for i in range(5)]
+        assert [r["label"] for r in self._machine_rows(projects)] == ["p0", "p1", "p2", "p3", "p4"]
+
+    def test_one_project_over_that_folds_the_overflow_into_one_idle_row(self) -> None:
+        projects = [self._project("busy", 1)] + [self._project(f"idle-{i}", 0) for i in range(5)]
+        assert self._machine_rows(projects) == [
+            {"label": "busy", "agents": 1},
+            {"label": "5 more idle projects", "agents": 0},
+        ]
+
+    def test_a_hub_of_only_idle_projects_over_the_cap_says_how_many(self) -> None:
+        projects = [self._project(f"idle-{i}", 0) for i in range(6)]
+        assert self._machine_rows(projects) == [{"label": "6 idle projects", "agents": 0}]
+
+    def test_a_single_leftover_project_is_singular(self) -> None:
+        projects = [self._project(f"busy-{i}", i + 1) for i in range(5)] + [self._project("idle", 0)]
+        rows = self._machine_rows(projects)
+        assert rows[-1] == {"label": "2 more projects", "agents": 1 + 0}
+
+    def test_exactly_four_busy_projects_and_one_idle_are_all_named(self) -> None:
+        projects = [self._project(f"busy-{i}", i + 1) for i in range(4)] + [self._project("idle", 0)]
+        assert [r["label"] for r in self._machine_rows(projects)] == ["busy-3", "busy-2", "busy-1", "busy-0", "idle"]
+
+    def test_a_large_registry_keeps_the_machine_section_at_five_project_rows(self) -> None:
+        """The popup's height must not grow with the hub's registry (no scrollbar at the agent limit)."""
+        projects = [self._project(f"busy-{i}", i) for i in range(1, 9)]
+        projects += [self._project(f"idle-{i}", 0) for i in range(30)]
+
+        rows = self._machine_rows(projects)
+
+        assert len(rows) == 5
+        assert [r["label"] for r in rows[:4]] == ["busy-8", "busy-7", "busy-6", "busy-5"]
+        # The fifth row counts every other project, idle or busy, with the busy ones' agents.
+        assert rows[4] == {"label": "34 more projects", "agents": 1 + 2 + 3 + 4}
+
+    def test_a_hub_whose_own_project_is_missing_still_lists_the_siblings(self) -> None:
+        """The hub reader answers ``this_project: null`` when the requesting project is skipped."""
+        data = {"this_project": None, "other_projects": [self._project("beta", 1)]}
+        import json
+
+        assert self._widget_call(f"machineProjects({json.dumps(data)})", hub=True) == data["other_projects"]
+        assert self._widget_call(f"machineProjects({json.dumps(data)})", hub=False) == data["other_projects"]
+
+    def test_the_load_row_stays_hidden_when_the_machine_reports_no_load_average(self) -> None:
+        """Windows has no ``os.getloadavg``: the payload's ``load_avg`` is null and the row must not print it."""
+        widget = (self._STATIC / "js" / "components" / "resource-widget.js").read_text(encoding="utf-8")
+        assert "if (sys.load_avg) {" in widget
+        assert "loadRow.classList.add('hidden');" in widget
+        assert 'id="rw-load-row" class="flex items-center justify-between hidden"' in (
+            self._TEMPLATES / "base.html"
+        ).read_text(encoding="utf-8")
+
+    def test_the_popup_panel_has_a_viewport_guard_and_no_fixed_height(self) -> None:
+        """The panel is as tall as its content: only the documented viewport guard may cap it."""
+        css = re.sub(r"/\*.*?\*/", "", (self._STATIC / "style.css").read_text(encoding="utf-8"), flags=re.DOTALL)
+        rule = re.search(r"\n\.resource-widget-panel\s*\{([^}]*)\}", css)
+        assert rule is not None
+        body = rule.group(1)
+        assert re.findall(r"(?<![-\w])(?:max-)?height\s*:", body) == ["max-height:"]
+        assert "max-height: calc(100vh - 5rem);" in body
+        assert not re.search(r"(?<![-\w])height\s*:", body)
+
     def test_the_system_line_stays_a_percent_of_the_machine(self) -> None:
         assert self._format([50.54, 0], "formatCpuPercent") == ["50.5%", "0.0%"]
 
@@ -1792,7 +2022,8 @@ class TestCpuRenderingInTheClient:
         run_detail = page_source("run_detail")
         assert "formatCpuPercent(sys.cpu_percent)" in widget
         assert widget.count("formatCpuPercent(") == 1
-        assert "formatCpuCores(a.cpu_percent)" in widget
+        assert "formatCpuCoresValue(a.cpu_percent)" in widget
+        assert ">CPU (cores)</th>" in (self._TEMPLATES / "base.html").read_text(encoding="utf-8")
         assert "formatCpuCores(totals.total_agent_cpu_percent)" in widget
         assert "formatCpuCores(s.peak_cpu_percent)" in run_detail
         assert "formatCpuCores(s.avg_cpu_percent)" in run_detail

@@ -369,40 +369,39 @@
           <span class="text-xs text-gray-500">Load</span>
           <span class="text-xs text-gray-300" id="rw-load-val">--</span>
         </div>
+        <div class="flex gap-2">
+          <div class="resource-widget-spark">
+            <span class="text-xs text-gray-500">CPU history</span>
+            <canvas id="rw-spark-cpu" width="150" height="40"></canvas>
+          </div>
+          <div class="resource-widget-spark">
+            <span class="text-xs text-gray-500">Memory history</span>
+            <canvas id="rw-spark-mem" width="150" height="40"></canvas>
+          </div>
+        </div>
+      </div>
+      <div class="px-3 py-2 border-t border-gray-700/50">
         <div class="flex items-center justify-between">
-          <span class="text-xs text-gray-500">Agents</span>
+          <span class="text-xs text-gray-500 uppercase">Agents</span>
           <span class="text-xs text-gray-300" id="rw-slots-val">--</span>
         </div>
-      </div>
-      <div class="px-3 py-2 border-t border-gray-700/50">
-        <div class="flex items-center justify-between mb-1">
-          <span class="text-xs text-gray-500 uppercase">CPU</span>
-          <span class="text-xs text-gray-500 uppercase">Memory</span>
-        </div>
-        <div class="flex gap-2">
-          <canvas id="rw-spark-cpu" width="150" height="40" class="flex-1"></canvas>
-          <canvas id="rw-spark-mem" width="150" height="40" class="flex-1"></canvas>
-        </div>
-      </div>
-      <div id="rw-machine-section" class="px-3 py-2 border-t border-gray-700/50 hidden">
-        <span class="text-xs text-gray-500 uppercase">Machine</span>
-        <div id="rw-machine-content" class="mt-1 space-y-1"></div>
-      </div>
-      <div class="px-3 py-2 border-t border-gray-700/50">
-        <span class="text-xs text-gray-500 uppercase">Agents</span>
         <table class="w-full mt-1">
           <thead>
-            <tr class="text-xs text-gray-500 uppercase">
+            <tr class="text-xs text-gray-500">
               <th class="py-1 px-2 text-left font-normal">Issue</th>
               <th class="py-1 px-2 text-left font-normal">Role</th>
-              <th class="py-1 px-2 text-right font-normal">CPU</th>
-              <th class="py-1 px-2 text-right font-normal">Mem</th>
+              <th class="py-1 px-2 text-right font-normal whitespace-nowrap">CPU (cores)</th>
+              <th class="py-1 px-2 text-right font-normal">Memory</th>
             </tr>
           </thead>
           <tbody id="rw-agent-tbody">
             <tr><td colspan="4" class="text-center text-gray-500 py-2 text-xs">No agents running</td></tr>
           </tbody>
         </table>
+      </div>
+      <div id="rw-machine-section" class="px-3 py-2 border-t border-gray-700/50 hidden">
+        <span class="text-xs text-gray-500 uppercase">Machine</span>
+        <div id="rw-machine-content" class="mt-1 space-y-1"></div>
       </div>
     </div>
   </div>

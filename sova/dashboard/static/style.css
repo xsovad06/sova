@@ -1853,7 +1853,13 @@ body.feed-resizing { -webkit-user-select: none; user-select: none; cursor: col-r
   bottom: calc(100% + 0.5rem);
   right: 0;
   width: 360px;
-  max-height: 480px;
+  /* As tall as its content, so it never scrolls at a normal window height. The Machine section is fixed in size
+     (four totals rows and at most five project rows: resource-widget.js names a hub of five projects or fewer
+     and, past that, lists four busy projects and folds every other one into one row), so only the agent table grows,
+     and the agent limit bounds its rows: eight agent rows plus a full Machine section come to about 680px, under
+     this cap at an 800px window. The cap is a guard only, so a very short window (or a limit far above eight)
+     cannot push the top of the panel off screen with no way to reach it. The phone sheet's ".sova-more-sheet .resource-widget-panel" rule sets max-height: none. */
+  max-height: calc(100vh - 5rem);
   overflow-y: auto;
   background: var(--color-surface-card);
   border: 1px solid rgb(var(--ctp-surface1-rgb) / 0.5);
@@ -1862,6 +1868,23 @@ body.feed-resizing { -webkit-user-select: none; user-select: none; cursor: col-r
 }
 
 .resource-widget-panel.hidden { display: none; }
+
+/* A long issue key (a Jira "PROJECT-12345") or role label wraps inside its cell rather than widening the table past
+   a phone-width panel; the CPU and memory cells keep their numbers on one line (whitespace-nowrap). */
+.resource-widget-panel td { overflow-wrap: anywhere; }
+
+/* A sparkline and its label, sharing the summary row equally at any panel width; resource-widget.js sizes the
+   canvas's drawing buffer from the width it is laid out at. */
+.resource-widget-spark {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.resource-widget-spark canvas {
+  display: block;
+  width: 100%;
+  height: 40px;
+}
 
 /* ============================================================
    9a. PROVIDER AUTH STATUS WIDGET

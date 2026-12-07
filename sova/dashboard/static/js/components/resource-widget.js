@@ -23,6 +23,7 @@
 
     // Uses global initWidgetToggle(toggleId, panelId, storageKey) from core/storage.js
     initWidgetToggle('resource-widget-toggle', 'resource-widget-panel', STORAGE_KEY);
+    watchSparklineSize();
 
     seedHistory().then(function () {
       schedulePoll();
@@ -41,11 +42,7 @@
         if (cpuHistory.length > HISTORY_MAX) cpuHistory.splice(0, cpuHistory.length - HISTORY_MAX);
         if (memHistory.length > HISTORY_MAX) memHistory.splice(0, memHistory.length - HISTORY_MAX);
 
-        var panel = document.getElementById('resource-widget-panel');
-        if (panel && !panel.classList.contains('hidden') && cpuHistory.length >= 2) {
-          drawSparkline('rw-spark-cpu', cpuHistory, 'rgb(137, 180, 250)', 'rgba(137, 180, 250, 0.15)');
-          drawSparkline('rw-spark-mem', memHistory, 'rgb(166, 227, 161)', 'rgba(166, 227, 161, 0.15)');
-        }
+        if (cpuHistory.length >= 2) redrawSparklines();
       }
     } catch (_e) {
       // History endpoint unavailable; start with empty charts
@@ -162,13 +159,14 @@
         tbody.innerHTML = '<tr><td colspan="4" class="text-center text-gray-500 py-2 text-xs">No agents running</td></tr>';
       } else {
         tbody.innerHTML = data.agents.map(function (a) {
-          var cpu = formatCpuCores(a.cpu_percent);
+          // The header carries the unit ("CPU (cores)"), so each row shows only the number.
+          var cpu = formatCpuCoresValue(a.cpu_percent);
           var mem = a.memory_rss_bytes != null ? fmtBytes(a.memory_rss_bytes) : '--';
           return '<tr class="border-t border-gray-700/30">' +
             '<td class="py-1.5 px-2 text-xs">#' + escapeHtml(String(a.issue)) + '</td>' +
             '<td class="py-1.5 px-2 text-xs"><span class="sova-badge ' + roleColor(a.role, a.pipeline_variant).badge + '">' + escapeHtml(formatRole(a.role, a.pipeline_variant)) + '</span></td>' +
-            '<td class="py-1.5 px-2 text-xs text-right">' + cpu + '</td>' +
-            '<td class="py-1.5 px-2 text-xs text-right">' + mem + '</td>' +
+            '<td class="py-1.5 px-2 text-xs text-right whitespace-nowrap">' + cpu + '</td>' +
+            '<td class="py-1.5 px-2 text-xs text-right whitespace-nowrap">' + mem + '</td>' +
             '</tr>';
         }).join('');
       }
@@ -184,34 +182,50 @@
     if (cpuHistory.length > HISTORY_MAX) cpuHistory.shift();
     if (memHistory.length > HISTORY_MAX) memHistory.shift();
 
-    // Skip canvas draw when panel is collapsed
+    redrawSparklines();
+  }
+
+  // Draws both sparklines from the kept history; a collapsed panel is skipped (its canvases have no layout size).
+  function redrawSparklines() {
     var panel = document.getElementById('resource-widget-panel');
     if (panel && panel.classList.contains('hidden')) return;
-
     drawSparkline('rw-spark-cpu', cpuHistory, 'rgb(137, 180, 250)', 'rgba(137, 180, 250, 0.15)');
     drawSparkline('rw-spark-mem', memHistory, 'rgb(166, 227, 161)', 'rgba(166, 227, 161, 0.15)');
+  }
+
+  // A canvas gets its layout size only once the panel opens (or the phone sheet holding it opens or changes width),
+  // so redraw then rather than leaving it blank until the next poll. Without ResizeObserver, redraw after a toggle.
+  function watchSparklineSize() {
+    if (typeof ResizeObserver !== 'undefined') {
+      var observer = new ResizeObserver(redrawSparklines);
+      ['rw-spark-cpu', 'rw-spark-mem'].forEach(function (id) {
+        var canvas = document.getElementById(id);
+        if (canvas) observer.observe(canvas);
+      });
+      return;
+    }
+    var toggle = document.getElementById('resource-widget-toggle');
+    if (toggle) toggle.addEventListener('click', function () { requestAnimationFrame(redrawSparklines); });
   }
 
   function drawSparkline(canvasId, values, strokeColor, fillColor) {
     var canvas = document.getElementById(canvasId);
     if (!canvas) return;
-    var ctx = canvas.getContext('2d');
-    var w = canvas.width;
-    var h = canvas.height;
+    // The canvas is fluid (CSS width 100%), so draw at the size it is laid out at, not its width attribute.
+    // A hidden canvas has no layout size: skip it, the next draw after the panel opens fills it in.
+    var w = canvas.clientWidth;
+    var h = canvas.clientHeight;
+    if (!w || !h) return;
     var dpr = window.devicePixelRatio || 1;
-
-    // Handle high-DPI displays
-    if (canvas.dataset.dprSet !== '1') {
-      canvas.width = w * dpr;
-      canvas.height = h * dpr;
-      canvas.style.width = w + 'px';
-      canvas.style.height = h + 'px';
-      ctx.scale(dpr, dpr);
-      canvas.dataset.dprSet = '1';
-    } else {
-      w = canvas.width / dpr;
-      h = canvas.height / dpr;
+    var bufferW = Math.round(w * dpr);
+    var bufferH = Math.round(h * dpr);
+    // High-DPI: the drawing buffer has device pixels; resizing it clears the context's transform, so set it each time.
+    if (canvas.width !== bufferW || canvas.height !== bufferH) {
+      canvas.width = bufferW;
+      canvas.height = bufferH;
     }
+    var ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     ctx.clearRect(0, 0, w, h);
     if (values.length < 2) return;
@@ -272,12 +286,26 @@
     updateMachineSection();
   }
 
+  // A hub request (one with a project slug) gets every hub project, its own included, so the section shows even
+  // with a single project. A single-project dashboard lists only the other dashboards and hides the section without one.
+  function isHub() {
+    return Boolean(window.SOVA_PROJECT_SLUG);
+  }
+
+  function machineProjects(data) {
+    if (!data) return [];
+    var others = data.other_projects || [];
+    if (!isHub()) return others;
+    return (data.this_project ? [data.this_project] : []).concat(others);
+  }
+
   function updateMachineSection() {
     var section = document.getElementById('rw-machine-section');
     var content = document.getElementById('rw-machine-content');
     if (!section || !content) return;
 
-    if (!crossProjectData || !crossProjectData.other_projects || crossProjectData.other_projects.length === 0) {
+    var projects = machineProjects(crossProjectData);
+    if (projects.length === 0) {
       section.classList.add('hidden');
       content.innerHTML = '';
       prevCrossProjectJSON = '';
@@ -290,38 +318,64 @@
 
     section.classList.remove('hidden');
     var totals = crossProjectData.machine_totals;
-    var others = crossProjectData.other_projects;
 
-    var html = '<div class="flex items-center justify-between">' +
-      '<span class="text-xs text-gray-500">Projects</span>' +
-      '<span class="text-xs text-gray-300">' + totals.project_count + ' active</span>' +
-      '</div>' +
-      '<div class="flex items-center justify-between">' +
-      '<span class="text-xs text-gray-500">Total agents</span>' +
-      '<span class="text-xs text-gray-300">' + totals.total_agents_used + ' / ' + totals.total_agents_max + '</span>' +
-      '</div>' +
-      '<div class="flex items-center justify-between">' +
-      '<span class="text-xs text-gray-500">Agent CPU</span>' +
-      '<span class="text-xs text-gray-300">' + formatCpuCores(totals.total_agent_cpu_percent) + '</span>' +
-      '</div>' +
-      '<div class="flex items-center justify-between">' +
-      '<span class="text-xs text-gray-500">Agent memory</span>' +
-      '<span class="text-xs text-gray-300">' + fmtBytes(totals.total_agent_memory_bytes) + '</span>' +
-      '</div>';
+    var html = machineRow('Projects', totals.project_count + (isHub() ? ' in this hub' : ' active')) +
+      machineRow('Total agents', totals.total_agents_used + ' / ' + totals.total_agents_max) +
+      machineRow('Agent CPU', formatCpuCores(totals.total_agent_cpu_percent)) +
+      machineRow('Agent memory', fmtBytes(totals.total_agent_memory_bytes));
 
+    var rows = machineProjectRows(projects);
     html += '<div class="mt-1.5 pt-1.5 border-t border-gray-700/30">';
-    for (var i = 0; i < others.length; i++) {
-      var p = others[i];
-      var slots = p.agent_slots || {};
-      var agentCount = slots.used || 0;
-      html += '<div class="flex items-center justify-between py-0.5">' +
-        '<span class="text-xs text-gray-400 truncate max-w-[180px]">' + escapeHtml(p.project_name) + '</span>' +
-        '<span class="text-xs text-gray-500">' + agentCount + ' agent' + (agentCount !== 1 ? 's' : '') + '</span>' +
+    for (var i = 0; i < rows.length; i++) {
+      html += '<div class="flex items-center justify-between gap-2 py-0.5">' +
+        '<span class="text-xs text-gray-400 truncate min-w-0">' + escapeHtml(rows[i].label) + '</span>' +
+        '<span class="text-xs text-gray-500 shrink-0">' + agentLabel(rows[i].agents) + '</span>' +
         '</div>';
     }
     html += '</div>';
 
     content.innerHTML = html;
+  }
+
+  // The project list is bounded so the popup's height does not grow with the size of a hub's registry: a list of at
+  // most MAX_MACHINE_PROJECT_ROWS + 1 projects shows every one by name (busy first, then idle by name, so a single
+  // idle project keeps its own name). A longer list shows MAX_MACHINE_PROJECT_ROWS busy projects (most agents
+  // first) and one row for every other project, idle or not: never more than MAX_MACHINE_PROJECT_ROWS + 1 rows.
+  var MAX_MACHINE_PROJECT_ROWS = 4;
+
+  function projectAgentCount(p) {
+    return (p.agent_slots && p.agent_slots.used) || 0;
+  }
+
+  function machineProjectRows(projects) {
+    var ordered = projects.slice().sort(function (a, b) {
+      var diff = projectAgentCount(b) - projectAgentCount(a);
+      if (diff !== 0) return diff;
+      return String(a.project_name).localeCompare(String(b.project_name));
+    });
+    var toRow = function (p) { return { label: p.project_name, agents: projectAgentCount(p) }; };
+    if (ordered.length <= MAX_MACHINE_PROJECT_ROWS + 1) return ordered.map(toRow);
+
+    var shown = ordered.filter(function (p) { return projectAgentCount(p) > 0; }).slice(0, MAX_MACHINE_PROJECT_ROWS);
+    var rows = shown.map(toRow);
+    var rest = ordered.slice(shown.length);
+    var restAgents = rest.reduce(function (sum, p) { return sum + projectAgentCount(p); }, 0);
+    // "3 idle projects", "2 more idle projects" or, past the cap, "5 more projects" with their agents.
+    var label = rest.length + ' ' + (shown.length ? 'more ' : '') + (restAgents ? '' : 'idle ') +
+      'project' + (rest.length !== 1 ? 's' : '');
+    rows.push({ label: label, agents: restAgents });
+    return rows;
+  }
+
+  function agentLabel(count) {
+    return count + ' agent' + (count !== 1 ? 's' : '');
+  }
+
+  function machineRow(label, value) {
+    return '<div class="flex items-center justify-between">' +
+      '<span class="text-xs text-gray-500">' + label + '</span>' +
+      '<span class="text-xs text-gray-300">' + value + '</span>' +
+      '</div>';
   }
 
   // Uses global formatBytes(bytes, compact) from core/format.js
