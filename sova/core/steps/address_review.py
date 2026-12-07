@@ -692,29 +692,12 @@ def _select_snapshot_findings(snapshot: ReviewSnapshot, github_user: str | None)
         log.warning("address_review.no_trusted_login", refs=[f.ref for f in snapshot.findings])
     trusted = {f.ref: f.kind == "handoff" or (bool(own) and _is_trusted(f, own)) for f in snapshot.findings}
     by_ref = {f.ref: f for f in snapshot.findings}
-    copies: dict[str, list[ReviewFinding]] = {}
-    for finding in snapshot.findings:
-        copies.setdefault(_claim_root(finding, by_ref), []).append(finding)
-    order = {f.ref: n for n, f in enumerate(snapshot.findings)}
     findings: list[dict] = []
     thread_ids: list[str] = []
-    for claim, group in sorted(copies.items(), key=lambda item: order[item[0]]):
+    for claim, group in _claim_groups(snapshot.findings, by_ref):
         canonical = by_ref.get(claim, group[0])
         source = next((f for f in group if trusted[f.ref]), None) or canonical
-        if source.kind == "handoff":
-            row = {**snapshot.handoff_items[source.ref], "ref": source.ref}
-        else:
-            row = _github_finding(source)
-        row["ref"] = canonical.ref
-        if canonical.kind == "thread" and source is not canonical:
-            # The thread the claim lives in is the one a fix replies to and resolves.
-            row["thread_id"] = canonical.thread_id
-            row.pop("comment_id", None)
-            if canonical.github_id is not None:
-                row["comment_id"] = canonical.github_id
-        others = [f.ref for f in group if f.ref != canonical.ref]
-        if others:
-            row["duplicate_refs"] = others
+        row = _claim_row(snapshot, canonical, source, group)
         findings.append(row)
         if not trusted[source.ref]:
             row["untrusted"] = True
@@ -723,6 +706,38 @@ def _select_snapshot_findings(snapshot: ReviewSnapshot, github_user: str | None)
         if thread.kind == "thread" and _is_coderabbit(thread.author):
             thread_ids.append(thread.thread_id)
     return findings, thread_ids
+
+
+def _claim_groups(
+    findings: list[ReviewFinding], by_ref: dict[str, ReviewFinding]
+) -> list[tuple[str, list[ReviewFinding]]]:
+    """Every copy of each claim grouped under the claim's root ref, in the order the roots were collected."""
+    copies: dict[str, list[ReviewFinding]] = {}
+    for finding in findings:
+        copies.setdefault(_claim_root(finding, by_ref), []).append(finding)
+    order = {f.ref: n for n, f in enumerate(findings)}
+    return sorted(copies.items(), key=lambda item: order[item[0]])
+
+
+def _claim_row(
+    snapshot: ReviewSnapshot, canonical: ReviewFinding, source: ReviewFinding, group: list[ReviewFinding]
+) -> dict:
+    """One claim's finding row: ``source``'s text under ``canonical``'s ref, thread and every other copy's ref."""
+    if source.kind == "handoff":
+        row = {**snapshot.handoff_items[source.ref], "ref": source.ref}
+    else:
+        row = _github_finding(source)
+    row["ref"] = canonical.ref
+    if canonical.kind == "thread" and source is not canonical:
+        # The thread the claim lives in is the one a fix replies to and resolves.
+        row["thread_id"] = canonical.thread_id
+        row.pop("comment_id", None)
+        if canonical.github_id is not None:
+            row["comment_id"] = canonical.github_id
+    others = [f.ref for f in group if f.ref != canonical.ref]
+    if others:
+        row["duplicate_refs"] = others
+    return row
 
 
 def _assessment_row(finding: dict, reason: str) -> dict:
