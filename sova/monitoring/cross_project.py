@@ -12,13 +12,19 @@ import asyncio
 import json
 import os
 import tempfile
+import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import psutil
 
+from sova.config.loader import load_config
+from sova.config.registry import list_projects
+from sova.monitoring.system_metrics import agent_rows
+from sova.runs.pool import list_all_pools
 from sova.utils.logging import get_logger
 
 log = get_logger(component="monitoring.cross_project")
@@ -200,6 +206,89 @@ def read_cross_project_metrics(
         "this_project": this_project,
         "other_projects": other_projects,
         "machine_totals": totals,
+    }
+
+
+# An idle hub project's agent limit, per (slug, directory): (when read, the limit or None for a config that failed).
+_IDLE_LIMIT_TTL = 30.0
+_idle_limit_cache: dict[tuple[str, str], tuple[float, int | None]] = {}
+_idle_limit_lock = threading.Lock()
+
+
+def _idle_project_limit(slug: str, path: Path) -> int | None:
+    """``max_parallel_agents`` for a registered project with no pool this session, or None when its config fails.
+
+    Remembered for ``_IDLE_LIMIT_TTL`` seconds, a failure included, so every open tab's poll does not re-run
+    ``load_config()`` (or re-raise a broken config's validation error) for each idle project.
+    """
+    key = (slug, str(path))
+    now = time.monotonic()
+    with _idle_limit_lock:
+        entry = _idle_limit_cache.get(key)
+        if entry is not None and (now - entry[0]) < _IDLE_LIMIT_TTL:
+            return entry[1]
+    limit: int | None
+    try:
+        limit = load_config(path).max_parallel_agents
+    except Exception:  # noqa: BLE001 (one unloadable project must not hide the hub's other projects)
+        log.debug("cross_project.hub_config_load_failed", slug=slug, exc_info=True)
+        limit = None
+    with _idle_limit_lock:
+        _idle_limit_cache[key] = (now, limit)
+    return limit
+
+
+def read_hub_metrics(current_slug: str) -> dict:
+    """The same answer as ``read_cross_project_metrics()``, for a multi-project hub, from its in-memory agent pools.
+
+    Lists every registered project whose directory exists and that has a pool or a config that loads (as the hub's
+    startup does), with "0 agents" for one whose pool has not been created this session. *current_slug* is
+    ``this_project`` (None when that project is skipped); the rest are ``other_projects``. No snapshot file is read,
+    so a single-project dashboard running beside the hub is not listed.
+    """
+    pools = list_all_pools()
+    kept: list[tuple[str, Path, list[dict], int]] = []
+    for slug, path_str in list_projects().items():
+        path = Path(path_str)
+        if not path.is_dir():
+            log.debug("cross_project.hub_project_missing", slug=slug, path=path_str)
+            continue
+        pa = pools.get(slug)
+        if pa is not None:
+            # A live pool answers without the config, so a config broken while agents run still counts them.
+            agents = agent_rows(pa)
+            max_agents: int | None = pa.max_concurrent
+        else:
+            agents = []
+            max_agents = _idle_project_limit(slug, path)
+            if max_agents is None:
+                continue
+        kept.append((slug, path, agents, max_agents))
+    # Two listed projects in directories of the same name ("~/work/api", "~/oss/api") are told apart by their
+    # unique slug; a project skipped above is not listed, so it never forces a slug on a live one.
+    basename_counts = Counter(path.name for _, path, _, _ in kept)
+    this_project: dict | None = None
+    other_projects: list[dict] = []
+    for slug, path, agents, max_agents in kept:
+        entry = {
+            "project_name": path.name if basename_counts[path.name] == 1 else slug,
+            "project_dir": str(path),
+            "dashboard_port": None,
+            "agents": agents,
+            "agent_slots": {"used": len(agents), "max": max_agents},
+            "system": {},
+            "age_seconds": 0.0,
+        }
+        if slug == current_slug:
+            this_project = entry
+        else:
+            other_projects.append(entry)
+
+    all_projects = ([this_project] if this_project else []) + other_projects
+    return {
+        "this_project": this_project,
+        "other_projects": other_projects,
+        "machine_totals": _aggregate_totals(all_projects),
     }
 
 

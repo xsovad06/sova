@@ -1,8 +1,9 @@
 """Live system metrics: CPU, memory, load and each running agent's usage, read from psutil and the agent pool.
 
-No database reads. ``get_system_metrics()`` caches its answer for three seconds per project slug and appends to a
-five-minute history; the dashboard's resource endpoints and the cross-project snapshot writer both read it. The
-database-backed resource history stays in the dashboard's ``resource_service``.
+No database reads. ``get_system_metrics()`` caches its answer for three seconds per project slug, and every project
+shares one psutil reading per three seconds, which is what the five-minute history records. The dashboard's resource
+endpoints and the cross-project snapshot writer both read it. The database-backed resource history stays in the
+dashboard's ``resource_service``.
 """
 
 from __future__ import annotations
@@ -19,8 +20,9 @@ if TYPE_CHECKING:
     from sova.config.models import MemoryGuardConfig
     from sova.monitoring.collector import ResourceCollector
 
+from sova.config.context import get_project_slug
 from sova.config.loader import load_config
-from sova.runs.pool import get_project_agents
+from sova.runs.pool import ProjectAgents, get_project_agents
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.resources")
@@ -51,6 +53,8 @@ _history_lock = threading.Lock()
 _METRICS_CACHE_TTL = 3.0
 _metrics_cache: dict[str | None, tuple[float, dict]] = {}
 _metrics_cache_lock = threading.Lock()
+# The shared machine reading's entry in ``_metrics_cache``; a NUL byte keeps it apart from any project slug.
+_MACHINE_CACHE_KEY = "\0machine"
 
 
 def get_live_metrics(run_id: int, slug: str | None = None) -> dict | None:
@@ -63,52 +67,13 @@ def get_live_metrics(run_id: int, slug: str | None = None) -> dict | None:
     return {"run_id": run_id, "cpu_percent": cpu, "memory_rss_bytes": mem}
 
 
-def get_system_info() -> dict:
-    """Get static system info (CPU count, total memory)."""
-    return {
-        "cpu_count": psutil.cpu_count(),
-        "total_memory_bytes": psutil.virtual_memory().total,
-    }
-
-
-def get_system_metrics(slug: str | None = None) -> dict:
-    """Get real-time system metrics and per-agent resource data.
-
-    No DB queries: reads from psutil and the in-memory agent pool.
-    Results are cached for 3 seconds to avoid redundant psutil calls
-    when multiple pollers hit this endpoint concurrently.
-    """
-    with _metrics_cache_lock:
-        entry = _metrics_cache.get(slug)
-        if entry is not None:
-            cached_ts, cached_result = entry
-            if (time.monotonic() - cached_ts) < _METRICS_CACHE_TTL:
-                return cached_result
-
-    try:
-        cpu_percent: float | None = psutil.cpu_percent(interval=None)
-        mem = psutil.virtual_memory()
-        memory_total = mem.total
-        # (total - available) matches Activity Monitor and is consistent with mem.percent.
-        memory_used = mem.total - mem.available
-        memory_percent = mem.percent
-        cpu_count = psutil.cpu_count()
-    except (psutil.Error, OSError, RuntimeError) as e:
-        log.warning("system_metrics.psutil_error", error_type=type(e).__name__, exc_info=True)
-        return {"available": False}
-
-    load_avg: list[float] | None = None
-    if hasattr(os, "getloadavg"):
-        try:
-            load_avg = list(os.getloadavg())
-        except OSError:
-            pass
-
-    pa = get_project_agents(slug)
-    agents = []
-    for agent in pa.agents.values():
+def agent_rows(pa: ProjectAgents) -> list[dict]:
+    """One row per running agent in *pa*: its run, issue, role and latest CPU and memory reading."""
+    rows = []
+    # Iterate a copy: this can run in a worker thread while the event loop starts or stops an agent.
+    for agent in pa.agents.copy().values():
         agent_cpu, agent_mem = _extract_latest_metrics(agent.resource_collector)
-        agents.append(
+        rows.append(
             {
                 "run_id": agent.run_id,
                 "issue": agent.issue,
@@ -119,18 +84,89 @@ def get_system_metrics(slug: str | None = None) -> dict:
                 "memory_rss_bytes": agent_mem,
             }
         )
+    return rows
 
-    with _history_lock:
-        _system_metrics_history.append(
-            {
-                "cpu_percent": cpu_percent,
-                "memory_percent": memory_percent,
-                "timestamp": time.time(),
-            }
-        )
+
+def get_system_info() -> dict:
+    """Get static system info (CPU count, total memory)."""
+    return {
+        "cpu_count": psutil.cpu_count(),
+        "total_memory_bytes": psutil.virtual_memory().total,
+    }
+
+
+def _sample_machine() -> dict | None:
+    """The machine-wide psutil reading every project's answer shares, or None when psutil fails.
+
+    Taken at most once per TTL however many projects poll (a hub serves several), and only a fresh reading
+    appends to the history: so N open project tabs neither fill the sparkline history N times faster nor
+    shorten ``cpu_percent(interval=None)``'s measuring window. Cached in ``_metrics_cache`` under
+    ``_MACHINE_CACHE_KEY`` so clearing that cache forces a fresh reading too. The lock is held while sampling
+    (``interval=None`` does not block), so concurrent pollers take one reading between them.
+    """
+    with _metrics_cache_lock:
+        entry = _metrics_cache.get(_MACHINE_CACHE_KEY)
+        if entry is not None and (time.monotonic() - entry[0]) < _METRICS_CACHE_TTL:
+            return entry[1]
+        try:
+            cpu_percent: float | None = psutil.cpu_percent(interval=None)
+            mem = psutil.virtual_memory()
+            cpu_count = psutil.cpu_count()
+        except (psutil.Error, OSError, RuntimeError) as e:
+            log.warning("system_metrics.psutil_error", error_type=type(e).__name__, exc_info=True)
+            return None
+
+        load_avg: list[float] | None = None
+        if hasattr(os, "getloadavg"):
+            try:
+                load_avg = list(os.getloadavg())
+            except OSError:
+                pass
+
+        sample = {
+            "cpu_percent": cpu_percent,
+            "cpu_count": cpu_count,
+            "memory_total_bytes": mem.total,
+            # (total - available) matches Activity Monitor and is consistent with mem.percent.
+            "memory_used_bytes": mem.total - mem.available,
+            "memory_percent": mem.percent,
+            "memory_available_bytes": mem.available,
+            "load_avg": load_avg,
+        }
+        with _history_lock:
+            _system_metrics_history.append(
+                {"cpu_percent": cpu_percent, "memory_percent": mem.percent, "timestamp": time.time()}
+            )
+        _metrics_cache[_MACHINE_CACHE_KEY] = (time.monotonic(), sample)
+        return sample
+
+
+def get_system_metrics(slug: str | None = None) -> dict:
+    """Get real-time system metrics and per-agent resource data.
+
+    No DB queries: reads from psutil and the in-memory agent pool.
+    Results are cached for 3 seconds per project to avoid redundant work
+    when multiple pollers hit this endpoint concurrently; the psutil reading
+    itself is shared by every project (``_sample_machine()``).
+    """
+    # Keyed by the project the answer is for: with no slug, a hub request reads its own project's pool.
+    cache_key = slug if slug is not None else get_project_slug()
+    with _metrics_cache_lock:
+        entry = _metrics_cache.get(cache_key)
+        if entry is not None:
+            cached_ts, cached_result = entry
+            if (time.monotonic() - cached_ts) < _METRICS_CACHE_TTL:
+                return cached_result
+
+    sample = _sample_machine()
+    if sample is None:
+        return {"available": False}
+
+    pa = get_project_agents(slug)
+    agents = agent_rows(pa)
 
     # Memory pressure fields (cached config, no disk I/O per poll).
-    memory_available_gb = round(mem.available / (1024**3), 2)
+    memory_available_gb = round(sample["memory_available_bytes"] / (1024**3), 2)
     pressure_level = "ok"
     guard = _get_memory_guard_config()
     if guard is not None and guard.enabled:
@@ -142,14 +178,14 @@ def get_system_metrics(slug: str | None = None) -> dict:
     result = {
         "available": True,
         "system": {
-            "cpu_percent": cpu_percent,
-            "cpu_count": cpu_count,
-            "memory_total_bytes": memory_total,
-            "memory_used_bytes": memory_used,
-            "memory_percent": memory_percent,
+            "cpu_percent": sample["cpu_percent"],
+            "cpu_count": sample["cpu_count"],
+            "memory_total_bytes": sample["memory_total_bytes"],
+            "memory_used_bytes": sample["memory_used_bytes"],
+            "memory_percent": sample["memory_percent"],
             "memory_available_gb": memory_available_gb,
             "memory_pressure": pressure_level,
-            "load_avg": load_avg,
+            "load_avg": sample["load_avg"],
         },
         "agents": agents,
         "agent_slots": {
@@ -162,7 +198,10 @@ def get_system_metrics(slug: str | None = None) -> dict:
         expired = [k for k, (ts, _) in _metrics_cache.items() if (now - ts) >= _METRICS_CACHE_TTL]
         for k in expired:
             del _metrics_cache[k]
-        _metrics_cache[slug] = (now, result)
+        # Stamped with the machine reading's time when that is older, so the project answer and the reading it
+        # reuses expire together instead of the answer serving the same reading for up to twice the TTL.
+        machine_entry = _metrics_cache.get(_MACHINE_CACHE_KEY)
+        _metrics_cache[cache_key] = (min(now, machine_entry[0]) if machine_entry is not None else now, result)
     return result
 
 
