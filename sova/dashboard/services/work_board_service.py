@@ -585,6 +585,7 @@ def _running_details(item: dict, runs: dict[str, dict]) -> dict:
     return {
         "run_id": run.get("id") or agent.get("run_id"),
         "role": role,
+        "pipeline_variant": run.get("pipeline_variant"),
         "step_name": run.get("current_step"),
         "step_index": run.get("step_index"),
         "total_steps": run.get("total_steps"),

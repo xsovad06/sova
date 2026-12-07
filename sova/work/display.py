@@ -28,7 +28,20 @@ from sova.adapters.priority import Priority
 # Every colour token a table may use. js/core/colors.js (STATE_BADGE_CLASSES, TOKEN_CLASSES, the hex lookup) and the
 # badge macro in _components.html cover exactly this set (tests/test_display_registry.py).
 COLOR_TOKENS = frozenset(
-    {"gray", "gray-dim", "yellow", "peach", "green", "green-strong", "purple", "blue", "red", "lavender", "teal"}
+    {
+        "gray",
+        "gray-dim",
+        "yellow",
+        "peach",
+        "green",
+        "green-strong",
+        "purple",
+        "blue",
+        "red",
+        "lavender",
+        "teal",
+        "pink",
+    }
 )
 
 # What an unregistered value is coloured.
@@ -141,16 +154,19 @@ class RunAction:
 
 # One name per kind of run, shown by the run history, agent cards, kanban, log viewer and run detail page
 # (sova.work.state.run_action() resolves a stored role to one). The colours are the role colours the agent cards
-# always used: developer blue, reviewer green, researcher and planner purple, triage yellow.
+# always used, split so that every kind that can run at the same time reads differently: developer blue, address
+# review pink, reviewer green, integrate teal, researcher purple, planner lavender, triage yellow.
+# Planner lavender and developer blue are the closest pair of hues, so the badge text, not the hue alone, tells them
+# apart; issue #1648 fixes the choice.
 RUN_ACTIONS: dict[str, RunAction] = {
     a.key: a
     for a in (
         RunAction("develop", "Develop", "Developing", "blue"),
-        RunAction("address-review", "Address review", "Addressing", "blue"),
+        RunAction("address-review", "Address review", "Addressing", "pink"),
         RunAction("review", "Review", "Reviewing", "green"),
         RunAction("integrate", "Integrate", "Integrating", "teal"),
         RunAction("research", "Research", "Researching", "purple"),
-        RunAction("plan", "Plan", "Planning", "purple"),
+        RunAction("plan", "Plan", "Planning", "lavender"),
         RunAction("rebase", "Rebase", "Rebasing", "gray"),
         RunAction("triage", "Triage", "Triaging", "yellow"),
         RunAction("spec", "Spec", "Writing Spec", "gray"),

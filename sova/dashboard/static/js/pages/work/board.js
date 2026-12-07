@@ -554,10 +554,12 @@ export function cardParts(entry, stage) {
     var progress = stepProgress(entry.step_index, entry.total_steps);
     var pct = progress ? progress.pct : null;
     right = pct != null ? pct + '%' : '';
-    var stepText = [entry.role ? formatRole(entry.role) : '', humanStep(entry.step_name), progress ? 'step ' + progress.position + ' of ' + progress.total : '']
+    var roleTone = roleColor(entry.role, entry.pipeline_variant);
+    var stepText = [humanStep(entry.step_name), progress ? 'step ' + progress.position + ' of ' + progress.total : '']
       .filter(Boolean).join(' · ');
-    body = (pct != null ? '<div class="h-1 rounded bg-surface-hover overflow-hidden"><div class="h-full bg-accent-yellow" style="width:' + pct + '%"></div></div>' : '') +
-      _sub([stepText ? _span(stepText) : '']) + _prStrip(entry) +
+    body = (pct != null ? '<div class="h-1 rounded bg-surface-hover overflow-hidden"><div class="h-full ' + roleTone.dot + '" style="width:' + pct + '%"></div></div>' : '') +
+      _sub([entry.role ? '<span class="sova-badge ' + roleTone.badge + '">' + escapeHtml(formatRole(entry.role, entry.pipeline_variant)) + '</span>' : '',
+        stepText ? _span(stepText) : '']) + _prStrip(entry) +
       _facts((entry.elapsed_seconds != null ? _fact('Running', liveElapsed(entry.elapsed_seconds)) : '') +
         (entry.cost_usd != null ? _fact('Cost so far', '$' + parseFloat(entry.cost_usd || 0).toFixed(2)) : '') +
         _runActivity(entry.run_id));
@@ -735,7 +737,7 @@ function _otherRunCard(run) {
   return '<div class="sova-work-card">' +
     '<div class="flex items-center gap-1.5 min-w-0">' +
       (ref ? '<span class="text-xs font-bold text-accent tabular-nums shrink-0">' + escapeHtml(ref) + '</span>' : '') +
-      '<span class="text-xs ' + roleColor(run.role).text + '">' + escapeHtml(formatRole(run.role, run.pipeline_variant)) + '</span>' +
+      '<span class="sova-badge ' + roleColor(run.role, run.pipeline_variant).badge + '">' + escapeHtml(formatRole(run.role, run.pipeline_variant)) + '</span>' +
       (run.elapsed_seconds != null ? '<span class="ml-auto text-xs text-gray-500 shrink-0">' + liveElapsed(run.elapsed_seconds) + '</span>' : '') +
     '</div>' +
     (run.run_label ? '<div class="text-sm text-gray-200 line-clamp-2">' + escapeHtml(run.run_label) + '</div>' : '') +
