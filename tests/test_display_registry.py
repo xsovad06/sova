@@ -185,6 +185,43 @@ class TestTokens:
         assert set(re.findall(r"'([\w-]+)':\s*'\w+'", hexes.group(1))) == COLOR_TOKENS
         assert set(re.findall(r'^\s*"([\w-]+)":', macro.group(1), re.MULTILINE)) == COLOR_TOKENS
 
+    def test_every_token_resolves_to_a_colour(self) -> None:
+        """A token name in every table is not enough: its hex key and its Tailwind variable must exist too, or the
+        token draws as undefined (a graph dot) or transparent (a badge reading an undeclared --ctp-*-rgb)."""
+        hexes = re.search(r"var _STATE_HEX_KEYS = \{(.*?)\n\};", _CORE_JS, re.DOTALL)
+        fallback = re.search(r"var _SOVA_COLOR_FALLBACK = \{(.*?)\n\};", _CORE_JS, re.DOTALL)
+        assert hexes
+        assert fallback
+        hex_keys = set(re.findall(r"'[\w-]+':\s*'(\w+)'", hexes.group(1)))
+        assert hex_keys <= set(re.findall(r"(\w+):\s*'#", fallback.group(1)))
+
+        tailwind = (Path(__file__).resolve().parents[1] / "tailwind.config.js").read_text(encoding="utf-8")
+        declared = set(
+            re.findall(r"^\s*(--ctp-[\w-]+-rgb):", (_STATIC / "style.css").read_text(encoding="utf-8"), re.M)
+        )
+        referenced = set(re.findall(r"var\((--ctp-[\w-]+-rgb)\)", tailwind))
+        assert "--ctp-pink-rgb" in referenced, "the premise: the Address review token reads its own variable"
+        assert referenced <= declared, sorted(referenced - declared)
+
+    def test_every_accent_class_a_token_names_is_in_the_built_css(self) -> None:
+        """The prebuilt tailwind.min.css is checked in and not built by CI: a class the tables name that the last
+        `make css` never saw (a new token such as pink) draws nothing, and every test over the names still passes."""
+        tables = [
+            re.search(rf"var {name} = \{{(.*?)\n\}};", _CORE_JS, re.DOTALL)
+            for name in ("STATE_BADGE_CLASSES", "TOKEN_CLASSES")
+        ]
+        macro = re.search(
+            r"\{%- set color_classes = \{(.*?)\} -%\}", (_TEMPLATES / "_components.html").read_text(), re.DOTALL
+        )
+        assert macro
+        assert all(tables)
+        text = " ".join([t.group(1) for t in tables if t] + [macro.group(1)])
+        classes = {c for c in re.findall(r"[\w:/.-]+", text) if "accent-" in c}
+        assert "bg-accent-pink/20" in classes, "the premise: the pink token's badge class is among those read"
+        built = (_STATIC / "tailwind.min.css").read_text(encoding="utf-8")
+        missing = sorted(c for c in classes if "." + c.replace("/", "\\/").replace(":", "\\:") not in built)
+        assert not missing, missing
+
 
 # Labels drawn in more than one colour across the tables, each a different value on a different scale; any other label
 # shared by two tables must share its colour, so a new table cannot quietly recolour a word another page already shows.
@@ -222,6 +259,11 @@ class TestRunActions:
         assert shared == {"triage", "research", "develop", "review"}
         for key in shared:
             assert display.QUEUE_ACTIONS[key].color == display.RUN_ACTIONS[key].color, key
+
+    def test_kinds_of_run_that_run_at_the_same_time_have_distinct_colours(self) -> None:
+        concurrent = ["develop", "address-review", "review", "integrate", "research", "plan", "triage"]
+        colours = [display.RUN_ACTIONS[key].color for key in concurrent]
+        assert len(set(colours)) == len(concurrent), dict(zip(concurrent, colours, strict=True))
 
     def test_every_run_action_uses_a_registered_token(self) -> None:
         for action in display.RUN_ACTIONS.values():

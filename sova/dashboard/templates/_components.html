@@ -59,6 +59,7 @@
   "red": "bg-accent-red/20 text-accent-red",
   "lavender": "bg-accent-lavender/20 text-accent-lavender",
   "teal": "bg-accent-teal/20 text-accent-teal",
+  "pink": "bg-accent-pink/20 text-accent-pink",
 } -%}
 <span class="sova-badge {{ color_classes.get(color, color_classes["gray"]) }}{% if extra_class %} {{ extra_class }}{% endif %}"{% for name, value in attrs.items() if name != "class" %} {{ name }}="{{ value }}"{% endfor %}>{{ label }}</span>
 {%- endmacro -%}

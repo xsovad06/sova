@@ -48,8 +48,8 @@ async def client(dashboard_app) -> AsyncIterator[AsyncClient]:
 _TABLE = [
     ("developer", "developer", "develop", "Develop", "blue", "Developing"),
     ("developer", None, "develop", "Develop", "blue", "Developing"),
-    ("developer", "address_review", "address-review", "Address review", "blue", "Addressing"),
-    ("command:address-pr", "command", "address-review", "Address review", "blue", "Addressing"),
+    ("developer", "address_review", "address-review", "Address review", "pink", "Addressing"),
+    ("command:address-pr", "command", "address-review", "Address review", "pink", "Addressing"),
     ("reviewer", "command", "review", "Review", "green", "Reviewing"),
     ("command:review-pr", "command", "review", "Review", "green", "Reviewing"),
     ("command:integrate-pr", "command", "integrate", "Integrate", "teal", "Integrating"),
@@ -57,7 +57,7 @@ _TABLE = [
     ("researcher", "researcher", "research", "Research", "purple", "Researching"),
     ("supervisor:rebase", "address_review", "rebase", "Rebase", "gray", "Rebasing"),
     ("triage", None, "triage", "Triage", "yellow", "Triaging"),
-    ("planner", None, "plan", "Plan", "purple", "Planning"),
+    ("planner", None, "plan", "Plan", "lavender", "Planning"),
     ("command:spec", "command", "spec", "Spec", "gray", "Writing Spec"),
     ("command:after-merge", "command", "after-merge", "After merge", "gray", "Cleaning up"),
     ("command:health-audit", "command", "health-audit", "Health audit", "gray", "Running"),
@@ -187,8 +187,8 @@ class TestHistoryRows:
         by_id = {t["id"]: t for t in result["tasks"]}
         expect = {
             "develop": ("develop", "Develop", "blue"),
-            "address_steps": ("address-review", "Address review", "blue"),
-            "address_pr_only": ("address-review", "Address review", "blue"),
+            "address_steps": ("address-review", "Address review", "pink"),
+            "address_pr_only": ("address-review", "Address review", "pink"),
             "develop_research_steps": ("develop", "Develop", "blue"),
             "review": ("review", "Review", "green"),
             "legacy_integrate": ("integrate", "Integrate", "teal"),
@@ -196,7 +196,7 @@ class TestHistoryRows:
             "rebase": ("rebase", "Rebase", "gray"),
             "research": ("research", "Research", "purple"),
             "triage": ("triage", "Triage", "yellow"),
-            "address_cmd": ("address-review", "Address review", "blue"),
+            "address_cmd": ("address-review", "Address review", "pink"),
         }
         for name, (key, label, color) in expect.items():
             row = by_id[runs[name].id]
@@ -424,6 +424,8 @@ _TEXT_CLASS = {
     "purple": "text-accent-purple",
     "yellow": "text-accent-yellow",
     "teal": "text-accent-teal",
+    "pink": "text-accent-pink",
+    "lavender": "text-accent-lavender",
     "gray": "text-gray-400",
 }
 

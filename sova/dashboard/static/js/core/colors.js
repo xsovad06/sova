@@ -76,6 +76,7 @@ var STATE_BADGE_CLASSES = {
   'red':          'bg-accent-red/20 text-accent-red',
   'lavender':     'bg-accent-lavender/20 text-accent-lavender',
   'teal':         'bg-accent-teal/20 text-accent-teal',
+  'pink':         'bg-accent-pink/20 text-accent-pink',
 };
 
 function stateBadgeClasses(token) {
@@ -85,7 +86,7 @@ function stateBadgeClasses(token) {
 var _STATE_HEX_KEYS = {
   'gray': 'gray', 'gray-dim': 'grayDim', 'yellow': 'yellow', 'peach': 'peach', 'green': 'green',
   'green-strong': 'greenStrong', 'purple': 'purple', 'blue': 'accent', 'red': 'red', 'lavender': 'lavender',
-  'teal': 'teal',
+  'teal': 'teal', 'pink': 'pink',
 };
 
 function stateHex(token) {
@@ -108,6 +109,7 @@ var TOKEN_CLASSES = {
   'red':          { bg: 'bg-accent-red/20',        text: 'text-accent-red',        dot: 'bg-accent-red',        border: 'border-accent-red/40',       ring: 'ring-accent-red/30' },
   'lavender':     { bg: 'bg-accent-lavender/20',   text: 'text-accent-lavender',   dot: 'bg-accent-lavender',   border: 'border-accent-lavender/40',  ring: 'ring-accent-lavender/30' },
   'teal':         { bg: 'bg-accent-teal/20',       text: 'text-accent-teal',       dot: 'bg-accent-teal',       border: 'border-accent-teal/40',      ring: 'ring-accent-teal/30' },
+  'pink':         { bg: 'bg-accent-pink/20',       text: 'text-accent-pink',       dot: 'bg-accent-pink',       border: 'border-accent-pink/40',      ring: 'ring-accent-pink/30' },
 };
 
 // Every form of a token at once: {bg, text, dot, border, ring, badge, hex}; an unknown token is gray. hex is a

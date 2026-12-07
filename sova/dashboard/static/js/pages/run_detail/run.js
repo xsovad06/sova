@@ -66,7 +66,7 @@ function renderRunDetail(run, steps) {
   _runRenderSeq++;
   document.getElementById('detail-issue').innerHTML = issueOrPrLink(run.issue_number, run.pr_number);
 
-  var colors = roleColor(run.role);
+  var colors = roleColor(run.role, run.pipeline_variant);
   var roleEl = document.getElementById('detail-role');
   var displayRole = formatRole(run.role, run.pipeline_variant);
   roleEl.innerHTML = '<span class="px-2 py-1 rounded text-base ' + colors.bg + ' ' + colors.text + '">' + escapeHtml(displayRole) + '</span>';

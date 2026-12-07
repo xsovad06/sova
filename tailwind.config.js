@@ -31,6 +31,7 @@ module.exports = {
           peach:    'rgb(var(--ctp-peach-rgb) / <alpha-value>)',
           lavender: 'rgb(var(--ctp-lavender-rgb) / <alpha-value>)',
           teal:     'rgb(var(--ctp-teal-rgb) / <alpha-value>)',
+          pink:     'rgb(var(--ctp-pink-rgb) / <alpha-value>)',
         },
       }
     }
