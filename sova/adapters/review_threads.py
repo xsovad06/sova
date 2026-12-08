@@ -1856,11 +1856,13 @@ async def dismiss_bot_reviews(
     ci_passing: bool,
     authorized: Callable[[int], bool],
     github_user: str | None = None,
+    message: str = DISMISS_MESSAGE,
 ) -> DismissOutcome:
     """Dismiss each authorized bot CHANGES_REQUESTED review whose every finding is verified, on passing CI.
 
     A human review is never dismissed, whatever was authorized. A review stays active while CI is not passing
-    on the verified head or while any of its findings is declined, pending or unverified.
+    on the verified head or while any of its findings is declined, pending or unverified. ``message`` is the
+    dismissal text GitHub shows under the review.
     """
     from sova.utils.gh import resolve_gh_env
 
@@ -1884,7 +1886,7 @@ async def dismiss_bot_reviews(
                 "PUT",
                 f"repos/{repo}/pulls/{pr_number}/reviews/{review_id}/dismissals",
                 "-f",
-                f"message={DISMISS_MESSAGE}",
+                f"message={message}",
                 env=env,
                 timeout=15,
             )

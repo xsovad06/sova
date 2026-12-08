@@ -219,8 +219,8 @@ sova pr wait-ci <PR_NUMBER>
 
 It reads the checks of the PR's head SHA. When the base branch's rulesets name required checks, those names plus the ones `gh pr checks --required` reports decide: every one must register as `pass` or `skipping`, and non-required checks (review bots) never block. With no ruleset names, every check decides.
 
-- **`CI PASSED`**: verify no `CHANGES_REQUESTED` review remains (`gh pr view <PR_NUMBER> --json reviewDecision`). If one does, stop: never merge while a review (bot or human, including CodeRabbit) requests changes; write a handoff pointing at `/address-pr <PR_NUMBER>`. Otherwise go to Phase 5.
-- **`NO CI TRIGGERED`** (no check and no workflow run for the head): after a `missing` line, stop and report it as for `CI PENDING`; else go to Phase 5 and say so.
+- **`CI PASSED`** or **`NO CI TRIGGERED`** with no `missing` line (say so): `<GATED_SHA>` is the `GATE_PASS` head, else this line's head (gate skipped), never a fresh lookup. Run `sova pr change-requests <PR_NUMBER> --head <GATED_SHA>`; it dismisses stale bot change requests (earlier commit, that bot has no open finding) only if nothing else blocks and CI passed or never ran. `NO_CHANGE_REQUESTS`, `STALE_DISMISSED` (report): Phase 5. `CHANGES_REQUESTED`: stop, hand off to `/address-pr`. `HEAD_CHANGED`: re-run from Phase 1. `CI_NOT_PASSED`, `DISMISS_FAILED`: stop.
+- **`NO CI TRIGGERED`** after a `missing` line: stop and report it as for `CI PENDING`.
 - **`CI PENDING`** or **`NO CHECKS`**: run the same call again. After a second identical verdict, stop and report, naming any required check listed as not registered.
 - **`CI FAILED`** or **`CI CANCELED`**: gather evidence with `sova pr wait-ci <PR_NUMBER> --failure-logs` (the project's `.claude/scripts/ci-failures.sh` hook when executable, else the GitHub Actions failed-step logs), then analyze it briefly. Retry only after reading actual failure text and confirming an infrastructure or flaky cause (network timeouts, resource limits, unrelated tests): `gh run rerun <run_id> --failed`, then run the wait once more; on a second failure, stop with the diagnosis. If it ends `NO EVIDENCE`, stop and report the failed checks and links without retrying. For real code issues, stop and report the diagnosis.
 
@@ -231,7 +231,7 @@ echo "::sova-phase::merge"
 sova pr merge <PR_NUMBER> --match-head <GATED_SHA> --issue "<ISSUE_NUMBER or empty>"
 ```
 
-`<GATED_SHA>` is the `GATE_PASS` head; when the gate was skipped, the head named on Phase 4's `CI PASSED` or `NO CI TRIGGERED` line, never a fresh lookup. It reads `[integration]`: the merge queue when `merge_queue_enabled` says so (writing `merge-queue-<PR_NUMBER>.json` in the primary checkout), else `merge_method` and `delete_branch` with `--match-head-commit`.
+`<GATED_SHA>` is Phase 4's. It reads `[integration]`: the merge queue when `merge_queue_enabled` says so (writing `merge-queue-<PR_NUMBER>.json` in the primary checkout), else `merge_method` and `delete_branch` with `--match-head-commit`.
 
 - **`MERGED`**: go to Phase 6.
 - **`ENQUEUED`**: the queue merges it. Report the PR as enqueued, run Phase 8 with `--not-merged`, and stop; re-running `/integrate-pr` after the queue merges it cleans up.
@@ -315,10 +315,9 @@ When the pipeline stops at any phase, run Phase 8 first (`--not-merged`, the sto
 
 ## Rules
 
-- Never stop between phases unless there is a hard failure
+- Stop between phases only on a hard failure; run `sova pr` in the foreground
 - **Never push unless GitHub refuses to merge the PR as it stands.** The only justification is `mergeable: CONFLICTING` (or `BEHIND` under a strict status-check policy). Documentation and doc-count drift are never a reason to push from this command: queue them for the next branch instead.
 - **Never skip Phase 2b or the Phase 6 audit when the project has a guard.** Both are hard-blocking with no override flag, even under `--with-docs`. A guard that passes the negative control is not live: stop.
-- Never background a wait and stop for a notification: run every `sova pr` call in the foreground
 - Use the merge method from `[integration]` config (default: auto, uses GitHub repo default)
 - Handle merge queue when detected or configured
 - Use `--force-with-lease` for pushes, never `--force`

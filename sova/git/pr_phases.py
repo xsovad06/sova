@@ -14,12 +14,16 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from sova.config.models import IntegrationConfig
 from sova.git.merge import _build_merge_args
 from sova.git.pr import CheckConclusion, CICheck, UnknownCommitError, get_ci_checks_for_sha, sha_has_workflow_runs
 from sova.utils.gh import parse_issue_links
 from sova.utils.shell import run
+
+if TYPE_CHECKING:
+    from sova.adapters.review_threads import DismissOutcome, ReviewFinding, ReviewSnapshot
 
 # Verdict token -> exit code, per subcommand. A failed lookup exits ERROR_EXIT with an "ERROR:" line instead.
 VERDICTS: dict[str, dict[str, int]] = {
@@ -50,6 +54,14 @@ VERDICTS: dict[str, dict[str, int]] = {
     },
     "merge": {"MERGED": 0, "ENQUEUED": 0, "HEAD_CHANGED": 50, "POLICY_BLOCKED": 51, "MERGE_FAILED": 52},
     "dropped-files": {"DROPPED_FILE_CHECK_PASS": 0, "DROPPED_FILE_CHECK_FAIL": 60, "DROPPED_FILE_CHECK_ERROR": 61},
+    "change-requests": {
+        "NO_CHANGE_REQUESTS": 0,
+        "STALE_DISMISSED": 0,
+        "HEAD_CHANGED": 50,
+        "CHANGES_REQUESTED": 70,
+        "DISMISS_FAILED": 71,
+        "CI_NOT_PASSED": 72,
+    },
 }
 ERROR_EXIT = 1
 
@@ -372,6 +384,140 @@ async def mergeability(
             return Verdict("UPDATE_REQUIRED", f"behind {base}, whose branch protection requires an up-to-date branch")
         return Verdict("MERGEABLE", f"behind {base}, but no strict status-check policy requires an update")
     return Verdict("MERGEABLE")
+
+
+# The states that set a reviewer's standing decision on GitHub; a COMMENTED review leaves the earlier one in force.
+_DECISION_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
+STALE_DISMISS_MESSAGE = (
+    "Stale: requested on an earlier commit; no open finding at the head being integrated. Dismissed by /integrate-pr."
+)
+
+
+async def read_review_snapshot(repo: str, pr: int, **kwargs: object) -> ReviewSnapshot:
+    """`sova.adapters.review_threads.read_review_snapshot`, imported only by the phase that reads reviews."""
+    from sova.adapters.review_threads import read_review_snapshot as read
+
+    return await read(repo, pr, **kwargs)  # type: ignore[arg-type]
+
+
+async def dismiss_bot_reviews(repo: str, pr: int, **kwargs: object) -> DismissOutcome:
+    """`sova.adapters.review_threads.dismiss_bot_reviews`, imported only by the phase that dismisses reviews."""
+    from sova.adapters.review_threads import dismiss_bot_reviews as dismiss
+
+    return await dismiss(repo, pr, **kwargs)  # type: ignore[arg-type]
+
+
+# A person's review counts as a decision only with this relation to the repository, as GitHub's own
+# ``reviewDecision`` counts only reviewers with write access: a drive-by request must not stall the merge.
+_TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+
+def active_change_requests(reviews: list[dict]) -> list[dict]:
+    """The CHANGES_REQUESTED reviews still in force: each reviewer's latest decision, when it requests changes.
+
+    A bot's review always counts. A person's counts only with write-level standing (``author_association`` OWNER,
+    MEMBER or COLLABORATOR), matching GitHub's ``reviewDecision``, so a non-collaborator cannot block the merge.
+    """
+    latest: dict[str, dict] = {}
+    for review in sorted(reviews, key=lambda r: str(r.get("submitted_at") or "")):
+        user = review.get("user") or {}
+        login = str(user.get("login") or "").lower()
+        if user.get("type") != "Bot" and str(review.get("author_association") or "") not in _TRUSTED_ASSOCIATIONS:
+            continue
+        if login and review.get("state") in _DECISION_STATES:
+            latest[login] = review
+    return [r for r in latest.values() if r.get("state") == "CHANGES_REQUESTED"]
+
+
+def change_request_hold(review: dict, head: str, findings: list[ReviewFinding]) -> str | None:
+    """Why a change request still blocks the merge, or None when it is a stale bot review /integrate-pr may dismiss.
+
+    Stale means a bot made it on an earlier commit and that bot has no open finding at *head*, in this review or a
+    later one. A person's review is never stale here, and neither is a bot's on the head itself: that one is
+    current, whatever its threads say.
+    """
+    from sova.adapters.review_threads import dismissal_blockers
+
+    login = str((review.get("user") or {}).get("login") or "unknown")
+    if (review.get("user") or {}).get("type") != "Bot":
+        return f"{login} (person): left to its author"
+    if str(review.get("commit_id") or "") == head:
+        return f"{login}: requested on the current head"
+    open_refs = dismissal_blockers(review["id"], findings, set())
+    bot = login.lower().removesuffix("[bot]")
+    open_refs += [
+        f.ref
+        for f in findings
+        if f.ref not in open_refs and f.author_is_bot and f.author.lower().removesuffix("[bot]") == bot
+    ]
+    if open_refs:
+        return f"{login}: {len(open_refs)} open finding(s) ({', '.join(open_refs)})"
+    return None
+
+
+async def ci_hold(pr: int, head: str, *, repo: str, env: dict[str, str] | None, github_user: str) -> str | None:
+    """Why CI on *head* does not allow a dismissal, or None when it passed or never ran (no check, no workflow run).
+
+    One read, judged as `wait-ci` judges a poll: the same deciding names, so a standalone call with any ``--head``
+    cannot dismiss a review while that head's CI is pending, failing or missing a required check.
+    """
+    data = await pr_view(pr, "baseRefName", repo=repo, env=env)
+    ruleset_names = required_check_names(await read_branch_rules(repo, str(data.get("baseRefName", "")), env=env))
+    checks = await _read_checks(head, repo=repo, github_user=github_user)
+    decide = await _deciding_names(pr, ruleset_names, repo=repo, env=env)
+    verdict, pending_detail = _judge(checks, decide, lambda _line: None)
+    if verdict is not None:
+        return None if verdict.token == "CI PASSED" else f"{verdict.token}: {verdict.detail}"
+    if not checks and not decide and await sha_has_workflow_runs(head, repo=repo, github_user=github_user) is False:
+        return None
+    return f"CI on {head} has not passed: {pending_detail}"
+
+
+async def change_requests(
+    pr: int, *, head: str, repo: str, env: dict[str, str] | None, github_user: str | None = None
+) -> Verdict:
+    """Phase 4 after CI passed: is a change request still in force, and is each one a stale bot review?
+
+    A stale bot review blocks the merge forever, since a bot that never re-reviews never clears it: dismiss those
+    when nothing else blocks and CI on *head* passed (or never ran). Any review that still holds (a person's, a
+    bot's on *head*, or one with an open finding) stops the merge and dismisses nothing. Only a complete read of
+    the PR's feedback decides.
+    """
+    data = await pr_view(pr, "headRefOid", repo=repo, env=env)
+    if str(data.get("headRefOid", "")) != head:
+        return Verdict("HEAD_CHANGED", f"the head is {data.get('headRefOid')}, not the gated {head}")
+    snapshot = await read_review_snapshot(repo, pr, github_user=github_user or None, head_sha=head)
+    if not snapshot.complete:
+        raise PhaseError(f"Unable to read the {snapshot.unreadable} of PR #{pr}")
+    active = active_change_requests(snapshot.reviews)
+    if not active:
+        return Verdict("NO_CHANGE_REQUESTS")
+    holds = [hold for review in active if (hold := change_request_hold(review, head, snapshot.findings))]
+    if holds:
+        return Verdict("CHANGES_REQUESTED", "; ".join(holds))
+    if ci := await ci_hold(pr, head, repo=repo, env=env, github_user=github_user or ""):
+        return Verdict("CI_NOT_PASSED", ci)
+    ids = {int(review["id"]) for review in active}
+    # Dismissal cannot be undone: re-read the head right before it, so a push during the reads above is caught.
+    data = await pr_view(pr, "headRefOid", repo=repo, env=env)
+    if str(data.get("headRefOid", "")) != head:
+        return Verdict("HEAD_CHANGED", f"the head is {data.get('headRefOid')}, not the gated {head}")
+    outcome = await dismiss_bot_reviews(
+        repo,
+        pr,
+        reviews=active,
+        findings=snapshot.findings,
+        verified_refs=set(),
+        ci_passing=True,
+        authorized=ids.__contains__,
+        github_user=github_user or None,
+        message=STALE_DISMISS_MESSAGE,
+    )
+    if outcome.failed or outcome.kept or set(outcome.dismissed) != ids:
+        kept = [str(k.get("review_id")) for k in outcome.kept]
+        return Verdict("DISMISS_FAILED", f"failed {outcome.failed}, kept {kept}, dismissed {outcome.dismissed}")
+    stale = ", ".join(f"{(r.get('user') or {}).get('login')} review {r['id']}" for r in active)
+    return Verdict("STALE_DISMISSED", stale)
 
 
 async def resolve_base(cwd: Path, *, env: dict[str, str] | None) -> str:
