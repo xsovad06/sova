@@ -1971,9 +1971,10 @@ class TestCodexTurnCompletion:
         secret = "Z9" * 10
         stderr = ["noise " * 100 + f"api_key={secret} " + "y" * (299 - len(secret))]
         runtime = _CodexStreamRuntime(_StubProcess(stdout=_RECONNECT_TURN, stderr=stderr, exit_code=1))
+        step = _ToolStep()
         with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight():
             with pytest.raises(RuntimeError, match="exited nonzero after its turn completed") as raised:
-                await dispatch_prompt(_ToolStep(), "fix it", cwd=tmp_path)
+                await dispatch_prompt(step, "fix it", cwd=tmp_path)
 
         assert secret not in str(raised.value)
 
@@ -1999,9 +2000,10 @@ class TestCodexTurnCompletion:
         self, tmp_path: Path, lines: list[str], exit_code: int, detail: str
     ) -> None:
         runtime = _CodexStreamRuntime(_StubProcess(stdout=lines, exit_code=exit_code))
+        step = _ToolStep()
         with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight():
             with pytest.raises(RuntimeError, match=detail):
-                await dispatch_prompt(_ToolStep(), "fix it", cwd=tmp_path)
+                await dispatch_prompt(step, "fix it", cwd=tmp_path)
 
     @pytest.mark.parametrize("exit_code", [-9, -15])
     async def test_a_completed_turn_stopped_by_a_signal_is_still_returned(self, tmp_path: Path, exit_code: int) -> None:
