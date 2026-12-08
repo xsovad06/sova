@@ -558,6 +558,10 @@ class AgentRuntime(ABC):
         Read-only must be enforced by the runtime itself (a tool allowlist, a sandbox), never by the advisory
         ``spawn(read_only=True)``. A runtime without such a mechanism raises, so a turn never falls back to a
         runtime that could write. *resume_session* is ignored unless ``continues_sessions`` is True.
+
+        The turn's stream must end with a terminal ``result`` event (``StreamEvent.result``): the conversation
+        service records a turn whose process exits without one as failed, whatever answer text it streamed, since
+        a stream can stop part-way through an answer (``conversation_service._judge()``).
         """
         raise ConversationTurnUnsupportedError(f"The {self.name} runtime has no enforced read-only conversation mode")
 

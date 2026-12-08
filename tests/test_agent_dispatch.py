@@ -1911,3 +1911,112 @@ class TestRoleRuntimeModelPin:
             await dispatch_command(_ToolStep(), "/develop", cwd=tmp_path, ctx=self._ctx(tmp_path))
 
         assert [c["model"] for c in runtime.spawn_calls] == ["claude-sonnet-5", "backup-one"]
+
+
+def _codex_event(**kwargs: object) -> str:
+    import json
+
+    return json.dumps(kwargs)
+
+
+_RECONNECT_TURN = [
+    _codex_event(type="thread.started", thread_id="t-1"),
+    _codex_event(type="turn.started"),
+    _codex_event(type="error", message="Reconnecting... 2/5 (stream disconnected before completion)"),
+    _codex_event(type="item.completed", item={"type": "agent_message", "text": "final answer"}),
+    _codex_event(type="turn.completed", usage={"input_tokens": 11, "output_tokens": 4}),
+]
+
+
+class _CodexStreamRuntime(_StubRuntime):
+    """A runtime parsing its stdout with the real per-spawn Codex parser, as CodexRuntime does."""
+
+    @property
+    def name(self) -> str:
+        return "codex"
+
+    def create_stream_parser(self):  # noqa: ANN201 (test double)
+        from sova.ipc.codex import CodexStreamParser
+
+        return CodexStreamParser()
+
+    def parse_output(self, line: str) -> StreamEvent | None:
+        raise AssertionError("the per-spawn parser is used")
+
+
+class TestCodexTurnCompletion:
+    """Issue #1662: a completed turn decides a Codex dispatch, not an earlier reconnect note."""
+
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            [],
+            # A duplicate terminal event, and a reconnect note after the turn, change nothing.
+            [_codex_event(type="turn.completed", usage={"input_tokens": 11, "output_tokens": 4})],
+            [_codex_event(type="error", message="Reconnecting... 3/5"), _codex_event(type="turn.failed")],
+        ],
+    )
+    async def test_a_reconnect_before_the_completed_turn_returns_the_answer_once(
+        self, tmp_path: Path, tail: list[str]
+    ) -> None:
+        runtime = _CodexStreamRuntime(_StubProcess(stdout=[*_RECONNECT_TURN, *tail], exit_code=0))
+        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight():
+            result = await dispatch_prompt(_ToolStep(), "fix it", cwd=tmp_path)
+
+        assert (result.text, result.stop_reason) == ("final answer", "end_turn")
+        assert (result.input_tokens, result.output_tokens) == (11, 4)
+
+    async def test_stderr_is_redacted_before_its_tail_is_cut(self, tmp_path: Path) -> None:
+        """The 300-character tail could drop a secret's ``api_key=`` label and keep the value it names."""
+        secret = "Z9" * 10
+        stderr = ["noise " * 100 + f"api_key={secret} " + "y" * (299 - len(secret))]
+        runtime = _CodexStreamRuntime(_StubProcess(stdout=_RECONNECT_TURN, stderr=stderr, exit_code=1))
+        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight():
+            with pytest.raises(RuntimeError, match="exited nonzero after its turn completed") as raised:
+                await dispatch_prompt(_ToolStep(), "fix it", cwd=tmp_path)
+
+        assert secret not in str(raised.value)
+
+    @pytest.mark.parametrize(
+        ("lines", "exit_code", "detail"),
+        [
+            # The stream ends after the reconnect note, before the turn completes.
+            (_RECONNECT_TURN[:4], 0, "Reconnecting... 2/5"),
+            (_RECONNECT_TURN, 1, "exited nonzero after its turn completed"),
+            (
+                [*_RECONNECT_TURN[:3], _codex_event(type="turn.failed", error={"message": "model overloaded"})],
+                0,
+                "model overloaded",
+            ),
+            (
+                [*_RECONNECT_TURN[:2], _codex_event(type="error", message="Reconnecting failed")],
+                0,
+                "Reconnecting failed",
+            ),
+        ],
+    )
+    async def test_a_turn_that_did_not_complete_cleanly_still_fails(
+        self, tmp_path: Path, lines: list[str], exit_code: int, detail: str
+    ) -> None:
+        runtime = _CodexStreamRuntime(_StubProcess(stdout=lines, exit_code=exit_code))
+        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight():
+            with pytest.raises(RuntimeError, match=detail):
+                await dispatch_prompt(_ToolStep(), "fix it", cwd=tmp_path)
+
+    @pytest.mark.parametrize("exit_code", [-9, -15])
+    async def test_a_completed_turn_stopped_by_a_signal_is_still_returned(self, tmp_path: Path, exit_code: int) -> None:
+        """A process stopped from outside after its turn was reported and billed: rerunning it would pay twice."""
+        runtime = _CodexStreamRuntime(_StubProcess(stdout=_RECONNECT_TURN, exit_code=exit_code))
+        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight():
+            result = await dispatch_prompt(_ToolStep(), "fix it", cwd=tmp_path)
+
+        assert (result.text, result.stop_reason) == ("final answer", "end_turn")
+
+    async def test_a_completed_turn_without_a_final_message_returns_an_empty_answer(self, tmp_path: Path) -> None:
+        """The step's own gate judges a tool-using turn by the tree it changed, so no final message is required."""
+        lines = [*_RECONNECT_TURN[:3], _RECONNECT_TURN[4]]
+        runtime = _CodexStreamRuntime(_StubProcess(stdout=lines, exit_code=0))
+        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight():
+            result = await dispatch_prompt(_ToolStep(), "fix it", cwd=tmp_path)
+
+        assert (result.text, result.full_text, result.stop_reason) == ("", None, "end_turn")
