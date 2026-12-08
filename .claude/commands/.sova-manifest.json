@@ -2,7 +2,7 @@
   "version": 1,
   "commands": {
     "address-pr.md": {
-      "hash": "23d4d9226bd03ac0",
+      "hash": "d8226c92ce73fd09",
       "managed": true
     },
     "after-merge.md": {
