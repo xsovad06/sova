@@ -35,7 +35,15 @@ from sova.core.steps.base import (
     preserve_step_partial_work,
     with_partial_work_block,
 )
-from sova.db.models import FAILURE_ANNOUNCED_KEY, CostRecord, FailureRecord, StepExecution, TaskRun
+from sova.db.models import (
+    FAILURE_ANNOUNCED_KEY,
+    FINISH_ANNOUNCED_KEY,
+    PAUSE_ANNOUNCED_KEY,
+    CostRecord,
+    FailureRecord,
+    StepExecution,
+    TaskRun,
+)
 from sova.db.session import get_session, redact_database_url
 from sova.ipc.codex_recovery import (
     lock_codex_sessions,
@@ -44,7 +52,7 @@ from sova.ipc.codex_recovery import (
     settle_session_writes,
     write_run_cost,
 )
-from sova.ipc.notifications import NotificationKind, notify
+from sova.ipc.notifications import NotificationKind, drain_notifications, notify
 from sova.llm.client import running_role, start_call_counter
 from sova.llm.errors import is_billing_failure, is_configuration_failure
 from sova.llm.models import CostSource
@@ -412,13 +420,14 @@ class WorkflowEngine:
     async def _handle_step_approval(self, step: BaseStep, record: StepRecord, result: WorkflowResult) -> None:
         """Handle a step requesting human approval: pause pipeline, notify.
 
-        Two notification patterns exist for steps that pause for approval:
-        (A) Step calls write_step_handoff(..., awaiting_approval=True) and handles its own
-            handoff file + notification. Return StepResult with awaiting_approval=True but
-            no handoff_actions: the engine only sets DB status and sends its own notification.
+        Two handoff patterns exist for steps that pause for approval:
+        (A) Step calls write_step_handoff(..., awaiting_approval=True) and writes its own
+            handoff file. Return StepResult with awaiting_approval=True but no
+            handoff_actions: the engine only sets DB status.
         (B) Step returns StepResult(awaiting_approval=True, handoff_actions=[...]) and lets
             the engine write the handoff file via _write_approval_handoff below.
-        SpecStep uses pattern (A); generic approval steps use pattern (B).
+        SpecStep uses pattern (A); generic approval steps use pattern (B). In both, the
+        notification below is the pause's only one, on every channel.
         """
         result.final_status = TaskStatus.AWAITING_APPROVAL
         await self._write_output(f"AWAITING APPROVAL: {record.result.summary}")
@@ -433,15 +442,25 @@ class WorkflowEngine:
         role_label = self._ctx.role.capitalize()
         project_name = self._ctx.project_dir.name
         label = self._ctx.display_label
+        # The only announcement of this pause (a step's own handoff notice stays silent for it), so it carries the
+        # step's own notice when it has one (SpecStep's names the spec and the open questions behind it). Otherwise
+        # it says the run awaits approval, with the step's summary, which alone may not say so.
+        summary = record.result.summary if record.result else ""
+        detail = record.result.notification_message if record.result else None
+        if not detail:
+            detail = f"Step '{step.name}' awaiting approval" + (f": {summary}" if summary else "")
         notify(
             self._ctx.config.notification,
             "SOVA",
-            f"{project_name} | Step '{step.name}' awaiting approval",
+            f"{project_name} | {detail}",
             kind=NotificationKind.NEEDS_HUMAN,
             subtitle=f"{role_label} paused {label}",
             group=self._ctx.notification_group,
             **self._ctx.notification_item,
         )
+        # The process exits right after a pause, and asyncio.run() cancels a send still queued, so the pause's sends
+        # are awaited before the marker the dashboard's exit summary reads is written.
+        await self._record_announced(PAUSE_ANNOUNCED_KEY, "workflow.pause_notice_not_delivered")
 
         log.info("workflow.step.awaiting_approval", step=step.name)
 
@@ -466,8 +485,30 @@ class WorkflowEngine:
             group=self._ctx.notification_group,
             **self._ctx.notification_item,
         )
+        await self._record_announced(FINISH_ANNOUNCED_KEY, "workflow.finish_notice_not_delivered")
 
         log.info("workflow.done", label=label, cost=str(result.total_cost_usd))
+
+    async def _record_announced(self, key: str, undelivered_event: str) -> None:
+        """Store *key* (``FINISH_ANNOUNCED_KEY`` or ``PAUSE_ANNOUNCED_KEY``) on the run once its notice was sent.
+
+        The dashboard's exit summary reads it to skip announcing the same finish or pause again (#1663). Written
+        only after ``notify()`` returned, so a crash between the status write and the notice costs a duplicate,
+        never an outcome announced by nobody. The queued sends are awaited first, because ``asyncio.run()`` cancels
+        a send still pending when the process exits: a send the wait did not see through leaves no marker (and logs
+        *undelivered_event*), so the dashboard announces it. Best effort: a failed write leaves no marker, which
+        also errs toward a duplicate.
+        """
+        if not await drain_notifications():
+            log.warning(undelivered_event, run_id=self._task_run_id)
+            return
+        try:
+            async with await get_session(self._ctx.project_dir) as session, session.begin():
+                task_run = await session.get(TaskRun, self._task_run_id) if self._task_run_id is not None else None
+                if task_run is not None:
+                    task_run.assessment_json = {**(task_run.assessment_json or {}), key: True}
+        except (OSError, RuntimeError, SQLAlchemyError):
+            log.warning("workflow.announced_marker_write_failed", key=key, run_id=self._task_run_id, exc_info=True)
 
     async def _execute_with_retries(self, step: BaseStep) -> StepRecord:
         """Execute a step, retrying on failure up to max_retries.

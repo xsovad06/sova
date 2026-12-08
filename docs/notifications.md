@@ -37,13 +37,25 @@ link_base_url = "https://sova.example.com"  # notification link: /work/<id>, els
 Every notification has a kind (`needs_human`, `failed`, `finished` or `info`). Only ntfy filters by kind
 (`ntfy_events`); the other backends receive every event. Entries in `ntfy_events` are trimmed and lowercased,
 and an unknown or malformed entry is ignored with a warning rather than failing config load. A run that is
-waiting on you sends one `needs_human` push; the exit-time summary for it (and for a step failure the engine
-already reported, or a finish the engine already reported) is `info`, so the default filter yields exactly one push
-and opting into `finished` does not double it. An ntfy push is titled with the event ("Developer failed #12") so a
-lock screen reads at a glance; its body holds the project and the detail.
+waiting on you sends one `needs_human` notification, from the workflow engine, carrying the step's own notice
+(`StepResult.notification_message`; for a spec, "Spec for #42 ready for review (open questions)"), else the step's
+summary. Nothing else announces that pause on any backend: the step's own handoff notice stays silent for it, and the
+dashboard's exit-time summary is skipped for a run awaiting approval whose notice the engine delivered (the engine
+stores `PAUSE_ANNOUNCED_KEY` in `assessment_json` once the sends completed; a worker that died before then leaves no
+marker, and the summary announces the pause as `needs_human`), a step failure the engine already reported, a
+finish the engine already reported and a run a person approved before its process exited (whatever the role, read
+from the marker the engine's `_finalize` stores on the run once its FINISHED notice is sent, `FINISH_ANNOUNCED_KEY`
+in `assessment_json`, or the approval's `APPROVAL_CLAIMED_KEY`, which the spec page's Approve and Skip write too); a skipped summary whose process exited non-zero is
+logged as `agent.abnormal_exit_after_announced_outcome`. An exit-time summary that remains is `info` when it adds
+nothing to act on (a stop, a `paused` or `rejected` run), so the default filter yields exactly one push and opting
+into `finished` does not double it. An ntfy push is titled with the event
+("Developer failed #12") so a lock screen reads at a glance; its body holds the project and the detail.
 
 Point ntfy at a self-hosted server. Topics on the hosted ntfy.sh are public (anyone who guesses the topic name
 can read it) and are not end-to-end encrypted, so issue titles, step errors and dashboard links would leave
 your network.
 
-All backends are fire-and-forget. Errors are logged but never block agent execution.
+All backends are fire-and-forget. Errors are logged but never block agent execution. The one wait is at the
+engine's pause and finish: `drain_notifications()` lets the queued sends complete (10 s at most) before the process
+exits, since `asyncio.run()` cancels a send still pending, and the finish and pause markers are written only when they did, so an
+undelivered finish or pause is announced by the dashboard's exit summary instead.

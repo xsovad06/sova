@@ -53,6 +53,12 @@ def _no_keyring():
         yield
 
 
+def _notify_message(call: object) -> str:
+    """The ``message`` a ``notify()`` call carried, whether passed by keyword or as the third positional argument."""
+    args, kwargs = call.args, call.kwargs  # type: ignore[attr-defined]
+    return kwargs["message"] if "message" in kwargs else args[2]
+
+
 async def _drain() -> None:
     await asyncio.sleep(0)
     await asyncio.sleep(0)
@@ -504,12 +510,12 @@ class TestHandoffKind:
         [
             (True, False, "needs_human"),
             (False, False, "info"),
-            # The engine's approval notice is the needs_human one; the step's own notice stays info.
-            (False, True, "info"),
-            (True, True, "info"),
+            # The engine announces an approval pause on every channel (#1663): the step sends nothing of its own.
+            (False, True, None),
+            (True, True, None),
         ],
     )
-    async def test_kind(self, tmp_path: Path, needs_human: bool, awaiting_approval: bool, expected: str) -> None:
+    async def test_kind(self, tmp_path: Path, needs_human: bool, awaiting_approval: bool, expected: str | None) -> None:
         from sova.core.steps._handoff_helpers import write_step_handoff
 
         ctx = MagicMock(
@@ -541,7 +547,10 @@ class TestHandoffKind:
                 awaiting_approval=awaiting_approval,
             )
 
-        assert mock_notify.call_args.kwargs["kind"] == expected
+        if expected is None:
+            mock_notify.assert_not_called()
+        else:
+            assert mock_notify.call_args.kwargs["kind"] == expected
 
 
 _NOTIFICATIONS_MODULE = "sova.ipc.notifications"
@@ -737,11 +746,14 @@ class TestFinalizeNotificationKind:
         status_changed: bool = True,
         failure_reason: str = "",
         engine_announced: bool | Exception = False,
+        engine_finished: bool = False,
+        engine_paused: bool = True,
+        role: str = "developer",
     ) -> MagicMock:
         from sova.runs import finalize as agent_finalize
         from sova.runs.pool import AgentState, ProjectAgents
 
-        agent = AgentState(run_id=5, issue="77", role="developer", process=MagicMock(), project_dir=tmp_path)
+        agent = AgentState(run_id=5, issue="77", role=role, process=MagicMock(), project_dir=tmp_path)
         pa = ProjectAgents(project_dir=tmp_path)
         pa.agents[5] = agent
         marker_lookup = (
@@ -763,6 +775,8 @@ class TestFinalizeNotificationKind:
             patch("sova.runs.resource._finalize_resource_monitoring", new=AsyncMock()),
             patch.object(agent_finalize, "_get_task_run_status", new=AsyncMock(return_value=db_status)),
             patch.object(agent_finalize, "_engine_announced_failure", new=marker_lookup),
+            patch.object(agent_finalize, "_engine_announced_finish", new=AsyncMock(return_value=engine_finished)),
+            patch.object(agent_finalize, "_engine_announced_pause", new=AsyncMock(return_value=engine_paused)),
             patch.object(agent_finalize, "_announce_agent_finished", new=AsyncMock()),
             patch("sova.runs.approval._finalize_lifecycle_phase", new=AsyncMock()),
             patch(
@@ -788,7 +802,7 @@ class TestFinalizeNotificationKind:
         assert kwargs["subtitle"] == "Developer failed #77"
         assert (kwargs["issue"], kwargs["pr_number"], kwargs["run_id"]) == ("77", None, 5)
         assert kwargs["project_dir"] == tmp_path
-        assert "Exit code 1" in mock_notify.call_args.args[2]
+        assert "Exit code 1" in _notify_message(mock_notify.call_args)
 
     async def test_wait_and_finalize_clean_exit_sends_finished_kind(self, tmp_path: Path) -> None:
         mock_notify = await self._finalize(tmp_path, 0)
@@ -799,23 +813,77 @@ class TestFinalizeNotificationKind:
         assert (kwargs["issue"], kwargs["run_id"], kwargs["project_dir"]) == ("77", 5, tmp_path)
 
     @pytest.mark.parametrize("exit_code", [0, 1])
-    @pytest.mark.parametrize("db_status", ["awaiting_approval", "paused"])
-    async def test_run_waiting_on_a_human_sends_info_not_failed_or_finished(
-        self, tmp_path: Path, exit_code: int, db_status: str
-    ) -> None:
-        mock_notify = await self._finalize(tmp_path, exit_code, db_status=db_status, status_changed=False)
+    async def test_paused_run_sends_info_not_failed_or_finished(self, tmp_path: Path, exit_code: int) -> None:
+        mock_notify = await self._finalize(tmp_path, exit_code, db_status="paused", status_changed=False)
 
         assert mock_notify.call_args.kwargs["kind"] == NotificationKind.INFO
 
+    @pytest.mark.parametrize("role", ["researcher", "developer", "command:address-pr"])
+    async def test_run_awaiting_approval_sends_nothing(self, tmp_path: Path, role: str) -> None:
+        """The engine's approval pause announced awaiting_approval on every channel (#1663).
+
+        It is the only first writer of that status; the other, a failed approval's rollback, only restores a run its
+        claim took from awaiting_approval (a CAS on the claim's own ``done``), so that pause was announced too.
+        """
+        mock_notify = await self._finalize(tmp_path, 0, db_status="awaiting_approval", status_changed=False, role=role)
+
+        mock_notify.assert_not_called()
+
+    async def test_a_pause_the_engine_never_announced_is_announced_here_as_needs_human(self, tmp_path: Path) -> None:
+        """A worker that died after writing awaiting_approval and before its notice left no marker (#1663)."""
+        mock_notify = await self._finalize(
+            tmp_path, 0, db_status="awaiting_approval", status_changed=False, engine_paused=False
+        )
+
+        mock_notify.assert_called_once()
+        kwargs = mock_notify.call_args.kwargs
+        assert kwargs["kind"] == NotificationKind.NEEDS_HUMAN
+        assert kwargs["subtitle"] == "Developer paused #77"
+        assert "Awaiting approval" in mock_notify.call_args.args[2]
+
+    async def test_a_paused_run_whose_process_exits_abnormally_is_logged(self, tmp_path: Path) -> None:
+        """The pause was announced, so no second notice, but the abnormal exit must not vanish everywhere."""
+        from sova.runs import finalize as agent_finalize
+
+        with patch.object(agent_finalize, "log") as log:
+            mock_notify = await self._finalize(tmp_path, 3, db_status="awaiting_approval", status_changed=False)
+
+        mock_notify.assert_not_called()
+        log.warning.assert_any_call(
+            "agent.abnormal_exit_after_announced_outcome", run_id=5, exit_code=3, status="awaiting_approval"
+        )
+
+    async def test_a_paused_run_exiting_cleanly_logs_no_abnormal_exit(self, tmp_path: Path) -> None:
+        from sova.runs import finalize as agent_finalize
+
+        with patch.object(agent_finalize, "log") as log:
+            await self._finalize(tmp_path, 0, db_status="awaiting_approval", status_changed=False)
+
+        assert all(c.args[0] != "agent.abnormal_exit_after_announced_outcome" for c in log.warning.call_args_list)
+
+    async def test_a_researcher_approved_before_its_process_exited_sends_nothing(self, tmp_path: Path) -> None:
+        """Approval claims the paused run straight to done (no engine finish) and leaves APPROVAL_CLAIMED_KEY.
+
+        The pause notice was the announcement and the approval the person's own act: an exit summary after it would
+        ring the desktop again (#1663). ``_engine_announced_finish`` reads that marker
+        (``test_an_approval_claim_counts_as_an_announced_finish``).
+        """
+        mock_notify = await self._finalize(
+            tmp_path, 0, db_status="done", status_changed=False, engine_finished=True, role="researcher"
+        )
+
+        mock_notify.assert_not_called()
+
     @pytest.mark.parametrize("exit_code", [0, 1])
-    async def test_failed_run_with_engine_failure_notice_on_record_sends_info(
+    async def test_failed_run_with_engine_failure_notice_on_record_sends_nothing(
         self, tmp_path: Path, exit_code: int
     ) -> None:
+        """The engine's FAILED notice went to every channel: a second one only rings the desktop again."""
         mock_notify = await self._finalize(
             tmp_path, exit_code, db_status="failed", status_changed=False, engine_announced=True
         )
 
-        assert mock_notify.call_args.kwargs["kind"] == NotificationKind.INFO
+        mock_notify.assert_not_called()
 
     @pytest.mark.parametrize("exit_code", [0, 1])
     async def test_failed_run_without_engine_failure_notice_is_failed(self, tmp_path: Path, exit_code: int) -> None:
@@ -843,9 +911,22 @@ class TestFinalizeNotificationKind:
 
         assert mock_notify.call_args.kwargs["kind"] == NotificationKind.FINISHED
 
-    async def test_done_already_recorded_by_the_engine_is_info(self, tmp_path: Path) -> None:
-        """The engine's _finalize sent FINISHED already: a second one would double the push for `finished` opt-ins."""
-        mock_notify = await self._finalize(tmp_path, 0, db_status="done", status_changed=False)
+    @pytest.mark.parametrize("role", ["developer", "researcher", "planner", "command:address-pr"])
+    async def test_done_already_announced_by_the_engine_sends_nothing(self, tmp_path: Path, role: str) -> None:
+        """The engine's _finalize sent FINISHED on every channel already: a second one rings the desktop twice.
+
+        Keyed on the engine's own marker, never the role: any role run through the engine carries it.
+        """
+        mock_notify = await self._finalize(
+            tmp_path, 0, db_status="done", status_changed=False, engine_finished=True, role=role
+        )
+
+        mock_notify.assert_not_called()
+
+    @pytest.mark.parametrize("role", ["developer", "command:address-pr"])
+    async def test_done_without_the_engine_finish_marker_is_info(self, tmp_path: Path, role: str) -> None:
+        """A done the engine did not announce (a command run, an engine that stopped using it) still goes out."""
+        mock_notify = await self._finalize(tmp_path, 0, db_status="done", status_changed=False, role=role)
 
         assert mock_notify.call_args.kwargs["kind"] == NotificationKind.INFO
 
@@ -862,11 +943,25 @@ class TestFinalizeNotificationKind:
 
         assert mock_notify.call_args.kwargs["kind"] == NotificationKind.FAILED
 
-    async def test_clean_exit_downgraded_by_validation_is_failed(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("engine_announced", [False, True])
+    async def test_a_validation_failure_the_engine_never_saw_is_always_announced(
+        self, tmp_path: Path, engine_announced: bool
+    ) -> None:
+        """A non-empty failure_reason downgrades the outcome, so no engine notice on record suppresses it.
+
+        Validation runs only on exit 0 (a run the engine finished, not failed), so an engine FAILED notice and a
+        validation reason never describe the same outcome: the reason is news, and goes out as FAILED.
+        """
         mock_notify = await self._finalize(
-            tmp_path, 0, db_status="failed", status_changed=False, failure_reason="no push"
+            tmp_path,
+            0,
+            db_status="failed",
+            status_changed=False,
+            failure_reason="no review posted",
+            engine_announced=engine_announced,
         )
 
+        mock_notify.assert_called_once()
         assert mock_notify.call_args.kwargs["kind"] == NotificationKind.FAILED
 
     async def test_wait_and_finalize_swallows_notify_failure(self, tmp_path: Path) -> None:
@@ -897,7 +992,7 @@ class TestWorkflowEngineKinds:
     """The engine's notify() call sites carry the kind that matches what happened to the run."""
 
     @pytest.fixture
-    async def engine_parts(self, tmp_path: Path):
+    async def engine_parts(self, tmp_path: Path, reset_db_rows):
         from sova.config.loader import load_config
         from sova.core.context import ExecutionContext
         from sova.utils.shell import run
@@ -966,6 +1061,168 @@ class TestWorkflowEngineKinds:
         assert [c.kwargs["kind"] for c in mock_notify.call_args_list] == [NotificationKind.NEEDS_HUMAN]
         assert mock_notify.call_args.kwargs["run_id"] == result.task_run_id
 
+    async def test_a_step_handoff_approval_pause_is_announced_once_with_the_steps_reason(self, engine_parts) -> None:
+        """SpecStep's handoff notice and the engine's pause notice both went to the desktop (#1663): one remains."""
+        from sova.core.steps._handoff_helpers import write_step_handoff
+        from sova.core.steps.base import BaseStep, GateCheckResult
+
+        ctx, _ = engine_parts
+
+        class SpecLikeStep(BaseStep):
+            name = "spec"
+
+            async def execute(self, ctx):  # type: ignore[no-untyped-def]
+                return await write_step_handoff(
+                    ctx,
+                    role="researcher",
+                    phase="spec",
+                    summary="Spec written",
+                    next_action="approve-spec",
+                    actions=[],
+                    notification_message="Spec for #42 ready for review (2 open questions)",
+                    notification_subtitle="Researcher finished #42",
+                    result_summary="Spec awaiting approval (2 open questions)",
+                    awaiting_approval=True,
+                )
+
+            async def validate_output(self, ctx):  # type: ignore[no-untyped-def]
+                return GateCheckResult(passed=True)
+
+        with (
+            patch("sova.core.workflow.notify") as mock_notify,
+            patch("sova.core.steps._handoff_helpers.notify", mock_notify),
+        ):
+            from sova.core.workflow import WorkflowEngine
+
+            await WorkflowEngine(steps=[SpecLikeStep()], ctx=ctx).run()
+
+        assert mock_notify.call_count == 1
+        assert mock_notify.call_args.kwargs["kind"] is NotificationKind.NEEDS_HUMAN
+        # The step's own notice, richer than its result summary, is the one the pause carries.
+        assert "Spec for #42 ready for review (2 open questions)" in _notify_message(mock_notify.call_args)
+
+    @pytest.mark.parametrize("exit_code", [0, 1])
+    async def test_real_spec_pause_rings_each_channel_once_through_the_exit_summary(
+        self, engine_parts, exit_code: int
+    ) -> None:
+        """SpecStep, the engine and the dashboard's exit summary together: one desktop notice, one ntfy push (#1663).
+
+        The real SpecStep (only its model call mocked) pauses the researcher through WorkflowEngine, then the
+        dashboard finalizes the exited process. Counted at the channel senders below notify(), so a notify() a
+        future change adds to any of the three shows up here.
+        """
+        from decimal import Decimal
+
+        from sova.adapters.base import Task, TaskState
+        from sova.core.steps.spec import SpecStep
+        from sova.core.workflow import WorkflowEngine
+        from sova.llm.models import LLMResult
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
+
+        ctx, tmp_path = engine_parts
+        cfg = _ntfy_config(desktop=True, ntfy_events=["needs_human", "failed", "finished", "info"])
+        ctx.config.notification = cfg
+        ctx.role = "researcher"
+        ctx.pr_number = None
+        ctx.task = Task(id="42", title="Add widget", body="Add a widget.", state=TaskState.TRIAGED)
+        spec_text = (
+            "# Spec: Add widget\n\n**Status**: draft\n**Complexity**: moderate\n\n"
+            "## Solution\n\nAdd the widget.\n\n## Open Questions\n\n1. Which color?\n"
+        )
+        llm_result = LLMResult(
+            text=spec_text, model="test-model", cost_usd=Decimal("0.05"), input_tokens=10, output_tokens=20
+        )
+
+        with (
+            patch("sova.ipc.notifications.send_desktop_notification", new_callable=AsyncMock) as desktop,
+            patch("sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock) as ntfy,
+        ):
+            with patch("sova.core.steps.spec.invoke", new_callable=AsyncMock, return_value=llm_result):
+                result = await WorkflowEngine(steps=[SpecStep()], ctx=ctx).run()
+            assert result.final_status == "awaiting_approval"
+
+            agent = AgentState(
+                run_id=result.task_run_id, issue="42", role="researcher", process=MagicMock(), project_dir=tmp_path
+            )
+            pa = ProjectAgents(project_dir=tmp_path)
+            pa.agents[result.task_run_id] = agent
+            with (
+                patch.object(agent_finalize, "_wait_with_terminal_check", new=AsyncMock(return_value=exit_code)),
+                # The run is already terminal (awaiting_approval), so finalize changes nothing.
+                patch.object(agent_finalize, "_finalize_task_run", new=AsyncMock(return_value=False)),
+                patch.object(agent_finalize, "_validate_pipeline_outcome", new=AsyncMock(return_value="")),
+                patch("sova.runs.resource._finalize_resource_monitoring", new=AsyncMock()),
+                patch.object(agent_finalize, "_announce_agent_finished", new=AsyncMock()),
+                patch("sova.runs.approval._finalize_lifecycle_phase", new=AsyncMock()),
+                patch("sova.runs.finalize.load_config", return_value=MagicMock(notification=cfg)),
+                patch(
+                    "sova.dashboard.services.work_refresh_service.load_config",
+                    return_value=MagicMock(notification=cfg),
+                ),
+                patch("sova.runs.handoff._process_auto_handoff", new=AsyncMock()),
+            ):
+                await asyncio.wait_for(agent_finalize._wait_and_finalize(pa, agent), timeout=10)
+            await _drain()
+
+        assert desktop.await_count == 1
+        assert ntfy.await_count == 1  # needs_human is opted in, so exactly one push
+        assert "Spec for #42 ready for review (open questions)" in desktop.await_args.args[1]
+
+    async def test_a_real_finish_rings_each_channel_once_through_the_exit_summary(self, engine_parts) -> None:
+        """The engine's FINISHED notice and the dashboard's exit summary together: one desktop notice (#1663).
+
+        Mirrors the spec-pause test for a successful run: the engine writes its finish marker for real and the exit
+        summary reads it for real, counted at the channel senders below notify().
+        """
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
+
+        ctx, tmp_path = engine_parts
+        cfg = _ntfy_config(desktop=True, ntfy_events=["needs_human", "failed", "finished", "info"])
+        ctx.config.notification = cfg
+        step = _OutcomeStep.make("fine", {"success": True, "summary": "done"})
+
+        from sova.core.workflow import WorkflowEngine
+
+        with (
+            patch("sova.ipc.notifications.send_desktop_notification", new_callable=AsyncMock) as desktop,
+            patch("sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock) as ntfy,
+        ):
+            result = await WorkflowEngine(steps=[step], ctx=ctx).run()
+            assert result.final_status == "done"
+
+            agent = AgentState(
+                run_id=result.task_run_id, issue="42", role="developer", process=MagicMock(), project_dir=tmp_path
+            )
+            pa = ProjectAgents(project_dir=tmp_path)
+            pa.agents[result.task_run_id] = agent
+            with (
+                patch.object(agent_finalize, "_wait_with_terminal_check", new=AsyncMock(return_value=0)),
+                # The engine already recorded done, so finalize changes nothing.
+                patch.object(agent_finalize, "_finalize_task_run", new=AsyncMock(return_value=False)),
+                patch.object(
+                    agent_finalize,
+                    "_validate_command_outcome",
+                    new=AsyncMock(return_value=MagicMock(failure_reason="", network_blocked=False)),
+                ),
+                patch.object(agent_finalize, "_validate_pipeline_outcome", new=AsyncMock(return_value="")),
+                patch("sova.runs.resource._finalize_resource_monitoring", new=AsyncMock()),
+                patch.object(agent_finalize, "_announce_agent_finished", new=AsyncMock()),
+                patch("sova.runs.approval._finalize_lifecycle_phase", new=AsyncMock()),
+                patch("sova.runs.finalize.load_config", return_value=MagicMock(notification=cfg)),
+                patch(
+                    "sova.dashboard.services.work_refresh_service.load_config",
+                    return_value=MagicMock(notification=cfg),
+                ),
+                patch("sova.runs.handoff._process_auto_handoff", new=AsyncMock()),
+            ):
+                await asyncio.wait_for(agent_finalize._wait_and_finalize(pa, agent), timeout=10)
+            await _drain()
+
+        assert desktop.await_count == 1
+        assert ntfy.await_count == 1  # finished is opted in, so exactly one push
+
     async def test_finalize_runs_only_on_success_and_sends_finished(self, engine_parts) -> None:
         ctx, _ = engine_parts
         step = _OutcomeStep.make("fine", {"success": True, "summary": "done"})
@@ -1004,6 +1261,166 @@ class TestWorkflowEngineKinds:
             result, _ = await self._run(ctx, [step])
 
         assert await _engine_announced_failure(result.task_run_id, tmp_path) is True
+
+    async def test_success_leaves_the_finish_marker_the_dashboard_reads(self, engine_parts) -> None:
+        """The exit summary skips a done the engine announced by this marker, not by the run's role (#1663)."""
+        from sova.runs.db import _engine_announced_finish
+
+        ctx, tmp_path = engine_parts
+        ctx.role = "planner"
+        step = _OutcomeStep.make("fine", {"success": True, "summary": "done"})
+
+        result, mock_notify = await self._run(ctx, [step])
+
+        assert result.success is True
+        assert [c.kwargs["kind"] for c in mock_notify.call_args_list] == [NotificationKind.FINISHED]
+        assert await _engine_announced_finish(result.task_run_id, tmp_path) is True
+
+    async def test_an_approval_claim_counts_as_an_announced_finish(self, engine_parts) -> None:
+        """A researcher run a person approved straight to done carries APPROVAL_CLAIMED_KEY, not the engine's marker."""
+        from sova.db.models import APPROVAL_CLAIMED_KEY, TaskRun
+        from sova.db.session import get_session
+        from sova.runs.db import _engine_announced_finish
+
+        ctx, tmp_path = engine_parts
+        step = _OutcomeStep.make("approve", {"success": True, "summary": "wait", "awaiting_approval": True})
+        result, _ = await self._run(ctx, [step])
+        assert await _engine_announced_finish(result.task_run_id, tmp_path) is False
+
+        async with await get_session(project_dir=tmp_path) as session, session.begin():
+            run = await session.get(TaskRun, result.task_run_id)
+            run.status = "done"
+            run.assessment_json = {**(run.assessment_json or {}), APPROVAL_CLAIMED_KEY: True}
+
+        assert await _engine_announced_finish(result.task_run_id, tmp_path) is True
+
+    async def test_the_finish_marker_is_written_only_after_the_finished_notice(self, engine_parts) -> None:
+        """A crash between the done write and the notice must cost a duplicate, never a finish announced by nobody."""
+        from sova.core.workflow import WorkflowEngine
+        from sova.runs.db import _engine_announced_finish
+
+        ctx, tmp_path = engine_parts
+        step = _OutcomeStep.make("fine", {"success": True, "summary": "done"})
+        order: list[str] = []
+        record = WorkflowEngine._record_announced
+
+        async def record_marker(engine: WorkflowEngine, *args: str) -> None:
+            order.append("marker")
+            await record(engine, *args)
+
+        with (
+            patch("sova.core.workflow.notify", side_effect=lambda *_a, **_k: order.append("notify")),
+            patch.object(WorkflowEngine, "_record_announced", record_marker),
+        ):
+            result = await WorkflowEngine(steps=[step], ctx=ctx).run()
+
+        assert order == ["notify", "marker"]
+        assert await _engine_announced_finish(result.task_run_id, tmp_path) is True
+
+    async def test_an_unwritable_finish_marker_is_logged_not_raised(self, engine_parts) -> None:
+        """A failed marker write errs toward a duplicate notice and must never fail the finished run."""
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from sova.core.workflow import WorkflowEngine
+        from sova.db.models import FINISH_ANNOUNCED_KEY
+
+        ctx, _ = engine_parts
+        engine = WorkflowEngine(steps=[], ctx=ctx)
+        engine._task_run_id = 1
+
+        with (
+            patch("sova.core.workflow.get_session", side_effect=SQLAlchemyError("db down")),
+            patch("sova.core.workflow.log") as log,
+        ):
+            await engine._record_announced(FINISH_ANNOUNCED_KEY, "workflow.finish_notice_not_delivered")
+
+        assert log.warning.call_args.args == ("workflow.announced_marker_write_failed",)
+
+    async def test_a_send_that_did_not_finish_leaves_no_finish_marker(self, engine_parts) -> None:
+        """A queued send cancelled at process exit must leave the dashboard to announce the finish."""
+        from sova.core.workflow import WorkflowEngine
+        from sova.db.models import FINISH_ANNOUNCED_KEY
+
+        ctx, _ = engine_parts
+        engine = WorkflowEngine(steps=[], ctx=ctx)
+        engine._task_run_id = 1
+
+        with (
+            patch("sova.core.workflow.drain_notifications", new=AsyncMock(return_value=False)),
+            patch("sova.core.workflow.get_session") as get_session,
+            patch("sova.core.workflow.log") as log,
+        ):
+            await engine._record_announced(FINISH_ANNOUNCED_KEY, "workflow.finish_notice_not_delivered")
+
+        get_session.assert_not_called()
+        assert log.warning.call_args.args == ("workflow.finish_notice_not_delivered",)
+
+    async def test_an_approval_pause_leaves_the_pause_marker_after_its_notice(self, engine_parts) -> None:
+        """The exit summary announces an awaiting_approval run itself unless the engine's notice was sent (#1663)."""
+        from sova.runs.db import _engine_announced_pause
+
+        ctx, tmp_path = engine_parts
+        step = _OutcomeStep.make("approve", {"success": True, "summary": "wait", "awaiting_approval": True})
+
+        result, _ = await self._run(ctx, [step])
+
+        assert result.final_status == "awaiting_approval"
+        assert await _engine_announced_pause(result.task_run_id, tmp_path) is True
+
+    async def test_a_pause_send_that_did_not_finish_leaves_no_pause_marker(self, engine_parts) -> None:
+        from sova.runs.db import _engine_announced_pause
+
+        ctx, tmp_path = engine_parts
+        step = _OutcomeStep.make("approve", {"success": True, "summary": "wait", "awaiting_approval": True})
+
+        with patch("sova.core.workflow.drain_notifications", new=AsyncMock(return_value=False)):
+            result, _ = await self._run(ctx, [step])
+
+        assert await _engine_announced_pause(result.task_run_id, tmp_path) is False
+
+    async def test_an_unreadable_pause_marker_reads_as_not_announced(self, tmp_path: Path) -> None:
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from sova.runs.db import _engine_announced_pause
+
+        with patch("sova.runs.db.get_session", side_effect=SQLAlchemyError("db down")):
+            assert await _engine_announced_pause(1, tmp_path) is False
+
+    async def test_drain_waits_for_queued_sends_and_reports_a_timeout(self) -> None:
+        from sova.ipc import notifications
+
+        assert await notifications.drain_notifications() is True
+
+        gate = asyncio.Event()
+        task = asyncio.ensure_future(gate.wait())
+        notifications._background_tasks.add(task)
+        try:
+            assert await notifications.drain_notifications(timeout=0.01) is False
+            gate.set()
+            assert await notifications.drain_notifications() is True
+        finally:
+            notifications._background_tasks.discard(task)
+            task.cancel()
+
+    async def test_an_unreadable_finish_marker_reads_as_not_announced(self, tmp_path: Path) -> None:
+        """An unreadable DB costs a possible duplicate notice, never a silent finish."""
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from sova.runs.db import _engine_announced_finish
+
+        with patch("sova.runs.db.get_session", side_effect=SQLAlchemyError("db down")):
+            assert await _engine_announced_finish(1, tmp_path) is False
+
+    async def test_failure_leaves_no_finish_marker(self, engine_parts) -> None:
+        from sova.runs.db import _engine_announced_finish
+
+        ctx, tmp_path = engine_parts
+        step = _OutcomeStep.make("boom", {"success": False, "error": "it broke"})
+
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result, _ = await self._run(ctx, [step])
+
+        assert await _engine_announced_finish(result.task_run_id, tmp_path) is False
 
     async def test_failure_recorded_without_a_push_has_no_marker(self, engine_parts) -> None:
         """A worktree deleted mid-run marks the run failed with no engine notice, so the dashboard must announce it."""
