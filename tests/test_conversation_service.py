@@ -210,6 +210,20 @@ class TestTurnOutcome:
                 0.4,
                 id="runtime error result",
             ),
+            # A Codex stream that drains after a reconnect note: a clean exit is no finished turn without a result.
+            pytest.param(
+                lambda n: FakeProcess([json.dumps({"text": "Reconnecting... 5/5"})]),
+                "without reporting a finished turn",
+                0.0,
+                id="clean exit without a result",
+            ),
+            # Streamed answer text is no finished turn either: the stream may have ended part-way through it.
+            pytest.param(
+                lambda n: FakeProcess([json.dumps({"text": "Here is the first half of the answer"})]),
+                "without reporting a finished turn",
+                0.0,
+                id="streamed answer without a result",
+            ),
         ],
     )
     async def test_a_failed_turn_stores_its_reason_and_cost_and_the_next_turn_works(
@@ -805,3 +819,16 @@ class TestManagedPolicyGuards:
         with pytest.raises(ConversationTurnUnsupportedError):
             await runtime.spawn_conversation_turn("q", tmp_path, mcp_command=command)
         assert await runtime.spawn_conversation_turn("q", tmp_path, mcp_command=command) == "proc"
+
+
+def test_a_codex_reconnect_note_is_listed_as_progress_not_answer_text() -> None:
+    """The note the Codex CLI sends while it retries its stream is no part of the turn's answer."""
+    from sova.ipc.codex import CodexStreamParser
+
+    parser = CodexStreamParser()
+    note = parser.parse_line(json.dumps({"type": "error", "message": "Reconnecting... 2/5 (stream disconnected)"}))
+    answer = parser.parse_line(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Hi"}}))
+    assert note is not None
+    assert answer is not None
+    assert svc._event_items(note) == [("Reconnecting... 2/5 (stream disconnected)", True)]
+    assert svc._event_items(answer) == [("Hi", False)]

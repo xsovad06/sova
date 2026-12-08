@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING
 
 from sova.commands.catalog import parse_frontmatter
 from sova.core.check_cache import PIPELINE_STAGE_ENV_KEY
+from sova.ipc.claude_stream import KIND_PROGRESS
 from sova.ipc.codex import CodexStreamParser
 from sova.ipc.codex_recovery import record_codex_session
 from sova.ipc.codex_rollout import valid_session_id
@@ -730,8 +731,10 @@ async def _run_agent_process(
                 continue
             # A decoded agent event (``event.lines``: its text and tool calls) is the agent's own
             # output, not the CLI's error, and classify_error() would read a word in it ("rate_limit",
-            # "is not available") as the failure's category.
-            if event.text and not event.lines and len(stdout_lines) < _STDOUT_FAILURE_BUFFER_MAX_LINES:
+            # "is not available") as the failure's category. A progress line is the CLI's own note
+            # (a Codex reconnect), so it stays: it is what explains a stream that ended without a result.
+            cli_note = not event.lines or KIND_PROGRESS in event.kinds
+            if event.text and cli_note and len(stdout_lines) < _STDOUT_FAILURE_BUFFER_MAX_LINES:
                 stdout_lines.append(event.text)
             if event.type == "content" and event.text and ctx is not None and ctx.output_writer is not None:
                 for text in event.lines or [event.text]:
@@ -787,11 +790,27 @@ async def _run_agent_process(
         ctx.codex_sessions_billed.update(sessions_with_result)
         ctx.codex_sessions_counted.update(sessions_with_result)
 
-    if result is not None and not result.is_error:
+    # A Codex turn succeeded only when it completed and its process then exited cleanly: an ``error`` event the
+    # parser classed as a reconnect note never ends a turn (CodexStreamParser), so the exit code is what still
+    # catches a CLI that failed after reporting the turn. Only an exit code the CLI chose (positive) fails it: a
+    # signal (negative) is a stop from outside, often a process that lingered after its turn was already reported
+    # and billed, and failing that turn would rerun and pay for it again. The final agent message is not required:
+    # a tool-using step's work is the tree it changed, which the step's own gate checks, so a completed turn that
+    # ended on a tool call is returned with an empty answer.
+    exited_cleanly = codex_parser is None or proc.returncode is None or proc.returncode <= 0
+    if result is not None and not result.is_error and exited_cleanly:
         return result
 
     if result is not None:
-        detail = result.text.strip() or "agent reported a terminal failure with no detail"
+        if result.is_error:
+            detail = result.text.strip() or "agent reported a terminal failure with no detail"
+        else:
+            # Redacted whole before the tail is cut: the cut could drop a secret's label (``api_key=``) and keep
+            # its value, which the scan of the final detail below would no longer recognize.
+            stderr_tail = scan_and_redact("\n".join(stderr_lines).strip()).redacted_text[-300:]
+            detail = "agent process exited nonzero after its turn completed" + (
+                f": {stderr_tail}" if stderr_tail else ""
+            )
         if ctx is not None:
             # The agent still spent real money before reporting a terminal
             # failure (run #998: all four findings fixed, then an error turn).

@@ -590,10 +590,12 @@ async def test_a_session_write_landing_after_the_step_flagged_its_spawns_adds_no
 
 
 class _Proc:
-    """A Codex process whose stream ends (it was killed) after the given lines."""
+    """A Codex process whose stream ends after the given lines: it exits cleanly after a completed turn, else it
+    was killed."""
 
     def __init__(self, lines: list[str]) -> None:
         self._lines = lines
+        self._exit = 0 if any('"turn.completed"' in line for line in lines) else -9
         self.returncode: int | None = None
 
     async def stdout_lines(self) -> AsyncIterator[str]:
@@ -605,8 +607,8 @@ class _Proc:
         yield
 
     async def wait(self) -> int:
-        self.returncode = -9
-        return -9
+        self.returncode = self._exit
+        return self._exit
 
     async def stop(self, timeout: float = 10.0, *, cause: str = "", requester: str = "") -> None:
         self.returncode = -9

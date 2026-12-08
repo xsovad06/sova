@@ -5,7 +5,9 @@ Maps documented ``codex exec --json`` lifecycle events onto SOVA's existing
 models ``ClaudeCodeRuntime.parse_output()`` targets. User-visible agent
 messages and concise command/file-change progress become ``content`` events;
 ``turn.completed`` becomes exactly one terminal ``result`` event carrying the
-thread ID and token usage; ``turn.failed`` / ``error`` become one terminal
+thread ID and token usage; an ``error`` that is only the CLI's own stream
+reconnect note (``Reconnecting... 2/5``) is progress, not an outcome, and
+becomes a ``content`` event; ``turn.failed`` / any other ``error`` become one terminal
 ``result`` with ``stop_reason="error"``, carrying whatever usage that event
 itself happened to report (a turn that failed or was cancelled part-way still
 spent whatever tokens it had already consumed before failing). Reasoning
@@ -51,7 +53,7 @@ import re
 from decimal import Decimal
 from typing import Any
 
-from sova.ipc.claude_stream import KIND_TOOL
+from sova.ipc.claude_stream import KIND_PROGRESS, KIND_TOOL
 from sova.llm.egress import scan_and_redact
 from sova.llm.models import CostSource, LLMResult, StreamEvent, estimate_openai_cost
 from sova.utils.logging import get_logger
@@ -124,6 +126,10 @@ _MAX_OUTPUT_HEAD_CHARS = 500
 _MAX_FILE_CHANGE_PATHS = 10
 
 _NO_OP_EVENT_TYPES = frozenset({"item.updated"})
+# The note ``codex exec --json`` sends as an ``error`` event while it retries a dropped model stream itself
+# ("Reconnecting... 2/5", optionally followed by the cause). Anchored and exact: any other ``error`` stays terminal,
+# also one whose message merely mentions reconnecting.
+_RECONNECT_DIAGNOSTIC_RE = re.compile(r"Reconnecting(?:\.\.\.|\u2026) \d+/\d+(?:\s|$)")
 
 
 _WHITESPACE_RE = re.compile(r"\s")
@@ -280,6 +286,23 @@ def _str_field(obj: Any, key: str) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _error_message(data: dict[str, Any]) -> str:
+    """The cause an ``error`` or ``turn.failed`` event reports: its ``error`` object's message, else its own."""
+    error = data.get("error")
+    if isinstance(error, dict):
+        return _str_field(error, "message")
+    if error:
+        # A bare scalar under "error" still carries the cause; rendering
+        # it beats falling through to the unrelated last agent message.
+        return str(error)
+    return _str_field(data, "message")
+
+
+def _is_reconnect_diagnostic(data: dict[str, Any]) -> bool:
+    """Whether an ``error`` event is the CLI's retryable stream-reconnect note, the only non-terminal ``error``."""
+    return _RECONNECT_DIAGNOSTIC_RE.match(_error_message(data)) is not None
+
+
 def _tool_event(text: str) -> StreamEvent:
     """A content event of one tool line, marked as such for a consumer that must not infer it from the text.
 
@@ -405,6 +428,8 @@ class CodexStreamParser:
             return self._on_item_completed(data)
         if event_type == "turn.completed":
             return self._on_turn_completed(data)
+        if event_type == "error" and _is_reconnect_diagnostic(data):
+            return self._on_reconnect_diagnostic(data)
         if event_type in ("turn.failed", "error"):
             return self._on_terminal_failure(data, event_type)
         if event_type in _NO_OP_EVENT_TYPES:
@@ -566,31 +591,29 @@ class CodexStreamParser:
         )
         return StreamEvent(type="result", text=result.text, result=result)
 
+    def _on_reconnect_diagnostic(self, data: dict[str, Any]) -> StreamEvent:
+        # The CLI retries the model stream itself and reports each attempt as an ``error`` event. It ends nothing:
+        # the turn's own ``turn.completed`` (or ``turn.failed``) still decides it, and a stream that ends without
+        # one fails in the caller. Surfaced as a progress line, so the run log shows the retries while a
+        # conversation keeps the note out of the turn's answer text.
+        message = _redact_and_truncate(_error_message(data))
+        log.info("codex.stream_reconnecting", message=message, after_terminal=self._terminal_emitted)
+        return StreamEvent(type="content", text=message, lines=[message], kinds=[KIND_PROGRESS])
+
     def _on_terminal_failure(self, data: dict[str, Any], event_type: str) -> StreamEvent | None:
-        # ``error`` is treated as terminal for the turn. If Codex ever emits a
-        # non-fatal ``error``, the latch set here swallows the real
-        # ``turn.completed``, so the turn reports failure carrying only
-        # whatever usage the error event itself happened to include.
-        # Deliberate: reporting a failure that succeeded is recoverable, while
-        # reporting success on a failed turn is not, and lifting the latch for
-        # a later ``turn.completed`` would emit two terminal results for one
-        # turn. Revisit against the Codex event schema under epic #940.
+        # Every ``error`` but the reconnect diagnostic (_is_reconnect_diagnostic()) is terminal for the turn, so an
+        # unrecognised one can never be swallowed. If Codex emits another non-fatal ``error``, the latch set here
+        # swallows the real ``turn.completed``, so the turn reports failure carrying only whatever usage the error
+        # event itself happened to include. Deliberate: reporting a failure that succeeded is recoverable, while
+        # reporting success on a failed turn is not, and lifting the latch for a later ``turn.completed`` would
+        # emit two terminal results for one turn.
         if self._terminal_emitted:
             log.debug("codex.duplicate_terminal_event", event_type=event_type)
             return None
         self._terminal_emitted = True
 
         usage = data.get("usage")
-        error = data.get("error")
-        if isinstance(error, dict):
-            raw_message = _str_field(error, "message")
-        elif error:
-            # A bare scalar under "error" still carries the cause; rendering
-            # it beats falling through to the unrelated last agent message.
-            raw_message = str(error)
-        else:
-            raw_message = _str_field(data, "message")
-        message = _redact_and_truncate(raw_message) or self._last_message_text
+        message = _redact_and_truncate(_error_message(data)) or self._last_message_text
 
         model = _str_field(data, "model") or self._model or self._configured_model
         input_tokens = _coerce_usage_int(usage, "input_tokens")

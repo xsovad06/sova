@@ -41,7 +41,7 @@ from sova.db.models import (
     ProposalStatus,
 )
 from sova.db.session import get_session
-from sova.ipc.claude_stream import KIND_TOOL
+from sova.ipc.claude_stream import KIND_PROGRESS, KIND_TOOL
 from sova.ipc.control import AgentProcess, FileAgentProcess
 from sova.ipc.runtime import AgentRuntime, conversation_mcp_command, runtime_for_async
 from sova.llm.models import LLMResult, StreamEvent, resolve_model_alias
@@ -630,10 +630,11 @@ def _event_items(event: StreamEvent) -> list[tuple[str, bool]]:
 
     The kind comes from the runtime's parser (``StreamEvent.kinds``), never from the text, so an answer paragraph
     that starts with a bracketed word stays in the answer. A parser that reports no kinds makes every line text.
+    A progress line (the CLI's own status note) is listed with the tool lines, never in the answer.
     """
     if event.lines:
         kinds = event.kinds if len(event.kinds) == len(event.lines) else [""] * len(event.lines)
-        return [(line, kind == KIND_TOOL) for line, kind in zip(event.lines, kinds, strict=True)]
+        return [(line, kind in (KIND_TOOL, KIND_PROGRESS)) for line, kind in zip(event.lines, kinds, strict=True)]
     return [(event.text, False)] if event.text else []
 
 
@@ -758,7 +759,12 @@ def _judge(outcome: _Outcome, turn: _Turn, code: int, result: LLMResult | None, 
     elif code != 0:
         outcome.status = MessageStatus.FAILED
         outcome.error = f"The runtime exited with code {code}" + (f": {' '.join(stderr)[-500:]}" if stderr else "")
-    elif not turn.text and result is not None and result.text:
+    elif result is None:
+        # Every runtime with a conversation mode (Claude Code, Codex) reports a finished turn as a result event, so a
+        # clean exit without one is a turn that never ended (a Codex stream that drained after a reconnect note).
+        outcome.status = MessageStatus.FAILED
+        outcome.error = "The runtime exited without reporting a finished turn"
+    elif not turn.text and result.text:
         turn.text.append(result.text)
 
 

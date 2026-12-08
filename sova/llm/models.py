@@ -326,8 +326,9 @@ class StreamEvent:
 
     ``lines`` is set when one event stands for several output lines (a Claude assistant event with a
     tool call after its text); ``text`` is then those lines joined by newlines. ``kinds``, when set, holds
-    one entry per line, ``"text"`` or ``"tool"`` (a tool call or tool error), so a consumer never has to
-    guess a line's kind from its text.
+    one entry per line, ``"text"``, ``"tool"`` (a tool call or tool error) or ``"progress"`` (the CLI's own
+    status note, such as a Codex stream reconnect: neither the agent's answer nor its tool use), so a consumer
+    never has to guess a line's kind from its text.
     """
 
     type: str

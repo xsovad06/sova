@@ -13,6 +13,7 @@ import pytest
 from structlog.testing import capture_logs
 
 import sova.ipc.codex as codex_module
+from sova.ipc.claude_stream import KIND_PROGRESS
 from sova.ipc.codex import (
     _BOUNDARY_MARGIN_CHARS,
     _MAX_COMMAND_CHARS,
@@ -706,13 +707,23 @@ class TestTerminalFailure:
         assert result.is_error
         assert result.text == "sandbox denied write"
 
-    def test_error_event_produces_error_result(self, parser: CodexStreamParser) -> None:
-        event = parser.parse_line(_line(type="error", message="connection reset"))
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "connection reset",
+            # Mentions reconnecting, but is not the CLI's retry note: still terminal.
+            "Reconnecting failed after 5/5 attempts",
+            "stream error: Reconnecting... 2/5",
+            "Reconnecting... gave up",
+        ],
+    )
+    def test_error_event_produces_error_result(self, parser: CodexStreamParser, message: str) -> None:
+        event = parser.parse_line(_line(type="error", message=message))
         assert event is not None
         result = event.result
         assert result is not None
         assert result.stop_reason == "error"
-        assert result.text == "connection reset"
+        assert result.text == message
 
     def test_error_before_turn_started_still_produces_result(self, parser: CodexStreamParser) -> None:
         event = parser.parse_line(_line(type="error", message="early failure"))
@@ -828,6 +839,49 @@ class TestTerminalFailure:
         assert event.result is not None
         assert event.result.input_tokens == 0
         assert event.result.output_tokens == 0
+
+
+class TestReconnectDiagnostic:
+    """Codex reports its own model-stream retries as ``error`` events; only the turn's outcome ends it."""
+
+    _RECONNECT = staticmethod(lambda n: _line(type="error", message=f"Reconnecting... {n}/5 (stream disconnected)"))
+
+    def test_a_reconnect_before_the_completed_turn_reports_the_answer_once(self, parser: CodexStreamParser) -> None:
+        lines = [
+            _line(type="turn.started"),
+            *(self._RECONNECT(n) for n in range(1, 6)),
+            _line(type="item.completed", item={"type": "agent_message", "text": "final answer"}),
+            _line(type="turn.completed", usage={"input_tokens": 7, "output_tokens": 2}),
+            # After the turn: neither a further note nor a duplicate terminal event adds a result.
+            self._RECONNECT(2),
+            _line(type="turn.completed", usage={"input_tokens": 7, "output_tokens": 2}),
+            _line(type="error", message="late failure"),
+        ]
+        events = [parser.parse_line(line) for line in lines]
+
+        results = [e.result for e in events if e is not None and e.result is not None]
+        assert len(results) == 1
+        assert (results[0].stop_reason, results[0].text, results[0].input_tokens) == ("end_turn", "final answer", 7)
+        progress = [e.text for e in events if e is not None and e.type == "content"]
+        assert progress[0] == "Reconnecting... 1/5 (stream disconnected)"
+        assert len(progress) == 7
+
+    @pytest.mark.parametrize("message", ["Reconnecting... 2/5", "Reconnecting\u2026 3/5"])
+    def test_a_reconnect_alone_ends_nothing(self, parser: CodexStreamParser, message: str) -> None:
+        event = parser.parse_line(_line(type="error", message=message))
+
+        assert event is not None
+        assert (event.type, event.result, event.text) == ("content", None, message)
+        # A progress line, never answer text: a conversation reads a line-less content event as the answer.
+        assert (event.lines, event.kinds) == ([message], [KIND_PROGRESS])
+
+    def test_a_reconnect_then_turn_failed_still_fails(self, parser: CodexStreamParser) -> None:
+        parser.parse_line(self._RECONNECT(5))
+        event = parser.parse_line(_line(type="turn.failed", error={"message": "stream disconnected"}))
+
+        assert event is not None
+        assert event.result is not None
+        assert event.result.stop_reason == "error"
 
 
 class TestMissingTerminalEvent:

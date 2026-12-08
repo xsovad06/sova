@@ -69,6 +69,8 @@ def summarize_tool_error(content: Any) -> str:
 # A display line's kind, for a consumer that must not infer it from the text (StreamEvent.kinds).
 KIND_TEXT = "text"
 KIND_TOOL = "tool"
+# The CLI's own status note (a Codex stream reconnect): shown as progress, never part of the agent's answer.
+KIND_PROGRESS = "progress"
 
 
 def _block_line(event_type: Any, block: Any) -> tuple[str, str] | None:
