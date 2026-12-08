@@ -27,6 +27,8 @@ from sova.runs.context import (
 from sova.runs.db import (
     _downgrade_to_failed,
     _engine_announced_failure,
+    _engine_announced_finish,
+    _engine_announced_pause,
     _finalize_task_run,
     _get_task_run_status,
     _validate_command_outcome,
@@ -506,33 +508,65 @@ def _exit_notification_kind(
     exit_code: int,
     *,
     announced_status: str | None,
-    engine_announced_failure: bool,
     outcome_downgraded: bool,
     status_changed: bool,
 ) -> str:
     """The ntfy kind of the exit-time summary, keyed on the run's recorded status before the exit code.
 
     The agent CLI exits 0 for an approval pause and 1 for a failed step, so the exit code alone misreports both.
-    ``failed`` is INFO only when the engine's own FAILED push is on record (``engine_announced_failure``): every
-    other way a run ends up failed (crash, setup error, validation downgrade, a command writing its own status)
-    sent nothing and is announced here. A recorded ``done`` is FINISHED only when this finalize wrote it
-    (``status_changed``): otherwise the engine's own ``_finalize`` already sent FINISHED, and a second one
-    would double the push for a user who opts into ``finished``. A user stop is INFO: the user did it. The
-    exit code decides only when no status is recorded.
+    Only outcomes the engine did not announce reach here (``_engine_already_announced``): an ``awaiting_approval``
+    whose pause notice was not delivered is NEEDS_HUMAN, since a person must act on it; a ``failed`` is every
+    other way a run ends up failed (crash, setup error, validation downgrade, a command writing its own status),
+    so it is FAILED. A recorded ``done`` is FINISHED only when this finalize wrote it (``status_changed``):
+    otherwise a command recorded it and already reported. A user stop is INFO: the user did it. The exit code
+    decides only when no status is recorded.
     """
     from sova.ipc.notifications import NotificationKind
 
     if outcome_downgraded:
         return NotificationKind.FAILED
+    if announced_status == "awaiting_approval":
+        # Reaches a send only when the engine's pause notice was not delivered (_engine_already_announced).
+        return NotificationKind.NEEDS_HUMAN
     if announced_status in _WAITING_ON_HUMAN_STATUSES or announced_status == "stopped":
         return NotificationKind.INFO
     if announced_status == "failed":
-        return NotificationKind.INFO if engine_announced_failure else NotificationKind.FAILED
+        return NotificationKind.FAILED
     if announced_status == "done":
         return NotificationKind.FINISHED if status_changed else NotificationKind.INFO
     if announced_status == "interrupted":
         return NotificationKind.FAILED
     return NotificationKind.FINISHED if exit_code == 0 else NotificationKind.FAILED
+
+
+def _engine_already_announced(
+    *,
+    announced_status: str | None,
+    engine_announced_failure: bool,
+    engine_announced_finish: bool,
+    engine_announced_pause: bool,
+    outcome_downgraded: bool,
+    status_changed: bool,
+) -> bool:
+    """Whether the engine inside the agent process already announced this outcome, on every channel.
+
+    Only ntfy filters by kind, so an INFO exit summary still rang the desktop (and reached Slack, email and the
+    webhook) a second time for the same event (#1663). ``awaiting_approval`` is first written only by the engine's
+    approval pause, which notifies and then stores ``PAUSE_ANNOUNCED_KEY``; a worker that died between the two leaves
+    no marker, so the pause is announced here. The one other writer, a failed approval's rollback
+    (``approval._restore_awaiting_approval``), only puts back a run its claim took from ``awaiting_approval``, which
+    keeps the marker of the pause it restores. A ``failed`` or ``done`` carrying an announced marker (the
+    FailureRecord's; the run's ``FINISH_ANNOUNCED_KEY`` from the engine or ``APPROVAL_CLAIMED_KEY`` from a person's
+    approval) was already announced, whatever the role. A ``done`` this finalize wrote, and a validation downgrade,
+    change the outcome the engine saw, so they are always announced here.
+    """
+    if outcome_downgraded:
+        return False
+    if announced_status == "awaiting_approval":
+        return engine_announced_pause
+    if announced_status == "failed":
+        return engine_announced_failure
+    return announced_status == "done" and not status_changed and engine_announced_finish
 
 
 async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
@@ -723,6 +757,17 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
             and not outcome_downgraded
             and await _engine_announced_failure(run_id, agent.project_dir)
         )
+        engine_announced_finish = (
+            announced_status == "done"
+            and not status_changed
+            and not outcome_downgraded
+            and await _engine_announced_finish(run_id, agent.project_dir)
+        )
+        engine_announced_pause = (
+            announced_status == "awaiting_approval"
+            and not outcome_downgraded
+            and await _engine_announced_pause(run_id, agent.project_dir)
+        )
         cfg = load_config(agent.project_dir)
         role_label = agent.role.split(":")[-1].replace("-", " ").title()
         project_name = agent.project_dir.name
@@ -730,21 +775,53 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
         group_key = f"sova-{agent.issue or agent.role or 'run'}"
         # Recomputed: the merge-role branch above can turn an unknown outcome into a confirmed merge (exit 0).
         outcome_unknown = exit_code == EXIT_OUTCOME_UNKNOWN
+        kind = _exit_notification_kind(
+            exit_code,
+            announced_status=announced_status,
+            outcome_downgraded=outcome_downgraded,
+            status_changed=status_changed,
+        )
         if outcome_unknown:
             # Not a confirmed failure: the run is recorded "interrupted", and blaming it would be a guess.
             log.info("notify.skipped_outcome_unknown", run_id=run_id)
+        elif _engine_already_announced(
+            announced_status=announced_status,
+            engine_announced_failure=engine_announced_failure,
+            engine_announced_finish=engine_announced_finish,
+            engine_announced_pause=engine_announced_pause,
+            outcome_downgraded=outcome_downgraded,
+            status_changed=status_changed,
+        ):
+            log.info("notify.skipped_already_announced", run_id=run_id, status=announced_status)
+            if exit_code != 0 and announced_status != "failed":
+                # A pause or finish was announced, yet the process then exited abnormally (a failed run exits non-zero
+                # by design): nothing for a person to act on beyond the notice they had, but the exit is logged.
+                log.warning(
+                    "agent.abnormal_exit_after_announced_outcome",
+                    run_id=run_id,
+                    exit_code=exit_code,
+                    status=announced_status,
+                )
+        elif announced_status == "awaiting_approval":
+            # The engine's pause notice never went out (its worker exited first): a person must still hear of it.
+            notify(
+                cfg.notification,
+                "SOVA",
+                f"{project_name} | Awaiting approval",
+                kind=kind,
+                subtitle=f"{role_label} paused {issue_label}",
+                group=group_key,
+                issue=agent.issue or None,
+                pr_number=agent.pr_number,
+                run_id=run_id,
+                project_dir=agent.project_dir,
+            )
         elif exit_code != 0:
             notify(
                 cfg.notification,
                 "SOVA",
                 f"{project_name} | Exit code {exit_code}",
-                kind=_exit_notification_kind(
-                    exit_code,
-                    announced_status=announced_status,
-                    engine_announced_failure=engine_announced_failure,
-                    outcome_downgraded=outcome_downgraded,
-                    status_changed=status_changed,
-                ),
+                kind=kind,
                 subtitle=f"{role_label} failed {issue_label}",
                 group=group_key,
                 issue=agent.issue or None,
@@ -760,13 +837,7 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
                 cfg.notification,
                 "SOVA",
                 msg,
-                kind=_exit_notification_kind(
-                    exit_code,
-                    announced_status=announced_status,
-                    engine_announced_failure=engine_announced_failure,
-                    outcome_downgraded=outcome_downgraded,
-                    status_changed=status_changed,
-                ),
+                kind=kind,
                 subtitle=f"{role_label} finished {issue_label}",
                 group=group_key,
                 issue=agent.issue or None,

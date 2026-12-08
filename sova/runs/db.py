@@ -534,6 +534,50 @@ async def _engine_announced_failure(run_id: int, project_dir: Path) -> bool:
         return False
 
 
+async def _engine_announced_finish(run_id: int, project_dir: Path) -> bool:
+    """True when this run's ``done`` was already announced: the engine sent the FINISHED notice itself, or a person
+    approved the paused run straight to ``done`` (its pause notice was the announcement).
+
+    Read from the marker the engine's ``_finalize`` (``FINISH_ANNOUNCED_KEY``) or the approval's claim
+    (``APPROVAL_CLAIMED_KEY``) stores on the run, not from its role: any run that goes through the engine carries
+    the first, and a ``done`` with neither was announced by nobody else.
+
+    Fails toward False: an unreadable DB costs a possible duplicate notice, never a silent finish.
+    """
+    try:
+        from sova.db.models import APPROVAL_CLAIMED_KEY, FINISH_ANNOUNCED_KEY, TaskRun
+
+        async with await get_session(project_dir=project_dir) as session:
+            task_run = await session.get(TaskRun, run_id)
+            assessment = task_run.assessment_json if task_run is not None else None
+            return isinstance(assessment, dict) and any(
+                assessment.get(key) is True for key in (FINISH_ANNOUNCED_KEY, APPROVAL_CLAIMED_KEY)
+            )
+    except (SQLAlchemyError, OSError):
+        log.debug("task_run.finish_marker_read_failed", run_id=run_id, exc_info=True)
+        return False
+
+
+async def _engine_announced_pause(run_id: int, project_dir: Path) -> bool:
+    """True when the engine's notice of this run's approval pause was sent (``PAUSE_ANNOUNCED_KEY`` on the run).
+
+    The marker is written only after the pause's sends completed, so a worker that died between recording
+    ``awaiting_approval`` and sending the notice leaves it unset and the dashboard's exit summary announces the pause.
+
+    Fails toward False: an unreadable DB costs a possible duplicate notice, never a pause nobody heard of.
+    """
+    try:
+        from sova.db.models import PAUSE_ANNOUNCED_KEY, TaskRun
+
+        async with await get_session(project_dir=project_dir) as session:
+            task_run = await session.get(TaskRun, run_id)
+            assessment = task_run.assessment_json if task_run is not None else None
+            return isinstance(assessment, dict) and assessment.get(PAUSE_ANNOUNCED_KEY) is True
+    except (SQLAlchemyError, OSError):
+        log.debug("task_run.pause_marker_read_failed", run_id=run_id, exc_info=True)
+        return False
+
+
 async def _finalize_orphaned_steps(session: object, run_id: int) -> None:
     """Mark any StepExecution records still in 'running' as 'interrupted'.
 

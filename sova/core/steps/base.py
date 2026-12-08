@@ -46,6 +46,9 @@ class StepResult:
     # Set by a step whose failure a retry or a fallback-model hop would only repeat or worsen (the tracker holds
     # state the step could not repair). WorkflowEngine._handle_step_failure_result maps it to "non_retryable".
     non_retryable: bool = False
+    # The notice for an approval pause, when the step has one richer than ``summary`` (SpecStep: "Spec for #42
+    # ready for review ..."). WorkflowEngine._handle_step_approval sends the pause's only notification and prefers it.
+    notification_message: str | None = None
 
 
 @dataclass

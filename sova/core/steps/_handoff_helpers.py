@@ -81,22 +81,24 @@ async def write_step_handoff(
     except (OSError, ValueError):
         log.warning("step.handoff.file_failed", exc_info=True)
 
-    project_name = ctx.project_dir.name
-    notify(
-        ctx.config.notification,
-        "SOVA",
-        f"{project_name} | {notification_message}",
-        # An approval pause is announced as needs_human by WorkflowEngine._handle_step_approval, so
-        # sending needs_human here too would push the same approval to ntfy twice.
-        kind=NotificationKind.NEEDS_HUMAN if needs_human and not awaiting_approval else NotificationKind.INFO,
-        subtitle=notification_subtitle,
-        group=ctx.notification_group,
-        **ctx.notification_item,
-    )
+    # An approval pause is announced by WorkflowEngine._handle_step_approval on every channel, with this step's
+    # notification message (handed over on the StepResult): a notice of its own here rang the desktop (and Slack,
+    # email, webhook) twice (#1663).
+    if not awaiting_approval:
+        notify(
+            ctx.config.notification,
+            "SOVA",
+            f"{ctx.project_dir.name} | {notification_message}",
+            kind=NotificationKind.NEEDS_HUMAN if needs_human else NotificationKind.INFO,
+            subtitle=notification_subtitle,
+            group=ctx.notification_group,
+            **ctx.notification_item,
+        )
 
     return StepResult(
         success=True,
         summary=result_summary,
         cost_usd=cost_usd,
         awaiting_approval=awaiting_approval,
+        notification_message=notification_message if awaiting_approval else None,
     )

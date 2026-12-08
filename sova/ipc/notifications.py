@@ -128,6 +128,19 @@ def _fire_and_forget(coro: Coroutine[Any, Any, object]) -> None:
     task.add_done_callback(_background_tasks.discard)
 
 
+async def drain_notifications(timeout: float = 10.0) -> bool:
+    """Wait for the queued sends of ``notify()`` to finish, so a process about to exit does not cancel them.
+
+    ``notify()`` only schedules its senders; ``asyncio.run()`` cancels whatever is still pending when it returns.
+    True when every queued send completed (or none was queued), False when the *timeout* cut the wait short.
+    """
+    pending = {task for task in _background_tasks if not task.done()}
+    if not pending:
+        return True
+    _done, still_pending = await asyncio.wait(pending, timeout=timeout)
+    return not still_pending
+
+
 def notify(
     config: NotificationConfig,
     title: str,

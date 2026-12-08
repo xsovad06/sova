@@ -150,6 +150,17 @@ class StepExecution(Base):
 
 # FailureRecord.context key set by the workflow engine when it sent the FAILED push for that failure itself.
 FAILURE_ANNOUNCED_KEY = "notified"
+# TaskRun.assessment_json key set by the workflow engine's _finalize when it records ``done`` and sends the FINISHED
+# notice itself, so the dashboard's exit summary does not announce the same finish again (#1663).
+FINISH_ANNOUNCED_KEY = "finish_notified"
+# TaskRun.assessment_json key set by the workflow engine once the sends of an approval pause's notice completed. The
+# dashboard's exit summary announces an ``awaiting_approval`` run itself unless it is set, so a worker that died
+# between writing the pause and sending the notice still tells a person the run waits on them (#1663).
+PAUSE_ANNOUNCED_KEY = "pause_notified"
+# TaskRun.assessment_json key set when a person's approval claims a paused run straight to ``done``: the engine's
+# pause notice was the announcement and the approval is the person's own act, so the exit summary of a process that
+# exits after the approval announces nothing (#1663).
+APPROVAL_CLAIMED_KEY = "approval_claimed"
 
 
 class FailureRecord(Base):
