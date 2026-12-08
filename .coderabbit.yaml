@@ -4,7 +4,10 @@ early_access: false
 
 reviews:
   profile: "assertive"
-  request_changes_workflow: true
+  # false: CodeRabbit reviews manually here and never re-reviews a push, so a formal change request it
+  # filed stayed in force after its findings were handled and blocked the merge (PR #1658). Its findings
+  # still arrive as review threads, which /address-pr handles the same way.
+  request_changes_workflow: false
   high_level_summary: false
   high_level_summary_in_walkthrough: false
   review_status: true
