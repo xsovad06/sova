@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.adapters.review_threads import REPLY_MARKER, DismissOutcome, ReviewFinding, ReviewSnapshot, build_findings
-from sova.git.head_ci import PASSING, PENDING, HeadCiState
+from sova.git.head_ci import FAILING, PASSING, PENDING, HeadCiState
 from tests.core_helpers import _make_ctx, empty_review_snapshot
 
 # Every test in this module runs against the shared per-worker in-memory DB
@@ -649,12 +649,49 @@ class TestDismissBotReviews:
         count, _ = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
         assert count == 1
 
-    async def test_a_body_claim_of_its_own_keeps_the_review(self) -> None:
-        """The pipeline writes no dispositions: a claim no resolved thread restates stays unverified."""
+    @pytest.mark.parametrize(("summary_head", "dismissed"), [(None, 0), ("b" * 40, 0), ("a" * 40, 1)])
+    async def test_a_body_claim_of_its_own_needs_a_verified_decision_on_the_head(
+        self, summary_head: str | None, dismissed: int
+    ) -> None:
+        """A summary-only claim no resolved thread restates is verified only by SOVA's summary on this very head."""
+        from sova.utils.review_markers import addressed_marker, handled_marker
+
         snapshot = self._snapshot(thread_resolved=True, body="- Add a test for the retry path")
-        count, mock_run = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
+        claim = next(f.ref for f in snapshot.findings if f.kind == "summary")
+        if summary_head is not None:
+            body = f"{addressed_marker(summary_head)}\n\n{handled_marker([claim])}"
+            snapshot.reviews.append({"id": 3003, "state": "COMMENTED", "user": {"login": "me"}, "body": body})
+        count, _ = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
+        assert count == dismissed
+
+    @pytest.mark.parametrize("ci", [HeadCiState(PENDING), HeadCiState(FAILING, failing=("lint",))])
+    async def test_a_verified_claim_on_the_head_keeps_its_review_while_ci_is_not_passing(self, ci: HeadCiState):
+        from sova.utils.review_markers import addressed_marker, handled_marker
+
+        snapshot = self._snapshot(thread_resolved=True, body="- Add a test for the retry path")
+        claim = next(f.ref for f in snapshot.findings if f.kind == "summary")
+        body = f"{addressed_marker('a' * 40)}\n\n{handled_marker([claim])}"
+        snapshot.reviews.append({"id": 3003, "state": "COMMENTED", "user": {"login": "me"}, "body": body})
+        count, mock_run = await self._call(head="a" * 40, snapshot=snapshot, ci=ci)
         assert count == 0
         mock_run.assert_not_awaited()
+
+    async def test_a_claim_the_newest_summary_on_the_head_left_open_keeps_its_review(self) -> None:
+        """Two cycles that pushed nothing: the later one declined (or left pending) what the earlier one verified."""
+        from sova.utils.review_markers import addressed_marker, handled_marker
+
+        snapshot = self._snapshot(thread_resolved=True, body="- Add a test for the retry path")
+        claim = next(f.ref for f in snapshot.findings if f.kind == "summary")
+        earlier = f"{addressed_marker('a' * 40)}\n\n{handled_marker([claim])}"
+        later = f"{addressed_marker('a' * 40)}\n\n| 1 | claim | Declined (open): not reproducible. |"
+        snapshot.reviews.extend(
+            [
+                {"id": 3003, "state": "COMMENTED", "user": {"login": "me"}, "body": earlier},
+                {"id": 3004, "state": "COMMENTED", "user": {"login": "me"}, "body": later},
+            ]
+        )
+        count, _ = await self._call(head="a" * 40, snapshot=snapshot, ci=HeadCiState(PASSING))
+        assert count == 0
 
     async def test_a_bot_review_whose_body_only_points_at_its_threads_is_dismissed(self) -> None:
         snapshot = self._snapshot(thread_resolved=True, body="Found 1 issue, see inline comments.")

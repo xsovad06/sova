@@ -22,6 +22,7 @@ from sova.core.steps._commit_fold import (
     _resolve_base_ref,
     fold_fix_into_branch,
     has_unresolved_marker_commits,
+    note_address_tree_change,
 )
 from sova.core.steps.base import (
     BaseStep,
@@ -280,6 +281,7 @@ class ValidateStep(BaseStep):
                         error="fold_failed",
                         cost_usd=total_fix_cost,
                     )
+                await note_address_tree_change(ctx, self.name)
                 return StepResult(
                     success=True,
                     summary=f"Pre-push hook passed after {attempt} fix attempt(s)",

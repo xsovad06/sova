@@ -1,10 +1,10 @@
 """Step: Resolve external reviews (dismiss bot CHANGES_REQUESTED reviews once CI has passed).
 
 Dismissal goes through ``sova.adapters.review_threads.dismiss_bot_reviews()``, the gate ``sova finish-address
---allow-dismiss`` uses: passing CI on the PR's head and every finding of the review verified, here by a SOVA
-reply on its resolved thread. It runs after the cycle's threads are resolved, which happens only once its fixes
-reached the branch, so a thread this cycle could not close (an unmoved head, a failed resolve) keeps the review
-active.
+--allow-dismiss`` uses: passing CI on the PR's head and every finding of the review verified, including its
+summary-only claims, here by a SOVA reply on its resolved thread or SOVA's summary on the head. It runs after
+``resolve_review_threads`` applied the cycle's verified decisions, so a finding this cycle could not close
+(declined, pending, a stale decision, a failed resolve) keeps the review active.
 
 Authorization: in the pipeline, SOVA's own policy is the authorization ``--allow-dismiss`` gives the command.
 It covers every review whose author is a bot account and never a human's; there is no per-login allow-list,
@@ -23,6 +23,7 @@ from sova.adapters.review_threads import (
     DismissOutcome,
     dismiss_bot_reviews,
     fetch_review_snapshot,
+    head_summary_handled_refs,
     resolved_thread_evidence,
     verified_for_dismissal,
 )
@@ -45,11 +46,13 @@ async def _dismiss_bot_reviews(
     """Dismiss the bot CHANGES_REQUESTED reviews the shared gate allows. Returns what was dismissed and kept.
 
     The pipeline's policy authorizes every bot review (never a human one); ``dismiss_bot_reviews()`` still
-    keeps a review active unless CI passes on the PR's head and every finding of it is verified. The
-    pipeline writes no dispositions, so a thread is verified by its resolution after a reply SOVA's own login
-    posted (or by the reviewer itself); an open thread and a thread someone else resolved keep the review. A
-    summary-only claim keeps it too, unless it restates one inline thread verified that way (Platex's summary of
-    its inline items, :func:`verified_for_dismissal`). Returns None when the head, the reviews or the threads
+    keeps a review active unless CI passes on the PR's head and every finding of it is verified. The verified
+    decisions were applied by ``resolve_review_threads`` and are read back from GitHub, never from a local flag:
+    a thread is verified by its resolution after a reply SOVA's own login posted (or by the reviewer itself), and
+    a summary-only claim by the ``sova-handled`` marker of SOVA's summary on this very head
+    (:func:`head_summary_handled_refs`), or by restating one inline thread verified that way (Platex's summary of
+    its inline items, :func:`verified_for_dismissal`). An open thread, a thread someone else resolved, and a
+    declined, pending or unprocessed claim keep the review. Returns None when the head, the reviews or the threads
     could not be read, or the head moved while CI was read: nothing is dismissed then. Never raises for a
     GitHub read failure.
     """
@@ -68,12 +71,13 @@ async def _dismiss_bot_reviews(
         log.warning("resolve_reviews.head_moved", pr=pr_number, head=head_sha[:7])
         return None
     resolved, closed_by_sova = resolved_thread_evidence(snapshot.threads.values(), snapshot.sova_login)
+    handled = head_summary_handled_refs(snapshot.reviews, head_sha, snapshot.sova_login)
     outcome = await dismiss_bot_reviews(
         repo,
         pr_number,
         reviews=snapshot.reviews,
         findings=[*snapshot.findings, *resolved],
-        verified_refs=verified_for_dismissal(snapshot.findings, resolved, closed_by_sova),
+        verified_refs=verified_for_dismissal(snapshot.findings, resolved, closed_by_sova | handled),
         ci_passing=ci.passing,
         authorized=lambda _review_id: True,
         github_user=github_user,

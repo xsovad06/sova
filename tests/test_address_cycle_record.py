@@ -23,7 +23,7 @@ from sova.adapters.external_reviews import (
     reply_to_review_thread,
     resolve_review_thread,
 )
-from sova.adapters.review_threads import ReviewFinding, ReviewSnapshot
+from sova.adapters.review_threads import ReviewFinding, ReviewSnapshot, build_findings, claim_fingerprint
 from sova.config.models import PipelineDefinitions, ProjectConfig
 from sova.core.context import ADDRESS_CYCLE_KEY, ExecutionContext
 from sova.core.steps import STEP_REGISTRY
@@ -289,7 +289,7 @@ class TestAddressReviewRecordsTheCycle:
             p_run,
             p_handoff,
             p_cr,
-            p_dispatch,
+            p_dispatch as dispatch,
             patch("sova.core.steps.address_review._thread_ids_for_comments", new=mapped),
         ):
             result = await AddressReviewStep().execute(ctx)
@@ -302,6 +302,10 @@ class TestAddressReviewRecordsTheCycle:
         held = [f for f in ctx.addressed_review_findings if f.get("needs_assessment")]
         assert [f["description"] for f in held] == [injection, injection]
         assert all(f["action"].startswith("Open: needs operator assessment") for f in held)
+        # The agent is asked for a decision only on the findings it can read.
+        prompt = dispatch.await_args.args[1]
+        assert all(f"(ref: {f['ref']})" in prompt for f in acted)
+        assert not any(f"(ref: {f['ref']})" in prompt for f in held)
 
     @pytest.mark.asyncio
     async def test_rerun_keeps_the_base_head_already_recorded(self, tmp_path: Path) -> None:
@@ -765,6 +769,15 @@ class TestResumeRestoresTheCycle:
         base = "1111111111111111111111111111111111111111"
         worktree = tmp_path / "wt"
         worktree.mkdir()
+        thread = {
+            "id": "PRRT_1",
+            "isResolved": False,
+            "path": "a.py",
+            "line": 1,
+            "comments": {"nodes": [{"body": "bug", "author": {"login": "reviewer"}}]},
+            "lastComment": {"nodes": []},
+        }
+        fingerprint = claim_fingerprint(build_findings([thread], [], sova_login="me")[0])
         checkpoint = {
             "role": "developer",
             "pr_number": 7,
@@ -774,8 +787,21 @@ class TestResumeRestoresTheCycle:
             ADDRESS_CYCLE_KEY: {
                 "base_head": base,
                 "thread_ids": ["PRRT_1"],
-                "findings": [{"file": "a.py", "line": 1, "description": "bug"}],
+                "findings": [{"file": "a.py", "line": 1, "description": "bug", "ref": "thread:PRRT_1"}],
+                "decisions": [
+                    {
+                        "ref": "thread:PRRT_1",
+                        "status": "fixed",
+                        "evidence": "a.py:1",
+                        "fingerprint": fingerprint,
+                        # The stub below answers every rev-parse (HEAD and its tree) with the head SHA.
+                        "checked_head": head,
+                        "checked_tree": head,
+                    }
+                ],
                 "summary_posted": False,
+                "cycle_id": "c1",
+                "docs_drained": True,
             },
         }
         role = MagicMock()
@@ -797,6 +823,7 @@ class TestResumeRestoresTheCycle:
         assert ctx.address_cycle_base_head == base
         assert ctx.addressed_review_thread_ids == ["PRRT_1"]
         assert ctx.address_summary_posted is False
+        assert (ctx.address_cycle_id, ctx.address_docs_drained) == ("c1", True)
 
         ctx.adapter = AsyncMock()
         ctx.adapter.get_pr_reviews = AsyncMock(return_value=[])
@@ -809,14 +836,11 @@ class TestResumeRestoresTheCycle:
                 return MagicMock(success=True, stdout=f"{head}\trefs/heads/fix/x\n", stderr="")
             return MagicMock(success=True, stdout=f"{head}\n", stderr="")
 
-        thread = {
-            "id": "PRRT_1",
-            "isResolved": False,
-            "comments": {"nodes": []},
-            "lastComment": {"nodes": []},
-        }
         with (
             patch("sova.core.steps.resolve_review_threads.run", new=AsyncMock(side_effect=fake_run)),
+            patch("sova.core.steps.resolve_review_threads.get_pr_head_sha", new=AsyncMock(return_value=head)),
+            patch("sova.adapters.review_threads.fetch_pr_comments", new=AsyncMock(return_value=[])),
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=[])),
             patch("sova.core.steps.resolve_review_threads.resolve_gh_env", new=AsyncMock(return_value=None)),
             patch("sova.core.steps.resolve_review_threads.read_head_ci_state", new=AsyncMock(return_value=_PENDING_CI)),
             patch("sova.adapters.external_reviews.fetch_review_threads", new=AsyncMock(return_value=[thread])),
@@ -827,6 +851,7 @@ class TestResumeRestoresTheCycle:
         ):
             result = await ResolveReviewThreadsStep().execute(ctx)
 
-        assert result.summary == "1 thread resolved, address summary posted"
+        assert ctx.address_decisions[0]["ref"] == "thread:PRRT_1"
+        assert result.summary == "Code: fixes pushed. GitHub: 1 thread resolved, address summary posted"
         resolve.assert_awaited_once()
         assert "a.py:1" in ctx.adapter.post_pr_review.call_args.kwargs["body"]

@@ -1,6 +1,11 @@
 """``sova finish-address``: the only writer of an /address-pr round's replies, resolutions, summary and dismissals.
 
 The agent lists the PR's findings (``--list``), verifies each at the current head and writes a dispositions file.
+``--list`` also records each finding's claim and follow-up fingerprints in this checkout's git dir, and phase 1
+applies a disposition only while its claim and thread still match that listing (``check_listed_claims()``, the
+same rule the pipeline's ``verify_decisions()`` applies): a claim edited, or a thread followed up, between the
+listing and the dispositions call stays open for re-assessment, as does a ``fixed`` or ``already_fixed``
+disposition whose evidence names no file, test or commit.
 The listing is the shared collector's (``review_threads.read_review_snapshot``, what the address-review pipeline
 reads too): every page of the threads, reviews and conversation comments, plus the reviewer handoff's entries
 GitHub does not show. A source that cannot be read in full fails the call, never a shorter list.
@@ -273,15 +278,59 @@ async def _pr_branch(config: ProjectConfig, pr: int) -> str:
     return branch
 
 
+async def _listing_path(pr: int) -> Path | None:
+    """Where ``--list`` records the fingerprints phase 1 checks: this checkout's git dir, or None outside one."""
+    from sova.utils.shell import run
+
+    try:
+        result = await run("git", "rev-parse", "--absolute-git-dir", cwd=Path.cwd())
+    except OSError:
+        return None
+    git_dir = result.stdout.strip() if result.success else ""
+    return Path(git_dir) / f"sova-findings-{pr}.json" if git_dir else None
+
+
+async def _save_listing(pr: int, head: str, listed: dict[str, dict]) -> None:
+    """Record the listed fingerprints for phase 1, merged into the earlier listing (a failed write: pending)."""
+    path = await _listing_path(pr)
+    if path is None:
+        console.print("[yellow]Not in a git checkout: phase 1 will leave every disposition pending.[/yellow]")
+        return
+    # Merge into the earlier listing: a finding a later --list no longer shows (a thread this round closed, a claim
+    # retired by a summary) keeps the fingerprints its disposition was decided on, so a rerun still verifies it.
+    merged = {**await _load_listing(pr), **listed}
+    try:
+        path.write_text(json.dumps({"pr": pr, "head": head, "findings": merged}), encoding="utf-8")
+    except OSError as exc:
+        console.print(f"[yellow]Could not record the listing ({escape(str(exc))}).[/yellow]")
+
+
+async def _load_listing(pr: int) -> dict[str, dict]:
+    """The fingerprints the last ``--list`` recorded for ``pr``, or {} (every disposition then stays pending)."""
+    path = await _listing_path(pr)
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return {}
+    findings = data.get("findings") if isinstance(data, dict) and data.get("pr") == pr else None
+    return {str(k): v for k, v in findings.items() if isinstance(v, dict)} if isinstance(findings, dict) else {}
+
+
 def _snapshot_failed(pr: int, head: str, source: str, done: str = "nothing was written") -> int:
     message = f"Could not read every page of the review {source} of PR #{pr}; {done}."
     return _fail(head, "reviews_unreadable", message, unreadable=source)
 
 
 async def _list(config: ProjectConfig, pr: int, head: str, root: Path | None = None) -> int:
+    from sova.adapters.review_threads import listed_fingerprints
+
     snapshot = await _snapshot(config, pr, head, root)
     if not snapshot.complete:
         return _snapshot_failed(pr, head, snapshot.unreadable, "nothing was listed")
+    listed = listed_fingerprints(snapshot.findings)
+    await _save_listing(pr, head, listed)
     change_requests = [
         {
             "review_id": r["id"],
@@ -295,7 +344,7 @@ async def _list(config: ProjectConfig, pr: int, head: str, root: Path | None = N
         {
             "pr": pr,
             "head": head,
-            "findings": [f.to_dict() for f in snapshot.findings],
+            "findings": [{**f.to_dict(), **listed[f.ref]} for f in snapshot.findings],
             "change_requests": change_requests,
         }
     )
@@ -313,7 +362,7 @@ async def _phase_one(
     root: Path | None = None,
 ) -> int:
     from sova.adapters import create_adapter
-    from sova.adapters.review_threads import apply_dispositions, unknown_refs
+    from sova.adapters.review_threads import RoundContext, apply_dispositions, check_listed_claims, unknown_refs
     from sova.git.head_ci import read_head_ci_state
 
     async def still_head() -> bool:
@@ -329,6 +378,8 @@ async def _phase_one(
     if unknown:
         message = f"No finding or thread matches {', '.join(unknown)}; nothing was written."
         return _fail(head, "unknown", message, unknown=unknown)
+    # A claim edited or a thread followed up since the listing the agent decided on stays open, as in the pipeline.
+    dispositions, pending = check_listed_claims(dispositions, snapshot, await _load_listing(pr))
     ci = await read_head_ci_state(head, repo=config.github_repo, github_user=config.github_user)
     moved = await _head_moved(config, pr, head)
     if moved is not None:
@@ -347,7 +398,7 @@ async def _phase_one(
         ci_passing=ci.passing,
         allow_dismiss=allow_dismiss,
         still_head=still_head,
-        amend_round=amend_round,
+        round_ctx=RoundContext(amend_round=amend_round, pending=pending),
     )
     _emit(outcome.to_dict())
     if not outcome.ok:
@@ -409,10 +460,13 @@ async def _wait_ci(
         reason = "the PR head moved during the wait" if ci.head_moved else "CI is not passing on the verified head"
         result["kept_reviews"] = [{"review_id": review_id, "reason": reason} for review_id in allow_dismiss]
     elif allow_dismiss and dispositions is not None:
+        from sova.adapters.review_threads import check_listed_claims
+
         # The same list phase 1 applied, handoff entries included, so the dismissal gate reads what was verified.
         snapshot = await _snapshot(config, pr, head, root)
         if not snapshot.complete:
             return _snapshot_failed(pr, head, snapshot.unreadable, "no review was dismissed")
+        dispositions, pending = check_listed_claims(dispositions, snapshot, await _load_listing(pr))
         moved = await _head_moved(config, pr, head)
         if moved is not None:
             message = f"The head of PR #{pr} moved from {head[:7]}; no review was dismissed."
@@ -428,6 +482,7 @@ async def _wait_ci(
             # Phase 1 resolved every thread it verified; a thread still open now (its resolve failed, or it
             # was reopened) is no verified finding, whatever its disposition says.
             failed_refs={f.ref for f in snapshot.findings if f.kind == "thread"},
+            pending=pending,
         )
         result.update(dismissed=dismissal.dismissed, kept_reviews=dismissal.kept, dismiss_failed=dismissal.failed)
         if dismissal.failed:

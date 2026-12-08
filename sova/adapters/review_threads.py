@@ -33,6 +33,7 @@ from sova.utils.review_markers import (
     SOVA_ADDRESSED_MARKER_RE,
     SOVA_VERDICT_MARKER_RE,
     format_address_summary,
+    parse_cycle_id,
     parse_handled_refs,
 )
 from sova.utils.shell import run
@@ -135,7 +136,11 @@ _ACK_RE = re.compile(
     r"resolved|fixed|addressed|verified|awesome|excellent|ok(?:ay)?)\b",
     re.IGNORECASE,
 )
-_ACK_OBJECTION_RE = re.compile(r"\b(?:but|however|still|not|isn't|doesn't|missing|please|should|must)\b|\?")
+_ACK_OBJECTION_RE = re.compile(
+    r"\b(?:but|however|still|not|isn't|doesn't|missing|please|should|must|except|although|though|unless|"
+    r"apart from|other than|aside from)\b|\?",
+    re.IGNORECASE,
+)
 # A file path or code span in a reply names something to look at: a new claim, never a plain thanks.
 _ACK_SUBJECT_RE = re.compile(r"`|\b[\w-]+\.[a-z]{1,5}(?::\d+)?\b|\w/\w")
 _ACK_MAX_CHARS = 300
@@ -171,6 +176,8 @@ class ReviewFinding:
     comment or review id the text was read from, ``provider_id`` the reviewer's own stable finding id, and
     ``author_association`` GitHub's relation of the author to the repository (``OWNER``, ``MEMBER``, ...).
     ``reply`` is a thread's latest comment when its own reviewer wrote it as a follow-up (why it was reopened).
+    ``followup_digest`` is a digest of a thread's last comment when anyone but SOVA wrote it after the opening
+    one (:func:`followup_fingerprint`): only the digest, so another participant's text never rides into a prompt.
     """
 
     ref: str
@@ -193,6 +200,7 @@ class ReviewFinding:
     reopened: bool = False
     author_association: str = ""
     reply: str = ""
+    followup_digest: str = ""
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -381,7 +389,31 @@ def _thread_finding(thread: dict, sova_login: str) -> ReviewFinding:
         reopened=_reopened(thread, sova_login),
         author_association=str(first.get("authorAssociation") or ""),
         reply="" if _is_sova_reply(thread, sova_login) else _reviewer_reply(thread),
+        followup_digest=_last_word_digest(thread, sova_login),
     )
+
+
+def _last_word_digest(thread: dict, sova_login: str) -> str:
+    """A digest of the thread's last comment when anyone but SOVA wrote it after the opening comment, else "".
+
+    A thread lists only its first and last comment, so a reviewer's pushback followed by anyone else's comment,
+    or a pushback from another participant, is visible only as a new last comment: any such comment changes the
+    digest (its id is part of it), an acknowledgement included, since it can hide an objection posted before it.
+    """
+    if _is_sova_reply(thread, sova_login):
+        return ""
+    first = next(iter((thread.get("comments") or {}).get("nodes") or []), None) or {}
+    last = _last_comment(thread)
+    if not last:
+        return ""
+    first_id, last_id = first.get("databaseId"), last.get("databaseId")
+    if first_id is not None and last_id is not None:
+        if first_id == last_id:
+            return ""
+    elif last.get("body") == first.get("body"):
+        return ""
+    words = _words(str(last.get("body") or ""))
+    return hashlib.sha256(f"{last_id}\n{words}".encode()).hexdigest()[:16]
 
 
 def _continues(kind: str, raw: str, prev_blank: bool) -> bool:
@@ -1217,16 +1249,38 @@ def stale_dispositions(dispositions: Iterable[Disposition], head_sha: str) -> li
     return [d.ref for d in dispositions if not head.startswith(d.checked_head)]
 
 
+def _duplicate_chain(finding: ReviewFinding, by_ref: dict[str, ReviewFinding]) -> list[str]:
+    """``finding``'s ref, then each earlier finding's down its ``duplicate_of`` chain (a cycle is cut short)."""
+    chain = [finding.ref]
+    current: ReviewFinding | None = finding
+    while current is not None and current.duplicate_of and current.duplicate_of not in chain:
+        chain.append(current.duplicate_of)
+        current = by_ref.get(current.duplicate_of)
+    return chain
+
+
 def effective_dispositions(
-    findings: Iterable[ReviewFinding], dispositions: Iterable[Disposition]
+    findings: Iterable[ReviewFinding],
+    dispositions: Iterable[Disposition],
+    pending: Collection[str] = (),
 ) -> dict[str, Disposition]:
-    """Each finding's disposition: its own, else the one of the earlier finding it duplicates."""
+    """Each finding's disposition: its own, else the nearest one down the chain of earlier findings it duplicates.
+
+    The walk stops at the first ref in ``pending`` (a decision that no longer holds, or a finding set aside for
+    assessment): that finding, and every one inheriting through it, has no disposition and stays open with that
+    reason, so a duplicate whose own decision went stale never inherits its original's verified one.
+    """
+    findings = list(findings)
     by_ref = {d.ref: d for d in dispositions}
+    by_finding = {f.ref: f for f in findings}
     out: dict[str, Disposition] = {}
     for finding in findings:
-        own = by_ref.get(finding.ref) or (by_ref.get(finding.duplicate_of) if finding.duplicate_of else None)
-        if own is not None:
-            out[finding.ref] = own
+        for ref in _duplicate_chain(finding, by_finding):
+            if ref in pending:
+                break
+            if ref in by_ref:
+                out[finding.ref] = by_ref[ref]
+                break
     return out
 
 
@@ -1346,6 +1400,8 @@ async def post_address_summary(
     sova_login: str = "",
     docs_only: bool = False,
     handled_refs: Iterable[str] = (),
+    cycle_id: str = "",
+    notice: str = "",
 ) -> str:
     """Post the ``sova-addressed`` summary as a COMMENT review. Returns posted, already_posted or failed.
 
@@ -1356,6 +1412,10 @@ async def post_address_summary(
     ``skip_if_on_head`` a failed lookup only costs the round number. ``prior_reviews`` are the REST reviews the
     caller already read in full. ``handled_refs`` are the review-body claims this summary verified. A post the
     egress filter blocked counts as failed. Never raises.
+
+    ``cycle_id`` names the pipeline cycle the summary belongs to: SOVA's summary already carrying it means this
+    cycle's summary is on the PR (a retry or a resume whose earlier attempt posted it), so it is not posted again,
+    and a failed lookup fails too. ``notice`` is a line stated above the rows (:func:`format_address_summary`).
     """
     round_no = 1
     try:
@@ -1368,9 +1428,12 @@ async def post_address_summary(
         if skip_if_on_head and head_sha and any(_summary_matches(b, head_sha) for b in bodies):
             log.info("review_threads.summary_already_posted", pr=pr_number, head=head_sha[:7])
             return SUMMARY_ALREADY_POSTED
+        if cycle_id and any(parse_cycle_id(b) == cycle_id for b in bodies):
+            log.info("review_threads.cycle_summary_already_posted", pr=pr_number, cycle=cycle_id)
+            return SUMMARY_ALREADY_POSTED
     except Exception:  # noqa: BLE001 (adapter raises AdapterError/ValueError too; handled by the dedup rule below)
         log.warning("review_threads.round_lookup_failed", pr=pr_number, exc_info=True)
-        if skip_if_on_head and head_sha:
+        if (skip_if_on_head and head_sha) or cycle_id:
             return SUMMARY_FAILED
 
     body = format_address_summary(
@@ -1381,6 +1444,8 @@ async def post_address_summary(
         ci_line=ci_line,
         docs_only=docs_only,
         handled_refs=handled_refs,
+        cycle_id=cycle_id,
+        notice=notice,
     )
     try:
         posted = await adapter.post_pr_review(pr_number, body=body, event="COMMENT", comments=[])
@@ -1434,186 +1499,264 @@ async def _update_summary(repo: str, pr_number: int, review_id: int, body: str, 
     return SUMMARY_UPDATED
 
 
-@dataclass
-class CycleResult:
-    """The pipeline's finished address cycle: whether it succeeded, a one-line summary, and the thread counts."""
-
-    success: bool
-    summary: str
-    summary_posted: bool
-    replied: int = 0
-    resolved: int = 0
+# ---------------------------------------------------------------------------
+# The pipeline's per-finding decisions
+# ---------------------------------------------------------------------------
 
 
-async def finish_address_cycle(
-    *,
-    adapter: TaskAdapter,
-    repo: str,
-    pr_number: int,
-    github_user: str | None,
-    head_sha: str | None,
-    head_moved: bool,
-    thread_ids: list[str],
-    findings: list[dict],
-    summary_already_posted: bool = False,
-    ci_line: str | None = None,
-) -> CycleResult:
-    """Reply to and resolve a pipeline cycle's addressed threads and post its summary marker.
+def claim_fingerprint(finding: ReviewFinding) -> str:
+    """A short digest of a claim's file and wording: a material edit to the claim changes it.
 
-    Threads are touched only when the cycle's fixes reached the remote branch (``head_moved``). The marker is
-    posted for every cycle, including one that changed nothing (rendered as "No changes were pushed"): it is
-    what ``pipeline.max_address_review_cycles`` counts. A summary an earlier attempt of this cycle posted
-    (``summary_already_posted``, or SOVA's marker already on a moved head) is not posted twice. The reviews are
-    read in full (one retry). When they cannot be, a moved head's summary is not posted and the cycle fails, since
-    a resumed run whose earlier post succeeded would otherwise post a second marker and burn a round of the
-    budget; an unmoved head's summary still posts (it never deduplicates), its round read through the adapter.
+    The line is left out, since a push that edits lines above a thread moves it without changing what it claims,
+    and so is formatting: only the claim's words count. The reviewer's follow-up has its own digest
+    (:func:`followup_fingerprint`).
     """
-    sova_login = await resolve_sova_login(github_user)
-    writes: list[ThreadWrite] = []
-    if head_moved and head_sha and thread_ids:
-        writes = await _reply_and_resolve_cycle(repo, pr_number, github_user, head_sha, thread_ids, sova_login)
-    replied = sum(1 for w in writes if w.replied)
-    resolved = sum(1 for w in writes if w.resolved)
-    failed = {w.thread_id for w in writes if w.failed}
-    if writes:
-        log.info("review_threads.threads_resolved", replied=replied, resolved=resolved, failed=len(failed))
-
-    if summary_already_posted:
-        log.info("review_threads.summary_already_posted", pr=pr_number)
-        status: str | None = SUMMARY_ALREADY_POSTED
-    else:
-        status = await _post_cycle_summary(
-            adapter,
-            repo=repo,
-            pr_number=pr_number,
-            github_user=github_user,
-            head_sha=head_sha,
-            head_moved=head_moved,
-            findings=findings,
-            failed=failed,
-            ci_line=ci_line,
-            sova_login=sova_login,
-        )
-    if status is None:
-        summary = "Could not read the PR's reviews, so the address summary was not posted (a rerun retries it)"
-        return CycleResult(False, summary, False, replied, resolved)
-    if status == SUMMARY_FAILED:
-        return CycleResult(False, "Could not post address summary", False, replied, resolved)
-    parts = [f"{_count(resolved, 'thread')} resolved"] if resolved else []
-    if failed:
-        parts.append(f"{_count(len(failed), 'thread')} left open (the reply or resolve failed)")
-    parts.append("address summary posted")
-    return CycleResult(True, ", ".join(parts), True, replied, resolved)
+    return hashlib.sha256(f"{finding.path}\n{_words(finding.body)}".encode()).hexdigest()[:16]
 
 
-async def _post_cycle_summary(
-    adapter: TaskAdapter,
-    *,
-    repo: str,
-    pr_number: int,
-    github_user: str | None,
-    head_sha: str | None,
-    head_moved: bool,
-    findings: list[dict],
-    failed: set[str],
-    ci_line: str | None,
-    sova_login: str,
-) -> str | None:
-    """Post a pipeline cycle's address summary: its status, or None when a moved head's reviews were unreadable.
+def followup_fingerprint(finding: ReviewFinding) -> str:
+    """A short digest of a thread's follow-up, or "" when there is none.
 
-    A moved head's summary is withheld when the PR's reviews cannot be read, since it could not tell whether an
-    earlier attempt already posted it. An unmoved head's summary still posts, its round read through the adapter.
+    A thread read from GitHub carries the digest of its last comment by anyone but SOVA (``followup_digest``,
+    :func:`_last_word_digest`), so a pushback hidden behind a later comment, or one from another participant,
+    still changes it. A finding built without one falls back to its own-reviewer ``reply``, where a follow-up that
+    only thanks or confirms (:func:`_is_acknowledgement`) counts as none. It is kept apart from
+    :func:`claim_fingerprint` because SOVA's own reply, once posted, hides the follow-up it answered (a thread lists
+    only its first and last comment): a missing follow-up is never read as a change.
     """
-    prior = await _read_prior_reviews(repo, pr_number, github_user)
-    if prior is None and head_moved:
-        return None
-    return await post_address_summary(
-        adapter,
-        pr_number,
-        rows=_cycle_rows(findings, failed) if head_moved else [],
-        head_sha=head_sha,
-        pushed=head_moved,
-        ci_line=ci_line,
-        skip_if_on_head=head_moved,
-        prior_reviews=prior,
-        sova_login=sova_login,
-        docs_only=head_moved and not findings,
-        handled_refs=_cycle_handled_refs(findings, failed) if head_moved else (),
-    )
+    if finding.followup_digest:
+        return finding.followup_digest
+    reply = finding.reply
+    if not reply or _is_acknowledgement(reply):
+        return ""
+    return hashlib.sha256(_words(reply).encode()).hexdigest()[:16]
 
 
-def _cycle_handled_refs(findings: list[dict], failed_threads: set[str]) -> set[str]:
-    """The claim refs (review body, conversation comment, handoff) a pushed pipeline cycle addressed.
+# Evidence for a verified decision names an artifact: a file (a name with a known extension, optionally in a
+# directory and with ``:line``), a path under a known top-level directory, a test id (``::test`` or ``test_...``)
+# or a commit SHA (hex with a digit and a letter). Prose such as "and/or" or "fine.Done" names none.
+_EVIDENCE_EXTENSIONS = "py|md|js|mjs|ts|tsx|jsx|json|toml|ya?ml|sh|html?|css|txt|cfg|ini|sql|j2|lock|rst|csv|xml|svg"
+_EVIDENCE_DIRECTORIES = (
+    "sova|tests|docs|invariants|knowledge|templates|deploy|assets|plugins|\\.claude|\\.github|\\.agents"
+)
+_EVIDENCE_ARTIFACT_RE = re.compile(
+    rf"(?<![\w/.-])(?:[\w.-]+/)*[\w-]+\.(?:{_EVIDENCE_EXTENSIONS})(?![A-Za-z0-9_])"
+    rf"|(?<![\w/.-])(?:{_EVIDENCE_DIRECTORIES})/[\w./-]+"
+    r"|::\w+|\btest_\w+"
+    r"|\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b"
+)
 
-    Recorded in the summary's ``sova-handled`` marker, as ``sova finish-address`` does for its verified claims,
-    so the next snapshot retires them instead of handing them to the agent again. The cycle's ``findings`` are
-    only what its agent was given (a withheld or untrusted finding never is); a thread's own resolution records
-    it, and a finding restating a thread whose write failed stays open with it. A claim's other copies
-    (``duplicate_refs``) are recorded with it, so none of them comes back as a claim of its own next round.
+
+def evidence_names_artifact(evidence: str) -> bool:
+    """True when ``evidence`` names a concrete artifact a verified decision can rest on: a file, test or commit."""
+    return bool(_EVIDENCE_ARTIFACT_RE.search(evidence or ""))
+
+
+def claim_pending_reason(finding: ReviewFinding, *, status: str, evidence: str, fingerprint: str, followup: str) -> str:
+    """Why a decision on ``finding`` cannot be applied against this read (it stays open), or "" when it holds.
+
+    The one rule both routes share (the pipeline's :func:`verify_decisions` and ``sova finish-address``): a
+    verified decision must cite a file, test or commit (:func:`evidence_names_artifact`), a decision with no claim
+    fingerprint is never applied, and a claim edited since (:func:`claim_fingerprint`) or a thread followed up since
+    (:func:`followup_fingerprint`) is re-assessed.
     """
-    refs: set[str] = set()
-    for f in findings:
-        if not f.get("ref") or f.get("needs_assessment") or f.get("thread_id") in failed_threads:
+    if status in VERIFIED_STATUSES and not evidence_names_artifact(evidence):
+        return "the decision cites no file, test or commit as evidence: re-assess"
+    if not fingerprint:
+        return "the decision carries no claim fingerprint: re-assess"
+    if claim_fingerprint(finding) != fingerprint:
+        return "the claim changed after the decision: re-assess"
+    current = followup_fingerprint(finding)
+    if current and current != followup:
+        return "the reviewer replied after the decision: re-assess"
+    return ""
+
+
+def listed_fingerprints(findings: Iterable[ReviewFinding]) -> dict[str, dict]:
+    """Each finding's claim and follow-up fingerprints, as ``sova finish-address --list`` records them."""
+    return {f.ref: {"fingerprint": claim_fingerprint(f), "followup": followup_fingerprint(f)} for f in findings}
+
+
+def check_listed_claims(
+    dispositions: Iterable[Disposition], snapshot: ReviewSnapshot, listed: dict[str, dict]
+) -> tuple[list[Disposition], dict[str, str]]:
+    """``sova finish-address``'s dispositions still valid against this read, and why each other one is pending.
+
+    ``listed`` holds each ref's fingerprints as the agent's last ``--list`` showed them (what it decided on): a
+    disposition whose ref that listing did not name, whose claim was edited or whose thread was followed up since,
+    or whose verified status cites no artifact, stays open (:func:`claim_pending_reason`), as in the pipeline.
+    A ref the read does not know is left to :func:`unknown_refs`.
+    """
+    known = _known_claims(snapshot)
+    valid: list[Disposition] = []
+    pending: dict[str, str] = {}
+    for d in dispositions:
+        finding = known.get(d.ref)
+        entry = listed.get(d.ref)
+        if finding is None:
+            valid.append(d)
             continue
-        refs.update(str(r) for r in [f["ref"], *(f.get("duplicate_refs") or [])])
-    return {r for r in refs if not r.startswith(_THREAD_REF_PREFIX)}
-
-
-def _count(n: int, noun: str) -> str:
-    return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
-
-
-async def _read_prior_reviews(repo: str, pr_number: int, github_user: str | None) -> list[dict] | None:
-    """Every review on the PR, read in full with one retry; None when they could not be read.
-
-    Read through :func:`fetch_pr_reviews`, which reports a failed read as None, never as an empty review list
-    that would miscount the round and miss a summary already on the head.
-    """
-    for attempt in (1, 2):
-        try:
-            reviews = await fetch_pr_reviews(repo, pr_number, github_user=github_user)
-        except Exception:  # noqa: BLE001 (a gh or environment failure is a failed read and is retried once)
-            log.warning("review_threads.prior_reviews_failed", pr=pr_number, attempt=attempt, exc_info=True)
-            reviews = None
-        if reviews is not None:
-            return reviews
-    log.warning("review_threads.prior_reviews_unreadable", pr=pr_number)
-    return None
-
-
-async def _reply_and_resolve_cycle(
-    repo: str, pr_number: int, github_user: str | None, head_sha: str, thread_ids: list[str], sova_login: str
-) -> list[ThreadWrite]:
-    """Reply to and resolve a pipeline cycle's threads. A failed thread read counts every thread as not written."""
-    from sova.adapters import external_reviews
-
-    try:
-        threads = await external_reviews.fetch_review_threads(repo, pr_number, github_user=github_user)
-        if threads is None:
-            log.warning("review_threads.thread_fetch_failed", pr=pr_number)
-            return [ThreadWrite(t, replied=False) for t in thread_ids]
-        by_id = {str(t["id"]): t for t in threads if t.get("id")}
-        body = format_thread_reply(head_sha)
-        return await reply_and_resolve(
-            ((t, body) for t in thread_ids),
-            by_id,
-            head_sha=head_sha,
-            github_user=github_user,
-            sova_login=sova_login,
+        if not isinstance(entry, dict):
+            pending[d.ref] = "the finding was not in the last --list output: list again and re-assess"
+            continue
+        why = claim_pending_reason(
+            finding,
+            status=d.status,
+            evidence=d.evidence,
+            fingerprint=str(entry.get("fingerprint") or ""),
+            followup=str(entry.get("followup") or ""),
         )
-    except Exception:  # noqa: BLE001 (thread resolution is best effort; the summary must still post)
-        log.warning("review_threads.thread_resolution_failed", pr=pr_number, exc_info=True)
-        return [ThreadWrite(t, replied=False) for t in thread_ids]
+        if why:
+            pending[d.ref] = why
+        else:
+            valid.append(d)
+    return valid, pending
 
 
-def _cycle_rows(findings: list[dict], failed_threads: set[str]) -> list[dict]:
-    """The cycle's summary rows, with a finding whose thread could not be replied to or resolved shown open."""
-    if not failed_threads:
-        return findings
-    return [
-        {**f, "action": "Open: the thread reply or resolve failed."} if f.get("thread_id") in failed_threads else f
-        for f in findings
+def _known_claims(snapshot: ReviewSnapshot) -> dict[str, ReviewFinding]:
+    """Every ref a decision may name, open or closed, with the finding behind it as the fresh read shows it."""
+    known: dict[str, ReviewFinding] = {
+        f"{_THREAD_REF_PREFIX}{thread_id}": _thread_finding(thread, snapshot.sova_login)
+        for thread_id, thread in snapshot.threads.items()
+        if thread_id
+    }
+    known.update({f.ref: f for f in snapshot.retired})
+    known.update({f.ref: f for f in snapshot.findings})
+    return known
+
+
+def _head_pending_reason(head_sha: str, local_head: str | None, local_tree: str | None) -> str:
+    """Why no decision can hold against this head, or "" when the checked-out head is the PR's head."""
+    if not local_head or not local_tree:
+        return "the local head could not be read: re-assess"
+    if local_head.lower() != head_sha.lower():
+        return f"the PR head moved to {head_sha[:7]} after the decision: re-assess"
+    return ""
+
+
+_DECISION_MALFORMED_EVENT = "review_threads.decision_malformed"
+
+
+def _malformed_decision_reason(d: dict) -> str:
+    """Why a recorded decision is malformed (an unknown status, no checked tree, no fingerprint), or "" if not.
+
+    A malformed record is a contract break rather than a routine re-assessment, so it is logged as a warning.
+    """
+    ref = str(d["ref"])
+    status = d.get("status")
+    if status not in DISPOSITION_STATUSES:
+        log.warning(_DECISION_MALFORMED_EVENT, ref=ref, problem="status", status=str(status)[:40])
+        return "the recorded decision has no valid status: re-assess"
+    if not str(d.get("checked_tree") or ""):
+        log.warning(_DECISION_MALFORMED_EVENT, ref=ref, problem="checked_tree")
+        return "no checked commit was recorded for the decision: re-assess"
+    if not str(d.get("fingerprint") or ""):
+        # Logged here as a contract break; claim_pending_reason() states the reason.
+        log.warning(_DECISION_MALFORMED_EVENT, ref=ref, problem="fingerprint")
+    return ""
+
+
+def _decision_pending_reason(
+    d: dict, finding: ReviewFinding, *, local_tree: str, pushed: bool, tree_changes: dict[str, str] | None = None
+) -> str:
+    """Why one recorded decision cannot be applied now (it stays open for re-assessment), or "" when it holds.
+
+    A malformed record (:func:`_malformed_decision_reason`) is logged as a warning; it still never closes anything.
+    ``tree_changes`` maps a tree a later step produced to that step's name, so a decision a commit hook, an autofix
+    or a pre-push fix invalidated says which step changed the code.
+    """
+    malformed = _malformed_decision_reason(d)
+    if malformed:
+        return malformed
+    status = str(d.get("status"))
+    checked_tree = str(d.get("checked_tree") or "")
+    if checked_tree != local_tree:
+        checked = str(d.get("checked_head") or "")[:7] or "an earlier commit"
+        changed_by = (tree_changes or {}).get(local_tree)
+        if changed_by:
+            return f"the {changed_by} step changed the code after the decision was checked at {checked}: re-assess"
+        return f"the code changed after the decision was checked at {checked}: re-assess"
+    why = claim_pending_reason(
+        finding,
+        status=status,
+        evidence=str(d.get("evidence") or ""),
+        fingerprint=str(d.get("fingerprint") or ""),
+        followup=str(d.get("followup") or ""),
+    )
+    if why:
+        return why
+    if status == "fixed" and not pushed:
+        return "reported fixed, but no change was pushed"
+    return ""
+
+
+def verify_decisions(
+    decisions: Iterable[dict],
+    snapshot: ReviewSnapshot,
+    *,
+    head_sha: str,
+    local_head: str | None,
+    local_tree: str | None,
+    pushed: bool,
+    tree_changes: dict[str, str] | None = None,
+) -> tuple[list[Disposition], dict[str, str]]:
+    """The recorded decisions still valid against a fresh read, and why each of the others is pending.
+
+    A decision holds only while the checked-out commit is the PR's head (``head_sha``, read fresh) and its tree is
+    the one the agent checked (the decision's ``checked_tree``): a force-push, a person's push, or a later step
+    that changed the code (a hook fix, an autofix) since the decision invalidates it, and an unreadable local head
+    invalidates every decision. A claim whose fingerprint (:func:`claim_fingerprint`) changed was edited after it
+    was assessed, a thread whose reviewer followed up since (:func:`followup_fingerprint`) was answered after it,
+    and ``fixed`` with no change pushed is no fix: all stay open for re-assessment, as does a malformed record
+    (:func:`_decision_pending_reason`, which names the step that changed the code when ``tree_changes`` records
+    it). A decision naming a ref the fresh read no longer knows is dropped. Never raises.
+    """
+    decisions = [d for d in decisions if isinstance(d, dict) and d.get("ref")]
+    reason = _head_pending_reason(head_sha, local_head, local_tree)
+    if reason:
+        return [], {str(d["ref"]): reason for d in decisions}
+    known = _known_claims(snapshot)
+    valid: list[Disposition] = []
+    pending: dict[str, str] = {}
+    for d in decisions:
+        ref = str(d["ref"])
+        finding = known.get(ref)
+        if finding is None:
+            log.info("review_threads.decision_ref_gone", ref=ref)
+            continue
+        why = _decision_pending_reason(d, finding, local_tree=str(local_tree), pushed=pushed, tree_changes=tree_changes)
+        if why:
+            pending[ref] = why
+            continue
+        valid.append(
+            Disposition(
+                ref=ref,
+                status=str(d["status"]),
+                checked_head=head_sha.lower(),
+                evidence=str(d.get("evidence") or ""),
+                reply=str(d.get("reply") or ""),
+            )
+        )
+    return valid, pending
+
+
+def head_summary_handled_refs(reviews: Iterable[dict], head_sha: str, sova_login: str) -> set[str]:
+    """The claim refs SOVA's newest summary on ``head_sha`` recorded as verified at that commit.
+
+    The pipeline's dismissal gate reads them for the summary-only claims a decision verified, since a claim of a
+    still-active review never retires and its verification lives only in that summary's ``sova-handled`` marker.
+    Several summaries can name one head (each cycle that pushed nothing posts its own round), and only the newest
+    (by ``submitted_at``, then list order) counts: a claim an earlier cycle verified but a later one declined or
+    left pending is not verified.
+    """
+    ours = [
+        (str(review.get("submitted_at") or ""), index, str(review.get("body") or ""))
+        for index, review in enumerate(reviews)
+        if _is_sova_summary(review, sova_login) and _summary_matches(str(review.get("body") or ""), head_sha)
     ]
+    if not ours:
+        return set()
+    return parse_handled_refs(max(ours)[2])
 
 
 # ---------------------------------------------------------------------------
@@ -1771,6 +1914,35 @@ _ACTIONS = {
 }
 
 
+# Why a finding stays open, as each ``FinishOutcome.remaining`` item's ``kind``: a deliberate decision, a decision
+# that no longer holds, a finding set aside for an operator's assessment, no decision at all, or a failed write.
+OPEN_KINDS = ("declined", "needs_input", "pending", "needs_assessment", "unprocessed", "write_failed")
+
+
+@dataclass(frozen=True)
+class RoundContext:
+    """How one ``apply_dispositions()`` call's summary relates to the PR's address rounds.
+
+    ``amend_round`` (a rerun on the new head a CI fix pushed) moves the round's summary to this head, and
+    ``new_round`` (a cycle that pushed nothing) posts a new round even on a head an earlier summary names.
+    ``cycle_id`` names the pipeline cycle: SOVA's summary carrying it is this cycle's, rewritten rather than posted
+    again however the call was retried or resumed. ``pushed`` and ``docs_only`` state what the round's push
+    carried, and ``pending`` says why a finding with no valid decision is open (``assessment`` names the pending
+    refs set aside for an operator, as against a decision that no longer holds). ``reply_on_closed=False`` writes
+    nothing to a thread that is already resolved (the pipeline's rule: a thread a person resolved is recorded as
+    already resolved, never replied to). The defaults are a ``sova finish-address`` call's.
+    """
+
+    amend_round: bool = False
+    new_round: bool = False
+    cycle_id: str = ""
+    pushed: bool = True
+    docs_only: bool = False
+    pending: dict[str, str] = field(default_factory=dict)
+    assessment: frozenset[str] = frozenset()
+    reply_on_closed: bool = True
+
+
 @dataclass
 class FinishOutcome:
     """What a ``sova finish-address`` call did: handled findings, remaining work, failed writes."""
@@ -1819,6 +1991,11 @@ def _excerpt(text: str, limit: int = _ROW_EXCERPT_CHARS) -> str:
     return flat.replace("@", "@\u200b")
 
 
+def inert_excerpt(text: str, limit: int = _ROW_EXCERPT_CHARS) -> str:
+    """:func:`_excerpt` for a caller outside this module: untrusted-influenced text made inert for a public write."""
+    return _excerpt(text, limit)
+
+
 def _row(finding: ReviewFinding, action: str) -> dict:
     who = f"{_excerpt(finding.author, 40)}: " if finding.author else ""
     return {
@@ -1845,16 +2022,31 @@ def _thread_replies(
 
 
 def _record_finding(
-    outcome: FinishOutcome, finding: ReviewFinding, disposition: Disposition | None, write: ThreadWrite | None
+    outcome: FinishOutcome,
+    finding: ReviewFinding,
+    disposition: Disposition | None,
+    write: ThreadWrite | None,
+    pending: str = "",
+    pending_kind: str = "pending",
 ) -> str:
-    """Record one finding as handled, remaining or failed in ``outcome``; return its summary action."""
+    """Record one finding as handled, remaining or failed in ``outcome``; return its summary action.
+
+    A finding with no disposition is open: ``pending`` says why (a stale decision, an author not trusted) and
+    ``pending_kind`` which of those it is, and with none it is unprocessed work. Each remaining item carries its
+    ``kind`` (one of :data:`OPEN_KINDS`), so no caller reads it back from the wording of its reason.
+    """
     if disposition is None:
-        outcome.remaining.append({"ref": finding.ref, "reason": "unprocessed", "url": finding.url})
-        return "Open: not processed yet."
+        kind = pending_kind if pending else "unprocessed"
+        outcome.remaining.append(
+            {"ref": finding.ref, "kind": kind, "reason": pending or "unprocessed", "url": finding.url}
+        )
+        return f"Open: {pending}." if pending else "Open: not processed yet."
     if write is not None and write.failed:
         step = "reply" if write.replied is False else "resolve"
         outcome.failed.append({"ref": finding.ref, "action": step, "error": f"{step} failed"})
-        outcome.remaining.append({"ref": finding.ref, "reason": f"{step} failed", "url": finding.url})
+        outcome.remaining.append(
+            {"ref": finding.ref, "kind": "write_failed", "reason": f"{step} failed", "url": finding.url}
+        )
         return f"Open: the {step} failed."
     if disposition.verified:
         outcome.handled.append(
@@ -1872,7 +2064,15 @@ def _record_finding(
 
 def _record_open_decision(outcome: FinishOutcome, ref: str, disposition: Disposition, **extra: object) -> str:
     """Record a declined or needs-input decision as remaining work; return its summary action."""
-    outcome.remaining.append({"ref": ref, "reason": disposition.status, "evidence": disposition.evidence, **extra})
+    outcome.remaining.append(
+        {
+            "ref": ref,
+            "kind": disposition.status,
+            "reason": disposition.status,
+            "evidence": disposition.evidence,
+            **extra,
+        }
+    )
     # The evidence stays in the run record; only the optional short reply note is public.
     note = _short_text(disposition.reply, 100)
     return f"{_ACTIONS[disposition.status]}: {note}" if note else f"{_ACTIONS[disposition.status]}."
@@ -1880,7 +2080,9 @@ def _record_open_decision(outcome: FinishOutcome, ref: str, disposition: Disposi
 
 def _record_repeat_failed(outcome: FinishOutcome, finding: ReviewFinding) -> str:
     """Record a summary entry whose restated finding could not be written: it stays open with it."""
-    outcome.remaining.append({"ref": finding.ref, "reason": "repeated finding not written", "url": finding.url})
+    outcome.remaining.append(
+        {"ref": finding.ref, "kind": "write_failed", "reason": "repeated finding not written", "url": finding.url}
+    )
     return "Open: the reply or resolve of the finding it repeats failed."
 
 
@@ -1890,6 +2092,8 @@ def _open_finding_action(
     disposition: Disposition | None,
     write: ThreadWrite | None,
     blocked: set[str],
+    pending: str = "",
+    pending_kind: str = "pending",
 ) -> str:
     """Record one open finding's outcome and return its summary action, adding it to ``blocked`` on a failed write.
 
@@ -1900,7 +2104,7 @@ def _open_finding_action(
         return _record_repeat_failed(outcome, finding)
     if write is not None and write.failed:
         blocked.add(finding.ref)
-    return _record_finding(outcome, finding, disposition, write)
+    return _record_finding(outcome, finding, disposition, write, pending, pending_kind)
 
 
 def _record_open(
@@ -1908,11 +2112,16 @@ def _record_open(
     findings: Iterable[ReviewFinding],
     effective: dict[str, Disposition],
     written: Iterable[ThreadWrite],
+    pending: dict[str, str],
+    assessment: Collection[str] = (),
 ) -> tuple[list[dict], set[str], set[str]]:
     """Record every open finding; return the summary rows, the blocked refs and the verified body claims.
 
-    A duplicate gets its own summary row only when its outcome differs from the original's.
+    A duplicate gets its own summary row only when its outcome differs from the original's, and follows the
+    nearest pending reason down its chain of originals when it has none of its own.
     """
+    findings = list(findings)
+    by_ref = {f.ref: f for f in findings}
     writes = {w.thread_id: w for w in written}
     actions: dict[str, str] = {}
     rows: list[dict] = []
@@ -1921,7 +2130,10 @@ def _record_open(
     for finding in findings:
         write = writes.get(finding.thread_id) if finding.kind == "thread" else None
         disposition = effective.get(finding.ref)
-        action = _open_finding_action(outcome, finding, disposition, write, blocked)
+        reason_ref = next((r for r in _duplicate_chain(finding, by_ref) if pending.get(r)), "")
+        reason = pending.get(reason_ref, "")
+        kind = "needs_assessment" if reason_ref in assessment else "pending"
+        action = _open_finding_action(outcome, finding, disposition, write, blocked, reason, kind)
         actions[finding.ref] = action
         verified_claim = finding.kind in ("summary", "handoff") and disposition is not None and disposition.verified
         if verified_claim and finding.ref not in blocked:
@@ -1945,7 +2157,7 @@ async def apply_dispositions(
     ci_passing: bool,
     allow_dismiss: Collection[int] = (),
     still_head: Callable[[], Awaitable[bool]] | None = None,
-    amend_round: bool = False,
+    round_ctx: RoundContext | None = None,
 ) -> FinishOutcome:
     """Reply to and resolve verified threads, post the summary, and dismiss what the operator authorized.
 
@@ -1955,18 +2167,27 @@ async def apply_dispositions(
     moved off ``head_sha``. A duplicate gets its own summary row only when its outcome differs from the
     original's, and a summary entry repeating a finding whose write failed stays open with it. The summary is
     one per verified head: a rerun on the same head (a retry, or one that adds dispositions) rewrites that
-    summary with every row instead of posting a second round marker, and ``amend_round`` (a rerun on the new
-    head a CI fix pushed) moves the round's summary to this head (:func:`_publish_summary`).
+    summary with every row instead of posting a second round marker, and ``round_ctx.amend_round`` (a rerun on
+    the new head a CI fix pushed) moves the round's summary to this head (:func:`_publish_summary`).
+
+    The address-review pipeline passes the rest of ``round_ctx`` (:class:`RoundContext`): why a finding with no
+    valid decision is open, what its push carried, and whether a cycle that pushed nothing is a new round.
     """
+    if round_ctx is None:
+        round_ctx = RoundContext()
     outcome = FinishOutcome(head=head_sha, ci=ci)
-    effective = effective_dispositions(snapshot.findings, dispositions)
+    effective = effective_dispositions(snapshot.findings, dispositions, round_ctx.pending)
     replies = _thread_replies(snapshot.findings, effective, head_sha)
     written = await reply_and_resolve(
         replies, snapshot.threads, head_sha=head_sha, github_user=github_user, sova_login=snapshot.sova_login
     )
-    rows, blocked, handled_claims = _record_open(outcome, snapshot.findings, effective, written)
+    rows, blocked, handled_claims = _record_open(
+        outcome, snapshot.findings, effective, written, round_ctx.pending, round_ctx.assessment
+    )
 
-    closed_rows, replied_now = await _record_closed(outcome, snapshot, dispositions, github_user=github_user)
+    closed_rows, replied_now = await _record_closed(
+        outcome, snapshot, dispositions, github_user=github_user, reply_on_closed=round_ctx.reply_on_closed
+    )
     rows.extend(closed_rows)
     retired = {f.ref for f in snapshot.retired}
     handled_claims |= {d.ref for d in dispositions if d.verified and d.ref in retired}
@@ -1981,7 +2202,7 @@ async def apply_dispositions(
         ci_line=ci_line,
         handled=handled_claims,
         unverified={d.ref for d in dispositions if not d.verified},
-        amend_round=amend_round,
+        round_ctx=round_ctx,
     )
     if allow_dismiss and still_head is not None and not await still_head():
         outcome.kept_reviews = [{"review_id": r, "reason": "the PR head moved during the call"} for r in allow_dismiss]
@@ -1996,6 +2217,7 @@ async def apply_dispositions(
             allow_dismiss=allow_dismiss,
             failed_refs={f["ref"] for f in outcome.failed} | blocked,
             replied=replied_now,
+            pending=round_ctx.pending,
         )
         outcome.record_dismissals(result)
     return outcome
@@ -2013,40 +2235,66 @@ async def _publish_summary(
     ci_line: str,
     handled: set[str],
     unverified: set[str],
-    amend_round: bool,
+    round_ctx: RoundContext,
 ) -> str:
     """Post this round's summary, or rewrite the one SOVA already posted for it. Returns posted, updated or failed.
 
     One summary per verified head: SOVA's summary already on ``head_sha`` is rewritten with this call's rows.
-    With ``amend_round`` and none on the head yet, SOVA's latest summary (this round's, posted before a CI fix
-    moved the head) is rewritten and re-anchored to ``head_sha`` instead of posting another marker, which
-    ``pipeline.max_address_review_cycles`` would count as another round. A rewritten summary keeps its round
-    number and the claims it verified before, unless this call gave one of them a declined or needs-input
-    decision. The snapshot read every review page (or the call stopped before any write), so the lookup never
-    rests on a partial list.
+    With ``round_ctx.amend_round`` and none on the head yet, SOVA's latest summary (this round's, posted
+    before a CI fix moved the head) is rewritten and re-anchored to ``head_sha`` instead of posting another
+    marker, which ``pipeline.max_address_review_cycles`` would count as another round. A rewritten summary
+    keeps its round number and the claims it verified before, unless this call gave one of them a declined or
+    needs-input decision or left it pending (a decision that no longer holds); one re-anchored to another head
+    keeps only those the fresh read still retires. The snapshot read every review page (or the call stopped before
+    any write), so the lookup never rests on a partial list.
+
+    SOVA's summary carrying ``round_ctx.cycle_id`` is this cycle's own (an earlier attempt posted it, perhaps before a
+    write failed or the run died): it is rewritten and re-anchored to ``head_sha``, whatever else the call says, so a
+    retried or resumed cycle never posts a second marker. Otherwise ``round_ctx.new_round`` (a cycle that pushed
+    nothing) posts a round of its own even on a head an earlier cycle's summary names.
     """
+    pushed, docs_only, new_round = round_ctx.pushed, round_ctx.docs_only, round_ctx.new_round
     ours = [r for r in snapshot.reviews if _is_sova_summary(r, snapshot.sova_login) and isinstance(r.get("id"), int)]
-    position = next(
-        (i for i in range(len(ours) - 1, -1, -1) if _summary_matches(str(ours[i].get("body") or ""), head_sha)), None
-    )
-    if position is None and amend_round and ours:
-        position = len(ours) - 1
+    bodies = [str(r.get("body") or "") for r in ours]
+    latest_first = range(len(ours) - 1, -1, -1)
+    position = None
+    if round_ctx.cycle_id:
+        position = next((i for i in latest_first if parse_cycle_id(bodies[i]) == round_ctx.cycle_id), None)
+    if position is None and not new_round:
+        position = next((i for i in latest_first if _summary_matches(bodies[i], head_sha)), None)
+        if position is None and round_ctx.amend_round and ours:
+            position = len(ours) - 1
     if position is None:
         return await post_address_summary(
             adapter,
             pr_number,
             rows=rows,
             head_sha=head_sha,
+            pushed=pushed,
             ci_line=ci_line,
-            skip_if_on_head=True,
+            skip_if_on_head=not new_round,
             prior_reviews=snapshot.reviews,
             sova_login=snapshot.sova_login,
+            docs_only=docs_only,
             handled_refs=handled,
+            cycle_id=round_ctx.cycle_id,
         )
     target = ours[position]
-    kept = parse_handled_refs(str(target.get("body") or "")) - unverified
+    # A claim this call left pending (its decision no longer holds) or declined is never carried forward. On a
+    # summary re-anchored to another head, an earlier verification carries forward only for a claim the fresh read
+    # still retires (verified at an earlier commit): anything else must be verified again by this call.
+    kept = parse_handled_refs(bodies[position]) - unverified - set(round_ctx.pending)
+    if not _summary_matches(bodies[position], head_sha):
+        kept &= {f.ref for f in snapshot.retired}
     body = format_address_summary(
-        rows, head_sha=head_sha, round_no=position + 1, ci_line=ci_line, handled_refs=handled | kept
+        rows,
+        head_sha=head_sha,
+        round_no=position + 1,
+        pushed=pushed,
+        ci_line=ci_line,
+        docs_only=docs_only,
+        handled_refs=handled | kept,
+        cycle_id=round_ctx.cycle_id or parse_cycle_id(bodies[position]),
     )
     return await _update_summary(repo, pr_number, target["id"], body, github_user)
 
@@ -2070,11 +2318,13 @@ async def _closed_action(
     thread: dict | None,
     github_user: str | None,
     replied: set[str],
+    reply_on_closed: bool = True,
 ) -> str:
     """Record one closed finding's disposition and return its summary action.
 
     ``thread`` is the resolved thread to reply on (its last word is not a SOVA reply), else ``None``; a reply
-    that lands adds the ref to ``replied``.
+    that lands adds the ref to ``replied``. With ``reply_on_closed=False`` such a thread (one a person resolved) is
+    only recorded as already resolved: nothing is written to it.
     """
     note = "reported in an earlier round" if earlier_round else "thread already resolved"
     entry = {"ref": d.ref, "status": d.status, "evidence": d.evidence, "note": note}
@@ -2083,11 +2333,14 @@ async def _closed_action(
     if earlier_round:
         outcome.handled.append(entry)
         return "Already reported as fixed."
+    if thread is not None and not reply_on_closed:
+        outcome.handled.append(entry)
+        return "Already resolved."
     if thread is not None:
         body = format_thread_reply(outcome.head, status=d.status, text=d.reply)
         if not await _reply_only(str(thread["id"]), body, github_user):
             outcome.failed.append({"ref": d.ref, "action": "reply", "error": "reply failed"})
-            outcome.remaining.append({**entry, "reason": "reply failed"})
+            outcome.remaining.append({**entry, "kind": "write_failed", "reason": "reply failed"})
             return "Resolved, but the reply failed."
         replied.add(d.ref)
         entry = {**entry, "replied": True}
@@ -2096,7 +2349,12 @@ async def _closed_action(
 
 
 async def _record_closed(
-    outcome: FinishOutcome, snapshot: ReviewSnapshot, dispositions: Iterable[Disposition], *, github_user: str | None
+    outcome: FinishOutcome,
+    snapshot: ReviewSnapshot,
+    dispositions: Iterable[Disposition],
+    *,
+    github_user: str | None,
+    reply_on_closed: bool = True,
 ) -> tuple[list[dict], set[str]]:
     """Record the dispositions of findings that are no longer open; return their summary rows and the replied refs.
 
@@ -2104,7 +2362,7 @@ async def _record_closed(
     verified decision on a resolved thread whose last word is not a SOVA reply gets the one short reply (never
     a re-resolve), so the fix is stated on the thread and the thread counts as verified for dismissal; until that
     reply lands, a thread someone else closed does not. A declined or needs-input decision is remaining work
-    wherever the finding stands.
+    wherever the finding stands. ``reply_on_closed=False`` (the pipeline) writes nothing to a resolved thread.
     """
     open_refs = {f.ref for f in snapshot.findings}
     retired = {f.ref: f for f in snapshot.retired}
@@ -2118,7 +2376,13 @@ async def _record_closed(
         finding = retired.get(d.ref) or (_thread_finding(thread, snapshot.sova_login) if thread else None)
         reply_thread = thread if thread is not None and not _is_sova_reply(thread, snapshot.sova_login) else None
         action = await _closed_action(
-            outcome, d, earlier_round=d.ref in retired, thread=reply_thread, github_user=github_user, replied=replied
+            outcome,
+            d,
+            earlier_round=d.ref in retired,
+            thread=reply_thread,
+            github_user=github_user,
+            replied=replied,
+            reply_on_closed=reply_on_closed,
         )
         if finding is not None:
             rows.append(_row(finding, action))
@@ -2136,6 +2400,7 @@ async def dismiss_verified_reviews(
     allow_dismiss: Collection[int],
     failed_refs: Collection[str] = (),
     replied: Collection[str] = (),
+    pending: Collection[str] = (),
 ) -> DismissOutcome:
     """Dismiss the authorized bot reviews whose every finding, open or resolved, is verified.
 
@@ -2143,9 +2408,10 @@ async def dismiss_verified_reviews(
     only by a SOVA reply on it or its reviewer's own resolution (:func:`resolved_thread_evidence`), or by the
     reply this call just posted on it (``replied``), never by a disposition alone; a thread a person closed with
     no SOVA reply keeps the review, and so does any declined or needs-input decision. A summary entry follows the
-    finding it restates (:func:`verified_for_dismissal`), and every ``failed_refs`` finding keeps its review.
+    finding it restates (:func:`verified_for_dismissal`), and every ``failed_refs`` finding keeps its review, as does
+    a ``pending`` one (a decision that no longer holds), which inherits no disposition from the finding it repeats.
     """
-    effective = effective_dispositions(snapshot.findings, dispositions)
+    effective = effective_dispositions(snapshot.findings, dispositions, pending)
     verified = {ref for ref, d in effective.items() if d.verified}
     resolved, closed_by_sova = resolved_thread_evidence(snapshot.threads.values(), snapshot.sova_login)
     own = {d.ref: d for d in dispositions}

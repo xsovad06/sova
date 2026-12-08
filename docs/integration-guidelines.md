@@ -93,6 +93,25 @@ For setup instructions, JQL filter recipes, and status mapping configuration, se
 - **When they are read**: `address_external_findings` reads both before `monitor_ci`; `address_sonarcloud_findings` reads SonarCloud again once CI has passed (SonarCloud analyses only a green PR), in both the developer and address-review pipelines, and skips itself unless SonarCloud is enabled, listed in `external_reviews.tools` and has a `project_key` (full entry: docs/architecture-deep-dive.md, "SonarCloud findings are read again after CI passes")
 - `_fetch_coderabbit_threads()` condenses each comment with `condense_coderabbit_comment()` (drops badge markup, HTML comments and the collapsed script-log, learnings and agent-prompt sections; keeps the title, explanation and suggested fix), then caps it at 4000 chars via `trim_payload(keep="head")`. `parse_coderabbit_severity()` reads CodeRabbit's own rating (Critical, Major, Minor, Trivial) from the condensed comment's first non-empty line, into `ExternalFinding.severity` and, through `CODERABBIT_SEVERITY_SCORES`, the 9/6/3/2 score address-review shows; an unrated comment stays MAJOR (6) and logs `external_reviews.coderabbit_severity_unknown`. The re-review prompt shows each addressed finding capped at 500 chars (`_format_addressed_findings()`)
 
+## Address Decisions Pilot
+
+Every address route applies the agent's per-finding decision (`fixed`, `already_fixed`, `declined`, `needs_input`) through `apply_dispositions()` in `sova/adapters/review_threads.py`: `sova finish-address` for the `/address-pr` command, and `resolve_review_threads` for the native address-review pipeline (full entry: docs/architecture-deep-dive.md, "The pipeline closes a finding only on the agent's own verified decision"). Which route runs depends on the entry point and the runtime:
+
+| Entry point | `agent.runtime = "claude-code"` | `agent.runtime = "codex"` |
+|---|---|---|
+| Dashboard Address PR action | `/address-pr` command | native pipeline (`AddressReviewStep` through `dispatch_prompt()`) |
+| `sova address-pr <pr>` (CLI) | `/address-pr` command | `/address-pr` command |
+| Autonomous address-review run (handoff chain, `sova run`) | native pipeline | native pipeline |
+
+Both routes apply one verification rule (`claim_pending_reason()`): a `fixed` or `already_fixed` decision must cite a file, test or commit as evidence, and a claim edited or a thread answered after the agent decided stays open for re-assessment. `sova finish-address --list` records each finding's fingerprints in the checkout's git dir for phase 1 to check, as the pipeline checks the fingerprints its decisions carry.
+
+Automated tests replay sanitized captures of project-kessel/insights-rbac #3659 and #3688 (`tests/fixtures/review_findings/`) and never write to those PRs. The live pilot below is a separate rollout step, run only with the PR owner's authorization:
+
+1. **Read-only comparison, both PRs**: run `sova finish-address <pr> --list -p <project>` for #3659 and #3688 and check that it lists the same refs the replay test expects, and that no new finding is unaccounted for. Nothing is written.
+2. **One authorized run per PR, one per runtime**: address #3659 with `agent.runtime = "claude-code"` (`/address-pr 3659`) and #3688 with `agent.runtime = "codex"` (the dashboard's Address PR action, which runs the native pipeline). Do not run either twice in parallel.
+3. **Check each against GitHub**: every verified thread carries exactly one SOVA reply naming the head and is resolved; declined, needs-input and unprocessed threads are still open; the `sova-addressed` summary has one row per finding with its action or pending reason; a bot review was dismissed only on passing CI with every finding verified, and no human review was touched. Repeat the same call on the same head and confirm no new reply and no second summary.
+4. **Rollback**: `sova config set agent.runtime claude-code` returns the dashboard Address PR action to the command route (the CLI already uses it, and an autonomous run uses the native pipeline under either runtime); delete a wrong reply by hand and unresolve its thread.
+
 ## LLM Providers
 
 ### Provider ABC (`sova/llm/provider.py`)
