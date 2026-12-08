@@ -10,6 +10,7 @@ Lives in ``sova.core`` so ``sova.supervisor`` and ``sova.dashboard`` both import
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -26,6 +27,11 @@ log = get_logger(component="core.ownership")
 # ``sova.runs.lifecycle`` itself, never accepted from a caller, and an environment variable rather than prompt text so
 # a PR title or body the command reads cannot imitate it.
 OPERATOR_START_ENV = "SOVA_OPERATOR_START"
+
+
+def operator_started() -> bool:
+    """Whether a person started this process's run (``OPERATOR_START_ENV`` set to ``1`` by ``sova.runs.lifecycle``)."""
+    return os.environ.get(OPERATOR_START_ENV) == "1"
 
 
 class Ownership(StrEnum):

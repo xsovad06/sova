@@ -284,6 +284,11 @@ class ExecutionContext:
     # it in a hidden marker, so a retried or resumed ResolveReviewThreadsStep finds the summary it already posted
     # on GitHub and rewrites it instead of posting a second round marker.
     address_cycle_id: str = ""
+    # The refs of the untrusted reviewers' findings a person's start admitted to assessment (sova.core.ownership.
+    # operator_started()), fixed by the first address_review attempt that saw them. None until then. A later
+    # attempt of the same process (a retry, a fix round) admits only these: a comment an unfamiliar reviewer posts
+    # after the person started the run is set aside for assessment, as in an unattended run.
+    operator_assessed_refs: list[str] | None = None
     # Set by AddressReviewStep when the cycle drained the pending-docs queue, so the summary states a push that
     # carried deferred documentation only when it knows that.
     address_docs_drained: bool = False
@@ -665,6 +670,7 @@ class ExecutionContext:
             "decision_errors": list(self.address_decision_errors),
             "tree_changes": dict(self.address_tree_changes),
             "outcome": dict(self.address_outcome),
+            **({"operator_refs": list(self.operator_assessed_refs)} if self.operator_assessed_refs is not None else {}),
             "findings": [
                 {
                     "file": f.get("file"),
@@ -704,6 +710,9 @@ class ExecutionContext:
         )
         outcome = state.get("outcome")
         self.address_outcome = outcome if isinstance(outcome, dict) else {}
+        operator_refs = state.get("operator_refs")
+        if isinstance(operator_refs, list):
+            self.operator_assessed_refs = [r for r in operator_refs if isinstance(r, str)]
         self.address_cycle_recorded = True
 
     @property

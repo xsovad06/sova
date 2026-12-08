@@ -24,7 +24,12 @@ from enum import StrEnum
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from sova.adapters.external_reviews import _CHECK_NAMES, fetch_sonarcloud_issues, format_findings_for_prompt
+from sova.adapters.external_reviews import (
+    _CHECK_NAMES,
+    fetch_sonarcloud_issues,
+    format_findings_for_prompt,
+    withheld_findings,
+)
 from sova.core.context import ExecutionContext
 from sova.core.steps.address_external_findings import (
     AddressExternalFindingsStep,
@@ -100,8 +105,22 @@ class AddressSonarCloudFindingsStep(AddressExternalFindingsStep):
             analysis=str(analysis),
         )
 
+        # A finding whose own text would trip the prompt guard never reaches the agent: it is not handed over, so it
+        # is neither recorded as handled nor paid for, and the summary leaves it for a person.
+        withheld = withheld_findings(new_findings, security=ctx.config.security)
+        if withheld:
+            log.warning(
+                "step.address_sonarcloud_findings.findings_withheld",
+                pr=ctx.pr_number,
+                count=len(withheld),
+                tool_ids=sorted(f.tool_id for f in withheld if f.tool_id),
+            )
+        withheld_ids = {id(f) for f in withheld}
+        actionable = [f for f in new_findings if id(f) not in withheld_ids]
+        withheld_note = f" ({len(withheld)} withheld by the prompt guard, left open)" if withheld else ""
+
         pushed = partial = False
-        if new_findings:
+        if actionable:
             handed_over = [
                 ExternalFindingDict(
                     source=f.source,
@@ -110,11 +129,11 @@ class AddressSonarCloudFindingsStep(AddressExternalFindingsStep):
                     tool_id=f.tool_id,
                     message=f.message,
                 )
-                for f in new_findings
+                for f in actionable
             ]
             try:
                 _, has_changes, new_commits, pushed = await self._apply_fixes(
-                    ctx, format_findings_for_prompt(new_findings)
+                    ctx, format_findings_for_prompt(actionable, security=ctx.config.security)
                 )
             except _DispatchFailedButPreserved as exc:
                 log.error("step.address_sonarcloud_findings.dispatch_failed_partial_preserved", error=str(exc.original))
@@ -141,8 +160,8 @@ class AddressSonarCloudFindingsStep(AddressExternalFindingsStep):
                     )
             ctx.addressed_external_findings = [*ctx.addressed_external_findings, *handed_over]
 
-        if not new_findings and analysis == SonarAnalysis.PASSED:
-            return StepResult(success=True, summary="No new SonarCloud findings after CI passed")
+        if not actionable and analysis == SonarAnalysis.PASSED:
+            return StepResult(success=True, summary=f"No new SonarCloud findings after CI passed{withheld_note}")
 
         # A pushed fix needs CI and SonarCloud to pass again on the new head, and a failed
         # SonarCloud check (a quality gate that reported after monitor_ci finished) needs
@@ -151,12 +170,12 @@ class AddressSonarCloudFindingsStep(AddressExternalFindingsStep):
         if pushed or analysis == SonarAnalysis.FAILED:
             if pushed:
                 ctx.sonarcloud_unverified_head = await _head_sha(ctx)
-            summary = _findings_summary(new_findings, pushed, partial=partial, read_failed=read_failed)
-            return await self._watch_ci(ctx, summary, cost_before)
+            summary = _findings_summary(actionable, pushed, partial=partial, read_failed=read_failed)
+            return await self._watch_ci(ctx, summary + withheld_note, cost_before)
 
         return StepResult(
             success=True,
-            summary=_findings_summary(new_findings, pushed, partial=partial),
+            summary=_findings_summary(actionable, pushed, partial=partial) + withheld_note,
             cost_usd=ctx.cost_usd - cost_before,
         )
 

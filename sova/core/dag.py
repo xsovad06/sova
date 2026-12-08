@@ -7,7 +7,6 @@ Validates DAG structure (cycles, missing inputs, unreachable nodes).
 
 from __future__ import annotations
 
-import os
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -19,7 +18,7 @@ from typing import Any
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.core.context import ExecutionContext
-from sova.core.ownership import OPERATOR_START_ENV
+from sova.core.ownership import operator_started
 from sova.db.models import StepExecution, WorkflowDefinition
 from sova.db.session import get_session
 from sova.utils.logging import get_logger
@@ -151,7 +150,7 @@ class DAGExecutor:
 
     def _autonomous_node(self, node_id: str) -> bool:
         """Whether *node_id* runs as automatic work: every node but a first one in a person-started workflow."""
-        return node_id in self._incoming or os.environ.get(OPERATOR_START_ENV) != "1"
+        return node_id in self._incoming or not operator_started()
 
     async def _execute_node(self, node: dict) -> NodeResult:
         """Run a single command node and record a StepExecution."""

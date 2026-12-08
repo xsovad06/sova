@@ -97,6 +97,7 @@ class AddressExternalFindingsStep(BaseStep):
             format_coverage_findings_for_prompt,
             format_findings_for_prompt,
             resolve_coderabbit_threads,
+            withheld_findings,
         )
 
         ext = ctx.config.external_reviews
@@ -170,7 +171,26 @@ class AddressExternalFindingsStep(BaseStep):
                 )
             )
 
-        prompt = format_findings_for_prompt(all_findings)
+        # A finding whose own text would trip the prompt guard is replaced by a placeholder in the prompt, so
+        # the agent never sees it: its thread stays open for a person, and with nothing else to do no agent runs.
+        withheld = withheld_findings(all_findings, security=ctx.config.security)
+        if withheld:
+            withheld_ids = {f.tool_id for f in withheld if f.tool_id}
+            coderabbit_thread_ids = [t for t in coderabbit_thread_ids if t not in withheld_ids]
+            log.warning(
+                "step.address_external_findings.findings_withheld",
+                pr=ctx.pr_number,
+                count=len(withheld),
+                tool_ids=sorted(withheld_ids),
+            )
+        withheld_note = f" ({len(withheld)} withheld by the prompt guard, left open)" if withheld else ""
+        if len(withheld) == len(all_findings) and not coverage_prompt:
+            return StepResult(
+                success=True,
+                summary=f"No external findings to address{withheld_note}",
+            )
+
+        prompt = format_findings_for_prompt(all_findings, security=ctx.config.security)
         if coverage_prompt:
             prompt = f"{prompt}\n\n---\n\n{coverage_prompt}" if prompt else coverage_prompt
 
@@ -244,11 +264,12 @@ class AddressExternalFindingsStep(BaseStep):
             log.info("step.address_external_findings.threads_not_resolved", reason=reason)
 
         parts: list[str] = []
-        if all_findings:
-            parts.append(f"{len(all_findings)} external finding(s)")
+        if len(all_findings) > len(withheld):
+            parts.append(f"{len(all_findings) - len(withheld)} external finding(s)")
         if coverage_prompt:
             parts.append("coverage gap remediation")
         summary = f"Addressed {' + '.join(parts)}" if parts else "Addressed external findings"
+        summary += withheld_note
 
         return StepResult(
             success=True,
