@@ -324,6 +324,7 @@ def _collect_sweep_dirs(project_dir: Path | None, *, is_multi: bool) -> list[Pat
 
 class _DeadRunRecord(TypedDict):
     run_id: int
+    issue: str | None
     pr_number: int | None
     pid: int
     final_status: str
@@ -390,6 +391,7 @@ async def _liveness_sweep_once(project_dir: Path | None, *, is_multi: bool) -> N
             dead_runs.append(
                 {
                     "run_id": run.id,
+                    "issue": run.issue_number,
                     "pr_number": run.pr_number,
                     "pid": run.pid,
                     "final_status": "interrupted",
@@ -442,6 +444,8 @@ async def _liveness_sweep_once(project_dir: Path | None, *, is_multi: bool) -> N
         # inside the transaction is idempotent.
         now = datetime.now(timezone.utc)
         for _attempt in range(_SWEEP_WRITE_RETRY_ATTEMPTS):
+            # Each run this transaction overwrote, with the status the row held when it did.
+            marked: list[tuple[_DeadRunRecord, str]] = []
             try:
                 async with await get_session(project_dir=d) as session:
                     async with session.begin():
@@ -455,9 +459,21 @@ async def _liveness_sweep_once(project_dir: Path | None, *, is_multi: bool) -> N
                                 continue
                             if run.status != rec["was_status"]:
                                 continue  # changed by a concurrent writer between Phase 1 and Phase 3
+                            marked.append((rec, run.status))
                             run.status = rec["final_status"]
                             run.error_message = rec["error_msg"]
                             run.ended_at = now
+                # Logged once committed: a status this sweep writes must be traceable, and an unexplained
+                # "interrupted" was hard to find when it struck a run an approval had claimed (#1663).
+                for rec, was_status in marked:
+                    log.warning(
+                        "sweep.dead_run_marked",
+                        run_id=rec["run_id"],
+                        issue=rec["issue"],
+                        pid=rec["pid"],
+                        was_status=was_status,
+                        status=rec["final_status"],
+                    )
                 break
             except OperationalError as exc:
                 if _attempt < _SWEEP_WRITE_RETRY_ATTEMPTS - 1 and "database is locked" in str(exc).lower():
