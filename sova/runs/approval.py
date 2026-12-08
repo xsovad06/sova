@@ -8,9 +8,11 @@ approves its spec and starts the developer, never re-running SpecStep.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Coroutine
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -24,6 +26,34 @@ if TYPE_CHECKING:
 
 log = get_logger(component="dashboard.control")
 
+# A restore that hits a transient database error is retried this many times, with a growing pause between tries.
+_RESTORE_ATTEMPTS = 3
+_RESTORE_RETRY_DELAY_SECONDS = 0.2
+
+
+async def _finish_despite_cancellation[T](coro: Coroutine[Any, Any, T]) -> T:
+    """Run a rollback to its end even when this task is cancelled (again) while it runs, then let the cancel through.
+
+    A rollback awaited directly inside an ``except asyncio.CancelledError`` handler is cut short by the next
+    cancellation (a second ``task.cancel()`` at shutdown, or an anyio cancel scope that re-delivers on every await),
+    leaving the run ``done`` with nothing resuming it and no Approve button (#1663). The rollback runs as its own task,
+    which no cancellation of this one reaches; a cancellation delivered meanwhile is held until the rollback has
+    finished, then raised.
+    """
+    task = asyncio.ensure_future(coro)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        # Held on purpose until the rollback finishes: the cancel is raised right after the loop.
+        except asyncio.CancelledError:  # NOSONAR(S7497)
+            cancelled = True
+    if cancelled:
+        if not task.cancelled() and task.exception() is not None:
+            log.warning("approval.rollback_raised", exc_info=task.exception())
+        raise asyncio.CancelledError
+    return task.result()
+
 
 def _past_researched_states() -> frozenset[TaskState]:
     """The tracker states an approval never moves an issue back from."""
@@ -36,16 +66,21 @@ async def _claim_awaiting_approval(run_id: int, target_status: str) -> tuple[dic
     """Validate and atomically claim an awaiting_approval TaskRun.
 
     Loads the run, checks it exists and has status ``awaiting_approval``,
-    then performs a CAS update to ``target_status``.
+    then performs a CAS update to ``target_status``, a terminal status (``ended_at`` is stamped). Never an
+    intermediate one: the paused agent's process has exited, so a non-terminal run with its dead pid is what both
+    dead-run sweeps (``_liveness_sweep_once``, ``recover_stale_runs``) mark interrupted (#1663).
 
     Returns ``(run_data, None)`` on success where ``run_data`` contains
-    ``issue_number``, ``role``, and ``pr_number``.
+    ``issue_number``, ``role``, ``pr_number`` and ``claimed_at`` (the ``ended_at`` this claim stamped, which tells a
+    rollback its own ``done`` from one another writer set: ``_restore_awaiting_approval``).
     Returns ``(None, error_dict)`` on validation or CAS failure.
     """
+    from datetime import timezone
+
     from sqlalchemy import update
 
     from sova.core.state import TaskStatus
-    from sova.db.models import TaskRun
+    from sova.db.models import APPROVAL_CLAIMED_KEY, TaskRun
 
     async with await get_session() as session, session.begin():
         task_run = await session.get(TaskRun, run_id)
@@ -59,22 +94,38 @@ async def _claim_awaiting_approval(run_id: int, target_status: str) -> tuple[dic
             "detail": f"Run #{run_id} has status '{task_run.status}', expected 'awaiting_approval'",
         }
 
-    async with await get_session() as session, session.begin():
-        result = await session.execute(
-            update(TaskRun)
-            .where(TaskRun.id == run_id, TaskRun.status == TaskStatus.AWAITING_APPROVAL)
-            .values(status=target_status)
-        )
-        if result.rowcount == 0:
-            return None, {
-                "error": "conflict",
-                "detail": f"Run #{run_id} was already claimed by another request",
-            }
+    claimed_at = datetime.now(timezone.utc)
+    try:
+        async with await get_session() as session, session.begin():
+            result = await session.execute(
+                update(TaskRun)
+                .where(TaskRun.id == run_id, TaskRun.status == TaskStatus.AWAITING_APPROVAL)
+                .values(status=target_status, ended_at=claimed_at)
+            )
+            if result.rowcount == 0:
+                return None, {
+                    "error": "conflict",
+                    "detail": f"Run #{run_id} was already claimed by another request",
+                }
+            if target_status == TaskStatus.DONE:
+                # The engine's pause notice announced this run; approving it is the person's own act, so the paused
+                # process's exit summary, should it exit after this claim, must not announce a finish (#1663).
+                claimed = await session.get(TaskRun, run_id)
+                if claimed is not None:
+                    claimed.assessment_json = {**(claimed.assessment_json or {}), APPROVAL_CLAIMED_KEY: True}
+    except asyncio.CancelledError:
+        # A cancellation can land while the commit is in flight, after the database applied it but before the caller
+        # got *claimed_at*: no caller rollback runs then. The restore is keyed by this claim's own stamp, so it is a
+        # no-op when the commit never applied.
+        if target_status == TaskStatus.DONE:
+            await _finish_despite_cancellation(_restore_awaiting_approval(run_id, claimed_at, caller="claim"))
+        raise
 
     return {
         "issue_number": task_run.issue_number,
         "role": task_run.role,
         "pr_number": task_run.pr_number,
+        "claimed_at": claimed_at,
     }, None
 
 
@@ -111,86 +162,174 @@ async def resume_from_approval(run_id: int) -> dict:
     any run, so SpecStep writes a spec to approve).
     Clears the handoff file on success to prevent stale UI buttons.
 
+    The paused run is claimed straight to ``done``: its work continues in the new run (``resumed_from_id``), and a
+    run still awaiting approval or pending would be marked interrupted by a dead-run sweep while the approval works
+    (#1663). ``sova run --resume`` accepts a ``done`` source run. Any failure after the claim, an exception resolving
+    the project or the spec and a cancellation included, puts it back to ``awaiting_approval``, so the Approve button
+    comes back for a retry, unless the start spawned its agent before failing (a live run of the role newer than the
+    start's baseline), which keeps the claim like a start would. Each rollback runs to its end even when the task is
+    cancelled again meanwhile (``_finish_despite_cancellation``).
+
     Returns a dict with the new ``run_id``, ``resumed_from``, ``issue``, and ``role``.
     Raises appropriate errors (via returned dict) for 404 and 409 cases.
     """
     from sova.core.state import TaskStatus
 
-    run_data, error = await _claim_awaiting_approval(run_id, TaskStatus.PENDING)
+    run_data, error = await _claim_awaiting_approval(run_id, TaskStatus.DONE)
     if error:
         return error
 
     issue = run_data["issue_number"] or ""
     role = run_data["role"] or "developer"
-    pr_number = run_data["pr_number"]
+    claimed_at = run_data.get("claimed_at")
 
     if role == "researcher" and issue:
-        project_dir = _approval_project_dir()
-        if await _spec_exists(issue, project_dir):
-            return await _approve_spec_and_start_developer(run_id, issue, project_dir)
+        try:
+            project_dir = _approval_project_dir()
+            spec_found = await _spec_exists(issue, project_dir)
+        except asyncio.CancelledError:
+            await _finish_despite_cancellation(
+                _restore_awaiting_approval(run_id, claimed_at, caller="resume_from_approval")
+            )
+            raise
+        except Exception:  # noqa: BLE001 (any project or spec lookup failure must bring the approval button back)
+            log.error("resume_from_approval.spec_lookup_raised", issue=issue, run_id=run_id, exc_info=True)
+            await _finish_despite_cancellation(
+                _restore_awaiting_approval(run_id, claimed_at, caller="resume_from_approval")
+            )
+            return {"error": "start_failed", "detail": f"Failed to look up the spec for issue #{issue}"}
+        if spec_found:
+            return await _approve_spec_and_start_developer(run_id, issue, project_dir, claimed_at=claimed_at)
         # No spec to approve (deleted, renamed, or written elsewhere): approving cannot succeed, and undoing it would
         # leave a button that never works. Resume the run instead, so SpecStep writes a spec and pauses again.
         log.warning("approve_spec.spec_missing_resuming", issue=issue, run_id=run_id)
 
+    return await _resume_claimed_run(run_id, issue, role, run_data["pr_number"], claimed_at)
+
+
+async def _resume_claimed_run(
+    run_id: int, issue: str, role: str, pr_number: int | None, claimed_at: datetime | None
+) -> dict:
+    """Start the agent that resumes the claimed run *run_id*, putting the run back when the start fails."""
     from sova.runs.lifecycle import start_agent
 
+    started = {"resumed_from": run_id, "issue": issue, "role": role}
+    # The highest run of this role before the start (read inside the try below), so a run the start spawned before
+    # failing can be told apart from one that already existed. No issue, a failed lookup or a lookup cut short means
+    # no run can be shown to be this start's.
+    baseline: int | None = None
     # autonomous=False is only correct because every path into here is a person's approval (the agents router's
     # approve route, a confirmed conversation action, a person's handoff execute); an automatic approval route must
     # pass its own flag instead.
     # Spawn first, clear state second: _skip_handoff_clear prevents start_agent
     # from clearing the approval handoff before spawn succeeds
-    result = await start_agent(
-        issue,
-        role=role,
-        resume_run_id=run_id,
-        pr_number=pr_number,
-        force=True,
-        autonomous=False,
-        _skip_handoff_clear=True,
-    )
+    try:
+        # Inside the protected scope: a cancellation while the lookup suspends must still bring the button back.
+        baseline = await _latest_run_id(issue, role) if issue else None
+        result = await start_agent(
+            issue,
+            role=role,
+            resume_run_id=run_id,
+            pr_number=pr_number,
+            force=True,
+            autonomous=False,
+            _skip_handoff_clear=True,
+        )
+    except asyncio.CancelledError:
+        # A cancelled approval must not leave the run finished with nothing resuming it and no Approve button.
+        log.warning("resume_from_approval.start_cancelled", issue=issue, run_id=run_id)
+        await _finish_despite_cancellation(_restore_unless_spawned(run_id, claimed_at, issue, role, baseline))
+        raise
+    except Exception:  # noqa: BLE001 (a start failing in any way must bring the approval button back)
+        log.error("resume_from_approval.start_raised", issue=issue, run_id=run_id, exc_info=True)
+        live_run_id = await _finish_despite_cancellation(
+            _restore_unless_spawned(run_id, claimed_at, issue, role, baseline)
+        )
+        if live_run_id is None:
+            return {"error": "start_failed", "detail": f"Failed to start the {role} for issue #{issue}"}
+        # The process spawned before the failure: keep the claim, as a start would, so no second agent is started.
+        _clear_handoff_for_issue(issue, "resume_from_approval")
+        return {"run_id": live_run_id, **started}
 
     if "error" in result:
-        # Revert the CAS so the approval button reappears on failure
-        await _set_run_status(run_id, expected=TaskStatus.PENDING, new=TaskStatus.AWAITING_APPROVAL, ended=False)
+        # Revert the claim so the approval button reappears on failure
+        unconfirmed = await _finish_despite_cancellation(
+            _restore_awaiting_approval(run_id, claimed_at, caller="resume_from_approval")
+        )
+        if unconfirmed:
+            # The refusal is not the whole story: the Approve button may not have come back (a database error).
+            detail = f"{result.get('detail', '')} The run could not be put back to awaiting approval.".strip()
+            return {**result, "detail": detail, "restore_unconfirmed": True}
         return result
 
     _clear_handoff_for_issue(issue, "resume_from_approval")
 
-    return {
-        "run_id": result["run_id"],
-        "resumed_from": run_id,
-        "issue": issue,
-        "role": role,
-    }
+    return {"run_id": result["run_id"], **started}
 
 
-async def _set_run_status(run_id: int, *, expected: str, new: str, ended: bool) -> bool:
-    """Move run *run_id* from *expected* to *new* (stamping or clearing ``ended_at``).
+async def _restore_unless_spawned(
+    run_id: int, claimed_at: datetime | None, issue: str, role: str, baseline: int | None
+) -> int | None:
+    """Put the claimed run back unless the failed start spawned its agent; that agent's run id, else None."""
+    live_run_id = await _spawned_run_id(issue, role, baseline)
+    if live_run_id is None:
+        await _restore_awaiting_approval(run_id, claimed_at, caller="resume_from_approval")
+    return live_run_id
 
-    True only when the conditional update matched a row; a database failure is logged and returns False, so a
-    caller that depends on the move can tell it did not happen.
+
+async def _spawned_run_id(issue: str, role: str, baseline: int | None) -> int | None:
+    """A live *role* run on *issue* newer than *baseline* (one a failed start spawned), else None (no baseline too)."""
+    if baseline is None:
+        return None
+    return await _live_run_id(issue, role=role, after_id=baseline)
+
+
+async def _restore_awaiting_approval(run_id: int, claimed_at: datetime | None, *, caller: str) -> bool:
+    """Put a run an approval claimed back from ``done`` to ``awaiting_approval``, so its Approve button returns.
+
+    Only from this claim's own ``done``: the status and the ``ended_at`` the claim stamped (*claimed_at*) must both
+    still match. Any other status was written by someone else after the claim (a stop, a reject), and a ``done`` with
+    another ``ended_at`` was too (the spec page's Approve finishing the run while it starts a developer); both are
+    kept. *claimed_at* None (a caller with no stamp) matches on the status alone. A restore that does not happen is
+    logged with the status found, since the run then has no Approve button. *caller* names the flow in the log.
+    Returns True only when every attempt hit a database error, so whether the run was put back is unknown.
     """
-    from datetime import datetime, timezone
-
     from sqlalchemy import update
 
+    from sova.core.state import TaskStatus
     from sova.db.models import TaskRun
 
-    try:
-        async with await get_session() as session, session.begin():
-            result = await session.execute(
-                update(TaskRun)
-                .where(TaskRun.id == run_id, TaskRun.status == expected)
-                .values(status=new, ended_at=datetime.now(timezone.utc) if ended else None)
+    conditions = [TaskRun.id == run_id, TaskRun.status == TaskStatus.DONE]
+    if claimed_at is not None:
+        conditions.append(TaskRun.ended_at == claimed_at)
+    found: str | None = None
+    unconfirmed = False
+    for attempt in range(_RESTORE_ATTEMPTS):
+        try:
+            async with await get_session() as session, session.begin():
+                result = await session.execute(
+                    update(TaskRun).where(*conditions).values(status=TaskStatus.AWAITING_APPROVAL, ended_at=None)
+                )
+                if result.rowcount:
+                    return False
+                run = await session.get(TaskRun, run_id)
+                found = run.status if run is not None else None
+            unconfirmed = False
+            break
+        except (OSError, RuntimeError, SQLAlchemyError):
+            # A transient database error (a locked file, a dropped connection) must not strand the claimed run.
+            unconfirmed = True
+            log.warning(
+                "approval.run_restore_db_failed", run_id=run_id, caller=caller, attempt=attempt + 1, exc_info=True
             )
-        return bool(result.rowcount)
-    except (OSError, RuntimeError, SQLAlchemyError):
-        log.warning("approve_spec.run_status_failed", run_id=run_id, new=new, exc_info=True)
-        return False
+            if attempt + 1 < _RESTORE_ATTEMPTS:
+                await asyncio.sleep(_RESTORE_RETRY_DELAY_SECONDS * (attempt + 1))
+    log.error("approval.run_restore_failed", run_id=run_id, caller=caller, found=found, unconfirmed=unconfirmed)
+    return unconfirmed
 
 
-async def _latest_developer_run_id(issue: str) -> int | None:
-    """The highest developer TaskRun id on *issue* (0 when it has none), or None when the lookup failed."""
+async def _latest_run_id(issue: str, role: str = "developer") -> int | None:
+    """The highest *role* TaskRun id on *issue* (0 when it has none), or None when the lookup failed."""
     from sqlalchemy import func, select
 
     from sova.db.models import TaskRun
@@ -198,21 +337,21 @@ async def _latest_developer_run_id(issue: str) -> int | None:
     try:
         async with await get_session() as session, session.begin():
             result = await session.execute(
-                select(func.max(TaskRun.id)).where(TaskRun.issue_number == issue, TaskRun.role == "developer")
+                select(func.max(TaskRun.id)).where(TaskRun.issue_number == issue, TaskRun.role == role)
             )
             return result.scalar_one_or_none() or 0
     except (OSError, RuntimeError, SQLAlchemyError):
-        log.warning("approve_spec.developer_baseline_failed", issue=issue, exc_info=True)
+        log.warning("approval.run_baseline_failed", issue=issue, role=role, exc_info=True)
         return None
 
 
-async def _live_developer_run_id(issue: str, *, after_id: int) -> int | None:
-    """The id of a developer run on *issue* newer than *after_id* whose process is alive, else None.
+async def _live_run_id(issue: str, *, role: str = "developer", after_id: int) -> int | None:
+    """The id of a *role* run on *issue* newer than *after_id* whose process is alive, else None.
 
-    *after_id* is the highest developer run id before this approval started one, so a run that already existed (an
+    *after_id* is the highest run id of the role before this approval started one, so a run that already existed (an
     orphaned ``running`` row, a developer someone else started) is never taken for the one this approval spawned.
     A run counts only once it has a recorded pid that is alive: ``start_agent`` inserts the row ``pending`` and
-    raises before spawning when a later setup step fails, and that row is no developer.
+    raises before spawning when a later setup step fails, and that row is no agent.
     """
     from sqlalchemy import select
 
@@ -225,7 +364,7 @@ async def _live_developer_run_id(issue: str, *, after_id: int) -> int | None:
                 select(TaskRun.id, TaskRun.pid)
                 .where(
                     TaskRun.issue_number == issue,
-                    TaskRun.role == "developer",
+                    TaskRun.role == role,
                     TaskRun.id > after_id,
                     TaskRun.status.notin_(TASK_RUN_TERMINAL),
                     TaskRun.pid.isnot(None),
@@ -234,7 +373,7 @@ async def _live_developer_run_id(issue: str, *, after_id: int) -> int | None:
             )
             return next((run_id for run_id, pid in result.all() if is_process_alive(pid)), None)
     except (OSError, RuntimeError, SQLAlchemyError):
-        log.warning("approve_spec.live_developer_lookup_failed", issue=issue, exc_info=True)
+        log.warning("approval.live_run_lookup_failed", issue=issue, role=role, exc_info=True)
         return None
 
 
@@ -253,24 +392,43 @@ async def _spec_exists(issue: str, project_dir: Path | None) -> bool:
 class _SpecApprovalChanges:
     """What an approval of the spec researcher run *run_id* paused on has changed so far, so it can be put back.
 
-    Each flag is set right after its change lands; ``undo()`` reverses exactly those.
+    Each flag is set right after its change lands; ``undo()`` reverses exactly those. The run itself was claimed
+    to ``done`` (at *claimed_at*) before any of them, so ``undo()`` puts it back to awaiting approval, unless a
+    developer is already running on the issue. ``undo()`` runs once: a second call (the outer cancellation handler
+    after an inner failure path already undid) returns its error without repeating any reversal.
     """
 
     run_id: int
     issue: str
     project_dir: Path | None = None
+    claimed_at: datetime | None = None
     approved_here: bool = False  # the spec moved to approved by this call (an already-approved one is never put back)
     tracker: TaskAdapter | None = None
     prior_state: TaskState | None = None  # the issue's tracker state before the move
-    moved: bool = False
-    run_done: bool = False
+    moved: bool = False  # the move to RESEARCHED was attempted, so it may have partly landed
+    undone: bool = False
+    pending_write: asyncio.Future[dict] | None = None  # the worker thread's spec write, until it has settled
 
     async def undo(self, error: dict) -> dict:
-        """Put back the spec, the issue's tracker state and the run, then return *error*."""
+        """Put back the spec, the issue's tracker state and the run, then return *error*.
+
+        A developer already running on the issue (the spec page's Approve started one while this approval failed)
+        wins instead: putting the spec back to draft and the Approve button back would offer a second developer on
+        an issue that has one, so that developer's run is returned, as ``_adopt_live_developer`` would. Runs to its
+        end even when the task is cancelled meanwhile, and only once.
+        """
+        if self.undone:
+            return error
+        self.undone = True
+        return await _finish_despite_cancellation(self._undo(error))
+
+    async def _undo(self, error: dict) -> dict:
         from sova.adapters.base import TaskState
         from sova.core.spec_utils import unapprove_spec
-        from sova.core.state import TaskStatus
 
+        adopted = await _adopt_live_developer(self.run_id, self.issue)
+        if adopted is not None:
+            return adopted
         if self.moved and self.prior_state is not None and self.prior_state != TaskState.RESEARCHED:
             try:
                 await self.tracker.transition_state(self.issue, self.prior_state)
@@ -280,8 +438,10 @@ class _SpecApprovalChanges:
                 )
         if self.approved_here and not await asyncio.to_thread(unapprove_spec, self.issue, self.project_dir):
             log.error("approve_spec.unapprove_failed", issue=self.issue, run_id=self.run_id)
-        run_from = TaskStatus.DONE if self.run_done else TaskStatus.PENDING
-        await _set_run_status(self.run_id, expected=run_from, new=TaskStatus.AWAITING_APPROVAL, ended=False)
+        if await _restore_awaiting_approval(self.run_id, self.claimed_at, caller="approve_spec"):
+            # As the generic resume path reports it: the Approve button may not have come back (a database error).
+            detail = f"{error.get('detail', '')} The run could not be put back to awaiting approval.".strip()
+            return {**error, "detail": detail, "restore_unconfirmed": True}
         return error
 
 
@@ -300,7 +460,10 @@ async def _approve_spec_file(changes: _SpecApprovalChanges) -> dict | None:
         if existing is None or existing.get("status") != "approved":
             # Set first: approve_spec() raising after its write must still put the spec back.
             changes.approved_here = True
-            approved = await asyncio.to_thread(approve_spec, issue, project_dir)
+            # Shielded: a cancellation leaves the worker thread running, and the rollback waits for it to settle
+            # (_confirm_approved_here) before it reads the spec, so a late write is never missed.
+            changes.pending_write = asyncio.ensure_future(asyncio.to_thread(approve_spec, issue, project_dir))
+            approved = await asyncio.shield(changes.pending_write)
             if "error" in approved:
                 changes.approved_here = False
                 return await changes.undo({"error": "conflict", "detail": approved["error"]})
@@ -316,6 +479,11 @@ async def _confirm_approved_here(changes: _SpecApprovalChanges) -> None:
     """Keep ``approved_here`` only when the spec on disk really reads approved (unreadable: assume it does)."""
     from sova.core.spec_utils import read_spec
 
+    pending = changes.pending_write
+    if pending is not None and not pending.done():
+        await asyncio.wait({pending})
+    if pending is not None and not pending.cancelled():
+        pending.exception()  # retrieved: a write that raised is handled by the read below, not by a loop warning
     if not changes.approved_here:
         return
     try:
@@ -338,8 +506,10 @@ async def _move_issue_to_researched(changes: _SpecApprovalChanges) -> dict | Non
         changes.prior_state = await changes.tracker.get_state(issue)
         if changes.prior_state in _past_researched_states():
             return None  # already further along: moving it to RESEARCHED would take it backward
-        await changes.tracker.transition_state(issue, TaskState.RESEARCHED)
+        # Set first: a cancellation during the awaited move (the adapter writes the state label before it moves the
+        # board item) must still put the prior state back.
         changes.moved = True
+        await changes.tracker.transition_state(issue, TaskState.RESEARCHED)
     except Exception:  # noqa: BLE001 (any tracker or config failure must put the spec and the run back)
         log.warning("approve_spec.transition_failed", issue=issue, run_id=changes.run_id, exc_info=True)
         return await changes.undo({"error": "tracker", "detail": f"Failed to transition issue #{issue} to RESEARCHED"})
@@ -352,14 +522,15 @@ async def _start_developer_after_approval(changes: _SpecApprovalChanges) -> dict
 
     issue, run_id = changes.issue, changes.run_id
     started = {"resumed_from": run_id, "issue": issue, "role": "developer"}
-    baseline = await _latest_developer_run_id(issue)
     # _skip_handoff_clear: the approval handoff stays until the developer has started, so a failed start keeps it.
+    baseline: int | None = None
     try:
+        baseline = await _latest_run_id(issue)
         result = await start_agent(issue, role="developer", autonomous=False, _skip_handoff_clear=True)
     except Exception:  # noqa: BLE001 (a failure anywhere in the start must reconcile the spec and the run)
         log.error("approve_spec.start_raised", issue=issue, run_id=run_id, exc_info=True)
         # No baseline (its lookup failed) means no run can be shown to be this start's, so nothing counts as spawned.
-        live_run_id = await _live_developer_run_id(issue, after_id=baseline) if baseline is not None else None
+        live_run_id = await _spawned_run_id(issue, "developer", baseline)
         if live_run_id is None:
             return await changes.undo(
                 {"error": "start_failed", "detail": f"Failed to start the developer for issue #{issue}"}
@@ -378,52 +549,64 @@ async def _start_developer_after_approval(changes: _SpecApprovalChanges) -> dict
 
 
 async def _adopt_live_developer(run_id: int, issue: str) -> dict | None:
-    """When a developer is already running on *issue*, finish the paused run and return that developer's run.
+    """When a developer is already running on *issue*, return that developer's run (the paused run is already done).
 
     The spec page's Approve can have approved the spec and started a developer without having completed this run
     yet; starting another here would run two developers on one issue. None when no developer is alive.
     """
-    from sova.core.state import TaskStatus
-
-    live_run_id = await _live_developer_run_id(issue, after_id=0)
+    live_run_id = await _live_run_id(issue, after_id=0)
     if live_run_id is None:
         return None
-    if not await _set_run_status(run_id, expected=TaskStatus.PENDING, new=TaskStatus.DONE, ended=True):
-        await _set_run_status(run_id, expected=TaskStatus.PENDING, new=TaskStatus.AWAITING_APPROVAL, ended=False)
-        return {"error": "run_status", "detail": f"Failed to mark run {run_id} done"}
     _clear_handoff_for_issue(issue, "resume_from_approval")
     log.info("approve_spec.developer_already_running", issue=issue, spec_run_id=run_id, run_id=live_run_id)
     return {"run_id": live_run_id, "resumed_from": run_id, "issue": issue, "role": "developer"}
 
 
-async def _approve_spec_and_start_developer(run_id: int, issue: str, project_dir: Path | None = None) -> dict:
+async def _approve_spec_and_start_developer(
+    run_id: int, issue: str, project_dir: Path | None = None, *, claimed_at: datetime | None = None
+) -> dict:
     """Approve the spec researcher run *run_id* paused on and start the developer, as the spec page's Approve does.
 
     The researcher pauses only at SpecStep, and a paused step is not a completed one, so resuming the run would
     re-run SpecStep: a new model call that overwrites the spec the person just approved with a different one (new
     open questions included) and pauses again. Instead the spec file is marked approved, the issue moved to
-    RESEARCHED (the developer's Gate 3), the run marked done and the developer started. *run_id* is already claimed
-    (PENDING). A failure of any kind puts back what this call changed (the spec to draft, the issue to its earlier
-    tracker state, the run to awaiting approval), so the Approve button comes back for a retry.
+    RESEARCHED (the developer's Gate 3) and the developer started. *run_id* is already claimed and done, as the spec
+    page's Approve leaves it, so neither the start nor a dead-run sweep sees the researcher's exited run as live. A
+    failure of any kind, an unexpected exception included, puts back what this call changed (the spec to draft, the
+    issue to its earlier tracker state, the run to awaiting approval), so the Approve button comes back for a retry,
+    unless a developer is already running on the issue. A cancellation is a failure too: it puts the same back, then
+    propagates.
     """
-    from sova.core.state import TaskStatus
-
-    adopted = await _adopt_live_developer(run_id, issue)
-    if adopted is not None:
-        return adopted
-    changes = _SpecApprovalChanges(run_id=run_id, issue=issue, project_dir=project_dir)
-    error = await _approve_spec_file(changes)
-    if error is None:
-        error = await _move_issue_to_researched(changes)
-    if error is not None:
-        return error
-    # Done before the start, as the spec page's Approve does, so the start never sees the researcher's run as live.
-    if not await _set_run_status(run_id, expected=TaskStatus.PENDING, new=TaskStatus.DONE, ended=True):
-        return await changes.undo(
-            {"error": "run_status", "detail": f"Failed to mark run {run_id} done before starting the developer"}
+    changes = _SpecApprovalChanges(run_id=run_id, issue=issue, project_dir=project_dir, claimed_at=claimed_at)
+    try:
+        adopted = await _adopt_live_developer(run_id, issue)
+        if adopted is not None:
+            return adopted
+        error = await _approve_spec_file(changes)
+        if error is None:
+            error = await _move_issue_to_researched(changes)
+        if error is not None:
+            return error
+        return await _start_developer_after_approval(changes)
+    except asyncio.CancelledError:
+        log.warning("approve_spec.cancelled", issue=issue, run_id=run_id)
+        await _finish_despite_cancellation(_undo_after_interruption(changes, {"error": "cancelled"}))
+        raise
+    except Exception:  # noqa: BLE001 (whatever an approval step raises must put the spec and the run back)
+        log.error("approve_spec.raised", issue=issue, run_id=run_id, exc_info=True)
+        return await _finish_despite_cancellation(
+            _undo_after_interruption(
+                changes, {"error": "start_failed", "detail": f"Failed to start the developer for issue #{issue}"}
+            )
         )
-    changes.run_done = True
-    return await _start_developer_after_approval(changes)
+
+
+async def _undo_after_interruption(changes: _SpecApprovalChanges, error: dict) -> dict:
+    """Undo an approval cut short mid-step, first checking whether the spec write really landed."""
+    if changes.undone:
+        return error
+    await _confirm_approved_here(changes)
+    return await changes.undo(error)
 
 
 async def complete_awaiting_approval_by_issue(
@@ -439,7 +622,7 @@ async def complete_awaiting_approval_by_issue(
     from sqlalchemy import select, update
 
     from sova.core.state import TaskStatus
-    from sova.db.models import TaskRun
+    from sova.db.models import APPROVAL_CLAIMED_KEY, TaskRun
 
     try:
         async with await get_session() as session, session.begin():
@@ -468,6 +651,12 @@ async def complete_awaiting_approval_by_issue(
             if cas.rowcount == 0:
                 log.debug("complete_awaiting_approval.cas_failed", run_id=run_id, issue=issue_number)
                 return None
+            if target_status == TaskStatus.DONE:
+                # As the handoff approval does: the engine's pause notice was the announcement, so the exit summary
+                # of the paused process must not announce a finish for this person's own act (#1663).
+                claimed = await session.get(TaskRun, run_id)
+                if claimed is not None:
+                    claimed.assessment_json = {**(claimed.assessment_json or {}), APPROVAL_CLAIMED_KEY: True}
 
         log.info("complete_awaiting_approval.done", run_id=run_id, issue=issue_number, target=target_status)
         return run_id
