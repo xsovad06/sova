@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from sova.adapters.review_threads import DismissOutcome, ReviewFinding, ReviewSnapshot
 from sova.config.models import IntegrationConfig
 from sova.git import pr_phases
 from sova.git.pr import CheckConclusion, CheckStatus, CICheck, UnknownCommitError
@@ -542,3 +543,214 @@ class TestProseView:
     def test_a_double_dash_at_the_end_of_a_line_is_flagged(self) -> None:
         text = f"ends here{DD}\nends here{DD}  \nfine -x\n`code{DD}`\n"
         assert [n for n, _ in pr_phases._double_dash_lines(text)] == [1, 2]
+
+
+def _review(
+    rid: int, login: str, state: str, commit: str, *, bot: bool = True, at: str = "", assoc: str = "COLLABORATOR"
+) -> dict:
+    user = {"login": f"{login}[bot]" if bot else login, "type": "Bot" if bot else "User"}
+    return {
+        "id": rid,
+        "user": user,
+        "state": state,
+        "commit_id": commit,
+        "submitted_at": at or f"2026-12-0{rid}",
+        "author_association": assoc,
+    }
+
+
+def _finding(review_id: int, author: str = "coderabbitai") -> ReviewFinding:
+    return ReviewFinding(
+        ref=f"thread:T{review_id}",
+        kind="thread",
+        author=author,
+        author_is_bot=True,
+        body="x",
+        review_id=review_id,
+    )
+
+
+class TestChangeRequests:
+    """`sova pr change-requests` (Phase 4): a stale bot change request is dismissed; anything else still blocks."""
+
+    def setup(
+        self,
+        monkeypatch,
+        reviews: list[dict],
+        findings: list[ReviewFinding] | None = None,
+        *,
+        unreadable: str = "",
+        **scenario: object,
+    ) -> list[dict]:
+        FakeGitHub(monkeypatch, **{"checks": [checks("pass", "pass")], **scenario})
+        snapshot = ReviewSnapshot(findings=findings or [], threads={}, reviews=reviews, unreadable=unreadable)
+        calls: list[dict] = []
+
+        async def read(*_args: object, **_kwargs: object) -> ReviewSnapshot:
+            return snapshot
+
+        async def dismiss(repo: str, pr: int, **kwargs: object) -> DismissOutcome:
+            calls.append(kwargs)
+            ids = [r["id"] for r in kwargs["reviews"] if kwargs["authorized"](r["id"])]  # type: ignore[index,operator]
+            return DismissOutcome(dismissed=ids)
+
+        monkeypatch.setattr(pr_phases, "read_review_snapshot", read)
+        monkeypatch.setattr(pr_phases, "dismiss_bot_reviews", dismiss)
+        return calls
+
+    async def check(self, head: str = SHA) -> Verdict:
+        return await pr_phases.change_requests(7, head=head, repo=REPO, env=None, github_user="me")
+
+    async def test_no_change_request_passes(self, monkeypatch) -> None:
+        calls = self.setup(monkeypatch, [_review(1, "coderabbitai", "COMMENTED", "old")])
+        assert (await self.check()).token == "NO_CHANGE_REQUESTS"
+        assert calls == []
+
+    async def test_a_stale_bot_change_request_is_dismissed(self, monkeypatch) -> None:
+        """PR #1658: CodeRabbit requested changes on an earlier commit, its thread was resolved, nothing re-reviewed."""
+        calls = self.setup(monkeypatch, [_review(1, "coderabbitai", "CHANGES_REQUESTED", "old")])
+        verdict = await self.check()
+        assert verdict.token == "STALE_DISMISSED"
+        assert "coderabbitai[bot] review 1" in verdict.detail
+        assert calls[0]["message"] == pr_phases.STALE_DISMISS_MESSAGE
+
+    @pytest.mark.parametrize(
+        ("review", "findings", "why"),
+        [
+            (_review(1, "alice", "CHANGES_REQUESTED", "old", bot=False), [], "person"),
+            (_review(1, "coderabbitai", "CHANGES_REQUESTED", SHA), [], "current head"),
+            (_review(1, "coderabbitai", "CHANGES_REQUESTED", "old"), [_finding(1)], "open finding"),
+        ],
+        ids=["person", "bot-on-head", "bot-with-open-finding"],
+    )
+    async def test_a_live_change_request_blocks_and_dismisses_nothing(self, monkeypatch, review, findings, why) -> None:
+        stale = _review(2, "otherbot", "CHANGES_REQUESTED", "old")
+        calls = self.setup(monkeypatch, [review, stale], findings)
+        verdict = await self.check()
+        assert verdict.token == "CHANGES_REQUESTED"
+        assert why in verdict.detail
+        assert calls == []
+
+    async def test_a_later_approval_or_dismissal_lifts_the_request(self, monkeypatch) -> None:
+        reviews = [
+            _review(1, "coderabbitai", "CHANGES_REQUESTED", SHA),
+            _review(2, "coderabbitai", "APPROVED", SHA),
+            _review(3, "alice", "DISMISSED", "old", bot=False),
+        ]
+        self.setup(monkeypatch, reviews)
+        assert (await self.check()).token == "NO_CHANGE_REQUESTS"
+
+    async def test_a_later_dismissal_supersedes_an_earlier_request(self, monkeypatch) -> None:
+        reviews = [
+            _review(1, "alice", "CHANGES_REQUESTED", "old", bot=False),
+            _review(2, "alice", "DISMISSED", "old", bot=False),
+        ]
+        self.setup(monkeypatch, reviews)
+        assert (await self.check()).token == "NO_CHANGE_REQUESTS"
+
+    async def test_logins_differing_in_case_are_one_reviewer(self, monkeypatch) -> None:
+        reviews = [
+            _review(1, "Alice", "CHANGES_REQUESTED", "old", bot=False),
+            _review(2, "alice", "APPROVED", SHA, bot=False),
+        ]
+        self.setup(monkeypatch, reviews)
+        assert (await self.check()).token == "NO_CHANGE_REQUESTS"
+
+    async def test_an_open_finding_of_another_review_does_not_hold_this_one(self, monkeypatch) -> None:
+        calls = self.setup(
+            monkeypatch, [_review(1, "coderabbitai", "CHANGES_REQUESTED", "old")], [_finding(99, "otherbot")]
+        )
+        assert (await self.check()).token == "STALE_DISMISSED"
+        assert len(calls) == 1
+
+    async def test_an_open_finding_of_the_same_bot_in_a_later_review_holds_the_request(self, monkeypatch) -> None:
+        calls = self.setup(monkeypatch, [_review(1, "coderabbitai", "CHANGES_REQUESTED", "old")], [_finding(99)])
+        verdict = await self.check()
+        assert verdict.token == "CHANGES_REQUESTED"
+        assert "thread:T99" in verdict.detail
+        assert calls == []
+
+    async def test_a_request_from_a_person_without_write_access_does_not_block(self, monkeypatch) -> None:
+        review = _review(1, "drive-by", "CHANGES_REQUESTED", "old", bot=False, assoc="NONE")
+        calls = self.setup(monkeypatch, [review])
+        assert (await self.check()).token == "NO_CHANGE_REQUESTS"
+        assert calls == []
+
+    async def test_a_push_during_the_reads_is_caught_before_the_dismissal(self, monkeypatch) -> None:
+        moved = (True, json.dumps({"headRefOid": "moved"}), "")
+        first = (True, json.dumps({"headRefOid": SHA}), "")
+        calls = self.setup(
+            monkeypatch,
+            [_review(1, "coderabbitai", "CHANGES_REQUESTED", "old")],
+            view=[first, moved],
+        )
+        verdict = await self.check()
+        assert verdict.token == "HEAD_CHANGED"
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            {"checks": [checks("pass", "fail")]},
+            {"checks": [checks("pass", "pending")]},
+            {"checks": [[]], "runs": [True]},
+            {"checks": [checks("pass", names=["lint"])], "rules": [rules(["lint", "test"])], "required": [required()]},
+        ],
+        ids=["failing", "pending", "runs-without-checks", "required-check-missing"],
+    )
+    async def test_a_head_without_passing_ci_dismisses_nothing(self, monkeypatch, scenario) -> None:
+        calls = self.setup(monkeypatch, [_review(1, "coderabbitai", "CHANGES_REQUESTED", "old")], **scenario)
+        assert (await self.check()).token == "CI_NOT_PASSED"
+        assert calls == []
+
+    async def test_a_head_no_ci_ran_on_may_dismiss(self, monkeypatch) -> None:
+        calls = self.setup(
+            monkeypatch, [_review(1, "coderabbitai", "CHANGES_REQUESTED", "old")], checks=[[]], runs=[False]
+        )
+        assert (await self.check()).token == "STALE_DISMISSED"
+        assert len(calls) == 1
+
+    async def test_a_later_comment_leaves_the_request_in_force(self, monkeypatch) -> None:
+        reviews = [
+            _review(1, "alice", "CHANGES_REQUESTED", "old", bot=False),
+            _review(2, "alice", "COMMENTED", SHA, bot=False),
+        ]
+        self.setup(monkeypatch, reviews)
+        assert (await self.check()).token == "CHANGES_REQUESTED"
+
+    async def test_a_moved_head_is_never_judged(self, monkeypatch) -> None:
+        calls = self.setup(monkeypatch, [_review(1, "coderabbitai", "CHANGES_REQUESTED", "old")])
+        assert (await self.check(head="gated")).token == "HEAD_CHANGED"
+        assert calls == []
+
+    async def test_an_unreadable_snapshot_is_an_error(self, monkeypatch) -> None:
+        self.setup(monkeypatch, [], unreadable="threads")
+        with pytest.raises(PhaseError, match="threads"):
+            await self.check()
+
+    async def test_a_failed_dismissal_is_reported(self, monkeypatch) -> None:
+        self.setup(monkeypatch, [_review(1, "coderabbitai", "CHANGES_REQUESTED", "old")])
+
+        async def fail(*_args: object, **_kwargs: object) -> DismissOutcome:
+            return DismissOutcome(failed=[1])
+
+        monkeypatch.setattr(pr_phases, "dismiss_bot_reviews", fail)
+        assert (await self.check()).token == "DISMISS_FAILED"
+
+    @pytest.mark.parametrize(
+        "outcome",
+        [DismissOutcome(dismissed=[1]), DismissOutcome(dismissed=[1, 2], kept=[{"review_id": 2}])],
+        ids=["subset-dismissed", "one-kept"],
+    )
+    async def test_a_partial_dismissal_is_reported(self, monkeypatch, outcome) -> None:
+        reviews = [
+            _review(1, "coderabbitai", "CHANGES_REQUESTED", "old"),
+            _review(2, "otherbot", "CHANGES_REQUESTED", "old"),
+        ]
+        self.setup(monkeypatch, reviews)
+
+        async def partial(*_args: object, **_kwargs: object) -> DismissOutcome:
+            return outcome
+
+        monkeypatch.setattr(pr_phases, "dismiss_bot_reviews", partial)
+        assert (await self.check()).token == "DISMISS_FAILED"

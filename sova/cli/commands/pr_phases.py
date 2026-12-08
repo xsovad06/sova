@@ -1,5 +1,5 @@
-"""CLI commands: sova pr wait-ci, mergeability, revert-gate, revert-audit, dropped-files, merge, post-merge, base,
-check-text.
+"""CLI commands: sova pr wait-ci, mergeability, revert-gate, revert-audit, dropped-files, change-requests, merge,
+post-merge, base, check-text.
 
 The mechanical phases of `/pr` and `/integrate-pr` (issue #1337). Each prints its evidence, then one verdict line
 from ``sova.git.pr_phases.VERDICTS`` and exits with that token's code; a failed lookup prints an ``ERROR:`` line
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from collections.abc import Awaitable
 from dataclasses import dataclass
 from importlib.resources import as_file, files
@@ -226,6 +227,31 @@ def dropped_files_cmd(
 ) -> None:
     """Update step 4b, run in the PR worktree: did the rebase drop content the backup ref holds?"""
     _run(_run_script("dropped-files", "dropped-file-check.sh", [str(pr), base], Path.cwd()))
+
+
+@app.command("change-requests")
+def change_requests_cmd(
+    pr: Annotated[int, _PR_ARG],
+    head: Annotated[str, typer.Option("--head", help="The head SHA `wait-ci` gated.")],
+    project: Annotated[Optional[Path], _PROJECT_OPT] = None,
+) -> None:
+    """Phase 4 after CI passed: dismiss stale bot change requests, or report the ones that still block.
+
+    It dismisses only while CI on --head passed or never ran. Ends with NO_CHANGE_REQUESTS, STALE_DISMISSED,
+    CHANGES_REQUESTED, CI_NOT_PASSED, DISMISS_FAILED or HEAD_CHANGED.
+    """
+    sha = head.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise typer.BadParameter("must be the full 40-character commit SHA wait-ci gated", param_hint="--head")
+    _run(_change_requests(pr, sha, project))
+
+
+async def _change_requests(pr: int, head: str, project: Path | None) -> None:
+    from sova.git.pr_phases import change_requests
+
+    ctx = await _context(project)
+    verdict = await change_requests(pr, head=head, repo=ctx.repo, env=ctx.env, github_user=ctx.config.github_user)
+    _finish("change-requests", verdict)
 
 
 @app.command("merge")

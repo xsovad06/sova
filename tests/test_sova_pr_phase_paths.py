@@ -105,6 +105,39 @@ class TestCommands:
         assert result.stdout.strip() == "ERROR: PR #7 is not merged (OPEN): nothing cleaned up"
         assert result.exit_code == 1
 
+    @pytest.mark.parametrize(
+        ("token", "code"),
+        [
+            ("NO_CHANGE_REQUESTS", 0),
+            ("STALE_DISMISSED", 0),
+            ("HEAD_CHANGED", 50),
+            ("CHANGES_REQUESTED", 70),
+            ("DISMISS_FAILED", 71),
+            ("CI_NOT_PASSED", 72),
+        ],
+    )
+    def test_change_requests_exits_with_the_verdict_code(self, tmp_path: Path, token: str, code: int) -> None:
+        sha = "ABCDEF0123456789abcdef0123456789ABCDEF01"
+        change = AsyncMock(return_value=Verdict(token, "why"))
+        with patch.object(pr_phases, "change_requests", change):
+            result = _invoke(tmp_path, "change-requests", "7", "--head", f" {sha} ")
+        assert result.stdout.strip() == f"{token}: why"
+        assert result.exit_code == code
+        assert change.await_args.args == (7,)
+        assert change.await_args.kwargs["head"] == sha.lower()
+        assert change.await_args.kwargs["github_user"] == ""
+
+    @pytest.mark.parametrize("head", ["abc123", "g" * 40, "a" * 41])
+    def test_change_requests_rejects_a_head_that_is_not_a_full_sha(self, tmp_path: Path, head: str) -> None:
+        change = AsyncMock()
+        with patch.object(pr_phases, "change_requests", change):
+            result = _invoke(tmp_path, "change-requests", "7", "--head", head)
+        assert result.exit_code == 2
+        change.assert_not_awaited()
+
+    def test_change_requests_requires_a_head(self, tmp_path: Path) -> None:
+        assert _invoke(tmp_path, "change-requests", "7").exit_code == 2
+
     def test_base_prints_the_resolved_base(self, tmp_path: Path) -> None:
         with patch.object(pr_phases, "resolve_base", AsyncMock(return_value="release")):
             result = _invoke(tmp_path, "base")
