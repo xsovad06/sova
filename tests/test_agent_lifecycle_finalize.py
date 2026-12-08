@@ -2137,6 +2137,31 @@ class TestLivenessSweepMergeCheck:
             refreshed = await session.get(TaskRun, run_id)
             assert refreshed.status == status, f"{status} run should not be touched by the sweep"
 
+    async def test_sweep_logs_every_run_it_marks(self) -> None:
+        """A status the sweep writes is visible in the log, with the status it replaced (#1663)."""
+        from unittest.mock import patch
+
+        async with await get_session() as session:
+            async with session.begin():
+                run = TaskRun(issue_number="127", role="researcher", status="pending", pid=999991, project_slug="t")
+                session.add(run)
+                await session.flush()
+                run_id = run.id
+
+        with self._patch_sweep_deps(), patch("sova.dashboard.app.log") as log:
+            from sova.dashboard.app import _liveness_sweep_once
+
+            await _liveness_sweep_once(None, is_multi=False)
+
+        log.warning.assert_any_call(
+            "sweep.dead_run_marked",
+            run_id=run_id,
+            issue="127",
+            pid=999991,
+            was_status="pending",
+            status="interrupted",
+        )
+
     async def test_sweep_does_not_touch_dead_pid_awaiting_approval(self) -> None:
         """A dead-PID awaiting_approval run must NOT be reclassified by the sweep.
 
