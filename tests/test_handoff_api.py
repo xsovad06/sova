@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import update
 
 from sova.dashboard.app import create_app
 from sova.db.models import TaskRun
@@ -28,6 +29,57 @@ _DEAD_PID = 2**31 - 2
 # ``start_agent()`` calls in ``TestDuplicateAgentPrevention``) can invalidate the
 # shared connection; the next test's sweep recreates the schema.
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
+
+
+async def _run_dead_run_sweeps(*, liveness: bool = True, recovery: bool = True) -> None:
+    """Run the dead-run sweeps (the 5 s liveness sweep, recover_stale_runs) on the test database, every pid dead.
+
+    Patched like ``test_agent_lifecycle_finalize``'s ``_patch_sweep_deps``: both sweeps read the test database, the
+    liveness sweep visits exactly one directory and both see every pid dead, so neither can be a silent no-op.
+    ``TestDeadRunSweepHelper`` proves each one reclassifies a dead non-terminal run.
+    """
+    from unittest.mock import MagicMock, patch
+
+    from sova.dashboard.app import _liveness_sweep_once
+    from sova.runs.recovery import recover_stale_runs
+
+    async def _test_get_session(project_dir: Path | None = None):  # noqa: ARG001
+        return await get_session()
+
+    with (
+        patch("sova.dashboard.app.get_session", _test_get_session),
+        patch("sova.dashboard.app._collect_sweep_dirs", return_value=[Path.cwd().resolve()]),
+        patch("sova.runs.recovery.get_session", _test_get_session),
+        patch("sova.runs.recovery.load_config", return_value=MagicMock()),
+        patch("sova.runs.recovery._is_process_alive", return_value=False),
+    ):
+        if liveness:
+            await _liveness_sweep_once(None, is_multi=False)
+        if recovery:
+            await recover_stale_runs()
+
+
+class TestDeadRunSweepHelper:
+    """Control for ``_run_dead_run_sweeps``: the race tests that use it would pass vacuously if a sweep did nothing."""
+
+    @pytest.mark.parametrize(("liveness", "recovery"), [(True, False), (False, True)])
+    @pytest.mark.parametrize("status", ["pending", "running"])
+    # The researcher approval race tests rely on the sweeps acting on researcher rows too.
+    @pytest.mark.parametrize("role", ["developer", "researcher"])
+    async def test_each_sweep_marks_a_dead_non_terminal_run_interrupted(
+        self, liveness: bool, recovery: bool, status: str, role: str
+    ) -> None:
+        async with await get_session() as session:
+            async with session.begin():
+                run = TaskRun(issue_number="90", role=role, status=status, pid=_DEAD_PID)
+                session.add(run)
+            await session.commit()
+            run_id = run.id
+
+        await _run_dead_run_sweeps(liveness=liveness, recovery=recovery)
+
+        async with await get_session() as session:
+            assert (await session.get(TaskRun, run_id)).status == "interrupted"
 
 
 # ---------------------------------------------------------------------------
@@ -1243,6 +1295,176 @@ class TestExecuteHandoffActionBranches:
 # ---------------------------------------------------------------------------
 
 
+class TestApprovalRollbackHelpers:
+    """The failure branches of the approval rollback helpers (#1663)."""
+
+    async def test_a_rollback_that_raised_is_logged_when_the_task_was_cancelled_meanwhile(self) -> None:
+        import asyncio
+        from unittest.mock import patch
+
+        from sova.runs import approval
+
+        gate = asyncio.Event()
+
+        async def rollback() -> None:
+            await gate.wait()
+            raise RuntimeError("rollback broke")
+
+        async def run() -> None:
+            await approval._finish_despite_cancellation(rollback())
+
+        task = asyncio.ensure_future(run())
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        with patch.object(approval, "log") as log:
+            gate.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert log.warning.call_args.args == ("approval.rollback_raised",)
+
+    async def test_a_cancelled_spec_lookup_puts_the_claimed_run_back(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        from sova.runs import approval
+
+        async with await get_session() as session:
+            async with session.begin():
+                run = TaskRun(issue_number="71", role="researcher", status="awaiting_approval")
+                session.add(run)
+            await session.commit()
+            run_id = run.id
+
+        with (
+            patch.object(approval, "_approval_project_dir", return_value=None),
+            patch.object(approval, "_spec_exists", new=AsyncMock(side_effect=asyncio.CancelledError)),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await approval.resume_from_approval(run_id)
+
+        async with await get_session() as session:
+            assert (await session.get(TaskRun, run_id)).status == "awaiting_approval"
+
+    async def test_a_failing_spec_lookup_puts_the_claimed_run_back(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sova.runs import approval
+
+        async with await get_session() as session:
+            async with session.begin():
+                run = TaskRun(issue_number="72", role="researcher", status="awaiting_approval")
+                session.add(run)
+            await session.commit()
+            run_id = run.id
+
+        with (
+            patch.object(approval, "_approval_project_dir", return_value=None),
+            patch.object(approval, "_spec_exists", new=AsyncMock(side_effect=OSError("disk"))),
+        ):
+            result = await approval.resume_from_approval(run_id)
+
+        assert result["error"] == "start_failed"
+        async with await get_session() as session:
+            assert (await session.get(TaskRun, run_id)).status == "awaiting_approval"
+
+    async def test_a_refused_start_whose_restore_is_unconfirmed_says_so(self) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sova.runs import approval
+
+        with (
+            patch("sova.runs.lifecycle.start_agent", new=AsyncMock(return_value={"error": "busy", "detail": "No."})),
+            patch.object(approval, "_latest_run_id", new=AsyncMock(return_value=0)),
+            patch.object(approval, "_restore_awaiting_approval", new=AsyncMock(return_value=True)),
+        ):
+            result = await approval._resume_claimed_run(1, "73", "developer", None, None)
+
+        assert result["error"] == "busy"
+        assert result["restore_unconfirmed"] is True
+        assert "could not be put back" in result["detail"]
+
+    async def test_no_baseline_means_no_run_is_the_starts_own(self) -> None:
+        from sova.runs import approval
+
+        assert await approval._spawned_run_id("71", "developer", None) is None
+
+    async def test_a_restore_that_cannot_reach_the_database_is_retried_then_logged(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from sova.runs import approval
+
+        monkeypatch.setattr(approval, "_RESTORE_RETRY_DELAY_SECONDS", 0)
+        with (
+            patch.object(approval, "get_session", side_effect=SQLAlchemyError("db down")),
+            patch.object(approval, "log") as log,
+        ):
+            unconfirmed = await approval._restore_awaiting_approval(1, None, caller="test")
+
+        assert unconfirmed is True
+        assert log.warning.call_count == approval._RESTORE_ATTEMPTS
+        assert log.warning.call_args.args == ("approval.run_restore_db_failed",)
+        log.error.assert_called_once_with(
+            "approval.run_restore_failed", run_id=1, caller="test", found=None, unconfirmed=True
+        )
+
+    async def test_a_baseline_lookup_failure_returns_none(self) -> None:
+        from unittest.mock import patch
+
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from sova.runs import approval
+
+        with patch.object(approval, "get_session", side_effect=SQLAlchemyError("db down")):
+            assert await approval._latest_run_id("71") is None
+
+    async def test_a_live_run_lookup_failure_returns_none(self) -> None:
+        from unittest.mock import patch
+
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from sova.runs import approval
+
+        with patch.object(approval, "get_session", side_effect=SQLAlchemyError("db down")):
+            assert await approval._live_run_id("71", after_id=0) is None
+
+    async def test_a_second_undo_returns_its_error_without_reversing_anything(self) -> None:
+        from unittest.mock import patch
+
+        from sova.runs import approval
+
+        changes = approval._SpecApprovalChanges(run_id=1, issue="71", undone=True)
+
+        with patch.object(approval, "_finish_despite_cancellation") as finish:
+            result = await changes.undo({"error": "again"})
+
+        assert result == {"error": "again"}
+        finish.assert_not_called()
+
+    async def test_a_spec_undo_whose_restore_is_unconfirmed_says_so(self) -> None:
+        """A researcher approval's rollback must report a restore that may not have landed, as the generic path does."""
+        from unittest.mock import AsyncMock, patch
+
+        from sova.runs import approval
+
+        changes = approval._SpecApprovalChanges(run_id=1, issue="71")
+
+        with (
+            patch.object(approval, "_adopt_live_developer", new=AsyncMock(return_value=None)),
+            patch.object(approval, "_restore_awaiting_approval", new=AsyncMock(return_value=True)),
+        ):
+            result = await changes.undo({"error": "tracker", "detail": "Failed to move."})
+
+        assert result["error"] == "tracker"
+        assert result["restore_unconfirmed"] is True
+        assert "could not be put back" in result["detail"]
+
+
 class TestResumeFromApproval:
     """Tests for the approval resume endpoint and service function."""
 
@@ -1435,6 +1657,272 @@ class TestResumeFromApproval:
         assert "error" in result
         mock_clear.assert_not_called()
 
+    @staticmethod
+    async def _paused_run(issue: str, role: str = "developer") -> int:
+        async with await get_session() as session:
+            async with session.begin():
+                run = TaskRun(issue_number=issue, role=role, status="awaiting_approval", pid=_DEAD_PID)
+                session.add(run)
+            await session.commit()
+            return run.id
+
+    @staticmethod
+    async def _status(run_id: int) -> str:
+        async with await get_session() as session:
+            return (await session.get(TaskRun, run_id)).status
+
+    async def test_the_resumed_run_is_done_not_swept_while_the_new_agent_starts(self) -> None:
+        """A claimed run left pending with its dead pid was marked interrupted by a sweep or the start's own conflict
+        check, so it showed in the Interrupted banner and `sova run --resume` refused a pending run (#1663)."""
+        from unittest.mock import patch
+
+        from sova.runs.approval import resume_from_approval
+
+        run_id = await self._paused_run("57")
+        seen: list[str] = []
+
+        async def start(*_args: object, **_kwargs: object) -> dict:
+            await _run_dead_run_sweeps()
+            seen.append(await self._status(run_id))
+            return {"status": "started", "run_id": run_id + 1}
+
+        with patch("sova.runs.lifecycle.start_agent", side_effect=start):
+            result = await resume_from_approval(run_id)
+
+        assert result["run_id"] == run_id + 1
+        assert seen == ["done"]
+        assert await self._status(run_id) == "done"
+
+    async def test_a_start_that_raises_brings_the_approve_button_back(self) -> None:
+        from unittest.mock import patch
+
+        from sova.runs.approval import resume_from_approval
+
+        run_id = await self._paused_run("58")
+
+        with patch("sova.runs.lifecycle.start_agent", side_effect=OSError("worktree setup failed")):
+            result = await resume_from_approval(run_id)
+
+        assert result["error"] == "start_failed"
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_start_that_spawned_before_raising_keeps_the_claim(self) -> None:
+        """A live run of the role newer than the start's baseline is the resumed agent: no second Approve button."""
+        from unittest.mock import patch
+
+        from sova.runs.approval import resume_from_approval
+
+        older = await self._paused_run("59")  # an earlier developer run on the issue never counts
+        run_id = await self._paused_run("59")
+        async with await get_session() as session, session.begin():
+            await session.execute(update(TaskRun).where(TaskRun.id == older).values(status="done"))
+        spawned: list[int] = []
+
+        async def spawn_then_raise(*_args: object, **_kwargs: object) -> dict:
+            async with await get_session() as session:
+                async with session.begin():
+                    agent = TaskRun(issue_number="59", role="developer", status="running", pid=os.getpid())
+                    session.add(agent)
+                await session.commit()
+                spawned.append(agent.id)
+            raise OSError("handoff bookkeeping failed after spawn")
+
+        with (
+            patch("sova.runs.lifecycle.start_agent", side_effect=spawn_then_raise),
+            patch("sova.runs.approval._clear_handoff_for_issue") as clear,
+        ):
+            result = await resume_from_approval(run_id)
+
+        assert result == {"run_id": spawned[0], "resumed_from": run_id, "issue": "59", "role": "developer"}
+        assert await self._status(run_id) == "done"
+        clear.assert_called_once()
+
+    async def test_a_cancelled_resume_brings_the_approve_button_back(self) -> None:
+        import asyncio
+        from unittest.mock import patch
+
+        from sova.runs.approval import resume_from_approval
+
+        run_id = await self._paused_run("60")
+
+        with (
+            patch("sova.runs.lifecycle.start_agent", side_effect=asyncio.CancelledError()),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await resume_from_approval(run_id)
+
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_cancellation_during_the_claim_commit_brings_the_approve_button_back(self) -> None:
+        """The commit can apply and the cancel still escape before the caller has the claim: its own rollback runs."""
+        import asyncio
+        from unittest.mock import patch
+
+        from sova.runs import approval
+
+        run_id = await self._paused_run("64")
+        real_get_session = approval.get_session
+        calls = 0
+
+        class _CancelAfterCommit:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            async def __aenter__(self):
+                return await self._inner.__aenter__()
+
+            async def __aexit__(self, *exc: object) -> None:
+                await self._inner.__aexit__(*exc)
+                raise asyncio.CancelledError
+
+        async def get_session(*args: object, **kwargs: object):
+            nonlocal calls
+            calls += 1
+            inner = await real_get_session(*args, **kwargs)
+            return _CancelAfterCommit(inner) if calls == 2 else inner  # the claim's own session
+
+        with (
+            patch.object(approval, "get_session", side_effect=get_session),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await approval.resume_from_approval(run_id)
+
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_cancellation_during_the_baseline_lookup_brings_the_approve_button_back(self) -> None:
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        from sova.runs import approval
+
+        run_id = await self._paused_run("65")
+
+        with (
+            patch.object(approval, "_latest_run_id", new=AsyncMock(side_effect=asyncio.CancelledError)),
+            patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock) as start,
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await approval.resume_from_approval(run_id)
+
+        start.assert_not_called()
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_restore_retries_a_transient_database_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sova.runs import approval
+
+        monkeypatch.setattr(approval, "_RESTORE_RETRY_DELAY_SECONDS", 0)
+        run_id = await self._paused_run("66")
+        run_data, error = await approval._claim_awaiting_approval(run_id, "done")
+        assert error is None
+        real_get_session = approval.get_session
+        failures = [OSError("database is locked")]
+
+        async def flaky(*args: object, **kwargs: object):
+            if failures:
+                raise failures.pop()
+            return await real_get_session(*args, **kwargs)
+
+        monkeypatch.setattr(approval, "get_session", flaky)
+        await approval._restore_awaiting_approval(run_id, run_data["claimed_at"], caller="test")
+
+        assert failures == []
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_second_cancellation_during_the_resume_rollback_cannot_strand_the_run(self) -> None:
+        import asyncio
+        from unittest.mock import patch
+
+        from sova.runs.approval import resume_from_approval
+
+        run_id = await self._paused_run("62")
+        started, rollback_started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def hang(*_args: object, **_kwargs: object) -> dict:
+            started.set()
+            await asyncio.Event().wait()
+            return {}
+
+        async def slow_spawn_check(*_args: object, **_kwargs: object) -> None:
+            rollback_started.set()
+            await release.wait()
+
+        with (
+            patch("sova.runs.lifecycle.start_agent", side_effect=hang),
+            patch("sova.runs.approval._spawned_run_id", side_effect=slow_spawn_check),
+        ):
+            task = asyncio.create_task(resume_from_approval(run_id))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            await asyncio.wait_for(rollback_started.wait(), timeout=5)
+            task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_resume_cannot_restore_a_done_another_writer_stamped(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+
+        from sova.runs.approval import resume_from_approval
+
+        run_id = await self._paused_run("61")
+
+        async def other_done_then_fail(*_args: object, **_kwargs: object) -> dict:
+            async with await get_session() as session, session.begin():
+                (await session.get(TaskRun, run_id)).ended_at = datetime.now(timezone.utc) + timedelta(seconds=1)
+            return {"error": "spawn_failed", "detail": "Agent process died"}
+
+        with patch("sova.runs.lifecycle.start_agent", side_effect=other_done_then_fail):
+            result = await resume_from_approval(run_id)
+
+        assert result["error"] == "spawn_failed"
+        assert await self._status(run_id) == "done"
+
+    async def test_the_claimed_done_run_is_a_source_sova_run_resume_accepts(self) -> None:
+        """The agent's --resume validates the source run's status; the claim leaves it done, which it must accept."""
+        from unittest.mock import patch
+
+        from sova.cli.commands.run import _load_checkpoint
+        from sova.db.models import StepExecution
+        from sova.runs.approval import resume_from_approval
+
+        run_id = await self._paused_run("62")
+        async with await get_session() as session, session.begin():
+            session.add(StepExecution(task_run_id=run_id, step_name="develop", status="passed"))
+            session.add(StepExecution(task_run_id=run_id, step_name="approve", status="awaiting_approval"))
+        checkpoints: list[dict] = []
+
+        async def start(*_args: object, resume_run_id: int, **_kwargs: object) -> dict:
+            # What the spawned `sova run --resume <id>` does first, against the run as the claim left it.
+            checkpoints.append(await _load_checkpoint(resume_run_id, "62"))
+            return {"status": "started", "run_id": run_id + 1}
+
+        with patch("sova.runs.lifecycle.start_agent", side_effect=start):
+            result = await resume_from_approval(run_id)
+
+        assert result["run_id"] == run_id + 1
+        assert "error" not in checkpoints[0]
+        # The paused step is not a completed one, so the resumed run carries on from it.
+        assert checkpoints[0]["completed_steps"] == {"develop"}
+
+    async def test_resume_endpoint_500_when_the_start_raises(self, client: AsyncClient) -> None:
+        """A raising start is no longer an unhandled error: the router still answers 500, and the run goes back."""
+        from unittest.mock import AsyncMock, patch
+
+        run_id = await self._paused_run("63")
+
+        with patch(
+            "sova.runs.lifecycle.start_agent", new_callable=AsyncMock, side_effect=OSError("worktree setup failed")
+        ):
+            resp = await client.post(f"/api/agents/{run_id}/resume-from-approval")
+
+        assert resp.status_code == 500
+        assert resp.json()["detail"] == "Failed to start the developer for issue #63"
+        assert await self._status(run_id) == "awaiting_approval"
+
     async def test_resume_endpoint_500_on_spawn_error(self) -> None:
         """The router returns 500 for generic spawn errors (not 404/409)."""
         from unittest.mock import AsyncMock, patch
@@ -1625,10 +2113,10 @@ class TestApproveResearcherSpec:
             yield path
 
     @staticmethod
-    async def _paused_researcher_run(issue: str = "70") -> int:
+    async def _paused_researcher_run(issue: str = "70", *, pid: int | None = None) -> int:
         async with await get_session() as session:
             async with session.begin():
-                run = TaskRun(issue_number=issue, role="researcher", status="awaiting_approval")
+                run = TaskRun(issue_number=issue, role="researcher", status="awaiting_approval", pid=pid)
                 session.add(run)
             await session.commit()
             return run.id
@@ -1843,28 +2331,78 @@ class TestApproveResearcherSpec:
         assert spec_file.read_text(encoding="utf-8") == self._SPEC
         assert await self._status(run_id) == "awaiting_approval"
 
-    async def test_a_run_that_cannot_be_marked_done_starts_nothing_and_puts_the_spec_back(
-        self, spec_file: Path
-    ) -> None:
-        from unittest.mock import patch
+    async def test_the_run_is_already_done_while_the_spec_and_tracker_are_written(self, spec_file: Path) -> None:
+        """The claim is the done write: no committed state between claim and start is a non-terminal run (#1663)."""
+        run_id = await self._paused_researcher_run(pid=_DEAD_PID)
+        run, start, tracker = self._approve(run_id, start_result={"status": "started", "run_id": run_id + 1})
+        seen: list[str] = []
 
-        from sova.runs.approval import _set_run_status as real_set
+        async def record_status(*_args: object, **_kwargs: object) -> dict:
+            seen.append(await self._status(run_id))
+            return {"status": "started", "run_id": run_id + 1}
 
-        run_id = await self._paused_researcher_run()
-        run, start, _ = self._approve(run_id, start_result={})
+        tracker.transition_state.side_effect = record_status
+        start.side_effect = record_status
 
-        async def done_fails(rid: int, *, expected: str, new: str, ended: bool) -> bool:
-            if new == "done":
-                return False
-            return await real_set(rid, expected=expected, new=new, ended=ended)
+        await run()
 
-        with patch("sova.runs.approval._set_run_status", done_fails):
-            result = await run()
+        assert seen == ["done", "done"]
 
-        assert result["error"] == "run_status"
-        start.assert_not_awaited()
+    async def test_a_dead_run_sweep_during_the_approval_cannot_fail_it(self, spec_file: Path) -> None:
+        """Both sweeps reclassify a non-terminal run with a dead pid; the researcher's pid is dead by the approval.
+
+        On 2026-12-08 the liveness sweep marked the claimed run interrupted mid-approval, the done write then matched
+        nothing, and Approve and start failed with "Failed to mark run N done before starting the developer".
+        """
+        run_id = await self._paused_researcher_run(pid=_DEAD_PID)
+        run, start, tracker = self._approve(run_id, start_result={"status": "started", "run_id": run_id + 1})
+
+        async def sweep(*_args: object) -> None:
+            await _run_dead_run_sweeps()
+
+        tracker.transition_state.side_effect = sweep
+
+        result = await run()
+
+        assert result == {"run_id": run_id + 1, "resumed_from": run_id, "issue": "70", "role": "developer"}
+        start.assert_awaited_once()
+        assert await self._status(run_id) == "done"
+
+    async def test_a_failed_start_after_a_sweep_still_brings_the_approve_button_back(self, spec_file: Path) -> None:
+        run_id = await self._paused_researcher_run(pid=_DEAD_PID)
+        run, _, tracker = self._approve(run_id, start_result={"error": "Maximum concurrent agents reached (1)"})
+
+        async def sweep(*_args: object) -> None:
+            await _run_dead_run_sweeps()
+
+        tracker.transition_state.side_effect = sweep
+
+        result = await run()
+
+        assert result["error"] == "start_failed"
         assert spec_file.read_text(encoding="utf-8") == self._SPEC
         assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_run_moved_by_someone_else_is_left_alone_and_logged(self, spec_file: Path) -> None:
+        """The restore only moves the run back from done: a status another writer set is kept and reported."""
+        from unittest.mock import patch
+
+        run_id = await self._paused_researcher_run()
+
+        async def stop_the_run(*_args: object, **_kwargs: object) -> dict:
+            async with await get_session() as session, session.begin():
+                (await session.get(TaskRun, run_id)).status = "stopped"
+            return {"error": "Maximum concurrent agents reached (1)"}
+
+        run, _, _ = self._approve(run_id, start_error=stop_the_run)
+        with patch("sova.runs.approval.log") as log:
+            result = await run()
+
+        assert result["error"] == "start_failed"
+        assert await self._status(run_id) == "stopped"
+        log.error.assert_any_call(
+            "approval.run_restore_failed", run_id=run_id, caller="approve_spec", found="stopped", unconfirmed=False
+        )
 
     async def test_a_pending_row_left_by_a_start_that_raised_is_no_developer(self, spec_file: Path) -> None:
         """start_agent inserts its row pending and can raise before spawning: no pid, so nothing was started."""
@@ -1903,6 +2441,245 @@ class TestApproveResearcherSpec:
         tracker.transition_state.assert_not_awaited()
         assert spec_file.read_text(encoding="utf-8") == self._SPEC
         assert await self._status(run_id) == "done"
+
+    async def test_the_spec_pages_approval_landing_during_a_failed_start_is_kept(self, spec_file: Path) -> None:
+        """The spec page's Approve finished the run and started a developer while this approval's start failed.
+
+        Its done is not this claim's (another ended_at) and a developer is running: no Approve button comes back,
+        the spec stays approved and the running developer is returned.
+        """
+        from datetime import datetime, timedelta, timezone
+
+        run_id = await self._paused_researcher_run()
+        developer_ids: list[int] = []
+
+        async def spec_page_approves_then_start_fails(*_args: object, **_kwargs: object) -> dict:
+            async with await get_session() as session:
+                async with session.begin():
+                    (await session.get(TaskRun, run_id)).ended_at = datetime.now(timezone.utc) + timedelta(seconds=1)
+                    developer = TaskRun(issue_number="70", role="developer", status="running", pid=os.getpid())
+                    session.add(developer)
+                await session.commit()
+                developer_ids.append(developer.id)
+            return {"error": "Issue #70 already has a running developer"}
+
+        run, _, _ = self._approve(run_id, start_error=spec_page_approves_then_start_fails)
+
+        result = await run()
+
+        assert result == {"run_id": developer_ids[0], "resumed_from": run_id, "issue": "70", "role": "developer"}
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC.replace("draft", "approved")
+        assert await self._status(run_id) == "done"
+
+    async def test_a_done_another_writer_stamped_is_not_restored(self, spec_file: Path) -> None:
+        """A done with an ended_at this claim did not stamp is someone else's: the rollback leaves it and logs it."""
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+
+        run_id = await self._paused_researcher_run()
+
+        async def other_done_then_fail(*_args: object, **_kwargs: object) -> dict:
+            async with await get_session() as session, session.begin():
+                (await session.get(TaskRun, run_id)).ended_at = datetime.now(timezone.utc) + timedelta(seconds=1)
+            return {"error": "Maximum concurrent agents reached (1)"}
+
+        run, _, _ = self._approve(run_id, start_error=other_done_then_fail)
+        with patch("sova.runs.approval.log") as log:
+            result = await run()
+
+        assert result["error"] == "start_failed"
+        assert await self._status(run_id) == "done"
+        log.error.assert_any_call(
+            "approval.run_restore_failed", run_id=run_id, caller="approve_spec", found="done", unconfirmed=False
+        )
+
+    async def test_a_cancelled_approval_puts_the_spec_and_run_back(self, spec_file: Path) -> None:
+        """A cancelled request must not strand the run finished, with no developer and no Approve button."""
+        import asyncio
+
+        run_id = await self._paused_researcher_run()
+        run, _, _ = self._approve(run_id, start_error=asyncio.CancelledError())
+
+        with pytest.raises(asyncio.CancelledError):
+            await run()
+
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    @pytest.mark.parametrize("failing", ["_approval_project_dir", "_spec_exists"])
+    async def test_a_lookup_that_raises_after_the_claim_brings_the_button_back(
+        self, spec_file: Path, failing: str
+    ) -> None:
+        """The run is already claimed done: an exception resolving the project or the spec must put it back."""
+        from unittest.mock import patch
+
+        run_id = await self._paused_researcher_run()
+        run, start, _ = self._approve(run_id, start_result={})
+
+        with patch(f"sova.runs.approval.{failing}", side_effect=OSError("disk gone")):
+            result = await run()
+
+        assert result["error"] == "start_failed"
+        start.assert_not_awaited()
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_an_unexpected_exception_mid_approval_puts_the_spec_and_run_back(self, spec_file: Path) -> None:
+        from unittest.mock import patch
+
+        run_id = await self._paused_researcher_run()
+        run, _, _ = self._approve(run_id, start_result={})
+
+        with patch("sova.runs.approval._start_developer_after_approval", side_effect=RuntimeError("bug")):
+            result = await run()
+
+        assert result["error"] == "start_failed"
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_second_cancellation_during_the_rollback_cannot_strand_the_run(self, spec_file: Path) -> None:
+        """A real task cancelled mid-start, then again while its rollback runs: the rollback still finishes."""
+        import asyncio
+
+        from sova.adapters.base import TaskState
+
+        run_id = await self._paused_researcher_run()
+        started, rollback_started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def hang(*_args: object, **_kwargs: object) -> dict:
+            started.set()
+            await asyncio.Event().wait()
+            return {}
+
+        run, _, tracker = self._approve(run_id, start_error=hang)
+
+        async def transition(_issue: str, state: TaskState) -> None:
+            if state != TaskState.RESEARCHED:  # the rollback's move back to the earlier state
+                rollback_started.set()
+                await release.wait()
+
+        tracker.transition_state.side_effect = transition
+        task = asyncio.create_task(run())
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        await asyncio.wait_for(rollback_started.wait(), timeout=5)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_an_undo_runs_once_when_a_cancellation_follows_an_inner_undo(self, spec_file: Path) -> None:
+        """The start's own undo ran; the outer cancellation handler must not repeat it (a second unapprove errs)."""
+        import asyncio
+        from unittest.mock import patch
+
+        from sova.core import spec_utils
+        from sova.runs import approval
+
+        run_id = await self._paused_researcher_run()
+        run, _, tracker = self._approve(run_id, start_result={"error": "spawn failed"})
+        real_restore = approval._restore_awaiting_approval
+
+        async def restore_then_cancelled(*args: object, **kwargs: object) -> None:
+            await real_restore(*args, **kwargs)
+            raise asyncio.CancelledError
+
+        with (
+            patch.object(approval, "_restore_awaiting_approval", side_effect=restore_then_cancelled),
+            patch.object(spec_utils, "unapprove_spec", wraps=spec_utils.unapprove_spec) as unapprove,
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await run()
+
+        unapprove.assert_called_once()
+        assert tracker.transition_state.await_count == 2  # the move, and one move back
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_cancellation_during_the_tracker_move_puts_the_tracker_state_back(self, spec_file: Path) -> None:
+        """The adapter writes the state label before it moves the board item, so an interrupted move may have landed."""
+        import asyncio
+
+        from sova.adapters.base import TaskState
+
+        run_id = await self._paused_researcher_run()
+        run, _, tracker = self._approve(run_id, start_result={"status": "started", "run_id": run_id + 1})
+
+        async def transition(_issue: str, state: TaskState) -> None:
+            if state == TaskState.RESEARCHED:
+                raise asyncio.CancelledError
+
+        tracker.transition_state.side_effect = transition
+
+        with pytest.raises(asyncio.CancelledError):
+            await run()
+
+        assert [call.args[1] for call in tracker.transition_state.await_args_list] == [
+            TaskState.RESEARCHED,
+            TaskState.TRIAGED,
+        ]
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_a_spec_write_still_running_when_the_approval_is_cancelled_is_put_back(self, spec_file: Path) -> None:
+        """The worker thread outlives the cancelled await: the rollback waits for its write, then reads the spec."""
+        import asyncio
+        import threading
+        from unittest.mock import patch
+
+        from sova.core import spec_utils
+
+        run_id = await self._paused_researcher_run()
+        run, _, _ = self._approve(run_id, start_result={"status": "started", "run_id": run_id + 1})
+        entered, release = threading.Event(), threading.Event()
+        real_approve = spec_utils.approve_spec
+
+        def slow_approve(*args: object, **kwargs: object) -> dict:
+            entered.set()
+            release.wait(timeout=5)
+            return real_approve(*args, **kwargs)
+
+        with patch.object(spec_utils, "approve_spec", slow_approve):
+            task = asyncio.create_task(run())
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            asyncio.get_running_loop().call_later(0.2, release.set)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+        assert spec_file.read_text(encoding="utf-8") == self._SPEC
+        assert await self._status(run_id) == "awaiting_approval"
+
+    async def test_the_spec_pages_approval_marks_the_run_approved_too(self, spec_file: Path) -> None:
+        from sova.db.models import APPROVAL_CLAIMED_KEY
+        from sova.runs.approval import complete_awaiting_approval_by_issue
+
+        run_id = await self._paused_researcher_run()
+
+        assert await complete_awaiting_approval_by_issue("70", "done") == run_id
+
+        async with await get_session() as session:
+            run = await session.get(TaskRun, run_id)
+            assert run.status == "done"
+            assert run.assessment_json == {APPROVAL_CLAIMED_KEY: True}
+
+    async def test_the_claim_marks_the_run_approved_so_its_exit_summary_stays_silent(self, spec_file: Path) -> None:
+        """A paused process exiting after the approval finds the marker and sends no extra finish notice (#1663)."""
+        from sova.db.models import APPROVAL_CLAIMED_KEY
+
+        run_id = await self._paused_researcher_run()
+        run, _, _ = self._approve(run_id, start_result={"status": "started", "run_id": run_id + 1})
+
+        await run()
+
+        async with await get_session() as session:
+            assert (await session.get(TaskRun, run_id)).assessment_json == {APPROVAL_CLAIMED_KEY: True}
 
     async def test_a_missing_spec_resumes_the_run_so_a_spec_gets_written(self, spec_file: Path) -> None:
         """No spec to approve: approving can never succeed, so resume (SpecStep writes one) instead of a dead button."""

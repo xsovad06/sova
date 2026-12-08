@@ -296,6 +296,44 @@ class TestDuplicateAgentPrevention:
         assert cmd_parts[cmd_parts.index("--role") + 1] == "developer"
         assert "--canonical-role" in cmd_parts
 
+    async def test_a_cancellation_after_the_spawn_still_records_the_childs_pid(self) -> None:
+        """A cancelled start must not leave a running child with no pid, or an approval restores its button (#1663)."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.pool import ProjectAgents
+
+        pa = ProjectAgents()
+        mock_process = MagicMock()
+        mock_process.pid = 12345
+        in_write = asyncio.Event()
+        written: list[int] = []
+
+        async def slow_pid_write(run_id: int, pid: int, project_dir: object) -> None:
+            in_write.set()
+            await asyncio.sleep(0.05)
+            written.append(pid)
+
+        with (
+            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
+            patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process),
+            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
+            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
+            patch.object(agent_lifecycle, "_update_task_run_pid", side_effect=slow_pid_write),
+            patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock),
+            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
+            patch("sova.runs.lifecycle.OutputWriter"),
+        ):
+            task = asyncio.ensure_future(start_agent("99", role="developer"))
+            await asyncio.wait_for(in_write.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert written == [12345]
+
     async def test_start_agent_uses_runtime_for_non_pipeline_roles(self) -> None:
         """The custom role goes through runtime.spawn(), never spawn_direct()."""
         from unittest.mock import AsyncMock, MagicMock, patch
