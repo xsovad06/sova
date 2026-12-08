@@ -41,6 +41,7 @@ from sova.llm.client import RUN_MODEL_OVERRIDE_ENV
 from sova.runs import hooks
 from sova.runs.adopt import hold_spawn_claim
 from sova.runs.approval import (
+    _finish_despite_cancellation,
     _link_run_to_lifecycle,
 )
 from sova.runs.context import (
@@ -887,7 +888,9 @@ async def start_agent(
                     stream_reader_drain_timeout = None
 
         pid = process.pid
-        await _update_task_run_pid(run_id, pid, project_dir)
+        # The child is running: a cancellation here must not leave its pid unrecorded, or an approval's rollback finds
+        # no live run and puts the Approve button back beside a running agent (#1663). The write finishes first.
+        await _finish_despite_cancellation(_update_task_run_pid(run_id, pid, project_dir))
         await _update_task_run_output_path(run_id, str(output_dir / f"{run_id}.stdout"), project_dir)
 
         # Link to lifecycle (only for issue-based runs)
