@@ -157,7 +157,7 @@ class RoutedSpend:
 ADDRESS_CYCLE_KEY = "address_cycle"
 # The keys of an addressed finding a resume needs to post its summary: its refs (its own and its other copies'),
 # its thread, and its action or open assessment row.
-_PERSISTED_FINDING_KEYS = ("ref", "thread_id", "action", "needs_assessment", "duplicate_refs")
+_PERSISTED_FINDING_KEYS = ("ref", "thread_id", "action", "needs_assessment", "assessment_reason", "duplicate_refs")
 # Key in TaskRun.assessment_json holding the run's tier and its source ({"tier": ..., "source": ...}), for analysis;
 # a resume never reads it back, because AssessStep re-runs whenever the routing state is missing.
 COMPLEXITY_KEY = "complexity"
@@ -280,6 +280,29 @@ class ExecutionContext:
     # Set by ResolveReviewThreadsStep once it has posted the cycle's ``sova-addressed`` summary, so a
     # resumed run that re-executes the step never posts a second marker (each marker counts as a cycle).
     address_summary_posted: bool = False
+    # Names this address cycle (set once by AddressReviewStep, kept across a retry or resume). Its summary carries
+    # it in a hidden marker, so a retried or resumed ResolveReviewThreadsStep finds the summary it already posted
+    # on GitHub and rewrites it instead of posting a second round marker.
+    address_cycle_id: str = ""
+    # Set by AddressReviewStep when the cycle drained the pending-docs queue, so the summary states a push that
+    # carried deferred documentation only when it knows that.
+    address_docs_drained: bool = False
+    # The agent's decision on each finding it was given ({ref, status, evidence, reply, fingerprint, followup,
+    # checked_head, checked_tree}), validated by AddressReviewStep, and the entries it rejected (an unknown or
+    # repeated ref, a bad status). ``checked_tree`` is the tree the agent's checked worktree became, so a later
+    # change to the code invalidates the decision. Persisted with the cycle record, so a resumed or retried
+    # ResolveReviewThreadsStep re-applies the same decisions.
+    address_decisions: list[dict] = field(default_factory=list)
+    address_decision_errors: list[str] = field(default_factory=list)
+    # The tree a later step of the cycle (rearrange_commits, validate) left HEAD at when it differs from the tree the
+    # decisions were checked at, mapped to that step's name, so a decision a commit hook, an autofix or a pre-push
+    # fix invalidated is reported as such rather than as an unexplained code change.
+    address_tree_changes: dict[str, str] = field(default_factory=dict)
+    # Set by ResolveReviewThreadsStep: the code result (``pushed`` or ``unchanged``) apart from the GitHub write
+    # result (``ok`` or ``failed``, with the failed writes and the findings left open), so a fix that landed is
+    # never reported as a failed fix, nor a failed write as success. ``pushed_head`` (with the ``cycle_id`` it
+    # belongs to) keeps the head this cycle pushed, so a rerun after the branch moved on still reports the push.
+    address_outcome: dict = field(default_factory=dict)
 
     # Set by ConfidenceScoreStep, read by HandoffToReviewerStep for score-based routing.
     confidence_score: int | None = None
@@ -635,7 +658,13 @@ class ExecutionContext:
         return {
             "base_head": self.address_cycle_base_head,
             "summary_posted": self.address_summary_posted,
+            "cycle_id": self.address_cycle_id,
+            "docs_drained": self.address_docs_drained,
             "thread_ids": list(self.addressed_review_thread_ids),
+            "decisions": list(self.address_decisions),
+            "decision_errors": list(self.address_decision_errors),
+            "tree_changes": dict(self.address_tree_changes),
+            "outcome": dict(self.address_outcome),
             "findings": [
                 {
                     "file": f.get("file"),
@@ -657,12 +686,24 @@ class ExecutionContext:
         findings = state.get("findings")
         self.address_cycle_base_head = str(state.get("base_head") or "")
         self.address_summary_posted = state.get("summary_posted") is True
+        self.address_cycle_id = str(state.get("cycle_id") or "")
+        self.address_docs_drained = state.get("docs_drained") is True
         self.addressed_review_thread_ids = (
             [t for t in thread_ids if isinstance(t, str)] if isinstance(thread_ids, list) else []
         )
         self.addressed_review_findings = (
             [f for f in findings if isinstance(f, dict)] if isinstance(findings, list) else []
         )
+        decisions = state.get("decisions")
+        self.address_decisions = [d for d in decisions if isinstance(d, dict)] if isinstance(decisions, list) else []
+        errors = state.get("decision_errors")
+        self.address_decision_errors = [e for e in errors if isinstance(e, str)] if isinstance(errors, list) else []
+        changes = state.get("tree_changes")
+        self.address_tree_changes = (
+            {str(k): str(v) for k, v in changes.items() if k and v} if isinstance(changes, dict) else {}
+        )
+        outcome = state.get("outcome")
+        self.address_outcome = outcome if isinstance(outcome, dict) else {}
         self.address_cycle_recorded = True
 
     @property

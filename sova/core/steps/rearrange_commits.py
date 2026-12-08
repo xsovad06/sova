@@ -21,7 +21,7 @@ from pathlib import Path
 
 from sova.core.agent_dispatch import dispatch_command
 from sova.core.context import ExecutionContext
-from sova.core.steps._commit_fold import _changed_paths, _head_sha, _resolve_base_ref
+from sova.core.steps._commit_fold import _changed_paths, _head_sha, _resolve_base_ref, note_address_tree_change
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.core.steps.commit import is_agent_artifact
 from sova.git.artifact_exclusions import EXCLUDED_PATHSPECS as _EXCLUDED_PATHSPECS
@@ -78,7 +78,7 @@ class RearrangeCommitsStep(BaseStep):
         log.info("step.rearrange_commits", branch=ctx.branch_name, base=ctx.base_branch)
 
         if ctx.config.agent.runtime == "codex":
-            return await self._amend_from_host(ctx)
+            return await self._noted(ctx, await self._amend_from_host(ctx))
 
         cwd = ctx.working_dir
         base = ctx.base_branch
@@ -106,7 +106,7 @@ class RearrangeCommitsStep(BaseStep):
                 error="git operation in progress before rearranging",
             )
         try:
-            return await self._dispatch_and_check(ctx, cwd, start)
+            return await self._noted(ctx, await self._dispatch_and_check(ctx, cwd, start))
         except asyncio.CancelledError:
             # The engine's hard step timeout and SIGTERM both cancel the step, during the agent or during the
             # output checks after it. Restore first, or the engine's partial-work commit lands on a branch the
@@ -117,6 +117,12 @@ class RearrangeCommitsStep(BaseStep):
                 ctx.partial_work_blocked = self._failure_summary("Rearrange restore failed", restore)
                 log.error("step.rearrange_commits.cancelled_unrestored", detail=ctx.partial_work_blocked)
             raise
+
+    async def _noted(self, ctx: ExecutionContext, result: StepResult) -> StepResult:
+        """``result``, after recording a tree the fold left that the address decisions were not checked at."""
+        if result.success:
+            await note_address_tree_change(ctx, self.name)
+        return result
 
     async def _dispatch_and_check(self, ctx: ExecutionContext, cwd: Path, start: _Position) -> StepResult:
         """Run /rearrange-commits, then fail the attempt from the pre-step state when it left the branch broken."""

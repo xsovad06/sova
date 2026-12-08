@@ -12,11 +12,12 @@ import pytest
 from structlog.testing import capture_logs
 
 from sova.adapters.review_threads import (
+    Disposition,
     ReviewFinding,
     ReviewSnapshot,
-    _cycle_handled_refs,
     _fullsend_encoded,
     build_findings,
+    effective_dispositions,
     fetch_pr_comments,
     fetch_pr_reviews,
     handoff_ref,
@@ -359,16 +360,6 @@ class TestOneHandoffPerPr:
         refs = {"review:1#2@0123abcd", "comment:30#f_abc", "comment:30#2@0123abcd", handoff_ref({"file": "x.py"})}
         assert parse_handled_refs(handled_marker(refs)) == refs
 
-    def test_a_pushed_cycle_records_its_addressed_claims(self) -> None:
-        findings = [
-            {"ref": "thread:T1", "thread_id": "T1"},
-            {"ref": "comment:30#f_abc"},
-            {"ref": "handoff:0123456789ab"},
-            {"ref": "review:1@0123abcd", "thread_id": "T2"},
-            {"ref": "comment:31#f_x", "needs_assessment": True},
-        ]
-        assert _cycle_handled_refs(findings, {"T2"}) == {"comment:30#f_abc", "handoff:0123456789ab"}
-
 
 class TestTheStepActsOnTrustedCopies:
     def _finding(self, ref: str, author: str, association: str, duplicate_of: str = "") -> ReviewFinding:
@@ -407,7 +398,13 @@ class TestTheStepActsOnTrustedCopies:
         assert findings[0]["duplicate_refs"] == ["review:2@aaaaaaaa", "review:3@aaaaaaaa"]
         listed = [f.ref for f in snapshot.findings if not f.duplicate_of]
         assert [f["ref"] for f in findings] == listed
-        assert _cycle_handled_refs(findings, set()) == {"comment:1@aaaaaaaa", "review:2@aaaaaaaa", "review:3@aaaaaaaa"}
+        # The claim's one decision, under its own ref, covers every copy.
+        decision = Disposition("comment:1@aaaaaaaa", "fixed", "a" * 40, "x.py:1")
+        assert set(effective_dispositions(snapshot.findings, [decision])) == {
+            "comment:1@aaaaaaaa",
+            "review:2@aaaaaaaa",
+            "review:3@aaaaaaaa",
+        }
 
     async def test_a_claim_no_trusted_author_made_is_one_assessment_row(self, tmp_path: Path) -> None:
         from sova.core.steps.address_review import _load_all_findings
@@ -615,3 +612,27 @@ class TestTheStepReadsThePrHead:
         ):
             await _load_all_findings(ctx)
         read.assert_not_awaited()
+
+
+class TestListingMerge:
+    async def test_a_later_listing_keeps_the_fingerprints_of_a_finding_it_no_longer_shows(self, tmp_path: Path) -> None:
+        from sova.cli.commands import finish_address
+
+        path = tmp_path / "sova-findings-7.json"
+        with patch.object(finish_address, "_listing_path", new=AsyncMock(return_value=path)):
+            await finish_address._save_listing(7, "a" * 40, {"thread:T1": {"fingerprint": "f1", "followup": ""}})
+            await finish_address._save_listing(7, "b" * 40, {"thread:T2": {"fingerprint": "f2", "followup": ""}})
+            merged = await finish_address._load_listing(7)
+
+        assert set(merged) == {"thread:T1", "thread:T2"}
+
+    async def test_a_relisted_finding_takes_its_new_fingerprints(self, tmp_path: Path) -> None:
+        from sova.cli.commands import finish_address
+
+        path = tmp_path / "sova-findings-7.json"
+        with patch.object(finish_address, "_listing_path", new=AsyncMock(return_value=path)):
+            await finish_address._save_listing(7, "a" * 40, {"thread:T1": {"fingerprint": "old", "followup": ""}})
+            await finish_address._save_listing(7, "b" * 40, {"thread:T1": {"fingerprint": "new", "followup": ""}})
+            merged = await finish_address._load_listing(7)
+
+        assert merged["thread:T1"]["fingerprint"] == "new"

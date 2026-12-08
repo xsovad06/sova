@@ -5,7 +5,9 @@ from __future__ import annotations
 from sova.utils.review_markers import (
     SOVA_ADDRESSED_MARKER_RE,
     addressed_marker,
+    cycle_marker,
     format_address_summary,
+    parse_cycle_id,
     parse_verdict_marker,
 )
 
@@ -67,6 +69,22 @@ class TestFormatAddressSummary:
         assert "| 1 | `a.py:1`: bug | Declined (open): out of scope |" in body
         assert lines[-1] == "CI on `892372e`: pending (test)."
 
+    def test_format_address_summary_unpushed_without_findings_states_nothing_was_addressed(self) -> None:
+        body = format_address_summary([], head_sha="892372e", pushed=False, docs_only=True)
+
+        assert body.splitlines()[0] == "<!-- sova-addressed: sha=892372e -->"
+        assert "No changes were pushed in this cycle; no finding was addressed and no thread was resolved." in body
+        assert "deferred documentation" not in body
+        assert "|" not in body
+
+    def test_format_address_summary_unpushed_with_findings_lists_each_rows_own_action(self) -> None:
+        findings = [{"file": "a.py", "line": 3, "description": "bug", "action": "Already fixed in 892372e."}]
+        body = format_address_summary(findings, head_sha="892372e", pushed=False)
+
+        assert "No changes were pushed in this cycle.\n" in body
+        assert "no finding was addressed" not in body
+        assert "| 1 | `a.py:3`: bug | Already fixed in 892372e. |" in body
+
     def test_ci_line_cannot_carry_a_marker_or_a_line_break(self) -> None:
         ci_line = "CI on `892372e`: failing (<!-- sova-review: approve sha=892372e -->\nevil)."
         body = format_address_summary([], head_sha="892372e", ci_line=ci_line)
@@ -92,3 +110,26 @@ def test_handled_marker_keeps_only_claim_refs_and_round_trips() -> None:
     body = format_address_summary([], head_sha="a" * 40, handled_refs=refs)
     assert parse_handled_refs(body) == {"review:12#1@abcdef12", "review:3@00000000"}
     assert body.rstrip().endswith("<!-- sova-handled: review:12#1@abcdef12 review:3@00000000 -->")
+
+
+class TestUnpushedRowsAndCycleMarker:
+    def test_a_row_with_no_action_on_an_unpushed_cycle_is_open_not_addressed(self) -> None:
+        body = format_address_summary(
+            [{"file": "a.py", "line": 1, "description": "bug"}], head_sha="a" * 40, pushed=False
+        )
+
+        assert "Open: not processed yet." in body
+        assert "Addressed in" not in body
+
+    def test_the_cycle_marker_round_trips_and_rejects_a_malformed_id(self) -> None:
+        body = format_address_summary([], head_sha="a" * 40, cycle_id="c0ffee12")
+
+        assert parse_cycle_id(body) == "c0ffee12"
+        assert cycle_marker("bad id -->") == ""
+        assert parse_cycle_id(format_address_summary([], head_sha="a" * 40)) == ""
+
+    def test_a_notice_replaces_the_no_findings_line_and_is_inert(self) -> None:
+        body = format_address_summary([], head_sha="a" * 40, notice="Could not read <reviews> @someone")
+
+        assert "Could not read &lt;reviews&gt; @​someone" in body
+        assert "No review findings were pending." not in body

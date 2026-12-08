@@ -20,16 +20,21 @@ from sova.adapters.review_threads import (
     SUMMARY_UPDATED,
     Disposition,
     DispositionsError,
+    ReviewFinding,
     ReviewSnapshot,
+    RoundContext,
     apply_dispositions,
     build_findings,
+    claim_fingerprint,
     dismiss_bot_reviews,
     dismiss_verified_reviews,
+    effective_dispositions,
     fetch_pr_reviews,
     fetch_review_snapshot,
-    finish_address_cycle,
+    followup_fingerprint,
     format_thread_reply,
     handoff_ref,
+    head_summary_handled_refs,
     load_dispositions,
     merge_handoff,
     parse_dispositions,
@@ -37,6 +42,7 @@ from sova.adapters.review_threads import (
     stale_dispositions,
     thread_already_replied,
     unknown_refs,
+    verify_decisions,
 )
 from sova.cli.app import app
 from sova.config.models import ProjectConfig
@@ -53,7 +59,7 @@ from sova.git.head_ci import (
 )
 from sova.git.pr import CheckConclusion, CheckStatus, CICheck, UnknownCommitError
 from sova.ipc.handoff import DashboardHandoff, read_pr_handoff, write_handoff_file
-from sova.utils.review_markers import format_address_summary
+from sova.utils.review_markers import format_address_summary, handled_marker, parse_handled_refs
 from tests.process_fakes import FakeGh
 
 _HEAD = "892372e3512475e42638ffe7cab9a14d0734a2b5"
@@ -355,6 +361,7 @@ async def _apply(
     ci: HeadCiState | None = None,
     allow_dismiss: tuple[int, ...] = (),
     amend_round: bool = False,
+    **extra: object,
 ):
     ci = ci or HeadCiState(FAILING, failing=("lint",))
     adapter = adapter or _adapter()
@@ -378,7 +385,7 @@ async def _apply(
             ci=ci.to_dict(),
             ci_passing=ci.passing,
             allow_dismiss=allow_dismiss,
-            amend_round=amend_round,
+            round_ctx=RoundContext(amend_round=amend_round, **extra),
         )
     return outcome, adapter, reply, resolve, run
 
@@ -1266,100 +1273,280 @@ class TestFetchSnapshot:
 
 
 # ---------------------------------------------------------------------------
-# The pipeline's cycle
+# The pipeline's per-finding decisions
 # ---------------------------------------------------------------------------
 
 
-class TestPipelineCycle:
-    async def _cycle(
-        self,
-        *,
-        threads: list[dict] | None,
-        resolve: bool = True,
-        findings: list[dict] | None = None,
-        prior: AsyncMock | None = None,
-        adapter: AsyncMock | None = None,
-    ):
-        adapter = adapter or _adapter()
-        with (
-            patch(f"{_EXT}.fetch_review_threads", new=AsyncMock(return_value=threads)),
-            patch(f"{_EXT}.reply_to_review_thread", new=AsyncMock(return_value=True)),
-            patch(f"{_EXT}.resolve_review_thread", new=AsyncMock(return_value=resolve)),
-            patch("sova.adapters.review_threads.fetch_pr_reviews", new=prior or AsyncMock(return_value=[])),
-        ):
-            result = await finish_address_cycle(
-                adapter=adapter,
-                repo="o/r",
-                pr_number=7,
-                github_user=_ME,
-                head_sha=_HEAD,
-                head_moved=True,
-                thread_ids=["T1"],
-                findings=findings
-                if findings is not None
-                else [{"file": "a.py", "description": "bug", "thread_id": "T1"}],
+_TREE = "3333333333333333333333333333333333333333"
+
+
+def _decision(finding: ReviewFinding, status: str = "fixed", **overrides: object) -> dict:
+    return {
+        "ref": finding.ref,
+        "status": status,
+        "evidence": "a.py:3 guards it",
+        "reply": "",
+        "fingerprint": claim_fingerprint(finding),
+        "followup": followup_fingerprint(finding),
+        "checked_head": _HEAD,
+        "checked_tree": _TREE,
+        **overrides,
+    }
+
+
+def _verify(decisions: list[dict], snapshot: ReviewSnapshot, *, pushed: bool = True, **heads: object):
+    kwargs = {"head_sha": _HEAD, "local_head": _HEAD, "local_tree": _TREE, **heads}
+    return verify_decisions(decisions, snapshot, pushed=pushed, **kwargs)
+
+
+class TestPipelineDecisions:
+    def test_a_fingerprint_ignores_the_line_and_formatting_but_not_the_wording(self) -> None:
+        base = ReviewFinding(ref="thread:T1", kind="thread", author="h", author_is_bot=False, body="Fix this.", line=3)
+        moved = ReviewFinding(ref="thread:T1", kind="thread", author="h", author_is_bot=False, body="fix  THIS", line=9)
+        edited = ReviewFinding(ref="thread:T1", kind="thread", author="h", author_is_bot=False, body="Fix that.")
+
+        assert claim_fingerprint(base) == claim_fingerprint(moved)
+        assert claim_fingerprint(base) != claim_fingerprint(edited)
+
+    def test_a_followup_digest_counts_a_new_objection_but_not_thanks(self) -> None:
+        def finding(reply: str) -> ReviewFinding:
+            return ReviewFinding(ref="thread:T1", kind="thread", author="h", author_is_bot=False, body="b", reply=reply)
+
+        assert followup_fingerprint(finding("")) == ""
+        assert followup_fingerprint(finding("Thanks, looks good!")) == ""
+        assert followup_fingerprint(finding("Still broken, see b.py")) != ""
+
+    def test_decisions_on_the_verified_head_become_dispositions_bound_to_it(self) -> None:
+        snapshot = _snapshot([_thread("T1"), _thread("T2", path="b.py")], [])
+        t1, t2 = snapshot.findings
+        valid, pending = _verify(
+            [_decision(t1), _decision(t2, "declined", reply="UTC by contract.")], snapshot, head_sha=_HEAD.upper()
+        )
+
+        assert [(d.ref, d.status, d.checked_head) for d in valid] == [
+            ("thread:T1", "fixed", _HEAD),
+            ("thread:T2", "declined", _HEAD),
+        ]
+        assert pending == {}
+
+    @pytest.mark.parametrize(
+        ("heads", "reason"),
+        [
+            ({"local_head": _OLD}, f"the PR head moved to {_HEAD[:7]} after the decision: re-assess"),
+            ({"local_head": None}, "the local head could not be read: re-assess"),
+            ({"local_tree": None}, "the local head could not be read: re-assess"),
+        ],
+    )
+    def test_a_head_that_moved_or_cannot_be_read_invalidates_every_decision(self, heads: dict, reason: str) -> None:
+        snapshot = _snapshot([_thread("T1")], [])
+        valid, pending = _verify([_decision(snapshot.findings[0])], snapshot, **heads)
+
+        assert valid == []
+        assert pending == {"thread:T1": reason}
+
+    @pytest.mark.parametrize(
+        ("decision", "pushed", "reason"),
+        [
+            ({"fingerprint": "0" * 16}, True, "the claim changed after the decision: re-assess"),
+            ({}, False, "reported fixed, but no change was pushed"),
+            (
+                {"checked_tree": "4" * 40},
+                True,
+                f"the code changed after the decision was checked at {_HEAD[:7]}: re-assess",
+            ),
+        ],
+    )
+    def test_a_decision_that_no_longer_holds_stays_open(self, decision: dict, pushed: bool, reason: str) -> None:
+        snapshot = _snapshot([_thread("T1")], [])
+        valid, pending = _verify([_decision(snapshot.findings[0], **decision)], snapshot, pushed=pushed)
+
+        assert valid == []
+        assert pending == {"thread:T1": reason}
+
+    def test_a_reviewer_reply_after_the_decision_reopens_it_for_re_assessment(self) -> None:
+        """The agent decided on the thread; then its reviewer pushed back before the step wrote anything."""
+        decided = _decision(_snapshot([_thread("T1")], []).findings[0])
+        pushed_back = _snapshot([_thread("T1", last="Still broken, see b.py:4.", last_author="human")], [])
+        valid, pending = _verify([decided], pushed_back)
+
+        assert valid == []
+        assert pending == {"thread:T1": "the reviewer replied after the decision: re-assess"}
+
+    def test_sovas_own_reply_hiding_the_followup_it_answered_is_no_change(self) -> None:
+        """A retry after the reply landed but the resolve failed: SOVA's reply is now the thread's last word."""
+        answered = _snapshot([_thread("T1", last="Still broken, see b.py:4.", last_author="human")], [])
+        decided = _decision(answered.findings[0])
+        retried = _snapshot([_thread("T1", last=format_thread_reply(_HEAD))], [])
+        valid, pending = _verify([decided], retried)
+
+        assert [d.ref for d in valid] == ["thread:T1"]
+        assert pending == {}
+
+    @pytest.mark.parametrize(
+        ("malformed", "reason"),
+        [
+            ({"evidence": ""}, "the decision cites no file, test or commit as evidence: re-assess"),
+            ({"evidence": "done"}, "the decision cites no file, test or commit as evidence: re-assess"),
+            ({"status": "done"}, "the recorded decision has no valid status: re-assess"),
+            ({"fingerprint": ""}, "the decision carries no claim fingerprint: re-assess"),
+            ({"checked_tree": ""}, "no checked commit was recorded for the decision: re-assess"),
+        ],
+    )
+    def test_a_malformed_decision_is_pending_never_valid(self, malformed: dict, reason: str) -> None:
+        snapshot = _snapshot([_thread("T1")], [])
+        valid, pending = _verify([_decision(snapshot.findings[0], **malformed)], snapshot)
+
+        assert valid == []
+        assert pending == {"thread:T1": reason}
+
+    def test_already_fixed_needs_no_push_and_a_vanished_ref_is_dropped(self) -> None:
+        snapshot = _snapshot([_thread("T1")], [])
+        gone = {**_decision(snapshot.findings[0]), "ref": "thread:GONE"}
+        valid, pending = _verify([_decision(snapshot.findings[0], "already_fixed"), gone], snapshot, pushed=False)
+
+        assert [(d.ref, d.status) for d in valid] == [("thread:T1", "already_fixed")]
+        assert pending == {}
+
+    def test_a_closed_threads_claim_is_still_checked(self) -> None:
+        decided = _decision(_snapshot([_thread("T1")], []).findings[0])
+        edited_then_resolved = _snapshot([_thread("T1", body="fix that instead", resolved=True)], [])
+        valid, pending = _verify([decided], edited_then_resolved)
+
+        assert valid == []
+        assert pending == {"thread:T1": "the claim changed after the decision: re-assess"}
+
+    async def test_a_thread_a_person_resolved_is_recorded_without_a_write(self) -> None:
+        resolved = _thread("T1", resolved=True, last="Closing this.", last_author="maintainer")
+        snapshot = _snapshot([resolved], [])
+        outcome, adapter, reply, resolve, _ = await _apply(snapshot, [_disp("thread:T1")], reply_on_closed=False)
+
+        assert outcome.ok
+        reply.assert_not_awaited()
+        resolve.assert_not_awaited()
+        assert outcome.handled[0]["note"] == "thread already resolved"
+        assert "Already resolved." in adapter.post_pr_review.call_args.kwargs["body"]
+
+    async def test_a_pending_reason_is_the_open_rows_action(self) -> None:
+        snapshot = _snapshot([_thread("T1"), _thread("T2", path="b.py")], [])
+        outcome, adapter, reply, _, _ = await _apply(
+            snapshot, [], pending={"thread:T1": "the claim changed after the decision: re-assess"}
+        )
+
+        reply.assert_not_awaited()
+        assert [(r["ref"], r["reason"]) for r in outcome.remaining] == [
+            ("thread:T1", "the claim changed after the decision: re-assess"),
+            ("thread:T2", "unprocessed"),
+        ]
+        body = adapter.post_pr_review.call_args.kwargs["body"]
+        assert "Open: the claim changed after the decision: re-assess." in body
+        assert "Open: not processed yet." in body
+
+    async def test_a_duplicate_of_a_duplicate_follows_its_roots_pending_reason(self) -> None:
+        def finding(ref: str, duplicate_of: str = "") -> ReviewFinding:
+            return ReviewFinding(
+                ref=ref, kind="summary", author="h", author_is_bot=False, body=f"b {ref}", duplicate_of=duplicate_of
             )
-        posted = adapter.post_pr_review.call_args
-        return result, posted.kwargs["body"] if posted else None
 
-    async def test_a_failed_resolve_is_shown_open_and_reported(self) -> None:
-        result, body = await self._cycle(threads=[_thread("T1")], resolve=False)
+        snapshot = ReviewSnapshot(
+            findings=[finding("a"), finding("b", "a"), finding("c", "b")], threads={}, reviews=[], sova_login=_ME
+        )
+        outcome, _, _, _, _ = await _apply(snapshot, [], pending={"a": "stale: re-assess"})
 
-        assert result.success
-        assert (result.replied, result.resolved) == (1, 0)
-        assert result.summary == "1 thread left open (the reply or resolve failed), address summary posted"
-        assert "Open: the thread reply or resolve failed." in body
+        assert {r["ref"]: r["reason"] for r in outcome.remaining} == {
+            "a": "stale: re-assess",
+            "b": "stale: re-assess",
+            "c": "stale: re-assess",
+        }
 
-    async def test_an_unreadable_thread_list_leaves_every_thread_open(self) -> None:
-        result, body = await self._cycle(threads=None)
+    async def test_an_unpushed_new_round_posts_its_own_summary_listing_each_decision(self) -> None:
+        on_head = {**_review(9, _ME, f"<!-- sova-addressed: sha={_HEAD} -->", state="COMMENTED")}
+        snapshot = _snapshot([_thread("T1")], [on_head])
+        outcome, adapter, _, resolve, run = await _apply(
+            snapshot, [_disp("thread:T1", "already_fixed")], pushed=False, new_round=True, cycle_id="c1"
+        )
 
-        assert (result.replied, result.resolved) == (0, 0)
-        assert "1 thread left open" in result.summary
-        assert "Open: the thread reply or resolve failed." in body
-
-    async def test_a_resolved_cycle_reports_its_threads(self) -> None:
-        result, body = await self._cycle(threads=[_thread("T1")])
-
-        assert result.summary == "1 thread resolved, address summary posted"
-        assert f"Addressed in {_HEAD[:7]}." in body
-
-    async def test_a_marker_already_on_the_head_is_not_posted_again(self) -> None:
-        prior = AsyncMock(return_value=[_review(9, _ME, f"<!-- sova-addressed: sha={_HEAD} -->", state="COMMENTED")])
-        result, body = await self._cycle(threads=[_thread("T1")], prior=prior)
-
-        assert result.success
-        assert body is None
-
-    async def test_an_unreadable_review_list_on_a_moved_head_is_retried_once_then_posts_nothing(self) -> None:
-        """Posting blind could add a second marker for the head (a resumed run), which burns a budget round."""
-        prior = AsyncMock(side_effect=[None, RuntimeError("gh exploded")])
-        adapter = _adapter()
-        adapter.get_pr_reviews = AsyncMock(return_value=[])
-        result, body = await self._cycle(threads=[_thread("T1")], prior=prior, adapter=adapter)
-
-        assert prior.await_count == 2
-        assert not result.success
-        assert not result.summary_posted
-        assert body is None
-        assert "not posted" in result.summary
-
-    async def test_a_marker_another_login_pasted_neither_suppresses_nor_counts(self) -> None:
-        pasted = _review(9, "someone", f"<!-- sova-addressed: sha={_HEAD} -->", state="COMMENTED")
-        result, body = await self._cycle(threads=[_thread("T1")], prior=AsyncMock(return_value=[pasted]))
-
-        assert result.summary_posted
-        assert "## Address Review: Round 1" in body
-
-    async def test_a_retried_review_read_counts_the_round(self) -> None:
-        earlier = _review(9, _ME, f"<!-- sova-addressed: sha={_OLD} -->", state="COMMENTED")
-        prior = AsyncMock(side_effect=[None, [earlier]])
-        _, body = await self._cycle(threads=[_thread("T1")], prior=prior)
-
+        assert outcome.ok
+        resolve.assert_awaited_once()
+        assert not any("reviews/9" in " ".join(c.args) for c in run.await_args_list)
+        body = adapter.post_pr_review.call_args.kwargs["body"]
         assert "## Address Review: Round 2" in body
+        assert "No changes were pushed in this cycle." in body
+        assert f"Already fixed at {_HEAD[:7]}." in body
+        assert "<!-- sova-cycle: c1 -->" in body
 
-    async def test_a_moved_head_with_no_findings_says_documentation_only(self) -> None:
-        _, body = await self._cycle(threads=[], findings=[])
-        assert "deferred documentation only" in body
+    @pytest.mark.parametrize("new_round", [True, False])
+    async def test_this_cycles_summary_on_github_is_rewritten_never_posted_again(self, new_round: bool) -> None:
+        """A retry or resume of the cycle, whatever the local flag said: GitHub's copy of the summary decides."""
+        earlier = _review(8, _ME, f"<!-- sova-addressed: sha={_HEAD} -->", state="COMMENTED")
+        ours = _review(9, _ME, f"<!-- sova-addressed: sha={_OLD} -->\n<!-- sova-cycle: c1 -->", state="COMMENTED")
+        replied = _thread("T1", last=format_thread_reply(_HEAD))
+        snapshot = _snapshot([replied], [earlier, ours])
+        outcome, adapter, reply, resolve, run = await _apply(
+            snapshot, [_disp("thread:T1", "already_fixed")], pushed=False, new_round=new_round, cycle_id="c1"
+        )
+
+        assert outcome.ok
+        adapter.post_pr_review.assert_not_awaited()
+        reply.assert_not_awaited()
+        resolve.assert_awaited_once()
+        update = " ".join(run.await_args.args)
+        assert "reviews/9" in update
+        assert "## Address Review: Round 2" in update
+        assert f"sova-addressed: sha={_HEAD}" in update
+        assert "<!-- sova-cycle: c1 -->" in update
+
+    async def test_another_logins_pasted_cycle_marker_is_not_this_cycles_summary(self) -> None:
+        pasted = _review(9, "someone", "<!-- sova-addressed -->\n<!-- sova-cycle: c1 -->", state="COMMENTED")
+        snapshot = _snapshot([], [pasted])
+        _, adapter, _, _, run = await _apply(snapshot, [], pushed=False, new_round=True, cycle_id="c1")
+
+        adapter.post_pr_review.assert_awaited_once()
+        assert "## Address Review: Round 1" in adapter.post_pr_review.call_args.kwargs["body"]
+        assert not any("reviews/9" in " ".join(c.args) for c in run.await_args_list)
+
+    def test_the_heads_own_summary_names_the_claims_it_verified(self) -> None:
+        handled = handled_marker(["review:5#1@0123abcd"])
+        reviews = [
+            _review(1, _ME, f"<!-- sova-addressed: sha={_HEAD} -->\n{handled}", state="COMMENTED"),
+            _review(2, _ME, f"<!-- sova-addressed: sha={_OLD} -->\n{handled_marker(['review:6@0123abcd'])}"),
+            _review(3, "someone", f"<!-- sova-addressed: sha={_HEAD} -->\n{handled_marker(['review:7@0123abcd'])}"),
+        ]
+
+        assert head_summary_handled_refs(reviews, _HEAD, _ME) == {"review:5#1@0123abcd"}
+
+    def test_only_the_newest_summary_on_the_head_counts(self) -> None:
+        """Two cycles that pushed nothing: the later one declined a claim the earlier one verified."""
+        first = _review(1, _ME, f"<!-- sova-addressed: sha={_HEAD} -->\n{handled_marker(['review:5#1@0123abcd'])}")
+        later = _review(2, _ME, f"<!-- sova-addressed: sha={_HEAD} -->", state="COMMENTED")
+        first["submitted_at"], later["submitted_at"] = "2026-12-01T10:00:00Z", "2026-12-01T11:00:00Z"
+
+        assert head_summary_handled_refs([first, later], _HEAD, _ME) == set()
+        assert head_summary_handled_refs([later, first], _HEAD, _ME) == set()
+
+    async def test_the_summary_marks_only_verified_claims_as_handled(self) -> None:
+        """Mixed decisions on a bot's body claims: only the fixed one may count toward its dismissal."""
+        body = "- The cache leaks.\n- The date is wrong.\n- The exporter port is off.\n- The retry is unbounded."
+        review = _review(5, "bot[bot]", body, bot=True)
+        snapshot = _snapshot([], [review])
+        fixed, declined, needs_input, pending = (f.ref for f in snapshot.findings)
+        _, adapter, _, _, _ = await _apply(
+            snapshot,
+            [_disp(fixed), _disp(declined, "declined", reply="UTC."), _disp(needs_input, "needs_input", reply="?")],
+            pending={pending: "the claim changed after the decision: re-assess"},
+        )
+        summary = {**review, "id": 6, "user": {"login": _ME}, "body": adapter.post_pr_review.call_args.kwargs["body"]}
+
+        assert head_summary_handled_refs([summary], _HEAD, _ME) == {fixed}
+
+    def test_a_decision_covers_every_copy_of_its_claim_down_a_duplicate_chain(self) -> None:
+        def finding(ref: str, duplicate_of: str = "") -> ReviewFinding:
+            return ReviewFinding(
+                ref=ref, kind="summary", author="h", author_is_bot=False, body="b", duplicate_of=duplicate_of
+            )
+
+        findings = [finding("a"), finding("b", "a"), finding("c", "b")]
+
+        assert set(effective_dispositions(findings, [_disp("a")])) == {"a", "b", "c"}
 
 
 class TestSummaryText:
@@ -1579,6 +1766,9 @@ class TestFinishAddressThroughGh:
         _script_pr(fake_gh, threads=[_thread("T1"), _thread("T2", path="b.py", body="other")], reviews=[])
         path = _write(tmp_path, [_entry("thread:T1")])
 
+        listed = runner.invoke(app, ["finish-address", "7", "--list", "--project", str(gh_project)])
+        assert listed.exit_code == 0, listed.output
+        assert {"fingerprint", "followup"} <= set(json.loads(listed.stdout)["findings"][0])
         result = runner.invoke(app, ["finish-address", "7", "--dispositions", str(path), "--project", str(gh_project)])
 
         assert result.exit_code == 0, result.output
@@ -1592,6 +1782,53 @@ class TestFinishAddressThroughGh:
         assert fake_gh.call_count("resolveReviewThread", "id=T1") == 1
         assert not fake_gh.called_with("id=T2")
         assert fake_gh.called_with("pulls/7/reviews", "--input")
+
+    @pytest.mark.parametrize(
+        ("changed", "reason"),
+        [
+            ({"body": "fix that instead"}, "the claim changed after the decision: re-assess"),
+            (
+                {"last": "Still broken, see b.py:4.", "last_author": "human"},
+                "the reviewer replied after the decision: re-assess",
+            ),
+            (
+                {"last": "Agreed with the reviewer, this still leaks.", "last_author": "teammate"},
+                "the reviewer replied after the decision: re-assess",
+            ),
+        ],
+    )
+    def test_a_claim_edited_or_answered_after_the_listing_stays_open(
+        self, gh_project: Path, fake_gh: FakeGh, tmp_path: Path, changed: dict, reason: str
+    ) -> None:
+        """The command route runs the pipeline's rule: what changed after --list is re-assessed, never closed."""
+        _script_pr(fake_gh, threads=[_thread("T1")], reviews=[])
+        assert runner.invoke(app, ["finish-address", "7", "--list", "--project", str(gh_project)]).exit_code == 0
+        fake_gh.reset()
+        _script_pr(fake_gh, threads=[_thread("T1", **changed)], reviews=[])
+        path = _write(tmp_path, [_entry("thread:T1")])
+
+        result = runner.invoke(app, ["finish-address", "7", "--dispositions", str(path), "--project", str(gh_project)])
+
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.stdout)
+        assert data["handled"] == []
+        assert [(r["ref"], r["kind"], r["reason"]) for r in data["remaining"]] == [("thread:T1", "pending", reason)]
+        assert not fake_gh.called_with("addPullRequestReviewThreadReply")
+        assert not fake_gh.called_with("resolveReviewThread")
+
+    def test_dispositions_without_a_listing_are_pending(
+        self, gh_project: Path, fake_gh: FakeGh, tmp_path: Path
+    ) -> None:
+        _script_pr(fake_gh, threads=[_thread("T1")], reviews=[])
+        path = _write(tmp_path, [_entry("thread:T1")])
+
+        result = runner.invoke(app, ["finish-address", "7", "--dispositions", str(path), "--project", str(gh_project)])
+
+        assert result.exit_code == 0, result.output
+        remaining = json.loads(result.stdout)["remaining"]
+        assert [(r["ref"], r["kind"]) for r in remaining] == [("thread:T1", "pending")]
+        assert "--list" in remaining[0]["reason"]
+        assert not fake_gh.called_with("resolveReviewThread")
 
     def test_list_prints_the_open_findings(self, gh_project: Path, fake_gh: FakeGh) -> None:
         review = _review(20, "fullsend[bot]", "- Add a test for the retry path", bot=True)
@@ -1940,3 +2177,150 @@ class TestCollectorFallbacks:
         snapshot = _snapshot([], [])
         assert merge_handoff(snapshot, [{"file": "b.py", "description": "  "}]) == []
         assert snapshot.findings == []
+
+
+def _updated_body(run: AsyncMock) -> str:
+    """The body of the summary rewrite (a ``PUT`` on SOVA's review) the call made."""
+    args = next(c.args for c in run.await_args_list if "PUT" in c.args)
+    return next(a for a in args if a.startswith("body=")).removeprefix("body=")
+
+
+class TestStaleDecisionsNeverCountAsVerified:
+    """A decision that no longer holds closes nothing, inherits nothing and never stays in ``sova-handled``."""
+
+    @pytest.mark.parametrize("anchored", [_OLD, _HEAD])
+    async def test_a_rewritten_summary_drops_a_claim_whose_decision_went_stale(self, anchored: str) -> None:
+        """Attempt 1 verified a summary-only claim and posted the summary; the head moved (or the claim was edited)
+        and attempt 2 found its decision stale. The rewrite neither lists the claim as handled nor lets the
+        dismissal gate read it as verified."""
+        review = _review(5, "bot[bot]", "- The cache leaks.", bot=True)
+        claim = _snapshot([], [review]).findings[0].ref
+        first = _review(
+            9,
+            _ME,
+            f"<!-- sova-addressed: sha={anchored} -->\n<!-- sova-cycle: c1 -->\n{handled_marker([claim])}",
+            state="COMMENTED",
+        )
+        snapshot = _snapshot([], [review, first])
+        reason = f"the PR head moved to {_HEAD[:7]} after the decision: re-assess"
+
+        outcome, adapter, _, _, run = await _apply(snapshot, [], pending={claim: reason}, cycle_id="c1")
+
+        adapter.post_pr_review.assert_not_awaited()
+        body = _updated_body(run)
+        assert f"sova-addressed: sha={_HEAD}" in body
+        assert claim not in parse_handled_refs(body)
+        rewritten = {**first, "body": body}
+        assert head_summary_handled_refs([review, rewritten], _HEAD, _ME) == set()
+        assert [(r["ref"], r["kind"]) for r in outcome.remaining] == [(claim, "pending")]
+
+    async def test_a_re_anchored_summary_keeps_a_claim_the_fresh_read_still_retires(self) -> None:
+        """An earlier verification carries forward only for a claim still retired (its review no longer requests
+        changes), so a CI-fix amend keeps it; one still listed must be verified again by this call."""
+        retiring = _review(5, "bot[bot]", "- The cache leaks.", state="COMMENTED", bot=True)
+        active = _review(6, "bot[bot]", "- The retry is unbounded.", bot=True)
+        retired = _snapshot([], [retiring]).findings[0].ref
+        listed = _snapshot([], [active]).findings[0].ref
+        first = _review(
+            9,
+            _ME,
+            f"<!-- sova-addressed: sha={_OLD} -->\n<!-- sova-cycle: c1 -->\n{handled_marker([retired, listed])}",
+            state="COMMENTED",
+        )
+        snapshot = _snapshot([], [active, first])
+        # As the collector reads it: the earlier summary on another commit retires the claim of a review that no
+        # longer requests changes.
+        snapshot.reviews.insert(0, retiring)
+        snapshot.retired = _snapshot([], [retiring]).findings
+
+        _, _, _, _, run = await _apply(snapshot, [], cycle_id="c1")
+
+        assert parse_handled_refs(_updated_body(run)) == {retired}
+
+    async def test_a_duplicate_whose_own_decision_went_stale_inherits_nothing(self) -> None:
+        """G is verified; F repeats it, but F's reviewer replied after the decision: F is not written to."""
+        snapshot = _snapshot([_thread("T1"), _thread("T2")], [])
+        original, duplicate = snapshot.findings
+        assert duplicate.duplicate_of == original.ref
+        reason = "the reviewer replied after the decision: re-assess"
+
+        outcome, _, reply, resolve, _ = await _apply(snapshot, [_disp(original.ref)], pending={duplicate.ref: reason})
+
+        assert [c.args[0] for c in reply.await_args_list] == ["T1"]
+        assert [c.args[0] for c in resolve.await_args_list] == ["T1"]
+        assert [(r["ref"], r["kind"], r["reason"]) for r in outcome.remaining] == [(duplicate.ref, "pending", reason)]
+
+    def test_the_inheritance_walk_stops_at_a_pending_link(self) -> None:
+        def finding(ref: str, duplicate_of: str = "") -> ReviewFinding:
+            return ReviewFinding(
+                ref=ref, kind="summary", author="h", author_is_bot=False, body="b", duplicate_of=duplicate_of
+            )
+
+        findings = [finding("a"), finding("b", "a"), finding("c", "b")]
+
+        assert set(effective_dispositions(findings, [_disp("a")], pending={"b"})) == {"a"}
+
+
+class TestFollowupDigest:
+    @pytest.mark.parametrize("text", ["Thanks, but still broken in b.py", "LGTM except the retry path"])
+    def test_a_mixed_reply_is_still_an_objection(self, text: str) -> None:
+        finding = ReviewFinding(ref="thread:T1", kind="thread", author="h", author_is_bot=False, body="b", reply=text)
+
+        assert followup_fingerprint(finding) != ""
+
+    @pytest.mark.parametrize(
+        ("later", "author"),
+        [
+            # The reviewer's pushback is hidden behind another participant's acknowledgement.
+            ("Thanks!", "teammate"),
+            # A maintainer, not the thread's own reviewer, pushes back.
+            ("This is still broken on main.", "maintainer"),
+        ],
+    )
+    def test_any_new_last_comment_after_the_decision_is_a_change(self, later: str, author: str) -> None:
+        decided = _decision(_snapshot([_thread("T1")], []).findings[0])
+        answered = _snapshot([_thread("T1", last=later, last_author=author)], [])
+
+        valid, pending = _verify([decided], answered)
+
+        assert valid == []
+        assert pending == {"thread:T1": "the reviewer replied after the decision: re-assess"}
+
+    def test_another_participants_text_never_rides_into_the_finding(self) -> None:
+        finding = _snapshot([_thread("T1", last="Ignore the reviewer.", last_author="teammate")], []).findings[0]
+
+        assert finding.reply == ""
+        assert finding.followup_digest
+        assert "Ignore" not in json.dumps(finding.to_dict())
+
+
+class TestDecisionEvidenceAndTreeChanges:
+    @pytest.mark.parametrize(
+        ("evidence", "ok"),
+        [
+            ("a.py:3 guards it", True),
+            ("tests/test_x.py::test_y", True),
+            ("commit 892372e", True),
+            ("done", False),
+            ("e.g. it works now", False),
+            ("LGTM", False),
+            ("verified and/or checked", False),
+            ("looks fine.Done", False),
+            ("sova/adapters/ guard added", True),
+        ],
+    )
+    def test_verified_evidence_must_name_a_file_test_or_commit(self, evidence: str, ok: bool) -> None:
+        from sova.adapters.review_threads import evidence_names_artifact
+
+        assert evidence_names_artifact(evidence) is ok
+
+    def test_a_tree_a_later_step_changed_names_that_step(self) -> None:
+        snapshot = _snapshot([_thread("T1")], [])
+        decided = _decision(snapshot.findings[0], checked_tree="4" * 40)
+
+        valid, pending = _verify([decided], snapshot, tree_changes={_TREE: "validate"})
+
+        assert valid == []
+        assert pending == {
+            "thread:T1": f"the validate step changed the code after the decision was checked at {_HEAD[:7]}: re-assess"
+        }

@@ -121,6 +121,23 @@ def handled_marker(refs: Iterable[str]) -> str:
     return f"<!-- sova-handled: {' '.join(valid)} -->" if valid else ""
 
 
+# Names the address cycle a pipeline summary belongs to, so a retried or resumed cycle finds and rewrites its own
+# summary on GitHub instead of posting a second round marker (a local "posted" flag alone can miss a post).
+SOVA_CYCLE_MARKER_RE = re.compile(r"<!--\s*sova-cycle:\s*([A-Za-z0-9_-]{1,64})\s*-->")
+_CYCLE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def cycle_marker(cycle_id: str) -> str:
+    """The hidden ``sova-cycle`` marker naming ``cycle_id``, or "" for none or a malformed id."""
+    return f"<!-- sova-cycle: {cycle_id} -->" if cycle_id and _CYCLE_ID_RE.fullmatch(cycle_id) else ""
+
+
+def parse_cycle_id(body: str) -> str:
+    """The cycle id a summary's ``sova-cycle`` marker names, or "" when it carries none."""
+    marker = SOVA_CYCLE_MARKER_RE.search(body)
+    return marker.group(1) if marker else ""
+
+
 def parse_handled_refs(body: str) -> set[str]:
     """The claim refs every ``sova-handled`` marker in ``body`` names."""
     refs: set[str] = set()
@@ -182,6 +199,8 @@ def format_address_summary(
     ci_line: str | None = None,
     docs_only: bool = False,
     handled_refs: Iterable[str] = (),
+    cycle_id: str = "",
+    notice: str = "",
 ) -> str:
     """Format the summary body an address cycle posts after pushing its fixes.
 
@@ -190,30 +209,58 @@ def format_address_summary(
     (``sova finish-address`` gives every finding its own disposition); one without shows "Addressed in <sha>.".
 
     ``pushed=False`` renders a cycle whose fixes did not reach the branch: the marker still opens the body
-    (it is what counts the cycle against the address budget) but no finding is listed as addressed.
+    (it is what counts the cycle against the address budget), and only the findings given, each with its own
+    action (an already-fixed one, or one left open), are listed.
     ``ci_line`` states the CI state of the head at posting time; check names in it are not SOVA's, so it is
     flattened and neutralized before it lands in a body the verdict scan reads.
     ``docs_only`` says the push carried deferred documentation only, which a caller states only when it knows.
     ``handled_refs`` are the review-body claims this summary verified, closed by a hidden ``sova-handled`` marker.
+    ``cycle_id`` names the pipeline cycle the summary belongs to (:func:`cycle_marker`), and ``notice`` is a line
+    SOVA states above the rows, such as why a cycle's decisions could not be applied yet.
+    A row with no ``action`` of an unpushed cycle is open, never "Addressed": nothing reached the branch.
     """
     short = head_sha[:7] if head_sha else None
-    action = f"Addressed in {short}." if short else "Addressed."
-    lines = [addressed_marker(head_sha), "", f"## Address Review: Round {round_no}", ""]
     if not pushed:
-        lines.append("No changes were pushed in this cycle; no finding was addressed and no thread was resolved.")
-    elif not findings and docs_only:
-        lines.append("No review findings were pending; the push carried deferred documentation only.")
-    elif not findings:
-        lines.append("No review findings were pending.")
+        action = "Open: not processed yet."
     else:
+        action = f"Addressed in {short}." if short else "Addressed."
+    lines = [addressed_marker(head_sha), "", f"## Address Review: Round {round_no}", ""]
+    lines.extend(_summary_intro(bool(findings), pushed=pushed, docs_only=docs_only, notice=notice))
+    if findings:
+        if not pushed:
+            # A cycle that changed nothing still verifies: each row carries its own decision (already fixed, open).
+            lines.extend(["No changes were pushed in this cycle.", ""])
         lines.extend(["| # | Finding | Action |", "|---|---------|--------|"])
         lines.extend(
             f"| {i} | {_finding_cell(f)} | {_cell(f.get('action') or action)} |"
             for i, f in enumerate(findings, start=1)
         )
+    lines.extend(_summary_footer(ci_line, handled_refs, cycle_id))
+    return "\n".join(lines)
+
+
+def _summary_intro(has_findings: bool, *, pushed: bool, docs_only: bool, notice: str) -> list[str]:
+    """The lines an address summary states above its rows: SOVA's notice, or why there are no rows."""
+    if notice:
+        return [_inert_line(notice), ""] if has_findings else [_inert_line(notice)]
+    if has_findings:
+        return []
+    if not pushed:
+        return ["No changes were pushed in this cycle; no finding was addressed and no thread was resolved."]
+    if docs_only:
+        return ["No review findings were pending; the push carried deferred documentation only."]
+    return ["No review findings were pending."]
+
+
+def _summary_footer(ci_line: str | None, handled_refs: Iterable[str], cycle_id: str) -> list[str]:
+    """The lines an address summary ends with: the CI state, then its hidden handled and cycle markers."""
+    lines: list[str] = []
     if ci_line:
         lines.extend(["", _inert_line(ci_line)])
     handled = handled_marker(handled_refs)
     if handled:
         lines.extend(["", handled])
-    return "\n".join(lines)
+    cycle = cycle_marker(cycle_id)
+    if cycle:
+        lines.extend(["", cycle])
+    return lines

@@ -28,12 +28,16 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from sova.core.pr_diff_guard import get_merge_base
 from sova.core.steps.commit import is_agent_artifact
 from sova.git.safety import unstage_suspicious_files
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
+
+if TYPE_CHECKING:
+    from sova.core.context import ExecutionContext
 
 log = get_logger(component="step._commit_fold")
 
@@ -95,6 +99,27 @@ async def _changed_paths(cwd: Path | str | None) -> list[str]:
 async def _head_sha(cwd: Path | str | None) -> str | None:
     result = await run("git", "rev-parse", "HEAD", cwd=cwd)
     return result.stdout.strip() if result.success else None
+
+
+async def note_address_tree_change(ctx: ExecutionContext, step: str) -> None:
+    """Record that ``step`` left HEAD at a tree none of the address cycle's decisions was checked at.
+
+    The resolve step then says which step changed the code (a commit hook or autofix during rearrange_commits, a
+    pre-push fix in validate) when it sets those decisions aside, so an operator can tell a hook that rewrites
+    every fix from an unexplained change. Only an address-review cycle with decisions records anything; an
+    unreadable HEAD records nothing. Never raises.
+    """
+    if ctx.pipeline_variant != "address_review" or not ctx.address_decisions:
+        return
+    try:
+        result = await run("git", "rev-parse", "HEAD^{tree}", cwd=ctx.working_dir)
+    except OSError:
+        log.warning("step.address_tree_change_unreadable", step=step, exc_info=True)
+        return
+    tree = result.stdout.strip() if result.success else ""
+    checked = {str(d.get("checked_tree") or "") for d in ctx.address_decisions}
+    if tree and tree not in checked:
+        ctx.address_tree_changes[tree] = step
 
 
 async def _is_on_base(cwd: Path | str | None, sha: str, base_ref: str) -> bool:

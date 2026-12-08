@@ -153,6 +153,11 @@ class FakeGh:
     def _flush(self) -> None:
         (self.directory / "rules.json").write_text(json.dumps(self._rules), encoding="utf-8")
 
+    def reset(self) -> None:
+        """Drop every scripted response (the recorded calls stay), so a test can script a later state of GitHub."""
+        self._rules = []
+        self._flush()
+
     def respond(self, *match: str, stdout: str = "", stderr: str = "", returncode: int = 0, delay: float = 0.0) -> None:
         self._rules.append(
             {"match": list(match), "stdout": stdout, "stderr": stderr, "returncode": returncode, "delay": delay}

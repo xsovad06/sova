@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import secrets
+import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeGuard
 
@@ -10,7 +15,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from sova.core.agent_dispatch import dispatch_prompt
 from sova.core.context import ExecutionContext
+from sova.core.steps._commit_fold import _changed_paths
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.core.steps.commit import is_agent_artifact
 from sova.db.session import get_session
 from sova.ipc.handoff import handoff_findings, read_handoff, read_handoff_file
 from sova.llm.guard import sanitize_external_input, scan_prompt
@@ -51,6 +58,47 @@ _LEADING_HTML_COMMENTS_RE = re.compile(r"^(?:\s*<!--.*?-->)*\s*", re.DOTALL)
 _SEVERITY_TAGS = {"critical": 9, "high": 7, "medium": 5, "low": 3}
 # A category token placed in the prompt's header line, outside the quoted finding text.
 _CATEGORY_RE = re.compile(r"[a-z0-9][a-z0-9 _-]{0,31}")
+# The agent's per-finding decisions close its reply, the same for every runtime. ResolveReviewThreadsStep applies
+# them through sova.adapters.review_threads after re-verifying each against the current PR head, whether or not
+# anything was pushed (an already-fixed finding needs no push). The block's tag carries a random per-cycle id
+# given only in SOVA's own instructions, so a block quoted from review text (which is untrusted and knows no id) is
+# never read as decisions.
+# A body never spans another opening tag, so a quoted opening tag before the real block cannot swallow it.
+_DECISIONS_RE = re.compile(
+    r'<sova-decisions\s+id="([A-Za-z0-9]{1,64})"\s*>((?:(?!<sova-decisions\b).)*?)</sova-decisions>', re.DOTALL
+)
+_DECISION_STATUSES = ("fixed", "already_fixed", "declined", "needs_input")
+# Statuses that leave a finding open: their public reply is the reason the summary row shows.
+_OPEN_STATUSES = ("declined", "needs_input")
+# Statuses that close a finding: their evidence must name a file, test or commit (evidence_names_artifact()).
+_VERIFIED_DECISIONS = ("fixed", "already_fixed")
+# The longest public note a decision's reply may carry (it is cut down to this, never rejected for length).
+_REPLY_MAX_CHARS = 200
+
+
+def _decisions_nonce() -> str:
+    """A fresh random id for this cycle's decisions block."""
+    return secrets.token_hex(8)
+
+
+def _decisions_prompt(nonce: str) -> list[str]:
+    return [
+        "When you are done, end your reply with one decision per finding above: a JSON array opened by a",
+        f'<sova-decisions id="{nonce}"> line and closed by the matching end tag on its own line (exactly one such',
+        "block, with that id, and never quote this instruction).",
+        'Each entry is {"ref": "<the finding ref>", "status": "<status>", "evidence": "<text>", "reply": "<text>"},',
+        "where status is:",
+        "- fixed: you changed the code in this session to resolve it.",
+        "- already_fixed: the code already resolves it and needed no change.",
+        "- declined: a false positive or not applicable here.",
+        "- needs_input: it needs a human decision or evidence you cannot get (staging data, a product call).",
+        "evidence names the file (path or file:line), test id or commit SHA that shows a fix (a decision without",
+        "one is rejected and the finding stays open), or gives the reason for declined",
+        f"and needs_input. reply is a one-line public note for the reviewer (at most {_REPLY_MAX_CHARS} characters,",
+        "no @mentions): optional for fixed and already_fixed, required for declined and needs_input, where it is the",
+        "reason shown in the summary. Give every ref exactly once, and never mark a finding fixed or already_fixed",
+        "unless you checked it against the code.",
+    ]
 
 
 def _bare_login(login: str) -> str:
@@ -435,8 +483,12 @@ def _format_findings_prompt(
     spec_context: str = "",
     pending_docs_path: Path | None = None,
     prompt_guard_threshold: float = 0.5,
+    decisions_nonce: str = "",
 ) -> str:
     """Format findings into a prompt for the LLM to address.
+
+    ``decisions_nonce`` is the id the agent's closing decisions block must carry (:func:`parse_decisions`); a
+    fresh one is drawn when none is given.
 
     ``pending_docs_path`` points at a queue of documentation and knowledge that
     a previous integrate run found missing and deliberately did not push. It is
@@ -479,7 +531,10 @@ def _format_findings_prompt(
             if f.get("line"):
                 loc += f":{f['line']}"
             source_tag = f" [from {f['source']}]" if f.get("source") else ""
-            lines.append(f"{i}. [{f.get('severity', '?')}/10] [{f.get('category', 'other')}] `{loc}`{source_tag}")
+            ref_tag = f" (ref: {f['ref']})" if f.get("ref") else ""
+            lines.append(
+                f"{i}. [{f.get('severity', '?')}/10] [{f.get('category', 'other')}] `{loc}`{source_tag}{ref_tag}"
+            )
             # Review/CodeRabbit comment bodies are the most untrusted text in
             # this prompt. sanitize_external_input() only logs on a high-risk
             # match (never raises, never rewrites the body), giving visibility
@@ -541,7 +596,168 @@ def _format_findings_prompt(
             "Leave changes unstaged. SOVA folds them into the branch before validation and push.",
         ]
     )
+    if any(f.get("ref") for f in findings):
+        lines.extend(["", *_decisions_prompt(decisions_nonce or _decisions_nonce())])
     return "\n".join(lines)
+
+
+def _decisions_json(block: str) -> str:
+    """The JSON inside a decisions block, without the code fence an agent may wrap it in."""
+    text = block.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+        text = text.rstrip().removesuffix("```")
+    return text
+
+
+def _decision_error(entry: object, index: int, given: dict[str, dict], counts: Counter) -> str:
+    """Why one decision entry is rejected, or "" when it is valid."""
+    if not isinstance(entry, dict):
+        return f"decisions[{index}] must be a JSON object"
+    ref = entry.get("ref")
+    if not isinstance(ref, str) or not ref.strip():
+        return f"decisions[{index}].ref must be a non-empty string"
+    if ref not in given:
+        return f"decisions[{index}].ref {ref!r} names no finding given in this cycle"
+    if counts[ref] > 1:
+        return f"finding {ref} has more than one decision"
+    if entry.get("status") not in _DECISION_STATUSES:
+        return f"decisions[{index}].status must be one of {', '.join(_DECISION_STATUSES)}"
+    evidence = entry.get("evidence")
+    if not isinstance(evidence, str) or not evidence.strip():
+        return f"decisions[{index}].evidence must be a non-empty string (the evidence, or the reason)"
+    from sova.adapters.review_threads import evidence_names_artifact
+
+    if entry["status"] in _VERIFIED_DECISIONS and not evidence_names_artifact(evidence):
+        return f"decisions[{index}].evidence must name a file, test or commit for a {entry['status']} decision"
+    reply = entry.get("reply", "")
+    if not isinstance(reply, str):
+        return f"decisions[{index}].reply must be a string"
+    if entry["status"] in _OPEN_STATUSES and not reply.strip():
+        return f"decisions[{index}].reply must state the public reason for a {entry['status']} decision"
+    return ""
+
+
+def _public_note(text: str) -> str:
+    """A decision's reply as a public one-line note: cut to length, no @mention, link, markup or hidden marker.
+
+    The reply is the agent's text, written while reading untrusted review text, and it lands in a GitHub reply and
+    a summary row, so it is neutralized like reviewer text before any write.
+    """
+    from sova.adapters.review_threads import inert_excerpt
+
+    # Escaping can lengthen the cut text, so the cut is shortened until the inert note itself fits.
+    limit = _REPLY_MAX_CHARS
+    note = inert_excerpt(text, limit)
+    while len(note) > _REPLY_MAX_CHARS and limit > 10:
+        limit -= len(note) - _REPLY_MAX_CHARS
+        note = inert_excerpt(text, limit)
+    return note
+
+
+def parse_decisions(text: str, findings: list[dict], nonce: str) -> tuple[list[dict], list[str]]:
+    """The agent's valid decisions on ``findings`` (the ones it was given), and why each other entry was rejected.
+
+    Only a ``<sova-decisions id="<nonce>">`` block counts, ``nonce`` being the id this cycle's prompt gave, and the
+    whole batch is rejected when the reply holds more than one: a block quoted from review text cannot stand in for
+    or add to the agent's own. Every entry of a ref named twice is rejected, as is one naming a finding not given
+    this cycle or a declined or needs-input decision with no public reason; a finding with no valid decision stays
+    open as unprocessed. Each decision carries its finding's fingerprints (the claim's and its reviewer's
+    follow-up), so an edit to the claim or a reviewer's reply before it is applied invalidates it, and its reply is
+    neutralized into a short public note (:func:`_public_note`).
+    """
+    given = {str(f["ref"]): f for f in findings if f.get("ref")}
+    if not given:
+        return [], []
+    # A candidate whose body is no JSON at all (an agent restating the instruction line) is not a decisions block.
+    blocks = [
+        body
+        for block_id, body in _DECISIONS_RE.findall(text or "")
+        if block_id == nonce and _decisions_json(body).lstrip().startswith(("[", "{"))
+    ]
+    if not blocks:
+        return [], ["the agent returned no <sova-decisions> block with this cycle's id: every finding is unprocessed"]
+    if len(blocks) > 1:
+        return [], [f"the agent returned {len(blocks)} decisions blocks with this cycle's id: none is trusted"]
+    try:
+        data = json.loads(_decisions_json(blocks[0]))
+    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
+        # RecursionError (a RuntimeError, not a decode error) is what a deeply nested body raises.
+        return [], [f"the decisions block is not valid JSON: {type(exc).__name__}"]
+    if not isinstance(data, list):
+        return [], ["the decisions block must hold a JSON array"]
+    counts = Counter(e.get("ref") for e in data if isinstance(e, dict) and isinstance(e.get("ref"), str))
+    decisions: list[dict] = []
+    errors: list[str] = []
+    for index, entry in enumerate(data):
+        error = _decision_error(entry, index, given, counts)
+        if error:
+            errors.append(error)
+            continue
+        ref = entry["ref"]
+        decisions.append(
+            {
+                "ref": ref,
+                "status": entry["status"],
+                "evidence": entry["evidence"].strip(),
+                "reply": _public_note(str(entry.get("reply") or "")),
+                "fingerprint": str(given[ref].get("fingerprint") or ""),
+                "followup": str(given[ref].get("followup") or ""),
+            }
+        )
+    return decisions, errors
+
+
+_CHECKED_TREE_FAILED_EVENT = "step.address_review.checked_tree_failed"
+
+
+async def _checked_tree(cwd: Path) -> str:
+    """The tree the worktree's content becomes once SOVA folds it into the branch, or "" when it cannot be read.
+
+    HEAD plus every staged, unstaged and untracked change except agent artifacts (what the fold step commits),
+    written through a throwaway index so neither the real index nor the stash stack is touched. A decision is
+    bound to it: a later change to the code (a hook fix, an autofix) gives the branch another tree and so
+    invalidates the decision, and the step that made it is named (``note_address_tree_change()``). Never raises:
+    any error yields "", which leaves every decision open.
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="sova-checked-") as scratch:
+            env = {**os.environ, "GIT_INDEX_FILE": str(Path(scratch) / "index")}
+            read = await run("git", "read-tree", "HEAD", cwd=cwd, env=env)
+            if not read.success:
+                log.warning(_CHECKED_TREE_FAILED_EVENT, stderr=read.stderr[:200])
+                return ""
+            changed = [path for path in await _changed_paths(cwd) if not is_agent_artifact(path)]
+            if changed:
+                added = await run("git", "add", "-A", "--", *changed, cwd=cwd, env=env)
+                if not added.success:
+                    log.warning(_CHECKED_TREE_FAILED_EVENT, stderr=added.stderr[:200])
+                    return ""
+            tree = await run("git", "write-tree", cwd=cwd, env=env)
+    except Exception:  # noqa: BLE001 (a git or scratch-dir error of any kind only leaves the decisions open)
+        log.warning(_CHECKED_TREE_FAILED_EVENT, exc_info=True)
+        return ""
+    return tree.stdout.strip() if tree.success else ""
+
+
+async def _stamp_checked_state(ctx: ExecutionContext) -> None:
+    """Bind every recorded decision to the commit and tree the agent's checked worktree became.
+
+    An unreadable worktree leaves both empty, which the resolve step treats as no checked commit: every decision
+    then stays open for re-assessment rather than being bound to whatever the branch holds later.
+    """
+    if not ctx.address_decisions:
+        return
+    try:
+        head = await run("git", "rev-parse", "HEAD", cwd=ctx.working_dir)
+    except Exception:  # noqa: BLE001 (an unreadable HEAD only leaves the decisions open)
+        log.warning("step.address_review.checked_head_failed", exc_info=True)
+        head = None
+    checked_head = head.stdout.strip() if head is not None and head.success else ""
+    checked_tree = await _checked_tree(ctx.working_dir)
+    for decision in ctx.address_decisions:
+        decision["checked_head"] = checked_head
+        decision["checked_tree"] = checked_tree
 
 
 class IncompleteReviewRead(RuntimeError):
@@ -723,11 +939,15 @@ def _claim_row(
     snapshot: ReviewSnapshot, canonical: ReviewFinding, source: ReviewFinding, group: list[ReviewFinding]
 ) -> dict:
     """One claim's finding row: ``source``'s text under ``canonical``'s ref, thread and every other copy's ref."""
+    from sova.adapters.review_threads import claim_fingerprint, followup_fingerprint
+
     if source.kind == "handoff":
         row = {**snapshot.handoff_items[source.ref], "ref": source.ref}
     else:
         row = _github_finding(source)
     row["ref"] = canonical.ref
+    row["fingerprint"] = claim_fingerprint(canonical)
+    row["followup"] = followup_fingerprint(canonical)
     if canonical.kind == "thread" and source is not canonical:
         # The thread the claim lives in is the one a fix replies to and resolves.
         row["thread_id"] = canonical.thread_id
@@ -743,7 +963,7 @@ def _claim_row(
 def _assessment_row(finding: dict, reason: str) -> dict:
     """A finding this cycle did not act on, as an open summary row that asks the operator to assess it."""
     row = {k: v for k, v in finding.items() if k != "untrusted"}
-    return {**row, "needs_assessment": True, "action": f"Open: {reason}"}
+    return {**row, "needs_assessment": True, "assessment_reason": reason, "action": f"Open: {reason}"}
 
 
 def _has_pending_docs(pending_docs: Path) -> bool:
@@ -803,6 +1023,49 @@ async def _addressed_thread_ids(ctx: ExecutionContext, findings: list[dict], cr_
     return list(dict.fromkeys(thread_ids))
 
 
+async def _record_addressed_findings(
+    ctx: ExecutionContext, findings: list[dict], cr_thread_ids: list[str]
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """Set aside untrusted and withheld findings, record this cycle's findings and threads on ``ctx``.
+
+    Returns the findings still prompted (untrusted ones dropped), the withheld ones among them, and the
+    addressable rest. Recorded before the LLM runs: if the dispatch then fails or times out after committing
+    fixes, the persisted record still carries what this cycle was given, so a resume (which may skip this step
+    once it is marked done) does not post an empty "no findings pending" summary over them. A finding the
+    prompt formatter withholds (its text tripped the prompt guard) is never seen by the LLM, so it is neither
+    reported as addressed nor has its thread replied to or resolved.
+    """
+    untrusted = [f for f in findings if f.get("untrusted")]
+    if untrusted:
+        # Review text is data: an author this step does not trust cannot ask it for a change (security
+        # guideline), as /address-pr leaves such a comment for NEEDS_HUMAN_INPUT. It stays visible as an
+        # open summary row asking for the operator's assessment, never in the fix prompt.
+        log.warning("address_review.untrusted_findings_skipped", pr=ctx.pr_number, refs=[f["ref"] for f in untrusted])
+        findings = [f for f in findings if not f.get("untrusted")]
+    withheld = _withheld_findings(findings, threshold=ctx.config.security.prompt_guard_threshold)
+    withheld_ids = {id(f) for f in withheld}
+    addressable = [f for f in findings if id(f) not in withheld_ids]
+    withheld_threads = {f["thread_id"] for f in withheld if f.get("thread_id")}
+    ctx.addressed_review_findings = [
+        *addressable,
+        *(_assessment_row(f, "needs operator assessment (author not trusted).") for f in untrusted),
+        *(_assessment_row(f, "needs operator assessment (text withheld by the prompt guard).") for f in withheld),
+    ]
+    ctx.addressed_review_thread_ids = await _addressed_thread_ids(
+        ctx, addressable, [t for t in cr_thread_ids if t not in withheld_threads]
+    )
+    return findings, withheld, addressable
+
+
+def _execute_summary(ctx: ExecutionContext, finding_count: int) -> str:
+    """The step's summary line: how many findings it addressed and decided, or the docs queue it drained."""
+    if not finding_count:
+        return "No review findings; drained pending documentation queue"
+    rejected = len(ctx.address_decision_errors)
+    summary = f"Addressed {finding_count} review findings ({len(ctx.address_decisions)} decided"
+    return summary + (f", {rejected} decision entries rejected)" if rejected else ")")
+
+
 class AddressReviewStep(BaseStep):
     name = "address_review"
     TASK_TYPE = "address_review"
@@ -827,7 +1090,16 @@ class AddressReviewStep(BaseStep):
         # re-basing on them would make the push look like it moved nothing.
         if not (ctx.address_cycle_recorded and ctx.address_cycle_base_head):
             ctx.address_cycle_base_head = self._head_before_llm or ""
+        # The cycle's id survives a retry or resume of this step, like its base: its summary is found by it.
+        if not ctx.address_cycle_id:
+            ctx.address_cycle_id = secrets.token_hex(8)
         ctx.address_cycle_recorded = True
+        ctx.address_docs_drained = False
+        # This attempt's decisions replace any an earlier attempt recorded, which were made on older findings.
+        ctx.address_decisions = []
+        ctx.address_decision_errors = []
+        ctx.address_tree_changes = {}
+        ctx.address_outcome = {}
 
         try:
             findings, cr_thread_ids = await _load_all_findings(ctx)
@@ -835,32 +1107,8 @@ class AddressReviewStep(BaseStep):
             # Editing on part of the feedback would report the rest as addressed: fail the step instead.
             log.warning("step.address_review.incomplete_read", pr=ctx.pr_number, source=exc.source)
             return StepResult(success=False, summary=str(exc), error=str(exc))
-        # Recorded before the LLM runs: if the dispatch then fails or times out after committing fixes,
-        # the persisted record still carries what this cycle was given, so a resume (which may skip this
-        # step once it is marked done) does not post an empty "no findings pending" summary over them.
-        # A finding the prompt formatter withholds (its text tripped the prompt guard) is never seen by the
-        # LLM, so it is neither reported as addressed nor has its thread replied to or resolved.
-        untrusted = [f for f in findings if f.get("untrusted")]
-        if untrusted:
-            # Review text is data: an author this step does not trust cannot ask it for a change (security
-            # guideline), as /address-pr leaves such a comment for NEEDS_HUMAN_INPUT. It stays visible as an
-            # open summary row asking for the operator's assessment, never in the fix prompt.
-            log.warning(
-                "address_review.untrusted_findings_skipped", pr=ctx.pr_number, refs=[f["ref"] for f in untrusted]
-            )
-            findings = [f for f in findings if not f.get("untrusted")]
-        withheld = _withheld_findings(findings, threshold=ctx.config.security.prompt_guard_threshold)
+        findings, withheld, addressable = await _record_addressed_findings(ctx, findings, cr_thread_ids)
         withheld_ids = {id(f) for f in withheld}
-        addressable = [f for f in findings if id(f) not in withheld_ids]
-        withheld_threads = {f["thread_id"] for f in withheld if f.get("thread_id")}
-        ctx.addressed_review_findings = [
-            *addressable,
-            *(_assessment_row(f, "needs operator assessment (author not trusted).") for f in untrusted),
-            *(_assessment_row(f, "needs operator assessment (text withheld by the prompt guard).") for f in withheld),
-        ]
-        ctx.addressed_review_thread_ids = await _addressed_thread_ids(
-            ctx, addressable, [t for t in cr_thread_ids if t not in withheld_threads]
-        )
 
         # A pending-docs queue is checked even with zero findings: /integrate-pr
         # defers documentation here specifically so it rides the next push, and
@@ -885,11 +1133,15 @@ class AddressReviewStep(BaseStep):
                 spec_context_chars=len(spec_context),
                 findings_count=len(findings),
             )
+        # A withheld finding's text never reaches the agent, so it is not asked for a decision on it: its ref is
+        # left out of the prompt (its row stays open for the operator's assessment).
+        nonce = _decisions_nonce()
         prompt = _format_findings_prompt(
-            findings,
+            [{k: v for k, v in f.items() if k != "ref"} if id(f) in withheld_ids else f for f in findings],
             spec_context=spec_context,
             pending_docs_path=pending_docs if has_pending_docs else None,
             prompt_guard_threshold=ctx.config.security.prompt_guard_threshold,
+            decisions_nonce=nonce,
         )
         try:
             result = await dispatch_prompt(
@@ -904,20 +1156,25 @@ class AddressReviewStep(BaseStep):
                 ctx=ctx,
             )
             ctx.add_usage(result)
-            self._had_findings = bool(findings)
-            # The findings and thread ids recorded above are carried to ResolveReviewThreadsStep, which
-            # replies to and resolves those threads and posts the address summary once the fixes are pushed.
-            if findings:
-                summary = f"Addressed {len(findings)} review findings"
-            else:
-                summary = "No review findings; drained pending documentation queue"
-            return StepResult(
-                success=True,
-                summary=summary,
-                cost_usd=result.cost_usd,
-            )
         except RuntimeError as exc:
             return StepResult(success=False, summary="Failed to address review findings", error=str(exc))
+        self._had_findings = bool(findings)
+        # Outside the dispatch guard: a defect in the agent's decisions block is reported as rejected decisions
+        # (every finding without one stays unprocessed), never as a failed dispatch that discards the agent's work.
+        # The decisions are carried to ResolveReviewThreadsStep, which re-checks each against a fresh read of the
+        # findings and the PR head and replies to and resolves only the verified ones. Codex caps ``text`` as a
+        # display preview, which can cut the closing decisions block: the whole answer is ``full_text``.
+        reply = result.full_text if result.full_text is not None else result.text
+        ctx.address_docs_drained = has_pending_docs
+        ctx.address_decisions, ctx.address_decision_errors = parse_decisions(reply, addressable, nonce)
+        await _stamp_checked_state(ctx)
+        if ctx.address_decision_errors:
+            log.warning("step.address_review.decisions_rejected", pr=ctx.pr_number, errors=ctx.address_decision_errors)
+        return StepResult(
+            success=True,
+            summary=_execute_summary(ctx, len(findings)),
+            cost_usd=result.cost_usd,
+        )
 
     async def _clear_stale_verdict_label(self, ctx: ExecutionContext) -> None:
         """Remove a stale sova:revise/sova:block label after findings are addressed.
