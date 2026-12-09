@@ -49,6 +49,11 @@ def truncate(text: str, max_length: int = 200) -> str:
     return text[: max_length - 3] + "..."
 
 
+def as_utc(dt: datetime) -> datetime:
+    """An aware UTC datetime; a naive one is taken as UTC, the way the database stores every timestamp."""
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 def iso_utc(dt: datetime | None) -> str | None:
     """Format a datetime as ISO 8601 with explicit UTC timezone.
 

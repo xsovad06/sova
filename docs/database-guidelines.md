@@ -102,8 +102,8 @@ Two related frozensets in `sova/core/state.py`:
 # State machine terminals (3 states)
 _TERMINAL = frozenset({TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.REJECTED})
 
-# DB query terminals (4 states, including "interrupted")
-TASK_RUN_TERMINAL = frozenset({"done", "failed", "rejected", "interrupted"})
+# DB query terminals: a run no process is executing any more
+TASK_RUN_TERMINAL = frozenset({"done", "failed", "rejected", "interrupted", "paused", "awaiting_approval", "stopped"})
 ```
 
 Use `TASK_RUN_TERMINAL` for DB queries, `_TERMINAL` for state machine transition checks. "interrupted" is set by `recover_stale_runs()` for dead-PID cleanup.
@@ -117,6 +117,29 @@ if task_run.status in TASK_RUN_TERMINAL:
     return  # Don't overwrite status, but still update cost
 task_run.status = status
 ```
+
+## Retention Sweeps
+
+The dashboard lifespan prunes three tables at startup, per project, each with a day-count setting (at least 1):
+`output_lines` (`cleanup_old_output()`, `output.retention_days`, 30), `feed_events`
+(`FeedService.prune_old_events()`, `feed.retention_days`, 30) and `step_executions`
+(`cleanup_old_step_executions()` in `sova/core/output.py`, `output.step_retention_days`, 365). The step sweep
+deletes only the steps of a run that ended before the window with a status in `STEP_PRUNABLE_STATUSES`
+(`TASK_RUN_TERMINAL` without `paused` and `awaiting_approval`, which still wait on a person and whose steps
+`sova run --resume` reads). It walks the eligible runs that still have steps in id order, 100 runs per committed
+batch, so one sweep never holds a long SQLite write lock and no batch re-reads the runs an earlier one finished.
+Before a run's steps go, the names of its completed ones are added to its `assessment_json` under
+`PRUNED_COMPLETED_STEPS_KEY`, and `_load_checkpoint()` (`sova/cli/commands/run.py`) reads them with the remaining
+rows, so resuming a pruned failed or stopped run still skips the steps it finished. `assessment_json` already
+holds the run's other resume and pipeline state under named keys (the address cycle, the tier, the suitability
+check, the approval markers), and every reader picks the keys it needs by name, so the extra key reaches no
+consumer of the confidence score. Unlike the other two, the step sweep is not awaited by the lifespan: it runs as
+a background task (`_step_retention_sweep()` in `sova/dashboard/app.py`), so a long first sweep after an upgrade
+never delays the server accepting requests, and a shutdown cancels it, losing at most the batch in flight. Both
+settings take effect at the next server start (`requires_restart`).
+Its year-long default covers the Reliability page's longest window (365 days) and its six-month usage view, which
+split developer runs by their step rows; a run whose steps were pruned still renders, with an empty step list.
+Nothing references `step_executions.id`, so no cascade is involved. A failed sweep returns `None`, not 0.
 
 ## Migration System
 

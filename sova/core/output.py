@@ -12,13 +12,20 @@ durable persistence layer that survives process restarts.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from sova.core.state import TASK_RUN_TERMINAL
 from sova.db.session import get_session
 from sova.utils.formatting import strip_ansi
 from sova.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from sova.db.models import TaskRun
 
 log = get_logger(component="output")
 
@@ -356,3 +363,98 @@ async def cleanup_old_output(project_dir: Path, retention_days: int = 30) -> int
     except Exception:  # noqa: BLE001 (fail-open: retention cleanup must not crash the caller)
         log.warning("output.cleanup_failed", exc_info=True)
         return 0
+
+
+# A paused run and one awaiting approval still wait on a person, and `sova run --resume` reads their steps, so
+# their step rows are kept however old the run is. Every other terminal status is a finished run.
+STEP_PRUNABLE_STATUSES = TASK_RUN_TERMINAL - {"paused", "awaiting_approval"}
+# The step statuses `sova run --resume` skips as already completed.
+COMPLETED_STEP_STATUSES = frozenset({"passed", "done"})
+# The ``TaskRun.assessment_json`` key holding the names of the completed steps whose rows were pruned, so a resume of
+# a pruned run still skips them instead of repeating finished work.
+PRUNED_COMPLETED_STEPS_KEY = "pruned_completed_steps"
+_STEP_PRUNE_RUN_BATCH = 100
+
+
+async def cleanup_old_step_executions(
+    project_dir: Path, retention_days: int, *, batch_size: int = _STEP_PRUNE_RUN_BATCH
+) -> int | None:
+    """Delete the step rows of finished runs that ended more than *retention_days* ago.
+
+    Walks the eligible runs that still have step rows in id order, *batch_size* runs per committed transaction, so
+    one sweep never holds a long SQLite write lock and no batch re-reads the runs an earlier one finished. Before a
+    run's rows go, the names of its completed steps are added to its ``assessment_json`` under
+    ``PRUNED_COMPLETED_STEPS_KEY``, which ``sova run --resume`` reads alongside the remaining rows.
+
+    Returns the number of deleted rows, or None when the sweep failed (rows deleted by earlier batches stay
+    deleted).
+    """
+    from sqlalchemy import exists, select
+
+    from sova.db.models import StepExecution, TaskRun
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+    deleted = 0
+    last_id = 0
+    try:
+        while True:
+            async with await get_session(project_dir=project_dir) as session, session.begin():
+                runs = (
+                    (
+                        await session.execute(
+                            select(TaskRun)
+                            .where(
+                                TaskRun.id > last_id,
+                                TaskRun.ended_at.isnot(None),
+                                TaskRun.ended_at < cutoff,
+                                TaskRun.status.in_(STEP_PRUNABLE_STATUSES),
+                                exists().where(StepExecution.task_run_id == TaskRun.id),
+                            )
+                            .order_by(TaskRun.id)
+                            .limit(batch_size)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                run_ids = [run.id for run in runs]
+                if run_ids:
+                    deleted += await _prune_run_steps(session, runs)
+            if len(run_ids) < batch_size:
+                break
+            last_id = run_ids[-1]
+    except Exception:  # noqa: BLE001 (fail-open: retention cleanup must not crash the caller)
+        log.warning("step_executions.cleanup_failed", deleted=deleted, exc_info=True)
+        return None
+    log.info("step_executions.cleanup", deleted=deleted, retention_days=retention_days)
+    return deleted
+
+
+async def _prune_run_steps(session: AsyncSession, runs: Sequence[TaskRun]) -> int:
+    """Record each run's completed step names on the run, then delete the runs' step rows; returns the row count."""
+    from sqlalchemy import delete, select
+
+    from sova.db.models import StepExecution
+
+    run_ids = [run.id for run in runs]
+    rows = (
+        await session.execute(
+            select(StepExecution.task_run_id, StepExecution.step_name, StepExecution.status).where(
+                StepExecution.task_run_id.in_(run_ids)
+            )
+        )
+    ).all()
+    completed: dict[int, set[str]] = {}
+    for row in rows:
+        if row.status in COMPLETED_STEP_STATUSES:
+            completed.setdefault(row.task_run_id, set()).add(row.step_name)
+    for run in runs:
+        names = completed.get(run.id)
+        if names:
+            assessment = dict(run.assessment_json or {})
+            assessment[PRUNED_COMPLETED_STEPS_KEY] = sorted(
+                names | set(assessment.get(PRUNED_COMPLETED_STEPS_KEY) or ())
+            )
+            run.assessment_json = assessment
+    await session.execute(delete(StepExecution).where(StepExecution.task_run_id.in_(run_ids)))
+    return len(rows)

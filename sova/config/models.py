@@ -1098,6 +1098,9 @@ class OutputConfig(BaseSettings):
     """Agent output storage configuration."""
 
     retention_days: int = Field(30, ge=1)
+    # Step history of finished runs. A year covers the Reliability page's longest window (365 days) and its default
+    # six-month usage view, which split developer runs by their step rows.
+    step_retention_days: int = Field(365, ge=1)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_OUTPUT_")
 
