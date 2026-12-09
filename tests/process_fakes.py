@@ -247,8 +247,63 @@ def init_git_project(root: Path) -> Path:
     return root
 
 
+def _commit_file(cwd: Path, name: str) -> None:
+    (cwd / name).write_text(f"{name}\n", encoding="utf-8")
+    git(cwd, "add", name)
+    git(cwd, "commit", "-q", "-m", f"chore(core): {name}")
+
+
+def init_pr_repo(tmp_path: Path) -> Path:
+    """A project on ``main`` pushed to a bare ``origin``, with PR branches ``feat/old`` and ``feat/new`` (one commit
+    each) and ``feat/empty`` (none of its own), for the PR checkout checks of issue #1666. Returns the project."""
+    project = tmp_path / "project"
+    project.mkdir()
+    git(project, "init", "-q", "-b", "main")
+    # Repo-local config: SOVA runs git in-process with the real environment.
+    git(project, "config", "user.email", "test@example.com")
+    git(project, "config", "user.name", "Test User")
+    git(project, "config", "commit.gpgsign", "false")
+    git(project, "config", "core.hooksPath", "/dev/null")
+    _commit_file(project, "base.txt")
+    for branch in ("feat/old", "feat/new"):
+        git(project, "checkout", "-q", "-b", branch, "main")
+        _commit_file(project, f"{branch.split('/')[1]}.txt")
+    git(project, "branch", "feat/empty", "main")
+    git(project, "checkout", "-q", "main")
+    git(tmp_path, "init", "-q", "--bare", "origin.git")
+    git(project, "remote", "add", "origin", str(tmp_path / "origin.git"))
+    git(project, "push", "-q", "origin", "main", "feat/old", "feat/new", "feat/empty")
+    return project
+
+
+def add_worktree(project: Path, name: str, branch: str) -> Path:
+    """Check the existing *branch* out into ``.claude/worktrees/<name>`` and return its path."""
+    path = project / ".claude" / "worktrees" / name
+    git(project, "worktree", "add", "-q", str(path), branch)
+    return path
+
+
 def add_issue_worktree(root: Path, issue: str, branch: str) -> Path:
-    """Create the real worktree ``.claude/worktrees/<issue>`` on a new *branch* and return its path."""
+    """Create the real worktree ``.claude/worktrees/<issue>`` on a new *branch* and return its path.
+
+    Like a real PR checkout, the branch carries a commit ahead of ``origin/main`` (recorded from ``main``), so the
+    pre-spawn PR checkout check (issue #1666) accepts it.
+    """
     worktree = root / ".claude" / "worktrees" / issue
+    git(root, "update-ref", "refs/remotes/origin/main", "main")
     git(root, "worktree", "add", "-q", "-b", branch, str(worktree))
+    (worktree / f"{issue}.txt").write_text("work\n", encoding="utf-8")
+    git(worktree, "add", f"{issue}.txt")
+    git(worktree, "commit", "-q", "-m", f"feat(core): work on {issue}")
+    _push_branch(root, branch)
     return worktree
+
+
+def _push_branch(root: Path, branch: str) -> None:
+    """Push *branch* to ``origin`` (a bare repository beside the project when it has none), as a real PR's is."""
+    remotes = git(root, "remote").split()
+    if "origin" not in remotes:
+        bare = root.parent / f"{root.name}-origin.git"
+        git(root.parent, "init", "-q", "--bare", str(bare))
+        git(root, "remote", "add", "origin", str(bare))
+    git(root, "push", "-q", "origin", branch)
