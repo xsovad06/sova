@@ -154,6 +154,15 @@ _SUBSTITUTIONS: list[tuple[re.Pattern[str], _Replacement]] = [
     (_call_line('sova pr check-text --body-file "$BODY_FILE" --issue "$ISSUE"'), _indented(_GENERIC_CHECK_TEXT)),
     (_call_line("BASE=$(sova pr base) || exit 1"), _indented(_GENERIC_BASE)),
     (_call_line("sova pr wait-ci"), _indented(_GENERIC_WAIT_CI)),
+    # `sova pr title-scope` (issue #1650) fits a title to SOVA's own silent-revert guard, which a project that
+    # installed only this plugin does not run, so the exported /pr keeps the title as written.
+    (
+        re.compile(
+            r" On a squash or merge the silent-revert guard judges[^\n]*\n[ \t]*```bash\n"
+            r"[ \t]*sova pr title-scope [^\n]*\n[ \t]*```\n"
+        ),
+        "\n",
+    ),
     (
         re.compile(r"It waits on the PR head's checks and returns within 540 seconds\.[^\n]*never a CI result\."),
         "It polls the PR head's checks every 30 seconds, at most 16 times (about 8 minutes). Every check must end as "

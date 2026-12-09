@@ -6,6 +6,7 @@ bare `origin`, a guard on `origin/main` that flags a deleted file, and a fake `g
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -19,6 +20,7 @@ import pytest
 from typer.testing import CliRunner
 
 from sova.cli.app import app
+from sova.config.models import DEFAULT_COMMIT_SCOPES
 from sova.git import pr_phases
 from sova.git.worktree import GCResult
 
@@ -67,7 +69,7 @@ case "$1 $2" in
   case "$*" in
   *baseRefName*) echo "$FAKE_BASE" ;;
   *headRefOid*) echo "$FAKE_HEAD" ;;
-  *title*) echo "feat(x): add things" ;;
+  *title*) echo "${FAKE_TITLE:-feat(x): add things}" ;;
   *mergeCommit*) echo "$FAKE_MERGE_SHA" ;;
   *length*) echo "${FAKE_COUNT:-1}" ;;
   *messageHeadline*)
@@ -203,6 +205,176 @@ class TestRevertGate:
         result = repo.invoke("revert-gate", "7")
         assert _last(result).split(":")[0] == token, result.output
         assert result.exit_code == pr_phases.VERDICTS["revert-gate"][token]
+
+
+def _lines(n: int, prefix: str = "line") -> str:
+    """*n* distinct lines long enough for the real guard to compare."""
+    return "".join(f"{prefix} {i} content here\n" for i in range(n))
+
+
+@pytest.mark.usefixtures("no_cli_provider_init")
+class TestRevertGateTitleScope:
+    """GATE_TITLE_SCOPE (#1650), judged by this repository's own guard on origin/main: a merged result is one commit
+    titled with the PR title, so a title whose scope does not cover the PR's deletions fails where its commits pass."""
+
+    @pytest.fixture
+    def gate(self, repo: Fixture, monkeypatch: pytest.MonkeyPatch) -> Fixture:
+        monkeypatch.setenv("SOVA_COMMIT_SCOPES", json.dumps(list(DEFAULT_COMMIT_SCOPES)))
+        guard = (REPO_ROOT / "invariants" / "silent-revert-guard.sh").read_text(encoding="utf-8")
+        _executable(repo.dir / "invariants" / "silent-revert-guard.sh", guard)
+        for name, n in (("sova/db/models.py", 80), ("docs/guide.md", 30)):
+            (repo.dir / name).parent.mkdir(parents=True, exist_ok=True)
+            repo.write(name, _lines(n))
+        # Dated outside the guard's 72 hour window, so deleting it is not undoing recent work.
+        with monkeypatch.context() as dated:
+            dated.setenv("GIT_AUTHOR_DATE", "2020-01-01T12:00:00+00:00")
+            dated.setenv("GIT_COMMITTER_DATE", "2020-01-01T12:00:00+00:00")
+            repo.commit("chore(core): seed")
+        repo.git("push", "-q", "origin", "main")
+        return repo
+
+    @staticmethod
+    def _open(repo: Fixture, message: str, title: str, change: str) -> None:
+        repo.git("checkout", "-q", "-b", "feat/x", "main")
+        if change == "trim":
+            repo.write("sova/db/models.py", _lines(5))
+        elif change == "drop-guide":
+            repo.git("rm", "-q", "docs/guide.md")
+        elif change == "drop-fresh":
+            repo.write("sova/db/fresh.py", _lines(2))
+        repo.monkeypatch.setenv("FAKE_HEAD", repo.commit(message))
+        repo.git("push", "-q", "origin", "+HEAD:refs/pull/7/head")
+        repo.git("checkout", "-q", "main")
+        repo.monkeypatch.setenv("FAKE_TITLE", title)
+
+    def test_a_title_that_does_not_cover_passing_commits_gets_a_scope_that_passes(self, gate: Fixture) -> None:
+        self._open(gate, "refactor(db): trim models", "refactor(cli): trim models", "trim")
+        result = gate.invoke("revert-gate", "7")
+        assert _last(result) == "GATE_TITLE_SCOPE: db; run: gh pr edit 7 --title 'refactor(db): trim models'"
+        assert result.exit_code == pr_phases.VERDICTS["revert-gate"]["GATE_TITLE_SCOPE"]
+
+        gate.monkeypatch.setenv("FAKE_TITLE", "refactor(db): trim models")
+        assert _last(gate.invoke("revert-gate", "7")).startswith("GATE_PASS ")
+
+    @pytest.mark.parametrize(
+        ("title", "expected"),
+        [("refactor(cli): trim models", "refactor(db): trim models"), ("fix(db): trim", "fix(db): trim")],
+    )
+    def test_title_scope_prints_the_covering_title(
+        self, gate: Fixture, monkeypatch: pytest.MonkeyPatch, title: str, expected: str
+    ) -> None:
+        """/pr's check over the branch's own diff against its base (#1650)."""
+        gate.git("checkout", "-q", "-b", "feat/y")
+        gate.write("sova/db/models.py", _lines(5))
+        gate.commit("refactor(db): trim models")
+        monkeypatch.chdir(gate.dir)
+        result = runner.invoke(app, ["pr", "title-scope", title])
+        assert result.exit_code == 0, result.output
+        assert _last(result) == expected
+
+    def test_title_scope_from_a_subdirectory_still_finds_the_guard(
+        self, gate: Fixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The guard is looked up at the checkout's top level, not below the directory the command runs in (#1650)."""
+        gate.git("checkout", "-q", "-b", "feat/y")
+        gate.write("sova/db/models.py", _lines(5))
+        gate.commit("refactor(db): trim models")
+        monkeypatch.chdir(gate.dir / "sova" / "db")
+        result = runner.invoke(app, ["pr", "title-scope", "refactor(cli): trim models"])
+        assert result.exit_code == 0, result.output
+        assert _last(result) == "refactor(db): trim models"
+
+    def test_title_scope_keeps_the_title_without_the_guard(
+        self, gate: Fixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Another project's scope names mean other paths, so only a checkout running this guard is fitted (#1650)."""
+        gate.git("checkout", "-q", "-b", "feat/y")
+        gate.git("rm", "-q", "invariants/silent-revert-guard.sh")
+        gate.write("sova/db/models.py", _lines(5))
+        gate.commit("refactor(db): trim models")
+        monkeypatch.chdir(gate.dir)
+        result = runner.invoke(app, ["pr", "title-scope", "refactor(cli): trim models"])
+        assert result.exit_code == 0, result.output
+        assert _last(result) == "refactor(cli): trim models"
+
+    def test_title_scope_reports_an_error_when_the_branch_cannot_be_diffed(
+        self, gate: Fixture, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failed diff is an ERROR line, never the unchanged title read as a passing check (#1650)."""
+        gate.git("checkout", "-q", "-b", "feat/y")
+        gate.write("sova/db/models.py", _lines(5))
+        gate.commit("refactor(db): trim models")
+        gate.git("update-ref", "-d", "refs/remotes/origin/main")
+        monkeypatch.chdir(gate.dir)
+        result = runner.invoke(app, ["pr", "title-scope", "refactor(cli): trim models"])
+        assert result.exit_code == pr_phases.ERROR_EXIT
+        assert "ERROR: Unable to diff the branch against origin/main:" in result.output
+
+    @pytest.mark.parametrize(
+        ("message", "title", "change"),
+        [
+            pytest.param("refactor(cli): trim models", "refactor(cli): trim models", "trim", id="own commits fail"),
+            pytest.param("docs(docs): drop the guide", "refactor(cli): drop the guide", "drop-guide", id="protected"),
+            pytest.param("refactor(core): drop fresh", "refactor(cli): drop fresh", "drop-fresh", id="undone narrow"),
+            pytest.param("refactor(core): drop fresh", "refactor(core): drop fresh", "drop-fresh", id="undone wide"),
+        ],
+    )
+    def test_a_real_revert_signal_stays_gate_fail(self, gate: Fixture, message: str, title: str, change: str) -> None:
+        if change == "drop-fresh":
+            gate.write("sova/db/fresh.py", _lines(2) + _lines(40, "fresh"))
+            gate.commit("feat(db): add fresh work")
+            gate.git("push", "-q", "origin", "main")
+        self._open(gate, message, title, change)
+        result = gate.invoke("revert-gate", "7")
+        assert _last(result) == "GATE_FAIL", result.output
+        assert result.exit_code == pr_phases.VERDICTS["revert-gate"]["GATE_FAIL"]
+        if message.startswith("refactor(cli)"):
+            assert "deleted 75 lines from sova/db/models.py" in result.output.split("own commits fail")[1]
+
+    def test_an_out_of_scope_count_beside_a_protected_deletion_stays_gate_fail(self, gate: Fixture) -> None:
+        """FINDINGS and FLAGGED must differ: a scope suggestion that owns the trimmed file must not hide the
+        protected-file deletion beside it (#1650)."""
+        gate.git("checkout", "-q", "-b", "feat/x", "main")
+        gate.write("sova/db/models.py", _lines(5))
+        gate.commit("refactor(db): trim models")
+        gate.git("rm", "-q", "docs/guide.md")
+        gate.monkeypatch.setenv("FAKE_HEAD", gate.commit("docs(docs): drop the guide"))
+        gate.git("push", "-q", "origin", "+HEAD:refs/pull/7/head")
+        gate.git("checkout", "-q", "main")
+        gate.monkeypatch.setenv("FAKE_TITLE", "refactor(cli): trim models and drop the guide")
+        result = gate.invoke("revert-gate", "7")
+        assert _last(result) == "GATE_FAIL", result.output
+        assert "deleted docs/guide.md entirely" in result.output
+        assert "GATE_TITLE_SCOPE" not in result.output
+
+    def test_a_breaking_change_marker_is_named_not_misreported(self, gate: Fixture) -> None:
+        self._open(gate, "refactor(db): trim models", "refactor(cli)!: trim models", "trim")
+        result = gate.invoke("revert-gate", "7")
+        assert _last(result) == "GATE_FAIL", result.output
+        assert "breaking-change marker" in result.output
+        assert "not a type(scope)" not in result.output
+
+    def test_never_suggests_a_scope_the_project_does_not_configure(self, gate: Fixture) -> None:
+        """No configured scope is in the guard's map, so there is no candidate: never a fallback to core (#1650)."""
+        gate.monkeypatch.setenv("SOVA_COMMIT_SCOPES", json.dumps(["myown", "other"]))
+        self._open(gate, "refactor(db): trim models", "refactor(myown): trim models", "trim")
+        result = gate.invoke("revert-gate", "7")
+        assert _last(result) == "GATE_FAIL", result.output
+        assert "No configured scope covers" in result.output
+
+    def test_a_widened_title_stays_within_the_line_limit(self, gate: Fixture) -> None:
+        """A 72-character title whose covering scope is longer is cut the way truncate_commit_line() cuts it."""
+        from sova.core.steps.commit_convention import MAX_LINE_LENGTH, truncate_commit_line
+
+        subject = ("trim the models down " * 4)[: MAX_LINE_LENGTH - len("refactor(cli): ") - 1] + "x"
+        title = f"refactor(cli): {subject}"
+        assert len(title) == MAX_LINE_LENGTH
+        gate.monkeypatch.setenv("SOVA_COMMIT_SCOPES", json.dumps(["cli", "core"]))
+        self._open(gate, "refactor(db): trim models", title, "trim")
+        result = gate.invoke("revert-gate", "7")
+        expected = truncate_commit_line(f"refactor(core): {subject}")
+        assert len(expected) <= MAX_LINE_LENGTH
+        assert _last(result) == f"GATE_TITLE_SCOPE: core; run: gh pr edit 7 --title '{expected}'", result.output
 
 
 @pytest.mark.usefixtures("no_cli_provider_init")

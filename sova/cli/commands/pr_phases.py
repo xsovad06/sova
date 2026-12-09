@@ -1,5 +1,5 @@
 """CLI commands: sova pr wait-ci, mergeability, revert-gate, revert-audit, dropped-files, change-requests, merge,
-post-merge, base, check-text.
+post-merge, base, check-text, title-scope.
 
 The mechanical phases of `/pr` and `/integrate-pr` (issue #1337). Each prints its evidence, then one verdict line
 from ``sova.git.pr_phases.VERDICTS`` and exits with that token's code; a failed lookup prints an ``ERROR:`` line
@@ -203,9 +203,16 @@ def _gh_scope(ctx: _Context) -> dict[str, str]:
 
 
 async def _gated_script(command: str, script: str, pr: int, project: Path | None) -> None:
+    from sova.core.steps.commit_convention import rank_scopes
+
     ctx = await _context(project)
-    # The merge method the CLI loaded: the gate must judge what Phase 5 will land, not a default of its own.
-    scope = {**_gh_scope(ctx), "SOVA_MERGE_METHOD": str(ctx.config.integration.merge_method)}
+    # The merge method the CLI loaded: the gate must judge what Phase 5 will land, not a default of its own. The
+    # configured scopes, narrowest first, are the ones the gate may suggest for a title (GATE_TITLE_SCOPE).
+    scope = {
+        **_gh_scope(ctx),
+        "SOVA_MERGE_METHOD": str(ctx.config.integration.merge_method),
+        "SOVA_TITLE_SCOPES": " ".join(rank_scopes(ctx.config.commit.scopes)),
+    }
     await _run_script(command, script, [str(pr)], ctx.root, scope)
 
 
@@ -513,3 +520,36 @@ async def _check_text(body_file: Path, issue: str) -> list[str]:
     cwd = Path.cwd()
     base = await resolve_base(cwd, env=ctx.env)
     return await check_text(cwd, base, body_file.read_text(encoding="utf-8"), issue=issue)
+
+
+@app.command("title-scope")
+def title_scope_cmd(title: Annotated[str, typer.Argument(help="The PR title /pr chose.")]) -> None:
+    """/pr step 7: print the title with the narrowest configured scope that covers every file the branch deletes
+    50 or more lines from, or unchanged when its scope already does (issue #1650)."""
+    typer.echo(_run(_title_scope(title)))
+
+
+async def _title_scope(title: str) -> str:
+    from sova.core.steps.commit_convention import (
+        apply_covering_scope,
+        deletions_from_numstat,
+        numstat_command,
+        runs_scope_guard,
+    )
+    from sova.git.pr_phases import PhaseError, resolve_base
+    from sova.utils.shell import run
+
+    ctx = await _context(None)
+    cwd = Path.cwd()
+    # The guard lives in the checkout being diffed: `ctx.root` (config) can be a subdirectory when git reports a
+    # relative common dir, so ask git for the checkout's own top level.
+    top = await run("git", "rev-parse", "--show-toplevel", cwd=cwd)
+    checkout = Path(top.stdout.strip()) if top.success and top.stdout.strip() else cwd
+    if not runs_scope_guard(checkout):
+        return title
+    base = await resolve_base(cwd, env=ctx.env)
+    result = await run(*numstat_command(f"origin/{base}"), cwd=cwd)
+    if not result.success:
+        raise PhaseError(f"Unable to diff the branch against origin/{base}: {result.stderr.strip()}")
+    commit = ctx.config.commit
+    return apply_covering_scope(title, deletions_from_numstat(result.stdout), types=commit.types, scopes=commit.scopes)
