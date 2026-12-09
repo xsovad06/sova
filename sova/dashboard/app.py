@@ -120,6 +120,7 @@ from sova.runs.recovery import recover_stale_runs
 from sova.utils.logging import get_logger
 from sova.utils.origin import is_loopback_host
 from sova.utils.process import is_process_alive
+from sova.utils.retry import retry_async
 from sova.utils.version import get_code_staleness, get_version, record_startup_code_sha
 
 log = get_logger(component="dashboard.app")
@@ -443,48 +444,57 @@ async def _liveness_sweep_once(project_dir: Path | None, *, is_multi: bool) -> N
         # the 30s busy timeout. Retrying is safe because the was_status re-check
         # inside the transaction is idempotent.
         now = datetime.now(timezone.utc)
-        for _attempt in range(_SWEEP_WRITE_RETRY_ATTEMPTS):
+
+        async def _mark_dead_runs() -> list[tuple[_DeadRunRecord, str]]:
             # Each run this transaction overwrote, with the status the row held when it did.
             marked: list[tuple[_DeadRunRecord, str]] = []
-            try:
-                async with await get_session(project_dir=d) as session:
-                    async with session.begin():
-                        stmt = select(TaskRun).where(TaskRun.id.in_([r["run_id"] for r in dead_runs]))
-                        result = await session.execute(stmt)
-                        runs_by_id = {r.id: r for r in result.scalars().all()}
+            async with await get_session(project_dir=d) as session:
+                async with session.begin():
+                    stmt = select(TaskRun).where(TaskRun.id.in_([r["run_id"] for r in dead_runs]))
+                    result = await session.execute(stmt)
+                    runs_by_id = {r.id: r for r in result.scalars().all()}
 
-                        for rec in dead_runs:
-                            run = runs_by_id.get(rec["run_id"])
-                            if run is None:
-                                continue
-                            if run.status != rec["was_status"]:
-                                continue  # changed by a concurrent writer between Phase 1 and Phase 3
-                            marked.append((rec, run.status))
-                            run.status = rec["final_status"]
-                            run.error_message = rec["error_msg"]
-                            run.ended_at = now
-                # Logged once committed: a status this sweep writes must be traceable, and an unexplained
-                # "interrupted" was hard to find when it struck a run an approval had claimed (#1663).
-                for rec, was_status in marked:
-                    log.warning(
-                        "sweep.dead_run_marked",
-                        run_id=rec["run_id"],
-                        issue=rec["issue"],
-                        pid=rec["pid"],
-                        was_status=was_status,
-                        status=rec["final_status"],
-                    )
-                break
-            except OperationalError as exc:
-                if _attempt < _SWEEP_WRITE_RETRY_ATTEMPTS - 1 and "database is locked" in str(exc).lower():
-                    log.debug("sweep.write_locked_retry", attempt=_attempt + 1, directory=str(d))
-                    await asyncio.sleep(_SWEEP_WRITE_RETRY_DELAY)
-                else:
-                    # Log and move on: raising here would abandon every project
-                    # after this one, so a single locked database would stop
-                    # dead-run reclamation fleet-wide. The next tick retries.
-                    log.warning("sweep.write_failed", directory=str(d), error=str(exc), exc_info=True)
-                    break
+                    for rec in dead_runs:
+                        run = runs_by_id.get(rec["run_id"])
+                        if run is None:
+                            continue
+                        if run.status != rec["was_status"]:
+                            continue  # changed by a concurrent writer between Phase 1 and Phase 3
+                        marked.append((rec, run.status))
+                        run.status = rec["final_status"]
+                        run.error_message = rec["error_msg"]
+                        run.ended_at = now
+            return marked
+
+        def _log_locked_retry(attempt: int, _exc: BaseException, _delay: float) -> None:
+            log.debug("sweep.write_locked_retry", attempt=attempt, directory=str(d))
+
+        try:
+            marked = await retry_async(
+                _mark_dead_runs,
+                attempts=_SWEEP_WRITE_RETRY_ATTEMPTS,
+                base_delay=_SWEEP_WRITE_RETRY_DELAY,
+                retry_on=OperationalError,
+                retry_if=lambda exc: "database is locked" in str(exc).lower(),
+                on_retry=_log_locked_retry,
+            )
+        except OperationalError as exc:
+            # Log and move on: raising here would abandon every project
+            # after this one, so a single locked database would stop
+            # dead-run reclamation fleet-wide. The next tick retries.
+            log.warning("sweep.write_failed", directory=str(d), error=str(exc), exc_info=True)
+            continue
+        # Logged once committed: a status this sweep writes must be traceable, and an unexplained
+        # "interrupted" was hard to find when it struck a run an approval had claimed (#1663).
+        for rec, was_status in marked:
+            log.warning(
+                "sweep.dead_run_marked",
+                run_id=rec["run_id"],
+                issue=rec["issue"],
+                pid=rec["pid"],
+                was_status=was_status,
+                status=rec["final_status"],
+            )
 
 
 _last_connectivity_probe_at: float = 0.0

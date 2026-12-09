@@ -48,6 +48,7 @@ from sova.dashboard.services.conversation_actions import (
 from sova.db.models import Conversation, ConversationProposal, ProposalStatus
 from sova.db.session import get_session
 from sova.utils.logging import get_logger
+from sova.utils.retry import retry_async
 
 log = get_logger(component="dashboard.conversation_proposals")
 
@@ -405,30 +406,28 @@ async def _finish(project_dir: Path, claimed: dict[str, Any], values: dict[str, 
     """Store the confirm's outcome and return the proposal as the card shows it. A write that keeps failing is
     logged with the outcome and answered as unsaved, never raised: the action may already have run."""
     proposal_id = claimed["id"]
-    for attempt in range(1, _FINISH_ATTEMPTS + 1):
-        try:
-            stored = await _write_outcome(project_dir, proposal_id, values)
-        except (SQLAlchemyError, OSError):
-            if attempt < _FINISH_ATTEMPTS:
-                await asyncio.sleep(_FINISH_BACKOFF_SECONDS * attempt)
-                continue
-            log.error(
-                "conversation.proposal_outcome_unsaved",
-                proposal=proposal_id,
-                status=str(values.get("status")),
-                outcome=values.get("outcome") or values.get("notice") or "",
-                warning=values.get("warning") or "",
-                exc_info=True,
-            )
-            return _unsaved_card(claimed, values, saved=False)
-        if stored is None:
-            # Only reachable if the row vanished without its conversation's delete (which refuses while one runs).
-            log.warning(
-                "conversation.proposal_outcome_orphaned", proposal=proposal_id, status=str(values.get("status"))
-            )
-            return _unsaved_card(claimed, values, saved=True)
-        return stored
-    raise AssertionError("unreachable")  # pragma: no cover
+    try:
+        stored = await retry_async(
+            lambda: _write_outcome(project_dir, proposal_id, values),
+            attempts=_FINISH_ATTEMPTS,
+            base_delay=_FINISH_BACKOFF_SECONDS,
+            retry_on=(SQLAlchemyError, OSError),
+        )
+    except (SQLAlchemyError, OSError):
+        log.error(
+            "conversation.proposal_outcome_unsaved",
+            proposal=proposal_id,
+            status=str(values.get("status")),
+            outcome=values.get("outcome") or values.get("notice") or "",
+            warning=values.get("warning") or "",
+            exc_info=True,
+        )
+        return _unsaved_card(claimed, values, saved=False)
+    if stored is None:
+        # Only reachable if the row vanished without its conversation's delete (which refuses while one runs).
+        log.warning("conversation.proposal_outcome_orphaned", proposal=proposal_id, status=str(values.get("status")))
+        return _unsaved_card(claimed, values, saved=True)
+    return stored
 
 
 def _comment_target(row: ConversationProposal, comment_on: int) -> None:

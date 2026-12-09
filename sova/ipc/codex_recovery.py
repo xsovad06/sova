@@ -42,7 +42,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import ColumnElement, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,6 +53,7 @@ from sova.ipc.codex import metered_cost
 from sova.ipc.codex_rollout import RolloutUsage, codex_home, read_rollout_usage, valid_session_id
 from sova.llm.models import CostSource, load_litellm_price_table
 from sova.utils.logging import get_logger
+from sova.utils.retry import retry_async
 
 log = get_logger(component="ipc.codex_recovery")
 
@@ -213,34 +214,47 @@ async def record_codex_session(
     if sid is None:
         log.warning("codex_recovery.session_id_rejected", step_exec_id=step_exec_id)
         return False
-    for attempt in range(1, SESSION_WRITE_ATTEMPTS + 1):
-        try:
-            async with await get_session(project_dir=project_dir) as session, session.begin():
-                await lock_codex_sessions(session, StepExecution.id == step_exec_id)
-                step = await session.get(StepExecution, step_exec_id)
-                if step is None:
-                    log.warning("codex_recovery.step_missing", step_exec_id=step_exec_id, session_id=sid)
-                    return False
-                entries = list(step.codex_sessions or [])
-                if any(isinstance(entry, dict) and entry.get("session_id") == sid for entry in entries):
-                    return True
-                entries.append({"session_id": sid, "recorded": False, "model": model, "cost_source": cost_source.value})
-                step.codex_sessions = entries
-            break
-        except Exception:  # noqa: BLE001 (bookkeeping write must never fail the running spawn)
-            log.warning(
-                "codex_recovery.session_write_failed",
-                step_exec_id=step_exec_id,
-                session_id=sid,
-                attempt=attempt,
-                exc_info=True,
-            )
-            if attempt == SESSION_WRITE_ATTEMPTS:
-                return False
-            # A transient fault (a locked database) is the usual cause: without the id, nothing can recover the
-            # spawn's spend from its rollout file, so it is worth a bounded retry.
-            await asyncio.sleep(SESSION_WRITE_RETRY_DELAY_SECONDS * attempt)
-    log.info("codex_recovery.session_recorded", step_exec_id=step_exec_id, session_id=sid)
+
+    async def _write() -> Literal["missing", "present", "recorded"]:
+        async with await get_session(project_dir=project_dir) as session, session.begin():
+            await lock_codex_sessions(session, StepExecution.id == step_exec_id)
+            step = await session.get(StepExecution, step_exec_id)
+            if step is None:
+                return "missing"
+            entries = list(step.codex_sessions or [])
+            if any(isinstance(entry, dict) and entry.get("session_id") == sid for entry in entries):
+                return "present"
+            entries.append({"session_id": sid, "recorded": False, "model": model, "cost_source": cost_source.value})
+            step.codex_sessions = entries
+        return "recorded"
+
+    def _log_write_failure(attempt: int, *_retry: object) -> None:
+        log.warning(
+            "codex_recovery.session_write_failed",
+            step_exec_id=step_exec_id,
+            session_id=sid,
+            attempt=attempt,
+            exc_info=True,
+        )
+
+    try:
+        # A transient fault (a locked database) is the usual cause: without the id, nothing can recover the
+        # spawn's spend from its rollout file, so it is worth a bounded retry.
+        outcome = await retry_async(
+            _write,
+            attempts=SESSION_WRITE_ATTEMPTS,
+            base_delay=SESSION_WRITE_RETRY_DELAY_SECONDS,
+            retry_on=Exception,
+            on_retry=_log_write_failure,
+        )
+    except Exception:  # noqa: BLE001 (bookkeeping write must never fail the running spawn)
+        _log_write_failure(SESSION_WRITE_ATTEMPTS)
+        return False
+    if outcome == "missing":
+        log.warning("codex_recovery.step_missing", step_exec_id=step_exec_id, session_id=sid)
+        return False
+    if outcome == "recorded":
+        log.info("codex_recovery.session_recorded", step_exec_id=step_exec_id, session_id=sid)
     return True
 
 

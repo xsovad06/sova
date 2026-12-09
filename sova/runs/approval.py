@@ -20,6 +20,7 @@ from sova.config.loader import load_config
 from sova.db.session import get_session
 from sova.utils.logging import get_logger
 from sova.utils.process import is_process_alive
+from sova.utils.retry import retry_async
 
 if TYPE_CHECKING:
     from sova.adapters.base import TaskAdapter, TaskState
@@ -302,30 +303,39 @@ async def _restore_awaiting_approval(run_id: int, claimed_at: datetime | None, *
     conditions = [TaskRun.id == run_id, TaskRun.status == TaskStatus.DONE]
     if claimed_at is not None:
         conditions.append(TaskRun.ended_at == claimed_at)
-    found: str | None = None
-    unconfirmed = False
-    for attempt in range(_RESTORE_ATTEMPTS):
-        try:
-            async with await get_session() as session, session.begin():
-                result = await session.execute(
-                    update(TaskRun).where(*conditions).values(status=TaskStatus.AWAITING_APPROVAL, ended_at=None)
-                )
-                if result.rowcount:
-                    return False
-                run = await session.get(TaskRun, run_id)
-                found = run.status if run is not None else None
-            unconfirmed = False
-            break
-        except (OSError, RuntimeError, SQLAlchemyError):
-            # A transient database error (a locked file, a dropped connection) must not strand the claimed run.
-            unconfirmed = True
-            log.warning(
-                "approval.run_restore_db_failed", run_id=run_id, caller=caller, attempt=attempt + 1, exc_info=True
+
+    async def _restore() -> tuple[bool, str | None]:
+        """(True, None) when the run was put back, else (False, the status found instead)."""
+        async with await get_session() as session, session.begin():
+            result = await session.execute(
+                update(TaskRun).where(*conditions).values(status=TaskStatus.AWAITING_APPROVAL, ended_at=None)
             )
-            if attempt + 1 < _RESTORE_ATTEMPTS:
-                await asyncio.sleep(_RESTORE_RETRY_DELAY_SECONDS * (attempt + 1))
-    log.error("approval.run_restore_failed", run_id=run_id, caller=caller, found=found, unconfirmed=unconfirmed)
-    return unconfirmed
+            if result.rowcount:
+                return True, None
+            run = await session.get(TaskRun, run_id)
+            return False, run.status if run is not None else None
+
+    def _log_db_failure(attempt: int, *_retry: object) -> None:
+        log.warning("approval.run_restore_db_failed", run_id=run_id, caller=caller, attempt=attempt, exc_info=True)
+
+    # A transient database error (a locked file, a dropped connection) must not strand the claimed run.
+    db_errors = (OSError, RuntimeError, SQLAlchemyError)
+    try:
+        restored, found = await retry_async(
+            _restore,
+            attempts=_RESTORE_ATTEMPTS,
+            base_delay=_RESTORE_RETRY_DELAY_SECONDS,
+            retry_on=db_errors,
+            on_retry=_log_db_failure,
+        )
+    except db_errors:
+        _log_db_failure(_RESTORE_ATTEMPTS)
+        log.error("approval.run_restore_failed", run_id=run_id, caller=caller, found=None, unconfirmed=True)
+        return True
+    if restored:
+        return False
+    log.error("approval.run_restore_failed", run_id=run_id, caller=caller, found=found, unconfirmed=False)
+    return False
 
 
 async def _latest_run_id(issue: str, role: str = "developer") -> int | None:

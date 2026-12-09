@@ -32,6 +32,7 @@ from sova.llm.models import (
 )
 from sova.llm.provider import LLMProvider
 from sova.utils.logging import get_logger
+from sova.utils.retry import retry_async
 
 log = get_logger(component="llm.batch")
 
@@ -40,6 +41,7 @@ _ANTHROPIC_API_URL = "https://api.anthropic.com/v1"
 _ANTHROPIC_VERSION = "2023-06-01"
 _VERTEX_ANTHROPIC_VERSION = "vertex-2023-10-16"
 _MAX_SUBMIT_RETRIES = 3
+_SUBMIT_RETRY_BASE_DELAY_SECONDS = 1.0
 _MAX_POLL_FAILURES = 3
 _BATCH_DISCOUNT = Decimal("0.5")
 _COST_PRECISION = Decimal("0.000001")
@@ -654,17 +656,21 @@ class BatchProvider(LLMProvider):
         body: dict,
         headers: dict,
     ) -> httpx.Response:
-        delay = 1.0
-        for attempt in range(_MAX_SUBMIT_RETRIES):
+        """POST *body*, retrying a 429 with backoff; any other error status, or a 429 on the last try, raises."""
+
+        async def _post() -> httpx.Response:
             resp = await client.post(url, json=body, headers={**headers, "content-type": "application/json"})
-            if resp.status_code == 429 and attempt < _MAX_SUBMIT_RETRIES - 1:
-                log.warning("batch.submit_429", attempt=attempt + 1, delay=delay)
-                await asyncio.sleep(delay)
-                delay *= 2
-                continue
             resp.raise_for_status()
             return resp
-        raise RuntimeError("Unreachable")  # pragma: no cover
+
+        return await retry_async(
+            _post,
+            attempts=_MAX_SUBMIT_RETRIES,
+            base_delay=_SUBMIT_RETRY_BASE_DELAY_SECONDS,
+            retry_on=httpx.HTTPStatusError,
+            retry_if=lambda exc: isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429,
+            on_retry=lambda attempt, _exc, delay: log.warning("batch.submit_429", attempt=attempt, delay=delay),
+        )
 
     def _batch_cost(self, model: str, input_tokens: int, output_tokens: int) -> tuple[Decimal, CostSource]:
         """Return the discounted USD cost and provenance of one batch message.
