@@ -17,6 +17,7 @@ from httpx import ASGITransport, AsyncClient
 
 from sova.dashboard.app import create_app
 from sova.dashboard.security import require_same_origin_csrf
+from sova.dashboard.services import maintenance_service
 from sova.utils.origin import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
 from sova.work.display import STEPS
 from tests.conftest import agents_page_source, closing_stand_in, page_source
@@ -926,7 +927,9 @@ class TestMultiProject:
             app = create_app(multi_project=True)
             with (
                 patch("sova.utils.logging.setup_logging"),
-                patch("sova.monitoring.writer.cleanup_old_resources", new=AsyncMock(return_value=0)) as mock_cleanup,
+                patch.object(
+                    maintenance_service, "cleanup_old_resources", new=AsyncMock(return_value=0)
+                ) as mock_cleanup,
             ):
                 async with app.router.lifespan_context(app):
                     pass
@@ -1692,7 +1695,7 @@ class TestSingleProjectStartupResourceCleanup:
         app = create_app(project_dir=tmp_path)
         with (
             patch("sova.utils.logging.setup_logging"),
-            patch("sova.monitoring.writer.cleanup_old_resources", new=AsyncMock(return_value=0)) as mock_cleanup,
+            patch.object(maintenance_service, "cleanup_old_resources", new=AsyncMock(return_value=0)) as mock_cleanup,
         ):
             async with app.router.lifespan_context(app):
                 pass
@@ -2061,3 +2064,44 @@ class TestHealthChecksAPI:
         data = resp.json()
         assert list(data) == ["project_dir"]
         assert Path(data["project_dir"]).is_absolute()
+
+    async def test_push_endpoint_reports_this_projects_delivery_state_without_the_channel(
+        self, client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from sova.config.models import NotificationConfig
+        from sova.ipc import notifications
+
+        config = MagicMock(
+            notification=NotificationConfig(
+                ntfy_url="https://user:pw@ntfy.example.com", ntfy_topic="secret-topic", ntfy_token="tk_secret"
+            )
+        )
+        # Serve a throwaway project that has a `.claude/`, so the shared state file is exercised without ever
+        # touching a real checkout's push record.
+        project_dir = tmp_path / "served"
+        (project_dir / ".claude").mkdir(parents=True)
+        monkeypatch.setattr("sova.dashboard.routers.health.get_default_project_dir", lambda: project_dir)
+        assert Path((await client.get("/api/health/project")).json()["project_dir"]) == project_dir.resolve()
+        notifications.record_push_result(project_dir, False)
+        notifications.record_push_result(project_dir, False)
+        with patch("sova.dashboard.routers.health.load_config", return_value=config):
+            resp = await client.get("/api/health/push")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["configured"] is True
+        assert data["consecutive_failures"] == 2
+        assert data["last_success_at"] is None
+        assert data["last_failure_at"] is not None
+        for secret in ("pw", "ntfy.example.com", "secret-topic", "tk_secret"):
+            assert secret not in resp.text
+
+    @pytest.mark.parametrize(("error", "status"), [(ValueError("unparsable"), 400), (OSError("disk"), 503)])
+    async def test_push_endpoint_maps_an_unloadable_config_like_every_route(
+        self, client: AsyncClient, error: Exception, status: int
+    ) -> None:
+        with patch("sova.dashboard.routers.health.load_config", side_effect=error):
+            resp = await client.get("/api/health/push")
+
+        assert resp.status_code == status
+        assert str(error) not in resp.text

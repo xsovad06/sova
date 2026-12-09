@@ -158,6 +158,7 @@ class TestWiring:
         assert _paths(out["first"]) == [
             "GET /agents/active",
             "GET /handoff",
+            "GET /health/push",
             "GET /settings/config",
             "GET /supervisor/plan",
             "GET /work/board",
@@ -172,6 +173,7 @@ class TestWiring:
         assert _paths(out["reloadedOnOpen"]) == [
             "GET /agents/active",
             "GET /handoff",
+            "GET /health/push",
             "GET /supervisor/plan",
             "GET /work/board",
             "GET /work/history",
@@ -198,6 +200,7 @@ class TestWiring:
         assert out["polled"] == [
             "GET /agents/active",
             "GET /handoff",
+            "GET /health/push",
             "GET /supervisor/plan",
             "GET /work/board",
             "GET /work/history",
@@ -223,7 +226,7 @@ class TestWiring:
         )["result"]
         assert out["count"] == 1
         assert out["ms"] > 0
-        assert out["visible"] == ["/agents/active", "/handoff", "/supervisor/plan"]
+        assert out["visible"] == ["/agents/active", "/handoff", "/health/push", "/supervisor/plan"]
 
     def test_finished_today_reloads_when_the_local_date_changes(self) -> None:
         out = _run(
@@ -268,7 +271,7 @@ class TestWiring:
             _waiting_routes(),
         )["result"]
         assert out["whileHidden"] == 0
-        assert out["afterVisible"] == ["/agents/active", "/handoff", "/supervisor/plan"]
+        assert out["afterVisible"] == ["/agents/active", "/handoff", "/health/push", "/supervisor/plan"]
 
     def test_an_unchanged_poll_leaves_every_section_untouched(self) -> None:
         """A rewrite with the same markup would drop focus, re-announce alerts and swallow a tap mid-swap."""
@@ -340,6 +343,7 @@ class TestWiring:
             "/work/board",
             "/work/history",
             "/settings/config",
+            "/health/push",
         }
 
 
@@ -1321,3 +1325,73 @@ class TestStart:
             },
         )
         assert "Over budget" in out["result"]
+
+
+class TestPush:
+    @pytest.mark.parametrize(
+        ("status", "shown"),
+        [
+            ({"configured": False, "consecutive_failures": 0, "last_success_at": None}, ""),
+            # ntfy removed from the config while failures are still on record: nothing alarming.
+            ({"configured": False, "consecutive_failures": 2, "last_success_at": None}, ""),
+            ({"configured": True, "consecutive_failures": 0, "last_success_at": None}, ""),
+            # A config that could not be read is not "off": a failing run of pushes still shows.
+            (
+                {"configured": None, "consecutive_failures": 2, "last_success_at": None},
+                "Phone alerts are failing: the last 2 pushes failed, none delivered yet.",
+            ),
+            (
+                {"configured": True, "consecutive_failures": 0, "last_success_at": "2026-12-09T10:00:00+00:00"},
+                "Phone alerts working, last delivered",
+            ),
+            (
+                {"configured": True, "consecutive_failures": 3, "last_success_at": "2026-12-09T10:00:00+00:00"},
+                "Phone alerts are failing: the last 3 pushes failed, last delivered",
+            ),
+            (
+                {"configured": True, "consecutive_failures": 1, "last_success_at": None},
+                "Phone alerts are failing: the last push failed, none delivered yet.",
+            ),
+        ],
+    )
+    def test_the_line_warns_only_about_a_configured_failing_channel(self, status: dict, shown: str) -> None:
+        out = _run(
+            "await phone.push.loadPush(); return html('phone-push');",
+            {"GET /health/push": {"body": status}},
+        )["result"]
+        if shown:
+            assert shown in out
+            assert ("text-accent-yellow" in out) is (status["consecutive_failures"] > 0)
+        else:
+            assert out == ""
+
+    @pytest.mark.parametrize(
+        ("first", "kept"),
+        [
+            ({"configured": True, "consecutive_failures": 2, "last_success_at": None}, "failing"),
+            ({"configured": True, "consecutive_failures": 0, "last_success_at": "2026-12-09T10:00:00+00:00"}, ""),
+        ],
+    )
+    def test_a_failed_read_keeps_a_warning_and_clears_a_working_line(self, first: dict, kept: str) -> None:
+        """A blip during a real outage must not hide the warning; an unknown state must not look like success."""
+        out = _run(
+            """
+            await phone.push.loadPush();
+            const before = html('phone-push');
+            await phone.push.loadPush();
+            return { before, after: html('phone-push') };
+            """,
+            {"GET /health/push": [{"body": first}, {"status": 500, "body": {"detail": "Internal error"}}]},
+        )["result"]
+        assert out["before"] != ""
+        if kept:
+            assert out["after"] == out["before"]
+            assert kept in out["after"]
+        else:
+            assert out["after"] == ""
+
+    def test_the_push_line_is_not_a_live_region(self) -> None:
+        template = (Path(__file__).parent.parent / "sova/dashboard/templates/phone.html").read_text(encoding="utf-8")
+        line = next(row for row in template.splitlines() if 'id="phone-push"' in row)
+        assert "role=" not in line
+        assert "aria-live" not in line
