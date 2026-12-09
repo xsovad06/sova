@@ -206,10 +206,10 @@ class ResourceWriter:
         await self.flush()
 
 
-async def cleanup_old_resources(project_dir: Path | None, retention_days: int = _DEFAULT_RETENTION_DAYS) -> int:
+async def cleanup_old_resources(project_dir: Path | None, retention_days: int = _DEFAULT_RETENTION_DAYS) -> int | None:
     """Delete resource samples and summaries for runs older than *retention_days*.
 
-    Returns the total number of deleted rows.
+    Returns the total number of deleted rows, or None when the cleanup failed (logged), so a caller can retry it.
     """
     from sqlalchemy import delete, select
 
@@ -240,4 +240,4 @@ async def cleanup_old_resources(project_dir: Path | None, retention_days: int = 
         return deleted
     except (OSError, RuntimeError, SQLAlchemyError):
         log.warning("resource.cleanup_failed", exc_info=True)
-        return 0
+        return None

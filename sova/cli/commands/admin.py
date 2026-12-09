@@ -190,4 +190,7 @@ async def _cleanup(*, project_dir: Path | None, dry_run: bool, clean_logs: bool,
         await init_db(resolved_dir)
         cfg = load_config(resolved_dir)
         deleted = await cleanup_old_output(resolved_dir, cfg.output.retention_days)
-        console.print(f"[green]Cleaned up {deleted} old output line(s).[/green]")
+        if deleted is None:
+            console.print("[yellow]Old output cleanup failed; see the log.[/yellow]")
+        else:
+            console.print(f"[green]Cleaned up {deleted} old output line(s).[/green]")

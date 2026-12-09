@@ -251,8 +251,8 @@ class FeedService:
             log.debug("feed.history_page_failed", exc_info=True)
             return [], False
 
-    async def prune_old_events(self, *, retention_days: int, project_dir: Path | None = None) -> int:
-        """Delete persisted events older than retention_days. Returns rows deleted."""
+    async def prune_old_events(self, *, retention_days: int, project_dir: Path | None = None) -> int | None:
+        """Delete persisted events older than retention_days. Returns rows deleted, None when the prune failed."""
         if retention_days < 1:
             return 0
         try:
@@ -266,8 +266,8 @@ class FeedService:
                 await session.commit()
                 return result.rowcount or 0
         except (OSError, RuntimeError, SQLAlchemyError):
-            log.debug("feed.prune_failed", exc_info=True)
-            return 0
+            log.warning("feed.prune_failed", exc_info=True)
+            return None
 
     def to_sse(self, event: FeedEvent) -> str:
         try:
