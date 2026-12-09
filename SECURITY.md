@@ -53,7 +53,7 @@ GitHub credentials stay in the `gh` CLI's credential store or the environment (`
 
 ### File Modes and Backups
 
-SOVA creates `.claude/sova.db`, its `-wal` and `-shm` sidecars, and the backups it writes itself (`sova.db.bak` and `sova.db.bak.1`, from migrations and `sova db backup`) at mode 0600, so only the owning user can read them. Anyone who can read those files as that user, or as root, can read the plaintext secrets in them.
+SOVA creates `.claude/sova.db`, its `-wal` and `-shm` sidecars, and the backups it writes itself (`sova.db.bak` and `sova.db.bak.1`, from migrations and `sova db backup`; the server's daily `sova.db.daily*`; the `sova.db.pre-restore` copies `sova db restore` keeps, with their sidecars) at mode 0600, so only the owning user can read them. Anyone who can read those files as that user, or as root, can read the plaintext secrets in them.
 
 A copy made by hand keeps whatever mode its creator gave it, so the 0600 policy does not cover it. `.gitignore` ignores `.claude/sova.db*` and `*.db.bak*`, so such a copy cannot be committed by accident, and `sova doctor` warns about every `.claude/sova.db*` file not at mode 0600, except the migration lock and settings stamp beside the database, which hold no secrets. Fix one with `chmod 600 <file>`; doctor never changes a mode itself.
 

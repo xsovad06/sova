@@ -622,6 +622,9 @@ class ServerConfig(BaseSettings):
     scheduler_enabled: bool = True
     log_max_bytes: int = 10_485_760
     log_backup_count: int = 5
+    # Daily SQLite backups (`<db>.db.daily`, `.db.daily.1`, ...) the server keeps; separate from the pre-migration
+    # `.db.bak` pair, which this never rotates.
+    db_backup_generations: int = Field(7, ge=1)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_SERVER_")
 

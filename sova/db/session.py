@@ -225,27 +225,38 @@ def _backup_db_sync(db_path: Path, *, backup_suffix: str = ".db.bak") -> Path:
     previous = db_path.with_suffix(f"{backup_suffix}.1")
     if backup.exists():
         backup.replace(previous)
+    _write_backup_sync(db_path, backup)
+    return backup
 
-    # Pre-create the destination at 0600 before SQLite opens it, so the backup's
-    # secret-bearing content is never written through a umask-derived, possibly
-    # world-readable mode. The rotation above moved any prior backup aside, so
-    # O_EXCL normally succeeds; a concurrent creator racing it is handled by
-    # chmod'ing the existing file instead.
+
+def _write_backup_sync(db_path: Path, dest_path: Path, *, read_only_source: bool = False) -> None:
+    """Copy *db_path* into *dest_path* through the SQLite Online Backup API, the destination at 0600.
+
+    *read_only_source* opens the source with ``mode=ro``, so copying a backup file (a restore) never
+    checkpoints a stray ``-wal`` into it or otherwise writes to it.
+
+    The destination is pre-created at 0600 before SQLite opens it, so the backup's secret-bearing content is
+    never written through a umask-derived, possibly world-readable mode. A destination that already exists
+    (a caller's rotation normally moved it aside; a concurrent creator may race it) is chmod'ed instead and
+    overwritten by the backup.
+    """
     try:
-        os.close(os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        os.close(os.open(dest_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     except FileExistsError:
-        os.chmod(backup, 0o600)
+        os.chmod(dest_path, 0o600)
 
-    source = sqlite3.connect(str(db_path), timeout=30)
+    if read_only_source:
+        source = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+    else:
+        source = sqlite3.connect(str(db_path), timeout=30)
     try:
-        dest = sqlite3.connect(str(backup), timeout=30)
+        dest = sqlite3.connect(str(dest_path), timeout=30)
         try:
             source.backup(dest)
         finally:
             dest.close()
     finally:
         source.close()
-    return backup
 
 
 async def _backup_db(url: str, *, backup_suffix: str = ".db.bak") -> Path | None:
