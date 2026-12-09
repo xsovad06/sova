@@ -333,10 +333,10 @@ def read_lines_from_file(path: Path, since: int = 0) -> tuple[list[str], list[da
     return lines, [None] * len(lines), total
 
 
-async def cleanup_old_output(project_dir: Path, retention_days: int = 30) -> int:
+async def cleanup_old_output(project_dir: Path, retention_days: int = 30) -> int | None:
     """Delete output lines for runs that ended more than *retention_days* ago.
 
-    Returns the number of deleted rows.
+    Returns the number of deleted rows, or None when the cleanup failed (logged), so a caller can retry it.
     """
     from sqlalchemy import delete, select
 
@@ -362,7 +362,7 @@ async def cleanup_old_output(project_dir: Path, retention_days: int = 30) -> int
         return deleted
     except Exception:  # noqa: BLE001 (fail-open: retention cleanup must not crash the caller)
         log.warning("output.cleanup_failed", exc_info=True)
-        return 0
+        return None
 
 
 # A paused run and one awaiting approval still wait on a person, and `sova run --resume` reads their steps, so

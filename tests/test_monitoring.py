@@ -1652,14 +1652,14 @@ class TestResourceWriterErrorPaths:
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["resource_writer.summary_failed"]
 
     @pytest.mark.asyncio
-    async def test_cleanup_failure_returns_zero(self) -> None:
-        """cleanup_old_resources returns 0 on exception."""
+    async def test_cleanup_failure_returns_none(self) -> None:
+        """cleanup_old_resources returns None on exception, never a count a caller would take as success."""
         from sova.monitoring.writer import cleanup_old_resources
 
         with patch("sova.monitoring.writer.get_session", side_effect=RuntimeError("db down")):
             result = await cleanup_old_resources(project_dir=None, retention_days=30)
 
-        assert result == 0
+        assert result is None
 
     @pytest.mark.asyncio
     async def test_flush_cancellation_requeues_samples(self) -> None:

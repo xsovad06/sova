@@ -519,7 +519,7 @@ class TestOutputService:
 
         with patch("sova.core.output.get_session", side_effect=Exception("db error")):
             deleted = await cleanup_old_output(tmp_path / "fake", retention_days=30)
-        assert deleted == 0
+        assert deleted is None
 
     @pytest.mark.asyncio
     async def test_read_lines_exception(self, tmp_path: Path) -> None:
