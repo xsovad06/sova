@@ -34,6 +34,7 @@ from sova.ipc.runtime import (
     _PIPELINE_ROLES,
     RUN_RUNTIME_MODEL_OVERRIDE_ENV,
     AgentRuntime,
+    build_cli_command_prompt,
     get_runtime,
     project_scoped_runtimes_enabled,
     runtime_for,
@@ -1017,12 +1018,7 @@ async def start_agent(
                     cwd=str(cwd),
                 )
                 cmd = " ".join(cmd_parts)
-                prompt = (
-                    "Run the following command in your bash shell. This is a CLI "
-                    "command, not a task description. Do not implement the work "
-                    "yourself. Execute it exactly as written and let it complete:\n\n"
-                    f"```bash\n{cmd}\n```"
-                )
+                prompt = build_cli_command_prompt(cmd)
                 if not model:
                     model = _resolve_config_model(project_dir)
                 fallback_model = _resolve_config_fallback_model(project_dir)
