@@ -12,7 +12,7 @@ import os
 import threading
 import time
 from collections import deque
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 import psutil
 
@@ -26,6 +26,55 @@ from sova.runs.pool import ProjectAgents, get_project_agents
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.resources")
+
+
+class SystemMetricsAgentRow(TypedDict):
+    """One running agent's latest resource reading (``agent_rows()``).
+
+    ``run_id`` and ``issue`` admit None like the same pool's ``ActiveAgentEntry``: a command run may carry no issue,
+    and ``resource_service.with_agent_variants()`` tolerates a row without a run id rather than failing the poll.
+    """
+
+    run_id: int | None
+    issue: str | None
+    role: str
+    # None here; the dashboard fills it from the run's database row (resource_service.with_agent_variants).
+    pipeline_variant: str | None
+    cpu_percent: float | None
+    memory_rss_bytes: int | None
+
+
+class SystemMetricsMachine(TypedDict):
+    """The machine-wide reading in ``get_system_metrics()``."""
+
+    cpu_percent: float | None
+    cpu_count: int | None
+    memory_total_bytes: int
+    memory_used_bytes: int
+    memory_percent: float
+    memory_available_gb: float
+    memory_pressure: str
+    load_avg: list[float] | None
+
+
+class SystemMetricsAgentSlots(TypedDict):
+    """How many of the project's agent slots are in use."""
+
+    used: int
+    max: int
+
+
+class SystemMetricsResponse(TypedDict):
+    """``get_system_metrics()``, as ``GET /resources/system/metrics`` returns it.
+
+    When psutil cannot read the machine the payload is ``{"available": false}`` alone.
+    """
+
+    available: bool
+    system: NotRequired[SystemMetricsMachine]
+    agents: NotRequired[list[SystemMetricsAgentRow]]
+    agent_slots: NotRequired[SystemMetricsAgentSlots]
+
 
 _SYSTEM_HISTORY_MAX = 60
 
@@ -67,9 +116,9 @@ def get_live_metrics(run_id: int, slug: str | None = None) -> dict | None:
     return {"run_id": run_id, "cpu_percent": cpu, "memory_rss_bytes": mem}
 
 
-def agent_rows(pa: ProjectAgents) -> list[dict]:
+def agent_rows(pa: ProjectAgents) -> list[SystemMetricsAgentRow]:
     """One row per running agent in *pa*: its run, issue, role and latest CPU and memory reading."""
-    rows = []
+    rows: list[SystemMetricsAgentRow] = []
     # Iterate a copy: this can run in a worker thread while the event loop starts or stops an agent.
     for agent in pa.agents.copy().values():
         agent_cpu, agent_mem = _extract_latest_metrics(agent.resource_collector)
@@ -141,7 +190,7 @@ def _sample_machine() -> dict | None:
         return sample
 
 
-def get_system_metrics(slug: str | None = None) -> dict:
+def get_system_metrics(slug: str | None = None) -> SystemMetricsResponse:
     """Get real-time system metrics and per-agent resource data.
 
     No DB queries: reads from psutil and the in-memory agent pool.
@@ -175,7 +224,7 @@ def get_system_metrics(slug: str | None = None) -> dict:
         elif memory_available_gb < guard.warn_threshold_gb:
             pressure_level = "warning"
 
-    result = {
+    result: SystemMetricsResponse = {
         "available": True,
         "system": {
             "cpu_percent": sample["cpu_percent"],

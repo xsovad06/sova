@@ -197,7 +197,7 @@ class TestStartAgentRouter:
             patch(
                 "sova.runs.lifecycle.start_agent",
                 new_callable=AsyncMock,
-                return_value={"run_id": 1, "status": "started"},
+                return_value={"run_id": 1, "status": "started", "pid": 4242, "role": "developer"},
             ) as mock_start,
         ):
             resp = await client.post(
@@ -214,7 +214,7 @@ class TestStartAgentRouter:
             patch(
                 "sova.runs.lifecycle.start_agent",
                 new_callable=AsyncMock,
-                return_value={"run_id": 1, "status": "started"},
+                return_value={"run_id": 1, "status": "started", "pid": 4242, "role": "developer"},
             ) as mock_start,
         ):
             resp = await client.post("/api/agents/start", json={"issue": "42", "llm_model_override": "  "})
@@ -397,7 +397,7 @@ class TestStartAgentRouterRuntimeModel:
             patch(
                 "sova.runs.lifecycle.start_agent",
                 new_callable=AsyncMock,
-                return_value={"run_id": 1, "status": "started"},
+                return_value={"run_id": 1, "status": "started", "pid": 4242, "role": "developer"},
             ),
         )
 

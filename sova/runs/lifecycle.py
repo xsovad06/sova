@@ -14,7 +14,9 @@ import asyncio
 import os
 import shlex
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -25,6 +27,7 @@ from sova.config.models import RUNTIME_MODEL_PIN_ROLES
 from sova.core.output import OutputWriter
 from sova.core.ownership import OPERATOR_START_ENV
 from sova.core.state import MANUAL_STOP_CAUSE, TASK_RUN_TERMINAL
+from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX
 from sova.db.session import get_session
 from sova.ipc.codex_runtime import _codex_extra_env
 from sova.ipc.runtime import (
@@ -103,8 +106,11 @@ from sova.runs.validation import (
     fetch_launch_task,
 )
 from sova.utils.agent_leases import acquire_lease_for, release_lease
-from sova.utils.formatting import format_cost_usd
+from sova.utils.formatting import as_utc, format_cost_usd
 from sova.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from sova.db.models import TaskRun
 
 log = get_logger(component="dashboard.control")
 
@@ -115,6 +121,71 @@ NO_FREE_SLOT = "no_free_slot"
 RUN_RECORD_FAILED = "run_record_failed"
 SPAWN_FAILED = "spawn_failed"
 CREDENTIAL_UNAVAILABLE = "credential_unavailable"
+
+
+class ActiveAgentEntry(TypedDict):
+    """One running agent in ``get_all_agents()``/``get_unified_agents()``.
+
+    Only an agent in this process's pool has a resource reading (``cpu_percent``, ``memory_rss_bytes``);
+    ``get_unified_agents()`` sets ``source`` on every entry: ``dashboard`` for the pool, ``external`` for a
+    CLI-spawned run found in the database.
+    """
+
+    run_id: int
+    issue: str | None
+    role: str
+    status: str
+    pid: int
+    current_step: str
+    pipeline_variant: str
+    step_index: int
+    total_steps: int
+    elapsed_seconds: int
+    cost_usd: str
+    output_lines: int
+    pr_number: int | None
+    cpu_percent: NotRequired[float | None]
+    memory_rss_bytes: NotRequired[int | None]
+    source: NotRequired[str]
+
+
+class CompletedAgentEntry(TypedDict):
+    """One recently completed agent in ``get_all_agents()``."""
+
+    run_id: int
+    issue: str | None
+    role: str
+    status: str
+    cost_usd: str
+    completed_seconds_ago: int
+    pr_number: int | None
+
+
+class ActiveAgentsResponse(TypedDict):
+    """``GET /agents/active``: running and recently completed agents, and the pool's slots.
+
+    ``truncated`` is true when ``limit`` left live CLI-spawned runs out of ``agents`` (the pool is never cut).
+    """
+
+    agents: list[ActiveAgentEntry]
+    completed: list[CompletedAgentEntry]
+    max_concurrent: int
+    slots_available: int
+    truncated: bool
+
+
+class StartAgentResponse(TypedDict):
+    """A successful ``start_agent()`` result, as ``POST /agents/start`` returns it (a refusal is an error status).
+
+    ``status`` is ``started``; ``warnings`` is present only when the run ignores the requested model.
+    """
+
+    status: str
+    run_id: int
+    pid: int
+    role: str
+    warnings: NotRequired[list[str]]
+
 
 # The error codes of a command start_command() refuses before anything else: a name outside the
 # command catalog, or an argument outside COMMAND_ARG_KEYS or its value shape. Both HTTP routes
@@ -201,7 +272,7 @@ def llm_model_override_role_error(role: str | None) -> str | None:
 # Status queries
 
 
-async def get_all_agents(slug: str | None = None) -> dict:
+async def get_all_agents(slug: str | None = None) -> ActiveAgentsResponse:
     """Get status of all running + recently completed agents."""
     pa = get_project_agents(slug)
     now = time.monotonic()
@@ -211,7 +282,7 @@ async def get_all_agents(slug: str | None = None) -> dict:
     all_run_ids = [a.run_id for a in pa.agents.values()] + [ca.run_id for ca in pa.recently_completed]
     db_states = await _fetch_run_states(all_run_ids)
 
-    agents = []
+    agents: list[ActiveAgentEntry] = []
     for agent in pa.agents.values():
         elapsed = now - agent.started_at
         db = db_states.get(agent.run_id, {})
@@ -246,7 +317,7 @@ async def get_all_agents(slug: str | None = None) -> dict:
             }
         )
 
-    completed = []
+    completed: list[CompletedAgentEntry] = []
     for ca in pa.recently_completed:
         db = db_states.get(ca.run_id, {})
         completed.append(
@@ -266,40 +337,76 @@ async def get_all_agents(slug: str | None = None) -> dict:
         "completed": completed,
         "max_concurrent": pa.max_concurrent,
         "slots_available": max(0, pa.max_concurrent - len(pa.agents)),
+        "truncated": False,
     }
 
 
-async def get_unified_agents(slug: str | None = None) -> dict:
-    """Get all agents: dashboard-spawned (in-memory) + CLI-spawned (DB with alive PID)."""
-    from datetime import datetime, timezone
+async def _live_external_runs(
+    project_dir: Path, exclude_ids: set[int], *, limit: int, since: datetime | None
+) -> tuple[list[TaskRun], bool]:
+    """Up to *limit* non-terminal runs outside *exclude_ids* whose recorded pid is alive, newest started first, and
+    whether more live runs were left out.
 
+    The limit applies to live runs, not to the rows read: a dead pid the liveness sweep has not repaired yet must
+    not hide an older live run, so candidates are read in pages until one live run past the limit is found (so a
+    cut list says so) or none remain. The page size is at least ``LIST_LIMIT_DEFAULT``, never the caller's limit
+    alone, so a small limit over many dead rows does not cost one query per row. Pages follow a ``(started_at, id)``
+    keyset, not an offset, so a run that turns terminal between two pages cannot shift a live run out of the scan.
+    """
+    from sqlalchemy import and_, or_, select
+
+    from sova.db.models import TaskRun
     from sova.runs.recovery import _is_process_alive
 
+    stmt = (
+        select(TaskRun)
+        .where(
+            TaskRun.status.notin_(TASK_RUN_TERMINAL),
+            TaskRun.pid.isnot(None),
+            TaskRun.id.notin_(exclude_ids),
+        )
+        .order_by(TaskRun.started_at.desc(), TaskRun.id.desc())
+    )
+    if since is not None:
+        stmt = stmt.where(TaskRun.started_at >= as_utc(since))
+    page_size = max(limit, LIST_LIMIT_DEFAULT)
+    live: list[TaskRun] = []
+    async with await get_session(project_dir=project_dir) as session, session.begin():
+        while len(live) <= limit:
+            page = (await session.execute(stmt.limit(page_size))).scalars().all()
+            live.extend(run for run in page if _is_process_alive(run.pid))
+            if len(page) < page_size:
+                break
+            last = page[-1]
+            stmt = stmt.where(
+                or_(
+                    TaskRun.started_at < last.started_at,
+                    and_(TaskRun.started_at == last.started_at, TaskRun.id < last.id),
+                )
+            )
+    return live[:limit], len(live) > limit
+
+
+async def get_unified_agents(
+    slug: str | None = None, *, limit: int = LIST_LIMIT_DEFAULT, since: datetime | None = None
+) -> ActiveAgentsResponse:
+    """Get all agents: dashboard-spawned (in-memory) + CLI-spawned (DB with alive PID).
+
+    ``limit`` and ``since`` bound the live CLI-spawned runs listed (newest started first, started at or after
+    ``since``); the dashboard's own agents are always listed, since the slot limit already bounds them.
+    """
     base = await get_all_agents(slug)
     pa = get_project_agents(slug)
 
     in_memory_run_ids = {a["run_id"] for a in base["agents"]}
 
     try:
-        from sqlalchemy import select
-
-        from sova.db.models import TaskRun
-
-        async with await get_session(project_dir=pa.project_dir) as session:
-            async with session.begin():
-                stmt = select(TaskRun).where(
-                    TaskRun.status.notin_(TASK_RUN_TERMINAL),
-                    TaskRun.pid.isnot(None),
-                )
-                result = await session.execute(stmt)
-                runs = result.scalars().all()
+        runs, base["truncated"] = await _live_external_runs(
+            pa.project_dir, in_memory_run_ids, limit=min(limit, LIST_LIMIT_MAX), since=since
+        )
 
         now = datetime.now(timezone.utc)
         for run in runs:
-            if run.id in in_memory_run_ids:
-                continue
-            if not _is_process_alive(run.pid):
-                continue
             progress = await get_step_progress(
                 run.current_step, role=run.role, pr_number=run.pr_number, project_dir=pa.project_dir
             )

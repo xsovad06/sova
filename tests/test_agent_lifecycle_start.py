@@ -372,6 +372,14 @@ class TestDuplicateAgentPrevention:
             result = await start_agent("99", role="custom")
 
         assert result["status"] == "started"
+        # The real success path emits every key POST /agents/start's response model requires: a missing one would
+        # turn a spawned agent into a 500 (and a retry into a double start).
+        from pydantic import TypeAdapter
+
+        from sova.runs.lifecycle import StartAgentResponse
+
+        started = TypeAdapter(StartAgentResponse).validate_python(result)
+        assert (started["run_id"], started["pid"], started["role"]) == (7, 12345, "custom")
         mock_spawn_direct.assert_not_awaited()
         assert mock_spawn.call_args is not None, "runtime.spawn() was never called"
 
@@ -2619,7 +2627,7 @@ class TestStartAgentModelParam:
         with patch(
             "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
-            return_value={"run_id": 1, "status": "started"},
+            return_value={"run_id": 1, "status": "started", "pid": 4242, "role": "developer"},
         ) as mock_start:
             resp = await client.post(
                 "/api/agents/start",
@@ -2636,7 +2644,7 @@ class TestStartAgentModelParam:
         with patch(
             "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
-            return_value={"run_id": 1, "status": "started"},
+            return_value={"run_id": 1, "status": "started", "pid": 4242, "role": "developer"},
         ) as mock_start:
             resp = await client.post(
                 "/api/agents/start",

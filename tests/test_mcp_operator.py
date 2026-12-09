@@ -852,7 +852,7 @@ class TestAgainstDashboardApp:
         from sova.runs import lifecycle as agent_lifecycle
 
         async def started(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-            return {"status": "started", "pid": 4242, "run_id": 321}
+            return {"status": "started", "pid": 4242, "run_id": 321, "role": "developer"}
 
         monkeypatch.setattr(agent_lifecycle, "start_agent", started)
         result = await _real_tools(served_app, project).call_tool("sova_start_run", {"issue": 42})

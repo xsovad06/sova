@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 
@@ -109,16 +109,34 @@ class TestLifecycleServiceCRUD:
         async with session.begin():
             await issue_lifecycle.get_or_create_lifecycle(session, "42")
             await issue_lifecycle.get_or_create_lifecycle(session, "43")
-            lifecycles = await issue_lifecycle.list_active_lifecycles(session)
+            lifecycles, truncated = await issue_lifecycle.list_active_lifecycles(session)
             assert len(lifecycles) == 2
+            assert truncated is False
+
+    async def test_list_active_takes_newest_within_limit_and_since(self, session: AsyncSession):
+        now = datetime.now(timezone.utc)
+        async with session.begin():
+            for days_ago, number in ((3, "40"), (2, "41"), (1, "42")):
+                lc = await issue_lifecycle.get_or_create_lifecycle(session, number)
+                lc.updated_at = now - timedelta(days=days_ago)
+            await session.flush()
+            newest, newest_cut = await issue_lifecycle.list_active_lifecycles(session, limit=2)
+            exact, exact_cut = await issue_lifecycle.list_active_lifecycles(session, limit=3)
+            recent, _ = await issue_lifecycle.list_active_lifecycles(session, since=now - timedelta(days=2, hours=1))
+        assert [lc.issue_number for lc in newest] == ["42", "41"]
+        assert newest_cut is True  # a third lifecycle was left out
+        assert len(exact) == 3
+        assert exact_cut is False  # a page that is exactly full is not a cut one
+        assert {lc.issue_number for lc in recent} == {"41", "42"}
 
     async def test_list_active_excludes_terminal(self, session: AsyncSession):
         async with session.begin():
             lc = await issue_lifecycle.get_or_create_lifecycle(session, "42")
             lc.current_phase = "done"
             await session.flush()
-            lifecycles = await issue_lifecycle.list_active_lifecycles(session)
-            assert len(lifecycles) == 0
+            lifecycles, truncated = await issue_lifecycle.list_active_lifecycles(session)
+            assert lifecycles == []
+            assert truncated is False
 
 
 class TestPhaseTransitions:
@@ -1093,6 +1111,14 @@ class TestLifecycleRouter:
             assert resp.status_code == 200
             data = resp.json()
             assert data["lifecycles"] == []
+            assert data["truncated"] is False
+
+    @pytest.mark.parametrize("query", ["limit=0", "limit=501", "since=yesterday"])
+    async def test_list_active_rejects_an_out_of_range_page(self, app, query):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            client.headers.update(_csrf_request_headers(client))
+            resp = await client.get(f"/api/lifecycle/active?{query}")
+            assert resp.status_code == 422
 
     async def test_get_by_issue_not_found(self, app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

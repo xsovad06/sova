@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
+from typing import Any, NotRequired, TypedDict
 
 from sova.config.context import resolve_project_dir
 from sova.ipc.handoff import is_schema_valid, prune_unreadable_warnings, read_handoff_json
@@ -23,6 +24,21 @@ from sova.utils.files import remove_stale_temp_files
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.handoff")
+
+
+class HandoffResponse(TypedDict):
+    """``read_handoff()``, as ``GET /handoff`` returns it.
+
+    A handoff is the file's own JSON object (legacy shapes included) or the synthesized one, so each stays an
+    open mapping. ``handoff`` is the first of ``handoffs`` and is present only when ``has_handoff`` is true.
+    """
+
+    has_handoff: bool
+    handoff: NotRequired[dict[str, Any]]
+    handoffs: list[dict[str, Any]]
+    unreadable_handoffs: list[str]
+    schema_invalid_handoffs: list[str]
+
 
 # Default project dir for single-project mode
 _default_project_dir: Path | None = None
@@ -665,7 +681,7 @@ async def execute_action(action_id: str, issue: str | None = None) -> ActionResu
     return ActionResult(ActionOutcome.STARTED, payload=result)
 
 
-async def read_handoff(issue: str | None) -> dict:
+async def read_handoff(issue: str | None) -> HandoffResponse:
     """Read active handoff files, optionally filtered by issue, as ``GET /handoff`` returns them.
 
     ``unreadable_handoffs`` lists the files that could not be parsed. ``schema_invalid_handoffs``

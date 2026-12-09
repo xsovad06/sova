@@ -184,6 +184,37 @@ class TestShutdownTasks:
 
         assert sweep.cancelled()
 
+    async def test_the_step_retention_sweep_is_cancelled(self) -> None:
+        """The startup step sweep runs in the background (not awaited by the lifespan), so shutdown must cancel it."""
+        from unittest.mock import AsyncMock, patch
+
+        from sova.dashboard.app import _shutdown_tasks
+
+        async def _hang() -> None:
+            await asyncio.sleep(3600)
+
+        sweep = asyncio.create_task(_hang())
+        step_sweep = asyncio.create_task(_hang())
+        with (
+            patch("sova.runs.resource.cancel_background_tasks", new_callable=AsyncMock),
+            patch("sova.dashboard.routers.agents._ws_manager") as mock_ws,
+            patch("sova.dashboard.services.batch_service.cancel_all_batches", new_callable=AsyncMock),
+        ):
+            mock_ws.cancel_all = AsyncMock()
+            await _shutdown_tasks(sweep, [], [], None, step_sweep_task=step_sweep)
+
+        assert step_sweep.cancelled()
+
+    async def test_the_step_retention_sweep_prunes_each_project_in_turn(self, tmp_path: Path) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sova.dashboard.app import _step_retention_sweep
+
+        first, second = tmp_path / "a", tmp_path / "b"
+        with patch("sova.core.output.cleanup_old_step_executions", new_callable=AsyncMock) as cleanup:
+            await _step_retention_sweep([(first, 365), (second, 90)])
+        assert [c.args for c in cleanup.await_args_list] == [(first, 365), (second, 90)]
+
     async def test_a_watchdog_failing_to_stop_does_not_leave_the_others_running(self) -> None:
         """The hub runs one watchdog per project; one raising from stop() must not skip the rest."""
         from unittest.mock import AsyncMock, MagicMock, patch
