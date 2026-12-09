@@ -61,7 +61,9 @@ from sova.runs.lifecycle import (
 )
 from sova.runs.output_stream import get_output_stream_service
 from sova.runs.validation import (
+    ROLES_UNAVAILABLE,
     STATE_NOT_READY,
+    UNKNOWN_ROLE,
     suitability_blocked_detail,
 )
 from sova.utils.formatting import iso_utc
@@ -833,7 +835,12 @@ async def _check_run_terminal(run_id: int) -> bool:
 @router.post(
     "/start",
     responses={
-        400: {"description": "Invalid request, or a model or internal LLM model override the run cannot honor"},
+        400: {
+            "description": (
+                "Invalid request, an unknown role (the detail lists the valid ones), or a model or internal LLM "
+                "model override the run cannot honor"
+            )
+        },
         409: {"description": "Agent already running for this issue, budget exceeded, or issue not meant for an agent"},
         503: {"description": "Model discovery unavailable to verify a model or internal LLM model override"},
     },
@@ -870,9 +877,16 @@ async def start_agent(req: StartAgentRequest) -> StartAgentResponse:
         if isinstance(result, dict) and ("error" in result or result.get("status") == "error"):
             # The board queues the issue on a full pool and says so; a failure on its card would contradict that.
             action.forget = result.get("code") == NO_FREE_SLOT
-            raise HTTPException(status_code=409, detail=_start_error_detail(result))
+            # An unknown role is a bad request, not a conflict with current state; an unreadable role table is
+            # an unavailable data source, which a retry may get past.
+            status_code = _START_REFUSAL_STATUS.get(result.get("code"), 409)
+            raise HTTPException(status_code=status_code, detail=_start_error_detail(result))
         action.message = f"Started the {result.get('role', role)} agent"
     return result
+
+
+# The HTTP status of a start refusal by its code; any other refusal is a 409 conflict with the current state.
+_START_REFUSAL_STATUS = {UNKNOWN_ROLE: 400, ROLES_UNAVAILABLE: 503}
 
 
 def _action_project_dir() -> Path | None:

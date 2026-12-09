@@ -14,6 +14,7 @@ from rich.console import Console
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.config.loader import load_config
+from sova.core.state import WRAPPED_FAILURE_KEY
 from sova.db.session import get_session
 from sova.utils.logging import get_logger
 
@@ -95,7 +96,7 @@ async def _run_workflow(
     from sova.core.context import ADDRESS_CYCLE_KEY, ExecutionContext
     from sova.db.session import init_db
     from sova.git.worktree import get_primary_worktree_root
-    from sova.roles.dispatcher import dispatch
+    from sova.roles.dispatcher import dispatch, resolve_role_nickname
     from sova.utils.agent_leases import acquire_lease, release_lease
     from sova.utils.logging import rotation_kwargs, setup_logging
 
@@ -186,11 +187,15 @@ async def _run_workflow(
 
     # One lease per run, held until it ends, so every check and agent started elsewhere on the machine
     # counts this run when it splits the cores (sova.utils.agent_leases).
+    # A tracker-selected dashboard role is already canonical. Applying nicknames here
+    # could run a different role from the one the dashboard checked and recorded.
+    roles = config.roles.model_copy(update={"nicknames": {}}) if role_is_canonical else config.roles
+    # The canonical name the outcome is recorded under, decided once for both the raised and the failed-result
+    # path, so a nickname of a direct-spawn role is never taken for a wrapped one. No explicit role means
+    # dispatch() picks a built-in from the tracker state: a direct spawn, left to the dashboard.
+    recorded_role = resolve_role_nickname(dispatch_role, roles) if dispatch_role else None
     lease = acquire_lease()
     try:
-        # A tracker-selected dashboard role is already canonical. Applying nicknames here
-        # could run a different role from the one the dashboard checked and recorded.
-        roles = config.roles.model_copy(update={"nicknames": {}}) if role_is_canonical else config.roles
         role, result = await dispatch(ctx, role_name=dispatch_role, config=roles)
         # Inside the try: a SIGTERM landing during this write takes the shielded shutdown path below,
         # which records the cost itself, instead of cancelling the write with nothing to replace it.
@@ -200,20 +205,139 @@ async def _run_workflow(
     except asyncio.CancelledError:
         await asyncio.shield(_handle_sigterm_shutdown(ctx, ctx.task_run_id))
         raise
-    except Exception:
+    except Exception as exc:
         # A role that raised after spending still owes its cost to the TaskRun.
         await _persist_run_cost(ctx, ctx.task_run_id)
+        if recorded_role is not None:
+            await _record_wrapped_role_failure(
+                ctx.project_dir, task_run_id, recorded_role, str(exc) or type(exc).__name__, exit_code=1
+            )
         raise
     finally:
         release_lease(lease)
 
-    if result.success:
-        console.print(f"[green]Workflow completed ({role.name}): {result.summary}[/green]")
-    elif result.awaiting_approval:
-        console.print(f"[yellow]Workflow paused ({role.name}): {result.summary}[/yellow]")
+    if result.success or result.awaiting_approval:
+        if recorded_role is not None:
+            # A wrapper that retried this run after a failed attempt: the earlier failure no longer stands.
+            await _clear_wrapped_role_failure(ctx.project_dir, task_run_id, recorded_role)
+        if result.success:
+            console.print(f"[green]Workflow completed ({role.name}): {result.summary}[/green]")
+        else:
+            console.print(f"[yellow]Workflow paused ({role.name}): {result.summary}[/yellow]")
     else:
         console.print(f"[red]Workflow failed ({role.name}): {result.error}[/red]")
-        raise typer.Exit(code=1)
+        if recorded_role is not None:
+            await _record_wrapped_role_failure(
+                ctx.project_dir,
+                task_run_id,
+                recorded_role,
+                result.error or result.summary or "Workflow failed",
+                exit_code=_WORKFLOW_FAILED_EXIT_CODE,
+            )
+        raise typer.Exit(code=_WORKFLOW_FAILED_EXIT_CODE)
+
+
+# The exit code of a `sova run` whose workflow failed, recorded on the run and raised, so the two cannot differ.
+_WORKFLOW_FAILED_EXIT_CODE = 1
+
+
+async def _record_wrapped_role_failure(
+    project_dir: Path, task_run_id: int | None, role: str, error: str, exit_code: int = 1
+) -> None:
+    """Record a failed ``sova run`` as ``failed`` on its TaskRun when the dashboard cannot see this exit code.
+
+    A role outside ``DIRECT_SPAWN_ROLES`` (a custom role, or a name dispatch does not know) is spawned inside an
+    AgentRuntime, whose own exit is 0 once the wrapping agent ends its turn, so the dashboard would record this
+    failed run as done. A direct-spawn role is left to the dashboard, which reads its real exit code. *role* is
+    the canonical name. Only a row still not terminal, or one carrying an earlier attempt's recorded failure
+    (``WRAPPED_FAILURE_KEY``), is changed.
+
+    The write runs to its end even when a SIGTERM cancels this run meanwhile (the cancellation is raised after
+    it), and any error it raises is logged, never raised: it must not replace the run's own error.
+    """
+    from sova.ipc.runtime import DIRECT_SPAWN_ROLES
+    from sova.runs.approval import _finish_despite_cancellation
+
+    if task_run_id is None or role in DIRECT_SPAWN_ROLES:
+        return
+    await _finish_despite_cancellation(_write_wrapped_role_failure(project_dir, task_run_id, role, error, exit_code))
+
+
+async def _write_wrapped_role_failure(
+    project_dir: Path, task_run_id: int, role: str, error: str, exit_code: int = 1
+) -> None:
+    """The ``failed`` write of ``_record_wrapped_role_failure()``; logs every error instead of raising it."""
+    try:
+        from datetime import datetime, timezone
+
+        from sova.core.state import TASK_RUN_TERMINAL
+        from sova.db.models import TaskRun
+        from sova.runs.db import _ERROR_MESSAGE_MAX_LENGTH
+
+        async with await get_session(project_dir) as session, session.begin():
+            task_run = await session.get(TaskRun, task_run_id)
+            if task_run is None or (task_run.status in TASK_RUN_TERMINAL and not _is_wrapped_failure(task_run)):
+                return
+            task_run.status = "failed"
+            task_run.error_message = f"sova run exited with code {exit_code}: {error}"[:_ERROR_MESSAGE_MAX_LENGTH]
+            task_run.current_step = None
+            task_run.ended_at = datetime.now(timezone.utc)
+            task_run.assessment_json = {**(task_run.assessment_json or {}), WRAPPED_FAILURE_KEY: True}
+        log.info("run.wrapped_role_failure_recorded", run_id=task_run_id, role=role)
+    except Exception:  # noqa: BLE001 (best-effort bookkeeping on an error path must not replace the run's own error)
+        log.warning("run.wrapped_role_failure_record_failed", run_id=task_run_id, role=role, exc_info=True)
+
+
+def _is_wrapped_failure(task_run: TaskRun) -> bool:
+    """Whether *task_run* is "failed" by ``_record_wrapped_role_failure()``, not by any other path."""
+    return task_run.status == "failed" and bool((task_run.assessment_json or {}).get(WRAPPED_FAILURE_KEY))
+
+
+async def _clear_wrapped_role_failure(project_dir: Path, task_run_id: int | None, role: str) -> None:
+    """Settle a run an earlier failed attempt recorded ``failed`` once a retry of it on the same id has not failed.
+
+    The wrapping agent can see that exit 1, fix the cause and run ``sova run --run-id`` again. While that agent
+    is still alive (the row's recorded PID), the row goes back to ``running`` with the stale error cleared, so
+    the dashboard records the wrapper's exit as it would have without the first attempt. With no live process
+    behind the row (the wrapper already exited and was finalized, as when a person retries from a terminal),
+    nothing would finalize a reopened row and the liveness sweep would record the successful retry as
+    interrupted, so the row is written ``done`` instead. A row failed by any other path is left alone. Errors
+    are logged, never raised.
+    """
+    from sova.ipc.runtime import DIRECT_SPAWN_ROLES
+    from sova.runs.approval import _finish_despite_cancellation
+
+    if task_run_id is None or role in DIRECT_SPAWN_ROLES:
+        return
+    await _finish_despite_cancellation(_write_wrapped_role_retry(project_dir, task_run_id, role))
+
+
+async def _write_wrapped_role_retry(project_dir: Path, task_run_id: int, role: str) -> None:
+    """The settling write of ``_clear_wrapped_role_failure()``; logs every error instead of raising it."""
+    try:
+        from datetime import datetime, timezone
+
+        from sova.db.models import TaskRun
+        from sova.utils.process import is_process_alive
+
+        async with await get_session(project_dir) as session, session.begin():
+            task_run = await session.get(TaskRun, task_run_id)
+            if task_run is None or not _is_wrapped_failure(task_run):
+                return
+            managed = task_run.pid is not None and is_process_alive(task_run.pid)
+            if managed:
+                task_run.status = "running"
+                task_run.ended_at = None
+            else:
+                task_run.status = "done"
+                task_run.ended_at = datetime.now(timezone.utc)
+            task_run.error_message = None
+            task_run.assessment_json = {
+                key: value for key, value in (task_run.assessment_json or {}).items() if key != WRAPPED_FAILURE_KEY
+            }
+        log.info("run.wrapped_role_failure_cleared", run_id=task_run_id, role=role, reopened=managed)
+    except Exception:  # noqa: BLE001 (best-effort bookkeeping after a finished run must not fail it)
+        log.warning("run.wrapped_role_failure_clear_failed", run_id=task_run_id, role=role, exc_info=True)
 
 
 async def _resume_checkpoint(resume_run_id: int | None, issue: str) -> dict:

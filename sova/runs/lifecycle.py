@@ -31,7 +31,7 @@ from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX
 from sova.db.session import get_session
 from sova.ipc.codex_runtime import _codex_extra_env
 from sova.ipc.runtime import (
-    _PIPELINE_ROLES,
+    DIRECT_SPAWN_ROLES,
     RUN_RUNTIME_MODEL_OVERRIDE_ENV,
     AgentRuntime,
     build_cli_command_prompt,
@@ -105,6 +105,7 @@ from sova.runs.validation import (
     check_write_ownership,
     dispatched_role,
     fetch_launch_task,
+    unknown_role_refusal,
 )
 from sova.utils.agent_leases import acquire_lease_for, release_lease
 from sova.utils.formatting import as_utc, format_cost_usd
@@ -197,7 +198,7 @@ COMMAND_INPUT_ERRORS = frozenset({UNKNOWN_COMMAND, INVALID_COMMAND_ARGS})
 
 # The trusted SOVA CLI owns tracker credentials and writes for these roles.
 # Reviewer and triage do not run a workflow step pipeline.
-_DIRECT_SPAWN_ROLES = _PIPELINE_ROLES | {"reviewer", "triage"}
+_DIRECT_SPAWN_ROLES = DIRECT_SPAWN_ROLES
 _GITHUB_PR_ROLES = frozenset({"developer", "reviewer"})
 
 
@@ -741,6 +742,9 @@ async def start_agent(
     except (OSError, RuntimeError, ValueError):
         log.warning("start_agent.config_unavailable", project_dir=str(project_dir), exc_info=True)
         return {"error": "SOVA could not load the project's settings. Check the server log and retry."}
+
+    if role is not None and (role_refusal := await unknown_role_refusal(canonical_role(role, cfg), project_dir)):
+        return role_refusal
 
     # Every sova run initializes the configured tracker adapter. Check Jira before any
     # roleless dispatch reads the issue, so a missing token cannot look like an unknown role.

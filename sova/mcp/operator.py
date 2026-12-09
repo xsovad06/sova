@@ -615,8 +615,8 @@ def register_operator_tools(
         name="sova_start_run",
         description=(
             "Start a SOVA agent run for an issue on the running server and return as soon as it accepts the "
-            "start (does not wait for the run). A duplicate, over-budget or unsuitable start is refused with the "
-            "server's reason; there is no way to force one."
+            "start (does not wait for the run). A duplicate, over-budget or unsuitable start, or an unknown role, is "
+            "refused with the server's reason (an unknown role's lists the valid roles); there is no way to force one."
         ),
     )
     async def start_run(
