@@ -25,12 +25,16 @@ from sova.core.steps._pr_body import (
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult, trigger_coderabbit_review
 from sova.core.steps.commit_convention import (
     MAX_LINE_LENGTH,
+    apply_covering_scope,
+    deletions_from_numstat,
     format_type_scope,
     infer_scope_from_paths,
     infer_type_from_paths,
     is_valid_commit_line,
     lowercase_first_letter,
     match_type_prefix,
+    numstat_command,
+    runs_scope_guard,
     truncate_commit_line,
 )
 from sova.db.session import get_session
@@ -572,7 +576,8 @@ class CreatePRStep(BaseStep):
             )
         except Exception:  # noqa: BLE001 (guard_prompt raises PromptInjectionError; fall back to the structured body)
             log.warning("step.create_pr.body_generation_failed", fallback="structured", exc_info=True)
-            return self._build_fallback_body(ctx, task_title, commit_log, diff_stat), fallback_title
+            body = self._build_fallback_body(ctx, task_title, commit_log, diff_stat)
+            return body, await self._covering_title(ctx, fallback_title, enabled=request_title)
 
         ctx.add_usage(result)
         body_text, title_candidate = split_title_tail(result.text)
@@ -583,7 +588,36 @@ class CreatePRStep(BaseStep):
             and is_valid_commit_line(title_candidate, types=ctx.config.commit.types, scopes=ctx.config.commit.scopes)
         ):
             title = title_candidate
+        title = await self._covering_title(ctx, title, enabled=request_title)
         return compose_run_body(ctx, strip_preamble(body_text).strip()), title
+
+    @staticmethod
+    async def _covering_title(ctx: ExecutionContext, title: str, *, enabled: bool) -> str:
+        """Widen a conventional *title*'s scope to cover every file the PR deletes 50 or more lines from.
+
+        On a squash or merge the silent-revert guard judges the whole PR as one commit titled with the PR title, so
+        neither the path-count fallback scope nor the model's scope can be trusted to cover the deletions (#1650).
+        The deletions come from their own numstat, never the prompt diff, whose paths a ``diff.noPrefix`` setting,
+        path quoting or a size cap would hide from a parser. A freeform or Jira title, a numstat that fails, or a
+        checkout without that guard is left alone.
+        """
+        if not enabled or ctx.config.task_source.is_jira or not runs_scope_guard(ctx.working_dir):
+            return title
+        try:
+            result = await run(*numstat_command(f"origin/{ctx.base_branch}"), cwd=ctx.working_dir)
+            if not result.success:
+                log.warning("step.create_pr.title_scope_numstat_failed", stderr=result.stderr.strip())
+                return title
+            commit = ctx.config.commit
+            covered = apply_covering_scope(
+                title, deletions_from_numstat(result.stdout), types=commit.types, scopes=commit.scopes
+            )
+        except Exception:  # noqa: BLE001 (a best-effort title tweak must never abort PR creation)
+            log.warning("step.create_pr.title_scope_failed", exc_info=True)
+            return title
+        if covered != title:
+            log.info("step.create_pr.title_scope_covers_deletions", original=title, title=covered)
+        return covered
 
     @staticmethod
     def _build_fallback_body(ctx: ExecutionContext, task_title: str, commit_log: str, diff_stat: str) -> str:

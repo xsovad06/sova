@@ -151,9 +151,9 @@ Handles both a real conflict (`CONFLICTING`) and a clean-but-stale branch (`UPDA
 
 ### Phase 2b: Silent-Revert Trial Merge Gate (hard-blocking)
 
-A textually clean merge can still silently drop work: a branch forked before a later base commit can carry a stale copy of a file that overwrites the newer content without a conflict marker. This gate reproduces locally, at zero CI cost, what Phase 5 will land on the current base tip, and runs the guard against it. Only a certain rebase merge (`merge_method` rebase, or `auto` on a repository that allows nothing else) of a PR without merge commits is replayed commit by commit; everything else is judged as one merged result titled with the PR title plus the PR's `silent-revert-ok:` lines (git 2.38 or later, else the rebase replay with a note). A PR that legitimately deletes across several scopes names them all in its title (`feat(core,imports): ...`) or carries the guard's justification trailer.
+A textually clean merge can still drop work: a branch forked before a later base commit can carry a stale file that overwrites the newer content without a conflict. This gate runs the guard locally, at zero CI cost, on what Phase 5 will land on the current base tip. Only a certain rebase merge (`merge_method` rebase, or `auto` where nothing else is allowed) of a PR without merge commits is replayed commit by commit; everything else is judged as one merged result titled with the PR title plus the PR's `silent-revert-ok:` lines (git 2.38 or later, else the rebase replay with a note). There the title's one scope (a comma-separated list fails the commit-format check) must cover every file the PR deletes from.
 
-**This gate is hard-blocking, with no override flag**: these reverts happen invisibly, so a bypass would defeat it.
+**Hard-blocking, with no override flag**: these reverts are invisible, so a bypass would defeat it.
 
 ```bash
 echo "::sova-phase::revert-gate"
@@ -161,10 +161,11 @@ sova pr revert-gate <PR_NUMBER>
 ```
 
 - **`GATE_PASS <sha>`** or **`GATE_SKIPPED`**: continue to Phase 3. Record which, and the replay line printed above it, for the Phase 7 report, and keep the gated `<sha>`: Phase 5 merges only that exact head.
-- **`GATE_CONFLICT`** (merged result): the base moved since Phase 2. Do not resolve it here; stop and report. Re-running the `sova-integrate-pr` skill <PR_NUMBER> sees `CONFLICTING` and routes through the Update subroutine.
-- **`GATE_REPLAY_CONFLICT`** (rebase replay): the commits do not replay cleanly, though the PR may merge cleanly as a whole (GitHub computes `mergeable` for a merge, not a rebase), so do not report the PR as unmergeable or suggest simply re-running. With replay `rebase`, Phase 5's rebase merge fails on these same commits: the remedy is to rebase `<HEAD_BRANCH>` onto `origin/<BASE_BRANCH>`, resolve, push, and re-run. With `rebase-fallback`, the conflict may be an artefact of the old git: upgrading git to 2.38 or later judges the merged result instead.
+- **`GATE_CONFLICT`** (merged result): the base moved since Phase 2. Stop and report. Re-running the `sova-integrate-pr` skill <PR_NUMBER> sees `CONFLICTING` and routes through the Update subroutine.
+- **`GATE_REPLAY_CONFLICT`** (rebase replay): the commits do not replay cleanly, though GitHub (which computes `mergeable` for a merge) may call the PR mergeable: do not report it as unmergeable or suggest simply re-running. With replay `rebase`, Phase 5's rebase merge fails on these same commits: the remedy is to rebase `<HEAD_BRANCH>` onto `origin/<BASE_BRANCH>`, resolve, push, and re-run. With `rebase-fallback`, old git (before 2.38) may cause it: upgrading judges the merged result.
 - **`GUARD_NOT_LIVE`**: STOP. The base branch's guard passes anything, so neither this gate nor the Phase 6 audit can be trusted. Report it as a defect in the guard.
-- **`GATE_FAIL`**: STOP. Do not proceed to Phase 3, 4 or 5. Report the guard's output verbatim (commit, file, line counts, scope) and the fix: drop or amend the offending commit, or for an intentional cross-scope deletion add `silent-revert-ok: <reason>`, then let the `sova-pr` skill re-push. On the merged-result path the flagged commit is the synthetic one titled with the PR title: widening the title's scope is a fix as valid as the trailer.
+- **`GATE_FAIL`**: STOP before Phase 3. Report the guard's output verbatim and the fix: drop or amend the offending commit, or for an intentional cross-scope deletion add `silent-revert-ok: <reason>`, then let the `sova-pr` skill re-push.
+- **`GATE_TITLE_SCOPE: <scope>; run: gh pr edit ...`**: STOP as for `GATE_FAIL`. Only the title's scope misses the merge's deletions: the PR's own commits pass, and the merge passes under the suggested title. Give the user the printed command (on a token scope error use `gh api -X PATCH repos/<OWNER>/<REPO>/pulls/<PR_NUMBER> -f title='<title>'`), then re-run the `sova-integrate-pr` skill <PR_NUMBER>; never edit the title.
 - **`GATE_ERROR`**: STOP and report the error; nothing was checked.
 
 ### Phase 3: Documentation (verify; do not push on its own)

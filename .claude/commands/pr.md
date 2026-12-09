@@ -129,7 +129,10 @@ Create a pull request for the current branch using the project's standard PR tem
 
 7. **Generate PR content**:
 
-   **Title**: Concise, descriptive title based on the changes.
+   **Title**: Concise, descriptive title based on the changes. On a squash or merge the silent-revert guard judges the PR as one commit with this title, so use what this prints (write a `'` as `'\''`; on `ERROR:` keep yours):
+   ```bash
+   sova pr title-scope '<THE_TITLE>'
+   ```
 
    **Body**: Use the project's PR template if one exists (check `.github/PULL_REQUEST_TEMPLATE.md`). Otherwise use:
 

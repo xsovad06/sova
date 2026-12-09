@@ -44,6 +44,7 @@ VERDICTS: dict[str, dict[str, int]] = {
         "GUARD_NOT_LIVE": 32,
         "GATE_FAIL": 33,
         "GATE_ERROR": 34,
+        "GATE_TITLE_SCOPE": 35,
     },
     "revert-audit": {
         "AUDIT_PASS": 0,

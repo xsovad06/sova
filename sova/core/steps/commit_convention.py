@@ -10,6 +10,9 @@ exist in one place rather than being re-implemented in both steps.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
+from fnmatch import fnmatchcase
+from pathlib import Path
 
 MAX_LINE_LENGTH = 72
 
@@ -287,6 +290,171 @@ def infer_scope_from_paths(
     if not counts:
         return default_scope
     return max(order, key=lambda s: (counts[s], -order.index(s)))
+
+
+# The silent-revert guard's scope-to-path map (invariants/silent-revert-guard.sh:scope_paths()), which is the
+# authority: tests/test_commit_convention.py parses the bash function and fails when the two differ. "*" marks a
+# scope too wide to judge by path. On a squash or merge the guard judges the whole PR as one commit titled with the
+# PR title, so the title's scope must own every file the PR deletes a threshold's worth of lines from (issue #1650).
+_DASHBOARD_PATH = "sova/dashboard/"
+SCOPE_PATHS: dict[str, tuple[str, ...]] = {
+    "core": ("*",),
+    "dashboard": ("*",),
+    "adapters": ("sova/adapters/",),
+    "awareness": ("sova/awareness/",),
+    "cli": (
+        "sova/cli/",
+        "sova/commands/data/commands/",
+        ".claude/commands/",
+        ".agents/skills/",
+        "plugins/sova/",
+        ".github/",
+    ),
+    "commands": (".claude/commands/", ".agents/", "plugins/", "sova/commands/", ".claude-plugin/"),
+    "config": ("sova/config/", "sova/settings/", _DASHBOARD_PATH, "sova/llm/", "sova.toml", "sova.toml.default"),
+    "db": ("sova/db/",),
+    "deps": ("pyproject.toml", "uv.lock"),
+    "docs": ("docs/",),
+    "invariants": ("invariants/", ".githooks/"),
+    "ipc": ("sova/ipc/", _DASHBOARD_PATH),
+    "knowledge": (".claude/", "knowledge/", "docs/", "sova/commands/data/personas/"),
+    "mcp": ("sova/mcp/", _DASHBOARD_PATH),
+    "monitoring": ("sova/monitoring/",),
+    "oversight": ("sova/oversight/", _DASHBOARD_PATH),
+    "personas": ("sova/commands/data/personas/",),
+    "roles": ("sova/roles/", _DASHBOARD_PATH),
+    "runs": ("sova/runs/", _DASHBOARD_PATH),
+    "scheduler": ("sova/scheduler/",),
+    "supervisor": ("sova/supervisor/", _DASHBOARD_PATH),
+    "work": ("sova/work/", _DASHBOARD_PATH),
+}
+_WIDE_SCOPE = "*"
+# The guard SCOPE_PATHS mirrors. Another project's scope names (a "core" or "docs" of its own) mean other paths, so
+# a title is fitted to the map only in a checkout that runs this guard.
+GUARD_PATH = Path("invariants") / "silent-revert-guard.sh"
+# The guard's check (1) counting basis: its per-file thresholds, the paths every scope may touch, and the
+# generated files it never judges.
+DELETION_THRESHOLD = 50
+PROSE_DELETION_THRESHOLD = 400
+COMPANION_PATHS = ("tests/",)
+# invariants/silent-revert-guard.sh:CI_PATHS, the paths a "ci"-typed commit owns on top of its scope's.
+CI_PATHS = (".github/", ".githooks/", "invariants/", "Makefile", "pyproject.toml", "deploy/")
+EXEMPT_PATTERNS = (
+    "sova/dashboard/static/tailwind.min.css",
+    "package-lock.json",
+    "poetry.lock",
+    "uv.lock",
+    "requirements*.txt",
+)
+
+
+def numstat_command(base_ref: str) -> tuple[str, ...]:
+    """The ``git diff`` that counts what the branch deletes from *base_ref*, per file: the guard's check (1) basis.
+
+    ``--numstat -z`` keeps every path verbatim (no C-style quoting of spaces or non-ASCII names, no ``a/`` or
+    ``b/`` prefix a ``diff.noPrefix`` setting could drop), ``-M`` keys a rename by its destination as the guard's
+    own numstat does, and ``--no-ext-diff``/``--no-color`` keep a user's diff driver and colour out of it.
+    """
+    return ("git", "diff", "--numstat", "-z", "-M", "--no-ext-diff", "--no-color", f"{base_ref}...HEAD")
+
+
+def deletions_from_numstat(output: str) -> dict[str, int]:
+    """Deleted lines per file from :func:`numstat_command`'s output, keyed by the post-image path.
+
+    Each record is ``added<TAB>deleted<TAB>path<NUL>``, or for a rename ``added<TAB>deleted<TAB><NUL>old<NUL>new<NUL>``;
+    a binary file (``-`` counts) has no lines to count.
+    """
+    deletions: dict[str, int] = {}
+    fields = iter(output.split("\0"))
+    for record in fields:
+        if not record.strip():
+            continue
+        parts = record.lstrip("\n").split("\t", 2)
+        if len(parts) != 3:
+            continue
+        _added, deleted, path = parts
+        if not path:
+            next(fields, "")
+            path = next(fields, "")
+        if deleted.isdigit() and path:
+            deletions[path] = deletions.get(path, 0) + int(deleted)
+    return deletions
+
+
+def _under(path: str, prefixes: tuple[str, ...]) -> bool:
+    return any(prefix == _WIDE_SCOPE or path.startswith(prefix) for prefix in prefixes)
+
+
+def flagged_deletions(deletions: Mapping[str, int]) -> list[str]:
+    """The files whose deleted lines reach the guard's check (1) threshold outside the paths every scope may touch."""
+    flagged = []
+    for path, deleted in deletions.items():
+        if _under(path, COMPANION_PATHS) or any(fnmatchcase(path, p) for p in EXEMPT_PATTERNS):
+            continue
+        threshold = PROSE_DELETION_THRESHOLD if fnmatchcase(path, "docs/*.md") else DELETION_THRESHOLD
+        if deleted >= threshold:
+            flagged.append(path)
+    return flagged
+
+
+def runs_scope_guard(root: Path) -> bool:
+    """True when the checkout at *root* carries the silent-revert guard whose scope map :data:`SCOPE_PATHS` mirrors."""
+    return (root / GUARD_PATH).is_file()
+
+
+def scope_covers(scope: str, files: list[str]) -> bool:
+    """True when the guard's map gives *scope* every one of *files*."""
+    paths = SCOPE_PATHS.get(scope)
+    return paths is not None and all(_under(f, paths) for f in files)
+
+
+def rank_scopes(scopes: list[str] | frozenset[str] | tuple[str, ...]) -> list[str]:
+    """The configured *scopes* the guard knows, narrowest first: fewest owned paths, the wide ones last, "core"
+    first among those. The scope name breaks any other tie, so the choice never depends on the order (or the
+    hashing) of the collection passed in."""
+    known = [s for s in scopes if s in SCOPE_PATHS]
+    return sorted(known, key=lambda s: (_WIDE_SCOPE in SCOPE_PATHS[s], len(SCOPE_PATHS[s]), s != "core", s))
+
+
+def covering_scope(files: list[str], scopes: list[str] | frozenset[str] | tuple[str, ...]) -> str | None:
+    """The narrowest configured scope that covers every one of *files*, or None when no configured scope does."""
+    return next((s for s in rank_scopes(scopes) if scope_covers(s, files)), None)
+
+
+def apply_covering_scope(
+    title: str,
+    deletions: Mapping[str, int],
+    *,
+    types: list[str] | frozenset[str],
+    scopes: list[str] | frozenset[str],
+) -> str:
+    """Give *title* the narrowest configured scope that covers every file it deletes a threshold's worth from.
+
+    *deletions* maps each changed path to its deleted lines (:func:`deletions_from_numstat`). The title is
+    returned unchanged when it is not a valid line, it has no scope (the guard gives a scopeless "ci" its own
+    paths) or one the guard's map does not know (another project's own scope), nothing reaches the threshold,
+    its scope already covers the flagged files, or no configured scope does. Only the scope changes; a rewrite
+    that would no longer be a valid line keeps the original.
+    """
+    if not scopes or not is_valid_commit_line(title, types=types, scopes=scopes):
+        return title
+    match = _LINE_RE.match(title.strip())
+    if match is None:
+        return title
+    scope = match.group("scope")
+    if scope not in SCOPE_PATHS:
+        return title
+    flagged = flagged_deletions(deletions)
+    if match.group("type") == "ci":
+        # The guard gives a "ci" commit the infrastructure paths besides its scope's own.
+        flagged = [f for f in flagged if not _under(f, CI_PATHS)]
+    if not flagged or scope_covers(scope, flagged):
+        return title
+    cover = covering_scope(flagged, scopes)
+    if cover is None:
+        return title
+    candidate = truncate_commit_line(f"{match.group('type')}({cover}): {match.group('subject')}")
+    return candidate if is_valid_commit_line(candidate, types=types, scopes=scopes) else title
 
 
 # Project-agnostic top-level directory names recognized as docs/test-only,

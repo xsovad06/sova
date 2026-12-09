@@ -594,6 +594,74 @@ class TestCreatePRStepTitleCandidate:
 
         assert title == "feat(core): add a widget"
 
+    @pytest.mark.parametrize(
+        ("deleted_path", "guarded", "expected"),
+        [
+            ("sova/core/engine.py", True, "refactor(core): x"),
+            ("sova/cli/app.py", True, "refactor(cli): x"),
+            ("sova/core/engine.py", False, "refactor(cli): x"),
+        ],
+        ids=["widened", "already covered", "another project without the guard"],
+    )
+    @patch("sova.core.steps.create_pr.invoke")
+    @patch("sova.core.steps.create_pr.run")
+    async def test_candidate_scope_covers_what_the_pr_deletes(
+        self, mock_run, mock_invoke, deleted_path: str, guarded: bool, expected: str, tmp_path: Path
+    ) -> None:
+        """The merged-result guard judges the PR as one commit with this title, so its scope must own every file
+        the PR deletes 50 or more lines from; a checkout without that guard keeps its own scope meanings (#1650)."""
+        if guarded:
+            (tmp_path / "invariants").mkdir()
+            (tmp_path / "invariants" / "silent-revert-guard.sh").write_text("", encoding="utf-8")
+        from sova.core.steps._pr_body import TITLE_MARKER
+        from sova.core.steps.create_pr import CreatePRStep
+
+        mock_run.side_effect = [
+            MagicMock(success=True, stdout="abc123 refactor\n"),
+            MagicMock(success=True, stdout=f" {deleted_path} | 60 -\n"),
+            MagicMock(success=True, stdout="prompt diff, never parsed for the title"),
+            MagicMock(success=True, stdout=f"0\t60\t{deleted_path}\0"),
+        ]
+        mock_invoke.return_value = LLMResult(
+            text=f"## Summary\n- stuff\n{TITLE_MARKER}\nrefactor(cli): x", model="sonnet", cost_usd=Decimal("0.01")
+        )
+
+        from sova.config.models import CommitConfig
+
+        config = ProjectConfig(commit=CommitConfig(scopes=list(DEFAULT_COMMIT_SCOPES)))
+        ctx = _make_ctx(tmp_path, branch_name="feat/issue-42", config=config)
+        _, title = await CreatePRStep()._generate_pr_body(ctx, "Trim", "refactor(cli): fallback")
+
+        assert title == expected
+        if guarded:
+            assert mock_run.call_args_list[3].args[:4] == ("git", "diff", "--numstat", "-z")
+
+    @patch("sova.core.steps.create_pr.invoke")
+    @patch("sova.core.steps.create_pr.run")
+    async def test_failed_numstat_keeps_the_title(self, mock_run, mock_invoke, tmp_path: Path) -> None:
+        """A deletion count that cannot be read leaves the title alone rather than guessing a scope (#1650)."""
+        (tmp_path / "invariants").mkdir()
+        (tmp_path / "invariants" / "silent-revert-guard.sh").write_text("", encoding="utf-8")
+        from sova.core.steps._pr_body import TITLE_MARKER
+        from sova.core.steps.create_pr import CreatePRStep
+
+        mock_run.side_effect = [
+            MagicMock(success=True, stdout="abc123 refactor\n"),
+            MagicMock(success=True, stdout=""),
+            MagicMock(success=True, stdout=""),
+            MagicMock(success=False, stdout="", stderr="fatal: bad revision"),
+        ]
+        mock_invoke.return_value = LLMResult(
+            text=f"## Summary\n- stuff\n{TITLE_MARKER}\nrefactor(cli): x", model="sonnet", cost_usd=Decimal("0.01")
+        )
+        from sova.config.models import CommitConfig
+
+        config = ProjectConfig(commit=CommitConfig(scopes=list(DEFAULT_COMMIT_SCOPES)))
+        ctx = _make_ctx(tmp_path, branch_name="feat/issue-42", config=config)
+        _, title = await CreatePRStep()._generate_pr_body(ctx, "Trim", "refactor(cli): fallback")
+
+        assert title == "refactor(cli): x"
+
     @patch("sova.core.steps.create_pr.invoke")
     @patch("sova.core.steps.create_pr.run")
     async def test_overlong_llm_candidate_is_discarded(self, mock_run, mock_invoke, tmp_path: Path) -> None:
@@ -1442,3 +1510,34 @@ class TestCreatePRStepGitRanges:
         assert body_diff_calls, "expected git diff calls for the body"
         for args in body_diff_calls:
             assert args[2] == f"origin/{ctx.base_branch}...HEAD"
+
+
+class TestCoveringTitle:
+    """_covering_title widens a title's scope from its own numstat and never aborts PR creation (#1650)."""
+
+    @staticmethod
+    def _guarded_ctx(tmp_path: Path) -> ExecutionContext:
+        guard = tmp_path / "invariants" / "silent-revert-guard.sh"
+        guard.parent.mkdir(parents=True)
+        guard.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        config = ProjectConfig(commit={"types": ["refactor", "feat"], "scopes": list(DEFAULT_COMMIT_SCOPES)})
+        return _make_ctx(tmp_path, worktree_dir=tmp_path, config=config)
+
+    async def test_widens_the_scope_from_the_numstat(self, tmp_path: Path) -> None:
+        from sova.core.steps.create_pr import CreatePRStep
+        from sova.utils.shell import ShellResult
+
+        ctx = self._guarded_ctx(tmp_path)
+        numstat = ShellResult(returncode=0, stdout="0\t60\tsova/db/models.py\0", stderr="")
+        with patch("sova.core.steps.create_pr.run", AsyncMock(return_value=numstat)):
+            title = await CreatePRStep._covering_title(ctx, "refactor(cli): trim models", enabled=True)
+        assert title == "refactor(db): trim models"
+
+    @pytest.mark.parametrize("failure", [OSError("boom"), TimeoutError()])
+    async def test_a_numstat_that_raises_leaves_the_title_alone(self, tmp_path: Path, failure: Exception) -> None:
+        from sova.core.steps.create_pr import CreatePRStep
+
+        ctx = self._guarded_ctx(tmp_path)
+        with patch("sova.core.steps.create_pr.run", AsyncMock(side_effect=failure)):
+            title = await CreatePRStep._covering_title(ctx, "refactor(cli): trim models", enabled=True)
+        assert title == "refactor(cli): trim models"

@@ -2,12 +2,26 @@
 
 from __future__ import annotations
 
+import os
+import re
+from pathlib import Path
+
 import pytest
 
+from sova.config.models import DEFAULT_COMMIT_SCOPES, DEFAULT_COMMIT_TYPES
 from sova.core.steps.commit_convention import (
+    CI_PATHS,
+    COMPANION_PATHS,
+    DELETION_THRESHOLD,
+    EXEMPT_PATTERNS,
     MAX_LINE_LENGTH,
+    PROSE_DELETION_THRESHOLD,
+    SCOPE_PATHS,
+    apply_covering_scope,
     build_merge_subject,
     commit_line_problem,
+    covering_scope,
+    deletions_from_numstat,
     describe_scope_choice,
     format_type_scope,
     infer_scope_from_paths,
@@ -359,3 +373,224 @@ class TestTruncateCommitLine:
         line = truncate_commit_line("feat(core): aaa bbb ccc", limit=19)
 
         assert line == "feat(core): aaa bbb"
+
+
+GUARD = Path(__file__).resolve().parent.parent / "invariants" / "silent-revert-guard.sh"
+
+
+class TestScopePathsMirrorTheGuard:
+    def test_python_map_equals_the_bash_scope_paths(self) -> None:
+        """The guard is the authority: an edit to either map without the other fails here (#1650)."""
+        text = GUARD.read_text(encoding="utf-8")
+        body = re.search(r"^scope_paths\(\) \{\n(.*?)^\}", text, re.S | re.M)
+        assert body is not None
+        bash: dict[str, tuple[str, ...]] = {}
+        for names, paths in re.findall(r'^\s+([a-z |*]+)\) echo "([^"]*)" ;;$', body.group(1), re.M):
+            for name in names.split("|"):
+                bash[name.strip()] = tuple(paths.split())
+        assert bash.pop("*") == ()
+        assert bash == SCOPE_PATHS
+
+    def test_python_counting_basis_equals_the_guards(self) -> None:
+        """Check (1)'s thresholds, companion paths and exempt files: a guard edit without the helper fails here, or
+        /pr and CreatePRStep would pick a scope the gate then rejects (#1650)."""
+        text = GUARD.read_text(encoding="utf-8")
+        assert re.search(r'^DELETION_THRESHOLD="\$\{SILENT_REVERT_THRESHOLD:-(\d+)\}"$', text, re.M).group(1) == str(
+            DELETION_THRESHOLD
+        )
+        prose = re.search(r'^PROSE_DELETION_THRESHOLD="\$\{SILENT_REVERT_PROSE_THRESHOLD:-(\d+)\}"$', text, re.M)
+        assert prose.group(1) == str(PROSE_DELETION_THRESHOLD)
+        assert tuple(re.search(r'^COMPANION_PATHS="([^"]*)"$', text, re.M).group(1).split()) == COMPANION_PATHS
+        exempt = re.search(r"^EXEMPT_PATTERNS=\(\n(.*?)^\)", text, re.S | re.M)
+        assert tuple(re.findall(r'^\s+"([^"]+)"$', exempt.group(1), re.M)) == EXEMPT_PATTERNS
+        prose_body = re.search(r"^is_prose_file\(\) \{\n(.*?)^\}", text, re.S | re.M).group(1)
+        assert re.findall(r"^\s+(\S+)\) return 0 ;;$", prose_body, re.M) == ["docs/*.md"]
+
+
+class TestDeletionsFromNumstat:
+    def test_counts_per_post_image_path(self) -> None:
+        """``--numstat -z`` output: renames key by destination, odd paths stay verbatim, binaries count nothing."""
+        output = (
+            "0\t3\tsova/core/a.py\0"
+            "1\t2\t\0old.py\0sova/db/new.py\0"
+            "0\t4\tgone.md\0"
+            "1\t0\tn.py\0"
+            "0\t5\tsova/db/caf\u00e9 notes.py\0"
+            "-\t-\timg.png\0"
+        )
+        assert deletions_from_numstat(output) == {
+            "sova/core/a.py": 3,
+            "sova/db/new.py": 2,
+            "gone.md": 4,
+            "n.py": 0,
+            "sova/db/caf\u00e9 notes.py": 5,
+        }
+
+    def test_empty_output_counts_nothing(self) -> None:
+        assert deletions_from_numstat("") == {}
+
+    def test_a_malformed_record_is_skipped_not_raised(self) -> None:
+        assert deletions_from_numstat("garbage\00\t4\tok.py\0") == {"ok.py": 4}
+
+    def test_reads_a_real_branch_with_quoted_paths_and_a_rename(self, tmp_path: Path) -> None:
+        """The command and parser together, under settings that would hide paths from a unified-diff parser."""
+        import subprocess
+
+        from sova.core.steps.commit_convention import numstat_command
+
+        def git(*args: str) -> str:
+            return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
+
+        git("init", "-q", "-b", "main")
+        settings = {
+            "user.name": "t",
+            "user.email": "t@x",
+            "diff.noPrefix": "true",
+            "color.diff": "always",
+            "commit.gpgsign": "false",
+        }
+        for key, value in settings.items():
+            git("config", key, value)
+        body = "".join(f"line {i}\n" for i in range(60))
+        (tmp_path / "caf\u00e9 x.py").write_text(body, encoding="utf-8")
+        (tmp_path / "old.py").write_text(body, encoding="utf-8")
+        git("add", ".")
+        git("commit", "-q", "-m", "base")
+        git("checkout", "-q", "-b", "feat")
+        (tmp_path / "caf\u00e9 x.py").write_text("", encoding="utf-8")
+        git("mv", "old.py", "moved.py")
+        git("commit", "-q", "-am", "trim")
+        out = git(*numstat_command("main")[1:])
+        assert deletions_from_numstat(out) == {"caf\u00e9 x.py": 60, "moved.py": 0}
+
+    def test_guard_reports_a_trimmed_rename_under_the_same_path(self, tmp_path: Path) -> None:
+        """The helper keys a rename by its destination "as the guard's own numstat does": both must name moved.py."""
+        import subprocess
+
+        from sova.core.steps.commit_convention import numstat_command
+
+        def git(*args: str) -> str:
+            return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
+
+        git("init", "-q", "-b", "main")
+        for key, value in {"user.name": "t", "user.email": "t@x", "commit.gpgsign": "false"}.items():
+            git("config", key, value)
+        (tmp_path / "sova" / "core").mkdir(parents=True)
+        (tmp_path / "sova" / "cli").mkdir(parents=True)
+        (tmp_path / "sova" / "core" / "x.py").write_text("".join(f"line {i}\n" for i in range(200)), encoding="utf-8")
+        git("add", ".")
+        git("commit", "-q", "-m", "chore(core): seed")
+        git("checkout", "-q", "-b", "feat")
+        git("mv", "sova/core/x.py", "sova/cli/x.py")
+        (tmp_path / "sova" / "cli" / "x.py").write_text("".join(f"line {i}\n" for i in range(140)), encoding="utf-8")
+        git("add", ".")
+        git("commit", "-q", "-m", "refactor(db): move x")
+        deletions = deletions_from_numstat(git(*numstat_command("main")[1:]))
+        assert deletions == {"sova/cli/x.py": 60}
+        guard = subprocess.run(
+            ["bash", str(GUARD), str(tmp_path), "main"],
+            cwd=tmp_path,
+            env={**os.environ, "SILENT_REVERT_RANGE": "main..HEAD"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert "deleted 60 lines from sova/cli/x.py (scope: db)" in guard.stdout, guard.stdout
+        title_scope = apply_covering_scope("refactor(db): move x", deletions, types=ALL_TYPES, scopes=ALL_SCOPES)
+        assert title_scope == "refactor(cli): move x"
+
+
+ALL_SCOPES = list(DEFAULT_COMMIT_SCOPES)
+ALL_TYPES = list(DEFAULT_COMMIT_TYPES)
+
+
+class TestCoveringScope:
+    @pytest.mark.parametrize(
+        ("files", "scopes", "expected"),
+        [
+            pytest.param(["sova/db/models.py"], ALL_SCOPES, "db", id="the one narrow owner"),
+            pytest.param(["sova/dashboard/app.py"], ALL_SCOPES, "ipc", id="narrowest of several owners"),
+            pytest.param(["sova/db/x.py", "sova/cli/y.py"], ALL_SCOPES, "core", id="no narrow scope covers all"),
+            pytest.param(["README.md"], ALL_SCOPES, "core", id="a path no scope owns"),
+            pytest.param(["README.md"], ["cli", "dashboard"], "dashboard", id="a wide scope stands in for core"),
+            pytest.param(["README.md"], ["cli", "db"], None, id="no configured scope covers it"),
+            pytest.param(["apps/a.py"], ["accounts"], None, id="a project's own scopes are unknown to the guard"),
+        ],
+    )
+    def test_narrowest_configured_scope(self, files: list[str], scopes: list[str], expected: str | None) -> None:
+        assert covering_scope(files, scopes) == expected
+
+    def test_a_tie_is_broken_by_scope_name_whatever_the_collection_order(self) -> None:
+        """Seven scopes own the dashboard through two paths each: the pick must not follow hashing or input order."""
+        scopes = ["work", "supervisor", "runs", "roles", "oversight", "mcp", "ipc"]
+        assert covering_scope(["sova/dashboard/app.py"], scopes) == "ipc"
+        assert covering_scope(["sova/dashboard/app.py"], frozenset(scopes)) == "ipc"
+        assert covering_scope(["sova/dashboard/app.py"], scopes[::-1]) == "ipc"
+
+
+class TestApplyCoveringScope:
+    @pytest.mark.parametrize(
+        ("title", "deletions", "scopes", "expected"),
+        [
+            pytest.param("refactor(cli): x", {"sova/core/a.py": 60}, ALL_SCOPES, "refactor(core): x", id="widened"),
+            pytest.param(
+                "refactor(cli): x",
+                {"sova/cli/a.py": 60, ".claude/commands/pr.md": 90},
+                ALL_SCOPES,
+                "refactor(cli): x",
+                id="already covered",
+            ),
+            pytest.param("refactor(cli): x", {"sova/core/a.py": 49}, ALL_SCOPES, "refactor(cli): x", id="under 50"),
+            pytest.param(
+                "refactor(cli): x", {"tests/test_a.py": 90, "uv.lock": 900}, ALL_SCOPES, "refactor(cli): x", id="exempt"
+            ),
+            pytest.param("docs(cli): x", {"docs/guide.md": 300}, ALL_SCOPES, "docs(cli): x", id="prose threshold"),
+            pytest.param("docs(cli): x", {"docs/guide.md": 400}, ALL_SCOPES, "docs(docs): x", id="prose over it"),
+            pytest.param("feat(db): x", {"sova/core/a.py": 60}, ["db", "cli"], "feat(db): x", id="nothing covers"),
+            pytest.param("Refactor things", {"sova/core/a.py": 60}, ALL_SCOPES, "Refactor things", id="not a line"),
+            pytest.param("ci: slim the pipeline", {"sova/core/a.py": 60}, ALL_SCOPES, "ci: slim the pipeline", id="ci"),
+            pytest.param("feat(accounts): x", {"a/b.py": 60}, ["accounts", "core"], "feat(accounts): x", id="own"),
+        ],
+    )
+    def test_title(self, title: str, deletions: dict[str, int], scopes: list[str], expected: str) -> None:
+        assert apply_covering_scope(title, deletions, types=ALL_TYPES, scopes=scopes) == expected
+
+    @pytest.mark.parametrize(
+        ("title", "deletions", "expected"),
+        [
+            pytest.param(
+                "ci(docs): trim the check and the old guide",
+                {"docs/old.md": 450, "invariants/check.sh": 60},
+                "ci(docs): trim the check and the old guide",
+                id="ci owns invariants, docs owns the guide",
+            ),
+            pytest.param(
+                "ci(docs): trim",
+                {"docs/old.md": 450, "sova/db/a.py": 60},
+                "ci(core): trim",
+                id="an ordinary out-of-scope deletion still widens",
+            ),
+            pytest.param(
+                "feat(docs): trim", {"invariants/check.sh": 60}, "feat(invariants): trim", id="only ci gets the paths"
+            ),
+        ],
+    )
+    def test_a_ci_title_owns_the_infrastructure_paths(
+        self, title: str, deletions: dict[str, int], expected: str
+    ) -> None:
+        assert apply_covering_scope(title, deletions, types=ALL_TYPES, scopes=ALL_SCOPES) == expected
+
+    def test_ci_paths_equal_the_guards(self) -> None:
+        text = GUARD.read_text(encoding="utf-8")
+        match = re.search(r'^CI_PATHS="([^"]*)"$', text, re.M)
+        assert match is not None
+        assert tuple(match.group(1).split()) == CI_PATHS
+
+    def test_a_longer_scope_keeps_the_line_within_the_limit(self) -> None:
+        title = "docs(docs): " + "word " * 12 + "end"
+        title = title[:MAX_LINE_LENGTH]
+        result = apply_covering_scope(
+            title, {"sova/db/a.py": 60, "sova/cli/b.py": 60}, types=ALL_TYPES, scopes=ALL_SCOPES
+        )
+        assert result.startswith("docs(core): ")
+        assert len(result) <= MAX_LINE_LENGTH

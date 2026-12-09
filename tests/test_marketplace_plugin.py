@@ -233,6 +233,15 @@ class TestStandaloneReferences:
     def test_exported_pr_runs_no_sova_pr_call(self) -> None:
         assert "sova pr" not in (_COMMANDS_DIR / "pr.md").read_text(encoding="utf-8")
 
+    def test_exported_pr_drops_the_title_scope_call_and_keeps_the_title_line_clean(self) -> None:
+        """The strip is tied to the paragraph's wording: a reword must not ship `sova pr title-scope` to a plugin-only
+        install, and the **Title** line must still end before **Body** (#1650)."""
+        text = (_COMMANDS_DIR / "pr.md").read_text(encoding="utf-8")
+        assert "title-scope" not in text
+        title_line = next(line for line in text.splitlines() if line.strip().startswith("**Title**"))
+        assert not title_line.rstrip().endswith(":")
+        assert text.index("**Title**") < text.index("**Body**")
+
     def test_every_substitution_matches_a_selected_command(self) -> None:
         """A pattern that matches nothing is dead: the prose it targeted changed, so it silently does nothing."""
         texts = []

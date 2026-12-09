@@ -2,7 +2,9 @@
 # /integrate-pr Phase 2b: the silent-revert trial merge gate, run by `sova pr revert-gate <PR>` (issue #1337).
 # Moved unchanged from the command text: the guard is the copy at origin/<base>, never the PR's, a negative
 # control proves it live, and the last line is one verdict token (GATE_PASS <sha>, GATE_SKIPPED, GATE_CONFLICT,
-# GATE_REPLAY_CONFLICT, GUARD_NOT_LIVE, GATE_FAIL or GATE_ERROR). SILENT_REVERT_GUARD overrides the guard path.
+# GATE_REPLAY_CONFLICT, GUARD_NOT_LIVE, GATE_FAIL, GATE_TITLE_SCOPE or GATE_ERROR). SILENT_REVERT_GUARD overrides the
+# guard path; SOVA_TITLE_SCOPES lists the configured scopes, narrowest first, a GATE_TITLE_SCOPE may suggest (unset:
+# core; empty: none).
   PR="${1:?usage: revert-gate.sh <PR_NUMBER>}"
   GUARD_PATH="${SILENT_REVERT_GUARD:-invariants/silent-revert-guard.sh}"
   COMMON_DIR=$(git rev-parse --git-common-dir 2>/dev/null)
@@ -72,11 +74,16 @@ print(load_config(Path('.')).integration.merge_method)" 2>/dev/null)
     TITLE=$(gh pr view "$PR" --json title --jq .title)
     [ -n "$TITLE" ] || { echo "GATE_ERROR: cannot read the PR title"; exit 1; }
     EXEMPT=$(git log --format=%B "$BASE_OID..$TRIAL_REF" | grep -i '^[[:space:]]*silent-revert-ok:')
-    MESSAGE=(-m "$TITLE"); if [ -n "$EXEMPT" ]; then MESSAGE+=(-m "$EXEMPT"); fi
-    TRIAL_COMMIT=$(GIT_AUTHOR_NAME=integrate-pr GIT_AUTHOR_EMAIL=integrate-pr@localhost \
-      GIT_COMMITTER_NAME=integrate-pr GIT_COMMITTER_EMAIL=integrate-pr@localhost \
-      git commit-tree "$(printf '%s\n' "$MERGE_OUT" | head -1)" -p "$BASE_OID" "${MESSAGE[@]}") \
-      || { echo "GATE_ERROR: cannot build the trial merge commit"; exit 1; }
+    TREE=$(printf '%s\n' "$MERGE_OUT" | head -1)
+    # The merged result as one commit on the base tip, titled $1 and carrying the PR's silent-revert-ok: lines.
+    trial_commit() {
+      local message=(-m "$1")
+      if [ -n "$EXEMPT" ]; then message+=(-m "$EXEMPT"); fi
+      GIT_AUTHOR_NAME=integrate-pr GIT_AUTHOR_EMAIL=integrate-pr@localhost \
+        GIT_COMMITTER_NAME=integrate-pr GIT_COMMITTER_EMAIL=integrate-pr@localhost \
+        git commit-tree "$TREE" -p "$BASE_OID" "${message[@]}"
+    }
+    TRIAL_COMMIT=$(trial_commit "$TITLE") || { echo "GATE_ERROR: cannot build the trial merge commit"; exit 1; }
     DIR="$PRIMARY_ROOT"
     RANGE="$BASE_OID..$TRIAL_COMMIT"
   else
@@ -96,9 +103,97 @@ print(load_config(Path('.')).integration.merge_method)" 2>/dev/null)
     exit 3
   fi
 
-  if SILENT_REVERT_RANGE="$RANGE" bash "$GUARD" "$DIR" "$BASE"; then
+  if GUARD_OUT=$(SILENT_REVERT_RANGE="$RANGE" bash "$GUARD" "$DIR" "$BASE"); then
+    [ -z "$GUARD_OUT" ] || printf '%s\n' "$GUARD_OUT"
     echo "GATE_PASS $HEAD_OID"
-  else
+    exit 0
+  fi
+  printf '%s\n' "$GUARD_OUT"
+
+  # Issue #1650: the merged result is judged as one commit titled with the PR title, so a PR whose own commits each
+  # pass can fail only because the title's scope does not cover what the PR deletes. That is GATE_TITLE_SCOPE, never
+  # a pass: only when the PR's own commits pass, every finding is an out-of-scope line count (no undone recent work,
+  # no protected-file deletion, no weak exemption), and the guard passes the same result under the suggested title.
+  [ "$REPLAY" = merged ] || { echo "GATE_FAIL"; exit 4; }
+  # Any guard line that is a finding in another shape (a protected-file or check (2) line, one the guard adds later)
+  # counts as unflagged, so it keeps the verdict GATE_FAIL instead of being dropped by a pattern.
+  FINDINGS=$(printf '%s\n' "$GUARD_OUT" | grep -E '^[[:space:]]+[0-9a-f]{8} ')
+  FLAGGED=$(printf '%s\n' "$FINDINGS" | sed -n -E 's/^  [0-9a-f]{8} deleted [0-9]+ lines from (.*) \(scope: [^)]*\)$/\1/p')
+  if [ -z "$FLAGGED" ] || [ "$(printf '%s\n' "$FINDINGS" | wc -l)" -ne "$(printf '%s\n' "$FLAGGED" | wc -l)" ]; then
     echo "GATE_FAIL"
     exit 4
   fi
+  if ! OWN_OUT=$(SILENT_REVERT_RANGE="$BASE_OID..$TRIAL_REF" bash "$GUARD" "$PRIMARY_ROOT" "$BASE" 2>&1); then
+    echo "The PR's own commits fail the guard too:"
+    printf '%s\n' "$OWN_OUT"
+    echo "GATE_FAIL"
+    exit 4
+  fi
+  if ! [[ "$TITLE" =~ ^([a-z][a-z0-9]*)(\([^\)]*\))?(!)?:[[:space:]]*(.+)$ ]]; then
+    echo "The PR title is not a type(scope): subject line, so no scope can be suggested."
+    echo "GATE_FAIL"
+    exit 4
+  fi
+  if [ -n "${BASH_REMATCH[3]}" ]; then
+    echo "The PR title carries a breaking-change marker (!), which the commit-format check does not accept, so no scope can be suggested."
+    echo "GATE_FAIL"
+    exit 4
+  fi
+  TITLE_TYPE="${BASH_REMATCH[1]}"
+  TITLE_SUBJECT="${BASH_REMATCH[4]}"
+  # "type(scope): subject" within the 72-character commit-format limit, the subject cut at a word boundary the way
+  # truncate_commit_line() (sova/core/steps/commit_convention.py) cuts it, so a wider scope never yields a title
+  # the format check then rejects.
+  fit_title() {
+    # Character counts, as truncate_commit_line() measures: a C/POSIX locale would count bytes and cut mid-codepoint.
+    local LC_ALL
+    LC_ALL=$(locale -a 2>/dev/null | grep -i -m1 -E '^(C\.UTF-?8|en_US\.UTF-?8)$') || LC_ALL=C
+    export LC_ALL
+    local head="$1: " subject="$2" room clipped
+    if [ "$(( ${#head} + ${#subject} ))" -le 72 ]; then printf '%s' "$head$subject"; return 0; fi
+    room=$(( 72 - ${#head} ))
+    [ "$room" -ge 1 ] || return 1
+    clipped="${subject:0:room}"
+    clipped="${clipped%"${clipped##*[![:space:]]}"}"
+    if [[ "${subject:room:1}" != [[:space:]] && "$clipped" == *" "* ]]; then
+      clipped="${clipped% *}"
+      clipped="${clipped%"${clipped##*[![:space:]]}"}"
+    fi
+    printf '%s' "$head${clipped:-${subject:0:room}}"
+  }
+  # The guard's own scope map, when it has one, rules out a scope before a full guard run is spent on it.
+  eval "$(sed -n '/^scope_paths() {$/,/^}$/p' "$GUARD")"
+  covers() {
+    local paths prefix file owned
+    declare -F scope_paths >/dev/null || return 0
+    paths=$(scope_paths "$1")
+    [ "$paths" = "*" ] && return 0
+    while IFS= read -r file; do
+      owned=false
+      for prefix in $paths; do
+        case "$file" in "$prefix"*) owned=true; break ;; esac
+      done
+      $owned || return 1
+    done <<< "$FLAGGED"
+  }
+  # Unset means a direct run, where "core" is the one candidate; set but empty means no configured scope is in
+  # the map, so nothing may be suggested (a scope the project does not configure would fail TITLE_INVALID).
+  for SCOPE in ${SOVA_TITLE_SCOPES-core}; do
+    covers "$SCOPE" || continue
+    SUGGESTED=$(fit_title "$TITLE_TYPE($SCOPE)" "$TITLE_SUBJECT") || continue
+    [ "$SUGGESTED" != "$TITLE" ] || continue
+    if ! SUGGESTED_COMMIT=$(trial_commit "$SUGGESTED"); then
+      echo "GATE_ERROR: cannot build the suggested trial commit"
+      exit 1
+    fi
+    if SILENT_REVERT_RANGE="$BASE_OID..$SUGGESTED_COMMIT" bash "$GUARD" "$DIR" "$BASE" >/dev/null 2>&1; then
+      QUOTED=$(printf '%s' "$SUGGESTED" | sed "s/'/'\\\\''/g")
+      echo "The PR's own commits pass the guard: only the title's scope does not cover what the merge deletes."
+      echo "Suggested title (the guard passes the merged result under it): $SUGGESTED"
+      echo "GATE_TITLE_SCOPE: $SCOPE; run: gh pr edit $PR --title '$QUOTED'"
+      exit 5
+    fi
+  done
+  echo "No configured scope covers what the merge deletes."
+  echo "GATE_FAIL"
+  exit 4
