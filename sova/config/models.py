@@ -1486,6 +1486,9 @@ class AwarenessConfig(BaseSettings):
     # PR status (cross-project)
     pr_github_user: str = ""
 
+    # Briefing: how long a dismissed item stays hidden (DismissedItem.expires_at)
+    dismiss_expiry_days: int = Field(7, ge=1, le=365)
+
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_AWARENESS_")
 
 

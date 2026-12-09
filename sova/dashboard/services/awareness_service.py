@@ -7,38 +7,35 @@ endpoints and the activity feed's briefing card.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from collections.abc import Collection
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from sova.awareness import create_providers
 from sova.awareness.base import AwarenessItem, AwarenessProvider
 from sova.awareness.briefing import BriefingService
 from sova.awareness.rendering.models import Briefing
 from sova.config.loader import load_config
+from sova.config.models import AwarenessConfig
+from sova.db.models import DISMISSED_PROVIDER_MAX, DismissedItem
+from sova.db.session import ProjectNotResolvedError, get_session
 from sova.runs.pool import get_default_project_dir
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.awareness")
 
-# Session-scoped dismiss tracking, keyed by project so a dismissal in one
-# project never suppresses the same item id in another (multi-project mode
-# shares this module-level state across all registered projects). Each
-# per-project bucket is bounded (FIFO eviction) so stale/garbage ids can't
-# grow it unboundedly for the lifetime of the server process. Dismissed items
-# reappear on server restart; persistent dismiss state can be added later via
-# the DB if needed.
-_dismissed: dict[str, dict[str, None]] = {}
-_MAX_DISMISSED_PER_PROJECT = 500
-
-# Ids seen in the most recently generated briefing per project, so a dismiss
-# call for an id that was never actually shown (stale client, garbage input)
-# is visible in logs instead of silently succeeding.
-_known_item_ids: dict[str, set[str]] = {}
+# Id to provider of every item the most recently generated briefing showed, per project, so a dismiss records the
+# provider that showed the item and logs an id that was never shown (stale client, garbage input) instead of silently
+# succeeding. Process memory only: the dismissals themselves are DismissedItem rows in the project's database.
+_known_items: dict[str, dict[str, str]] = {}
 
 
 def _project_key(project_dir: Path | None) -> str:
-    """Resolve a stable per-project key for scoping dismiss state."""
+    """Resolve a stable per-project key for the ids the last briefing showed."""
     resolved = project_dir or get_default_project_dir()
     return str(resolved.resolve()) if resolved else "__default__"
 
@@ -83,9 +80,30 @@ async def get_briefing(project_dir: Path | None, *, since: datetime | None = Non
         return empty_briefing()
 
     briefing = await BriefingService(providers).generate_briefing(since=since)
+    _known_items[_project_key(project_dir)] = {
+        i.id: i.provider for i in (*briefing.attention_items, *briefing.informational_items, *briefing.schedule)
+    }
+    # Read after the provider fetch, so no session is held open across the network calls.
+    dismissed = await _active_dismissals(project_dir)
+    # Unreadable dismissals hide nothing rather than failing the briefing (issue #390: a dismiss storage failure must
+    # not break briefing rendering), so a locked database shows dismissed items again until it recovers.
     return serialize_briefing(
-        briefing, display_names={p.name: p.display_name for p in providers}, project_dir=project_dir
+        briefing,
+        display_names={p.name: p.display_name for p in providers},
+        dismissed=dismissed if dismissed is not None else (),
     )
+
+
+async def _active_dismissals(project_dir: Path | None) -> frozenset[str] | None:
+    """Ids of this project's unexpired dismissals, or None when the table could not be read."""
+    now = datetime.now(timezone.utc)
+    try:
+        async with await get_session(project_dir=project_dir) as session:
+            result = await session.execute(select(DismissedItem.item_id).where(DismissedItem.expires_at > now))
+            return frozenset(result.scalars())
+    except (SQLAlchemyError, OSError, ProjectNotResolvedError):
+        log.warning("briefing.dismissals_unreadable", exc_info=True)
+        return None
 
 
 async def get_provider_statuses(project_dir: Path | None) -> list[dict[str, Any]]:
@@ -106,25 +124,70 @@ async def get_provider_statuses(project_dir: Path | None) -> list[dict[str, Any]
     return statuses
 
 
-def dismiss_item(project_dir: Path | None, item_id: str) -> None:
-    """Mark an awareness item as dismissed for the rest of this process's lifetime.
+async def _write_dismissal(
+    project_dir: Path | None, item_id: str, provider: str, now: datetime, expires_at: datetime
+) -> None:
+    """Delete expired rows and upsert the item's row in one transaction.
 
-    Scoped to the project so the dismissal doesn't leak across other projects
-    sharing this process in multi-project mode.
+    Two requests dismissing the same new item can both find no row; the unique index rejects the second insert,
+    which is then retried as an update of the row the first one wrote.
+    """
+    for attempt in range(2):
+        try:
+            async with await get_session(project_dir=project_dir) as session:
+                await session.execute(delete(DismissedItem).where(DismissedItem.expires_at <= now))
+                row = (
+                    await session.execute(select(DismissedItem).where(DismissedItem.item_id == item_id))
+                ).scalar_one_or_none()
+                if row is None:
+                    session.add(
+                        DismissedItem(item_id=item_id, provider=provider, dismissed_at=now, expires_at=expires_at)
+                    )
+                else:
+                    row.provider, row.dismissed_at, row.expires_at = provider, now, expires_at
+                await session.commit()
+            return
+        except IntegrityError:
+            if attempt:
+                raise
+
+
+def _expiry_days(project_dir: Path | None) -> int:
+    """The project's `awareness.dismiss_expiry_days`, or the default when its config cannot be loaded.
+
+    Synchronous on purpose: `load_config()` is cached, and an await before the shielded write would let a cancelled
+    request skip the dismissal.
+    """
+    try:
+        config = load_config(project_dir or get_default_project_dir())
+    except Exception:  # noqa: BLE001 (a bad stored config must not block a dismissal; the default window applies)
+        log.warning("briefing.dismiss.config_unreadable", exc_info=True)
+        return AwarenessConfig().dismiss_expiry_days
+    return config.awareness.dismiss_expiry_days
+
+
+async def dismiss_item(project_dir: Path | None, item_id: str) -> None:
+    """Hide an awareness item from this project's briefings for `awareness.dismiss_expiry_days`.
+
+    Writes the item's DismissedItem row (or moves an existing row's timestamps forward) and, in the same
+    transaction, deletes every expired row, so the table holds about one expiry window of dismissals. The write
+    goes to the project's own database, so a dismissal never hides the same id in another project. Raises
+    SQLAlchemyError, OSError or ProjectNotResolvedError when the write fails.
     """
     key = _project_key(project_dir)
-    known = _known_item_ids.get(key)
-    # Only warn once a briefing has actually been generated for this project;
-    # an empty `known` set means we have no baseline to judge "unrecognized" by.
+    known = _known_items.get(key, {})
+    # Only warn once a briefing has been generated for this project in this process: with no baseline there is
+    # nothing to judge "unrecognized" by (a dismiss right after a restart is normal).
     if known and item_id not in known:
         log.warning("briefing.dismiss.unrecognized_id", project=key, item_id=item_id)
-    bucket = _dismissed.setdefault(key, {})
-    bucket.pop(item_id, None)  # re-insert at the end so repeat dismissals don't get FIFO-evicted early
-    bucket[item_id] = None
-    if len(bucket) > _MAX_DISMISSED_PER_PROJECT:
-        log.debug("briefing.dismiss.evict_oldest", project=key, size=len(bucket))
-        bucket.pop(next(iter(bucket)))
-    log.debug("briefing.dismiss", project=key, item_id=item_id)
+    provider = (known.get(item_id) or item_id.partition(":")[0])[:DISMISSED_PROVIDER_MAX]
+    days = _expiry_days(project_dir)
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(days=days)
+    # Shield the whole transaction: a request cancelled between the statements and the commit would leave the
+    # connection holding SQLite's write lock (docs/database-guidelines.md, "Cancellation and the write lock").
+    await asyncio.shield(_write_dismissal(project_dir, item_id, provider, now, expires_at))
+    log.debug("briefing.dismiss", project=key, item_id=item_id, expires_at=expires_at.isoformat())
 
 
 def empty_briefing() -> dict[str, Any]:
@@ -164,35 +227,29 @@ def serialize_item(item: AwarenessItem) -> dict[str, Any]:
     return result
 
 
-def _visible(project_dir: Path | None, items: list[AwarenessItem]) -> list[dict[str, Any]]:
-    dismissed = _dismissed.get(_project_key(project_dir), {})
+def _visible(items: list[AwarenessItem], dismissed: Collection[str]) -> list[dict[str, Any]]:
     return [serialize_item(i) for i in items if i.id not in dismissed]
 
 
 def serialize_briefing(
     briefing: Briefing,
     display_names: dict[str, str] | None = None,
-    project_dir: Path | None = None,
+    dismissed: Collection[str] = (),
 ) -> dict[str, Any]:
-    """Serialize a briefing to JSON, omitting items the user dismissed.
+    """Serialize a briefing to JSON, omitting the items whose ids are in `dismissed`.
 
     `display_names` maps a provider's config key to its human label so status
     badges can render "Google Calendar" instead of the raw `gcal` key.
     `ProviderStatus` carries only the key, so the mapping is supplied by the
-    caller, which still holds the provider instances. `project_dir` scopes
-    dismissed-item filtering to the right project (defaults to the
-    single-project fallback when omitted).
+    caller, which still holds the provider instances. `dismissed` holds the
+    ids of the project's unexpired dismissals (`get_briefing()` reads them).
     """
     names = display_names or {}
-    key = _project_key(project_dir)
-    _known_item_ids[key] = {
-        i.id for i in (*briefing.attention_items, *briefing.informational_items, *briefing.schedule)
-    }
     return {
         "generated_at": briefing.generated_at.isoformat() if briefing.generated_at else None,
-        "attention_items": _visible(project_dir, briefing.attention_items),
-        "informational_items": _visible(project_dir, briefing.informational_items),
-        "schedule": _visible(project_dir, briefing.schedule),
+        "attention_items": _visible(briefing.attention_items, dismissed),
+        "informational_items": _visible(briefing.informational_items, dismissed),
+        "schedule": _visible(briefing.schedule, dismissed),
         "project_pulses": [
             {
                 "project_slug": p.project_slug,

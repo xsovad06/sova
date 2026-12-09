@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Annotated
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Path
+from sqlalchemy.exc import SQLAlchemyError
 
 from sova.config.context import get_project_dir
 from sova.dashboard.services import awareness_service
+from sova.db.models import DISMISSED_ITEM_ID_MAX
+from sova.db.session import ProjectNotResolvedError
 from sova.utils.logging import get_logger
 
 router = APIRouter(prefix="/briefing", tags=["briefing"])
@@ -35,7 +39,12 @@ async def get_providers() -> dict:
     return {"providers": statuses}
 
 
-@router.post("/{item_id}/dismiss")
-async def dismiss_item(item_id: str) -> dict:
-    awareness_service.dismiss_item(get_project_dir(), item_id)
+@router.post("/{item_id}/dismiss", responses={503: {"description": "The dismissal could not be saved"}})
+async def dismiss_item(item_id: Annotated[str, Path(max_length=DISMISSED_ITEM_ID_MAX)]) -> dict:
+    try:
+        await awareness_service.dismiss_item(get_project_dir(), item_id)
+    except (SQLAlchemyError, OSError, ProjectNotResolvedError) as exc:
+        # The page keeps the card and shows its "Failed to dismiss" toast; the briefing itself is unaffected.
+        log.warning("briefing.dismiss.write_failed", item_id=item_id, exc_info=True)
+        raise HTTPException(status_code=503, detail="Failed to save the dismissal") from exc
     return {"dismissed": True}

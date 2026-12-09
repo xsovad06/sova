@@ -483,22 +483,15 @@ Add "Briefing" as the first item in the sidebar nav (`base.html`), above Dashboa
 
 ### 11.1 New Model: DismissedItem
 
-```python
-class DismissedItem(Base):
-    """Tracks items the user has dismissed from briefings."""
-
-    __tablename__ = "dismissed_item"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    item_id: Mapped[str] = mapped_column(String(256), index=True)  # e.g., "gmail:19f6f645"
-    provider: Mapped[str] = mapped_column(String(64))
-    dismissed_at: Mapped[datetime] = mapped_column(default=func.now())
-    expires_at: Mapped[datetime | None] = mapped_column(nullable=True)  # auto-cleanup
-```
+Shipped in issue #390 as `DismissedItem` (`sova/db/models.py`), table `dismissed_items` (plural, like every other
+table), created by migration 049. It differs from the original sketch in three ways: `item_id` is `String(1100)` (`DISMISSED_ITEM_ID_MAX`, wide enough for a gcal event id) with a
+unique index (one row per item, a repeat dismiss refreshes it), `provider` is `String(50)`, and `expires_at` is
+required (every dismissal expires after `awareness.dismiss_expiry_days`). See `docs/database-guidelines.md`,
+"Dismissed briefing items (migration 049)".
 
 ### 11.2 Migration
 
-Add an Alembic migration for the `dismissed_item` table.
+Migration 049 (`sova/db/migrations/versions/049_add_dismissed_items_table.py`).
 
 ## 12. Dependencies
 

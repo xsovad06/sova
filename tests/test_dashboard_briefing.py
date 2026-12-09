@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import asyncio
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,12 +18,13 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 
 @pytest.fixture(autouse=True)
-def clear_dismissed():
+def clear_known_items():
+    """Forget the ids the last briefing showed, as a server restart would."""
     import sova.dashboard.services.awareness_service as mod
 
-    mod._dismissed.clear()
+    mod._known_items.clear()
     yield
-    mod._dismissed.clear()
+    mod._known_items.clear()
 
 
 @pytest.fixture
@@ -312,6 +314,284 @@ async def test_dismissed_item_excluded_from_briefing(client: AsyncClient) -> Non
 
     assert resp.status_code == 200
     assert resp.json()["attention_items"] == []
+
+
+def _item(item_id: str, provider: str = "gmail") -> SimpleNamespace:
+    return SimpleNamespace(
+        id=item_id,
+        provider=provider,
+        category=SimpleNamespace(value="needs_attention"),
+        title=f"Item {item_id}",
+        body="",
+        source_url="",
+        timestamp=None,
+        urgency=1,
+        action_hint="",
+    )
+
+
+async def _attention_ids(client: AsyncClient, *items: SimpleNamespace, config: MagicMock | None = None) -> list[str]:
+    """GET /api/briefing with *items* as the attention bucket and return the ids the page shows."""
+    briefing = SimpleNamespace(
+        generated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        attention_items=list(items),
+        informational_items=[],
+        schedule=[],
+        project_pulses=[],
+        provider_statuses=[],
+        since=None,
+    )
+    service = AsyncMock()
+    service.generate_briefing = AsyncMock(return_value=briefing)
+    with (
+        patch(
+            "sova.dashboard.services.awareness_service.load_config",
+            return_value=config or _mock_enabled_config(),
+        ),
+        patch("sova.dashboard.services.awareness_service.create_providers", return_value=[MagicMock()]),
+        patch("sova.dashboard.services.awareness_service.BriefingService", return_value=service),
+    ):
+        resp = await client.get("/api/briefing")
+    assert resp.status_code == 200
+    return [i["id"] for i in resp.json()["attention_items"]]
+
+
+async def _rows() -> list:
+    from sqlalchemy import select
+
+    from sova.db.models import DismissedItem
+    from sova.db.session import get_session
+
+    async with await get_session() as session:
+        return list((await session.execute(select(DismissedItem).order_by(DismissedItem.item_id))).scalars())
+
+
+async def _seed(item_id: str, *, expires_in: timedelta, provider: str = "gmail") -> None:
+    from sova.db.models import DismissedItem
+    from sova.db.session import get_session
+
+    now = datetime.now(timezone.utc)
+    async with await get_session() as session:
+        session.add(
+            DismissedItem(
+                item_id=item_id, provider=provider, dismissed_at=now - timedelta(days=8), expires_at=now + expires_in
+            )
+        )
+        await session.commit()
+
+
+def _days(row) -> float:
+    """The row's lifetime in days (SQLite hands timestamps back naive, so compare them naive)."""
+    span = row.expires_at.replace(tzinfo=None) - row.dismissed_at.replace(tzinfo=None)
+    return span.total_seconds() / 86400
+
+
+@pytest.mark.asyncio
+async def test_dismiss_persists_a_row_that_expires_after_seven_days(client: AsyncClient) -> None:
+    resp = await client.post("/api/briefing/gmail:1/dismiss")
+
+    assert resp.json() == {"dismissed": True}
+    rows = await _rows()
+    assert [(r.item_id, r.provider) for r in rows] == [("gmail:1", "gmail")]
+    assert _days(rows[0]) == pytest.approx(7)
+
+
+@pytest.mark.asyncio
+async def test_dismissed_item_stays_hidden_after_a_restart(client: AsyncClient) -> None:
+    import sova.dashboard.services.awareness_service as mod
+
+    assert await _attention_ids(client, _item("gmail:1"), _item("gmail:2")) == ["gmail:1", "gmail:2"]
+    await client.post("/api/briefing/gmail:1/dismiss")
+    mod._known_items.clear()  # nothing the process remembered survives a restart
+
+    assert await _attention_ids(client, _item("gmail:1"), _item("gmail:2")) == ["gmail:2"]
+
+
+def test_in_memory_dismiss_store_is_gone() -> None:
+    import sova.dashboard.services.awareness_service as mod
+
+    assert not hasattr(mod, "_dismissed")
+
+
+@pytest.mark.asyncio
+async def test_an_item_shows_again_once_its_dismissal_expired(client: AsyncClient) -> None:
+    await _seed("gmail:1", expires_in=timedelta(seconds=-1))
+    await _seed("gmail:2", expires_in=timedelta(hours=1))
+
+    assert await _attention_ids(client, _item("gmail:1"), _item("gmail:2")) == ["gmail:1"]
+
+
+@pytest.mark.asyncio
+async def test_a_dismiss_deletes_expired_rows(client: AsyncClient) -> None:
+    await _seed("gmail:old", expires_in=timedelta(seconds=-1))
+    await _seed("gmail:live", expires_in=timedelta(hours=1))
+
+    await client.post("/api/briefing/gmail:1/dismiss")
+
+    assert [r.item_id for r in await _rows()] == ["gmail:1", "gmail:live"]
+
+
+@pytest.mark.asyncio
+async def test_dismissing_again_refreshes_the_one_row(client: AsyncClient) -> None:
+    await _seed("gmail:1", expires_in=timedelta(hours=1))
+
+    await client.post("/api/briefing/gmail:1/dismiss")
+
+    rows = await _rows()
+    assert len(rows) == 1
+    assert _days(rows[0]) == pytest.approx(7)
+
+
+@pytest.mark.asyncio
+async def test_dismiss_uses_the_configured_expiry(client: AsyncClient) -> None:
+    cfg = _mock_enabled_config()
+    cfg.awareness.dismiss_expiry_days = 2
+    with patch("sova.dashboard.services.awareness_service.load_config", return_value=cfg):
+        await client.post("/api/briefing/gmail:1/dismiss")
+
+    assert _days((await _rows())[0]) == pytest.approx(2)
+
+
+@pytest.mark.asyncio
+async def test_dismiss_records_the_provider_the_briefing_showed(client: AsyncClient) -> None:
+    await _attention_ids(client, _item("pr:sova:12", provider="pr_status"))
+
+    await client.post("/api/briefing/pr:sova:12/dismiss")
+    await client.post("/api/briefing/reminder:abc/dismiss")
+
+    assert [(r.item_id, r.provider) for r in await _rows()] == [
+        ("pr:sova:12", "pr_status"),
+        ("reminder:abc", "reminder"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unreadable_dismissals_still_serve_the_briefing(client: AsyncClient) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    import sova.dashboard.services.awareness_service as mod
+
+    await _seed("gmail:1", expires_in=timedelta(hours=1))
+    with patch(
+        "sova.dashboard.services.awareness_service.get_session",
+        side_effect=OperationalError("SELECT", {}, Exception("database is locked")),
+    ):
+        ids = await _attention_ids(client, _item("gmail:1"))
+        unreadable = await mod._active_dismissals(None)
+
+    assert ids == ["gmail:1"]
+    # Distinct from "nothing dismissed" (an empty set), so the failure cannot pass for a real answer.
+    assert unreadable is None
+    assert await mod._active_dismissals(None) == {"gmail:1"}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_dismiss_write_is_a_503_not_success(client: AsyncClient) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    with patch(
+        "sova.dashboard.services.awareness_service.get_session",
+        side_effect=OperationalError("INSERT", {}, Exception("database is locked")),
+    ):
+        resp = await client.post("/api/briefing/gmail:1/dismiss")
+
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "Failed to save the dismissal"}
+
+
+@pytest.mark.asyncio
+async def test_an_unresolved_project_is_a_503_not_an_unlogged_500(client: AsyncClient) -> None:
+    from sova.db.session import ProjectNotResolvedError
+
+    with patch(
+        "sova.dashboard.services.awareness_service.get_session",
+        side_effect=ProjectNotResolvedError("no project"),
+    ):
+        resp = await client.post("/api/briefing/gmail:1/dismiss")
+
+    assert resp.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_a_config_load_failure_falls_back_to_the_default_expiry(client: AsyncClient) -> None:
+    from sova.config.models import AwarenessConfig
+
+    with patch("sova.dashboard.services.awareness_service.load_config", side_effect=ValueError("bad stored value")):
+        resp = await client.post("/api/briefing/gmail:1/dismiss")
+
+    assert resp.status_code == 200
+    rows = await _rows()
+    assert _days(rows[0]) == pytest.approx(AwarenessConfig().dismiss_expiry_days)
+
+
+@pytest.mark.asyncio
+async def test_an_overlong_item_id_is_rejected(client: AsyncClient) -> None:
+    resp = await client.post(f"/api/briefing/gmail:{'x' * 1200}/dismiss")
+
+    assert resp.status_code == 422
+    assert await _rows() == []
+
+
+@pytest.mark.asyncio
+async def test_a_long_calendar_event_id_can_be_dismissed(client: AsyncClient) -> None:
+    item_id = f"gcal:{'a' * 1024}"
+
+    resp = await client.post(f"/api/briefing/{item_id}/dismiss")
+
+    assert resp.status_code == 200
+    assert [r.item_id for r in await _rows()] == [item_id]
+
+
+@pytest.mark.asyncio
+async def test_a_losing_concurrent_insert_is_retried_as_an_update(client: AsyncClient) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    from sova.dashboard.services import awareness_service as mod
+    from sova.db.session import get_session as real_get_session
+
+    calls = 0
+
+    async def losing_first(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        session = await real_get_session(*args, **kwargs)
+        if calls == 1:
+            # The other tab commits its row between this request's read and its insert.
+            await _seed("gmail:1", expires_in=timedelta(days=1))
+
+            async def failing_commit() -> None:
+                await session.rollback()
+                raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed"))
+
+            session.commit = failing_commit  # type: ignore[method-assign]
+        return session
+
+    with patch.object(mod, "get_session", side_effect=losing_first):
+        resp = await client.post("/api/briefing/gmail:1/dismiss")
+
+    assert resp.status_code == 200
+    rows = await _rows()
+    assert len(rows) == 1
+    assert _days(rows[0]) == pytest.approx(7)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_dismiss_still_commits() -> None:
+    from sova.dashboard.services import awareness_service as mod
+
+    task = asyncio.ensure_future(mod.dismiss_item(None, "gmail:1"))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    rows = await _rows()
+    for _ in range(100):  # the shielded write finishes on its own; poll rather than guess a sleep
+        if rows:
+            break
+        await asyncio.sleep(0.05)
+        rows = await _rows()
+
+    assert [r.item_id for r in rows] == ["gmail:1"]
 
 
 # --- Page route ----------------------------------------------------------------
