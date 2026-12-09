@@ -382,6 +382,13 @@ class TestDuplicateAgentPrevention:
         assert (started["run_id"], started["pid"], started["role"]) == (7, 12345, "custom")
         mock_spawn_direct.assert_not_awaited()
         assert mock_spawn.call_args is not None, "runtime.spawn() was never called"
+        # Aider must still run this exact prompt directly (the shared builder keeps the two from drifting apart).
+        from sova.ipc.runtime import AiderRuntime, build_cli_command_prompt
+
+        expected_cmd = "sova run 99 --run-id 7 --role custom --canonical-role"
+        spawned_prompt = mock_spawn.call_args.args[0]
+        assert spawned_prompt == build_cli_command_prompt(expected_cmd)
+        assert AiderRuntime().transform_prompt(spawned_prompt) == expected_cmd
 
     async def test_start_agent_uses_spawn_direct_for_reviewer(self) -> None:
         """The reviewer role never needed interactive coding-agent tool-use (it only makes

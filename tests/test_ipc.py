@@ -2311,33 +2311,58 @@ class TestAiderRuntime:
         assert rt.transform_prompt("fix the bug in file.py") == "fix the bug in file.py"
 
     def test_transform_prompt_shell_command(self) -> None:
-        """Shell-command-formatted prompts are extracted to the sova command."""
-        from sova.ipc.runtime import AiderRuntime
+        """The prompt start_agent() builds around a sova command is extracted to that command."""
+        from sova.ipc.runtime import AiderRuntime, build_cli_command_prompt
 
         rt = AiderRuntime()
-        prompt = "Run the following command:\n```bash\nsova run 28 --run-id 161\n```"
-        result = rt.transform_prompt(prompt)
-        assert result == "sova run 28 --run-id 161"
+        cmd = "sova run 28 --run-id 161 --role 'dev ops' --canonical-role"
+        assert rt.transform_prompt(build_cli_command_prompt(cmd)) == cmd
 
-    def test_transform_prompt_non_sova_shell(self) -> None:
-        """Non-sova shell commands pass through unchanged."""
-        from sova.ipc.runtime import AiderRuntime
+    @pytest.mark.parametrize(
+        "prompt_for",
+        [
+            lambda b: b("git status"),
+            lambda b: b("sova run 1\nsova run 2"),
+            lambda b: b("sova run 1") + "\n\nthen do more",
+            lambda b: b("sova run 1") + "\n\n" + b("sova run 2"),
+            lambda b: b("sova run 1").replace("```bash", "```sh"),
+            lambda b: "Run:\n```bash\nsova run 28\n```",
+            lambda b: "Run:\n```bash\nls -la\n```",
+            lambda b: "# /find-task\n```bash\nsova config get task_source.type\n```\nmore steps",
+            lambda b: "# /health-audit\n```bash\nsova audit report-path\n```\n",
+        ],
+        ids=[
+            "non-sova",
+            "multi-line",
+            "trailing-text",
+            "second-block",
+            "sh-fence",
+            "no-intro",
+            "no-intro-non-sova",
+            "find-task",
+            "health-audit",
+        ],
+    )
+    def test_transform_prompt_passes_through_anything_but_the_start_agent_shape(self, prompt_for) -> None:
+        from sova.ipc.runtime import AiderRuntime, build_cli_command_prompt
 
-        rt = AiderRuntime()
-        prompt = "Run:\n```bash\nls -la\n```"
-        assert rt.transform_prompt(prompt) == prompt
+        prompt = prompt_for(build_cli_command_prompt)
+        assert AiderRuntime().transform_prompt(prompt) == prompt
 
     def test_shell_cmd_re_adversarial(self) -> None:
-        """python:S8786 pinning: no super-linear backtrack on an unterminated fence."""
+        """python:S8786 pinning: no super-linear backtrack on an unterminated fence or repeated newlines."""
         import time
 
-        from sova.ipc.runtime import AiderRuntime
+        from sova.ipc.runtime import _CLI_COMMAND_PROMPT_INTRO, AiderRuntime
 
         rt = AiderRuntime()
-        prompt = "```bash\n" + ("a " * 10000 + "\n") * 5
-        start = time.monotonic()
-        rt.transform_prompt(prompt)
-        assert time.monotonic() - start < 2.0
+        for prompt in (
+            _CLI_COMMAND_PROMPT_INTRO + "```bash\nsova " + "a " * 10000,
+            _CLI_COMMAND_PROMPT_INTRO + "```bash\nsova a" + "\n" * 10000,
+        ):
+            start = time.monotonic()
+            assert rt.transform_prompt(prompt) == prompt
+            assert time.monotonic() - start < 2.0
 
     async def test_spawn_shell_prompt_executes_directly(self, tmp_path: Path) -> None:
         """Shell-command prompts with sova should be executed as subprocess."""
@@ -2350,7 +2375,9 @@ class TestAiderRuntime:
         mock_proc.stderr = AsyncMock()
 
         rt = AiderRuntime()
-        prompt = "Run the following command:\n```bash\nsova run 28\n```"
+        from sova.ipc.runtime import build_cli_command_prompt
+
+        prompt = build_cli_command_prompt("sova run 28")
         with patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec:
             ap = await rt.spawn(prompt, tmp_path)
 
