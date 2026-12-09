@@ -1217,6 +1217,11 @@ class WorkflowEngine:
         if self._ctx.confidence_score is not None:
             assessment["confidence_score"] = self._ctx.confidence_score
             assessment["confidence_details"] = self._ctx.confidence_details
+        else:
+            # A step that cleared the score (a resumed run's stale one, then a skipped assessment) must not leave
+            # the stored copy behind: the dashboard and the next resume would read it back as a fresh score.
+            assessment.pop("confidence_score", None)
+            assessment.pop("confidence_details", None)
         # Both or neither: a tier with no source (a context restored without one) would make per-source
         # cost comparisons lossy, so only AssessStep's complete answer is recorded.
         if self._ctx.complexity is not None and self._ctx.complexity_source is not None:

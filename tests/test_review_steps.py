@@ -16,6 +16,8 @@ from sova.adapters.review_threads import REPLY_MARKER, DismissOutcome, ReviewFin
 from sova.git.head_ci import FAILING, PASSING, PENDING, HeadCiState
 from tests.core_helpers import _make_ctx, empty_review_snapshot
 
+_AR = "sova.core.steps.address_review"
+
 # Every test in this module runs against the shared per-worker in-memory DB
 # (see ``tests/conftest.py:reset_db_rows``).
 pytestmark = pytest.mark.usefixtures("reset_db_rows", "stub_pr_head")
@@ -397,6 +399,83 @@ class TestAddressReviewHelpers:
         findings = await _load_review_findings_by_issue("200")
         assert len(findings) == 1
         assert findings[0]["file"] == "a.py"
+
+    async def test_load_review_findings_from_db_returns_none_on_read_failure(self) -> None:
+        """A database outage must not read as a run with no findings."""
+        from sqlalchemy.exc import OperationalError
+
+        from sova.core.steps.address_review import _load_review_findings_from_db
+
+        failure = OperationalError("SELECT", {}, Exception("database is locked"))
+        with patch("sova.core.steps.address_review.read_handoff", new=AsyncMock(side_effect=failure)):
+            assert await _load_review_findings_from_db(99) is None
+
+    async def test_load_review_findings_by_issue_returns_none_on_read_failure(self) -> None:
+        from sova.core.steps.address_review import _load_review_findings_by_issue
+
+        with patch("sova.core.steps.address_review.get_session", new=AsyncMock(side_effect=OSError("disk"))):
+            assert await _load_review_findings_by_issue("200") is None
+
+    async def test_load_review_findings_by_issue_returns_empty_when_no_reviewer_ran(self) -> None:
+        from sova.core.steps.address_review import _load_review_findings_by_issue
+
+        assert await _load_review_findings_by_issue("404") == []
+
+    @pytest.mark.parametrize(("from_run", "by_issue"), [(None, []), ([], None), (None, None)])
+    async def test_load_handoff_findings_raises_when_a_failed_read_leaves_no_findings(
+        self, tmp_path: Path, from_run: list | None, by_issue: list | None
+    ) -> None:
+        from sova.core.steps.address_review import IncompleteReviewRead, _load_handoff_findings
+
+        ctx = _make_ctx(tmp_path, resume_run_id=7)
+        with (
+            patch("sova.core.steps.address_review.read_handoff_file", return_value=None),
+            patch(f"{_AR}._load_review_findings_from_db", new=AsyncMock(return_value=from_run)),
+            patch(f"{_AR}._load_review_findings_by_issue", new=AsyncMock(return_value=by_issue)),
+            pytest.raises(IncompleteReviewRead, match="reviewer handoff"),
+        ):
+            await _load_handoff_findings(ctx)
+
+    async def test_load_handoff_findings_uses_the_issue_fallback_when_the_run_read_failed(self, tmp_path: Path) -> None:
+        from sova.core.steps.address_review import _load_handoff_findings
+
+        ctx = _make_ctx(tmp_path, resume_run_id=7)
+        found = [{"file": "a.py", "description": "bug"}]
+        with (
+            patch("sova.core.steps.address_review.read_handoff_file", return_value=None),
+            patch(f"{_AR}._load_review_findings_from_db", new=AsyncMock(return_value=None)),
+            patch(f"{_AR}._load_review_findings_by_issue", new=AsyncMock(return_value=found)),
+        ):
+            assert await _load_handoff_findings(ctx) == found
+
+    async def test_load_handoff_findings_empty_when_every_read_succeeded(self, tmp_path: Path) -> None:
+        from sova.core.steps.address_review import _load_handoff_findings
+
+        ctx = _make_ctx(tmp_path, resume_run_id=7)
+        with (
+            patch("sova.core.steps.address_review.read_handoff_file", return_value=None),
+            patch(f"{_AR}._load_review_findings_from_db", new=AsyncMock(return_value=[])),
+            patch(f"{_AR}._load_review_findings_by_issue", new=AsyncMock(return_value=[])),
+        ):
+            assert await _load_handoff_findings(ctx) == []
+
+    async def test_execute_fails_instead_of_reporting_no_findings_on_a_db_outage(self, tmp_path: Path) -> None:
+        """Without a PR the handoff is all there is: an unreadable one fails the step, it is not a clean review."""
+        from sova.core.steps.address_review import AddressReviewStep
+
+        ctx = _make_ctx(tmp_path, pr_number=None, worktree_dir=tmp_path / "worktree")
+        with (
+            patch(f"{_AR}.run", new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123"))),
+            patch(f"{_AR}.read_handoff_file", return_value=None),
+            patch(f"{_AR}._load_review_findings_from_db", new=AsyncMock(return_value=None)),
+            patch(f"{_AR}._load_review_findings_by_issue", new=AsyncMock(return_value=[])),
+            patch(f"{_AR}.dispatch_prompt", new=AsyncMock()) as mock_invoke,
+        ):
+            result = await AddressReviewStep().execute(ctx)
+
+        assert result.success is False
+        assert "Could not read the reviewer handoff" in result.summary
+        mock_invoke.assert_not_called()
 
     async def test_execute_falls_back_to_the_prs_reviewer_run(self, tmp_path: Path) -> None:
         """With no handoff file naming the PR, the PR's most recent reviewer run in the database supplies it."""

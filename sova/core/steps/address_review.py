@@ -132,21 +132,20 @@ def _load_review_findings(project_dir: Path, issue: str = "") -> list[dict]:
     return handoff_findings(handoff) if handoff is not None else []
 
 
-async def _load_review_findings_from_db(task_run_id: int | None) -> list[dict]:
-    """Load review findings from a specific run's handoff in DB."""
+async def _load_review_findings_from_db(task_run_id: int | None) -> list[dict] | None:
+    """Load review findings from a specific run's handoff in DB. None when the handoff could not be read."""
     if task_run_id is None:
         return []
     try:
         handoff = await read_handoff(task_run_id)
-        if handoff and handoff.pending_findings:
-            return handoff.pending_findings
     except (OSError, RuntimeError, SQLAlchemyError):
-        log.debug("address_review.db_findings_failed", exc_info=True)
-    return []
+        log.warning("address_review.db_findings_failed", run_id=task_run_id, exc_info=True)
+        return None
+    return handoff.pending_findings if handoff and handoff.pending_findings else []
 
 
-async def _load_review_findings_by_issue(issue_number: str) -> list[dict]:
-    """Load findings from the most recent reviewer run for this issue."""
+async def _load_review_findings_by_issue(issue_number: str) -> list[dict] | None:
+    """Load findings from the most recent reviewer run for this issue. None when the runs could not be read."""
     issue = issue_number.lstrip("#").strip()
     if not issue:
         return []
@@ -176,7 +175,8 @@ async def _load_review_findings_by_issue(issue_number: str) -> list[dict]:
                     log.info("address_review.findings_from_reviewer", run_id=run_record.id, count=len(findings))
                     return findings
     except (OSError, RuntimeError, SQLAlchemyError):
-        log.debug("address_review.issue_findings_failed", exc_info=True)
+        log.warning("address_review.issue_findings_failed", issue=issue, exc_info=True)
+        return None
     return []
 
 
@@ -845,8 +845,12 @@ class IncompleteReviewRead(RuntimeError):
     """A review source of the PR could not be read in full, so no fix may rest on part of the feedback."""
 
     def __init__(self, source: str) -> None:
-        what = "head commit" if source == "head" else f"review {source} in full"
-        super().__init__(f"Could not read the PR's {what}; nothing was addressed")
+        if source == "handoff":
+            message = "Could not read the reviewer handoff; nothing was addressed"
+        else:
+            what = "head commit" if source == "head" else f"review {source} in full"
+            message = f"Could not read the PR's {what}; nothing was addressed"
+        super().__init__(message)
         self.source = source
 
 
@@ -922,14 +926,21 @@ def _is_trusted(finding: ReviewFinding, own_logins: set[str]) -> bool:
 async def _load_handoff_findings(ctx: ExecutionContext) -> list[dict]:
     """The reviewer handoff's findings for a run with no PR: the handoff file, the resumed run, then the most
     recent reviewer for this issue. A PR's handoff is read by PR instead (:func:`read_address_snapshot`).
+    Raises :class:`IncompleteReviewRead` when no source has findings and a database read failed: an outage
+    must not read as "no findings to address".
     """
     findings = _load_review_findings(ctx.project_dir, issue=ctx.issue_number)
     if findings:
         return findings
-    findings = await _load_review_findings_from_db(ctx.resume_run_id)
-    if not findings:
-        findings = await _load_review_findings_by_issue(ctx.issue_number)
-    return findings
+    from_run = await _load_review_findings_from_db(ctx.resume_run_id)
+    if from_run:
+        return from_run
+    by_issue = await _load_review_findings_by_issue(ctx.issue_number)
+    if by_issue:
+        return by_issue
+    if from_run is None or by_issue is None:
+        raise IncompleteReviewRead("handoff")
+    return []
 
 
 async def _load_all_findings(ctx: ExecutionContext) -> tuple[list[dict], list[str]]:
