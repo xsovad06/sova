@@ -1639,6 +1639,29 @@ class TestDowngradeToFailed:
                 refreshed = await session.get(TaskRun, run_id)
                 assert refreshed.status == "failed"
                 assert refreshed.error_message == "Did not push changes"
+                assert not (refreshed.assessment_json or {}).get("outcome_unverified")
+
+    async def test_an_unverified_outcome_is_marked_as_such(self) -> None:
+        """An "interrupted" downgrade marks its message as a validation reason, keeping the run's assessment."""
+        from sova.core.state import OUTCOME_UNVERIFIED_KEY
+        from sova.runs.db import _downgrade_to_failed
+
+        session = await get_session()
+        async with session.begin():
+            run = TaskRun(
+                issue_number="322", role="command:address-pr", status="done", assessment_json={"suitability": "x"}
+            )
+            session.add(run)
+            await session.flush()
+            run_id = run.id
+
+        await _downgrade_to_failed(run_id, "address-pr outcome unverified: x", None, status="interrupted")
+
+        async with await get_session() as session:
+            refreshed = await session.get(TaskRun, run_id)
+            assert refreshed.status == "interrupted"
+            assert refreshed.error_message == "address-pr outcome unverified: x"
+            assert refreshed.assessment_json == {"suitability": "x", OUTCOME_UNVERIFIED_KEY: True}
 
     async def test_does_not_downgrade_non_done(self) -> None:
         from sova.runs.db import _downgrade_to_failed
@@ -2341,6 +2364,106 @@ class TestWaitAndFinalizeOutputWriter:
 
         assert finalize_called == [61], "finalization must run even if close() fails"
         assert 61 not in pa.agents
+
+
+class TestDirectSpawnExitFailure:
+    """A DIRECT_SPAWN_ROLES run whose process exits non-zero is recorded failed with the exit error (#1637)."""
+
+    async def test_a_triage_exit_one_with_stderr_ends_failed_with_the_error_text(self) -> None:
+        from unittest.mock import MagicMock
+
+        from sova.runs.db import _finalize_task_run
+        from sova.runs.pool import AgentState
+
+        async with await get_session() as session, session.begin():
+            run = TaskRun(role="triage", status="running", current_step="agent")
+            session.add(run)
+            await session.flush()
+            run_id = run.id
+
+        agent = MagicMock(spec=AgentState)
+        agent.role = "triage"
+        agent.issue = None
+        agent.project_dir = None
+        agent.last_result_cost = 0
+        agent.runtime_model = None
+        agent.runtime_name = None
+        agent.runtime_session_id = None
+        agent.phase_tally = None
+        agent.last_result_cost_source = None
+        agent.last_result_input_tokens = None
+        agent.last_result_output_tokens = None
+        agent.last_result_cache_read_tokens = None
+        agent.last_result_cache_write_tokens = None
+        agent.last_result_reasoning_tokens = None
+        agent.process = None
+        agent.output_lines = ["Error: cannot read the issue (HTTP 404)"]
+
+        assert await _finalize_task_run(run_id, exit_code=1, agent=agent) is True
+
+        async with await get_session() as session:
+            refreshed = await session.get(TaskRun, run_id)
+            assert refreshed.status == "failed"
+            assert refreshed.error_message.startswith("Process exited with code 1")
+            assert "cannot read the issue (HTTP 404)" in refreshed.error_message
+
+
+class TestWaitAndFinalizeWrappedFailure:
+    """A wrapped role `sova run` already recorded failed must not finalize as a success on the wrapper's exit 0."""
+
+    async def _run_wait_and_finalize(self, tmp_path: Path, *, assessment: dict | None, status: str) -> tuple:
+        from unittest.mock import AsyncMock, patch
+
+        from sova.runs import finalize as agent_finalize
+        from sova.runs.pool import AgentState, ProjectAgents
+
+        async with await get_session() as session, session.begin():
+            run = TaskRun(issue_number="96", role="docs-sweep", status=status, assessment_json=assessment)
+            session.add(run)
+            await session.flush()
+            run_id = run.id
+
+        mock_process = AsyncMock()
+        mock_process.wait = AsyncMock(return_value=0)
+        agent = AgentState(run_id=run_id, issue="96", role="docs-sweep", process=mock_process, project_dir=tmp_path)
+        pa = ProjectAgents()
+        pa.agents[run_id] = agent
+
+        recorded_exit_codes: list[int] = []
+
+        async def track_finalize(run_id, *, exit_code, agent):
+            recorded_exit_codes.append(exit_code)
+            return False
+
+        with (
+            patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock, side_effect=track_finalize),
+            patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock) as lifecycle,
+            patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock) as handoff,
+            patch("sova.ipc.notifications.notify") as notify,
+            patch("sova.runs.finalize.load_config"),
+            patch("sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip")),
+        ):
+            await agent_finalize._wait_and_finalize(pa, agent)
+        return pa, lifecycle, handoff, notify
+
+    async def test_a_stored_wrapped_failure_overrides_the_wrapper_exit_zero(self, tmp_path: Path) -> None:
+        pa, lifecycle, handoff, notify = await self._run_wait_and_finalize(
+            tmp_path, assessment={"wrapped_failure": True}, status="failed"
+        )
+
+        assert pa.recently_completed[0].status == "failed"
+        assert lifecycle.await_args.args[1] == 1, "the lifecycle phase finalizes as failed"
+        handoff.assert_not_awaited()
+        (call,) = notify.call_args_list
+        assert call.kwargs["subtitle"].endswith("failed #96")
+        assert "Exit code 1" in call.args[2]
+
+    async def test_a_row_without_the_wrapped_failure_marker_still_finalizes_as_success(self, tmp_path: Path) -> None:
+        pa, lifecycle, handoff, notify = await self._run_wait_and_finalize(tmp_path, assessment=None, status="running")
+
+        assert pa.recently_completed[0].status == "done"
+        assert lifecycle.await_args.args[1] == 0
+        handoff.assert_awaited_once()
 
 
 class TestWaitAndFinalizeStreamFailure:

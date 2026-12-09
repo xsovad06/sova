@@ -52,6 +52,15 @@ def researched_launch_issue(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agent_lifecycle, "_transition_to_in_progress", AsyncMock())
 
 
+@pytest.fixture
+async def custom_role_defined(reset_db_rows: None) -> None:
+    """Store a custom role named ``custom``: a start refuses a role that is neither built in nor stored."""
+    from sova.db.models import WorkflowDefinition
+
+    async with await get_session() as session, session.begin():
+        session.add(WorkflowDefinition(name="custom", graph_json={"nodes": [], "edges": []}))
+
+
 @pytest.mark.usefixtures("researched_launch_issue")
 class TestDuplicateAgentPrevention:
     async def test_start_agent_rejects_duplicate_issue(self) -> None:
@@ -120,6 +129,7 @@ class TestDuplicateAgentPrevention:
         assert result["status"] == "started"
         assert result["run_id"] == 2
 
+    @pytest.mark.usefixtures("custom_role_defined")
     async def test_start_agent_passes_pr_number_to_task_run(self, tmp_path: Path) -> None:
         """pr_number should be forwarded to _create_task_run for immediate persistence."""
         from unittest.mock import AsyncMock, MagicMock, patch
@@ -334,6 +344,7 @@ class TestDuplicateAgentPrevention:
 
         assert written == [12345]
 
+    @pytest.mark.usefixtures("custom_role_defined")
     async def test_start_agent_uses_runtime_for_non_pipeline_roles(self) -> None:
         """The custom role goes through runtime.spawn(), never spawn_direct()."""
         from unittest.mock import AsyncMock, MagicMock, patch
@@ -687,6 +698,7 @@ class TestDuplicateAgentPrevention:
         assert result["status"] == "started"
         assert "warnings" not in result
 
+    @pytest.mark.usefixtures("custom_role_defined")
     async def test_start_agent_sets_stream_parser_from_runtime(self) -> None:
         """A non-pipeline spawn stores the runtime's per-process parser on AgentState."""
         from unittest.mock import AsyncMock, MagicMock, patch
@@ -732,6 +744,7 @@ class TestDuplicateAgentPrevention:
         # Resolved once at spawn time from the runtime, not re-read from config at finalize.
         assert pa.agents[7].stream_reader_drain_timeout == 42.0
 
+    @pytest.mark.usefixtures("custom_role_defined")
     async def test_start_agent_create_stream_parser_failure_does_not_orphan_process(self) -> None:
         """A parser-construction failure after a successful spawn must not be treated as a spawn failure.
 
@@ -780,6 +793,7 @@ class TestDuplicateAgentPrevention:
         assert pa.agents[7].stream_parser is None
         mock_orphan.assert_not_awaited()
 
+    @pytest.mark.usefixtures("custom_role_defined")
     async def test_start_agent_drain_timeout_failure_does_not_discard_parser(self) -> None:
         """A stream_reader_drain_timeout() failure must not discard an already-built parser.
 
@@ -2661,3 +2675,124 @@ class TestStartAgentModelParam:
             mock_start.assert_called_once()
             _, kwargs = mock_start.call_args
             assert kwargs["model"] is None
+
+
+class TestStartAgentRefusesAnUnknownRole:
+    """A role neither built in nor stored as a custom role is refused before any agent spawns (#1637)."""
+
+    async def test_api_refuses_an_unknown_role_and_lists_the_valid_ones(
+        self, client: AsyncClient, fake_runtime: FakeAgentRuntime
+    ) -> None:
+        from sqlalchemy import func, select
+
+        from sova.db.models import WorkflowDefinition
+        from sova.roles.dispatcher import BUILTIN_ROLE_NAMES
+
+        async with await get_session() as session, session.begin():
+            session.add(WorkflowDefinition(name="docs-sweep", graph_json={"nodes": [], "edges": []}))
+
+        resp = await client.post("/api/agents/start", json={"issue": "42", "role": "address"})
+
+        assert resp.status_code == 400
+        valid = ", ".join(sorted(BUILTIN_ROLE_NAMES | {"docs-sweep"}))
+        assert resp.json()["detail"] == (
+            f"Unknown role 'address'. Valid roles: {valid}. "
+            "A command such as address-pr is not a role: run it as a command (the dashboard's Address PR action, "
+            "or sova_address_review over MCP)."
+        )
+        assert fake_runtime.spawn_calls == []
+        async with await get_session() as session:
+            assert await session.scalar(select(func.count()).select_from(TaskRun)) == 0
+
+    async def test_api_answers_503_when_the_custom_roles_are_unreadable(
+        self, client: AsyncClient, fake_runtime: FakeAgentRuntime
+    ) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sqlalchemy.exc import OperationalError
+
+        from sova.runs import validation
+
+        with patch.object(
+            validation, "get_session", new_callable=AsyncMock, side_effect=OperationalError("select", {}, Exception())
+        ):
+            resp = await client.post("/api/agents/start", json={"issue": "42", "role": "docs-sweep"})
+
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == (
+            "Could not read the custom roles to check role 'docs-sweep'. Check database access and retry."
+        )
+        assert fake_runtime.spawn_calls == []
+
+    @pytest.mark.parametrize("role", ["reviewer", "docs-sweep"])
+    async def test_built_in_and_custom_roles_pass_the_check(self, tmp_path: Path, role: str) -> None:
+        from sova.db.models import WorkflowDefinition
+        from sova.runs.validation import unknown_role_refusal
+
+        async with await get_session() as session, session.begin():
+            session.add(WorkflowDefinition(name="docs-sweep", graph_json={"nodes": [], "edges": []}))
+
+        assert await unknown_role_refusal(role, tmp_path) is None
+
+    async def test_a_built_in_role_never_reads_the_custom_roles(self, tmp_path: Path) -> None:
+        """An unreadable role table must not block a built-in role: it is answered before any database read."""
+        from unittest.mock import AsyncMock, patch
+
+        from sqlalchemy.exc import OperationalError
+
+        from sova.runs import validation
+
+        with patch.object(
+            validation, "get_session", new_callable=AsyncMock, side_effect=OperationalError("select", {}, Exception())
+        ) as session:
+            assert await validation.unknown_role_refusal("reviewer", tmp_path) is None
+        session.assert_not_awaited()
+
+    async def test_the_roles_internal_start_agent_callers_pass_are_all_accepted(self, tmp_path: Path) -> None:
+        """Pipeline auto-advance, spec approval and the supervisor start roles from a fixed set: none is refused.
+
+        Collects every literal ``role="..."`` handed to ``start_agent()`` under ``sova/`` and the supervisor's
+        action-to-role table (minus the actions it starts as commands), and runs each through the start check.
+        """
+        import ast
+
+        import sova
+        from sova.runs.validation import unknown_role_refusal
+        from sova.supervisor import progression
+
+        literal_roles: set[str] = set()
+        for path in Path(sova.__file__).parent.rglob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not isinstance(node, ast.Call):
+                    continue
+                name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+                if name != "start_agent":
+                    continue
+                for keyword in node.keywords:
+                    if keyword.arg == "role" and isinstance(keyword.value, ast.Constant):
+                        literal_roles.add(keyword.value.value)
+        supervisor_roles = {
+            role for action, role in progression._ACTION_TO_ROLE.items() if action not in progression._ACTION_TO_COMMAND
+        }
+
+        assert literal_roles >= {"developer", "researcher"}, "the scan found the known callers"
+        assert supervisor_roles >= {"triage", "researcher", "developer", "reviewer"}
+        for role in sorted(literal_roles | supervisor_roles):
+            assert await unknown_role_refusal(role, tmp_path) is None, role
+
+    async def test_unknown_role_refusal_is_unavailable_when_custom_roles_are_unreadable(self, tmp_path: Path) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sqlalchemy.exc import OperationalError
+
+        from sova.runs import validation
+
+        with patch.object(
+            validation, "get_session", new_callable=AsyncMock, side_effect=OperationalError("select", {}, Exception())
+        ):
+            refusal = await validation.unknown_role_refusal("docs-sweep", tmp_path)
+
+        assert refusal == {
+            "error": "Could not read the custom roles to check role 'docs-sweep'. Check database access and retry.",
+            "code": validation.ROLES_UNAVAILABLE,
+        }

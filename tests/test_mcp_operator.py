@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from sova.mcp import operator
 from sova.mcp.operator import MAX_RESPONSE_BYTES, OperatorClient, ServerRefusal, register_operator_tools
+from sova.roles.dispatcher import BUILTIN_ROLE_NAMES
+from sova.runs.validation import unknown_role_message
 from sova.utils.origin import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
 
 Route = tuple[int, Any]
@@ -586,13 +589,33 @@ class TestMutatingTools:
         assert (json.loads(mutating[0].content) if mutating[0].content else None) == body
 
     @pytest.mark.parametrize(
-        ("tool", "args", "path", "detail"),
+        ("tool", "args", "path", "status", "detail"),
         [
-            pytest.param("sova_start_run", {"issue": 5}, "/api/agents/start", "Agent already running", id="duplicate"),
+            pytest.param(
+                "sova_start_run", {"issue": 5}, "/api/agents/start", 409, "Agent already running", id="duplicate"
+            ),
+            pytest.param(
+                "sova_start_run",
+                {"issue": 5, "role": "address"},
+                "/api/agents/start",
+                400,
+                # The router's own message (pinned against the role registry in test_agent_lifecycle_start.py).
+                unknown_role_message("address", BUILTIN_ROLE_NAMES),
+                id="unknown role",
+            ),
+            pytest.param(
+                "sova_start_run",
+                {"issue": 5, "role": "docs-sweep"},
+                "/api/agents/start",
+                503,
+                "Could not read the custom roles to check role 'docs-sweep'. Check database access and retry.",
+                id="roles unreadable",
+            ),
             pytest.param(
                 "sova_resume_run",
                 {"run_id": 4},
                 "/api/agents/4/resume-from-approval",
+                409,
                 "not in awaiting_approval",
                 id="resume",
             ),
@@ -600,17 +623,18 @@ class TestMutatingTools:
                 "sova_handoff_action",
                 {"issue": "5", "action_id": "nope"},
                 "/api/handoff/execute",
+                409,
                 "Action not found",
                 id="unknown action",
             ),
         ],
     )
     async def test_server_refusal_reaches_the_model(
-        self, project: Path, tool: str, args: dict[str, Any], path: str, detail: str
+        self, project: Path, tool: str, args: dict[str, Any], path: str, status: int, detail: str
     ) -> None:
-        fake = FakeServer({("POST", path): (409, {"detail": detail})})
+        fake = FakeServer({("POST", path): (status, {"detail": detail})})
         server = _tool_server(project, fake)
-        with pytest.raises(ToolError, match=detail):
+        with pytest.raises(ToolError, match=re.escape(detail)):
             await server.call_tool(tool, args)
         assert len(fake.sent("POST", path)) == 1
 

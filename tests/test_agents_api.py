@@ -122,6 +122,38 @@ class TestAgentsInterruptedAPI:
         assert len(data["interrupted"]) == 1
         assert data["interrupted"][0]["issue_number"] == "67"
 
+    async def test_interrupted_runs_flag_only_an_unverified_outcome(
+        self, client: AsyncClient, session: AsyncSession
+    ) -> None:
+        """The banner names a reason only for an unverified outcome, never a restart sweep's message."""
+        from sova.core.state import OUTCOME_UNVERIFIED_KEY
+
+        async with session.begin():
+            session.add(
+                TaskRun(
+                    issue_number="68",
+                    role="command:address-pr",
+                    status="interrupted",
+                    error_message="address-pr outcome unverified: PR head baseline was unavailable",
+                    assessment_json={OUTCOME_UNVERIFIED_KEY: True},
+                )
+            )
+            session.add(
+                TaskRun(
+                    issue_number="69",
+                    role="developer",
+                    status="interrupted",
+                    error_message="Stale run recovered on startup (was 'developing')",
+                )
+            )
+        resp = await client.get("/api/agents/interrupted")
+
+        assert resp.status_code == 200
+        runs = {run["issue_number"]: run for run in resp.json()["interrupted"]}
+        assert runs["68"]["outcome_unverified"] is True
+        assert runs["68"]["error_message"] == "address-pr outcome unverified: PR head baseline was unavailable"
+        assert runs["69"]["outcome_unverified"] is False
+
     async def test_interrupted_runs_excludes_other_statuses(self, client: AsyncClient, session: AsyncSession) -> None:
         async with session.begin():
             session.add(TaskRun(issue_number="1", role="dev", status="done"))

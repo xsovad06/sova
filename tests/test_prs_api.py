@@ -139,7 +139,7 @@ class TestResolveIssueFromPr:
         monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
         monkeypatch.setattr(
             "sova.runs.context._is_issue",
-            AsyncMock(side_effect=lambda number, _dir: number == "42"),
+            AsyncMock(side_effect=lambda number, _dir, env: number == "42"),
         )
 
         assert await _resolve_issue_from_pr(99, tmp_path) == ""
@@ -163,7 +163,7 @@ class TestResolveIssueFromPr:
             }
         )
         monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
-        is_issue = AsyncMock(side_effect=lambda number, _dir: number == "12")
+        is_issue = AsyncMock(side_effect=lambda number, _dir, env: number == "12")
         monkeypatch.setattr("sova.runs.context._is_issue", is_issue)
 
         assert await _resolve_issue_from_pr(99, tmp_path) == "1354"
@@ -199,7 +199,7 @@ class TestResolveIssueFromPr:
         mock_result.return_value.success = True
         mock_result.return_value.stdout = json.dumps({"body": "Closes #339 and Fixes #42"})
         monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
-        is_issue = AsyncMock(side_effect=lambda n, _d: n == "42")
+        is_issue = AsyncMock(side_effect=lambda n, _d, env: n == "42")
         monkeypatch.setattr("sova.runs.context._is_issue", is_issue)
 
         result = await _resolve_issue_from_pr(341, tmp_path)
