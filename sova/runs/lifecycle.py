@@ -344,43 +344,77 @@ _RECOVER_PR_RUN_LIMIT = 20
 _RECOVER_PR_DEADLINE = 10.0  # seconds
 
 
-async def _first_open_pr(candidates: list[int], project_dir: "Path") -> int | None:
-    """Return the first candidate PR (newest first) confirmed open, so a newer merged PR cannot mask an older open one.
+class AmbiguousPRError(Exception):
+    """Several recovered PRs are or may be open and nothing selected one: the run would otherwise guess which."""
 
-    A candidate whose state could not be confirmed is the fallback (today's behavior) when none is confirmed open,
-    and every candidate is that fallback when no GitHub repo is configured or the config cannot be loaded. Lookups
-    stop at ``_RECOVER_PR_DEADLINE``: the candidate being looked up then counts as unconfirmed.
+    def __init__(self, candidates: list[int]) -> None:
+        super().__init__(f"several PRs open or unconfirmed: {candidates}")
+        self.candidates = candidates
+
+
+def _ambiguous_pr_refusal(issue: str, exc: AmbiguousPRError) -> dict:
+    listed = ", ".join(f"#{pr}" for pr in exc.candidates)
+    log.warning("start_agent.pr_ambiguous", issue=issue, candidates=exc.candidates)
+    label = f"#{issue}" if issue.isdigit() else issue
+    return {
+        "error": (
+            f"Issue {label} has several PRs that are or may be open ({listed}) and none was selected. "
+            "Start the run with the PR to continue, or from its reviewer handoff."
+        ),
+        "code": "pr_ambiguous",
+        "candidates": exc.candidates,
+    }
+
+
+async def _first_open_pr(candidates: list[int], project_dir: "Path") -> int | None:
+    """Return the one candidate PR not confirmed closed, so a newer merged PR cannot mask an older open one.
+
+    A candidate is picked only when every other candidate is confirmed closed. Raises AmbiguousPRError when more
+    than one is open or unconfirmed: a recovered PR is a heuristic, not a selection, and picking the newest of two
+    open PRs can edit the wrong one (issue #1666). A lone candidate whose state could not be confirmed is still
+    picked. With no GitHub repo configured, or a config that cannot be loaded, no state can be confirmed: a lone
+    candidate is picked and several raise. Lookups stop at ``_RECOVER_PR_DEADLINE``: every candidate not yet
+    answered then counts as unconfirmed. Duplicates are dropped first, keeping newest-first order.
     """
     from sova.git.pr import PROpenState, get_pr_open_state
 
+    candidates = list(dict.fromkeys(candidates))
+    if not candidates:
+        return None
     try:
         cfg = load_config(project_dir)
     except Exception:  # noqa: BLE001 (an unreadable config leaves open-ness unknown rather than proving a PR closed)
         log.warning("start_agent.pr_state_config_failed", exc_info=True)
-        return candidates[0]
-    if not cfg.github_repo:
+        cfg = None
+    if cfg is None or not cfg.github_repo:
+        if len(candidates) > 1:
+            raise AmbiguousPRError(candidates)
         return candidates[0]
 
-    unconfirmed: int | None = None
+    not_closed: list[int] = []
     checked = 0
     try:
         async with asyncio.timeout(_RECOVER_PR_DEADLINE):
             for pr in candidates:
                 state = await get_pr_open_state(pr, repo=cfg.github_repo, github_user=cfg.github_user)
                 checked += 1
-                if state is PROpenState.OPEN:
-                    return pr
-                if state is PROpenState.UNKNOWN and unconfirmed is None:
-                    unconfirmed = pr
+                if state is not PROpenState.NOT_OPEN:
+                    not_closed.append(pr)
+                    if len(not_closed) > 1:
+                        break  # already ambiguous: the remaining lookups cannot change the answer
     except TimeoutError:
         log.warning("start_agent.pr_state_deadline", checked=checked, candidates=candidates)
-        if unconfirmed is None:
-            unconfirmed = candidates[checked]
-    return unconfirmed
+        not_closed.extend(candidates[checked:])
+    if len(not_closed) > 1:
+        raise AmbiguousPRError(not_closed)
+    return not_closed[0] if not_closed else None
 
 
 async def _recover_last_pr_number(issue: str, project_dir: "Path") -> int | None:
-    """Return the pr_number of the most recent non-successful terminal developer run whose PR is still open."""
+    """Return the pr_number of the most recent non-successful terminal developer run whose PR is still open.
+
+    Raises AmbiguousPRError when those runs name more than one PR that is open or unconfirmed.
+    """
     try:
         from sqlalchemy import select
 
@@ -425,6 +459,10 @@ async def _developer_pr_number(
     A resumed run keeps the checkpoint's branch, worktree and completed steps, which belong to its own PR. When
     that PR is closed no other PR is substituted: the number is dropped so ``DeveloperRole`` resets the
     checkpoint, and a recovered PR would otherwise be paired with the closed PR's worktree.
+
+    Raises AmbiguousPRError when the PR is recovered and more than one candidate is open or unconfirmed; a
+    requested open PR never raises. ``start_agent()`` is the only caller and turns it into a ``pr_ambiguous``
+    refusal.
     """
     if requested:
         if await _first_open_pr([requested], project_dir) is not None:
@@ -438,6 +476,20 @@ async def _developer_pr_number(
         if resuming:
             return None
     return await _recover_last_pr_number(issue, project_dir)
+
+
+def _isolation_error(kind: str, pr_number: int, branch_name: str, reasons: list[str] | None = None) -> str:
+    """The refusal for a PR-based start left in the project directory, naming the cause when one is known.
+
+    *reasons* are ``_resolve_issue_worktree()``'s: a base-only checkout, or worktree directories that hold other
+    branches and were left untouched.
+    """
+    error = f"Cannot start PR-based {kind}: worktree isolation failed for PR {pr_number}"
+    if not branch_name:
+        error += " (its head branch could not be read from GitHub; check access and retry)"
+    elif reasons:
+        error += f" ({'; '.join(reasons)})"
+    return error
 
 
 def _resolve_config_model(project_dir: Path) -> str | None:
@@ -624,7 +676,10 @@ async def start_agent(
             }
         role = requested_role
     if issue and requested_role == "developer":
-        pr_number = await _developer_pr_number(issue, pr_number, project_dir, resuming=bool(resume_run_id))
+        try:
+            pr_number = await _developer_pr_number(issue, pr_number, project_dir, resuming=bool(resume_run_id))
+        except AmbiguousPRError as exc:
+            return _ambiguous_pr_refusal(issue, exc)
 
     # Share the tracker read between dispatch, the launch gates and the prior-state record.
     launch_task = None
@@ -648,7 +703,10 @@ async def start_agent(
         effective_role = dispatched_role(None, launch_task, cfg)
 
     if issue and role is None and not pr_number and effective_role not in (None, "triage"):
-        pr_number = await _recover_last_pr_number(issue, project_dir)
+        try:
+            pr_number = await _recover_last_pr_number(issue, project_dir)
+        except AmbiguousPRError as exc:
+            return _ambiguous_pr_refusal(issue, exc)
 
     if launch_task is not None and not pr_number and not force:
         # Before any spawn: a developer refused by its own Gate 3 would still have moved the issue to in progress.
@@ -722,11 +780,14 @@ async def start_agent(
             _evict_completed_for_issue(pa, issue)
 
         branch_name = await _resolve_branch_name(pr_number, project_dir)
-        cwd = await _resolve_issue_worktree(issue, project_dir, branch_name=branch_name, pr_number=pr_number)
+        isolation_reasons: list[str] = []
+        cwd = await _resolve_issue_worktree(
+            issue, project_dir, branch_name=branch_name, pr_number=pr_number, reasons=isolation_reasons
+        )
 
         if pr_number and cwd.resolve() == project_dir.resolve():
             log.error("agent.worktree_isolation_failed", pr=pr_number, issue=issue)
-            return {"error": f"Cannot start PR-based run: worktree isolation failed for PR {pr_number}"}
+            return {"error": _isolation_error("run", pr_number, branch_name, isolation_reasons)}
 
         _budget_override_pending: dict | None = None
         if issue:
@@ -1163,11 +1224,14 @@ async def start_command(
         project_dir = pa.project_dir
 
         branch_name = await _resolve_branch_name(pr_number, project_dir)
-        cwd = await _resolve_issue_worktree(issue, project_dir, branch_name=branch_name, pr_number=pr_number)
+        isolation_reasons: list[str] = []
+        cwd = await _resolve_issue_worktree(
+            issue, project_dir, branch_name=branch_name, pr_number=pr_number, reasons=isolation_reasons
+        )
 
         if pr_number and cwd.resolve() == project_dir.resolve():
             log.error("command.worktree_isolation_failed", pr=pr_number, command=command)
-            return {"error": f"Cannot start PR-based command: worktree isolation failed for PR {pr_number}"}
+            return {"error": _isolation_error("command", pr_number, branch_name, isolation_reasons)}
 
         # The slash command resolves from the worktree, whose branch may track an
         # older copy than the primary checkout just verified.

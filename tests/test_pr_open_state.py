@@ -510,12 +510,25 @@ class TestRecoverLastPrNumber:
     async def test_older_open_pr_wins_over_newer_merged_one(self, tmp_path: Path) -> None:
         from sova.runs.lifecycle import _first_open_pr
 
-        states = self._states({300: PROpenState.NOT_OPEN, 200: PROpenState.OPEN, 100: PROpenState.OPEN})
+        states = self._states({300: PROpenState.NOT_OPEN, 200: PROpenState.OPEN, 100: PROpenState.NOT_OPEN})
         with (
             patch("sova.runs.lifecycle.load_config", return_value=self._cfg()),
             patch("sova.git.pr.get_pr_open_state", new=states),
         ):
             assert await _first_open_pr([300, 200, 100], tmp_path) == 200
+
+    async def test_several_open_prs_are_ambiguous_not_the_newest(self, tmp_path: Path) -> None:
+        """#1666: recovery guessed the newest of two open PRs and the run edited the wrong one."""
+        from sova.runs.lifecycle import AmbiguousPRError, _first_open_pr
+
+        states = self._states({300: PROpenState.OPEN, 200: PROpenState.NOT_OPEN, 100: PROpenState.OPEN})
+        with (
+            patch("sova.runs.lifecycle.load_config", return_value=self._cfg()),
+            patch("sova.git.pr.get_pr_open_state", new=states),
+            pytest.raises(AmbiguousPRError) as excinfo,
+        ):
+            await _first_open_pr([300, 200, 100], tmp_path)
+        assert excinfo.value.candidates == [300, 100]
 
     async def test_all_not_open_recovers_nothing(self, tmp_path: Path) -> None:
         from sova.runs.lifecycle import _first_open_pr
@@ -545,46 +558,102 @@ class TestRecoverLastPrNumber:
             patch("sova.runs.lifecycle.load_config", return_value=self._cfg("")),
             patch("sova.git.pr.get_pr_open_state", new=lookup),
         ):
-            assert await _first_open_pr([300, 200], tmp_path) == 300
+            assert await _first_open_pr([300], tmp_path) == 300
         lookup.assert_not_awaited()
 
-    async def test_deadline_returns_the_candidate_being_looked_up(self, tmp_path: Path) -> None:
+    async def test_no_repo_with_several_candidates_is_ambiguous(self, tmp_path: Path) -> None:
+        """#1666: with no repo no state can be confirmed, so the newest of two is still a guess."""
+        from sova.runs.lifecycle import AmbiguousPRError, _first_open_pr
+
+        lookup = AsyncMock()
+        with (
+            patch("sova.runs.lifecycle.load_config", return_value=self._cfg("")),
+            patch("sova.git.pr.get_pr_open_state", new=lookup),
+            pytest.raises(AmbiguousPRError) as excinfo,
+        ):
+            await _first_open_pr([300, 200], tmp_path)
+        assert excinfo.value.candidates == [300, 200]
+        lookup.assert_not_awaited()
+
+    async def test_duplicate_candidates_are_one_pr(self, tmp_path: Path) -> None:
+        """Two failed runs on the same open PR are a retry, not two PRs to choose between."""
+        from sova.runs.lifecycle import _first_open_pr
+
+        states = self._states({300: PROpenState.OPEN})
+        with (
+            patch("sova.runs.lifecycle.load_config", return_value=self._cfg()),
+            patch("sova.git.pr.get_pr_open_state", new=states),
+        ):
+            assert await _first_open_pr([300, 300], tmp_path) == 300
+        states.assert_awaited_once()
+
+    @classmethod
+    async def _first_open_pr_at_deadline(cls, tmp_path: Path, first: PROpenState, candidates: list[int]) -> int | None:
+        """``_first_open_pr()`` where the newest candidate answers *first* and later lookups outlive the deadline."""
         from sova.runs import lifecycle as agent_lifecycle
 
         async def _lookup(pr: int, **_kw: object) -> PROpenState:
-            if pr == 300:
-                return PROpenState.NOT_OPEN
+            if pr == candidates[0]:
+                return first
             await asyncio.sleep(10)
             return PROpenState.OPEN
 
         with (
-            patch("sova.runs.lifecycle.load_config", return_value=self._cfg()),
+            patch("sova.runs.lifecycle.load_config", return_value=cls._cfg()),
             patch("sova.git.pr.get_pr_open_state", new=AsyncMock(side_effect=_lookup)),
             patch.object(agent_lifecycle, "_RECOVER_PR_DEADLINE", 0.01),
         ):
-            assert await agent_lifecycle._first_open_pr([300, 200, 100], tmp_path) == 200
+            return await agent_lifecycle._first_open_pr(candidates, tmp_path)
 
-    async def test_deadline_keeps_an_earlier_unconfirmed_candidate(self, tmp_path: Path) -> None:
-        from sova.runs import lifecycle as agent_lifecycle
+    async def test_deadline_returns_the_last_candidate_being_looked_up(self, tmp_path: Path) -> None:
+        assert await self._first_open_pr_at_deadline(tmp_path, PROpenState.NOT_OPEN, [300, 200]) == 200
 
-        async def _lookup(pr: int, **_kw: object) -> PROpenState:
-            if pr == 300:
-                return PROpenState.UNKNOWN
-            await asyncio.sleep(10)
-            return PROpenState.OPEN
+    @pytest.mark.parametrize(
+        ("first", "candidates", "unresolved"),
+        [
+            (PROpenState.NOT_OPEN, [300, 200, 100], [200, 100]),
+            (PROpenState.UNKNOWN, [300, 200], [300, 200]),
+            (PROpenState.OPEN, [300, 200], [300, 200]),
+        ],
+        ids=["two-unanswered", "unconfirmed-and-unanswered", "open-and-unanswered"],
+    )
+    async def test_deadline_with_another_unresolved_candidate_is_ambiguous(
+        self, tmp_path: Path, first: PROpenState, candidates: list[int], unresolved: list[int]
+    ) -> None:
+        from sova.runs.lifecycle import AmbiguousPRError
 
+        with pytest.raises(AmbiguousPRError) as excinfo:
+            await self._first_open_pr_at_deadline(tmp_path, first, candidates)
+        assert excinfo.value.candidates == unresolved
+
+    async def test_an_open_pr_beside_an_unconfirmed_one_is_ambiguous(self, tmp_path: Path) -> None:
+        """#1666: PR 100 may be open as well, so recovering PR 300 would still be a guess."""
+        from sova.runs.lifecycle import AmbiguousPRError, _first_open_pr
+
+        states = self._states({300: PROpenState.OPEN, 200: PROpenState.NOT_OPEN, 100: PROpenState.UNKNOWN})
         with (
             patch("sova.runs.lifecycle.load_config", return_value=self._cfg()),
-            patch("sova.git.pr.get_pr_open_state", new=AsyncMock(side_effect=_lookup)),
-            patch.object(agent_lifecycle, "_RECOVER_PR_DEADLINE", 0.01),
+            patch("sova.git.pr.get_pr_open_state", new=states),
+            pytest.raises(AmbiguousPRError) as excinfo,
         ):
-            assert await agent_lifecycle._first_open_pr([300, 200], tmp_path) == 300
+            await _first_open_pr([300, 200, 100], tmp_path)
+        assert excinfo.value.candidates == [300, 100]
 
-    async def test_unreadable_config_keeps_the_newest_candidate(self, tmp_path: Path) -> None:
+    async def test_unreadable_config_keeps_a_lone_candidate(self, tmp_path: Path) -> None:
         from sova.runs.lifecycle import _first_open_pr
 
         with patch("sova.runs.lifecycle.load_config", side_effect=ValueError("bad config")):
-            assert await _first_open_pr([300, 200], tmp_path) == 300
+            assert await _first_open_pr([300], tmp_path) == 300
+
+    async def test_unreadable_config_with_several_candidates_is_ambiguous(self, tmp_path: Path) -> None:
+        from sova.runs.lifecycle import AmbiguousPRError, _first_open_pr
+
+        with (
+            patch("sova.runs.lifecycle.load_config", side_effect=ValueError("bad config")),
+            pytest.raises(AmbiguousPRError) as excinfo,
+        ):
+            await _first_open_pr([300, 200], tmp_path)
+        assert excinfo.value.candidates == [300, 200]
 
 
 class TestDeveloperStartPrNumber:
@@ -658,6 +727,100 @@ class TestDeveloperStartPrNumber:
                 await agent_lifecycle.start_agent("42", role=None)
         assert [c.args for c in pick.await_args_list] == [("42", 88, tmp_path)]
         recover.assert_awaited_once_with("42", tmp_path)
+
+    @pytest.mark.parametrize("role", ["developer", None])
+    async def test_start_agent_refuses_ambiguous_recovery_before_the_spawn(
+        self, project_agents: Any, fake_gh: Any, monkeypatch: pytest.MonkeyPatch, role: str | None
+    ) -> None:
+        """Two failed developer runs on #42 name PRs 100 and 300, and GitHub reports both open."""
+        from sqlalchemy import func, select
+
+        from sova.db.models import TaskRun
+        from sova.db.session import get_session
+        from sova.runs.lifecycle import start_agent
+
+        project_dir = project_agents.project_dir
+        await self._seed_two_open_prs(project_dir, fake_gh, monkeypatch)
+
+        result = await start_agent("42", role=role)
+
+        assert result["code"] == "pr_ambiguous"
+        assert result["candidates"] == [300, 100]
+        assert "#300, #100" in result["error"]
+        assert project_agents.agents == {}
+        async with await get_session(project_dir=project_dir) as session:
+            assert await session.scalar(select(func.count()).select_from(TaskRun)) == 3
+
+    @staticmethod
+    async def _seed_two_open_prs(project_dir: Path, fake_gh: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Failed developer runs on #42 name PRs 100 and 300, and GitHub reports both open."""
+        from sova.db.models import TaskRun
+        from sova.db.session import get_session
+
+        monkeypatch.setenv("SOVA_GITHUB_REPO", "o/r")
+        monkeypatch.setattr(
+            "sova.runs.validation._fetch_launch_task",
+            AsyncMock(return_value=Task("42", "Review", state=TaskState.IN_REVIEW)),
+        )
+        async with await get_session(project_dir=project_dir) as session:
+            async with session.begin():
+                for pr in (100, 300, 300):
+                    session.add(TaskRun(issue_number="42", role="developer", status="failed", pr_number=pr))
+        for pr in (300, 100):
+            fake_gh.respond("pr", "view", str(pr), "number,state", stdout=f'{{"number": {pr}, "state": "OPEN"}}\n')
+
+    @pytest.mark.parametrize("role", ["developer", None])
+    async def test_start_agent_with_an_explicit_pr_starts_on_it_beside_another_open_one(
+        self,
+        project_agents: Any,
+        fake_gh: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        role: str | None,
+    ) -> None:
+        """#1666 AC1: the requested PR (CLI --pr, a rerun, or any caller forwarding a pr_number) wins over recovery."""
+        from sova.db.models import TaskRun
+        from sova.db.session import get_session
+        from sova.runs.lifecycle import start_agent
+        from tests.process_fakes import add_issue_worktree
+
+        project_dir = project_agents.project_dir
+        await self._seed_two_open_prs(project_dir, fake_gh, monkeypatch)
+        worktree = add_issue_worktree(project_dir, "42", "feat/pr-100")
+        fake_gh.respond("pr", "view", "100", "--json headRefName", stdout='{"headRefName": "feat/pr-100"}\n')
+
+        result = await start_agent("42", role=role, pr_number=100)
+
+        assert "code" not in result, result
+        assert result["status"] == "started", result
+        assert project_agents.agents[result["run_id"]].worktree_path == worktree
+        async with await get_session(project_dir=project_dir) as session:
+            run = await session.get(TaskRun, result["run_id"])
+        assert run is not None
+        assert run.pr_number == 100
+
+    async def test_start_agent_leaves_an_issue_worktree_on_another_prs_branch_untouched(
+        self, project_agents: Any, fake_gh: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1666: ``worktrees/42`` holds PR 300's branch, so a run on PR 100 gets its own worktree."""
+        from sova.runs.lifecycle import start_agent
+        from tests.process_fakes import add_issue_worktree, git
+
+        project_dir = project_agents.project_dir
+        await self._seed_two_open_prs(project_dir, fake_gh, monkeypatch)
+        other = add_issue_worktree(project_dir, "42", "feat/pr-300")
+        head_before = git(other, "rev-parse", "HEAD")
+        git(project_dir, "branch", "feat/pr-100", "feat/pr-300")
+        git(project_dir, "push", "-q", "origin", "feat/pr-100")
+        fake_gh.respond("pr", "view", "100", "--json headRefName", stdout='{"headRefName": "feat/pr-100"}\n')
+
+        result = await start_agent("42", role="developer", pr_number=100)
+
+        assert result["status"] == "started", result
+        selected = project_agents.agents[result["run_id"]].worktree_path
+        assert selected != other
+        assert git(selected, "branch", "--show-current").strip() == "feat/pr-100"
+        assert git(other, "branch", "--show-current").strip() == "feat/pr-300"
+        assert git(other, "rev-parse", "HEAD") == head_before
 
     async def test_start_agent_resume_with_a_merged_pr_does_not_spawn_with_another_pr(self, tmp_path: Path) -> None:
         from sova.runs import lifecycle as agent_lifecycle

@@ -19,12 +19,13 @@ from sova.commands.staleness import SAFETY_CRITICAL_COMMANDS
 from sova.config.loader import load_config, stored_settings_unavailable
 from sova.config.models import ProjectConfig
 from sova.git.artifact_exclusions import STASH_EXCLUDED_PATHS, unstage_command
+from sova.git.pr_checkout import PRCheckout, current_branch, free_worktree_id, verify_checkout
 from sova.git.untracked_collisions import (
     clear_conflicting_runtime_files,
     runtime_stash_pathspecs,
     set_aside_conflicting_specs,
 )
-from sova.git.worktree import ensure_worktree_usable, find_worktree_by_branch
+from sova.git.worktree import WORKTREE_DIR, ensure_worktree_usable, find_worktree_by_branch
 from sova.utils.gh import choose_pr_issue, github_title_or_branch_issue
 from sova.utils.logging import get_logger
 from sova.utils.shell import run as run_shell
@@ -99,6 +100,59 @@ async def _resolve_issue_worktree(
     *,
     branch_name: str = "",
     pr_number: int | None = None,
+    reasons: list[str] | None = None,
+) -> Path:
+    """Return the worktree path for an issue, creating one if needed; see ``_locate_issue_worktree()``.
+
+    For a PR, the worktree found must also hold the PR's branch with commits ahead of the base
+    and a pushed head it is not behind or diverged from (``verify_checkout()``, which fast-forwards a clean
+    strictly-behind one), so a base-only or stale checkout never reaches an editing agent, including a command
+    run that never passes ``EnsureWorktreeStep`` (issue #1666). Any other answer returns project_dir, which a PR
+    start refuses, and appends the cause to *reasons* for that refusal.
+    """
+    found_reasons: list[str] = []
+    path = await _locate_issue_worktree(
+        issue, project_dir, branch_name=branch_name, pr_number=pr_number, reasons=found_reasons
+    )
+    if pr_number is not None and branch_name and path != project_dir:
+        check = await verify_checkout(path, branch_name, _configured_base_branch(project_dir))
+        if check.state is not PRCheckout.READY:
+            log.warning("command.worktree_not_on_pr", pr=pr_number, state=check.state.value, reason=check.reason)
+            found_reasons.append(f"{check.reason}; SOVA left it untouched, fix the checkout by hand")
+            path = project_dir
+    if reasons is not None:
+        reasons.extend(found_reasons)
+    return path
+
+
+def _configured_base_branch(project_dir: Path) -> str:
+    try:
+        return load_config(project_dir).base_branch
+    except Exception:  # noqa: BLE001 (an unreadable config falls back to the shipped default base)
+        log.debug("command.base_branch_config_failed", exc_info=True)
+        return ProjectConfig.model_fields["base_branch"].default
+
+
+@dataclass(frozen=True)
+class _IssueDirProbe:
+    """What probing the issue-named worktree directory found.
+
+    ``usable`` is the worktree to run in; ``probed`` a directory checked and found unusable (never rebuilt over);
+    ``taken`` that the directory holds another branch, or might, and is left untouched.
+    """
+
+    usable: Path | None = None
+    probed: Path | None = None
+    taken: bool = False
+
+
+async def _locate_issue_worktree(
+    issue: str,
+    project_dir: Path,
+    *,
+    branch_name: str = "",
+    pr_number: int | None = None,
+    reasons: list[str] | None = None,
 ) -> Path:
     """Return the worktree path for an issue, creating one if needed.
 
@@ -106,150 +160,278 @@ async def _resolve_issue_worktree(
     is known but no worktree exists yet (common for issue-less PRs), creates a
     worktree so the agent never runs in the main project directory. Falls back
     to project_dir only when no branch is known.
+
+    With a known branch the issue-named directory is used only while it holds
+    that branch: with two PRs on one issue it may hold the other PR's, and is
+    then left untouched for a PR-keyed worktree. A PR whose branch could not be
+    read never gets a worktree picked by directory name alone.
     """
     issue_id = issue.lstrip("#").strip()
-    probed_path: Path | None = None
-    if issue_id and issue_id.isdigit():
-        candidate = project_dir / _CLAUDE_DIR / "worktrees" / issue_id
-        try:
-            candidate_is_dir = candidate.is_dir()
-        except OSError:
-            log.debug("command.worktree_candidate_probe_failed", issue=issue_id, exc_info=True)
-            candidate_is_dir = False
-        if candidate_is_dir:
-            probed_path = candidate
-            try:
-                usable = await ensure_worktree_usable(project_dir, candidate, branch=branch_name)
-            except OSError:
-                log.warning("command.worktree_usable_check_failed", issue=issue_id, exc_info=True)
-                usable = None
+    probe = _IssueDirProbe()
+    if issue_id.isdigit() and not (pr_number is not None and not branch_name):
+        probe = await _probe_issue_dir(project_dir, issue_id, branch_name)
+        if probe.usable is not None:
+            return probe.usable
+    if not branch_name:
+        return project_dir
+    found, branch_on_main = await _find_branch_worktree(project_dir, branch_name, probe.probed)
+    if found is not None:
+        return found
+    return await _create_branch_worktree(
+        project_dir, issue_id, branch_name, pr_number, probe, branch_on_main=branch_on_main, reasons=reasons
+    )
+
+
+async def _issue_dir_state(candidate: Path, issue_id: str, branch_name: str) -> tuple[bool, bool]:
+    """Return ``(is_dir, taken)`` for the issue-named worktree directory *candidate*."""
+    try:
+        candidate_is_dir = candidate.is_dir()
+    except OSError:
+        log.debug("command.worktree_candidate_probe_failed", issue=issue_id, exc_info=True)
+        candidate_is_dir = False
+    # A directory without its .git marker is no live worktree (ensure_worktree_usable() rebuilds it on the
+    # branch); a live one holding another branch, or a detached HEAD, is never reused.
+    try:
+        live = candidate_is_dir and (candidate / ".git").exists()
+    except OSError:
+        # Fail closed: a worktree whose marker cannot be read may hold another branch.
+        log.debug("command.worktree_marker_probe_failed", issue=issue_id, exc_info=True)
+        return candidate_is_dir, bool(branch_name)
+    if not (live and branch_name):
+        return candidate_is_dir, False
+    held = await current_branch(candidate)
+    if held == branch_name:
+        return candidate_is_dir, False
+    log.warning(
+        "command.worktree_on_other_branch",
+        issue=issue_id,
+        path=str(candidate),
+        branch=branch_name,
+        checked_out=held,
+    )
+    return candidate_is_dir, True
+
+
+async def _probe_issue_dir(project_dir: Path, issue_id: str, branch_name: str) -> _IssueDirProbe:
+    """Probe ``.claude/worktrees/<issue_id>`` and return it when usable for *branch_name*."""
+    candidate = project_dir / _CLAUDE_DIR / "worktrees" / issue_id
+    candidate_is_dir, taken = await _issue_dir_state(candidate, issue_id, branch_name)
+    if not candidate_is_dir or taken:
+        return _IssueDirProbe(taken=taken)
+    try:
+        usable = await ensure_worktree_usable(project_dir, candidate, branch=branch_name)
+    except OSError:
+        log.warning("command.worktree_usable_check_failed", issue=issue_id, exc_info=True)
+        usable = None
+    if usable is not None:
+        log.info("command.using_worktree", issue=issue_id, path=str(usable))
+        return _IssueDirProbe(usable=usable)
+    log.warning("command.worktree_unusable", issue=issue_id, path=str(candidate))
+    return _IssueDirProbe(probed=candidate)
+
+
+async def _find_branch_worktree(
+    project_dir: Path, branch_name: str, probed_path: Path | None
+) -> tuple[Path | None, bool]:
+    """Look up the worktree already holding *branch_name*.
+
+    Returns ``(path, branch_on_main)``: *path* is the directory to run in (project_dir when the branch's worktree
+    is unusable), or None when a new worktree should be created; *branch_on_main* says the branch is checked out
+    in the main project directory.
+    """
+    try:
+        wt_path = await find_worktree_by_branch(branch_name, cwd=project_dir)
+        if wt_path is None:
+            return None, False
+        # Already probed via the issue-id directory and found unusable (or its probe failed): re-running
+        # ensure_worktree_usable() would duplicate the git subprocess, any repopulate attempt and the log event.
+        already_probed = probed_path is not None and wt_path.resolve() == probed_path.resolve()
+        if not already_probed:
+            if wt_path.resolve() == project_dir.resolve():
+                return None, True
+            usable = await ensure_worktree_usable(project_dir, wt_path, branch=branch_name)
             if usable is not None:
-                log.info("command.using_worktree", issue=issue_id, path=str(usable))
-                return usable
-            log.warning("command.worktree_unusable", issue=issue_id, path=str(candidate))
+                log.info("command.using_branch_worktree", branch=branch_name, path=str(usable))
+                return usable, False
+            log.warning("command.branch_worktree_unusable", branch=branch_name, path=str(wt_path))
+    except (RuntimeError, FileNotFoundError, subprocess.CalledProcessError, OSError):
+        log.debug("command.branch_worktree_lookup_failed", branch=branch_name, exc_info=True)
+        return None, False
+    # The branch is still checked out at wt_path, which ensure_worktree_usable() could not repair. Creating a
+    # fresh worktree would compute a new identity (issue_id / pr-{N} / sanitized branch name) that generally does
+    # not match wt_path.name, so create_worktree() would try to add a second worktree for a branch already
+    # checked out elsewhere (git refuses), and degrade to project_dir anyway via a confusing git error.
+    log.error("command.worktree_unusable_fallback_to_project_dir", branch=branch_name)
+    return project_dir, False
 
-    if branch_name:
-        branch_on_main = False
-        worktree_exists_but_unusable = False
-        try:
-            wt_path = await find_worktree_by_branch(branch_name, cwd=project_dir)
-            if wt_path is not None and probed_path is not None and wt_path.resolve() == probed_path.resolve():
-                # Already probed via the issue-id branch above and found
-                # unusable (or its probe failed): the issue-id worktree
-                # directory is conventionally the same path find_worktree_by_branch()
-                # would locate, so re-running ensure_worktree_usable() here would
-                # duplicate the git subprocess and any repopulate attempt for a
-                # result already known, and emit a second identical log event.
-                worktree_exists_but_unusable = True
-            elif wt_path is not None and wt_path.resolve() != project_dir.resolve():
-                usable = await ensure_worktree_usable(project_dir, wt_path, branch=branch_name)
-                if usable is not None:
-                    log.info("command.using_branch_worktree", branch=branch_name, path=str(usable))
-                    return usable
-                log.warning("command.branch_worktree_unusable", branch=branch_name, path=str(wt_path))
-                worktree_exists_but_unusable = True
-            elif wt_path is not None:
-                branch_on_main = True
-        except (RuntimeError, FileNotFoundError, subprocess.CalledProcessError, OSError):
-            log.debug("command.branch_worktree_lookup_failed", branch=branch_name, exc_info=True)
 
-        if worktree_exists_but_unusable:
-            # The branch is still checked out at wt_path, which
-            # ensure_worktree_usable() could not repair. Falling through to the
-            # "create a fresh worktree" logic below would compute a new,
-            # independent identity (issue_id / pr-{N} / sanitized branch name)
-            # that generally does not match wt_path.name, so create_worktree()
-            # would try to add a second worktree for a branch already checked
-            # out elsewhere (git refuses), and the whole call would otherwise
-            # degrade to project_dir anyway, just via a confusing git error.
-            # Go there directly instead.
-            log.error("command.worktree_unusable_fallback_to_project_dir", branch=branch_name)
+async def _pick_worktree_id(
+    project_dir: Path,
+    issue_id: str,
+    branch_name: str,
+    pr_number: int | None,
+    issue_dir_taken: bool,
+    reasons: list[str] | None,
+) -> str | None:
+    """Return the worktree ID to create for *branch_name*, or None (with a reason appended) when none is free."""
+    if issue_id.isdigit() and not issue_dir_taken:
+        return issue_id
+    # A fallback directory holding another branch is never picked: create_worktree() would force-remove it,
+    # uncommitted work included. An empty ID (the worktrees directory itself) is skipped too, and with no free ID
+    # the run falls back to project_dir.
+    fallbacks: list[str] = []
+    if pr_number is not None:
+        fallbacks.append(f"pr-{pr_number}")
+    fallbacks.append(branch_name.replace("/", "-").replace(" ", "-")[:50])
+    wt_id = await free_worktree_id(project_dir, branch_name, fallbacks)
+    if wt_id.strip("-"):
+        return wt_id
+    occupied = [str(project_dir / WORKTREE_DIR / c) for c in fallbacks if c.strip("-")]
+    if issue_dir_taken:
+        occupied.insert(0, str(project_dir / WORKTREE_DIR / issue_id))
+    log.warning("command.worktree_skipped_no_id", branch=branch_name, pr=pr_number, occupied=occupied)
+    if occupied and reasons is not None:
+        reasons.append(
+            f"every worktree directory for {branch_name} ({', '.join(occupied)}) holds another branch "
+            "and was left untouched; free one of them and retry"
+        )
+    return None
+
+
+async def _stash_main_changes(default_branch: str, project_dir: Path) -> bool | None:
+    """Stash the main checkout's changes before a switch to *default_branch*.
+
+    Returns whether anything was stashed, or None when the runtime-file guard refused (nothing stashed).
+    """
+    # SOVA's runtime files (the live database the dashboard holds open) stay in place. Staged ones are unstaged
+    # first (contents stay on disk), or the stash pop would collide with them.
+    unstage = await run_shell(*unstage_command(STASH_EXCLUDED_PATHS), cwd=project_dir, timeout=10)
+    if not unstage.success:
+        log.warning("command.unstage_failed", stderr=(unstage.stderr or "")[:200])
+    # Untracked files the default branch also tracks would abort the checkout (runtime files) or the stash pop
+    # (specs): clear them first, as sync_branch does. Raises before anything is stashed. Unstaging can turn a
+    # staged runtime file into an untracked one, so check again.
+    if not await _runtime_files_clear(default_branch, project_dir):
+        return None
+    await set_aside_conflicting_specs(default_branch, project_dir)
+    stash_result = await run_shell(
+        "git",
+        "stash",
+        "--include-untracked",
+        "--",
+        *await runtime_stash_pathspecs(STASH_EXCLUDED_PATHS, project_dir, timeout=10),
+        cwd=project_dir,
+        timeout=10,
+    )
+    return stash_result.success and "No local changes to save" not in stash_result.stdout
+
+
+async def _free_branch_from_main(project_dir: Path, branch_name: str) -> bool | None:
+    """Switch the main checkout to the default branch so git allows a worktree for *branch_name*.
+
+    Stashes uncommitted changes first (mirrors sync_branch in sova/git/branch.py). Returns whether anything was
+    stashed (the caller pops it once the worktree exists), or None when the switch was refused or failed, with
+    any stash already popped. An exception pops the stash before it propagates.
+    """
+    default_branch = await _get_default_branch(project_dir)
+    # Unconditional: `git status` ignores ignored files, and `sova install` ignores the runtime files, so a
+    # clean-looking tree can still hold the live database that the default branch tracks. Git would overwrite an
+    # ignored untracked file on checkout without a word.
+    if not await _runtime_files_clear(default_branch, project_dir):
+        return None
+    stashed = False
+    try:
+        dirty_check = await run_shell("git", "status", "--porcelain", cwd=project_dir, timeout=10)
+        if dirty_check.success and dirty_check.stdout.strip():
+            stash_outcome = await _stash_main_changes(default_branch, project_dir)
+            if stash_outcome is None:
+                return None
+            stashed = stash_outcome
+        switch = await run_shell("git", "checkout", default_branch, cwd=project_dir, timeout=10)
+    except (RuntimeError, OSError):
+        await _pop_stash(stashed, project_dir)
+        raise
+    if switch.success:
+        log.info("command.freed_branch_for_worktree", branch=branch_name, target=default_branch)
+        return stashed
+    log.warning("command.branch_switch_failed", branch=branch_name, stderr=switch.stderr[:200])
+    await _pop_stash(stashed, project_dir)
+    return None
+
+
+async def _create_branch_worktree(
+    project_dir: Path,
+    issue_id: str,
+    branch_name: str,
+    pr_number: int | None,
+    probe: _IssueDirProbe,
+    *,
+    branch_on_main: bool,
+    reasons: list[str] | None,
+) -> Path:
+    """Create a worktree for *branch_name*, so the agent doesn't run in (and pollute) the main project directory."""
+    stashed = False
+    try:
+        from sova.git.worktree import create_worktree
+
+        wt_id = await _pick_worktree_id(project_dir, issue_id, branch_name, pr_number, probe.taken, reasons)
+        if wt_id is None:
             return project_dir
-
-        # No existing worktree found: create one for this branch so the agent
-        # doesn't run in the main project directory and pollute its working tree.
-        stashed = False
-        try:
-            from sova.git.worktree import create_worktree
-
-            if issue_id and issue_id.isdigit():
-                wt_id = issue_id
-            elif pr_number is not None:
-                wt_id = f"pr-{pr_number}"
-            else:
-                wt_id = branch_name.replace("/", "-").replace(" ", "-")[:50]
-
-            # Guard: wt_id must be non-empty after sanitization; an empty wt_id
-            # produces a path that resolves to the worktrees directory itself and
-            # causes create_worktree to fail, falling back to project_dir.
-            if not wt_id.strip("-"):
-                log.warning("command.worktree_skipped_no_id", branch=branch_name, pr=pr_number)
+        existing = project_dir / WORKTREE_DIR / wt_id
+        if probe.probed is not None and existing == probe.probed:
+            # Probed above and found unusable: never rebuilt over, since that would discard its work.
+            log.error("command.worktree_unusable_fallback_to_project_dir", branch=branch_name, path=str(existing))
+            return project_dir
+        if existing.exists() and await current_branch(existing) == branch_name:
+            # Already on the branch (the lookup by branch missed it): creating over it would force-remove it,
+            # uncommitted work included.
+            log.info("command.using_free_worktree", branch=branch_name, path=str(existing))
+            return existing
+        if branch_on_main:
+            freed = await _free_branch_from_main(project_dir, branch_name)
+            if freed is None:
                 return project_dir
+            stashed = freed
 
-            # If the branch is checked out in the main repo, switch the main
-            # repo to the default branch so git allows creating a worktree for
-            # that branch. Stash uncommitted changes first (mirrors sync_branch
-            # pattern in sova/git/branch.py).
-            if branch_on_main:
-                default_branch = await _get_default_branch(project_dir)
-                # Unconditional: `git status` ignores ignored files, and `sova install` ignores the runtime files,
-                # so a clean-looking tree can still hold the live database that the default branch tracks. Git
-                # would overwrite an ignored untracked file on checkout without a word.
-                if not await _runtime_files_clear(default_branch, project_dir):
-                    return project_dir
-                dirty_check = await run_shell(
-                    "git",
-                    "status",
-                    "--porcelain",
-                    cwd=project_dir,
-                    timeout=10,
-                )
-                is_dirty = dirty_check.success and dirty_check.stdout.strip()
-                if is_dirty:
-                    # SOVA's runtime files (the live database the dashboard holds open) stay in place. Staged
-                    # ones are unstaged first (contents stay on disk), or the stash pop would collide with them.
-                    unstage = await run_shell(*unstage_command(STASH_EXCLUDED_PATHS), cwd=project_dir, timeout=10)
-                    if not unstage.success:
-                        log.warning("command.unstage_failed", stderr=(unstage.stderr or "")[:200])
-                    # Untracked files the default branch also tracks would abort the checkout (runtime files) or
-                    # the stash pop (specs): clear them first, as sync_branch does. Raises before anything is stashed.
-                    # Unstaging can turn a staged runtime file into an untracked one, so check again.
-                    if not await _runtime_files_clear(default_branch, project_dir):
-                        return project_dir
-                    await set_aside_conflicting_specs(default_branch, project_dir)
-                    stash_result = await run_shell(
-                        "git",
-                        "stash",
-                        "--include-untracked",
-                        "--",
-                        *await runtime_stash_pathspecs(STASH_EXCLUDED_PATHS, project_dir, timeout=10),
-                        cwd=project_dir,
-                        timeout=10,
-                    )
-                    stashed = stash_result.success and "No local changes to save" not in stash_result.stdout
-
-                switch = await run_shell("git", "checkout", default_branch, cwd=project_dir, timeout=10)
-                if switch.success:
-                    log.info("command.freed_branch_for_worktree", branch=branch_name, target=default_branch)
-                else:
-                    log.warning("command.branch_switch_failed", branch=branch_name, stderr=switch.stderr[:200])
-                    await _pop_stash(stashed, project_dir)
-                    return project_dir
-
-            wt_info = await create_worktree(
-                issue_id=wt_id,
-                branch=branch_name,
-                base_branch="HEAD",
-                project_dir=project_dir,
-            )
-            log.info("command.created_worktree", branch=branch_name, wt_id=wt_id, path=str(wt_info.path))
+        start = await _branch_start_point(project_dir, branch_name, pr_number)
+        if start is None:
+            if reasons is not None:
+                reasons.append(f"PR branch {branch_name} exists neither locally nor on origin; SOVA created nothing")
             await _pop_stash(stashed, project_dir)
-            return wt_info.path
-        except (RuntimeError, OSError):
-            log.warning("command.create_worktree_failed", branch=branch_name, exc_info=True)
-            await _pop_stash(stashed, project_dir)
-
+            return project_dir
+        wt_info = await create_worktree(
+            issue_id=wt_id,
+            branch=branch_name,
+            base_branch=start,
+            project_dir=project_dir,
+        )
+        log.info("command.created_worktree", branch=branch_name, wt_id=wt_id, path=str(wt_info.path))
+        await _pop_stash(stashed, project_dir)
+        return wt_info.path
+    except (RuntimeError, OSError):
+        log.warning("command.create_worktree_failed", branch=branch_name, exc_info=True)
+        await _pop_stash(stashed, project_dir)
     return project_dir
+
+
+async def _branch_start_point(project_dir: Path, branch_name: str, pr_number: int | None) -> str | None:
+    """The ref a new worktree for *branch_name* starts from.
+
+    The local branch, else ``origin/<branch>`` (fetched when not yet known), the same order as
+    ``EnsureWorktreeStep``: a PR branch pushed from another machine must never be recreated from the primary
+    checkout's HEAD, which leaves a bogus base-commit branch that every later start refuses. A PR whose branch
+    exists nowhere returns None; without a PR, HEAD stays the start point of a new branch.
+    """
+    for ref in (branch_name, f"origin/{branch_name}"):
+        if (await run_shell("git", "rev-parse", "--verify", "--quiet", ref, cwd=project_dir, timeout=10)).success:
+            return ref
+    fetched = await run_shell(
+        "git", "fetch", "origin", f"+refs/heads/{branch_name}:refs/remotes/origin/{branch_name}",
+        cwd=project_dir, timeout=60,
+    )  # fmt: skip
+    if fetched.success:
+        return f"origin/{branch_name}"
+    return None if pr_number is not None else "HEAD"
 
 
 async def _runtime_files_clear(default_branch: str, project_dir: Path) -> bool:
