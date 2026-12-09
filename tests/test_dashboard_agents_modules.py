@@ -1916,6 +1916,31 @@ out.afterTabReturn = interruptedFetches();
 process.stdout.write(JSON.stringify(out));
 """
 
+# An interrupted run whose outcome could not be verified carries its validation reason; the banner names it rather
+# than blaming a dashboard restart, which stays the wording for a run that has no reason.
+_INTERRUPTED_REASON_SCENARIO = r"""
+const banner = { innerHTML: '', classList: { add() {}, remove() {} } };
+const baseGetElementById = doc.getElementById;
+doc.getElementById = (id) => (id === 'interrupted-banner' ? banner : baseGetElementById(id));
+let interrupted = [];
+globalThis.__onFetch = (url) => (url.includes('/agents/interrupted')
+  ? Promise.resolve({ interrupted, total: interrupted.length })
+  : Promise.reject(new Error('offline')));
+const live = await load('live-status');
+interrupted = [{ id: 1, issue_number: '7', role: 'command:address-pr', pr_number: 9, started_at: null,
+  outcome_unverified: true, error_message: 'address-pr outcome unverified: PR head baseline was unavailable <b>' }];
+await live.checkInterrupted();
+out.withReason = banner.innerHTML;
+interrupted = [{ id: 2, issue_number: '8', role: 'developer', pr_number: null, started_at: null, error_message: null }];
+await live.checkInterrupted();
+out.withoutReason = banner.innerHTML;
+interrupted = [{ id: 3, issue_number: '9', role: 'developer', pr_number: null, started_at: null,
+  error_message: "Stale run recovered on startup (was 'developing')" }];
+await live.checkInterrupted();
+out.sweepInterrupted = banner.innerHTML;
+process.stdout.write(JSON.stringify(out));
+"""
+
 
 # The server reports a line it dropped for a slow reader as a "gap" event. The viewer must stop trusting the stream
 # (the sequence arithmetic would be short by the dropped lines) and re-read the run from line 0 by polling.
@@ -3755,6 +3780,16 @@ class TestLogViewerResumeAfterHiddenTab:
         result = self._run(tmp_path, _INTERRUPTED_WITHOUT_SOCKET_SCENARIO)
         assert result["afterLoad"] == 1
         assert result["afterTabReturn"] == 2
+
+    def test_interrupted_banner_names_the_validation_reason(self, tmp_path: Path) -> None:
+        result = self._run(tmp_path, _INTERRUPTED_REASON_SCENARIO)
+        restart = "interrupted when the dashboard was restarted"
+        assert "PR head baseline was unavailable &lt;b&gt;" in result["withReason"]
+        assert restart not in result["withReason"]
+        assert restart in result["withoutReason"]
+        # A restart's stale-run sweep message is not a validation reason: the restart wording stays.
+        assert restart in result["sweepInterrupted"]
+        assert "Stale run recovered" not in result["sweepInterrupted"]
 
     def test_agent_limit_shows_the_pool_count_and_one_stepper_updated_in_place(self, tmp_path: Path) -> None:
         result = self._run(tmp_path, _AGENT_LIMIT_SCENARIO)

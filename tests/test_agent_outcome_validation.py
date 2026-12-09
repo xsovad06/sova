@@ -5,8 +5,12 @@ Split from tests/test_dashboard.py; see docs/testing-guidelines.md, "Test File L
 
 from __future__ import annotations
 
+import asyncio
 import json
+import shutil
+import subprocess
 from collections.abc import AsyncIterator
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -78,8 +82,8 @@ class TestCommandOutcomeValidation:
         assert result.failure_reason is not None
         assert "silent revert" in result.failure_reason
 
-    async def test_address_pr_fails_without_push_evidence(self) -> None:
-        from unittest.mock import MagicMock
+    async def test_address_pr_without_baseline_or_summary_fails(self) -> None:
+        from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.db.models import OutputLine
         from sova.runs.db import _validate_command_outcome
@@ -100,12 +104,17 @@ class TestCommandOutcomeValidation:
         agent.pr_number = 100
         agent.pre_run_sha = None
         agent.project_dir = None
-        result = await _validate_command_outcome(run_id, agent)
-        assert result.failure_reason is not None
-        assert "baseline was unavailable" in result.failure_reason
+        agent.started_at_utc = datetime(2026, 12, 9, tzinfo=timezone.utc)
+        payload = json.dumps({"headRefOid": "abc123", "reviews": []})
+        with patch("sova.runs.db._fetch_pr_fields", new_callable=AsyncMock, return_value=(payload, False)):
+            result = await _validate_command_outcome(run_id, agent)
+        assert result.failure_reason == (
+            "address-pr exited before posting the address summary for PR #100 (no PR head baseline was captured)"
+        )
+        assert not result.network_blocked, "a PR read showing no summary is a fact, recorded failed as with a baseline"
 
     async def test_address_pr_output_claim_is_not_push_evidence(self) -> None:
-        from unittest.mock import MagicMock
+        from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.db.models import OutputLine
         from sova.runs.db import _validate_command_outcome
@@ -127,9 +136,12 @@ class TestCommandOutcomeValidation:
         agent.pr_number = 101
         agent.pre_run_sha = None
         agent.project_dir = None
-        result = await _validate_command_outcome(run_id, agent)
+        agent.started_at_utc = datetime(2026, 12, 9, tzinfo=timezone.utc)
+        payload = json.dumps({"headRefOid": "abc123", "reviews": []})
+        with patch("sova.runs.db._fetch_pr_fields", new_callable=AsyncMock, return_value=(payload, False)):
+            result = await _validate_command_outcome(run_id, agent)
         assert result.failure_reason is not None
-        assert "baseline was unavailable" in result.failure_reason
+        assert "exited before posting the address summary" in result.failure_reason
 
     async def test_address_pr_passes_when_pr_head_changed(self) -> None:
         """A changed remote PR head confirms that this run pushed."""
@@ -1719,7 +1731,7 @@ class TestIsIssue:
         mock_result.return_value.stdout = stdout
         monkeypatch.setattr("sova.runs.context.run_shell", mock_result)
 
-        assert await _is_issue(issue_number, tmp_path) is expected
+        assert await _is_issue(issue_number, tmp_path, env=None) is expected
 
     async def test_returns_true_on_exception(self, tmp_path: Path, monkeypatch) -> None:
         """Returns True (safe default) when run_shell raises."""
@@ -1732,7 +1744,7 @@ class TestIsIssue:
             AsyncMock(side_effect=OSError("gh not found")),
         )
 
-        assert await _is_issue("99", tmp_path) is True
+        assert await _is_issue("99", tmp_path, env=None) is True
 
 
 class TestCheckPrBranchPushed:
@@ -2429,8 +2441,9 @@ class TestCheckPrDiffGuard:
             result = await _check_pr_diff_guard(agent)
 
         assert result.failure_reason is None
+        # gh resolves the repo in the worktree but authenticates as the project's account.
         mock_fetch.assert_awaited_once_with(
-            42, agent.worktree_path, "headRefName,baseRefName", "[.headRefName, .baseRefName] | @tsv"
+            42, tmp_path, "headRefName,baseRefName", "[.headRefName, .baseRefName] | @tsv", cwd=agent.worktree_path
         )
         mock_revert.assert_awaited_once_with(agent.worktree_path, "main", "aaa111", head_ref="feat/issue-42")
         assert mock_pins.await_args_list == [
@@ -3093,3 +3106,671 @@ class TestCheckIncompletePr:
                 result = await _check_incomplete_pr(run_id, session)
         assert result is not None
         assert "pr_number is still None" in result
+
+
+def _shell(stdout: str = "", *, returncode: int = 0, stderr: str = "") -> object:
+    from sova.utils.shell import ShellResult
+
+    return ShellResult(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+@pytest.fixture
+def project_gh_login(monkeypatch: pytest.MonkeyPatch):
+    """Configure the project's ``github_user`` (None for none) with an ambient GH_TOKEN of another account.
+
+    ``gh auth token --user alice`` answers ``alice-token``; the returned list collects every ``gh`` call the
+    code under test made, with the environment it ran in (None when it inherits the server's).
+    """
+    from sova.config.models import ProjectConfig
+
+    calls: list[tuple[tuple[str, ...], dict[str, str] | None]] = []
+
+    async def token_for(*args: str, **_kwargs: object) -> object:
+        assert args == ("gh", "auth", "token", "--user", "alice")
+        return _shell("alice-token\n")
+
+    def configure(github_user: str | None) -> list[tuple[tuple[str, ...], dict[str, str] | None]]:
+        monkeypatch.setenv("GH_TOKEN", "hub-account-token")
+        monkeypatch.setattr("sova.runs.context.load_config", lambda _dir: ProjectConfig(github_user=github_user or ""))
+        monkeypatch.setattr("sova.utils.gh.run", token_for)
+        return calls
+
+    return configure
+
+
+class TestProjectGhEnv:
+    """Run-lifecycle and outcome-validation ``gh`` calls authenticate as the project's ``github_user`` (#1637)."""
+
+    @pytest.mark.parametrize(
+        ("github_user", "token"),
+        [pytest.param("alice", "alice-token", id="configured"), pytest.param(None, None, id="inherits")],
+    )
+    async def test_fetch_pr_fields_runs_gh_as_the_project_account(
+        self, tmp_path: Path, monkeypatch, project_gh_login, github_user: str | None, token: str | None
+    ) -> None:
+        from sova.runs.db import _fetch_pr_fields
+
+        calls = project_gh_login(github_user)
+
+        async def gh(*args: str, env: dict[str, str] | None = None, **_kwargs: object) -> object:
+            calls.append((args, env))
+            return _shell("main\n")
+
+        monkeypatch.setattr("sova.utils.shell.run", gh)
+        assert await _fetch_pr_fields(7, tmp_path, "headRefName", ".headRefName") == ("main", False)
+        ((args, env),) = calls
+        assert args[:3] == ("gh", "pr", "view")
+        assert (env or {}).get("GH_TOKEN") == token
+
+    @pytest.mark.parametrize(
+        ("github_user", "token"),
+        [pytest.param("alice", "alice-token", id="configured"), pytest.param(None, None, id="inherits")],
+    )
+    async def test_resolve_issue_from_pr_and_is_issue_run_gh_as_the_project_account(
+        self, tmp_path: Path, monkeypatch, project_gh_login, github_user: str | None, token: str | None
+    ) -> None:
+        from sova.runs.context import _resolve_issue_from_pr
+
+        calls = project_gh_login(github_user)
+
+        async def gh(*args: str, env: dict[str, str] | None = None, **_kwargs: object) -> object:
+            calls.append((args, env))
+            if args[1] == "pr":
+                return _shell(json.dumps({"body": "", "title": "Fix (#42)", "headRefName": "fix/thing"}))
+            return _shell("")
+
+        monkeypatch.setattr("sova.runs.context.run_shell", gh)
+        assert await _resolve_issue_from_pr(7, tmp_path) == "42"
+        assert [args[:2] for args, _ in calls] == [("gh", "pr"), ("gh", "api")]
+        assert [(env or {}).get("GH_TOKEN") for _, env in calls] == [token, token]
+
+    async def test_one_validation_resolves_the_project_account_once(self, tmp_path: Path, monkeypatch) -> None:
+        """Several PR reads in one outcome validation share one resolve (each may run `gh auth token`)."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from sova.runs import db
+        from sova.runs.pool import AgentState
+
+        resolve = AsyncMock(return_value={"GH_TOKEN": "alice-token"})
+        monkeypatch.setattr(db, "_resolve_project_gh_env", resolve)
+        envs: list[dict[str, str] | None] = []
+
+        async def gh(*_args: str, env: dict[str, str] | None = None, **_kwargs: object) -> object:
+            envs.append(env)
+            return _shell("x\n")
+
+        async def validator(_run_id: int, _agent: object) -> db.OutcomeValidation:
+            for _ in range(3):
+                await db._fetch_pr_fields(7, tmp_path, "headRefOid", ".headRefOid")
+            return db.OutcomeValidation(None)
+
+        monkeypatch.setattr("sova.utils.shell.run", gh)
+        monkeypatch.setitem(db._COMMAND_VALIDATORS, "address-pr", validator)
+        agent = MagicMock(spec=AgentState)
+        agent.role = "command:address-pr"
+
+        assert await db._validate_command_outcome(1, agent) == db.OutcomeValidation(None)
+        assert resolve.await_count == 1
+        assert envs == [{"GH_TOKEN": "alice-token"}] * 3
+
+        # Outside a validation nothing is remembered: a later read resolves the account again.
+        await db._fetch_pr_fields(7, tmp_path, "headRefOid", ".headRefOid")
+        assert resolve.await_count == 2
+
+    @pytest.mark.parametrize(
+        ("failure", "event"),
+        [
+            pytest.param("config", "gh_env.config_load_failed", id="config-load-raises"),
+            pytest.param("token-exit", "gh.token_resolve_failed", id="gh-auth-token-non-zero"),
+            pytest.param("token-raises", "gh_env.resolve_failed", id="gh-auth-token-raises"),
+        ],
+    )
+    async def test_an_unresolvable_project_account_warns_and_inherits_the_environment(
+        self, tmp_path: Path, monkeypatch, failure: str, event: str
+    ) -> None:
+        """Validation never raises on an account it cannot resolve: gh inherits the environment, with a warning."""
+        from unittest.mock import MagicMock
+
+        from structlog.testing import capture_logs
+
+        from sova.config.models import ProjectConfig
+        from sova.runs import db
+        from sova.runs.pool import AgentState
+
+        def load(_dir: Path) -> ProjectConfig:
+            if failure == "config":
+                raise ValueError("unreadable sova.db")
+            return ProjectConfig(github_user="alice")
+
+        async def token(*_args: str, **_kwargs: object) -> object:
+            if failure == "token-raises":
+                raise OSError("gh not installed")
+            return _shell(returncode=1, stderr="no account alice")
+
+        envs: list[dict[str, str] | None] = []
+
+        async def gh(*_args: str, env: dict[str, str] | None = None, **_kwargs: object) -> object:
+            envs.append(env)
+            return _shell("x\n")
+
+        async def validator(_run_id: int, agent: object) -> db.OutcomeValidation:
+            await db._fetch_pr_fields(7, agent.project_dir, "headRefOid", ".headRefOid")
+            return db.OutcomeValidation(None)
+
+        monkeypatch.setattr("sova.runs.context.load_config", load)
+        monkeypatch.setattr("sova.utils.gh.run", token)
+        monkeypatch.setattr("sova.utils.shell.run", gh)
+        monkeypatch.setitem(db._COMMAND_VALIDATORS, "address-pr", validator)
+        agent = MagicMock(spec=AgentState)
+        agent.role = "command:address-pr"
+        agent.project_dir = tmp_path
+
+        with capture_logs() as logs:
+            assert await db._validate_command_outcome(1, agent) == db.OutcomeValidation(None)
+        assert envs == [None]
+        assert [e["log_level"] for e in logs if e["event"] == event] == ["warning"]
+
+    async def test_a_run_without_a_project_dir_inherits_the_environment(self, monkeypatch) -> None:
+        from unittest.mock import AsyncMock
+
+        from sova.runs import db
+
+        resolve = AsyncMock()
+        monkeypatch.setattr(db, "_resolve_project_gh_env", resolve)
+        envs: list[dict[str, str] | None] = []
+
+        async def gh(*_args: str, env: dict[str, str] | None = None, **_kwargs: object) -> object:
+            envs.append(env)
+            return _shell("x\n")
+
+        monkeypatch.setattr("sova.utils.shell.run", gh)
+        assert await db._fetch_pr_fields(7, None, "headRefOid", ".headRefOid") == ("x", False)
+        assert envs == [None]
+        resolve.assert_not_awaited()
+
+    async def test_concurrent_validations_each_use_their_own_project_account(self, tmp_path: Path, monkeypatch) -> None:
+        """A --multi hub validating two projects' runs at once never lends one project's token to the other."""
+        from unittest.mock import MagicMock
+
+        from sova.runs import db
+        from sova.runs.pool import AgentState
+
+        alpha, beta = tmp_path / "alpha", tmp_path / "beta"
+        tokens = {alpha: "alpha-token", beta: "beta-token"}
+
+        async def resolve(project_dir: Path) -> dict[str, str]:
+            await asyncio.sleep(0)
+            return {"GH_TOKEN": tokens[project_dir]}
+
+        seen: list[tuple[Path, str]] = []
+
+        async def gh(*_args: str, cwd: Path, env: dict[str, str] | None = None, **_kwargs: object) -> object:
+            seen.append((cwd, (env or {}).get("GH_TOKEN", "")))
+            await asyncio.sleep(0)
+            return _shell("x\n")
+
+        async def validator(_run_id: int, agent: object) -> db.OutcomeValidation:
+            for _ in range(3):
+                await db._fetch_pr_fields(7, agent.project_dir, "headRefOid", ".headRefOid")
+            return db.OutcomeValidation(None)
+
+        monkeypatch.setattr(db, "_resolve_project_gh_env", resolve)
+        monkeypatch.setattr("sova.utils.shell.run", gh)
+        monkeypatch.setitem(db._COMMAND_VALIDATORS, "address-pr", validator)
+
+        def agent_for(project_dir: Path) -> object:
+            agent = MagicMock(spec=AgentState)
+            agent.role = "command:address-pr"
+            agent.project_dir = project_dir
+            return agent
+
+        await asyncio.gather(
+            db._validate_command_outcome(1, agent_for(alpha)), db._validate_command_outcome(2, agent_for(beta))
+        )
+        assert len(seen) == 6
+        assert all(token == tokens[cwd] for cwd, token in seen)
+
+    async def test_multi_hub_captures_the_baseline_with_the_project_account(
+        self, tmp_path: Path, monkeypatch, project_gh_login
+    ) -> None:
+        """A --multi hub logged in as another account (its ambient GH_TOKEN) cannot see the project's repo."""
+        from sova.runs.db import _capture_pr_head_sha
+
+        project_gh_login("alice")
+
+        async def gh(*args: str, env: dict[str, str] | None = None, **_kwargs: object) -> object:
+            if (env or {}).get("GH_TOKEN") != "alice-token":
+                return _shell(returncode=1, stderr="GraphQL: Could not resolve to a Repository")
+            return _shell("abc123\n")
+
+        monkeypatch.setattr("sova.utils.shell.run", gh)
+        assert await _capture_pr_head_sha(7, tmp_path) == "abc123"
+
+    @pytest.mark.parametrize(
+        ("answer", "cause"),
+        [
+            pytest.param(
+                _shell(returncode=1, stderr="HTTP 401: Bad credentials"), "HTTP 401: Bad credentials", id="gh-error"
+            ),
+            pytest.param(OSError("gh not found"), "gh not found", id="exception"),
+        ],
+    )
+    async def test_a_failed_baseline_capture_warns_with_the_cause(
+        self, tmp_path: Path, monkeypatch, project_gh_login, answer: object, cause: str
+    ) -> None:
+        from structlog.testing import capture_logs
+
+        from sova.runs.db import _capture_pr_head_sha
+
+        project_gh_login(None)
+
+        async def gh(*_args: str, **_kwargs: object) -> object:
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        monkeypatch.setattr("sova.utils.shell.run", gh)
+        with capture_logs() as logs:
+            assert await _capture_pr_head_sha(7, tmp_path) is None
+        (warning,) = [e for e in logs if e["event"] == "capture_pr_head_sha.failed"]
+        assert warning["log_level"] == "warning"
+        assert warning["cause"] == cause
+
+
+_HEAD = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _address_review(sha: str | None, submitted: str = "2026-12-09T10:05:00Z") -> dict:
+    """An address summary review whose marker names *sha* (none when None), submitted at *submitted*."""
+    marker = f"<!-- sova-addressed: sha={sha} -->" if sha else "<!-- sova-addressed -->"
+    return {"body": f"{marker}\nAddressed 3 findings.", "submittedAt": submitted}
+
+
+class TestValidateAddressPrWithoutBaseline:
+    """With no pre-run PR head, the run's own address summary naming the current head verifies it (#1637)."""
+
+    @staticmethod
+    def _agent(tmp_path: Path) -> object:
+        from datetime import datetime, timezone
+        from unittest.mock import MagicMock
+
+        from sova.runs.pool import AgentState
+
+        agent = MagicMock(spec=AgentState)
+        agent.role = "command:address-pr"
+        agent.pr_number = 7
+        agent.pre_run_sha = None
+        agent.pre_run_head_sha = None
+        agent.worktree_path = None
+        agent.project_dir = tmp_path
+        agent.started_at_utc = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+        return agent
+
+    @staticmethod
+    async def _validate(
+        agent: object, reviews: list[dict], committed: str | None = "2026-12-09T10:03:00Z", head: str = _HEAD
+    ) -> tuple[object, object, object]:
+        """Validate *agent* against a PR at *head* with *reviews*, whose head commit is dated *committed*."""
+        from unittest.mock import AsyncMock, patch
+
+        from sova.runs.db import _validate_address_pr
+
+        payload = json.dumps({"headRefOid": head, "reviews": reviews})
+        with (
+            patch("sova.runs.db._fetch_output_lines", new_callable=AsyncMock, return_value=["output"]),
+            patch("sova.runs.db._fetch_pr_fields", new_callable=AsyncMock, return_value=(payload, False)) as fetch,
+            patch("sova.runs.db._fetch_head_committed_date", new_callable=AsyncMock, return_value=committed) as dated,
+        ):
+            result = await _validate_address_pr(1, agent)
+        return result, fetch, dated
+
+    @pytest.mark.parametrize(
+        ("reviews", "reason", "unverified"),
+        [
+            pytest.param([_address_review(_HEAD)], None, False, id="summary-names-the-head"),
+            pytest.param([_address_review(_HEAD[:12])], None, False, id="short-sha-names-the-head"),
+            pytest.param([_address_review(_HEAD[:7])], None, False, id="seven-char-sha-names-the-head"),
+            pytest.param(
+                [_address_review(_HEAD, "2026-12-09T09:55:00Z")],
+                "address-pr exited before posting the address summary for PR #7",
+                False,
+                id="summary-predates-the-run",
+            ),
+            pytest.param(
+                [_address_review("fedcba9876543210")],
+                "PR head baseline was unavailable and the address summary names fedcba987654, "
+                "not the current head 0123456789ab",
+                True,
+                id="head-moved-after-the-summary",
+            ),
+            pytest.param(
+                [_address_review(None)],
+                "PR head baseline was unavailable and the address summary names no commit",
+                True,
+                id="marker-without-sha",
+            ),
+            # A marker whose sha is under 7 hex characters is not a summary marker at all (SOVA_ADDRESSED_MARKER_RE),
+            # so a prefix that short never matches the head by startswith.
+            pytest.param(
+                [{"body": f"<!-- sova-addressed: sha={_HEAD[:3]} -->", "submittedAt": "2026-12-09T10:05:00Z"}],
+                "address-pr exited before posting the address summary for PR #7",
+                False,
+                id="three-char-sha-is-no-marker",
+            ),
+            pytest.param(
+                [{"body": "<!-- sova-addressed: sha= -->", "submittedAt": "2026-12-09T10:05:00Z"}],
+                "address-pr exited before posting the address summary for PR #7",
+                False,
+                id="empty-sha-is-no-marker",
+            ),
+            pytest.param(
+                [],
+                "address-pr exited before posting the address summary for PR #7 (no PR head baseline was captured)",
+                False,
+                id="no-summary",
+            ),
+        ],
+    )
+    async def test_outcome_from_the_address_summary(
+        self, tmp_path: Path, reviews: list[dict], reason: str | None, unverified: bool
+    ) -> None:
+        result, fetch, _ = await self._validate(self._agent(tmp_path), reviews)
+        assert fetch.await_args.args[2] == "headRefOid,reviews,url"
+        if reason is None:
+            assert result.failure_reason is None
+        else:
+            assert result.failure_reason is not None
+            assert reason in result.failure_reason
+            # A summary the PR shows was never posted fails, as on the baseline path; one that cannot be tied to
+            # the head is recorded interrupted, never failed or done.
+            assert result.network_blocked is unverified
+
+    @pytest.mark.parametrize(
+        ("committed", "reason"),
+        [
+            pytest.param(
+                "2026-12-09T09:40:00Z",
+                "the head 0123456789ab the address summary names was not committed during this run",
+                id="head-committed-before-the-run",
+            ),
+            pytest.param(
+                "yesterday",
+                "the head 0123456789ab the address summary names was not committed during this run",
+                id="unparseable-date",
+            ),
+            pytest.param(None, "the commit date of the head 0123456789ab could not be read", id="date-unreadable"),
+        ],
+    )
+    async def test_a_summary_naming_a_head_older_than_the_run_is_unverified(
+        self, tmp_path: Path, committed: str | None, reason: str
+    ) -> None:
+        """No push happened (or none can be shown) when the head the summary names predates the run."""
+        agent = self._agent(tmp_path)
+        result, _, dated = await self._validate(agent, [_address_review(_HEAD)], committed)
+        dated.assert_awaited_once_with(agent, _HEAD, None)
+        assert result.failure_reason == f"address-pr outcome unverified: PR head baseline was unavailable and {reason}"
+        assert result.network_blocked
+
+    async def test_a_verified_summary_still_runs_the_diff_guard(self, tmp_path: Path) -> None:
+        """The summary path, with no baseline at all, hands the run to the diff guard and returns its verdict."""
+        from unittest.mock import AsyncMock, patch
+
+        from sova.runs.db import OutcomeValidation
+
+        agent = self._agent(tmp_path)
+        assert agent.pre_run_sha is None
+        assert agent.pre_run_head_sha is None
+        guarded = OutcomeValidation("address-pr introduced a dependency pin downgrade: x 2->1 in pyproject.toml")
+        with patch("sova.runs.db._check_pr_diff_guard", new_callable=AsyncMock, return_value=guarded) as guard:
+            result, _, _ = await self._validate(agent, [_address_review(_HEAD)])
+        guard.assert_awaited_once_with(agent)
+        assert result == guarded
+
+    async def test_the_real_diff_guard_skips_a_verified_run_without_a_baseline(self, tmp_path: Path) -> None:
+        """With no pre-run commit the guard cannot diff, so a summary-verified run is done, and the skip is logged.
+
+        Neither the summary's commit nor the PR base is the head before the run (the run may rewrite every
+        commit), so no substitute baseline is used; the guard reads nothing and runs no git command.
+        """
+        from unittest.mock import AsyncMock, patch
+
+        from structlog.testing import capture_logs
+
+        with (
+            patch("sova.core.pr_diff_guard.check_silent_revert", new_callable=AsyncMock) as revert,
+            capture_logs() as logs,
+        ):
+            result, fetch, _ = await self._validate(self._agent(tmp_path), [_address_review(_HEAD)])
+        assert result.failure_reason is None
+        assert not result.network_blocked
+        revert.assert_not_awaited()
+        fetch.assert_awaited_once()
+        (skipped,) = [e for e in logs if e["event"] == "validate_address_pr.diff_guard_skipped"]
+        assert skipped["log_level"] == "warning"
+
+    @pytest.mark.parametrize(
+        ("reviews", "reason"),
+        [
+            pytest.param(
+                [_address_review("fedcba9876543210", "2026-12-09T10:02:00Z"), _address_review(_HEAD)],
+                None,
+                id="older-sha-then-the-current-head",
+            ),
+            pytest.param(
+                [_address_review(_HEAD, "2026-12-09T10:02:00Z"), _address_review("fedcba9876543210")],
+                "the address summary names fedcba987654, not the current head 0123456789ab",
+                id="current-head-then-a-newer-other-sha",
+            ),
+        ],
+    )
+    async def test_the_newest_of_several_summaries_decides(
+        self, tmp_path: Path, reviews: list[dict], reason: str | None
+    ) -> None:
+        result, _, _ = await self._validate(self._agent(tmp_path), reviews)
+        if reason is None:
+            assert result.failure_reason is None
+        else:
+            assert reason in result.failure_reason
+            assert result.network_blocked
+
+    async def test_a_reviews_list_at_the_page_cap_with_no_summary_is_unverified_not_failed(
+        self, tmp_path: Path
+    ) -> None:
+        """gh reads one fixed first page of reviews, so a summary missing from a full page is not proven missing."""
+        from sova.runs import db
+
+        other = {"body": "looks fine", "submittedAt": "2026-12-09T10:05:00Z"}
+        result, _, _ = await self._validate(self._agent(tmp_path), [other] * db._GH_REVIEWS_PAGE_CAP)
+        assert "has 100 reviews, so its newest address summary may be past the page gh reads" in result.failure_reason
+        assert result.network_blocked
+
+        short, _, _ = await self._validate(self._agent(tmp_path), [other] * (db._GH_REVIEWS_PAGE_CAP - 1))
+        assert not short.network_blocked
+        assert short.failure_reason.startswith("address-pr exited before posting the address summary")
+
+    async def test_a_summary_found_in_a_capped_reviews_list_still_verifies(self, tmp_path: Path) -> None:
+        from sova.runs import db
+
+        other = {"body": "looks fine", "submittedAt": "2026-12-09T10:05:00Z"}
+        reviews = [other] * (db._GH_REVIEWS_PAGE_CAP - 1) + [_address_review(_HEAD)]
+        result, _, _ = await self._validate(self._agent(tmp_path), reviews)
+        assert result.failure_reason is None
+
+    async def test_the_diff_guard_runs_against_the_local_head_when_the_pr_head_baseline_is_missing(
+        self, tmp_path: Path
+    ) -> None:
+        """pre_run_sha is None here, but the worktree's own HEAD at spawn is the guard's baseline (never skipped)."""
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        agent = self._agent(tmp_path)
+        agent.pre_run_head_sha = "a" * 40
+        clean = MagicMock(ok=True, inconclusive=False, pre_merge_base=None, post_merge_base=None)
+        with (
+            patch("sova.core.pr_diff_guard.check_silent_revert", new_callable=AsyncMock, return_value=clean) as revert,
+            patch("sova.runs.db.load_config"),
+            patch("sova.runs.db._fetch_pr_fields", new_callable=AsyncMock, return_value=(None, False)),
+        ):
+            from sova.runs.db import _check_pr_diff_guard
+
+            result = await _check_pr_diff_guard(agent)
+        assert result.failure_reason is None
+        revert.assert_awaited_once()
+        assert revert.await_args.args[2] == "a" * 40
+
+    @pytest.mark.parametrize(
+        ("pr_url", "endpoint", "host_args"),
+        [
+            pytest.param(
+                "https://github.com/acme/widgets/pull/7", f"repos/acme/widgets/commits/{_HEAD}", (), id="github"
+            ),
+            pytest.param(
+                "https://ghe.example.com/acme/widgets/pull/7",
+                f"repos/acme/widgets/commits/{_HEAD}",
+                ("--hostname", "ghe.example.com"),
+                id="enterprise-host",
+            ),
+            pytest.param(None, f"repos/{{owner}}/{{repo}}/commits/{_HEAD}", (), id="no-url"),
+            pytest.param("not a url", f"repos/{{owner}}/{{repo}}/commits/{_HEAD}", (), id="unparseable-url"),
+        ],
+    )
+    async def test_the_head_date_is_read_from_the_prs_own_repo(
+        self, tmp_path: Path, monkeypatch, pr_url: str | None, endpoint: str, host_args: tuple[str, ...]
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        from sova.runs import db
+
+        seen: list[tuple[tuple[str, ...], object]] = []
+
+        async def gh(*args: str, cwd: object = None, **_kwargs: object) -> object:
+            seen.append((args, cwd))
+            return _shell("2026-12-09T10:03:00Z\n")
+
+        agent = self._agent(tmp_path)
+        agent.worktree_path = tmp_path / "wt"
+        monkeypatch.setattr(db, "_resolve_project_gh_env", AsyncMock(return_value=None))
+        monkeypatch.setattr("sova.utils.shell.run", gh)
+        assert await db._fetch_head_committed_date(agent, _HEAD, pr_url) == "2026-12-09T10:03:00Z"
+        ((args, cwd),) = seen
+        assert args[:2] == ("gh", "api")
+        assert args[2 : 2 + len(host_args)] == host_args
+        assert endpoint in args
+        assert cwd == tmp_path / "wt", "placeholders resolve from the run's checkout, as the diff guard does"
+
+    async def test_gh_documents_verify_a_run_end_to_end(self, tmp_path: Path, monkeypatch) -> None:
+        """Through the real gh reads, with what gh prints for each command after its --jq filter."""
+        from unittest.mock import AsyncMock, patch
+
+        from sova.runs import db
+
+        calls: list[tuple[str, ...]] = []
+
+        async def gh(*args: str, **_kwargs: object) -> object:
+            calls.append(args)
+            if args[:3] == ("gh", "pr", "view"):
+                assert args[-2:] == ("--jq", db._ADDRESS_PR_FIELDS_JQ)
+                return _shell(
+                    json.dumps(
+                        {
+                            "headRefOid": _HEAD,
+                            "reviews": [_address_review(_HEAD)],
+                            "url": "https://github.com/acme/widgets/pull/7",
+                        }
+                    )
+                    + "\n"
+                )
+            assert args[-2:] == ("--jq", db._HEAD_COMMIT_DATE_JQ)
+            return _shell("2026-12-09T10:03:00Z\n")
+
+        monkeypatch.setattr(db, "_resolve_project_gh_env", AsyncMock(return_value=None))
+        monkeypatch.setattr("sova.utils.shell.run", gh)
+        with patch("sova.runs.db._fetch_output_lines", new_callable=AsyncMock, return_value=["output"]):
+            result = await db._validate_address_pr(1, self._agent(tmp_path))
+        assert result == db.OutcomeValidation(None)
+        assert [args[:3] for args in calls] == [
+            ("gh", "pr", "view"),
+            ("gh", "api", f"repos/acme/widgets/commits/{_HEAD}"),
+        ]
+
+    @pytest.mark.skipif(shutil.which("jq") is None, reason="needs the jq binary to run gh's --jq filters")
+    def test_the_jq_filters_read_real_gh_documents(self) -> None:
+        """The filters applied to the JSON gh and the REST API return, as gh's --jq applies them."""
+        from sova.runs import db
+
+        def jq(expr: str, document: dict) -> str:
+            return subprocess.run(
+                ["jq", "-c", expr], input=json.dumps(document), capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+        review = {"author": {"login": "sova"}, "state": "COMMENTED", **_address_review(_HEAD)}
+        url = "https://github.com/acme/widgets/pull/7"
+        pr_view = {"headRefOid": _HEAD, "reviews": [review], "number": 7, "url": url}
+        assert json.loads(jq(db._ADDRESS_PR_FIELDS_JQ, pr_view)) == {
+            "headRefOid": _HEAD,
+            "reviews": [review],
+            "url": url,
+        }
+
+        commit = {
+            "sha": _HEAD,
+            "commit": {
+                "author": {"name": "a", "date": "2026-12-09T09:00:00Z"},
+                "committer": {"name": "c", "date": "2026-12-09T10:03:00Z"},
+                "message": "fix: x",
+            },
+        }
+        assert jq(db._HEAD_COMMIT_DATE_JQ, commit) == '"2026-12-09T10:03:00Z"'
+
+    @pytest.mark.parametrize(
+        ("answer", "head"),
+        [
+            pytest.param(_shell(returncode=1, stderr="HTTP 404: No commit found"), _HEAD, id="gh-error"),
+            pytest.param(OSError("gh not found"), _HEAD, id="exception"),
+            pytest.param(_shell(""), _HEAD, id="empty-answer"),
+            pytest.param(None, "../../etc", id="not-a-sha"),
+        ],
+    )
+    async def test_an_unreadable_head_date_is_none_and_warned(
+        self, tmp_path: Path, monkeypatch, answer: object, head: str
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        from structlog.testing import capture_logs
+
+        from sova.runs import db
+
+        async def gh(*_args: str, **_kwargs: object) -> object:
+            if answer is None:
+                raise AssertionError("gh must not run for a head that is not a sha")
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        monkeypatch.setattr(db, "_resolve_project_gh_env", AsyncMock(return_value=None))
+        monkeypatch.setattr("sova.utils.shell.run", gh)
+        with capture_logs() as logs:
+            assert await db._fetch_head_committed_date(self._agent(tmp_path), head) is None
+        assert [e["log_level"] for e in logs if e["event"] == "validate_address_pr.head_date_failed"] == ["warning"]
+
+    @pytest.mark.parametrize(
+        "fetched",
+        [
+            pytest.param((None, True), id="network-blocked"),
+            pytest.param(("not json", False), id="invalid-json"),
+            pytest.param(('["a list"]', False), id="not-an-object"),
+        ],
+    )
+    async def test_an_unreadable_pr_is_unverified(self, tmp_path: Path, fetched: tuple[str | None, bool]) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sova.runs.db import _validate_address_pr
+
+        with (
+            patch("sova.runs.db._fetch_output_lines", new_callable=AsyncMock, return_value=["output"]),
+            patch("sova.runs.db._fetch_pr_fields", new_callable=AsyncMock, return_value=fetched),
+        ):
+            result = await _validate_address_pr(1, self._agent(tmp_path))
+        assert result.failure_reason == (
+            "address-pr outcome unverified: PR head baseline was unavailable and PR #7 could not be read"
+        )
+        assert result.network_blocked

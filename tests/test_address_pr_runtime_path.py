@@ -86,6 +86,46 @@ class TestAddressPrOutcome:
         ):
             assert await _check_address_summary(agent) == (expected, False)
 
+    @pytest.mark.parametrize(
+        ("fetched", "expected"),
+        [
+            pytest.param((None, True), (None, True), id="network-blocked"),
+            pytest.param((None, False), (None, False), id="unreadable"),
+            pytest.param(("not json", False), (None, False), id="invalid-json"),
+            pytest.param(('{"reviews": []}', False), (None, False), id="not-a-list"),
+        ],
+    )
+    async def test_check_address_summary_is_unknown_when_reviews_cannot_be_read(
+        self, tmp_path: Path, fetched: tuple[str | None, bool], expected: tuple[bool | None, bool]
+    ) -> None:
+        from sova.runs.db import _check_address_summary
+        from sova.runs.pool import AgentState
+
+        agent = MagicMock(spec=AgentState)
+        agent.pr_number = 1496
+        agent.project_dir = tmp_path
+        agent.started_at_utc = datetime(2026, 11, 18, 18, 0, tzinfo=timezone.utc)
+        with patch("sova.runs.db._fetch_pr_fields", new_callable=AsyncMock, return_value=fetched):
+            assert await _check_address_summary(agent) == expected
+
+    @pytest.mark.parametrize(
+        "reviews",
+        [
+            pytest.param(["not a dict"], id="non-dict-entry"),
+            pytest.param([{"body": "<!-- sova-addressed -->", "submittedAt": None}], id="no-timestamp"),
+            pytest.param([{"body": "<!-- sova-addressed -->", "submittedAt": "yesterday"}], id="bad-timestamp"),
+            pytest.param([{"body": "<!-- sova-addressed -->", "submittedAt": "2026-11-18T18:01:00"}], id="naive"),
+        ],
+    )
+    def test_address_summary_shas_skips_unusable_reviews(self, reviews: list) -> None:
+        from sova.runs.db import _address_summary_shas
+        from sova.runs.pool import AgentState
+
+        agent = MagicMock(spec=AgentState)
+        agent.started_at_utc = datetime(2026, 11, 18, 18, 0)
+
+        assert _address_summary_shas(reviews, agent) == []
+
     async def test_pushed_run_without_summary_fails(self, tmp_path: Path) -> None:
         from sova.runs.db import _validate_address_pr
         from sova.runs.pool import AgentState

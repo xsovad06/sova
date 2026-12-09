@@ -1972,12 +1972,43 @@ class TestDismissInterruptedRuns:
             assert refreshed.status == "failed"
             assert refreshed.error_message == "Stale run recovered on startup (was 'developing')"
 
-    async def test_default_overwrites_error_message(self) -> None:
+    @pytest.mark.parametrize(
+        ("recorded", "unverified", "expected"),
+        [
+            pytest.param(None, False, "Dismissed by user", id="restart-interrupted-run-without-reason"),
+            pytest.param(
+                "Stale run recovered on startup (was 'developing')",
+                False,
+                "Dismissed by user",
+                id="stale-sweep-message-replaced",
+            ),
+            pytest.param(
+                "address-pr outcome unverified: could not check PR #7 head",
+                True,
+                "address-pr outcome unverified: could not check PR #7 head",
+                id="validation-reason-kept",
+            ),
+            pytest.param("", True, "Dismissed by user", id="empty-validation-reason-is-no-reason"),
+            pytest.param("   ", True, "Dismissed by user", id="blank-validation-reason-is-no-reason"),
+            pytest.param(None, True, "Dismissed by user", id="unverified-run-without-reason"),
+        ],
+    )
+    async def test_dismiss_keeps_only_an_unverified_outcomes_reason(
+        self, recorded: str | None, unverified: bool, expected: str
+    ) -> None:
+        """A user's Dismiss names itself unless the run is an unverifiable outcome with a reason of its own."""
+        from sova.core.state import OUTCOME_UNVERIFIED_KEY
         from sova.runs.recovery import dismiss_interrupted_runs
 
         session = await get_session()
         async with session.begin():
-            run = TaskRun(issue_number="80", role="developer", status="interrupted", error_message="original")
+            run = TaskRun(
+                issue_number="80",
+                role="developer",
+                status="interrupted",
+                error_message=recorded,
+                assessment_json={OUTCOME_UNVERIFIED_KEY: True} if unverified else None,
+            )
             session.add(run)
             await session.flush()
             run_id = run.id
@@ -1988,7 +2019,62 @@ class TestDismissInterruptedRuns:
         session2 = await get_session()
         async with session2.begin():
             refreshed = await session2.get(TaskRun, run_id)
-            assert refreshed.error_message == "Dismissed by user"
+            assert refreshed.status == "failed"
+            assert refreshed.error_message == expected
+
+    async def test_dismiss_leaves_runs_outside_the_banner_and_not_interrupted_alone(self) -> None:
+        from sova.runs.recovery import dismiss_interrupted_runs
+
+        session = await get_session()
+        async with session.begin():
+            shown = TaskRun(issue_number="80", role="developer", status="interrupted")
+            unseen = TaskRun(issue_number="81", role="developer", status="interrupted")
+            running = TaskRun(issue_number="82", role="developer", status="running")
+            session.add_all([shown, unseen, running])
+            await session.flush()
+            ids = (shown.id, unseen.id, running.id)
+
+        assert await dismiss_interrupted_runs([ids[0], ids[2]]) == 1
+
+        session2 = await get_session()
+        async with session2.begin():
+            statuses = [(await session2.get(TaskRun, run_id)).status for run_id in ids]
+        assert statuses == ["failed", "interrupted", "running"]
+
+    async def test_dismiss_does_not_overwrite_a_status_another_writer_set_after_the_read(self, monkeypatch) -> None:
+        """The write keeps the status predicate: a run that left "interrupted" since the read is not set failed."""
+        from sqlalchemy import text
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        from sova.runs.recovery import dismiss_interrupted_runs
+
+        session = await get_session()
+        async with session.begin():
+            run = TaskRun(issue_number="83", role="developer", status="interrupted", error_message="restart")
+            session.add(run)
+            await session.flush()
+            run_id = run.id
+
+        original = AsyncSession.execute
+        calls = {"n": 0}
+
+        async def execute_then_race(self, statement, *args, **kwargs):
+            result = await original(self, statement, *args, **kwargs)
+            calls["n"] += 1
+            if calls["n"] == 1:  # the select just ran: another writer resumes the run before the dismissal's write
+                await original(self, text("UPDATE task_runs SET status = 'running' WHERE id = :id"), {"id": run_id})
+            return result
+
+        monkeypatch.setattr(AsyncSession, "execute", execute_then_race)
+
+        assert await dismiss_interrupted_runs([run_id]) == 0
+
+        monkeypatch.setattr(AsyncSession, "execute", original)
+        session2 = await get_session()
+        async with session2.begin():
+            refreshed = await session2.get(TaskRun, run_id)
+            assert refreshed.status == "running"
+            assert refreshed.error_message == "restart"
 
     async def test_returns_negative_one_on_exception(self, monkeypatch) -> None:
         """0 is a legitimate 'nothing matched' result, so a swallowed DB error must
