@@ -1586,6 +1586,162 @@ class TestSOVAServerEdgeCases:
         assert body["database"] == "ok"
         assert body["status"] == "ok"
 
+    async def test_health_reports_push_failures_without_degrading(self, tmp_path: Path) -> None:
+        """A phone-alert outage is reported per project, never graded: a service manager must not restart for it."""
+        from sova.config.models import NotificationConfig
+        from sova.ipc import notifications
+        from sova.scheduler.server import SOVAServer
+
+        config = _make_config(notification=NotificationConfig(ntfy_url="https://ntfy.example.com", ntfy_topic="t"))
+        server = SOVAServer(config=config, project_dir=tmp_path)
+        for _ in range(3):
+            notifications.record_push_result(tmp_path, False)
+        with (
+            patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")),
+            patch("sova.scheduler.server.load_config", return_value=config),
+        ):
+            body = await server._get_health_check()
+
+        assert body["status"] == "ok"
+        entry = body["push"]["projects"][tmp_path.name]
+        assert entry["configured"] is True
+        assert entry["consecutive_failures"] == 3
+        assert entry["last_success_at"] is None
+
+    async def test_hub_health_reports_push_state_per_registered_project(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Same shape as a single-project server; the registry is isolated by conftest's _isolate_home_config."""
+        from sova.config import registry
+        from sova.config.models import NotificationConfig
+        from sova.ipc import notifications
+        from sova.scheduler.server import SOVAServer
+
+        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
+        # Slugs differ from the directory names, and two directories share a basename.
+        projects = {"alpha-work": tmp_path / "work" / "api", "alpha-oss": tmp_path / "oss" / "api"}
+        for slug, path in projects.items():
+            (path / ".claude").mkdir(parents=True)
+            registry.register_project(path, slug=slug)
+        (tmp_path / "bare").mkdir()
+        registry.register_project(tmp_path / "bare", slug="bare")
+        configured = _make_config(notification=NotificationConfig(ntfy_url="https://ntfy.example.com", ntfy_topic="t"))
+        server = SOVAServer(config=_make_config(), multi_project=True)
+        notifications.record_push_result(projects["alpha-work"], True)
+        notifications.record_push_result(projects["alpha-oss"], False)
+        with (
+            patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")),
+            patch("sova.scheduler.server.load_config", return_value=configured),
+        ):
+            body = await server._get_health_check()
+
+        assert list(body["push"]) == ["projects"]
+        assert sorted(body["push"]["projects"]) == ["alpha-oss", "alpha-work"]
+        work, oss = body["push"]["projects"]["alpha-work"], body["push"]["projects"]["alpha-oss"]
+        assert work["consecutive_failures"] == 0
+        assert work["last_success_at"] is not None
+        assert oss["consecutive_failures"] == 1
+
+    def test_push_report_survives_an_unloadable_config(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A single-project server falls back to its startup config; the hub still reports a failing project."""
+        from sova.config import registry
+        from sova.config.models import NotificationConfig
+        from sova.ipc import notifications
+        from sova.scheduler.server import SOVAServer
+
+        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
+        config = _make_config(notification=NotificationConfig(ntfy_url="https://ntfy.example.com", ntfy_topic="t"))
+        single = SOVAServer(config=config, project_dir=tmp_path)
+        (tmp_path / "alpha" / ".claude").mkdir(parents=True)
+        registry.register_project(tmp_path / "alpha", slug="alpha")
+        hub = SOVAServer(config=_make_config(), multi_project=True)
+        notifications.record_push_result(tmp_path / "alpha", False)
+        notifications.record_push_result(tmp_path / "alpha", False)
+        with patch("sova.scheduler.server.load_config", side_effect=RuntimeError("damaged config")):
+            single_report = single._push_report()
+            hub_report = hub._push_report()
+
+        assert single_report["projects"][tmp_path.name]["configured"] is True
+        alpha = hub_report["projects"]["alpha"]
+        assert alpha["configured"] is None
+        assert alpha["consecutive_failures"] == 2
+
+    async def test_an_unreadable_registry_still_answers_the_degraded_health_body(self) -> None:
+        from sova.scheduler.server import SOVAServer
+
+        hub = SOVAServer(config=_make_config(), multi_project=True)
+        with (
+            patch("sova.config.registry.registry_readable", return_value=False),
+            patch("sova.config.registry.list_projects", side_effect=OSError("unreadable registry")),
+            patch.object(SOVAServer, "_probe_project_databases", new=AsyncMock(return_value={})),
+        ):
+            body = await hub._get_health_check()
+
+        assert body["status"] == "degraded"
+        assert body["registry"] == "unreadable"
+        assert body["push"] == {"projects": {}}
+
+    async def test_a_stalled_push_report_is_bounded(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A locked project database must not stall the health endpoint a service manager polls."""
+        import threading
+
+        from sova.scheduler import server as server_mod
+        from sova.scheduler.server import SOVAServer
+
+        release = threading.Event()
+        monkeypatch.setattr(server_mod, "_PUSH_REPORT_TIMEOUT_SECONDS", 0.05)
+        server = SOVAServer(config=_make_config(), project_dir=tmp_path)
+        try:
+            with patch.object(SOVAServer, "_push_report", side_effect=lambda: release.wait(5) and {}):
+                assert await server._bounded_push_report() == {"projects": {}, "stale": True}
+        finally:
+            release.set()
+
+    async def test_repeated_stalls_start_one_worker_and_answer_the_last_report(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each health poll during a stall must not leave another blocked thread in the default executor."""
+        import threading
+
+        from sova.scheduler import server as server_mod
+        from sova.scheduler.server import SOVAServer
+
+        release = threading.Event()
+        started: list[int] = []
+        calls = 0
+
+        def report() -> dict:
+            nonlocal calls
+            calls += 1
+            started.append(calls)
+            if calls > 1:
+                release.wait(5)
+            return {"projects": {"alpha": {"consecutive_failures": calls}}}
+
+        monkeypatch.setattr(server_mod, "_PUSH_REPORT_TIMEOUT_SECONDS", 0.05)
+        server = SOVAServer(config=_make_config(), project_dir=tmp_path)
+        try:
+            with patch.object(SOVAServer, "_push_report", side_effect=report):
+                first = await server._bounded_push_report()
+                assert first == {"projects": {"alpha": {"consecutive_failures": 1}}}
+                # The next call starts the worker that stalls; two more polls during it start nothing.
+                stale = {**first, "stale": True}
+                assert "stale" not in first
+                assert await server._bounded_push_report() == stale
+                assert await server._bounded_push_report() == stale
+                assert await server._bounded_push_report() == stale
+                assert started == [1, 2]
+                release.set()
+                # Wait on the stalled worker itself, then give the fresh one a generous bound: no fixed sleep.
+                assert server._push_report_task is not None
+                await server._push_report_task
+                monkeypatch.setattr(server_mod, "_PUSH_REPORT_TIMEOUT_SECONDS", 30.0)
+                fresh = await server._bounded_push_report()
+                assert fresh["projects"]["alpha"]["consecutive_failures"] == 3
+                assert "stale" not in fresh
+        finally:
+            release.set()
+
     async def test_database_probe_reuses_the_dashboard_bounded_probe(self, tmp_path: Path) -> None:
         from sova.scheduler.server import SOVAServer
 

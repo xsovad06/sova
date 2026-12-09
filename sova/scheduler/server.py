@@ -22,6 +22,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
+from sova.config.loader import load_config
 from sova.config.models import ProjectConfig
 from sova.db.session import get_session
 from sova.scheduler import service
@@ -35,6 +36,9 @@ log = get_logger(component="scheduler.server")
 # PID file location for server status/stop commands
 _DEFAULT_PID_DIR = Path.home() / ".config" / "sova"
 
+# A SOVA project's state directory; its presence is what marks a directory as an installed project.
+_PROJECT_STATE_DIR = ".claude"
+
 # stop_server() waits this long after SIGTERM before escalating to SIGKILL,
 # then this long after SIGKILL before giving up. Total bounded wait stays
 # comfortably under systemd's default TimeoutStopSec (90s).
@@ -44,6 +48,9 @@ _POLL_INTERVAL_SECONDS = 0.3
 
 # Timeout for the port-listening probe used as a fallback liveness signal.
 _PORT_PROBE_TIMEOUT_SECONDS = 1.0
+
+# The health payload's push report is bounded like the database probe beside it.
+_PUSH_REPORT_TIMEOUT_SECONDS = 2.0
 
 # /api/health reports "degraded" once the watch loop's last completed scan is
 # older than this multiple of the idle poll interval (the longest interval
@@ -159,6 +166,9 @@ class SOVAServer:
         # Hub only: slugs whose missing or non-SOVA directory /api/health has already logged, so a monitor polling
         # health does not repeat the same warning forever.
         self._warned_unprobeable: set[str] = set()
+        # The push report's worker thread while it runs, and the last report it produced (see _bounded_push_report).
+        self._push_report_task: asyncio.Future[dict] | None = None
+        self._last_push_report: dict = {"projects": {}}
         self._start_time = time.monotonic()
 
     @property
@@ -368,7 +378,7 @@ class SOVAServer:
         async def probe(slug: str, path: Path) -> str:
             if not path.is_dir():
                 reason = "missing"
-            elif not (path / ".claude").is_dir():
+            elif not (path / _PROJECT_STATE_DIR).is_dir():
                 reason = "not_a_sova_project"
             else:
                 reason = ""
@@ -424,7 +434,72 @@ class SOVAServer:
         if self._multi_project:
             body["databases"] = databases
             body["registry"] = "ok" if registry_ok else "unreadable"
+        body["push"] = await self._bounded_push_report()
         return body
+
+    async def _bounded_push_report(self) -> dict:
+        """``_push_report()`` off the event loop and bounded like the database probe, so a locked project database
+        (``load_config()`` may read it on a cache miss) never stalls the health endpoint a service manager polls.
+
+        A stalled worker thread cannot be cancelled, so at most one runs at a time: while it is still going, a
+        later poll waits on the same one (never starting another, which would fill the default executor) and, on a
+        timeout, answers the last report it has with ``"stale": true`` added, so a monitor can tell it from a fresh one
+        (a fresh report carries no ``stale`` key). An unexpected failure reports no project rather than failing the
+        probe."""
+        task = self._push_report_task
+        if task is None or task.done():
+            task = asyncio.ensure_future(asyncio.to_thread(self._push_report))
+            task.add_done_callback(lambda done: done.cancelled() or done.exception())  # a late error is never unread
+            self._push_report_task = task
+        try:
+            report = await asyncio.wait_for(asyncio.shield(task), _PUSH_REPORT_TIMEOUT_SECONDS)
+        except TimeoutError:
+            log.warning("server.push_report_timeout", timeout_s=_PUSH_REPORT_TIMEOUT_SECONDS)
+            return {**self._last_push_report, "stale": True}
+        except Exception:  # noqa: BLE001 (the push report is informational and must not fail the health probe)
+            log.warning("server.push_report_failed", exc_info=True)
+            return {"projects": {}}
+        self._last_push_report = report
+        return report
+
+    def _push_report(self) -> dict:
+        """Each project's ntfy delivery state (``sova.ipc.notifications.push_status``), never graded into ``status``.
+
+        One shape in both modes, ``{"projects": {name: entry}}``: the hub keys each registered project by slug,
+        skipping a directory without ``.claude/`` (``databases`` already reports it); a single-project server keys
+        its one project by directory name. A project whose config does not load is still reported, with
+        ``configured: null``, so an ongoing push outage stays visible. An unreadable registry reports no project
+        (``registry`` already says so). The config is read fresh, so ``configured`` follows a settings change
+        without a restart.
+        """
+        from sova.config.registry import list_projects
+        from sova.ipc.notifications import push_status
+
+        def status_for(path: Path, fallback: ProjectConfig | None) -> dict:
+            try:
+                config = load_config(path)
+            except Exception:  # noqa: BLE001 (an unloadable config must not fail the health probe)
+                log.debug("server.push_config_unloadable", path=str(path), exc_info=True)
+                config = fallback
+            return push_status(path, config.notification if config is not None else None)
+
+        if not self._multi_project:
+            if self._project_dir is None:
+                path = Path.cwd()
+                return {"projects": {path.name: push_status(path, self._config.notification)}}
+            return {"projects": {self._project_dir.name: status_for(self._project_dir, self._config)}}
+        try:
+            registered = list_projects()
+        except Exception:  # noqa: BLE001 (an unreadable registry is reported by the registry key and never raised)
+            log.debug("server.push_registry_unreadable", exc_info=True)
+            return {"projects": {}}
+        return {
+            "projects": {
+                slug: status_for(Path(path_str), None)
+                for slug, path_str in registered.items()
+                if (Path(path_str) / _PROJECT_STATE_DIR).is_dir()
+            }
+        }
 
     def _scheduler_dead(self) -> bool:
         """True when this server should run a watch loop and it has crashed or is still missing past the grace window.
@@ -657,7 +732,7 @@ def _resolve_default_pid_path(project_dir: Path | None = None) -> Path:
     directory is absent or ``HOME`` is read-only. ``SOVAServer._write_pid_file`` creates the directory.
     """
     if project_dir is not None:
-        claude_dir = project_dir / ".claude"
+        claude_dir = project_dir / _PROJECT_STATE_DIR
         if claude_dir.is_dir():
             return claude_dir / "sova-server.pid"
         key = hashlib.sha256(str(project_dir.resolve()).encode("utf-8")).hexdigest()[:16]

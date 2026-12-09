@@ -298,6 +298,8 @@ class TestPeriodicRecoveryLoopIsolation:
                 new_callable=AsyncMock,
                 return_value=[],
             ),
+            patch("sova.dashboard.app._try_load_config", side_effect=lambda path: f"config-{path.name}"),
+            patch("sova.dashboard.services.maintenance_service.run_daily_upkeep", new_callable=AsyncMock) as upkeep,
             # One real iteration, then stop the infinite loop.
             patch("asyncio.sleep", side_effect=[None, asyncio.CancelledError()]),
         ):
@@ -306,6 +308,62 @@ class TestPeriodicRecoveryLoopIsolation:
 
         # project-b's recovery still ran despite project-a's exception.
         assert recovered == [project_b]
+        # A failed recovery does not cost a project its daily upkeep, and each gets its own config.
+        assert [c.args for c in upkeep.await_args_list] == [
+            (project_a, "config-project-a"),
+            (project_b, "config-project-b"),
+        ]
+
+    async def test_a_raising_upkeep_or_config_load_does_not_stop_the_other_projects(self, tmp_path: Path) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sova.dashboard.app import _periodic_recovery_loop
+
+        project_a, project_b, project_c = (tmp_path / name for name in ("a", "b", "c"))
+
+        def load(path: Path) -> str:
+            if path == project_a:
+                raise RuntimeError("executor is shutting down")
+            return f"config-{path.name}"
+
+        async def upkeep_fn(path: Path, _config: str) -> None:
+            if path == project_b:
+                raise RuntimeError("upkeep exploded")
+
+        with (
+            patch("sova.dashboard.app._collect_sweep_dirs", return_value=[project_a, project_b, project_c]),
+            patch("sova.dashboard.app.recover_stale_runs", new_callable=AsyncMock),
+            patch("sova.runs.recovery.attempt_network_self_heal", new_callable=AsyncMock, return_value=[]),
+            patch("sova.dashboard.app._try_load_config", side_effect=load),
+            patch("sova.dashboard.services.maintenance_service.run_daily_upkeep", side_effect=upkeep_fn) as upkeep,
+            patch("sova.dashboard.app.log") as log,
+            patch("asyncio.sleep", side_effect=[None, asyncio.CancelledError()]),
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await _periodic_recovery_loop(None, is_multi=True)
+
+        assert [c.args[0] for c in upkeep.await_args_list] == [project_b, project_c]
+        failed = [
+            c.kwargs["directory"] for c in log.warning.call_args_list if c.args[0] == "periodic_upkeep.project_failed"
+        ]
+        assert failed == [str(project_a), str(project_b)]
+
+    async def test_cancellation_during_a_project_pass_stops_the_loop(self, tmp_path: Path) -> None:
+        """Shutdown cancels the loop mid-recovery: the per-project guard must not swallow it or start upkeep."""
+        from unittest.mock import AsyncMock, patch
+
+        from sova.dashboard.app import _periodic_recovery_loop
+
+        with (
+            patch("sova.dashboard.app._collect_sweep_dirs", return_value=[tmp_path]),
+            patch("sova.dashboard.app.recover_stale_runs", side_effect=asyncio.CancelledError()),
+            patch("sova.dashboard.services.maintenance_service.run_daily_upkeep", new_callable=AsyncMock) as upkeep,
+            patch("asyncio.sleep", new_callable=AsyncMock),
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await _periodic_recovery_loop(None, is_multi=False)
+
+        upkeep.assert_not_awaited()
 
 
 class TestCrashRecoveryCleanup:
