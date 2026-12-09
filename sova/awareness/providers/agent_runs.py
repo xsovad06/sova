@@ -154,7 +154,26 @@ async def _query_project(slug: str, db_path: Path, since: datetime) -> list[Awar
     if len(rows) == _ROW_LIMIT:
         _log.warning("agent_runs.row_limit_reached", slug=slug, limit=_ROW_LIMIT)
 
-    return [_build_item(slug, row) for row in rows]
+    return _dismiss_superseded([_build_item(slug, row) for row in rows])
+
+
+def _dismiss_superseded(items: list[AwarenessItem]) -> list[AwarenessItem]:
+    """Dismiss a needs-attention run that a newer run of the same role on the same issue followed (issue #390).
+
+    A retry or resume means the failure (or the pause) was already acted on, so only the newest run per issue and
+    role keeps its category: a retry that failed again shows one failure, not two. Run ids are autoincrement, so a
+    higher id is the newer run. A run without an issue number has nothing to be superseded by and is left alone.
+    """
+    newest: dict[tuple[str, str], int] = {}
+    for item in items:
+        key = (item.metadata["issue_number"], item.metadata["role"])
+        if key[0]:
+            newest[key] = max(newest.get(key, 0), item.metadata["run_id"])
+    for item in items:
+        key = (item.metadata["issue_number"], item.metadata["role"])
+        if item.category == ItemCategory.NEEDS_ATTENTION and key[0] and item.metadata["run_id"] < newest[key]:
+            item.category, item.urgency, item.action_hint = ItemCategory.DISMISSED, 0, ""
+    return items
 
 
 def _build_item(slug: str, row: aiosqlite.Row) -> AwarenessItem:

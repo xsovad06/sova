@@ -391,7 +391,11 @@ def _categorize(
     if _is_ci_related(sender, subject):
         return None
 
-    if is_automated or not is_unread:
+    # Mail read in Gmail was handled at the source, human or automated alike (UC-7 auto-dismiss, issue #390).
+    if not is_unread:
+        return ItemCategory.DISMISSED, 0, ""
+
+    if is_automated:
         return ItemCategory.INFORMATIONAL, 0, ""
 
     return ItemCategory.NEEDS_ATTENTION, 1, "Unread email from a person"

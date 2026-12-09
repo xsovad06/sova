@@ -236,9 +236,10 @@ async def test_fetch_ci_email_is_filtered_out(
 @patch("sova.awareness.providers.gmail._HAS_GOOGLE", True)
 @patch("sova.awareness.providers.gmail.build_service")
 @patch("sova.awareness.providers.gmail.authenticate_google")
-async def test_fetch_read_email_is_informational(
+async def test_fetch_read_email_is_dismissed(
     mock_auth: MagicMock, mock_build: MagicMock, gmail_provider: GmailProvider
 ) -> None:
+    """Mail read in Gmail is handled at the source, so it auto-dismisses (UC-7, issue #390)."""
     mock_auth.return_value = MagicMock()
     service = MagicMock()
     mock_build.return_value = service
@@ -250,7 +251,7 @@ async def test_fetch_read_email_is_informational(
     items = await gmail_provider.fetch_items()
 
     assert len(items) == 1
-    assert items[0].category == ItemCategory.INFORMATIONAL
+    assert items[0].category == ItemCategory.DISMISSED
     assert items[0].metadata["is_unread"] is False
 
 
@@ -611,12 +612,20 @@ def test_categorize_automated() -> None:
     assert urgency == 0
 
 
-def test_categorize_read_human() -> None:
+def test_categorize_read_human_is_dismissed() -> None:
     result = _categorize(is_unread=False, is_automated=False)
-    assert result is not None
-    cat, urgency, hint = result
-    assert cat == ItemCategory.INFORMATIONAL
-    assert urgency == 0
+    assert result == (ItemCategory.DISMISSED, 0, "")
+
+
+def test_categorize_read_automated_is_dismissed() -> None:
+    result = _categorize(is_unread=False, is_automated=True, sender="Slack <feedback@slack.com>")
+    assert result == (ItemCategory.DISMISSED, 0, "")
+
+
+def test_categorize_read_ci_email_is_still_dropped() -> None:
+    """CI mail is never an item at all, read or not: the CI filter still runs first."""
+    result = _categorize(is_unread=False, is_automated=True, sender="GitHub <noreply@github.com>")
+    assert result is None
 
 
 def test_categorize_ci_email_returns_none() -> None:
@@ -799,7 +808,7 @@ def test_build_item_read_email() -> None:
     msg = _make_message(label_ids=["INBOX"])
     item = _build_item(msg)
     assert item is not None
-    assert item.category == ItemCategory.INFORMATIONAL
+    assert item.category == ItemCategory.DISMISSED
     assert item.metadata["is_unread"] is False
 
 

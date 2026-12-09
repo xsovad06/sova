@@ -725,6 +725,115 @@ async def test_null_issue_number_no_crash(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 # ---------------------------------------------------------------------------
+# Auto-dismiss: a newer run on the same issue supersedes an older one (issue #390)
+# ---------------------------------------------------------------------------
+
+
+async def _fetch_for(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rows: list[dict]) -> dict[int, ItemCategory]:
+    """Fetch items for one project holding *rows*, keyed by run id."""
+    from sova.awareness.providers.agent_runs import AgentRunProvider
+
+    db_path = tmp_path / ".claude" / "sova.db"
+    db_path.parent.mkdir(parents=True)
+    await _make_db(db_path, rows)
+    monkeypatch.setattr("sova.awareness.providers.agent_runs.list_projects", lambda: {"p": str(tmp_path)})
+    items = await AgentRunProvider(AwarenessConfig()).fetch_items()
+    return {item.metadata["run_id"]: item.category for item in items}
+
+
+@pytest.mark.asyncio
+async def test_failed_run_retried_on_the_same_issue_is_dismissed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    categories = await _fetch_for(
+        tmp_path,
+        monkeypatch,
+        [
+            {"id": 1, "issue_number": "42", "status": "failed", "started_at": _ts(2)},
+            {"id": 2, "issue_number": "42", "status": "done", "started_at": _ts(1)},
+        ],
+    )
+
+    assert categories == {1: ItemCategory.DISMISSED, 2: ItemCategory.INFORMATIONAL}
+
+
+@pytest.mark.asyncio
+async def test_a_retry_still_running_dismisses_the_older_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    categories = await _fetch_for(
+        tmp_path,
+        monkeypatch,
+        [
+            {"id": 1, "issue_number": "42", "status": "stopped", "started_at": _ts(2)},
+            {"id": 2, "issue_number": "42", "status": "running", "started_at": _ts(1)},
+        ],
+    )
+
+    assert categories[1] == ItemCategory.DISMISSED
+
+
+@pytest.mark.asyncio
+async def test_two_failures_on_one_issue_leave_only_the_newest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    categories = await _fetch_for(
+        tmp_path,
+        monkeypatch,
+        [
+            {"id": 1, "issue_number": "42", "status": "failed", "started_at": _ts(2)},
+            {"id": 2, "issue_number": "42", "status": "failed", "started_at": _ts(1)},
+        ],
+    )
+
+    assert categories == {1: ItemCategory.DISMISSED, 2: ItemCategory.NEEDS_ATTENTION}
+
+
+@pytest.mark.asyncio
+async def test_a_newer_run_of_another_role_does_not_dismiss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    categories = await _fetch_for(
+        tmp_path,
+        monkeypatch,
+        [
+            {"id": 1, "issue_number": "42", "role": "developer", "status": "failed", "started_at": _ts(2)},
+            {"id": 2, "issue_number": "42", "role": "reviewer", "status": "done", "started_at": _ts(1)},
+        ],
+    )
+
+    assert categories[1] == ItemCategory.NEEDS_ATTENTION
+
+
+@pytest.mark.asyncio
+async def test_runs_on_other_issues_or_none_are_not_superseded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    categories = await _fetch_for(
+        tmp_path,
+        monkeypatch,
+        [
+            {"id": 1, "issue_number": "42", "status": "failed", "started_at": _ts(3)},
+            {"id": 2, "issue_number": "43", "status": "done", "started_at": _ts(2)},
+            {"id": 3, "issue_number": None, "status": "failed", "started_at": _ts(2)},
+            {"id": 4, "issue_number": None, "status": "done", "started_at": _ts(1)},
+        ],
+    )
+
+    assert categories[1] == ItemCategory.NEEDS_ATTENTION
+    assert categories[3] == ItemCategory.NEEDS_ATTENTION
+
+
+@pytest.mark.asyncio
+async def test_an_older_informational_run_keeps_its_category(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a needs-attention run is dismissed: an older finished run stays visible history."""
+    categories = await _fetch_for(
+        tmp_path,
+        monkeypatch,
+        [
+            {"id": 1, "issue_number": "42", "status": "done", "started_at": _ts(2)},
+            {"id": 2, "issue_number": "42", "status": "failed", "started_at": _ts(1)},
+        ],
+    )
+
+    assert categories == {1: ItemCategory.INFORMATIONAL, 2: ItemCategory.NEEDS_ATTENTION}
+
+
+# ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
 
