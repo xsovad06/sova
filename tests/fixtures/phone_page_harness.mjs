@@ -124,6 +124,7 @@ const phone = {
   start: await import(pathToFileURL(pagesDir + '/phone/start.js').href),
   summary: await import(pathToFileURL(pagesDir + '/phone/summary.js').href),
   finished: await import(pathToFileURL(pagesDir + '/phone/finished.js').href),
+  push: await import(pathToFileURL(pagesDir + '/phone/push.js').href),
   header: await import(pathToFileURL(pagesDir + '/work/header.js').href),
 };
 

@@ -691,6 +691,20 @@ def _reset_push_states() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _reset_retention_clock() -> Iterator[None]:
+    """Clear the dashboard's per-project retention clock before and after every test.
+
+    Every lifespan test runs the startup cleanups, which advance it; a leftover entry for a reused path would make
+    ``_retention_due`` False in a later test and tie its result to test order.
+    """
+    from sova.dashboard.services.maintenance_service import reset_retention_clock
+
+    reset_retention_clock()
+    yield
+    reset_retention_clock()
+
+
+@pytest.fixture(autouse=True)
 def _dashboard_run_hooks() -> Iterator[None]:
     """Give run code the dashboard's hooks, as every server and CLI process has, and drop any a test installed.
 

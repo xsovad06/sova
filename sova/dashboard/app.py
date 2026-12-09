@@ -102,7 +102,7 @@ from sova.dashboard.security import (
     proxy_hostnames,
     require_same_origin_csrf,
 )
-from sova.dashboard.services import awareness_service, feed_narration, setup_service
+from sova.dashboard.services import awareness_service, feed_narration, maintenance_service, setup_service
 from sova.dashboard.services.conversation_service import mark_interrupted_turns
 from sova.dashboard.services.daemon_registry import (
     clear_registries,
@@ -533,31 +533,49 @@ async def _periodic_recovery_loop(project_dir: Path | None, is_multi: bool) -> N
 
     Complements the fast liveness sweep (5s) which only handles the simple dead-PID
     case. recover_stale_runs additionally checks handoff files and PR merge status
-    to decide between "done" and "interrupted" outcomes.
+    to decide between "done" and "interrupted" outcomes. Each pass also gives every
+    project its once-a-day upkeep (``maintenance_service.run_daily_upkeep``: the daily
+    database backup and the retention cleanups), each project with its own config.
     """
     while True:
         await asyncio.sleep(_RECOVERY_INTERVAL)
         try:
-            from sova.runs.recovery import attempt_network_self_heal
-
             for d in _collect_sweep_dirs(project_dir, is_multi=is_multi):
-                try:
-                    await recover_stale_runs(d)
-                    # Strictly after recover_stale_runs: that is what moves a
-                    # zombie row into a terminal status, and self-heal eligibility
-                    # is evaluated on terminal status. Riding this loop rather than
-                    # taking a lifespan task of its own also gets multi-project
-                    # iteration and shutdown cancellation for free, and works for
-                    # dashboard-only users who run no supervisor daemon.
-                    await attempt_network_self_heal(d)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:  # noqa: BLE001 (one project's failure must not stop recovery for the rest)
-                    log.warning("periodic_recovery.project_failed", directory=str(d), exc_info=True)
+                await _periodic_recovery_pass(d)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 (background recovery must survive any single-cycle error)
             log.warning("periodic_recovery.error", exc_info=True)
+
+
+async def _periodic_recovery_pass(d: Path) -> None:
+    """One project's share of ``_periodic_recovery_loop``: recover stale runs, self-heal, then daily upkeep."""
+    from sova.runs.recovery import attempt_network_self_heal
+
+    try:
+        await recover_stale_runs(d)
+        # Strictly after recover_stale_runs: that is what moves a
+        # zombie row into a terminal status, and self-heal eligibility
+        # is evaluated on terminal status. Riding this loop rather than
+        # taking a lifespan task of its own also gets multi-project
+        # iteration and shutdown cancellation for free, and works for
+        # dashboard-only users who run no supervisor daemon.
+        await attempt_network_self_heal(d)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 (one project's failure must not stop recovery for the rest)
+        log.warning("periodic_recovery.project_failed", directory=str(d), exc_info=True)
+    # Its own step, after recovery: a recovery failure must not cost the project its backup, and an upkeep failure
+    # (or a config load that raises, as an executor can at shutdown) must not cost the other projects theirs.
+    try:
+        # load_config() may read the project's database on a cache miss: keep it off the event loop.
+        pcfg = await asyncio.to_thread(_try_load_config, d)
+        if pcfg is not None:
+            await maintenance_service.run_daily_upkeep(d, pcfg)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 (one project's upkeep failure must not stop upkeep for the rest)
+        log.warning("periodic_upkeep.project_failed", directory=str(d), exc_info=True)
 
 
 async def _startup_gc(project_dir: Path) -> None:
@@ -849,8 +867,6 @@ def create_app(
         enable_project_scoped_providers(is_multi)
         enable_project_scoped_runtimes(is_multi)
 
-        from sova.core.output import cleanup_old_output
-        from sova.monitoring.writer import cleanup_old_resources
         from sova.runs.recovery import _kill_terminal_zombies
         from sova.work.feed import get_feed_service
 
@@ -871,21 +887,15 @@ def create_app(
                     await recover_stale_runs(p)
                     await mark_interrupted_turns(p)
                     await _kill_terminal_zombies(p)
-                    await cleanup_old_output(p, pcfg.output.retention_days)
+                    await maintenance_service.run_retention_cleanups(p, pcfg, seed_feed_counter=True)
                     step_retention_targets.append((p, pcfg.output.step_retention_days))
-                    await get_feed_service().prune_old_events(retention_days=pcfg.feed.retention_days, project_dir=p)
-                    await get_feed_service().init_counter(p)
-                    await cleanup_old_resources(p)
         else:
             await init_db(resolved)
             await recover_stale_runs(resolved)
             await mark_interrupted_turns(resolved)
             await _kill_terminal_zombies(resolved)
-            await cleanup_old_output(resolved, cfg.output.retention_days)
+            await maintenance_service.run_retention_cleanups(resolved, cfg, seed_feed_counter=True)
             step_retention_targets.append((resolved, cfg.output.step_retention_days))
-            await get_feed_service().prune_old_events(retention_days=cfg.feed.retention_days, project_dir=resolved)
-            await get_feed_service().init_counter(resolved)
-            await cleanup_old_resources(resolved)
 
             if cfg.dashboard.gc_on_startup:
                 gc_task = asyncio.create_task(_startup_gc(resolved))

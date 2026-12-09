@@ -2,13 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter
+from pydantic import BaseModel
 
 from sova.config.context import resolve_project_dir
+from sova.config.loader import load_config
+from sova.dashboard.config_errors import load_config_or_http
 from sova.dashboard.services import health_service
+from sova.ipc.notifications import push_status
 from sova.runs.pool import get_default_project_dir
 
 router = APIRouter(prefix="/health", tags=["health"])
+
+
+class PushStatusResponse(BaseModel):
+    """One project's ntfy delivery state (``sova.ipc.notifications.push_status``): counters and timestamps only."""
+
+    configured: bool | None
+    last_success_at: str | None
+    last_failure_at: str | None
+    consecutive_failures: int
 
 
 @router.get("/checks")
@@ -34,3 +49,19 @@ async def project() -> dict:
     dashboard routers: no existing route reports the served directory.
     """
     return {"project_dir": str(resolve_project_dir(default_project_dir=get_default_project_dir()).resolve())}
+
+
+@router.get("/push", response_model=PushStatusResponse)
+async def push() -> PushStatusResponse:
+    """This project's ntfy delivery state for the phone page: the same entry ``/api/health`` reports under ``push``.
+
+    Counters and timestamps only (``sova.ipc.notifications.push_status``); the URL, topic and token never appear.
+    A config that does not load answers through the shared mapping (``load_config_or_http()``).
+    """
+    project_dir = resolve_project_dir(default_project_dir=get_default_project_dir())
+
+    def read() -> PushStatusResponse:
+        config = load_config_or_http(lambda: load_config(project_dir), event="health.push.config_load_failed")
+        return PushStatusResponse(**push_status(project_dir, config.notification))
+
+    return await asyncio.to_thread(read)
