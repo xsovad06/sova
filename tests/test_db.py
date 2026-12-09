@@ -921,6 +921,55 @@ async def test_migration_048_widens_and_narrows_cost_records_model(tmp_path: Pat
     assert model_type() == "VARCHAR(255)"
 
 
+async def test_migration_049_creates_and_drops_dismissed_items(tmp_path: Path) -> None:
+    import asyncio
+    import sqlite3
+
+    from alembic import command
+
+    mod = _import_migration("049")
+    assert (mod.revision, mod.down_revision) == ("049", "048")
+
+    db_path = tmp_path / "dismissed.db"
+    cfg = _alembic_config_for(db_path)
+
+    def query(sql: str) -> list[tuple]:
+        raw = sqlite3.connect(str(db_path))
+        try:
+            rows = raw.execute(sql).fetchall()
+            raw.commit()
+            return rows
+        finally:
+            raw.close()
+
+    def columns() -> dict[str, tuple[str, int]]:
+        # PRAGMA table_info rows: (cid, name, type, notnull, dflt_value, pk).
+        return {row[1]: (row[2], row[3]) for row in query("PRAGMA table_info(dismissed_items)")}
+
+    await asyncio.to_thread(command.upgrade, cfg, "head")
+    assert columns() == {
+        "id": ("INTEGER", 1),
+        "item_id": ("VARCHAR(1100)", 1),
+        "provider": ("VARCHAR(50)", 1),
+        "dismissed_at": ("DATETIME", 1),
+        "expires_at": ("DATETIME", 1),
+    }
+    # PRAGMA index_list rows: (seq, name, unique, origin, partial).
+    assert [(row[1], row[2]) for row in query("PRAGMA index_list(dismissed_items)")] == [
+        ("ix_dismissed_items_item_id", 1)
+    ]
+
+    # An upgrade interrupted after the table, before its index (SQLite DDL autocommits): the retry finishes it.
+    query("DROP INDEX ix_dismissed_items_item_id")
+    query("UPDATE alembic_version SET version_num = '048'")
+    await asyncio.to_thread(command.upgrade, cfg, "049")
+    assert [row[1] for row in query("PRAGMA index_list(dismissed_items)")] == ["ix_dismissed_items_item_id"]
+
+    await asyncio.to_thread(command.downgrade, cfg, "048")
+    assert "dismissed_items" not in _table_names(db_path)
+    assert "cost_records" in _table_names(db_path)
+
+
 @pytest.mark.skipif(not os.environ.get("SOVA_TEST_POSTGRES_URL"), reason="SOVA_TEST_POSTGRES_URL not set")
 async def test_migration_048_widens_and_narrows_cost_records_model_on_postgresql(tmp_path: Path) -> None:
     """Needs an empty PostgreSQL database (refused otherwise: the cleanup drops every table).

@@ -514,6 +514,21 @@ def test_awareness_settings_meta_registered() -> None:
     assert get_meta("awareness.providers") is not None
     assert get_meta("awareness.gmail_token_path") is not None
     assert get_meta("awareness.pr_github_user") is not None
+    expiry = get_meta("awareness.dismiss_expiry_days")
+    assert expiry is not None
+    assert (expiry.group, expiry.value_type) == ("awareness", "number")
+
+
+def test_dismiss_expiry_defaults_to_seven_days_and_needs_at_least_one() -> None:
+    from pydantic import ValidationError
+
+    from sova.config.models import AwarenessConfig
+
+    assert AwarenessConfig().dismiss_expiry_days == 7
+    assert AwarenessConfig(dismiss_expiry_days=30).dismiss_expiry_days == 30
+    for bad in (0, -1, 366):
+        with pytest.raises(ValidationError):
+            AwarenessConfig(dismiss_expiry_days=bad)
 
 
 # ---------------------------------------------------------------------------

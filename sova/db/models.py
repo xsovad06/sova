@@ -879,3 +879,29 @@ class ConversationProposal(Base):
         Index("ix_conversation_proposals_conversation_id", "conversation_id"),
         Index("ix_conversation_proposals_status", "status"),
     )
+
+
+# Wide enough for a Google Calendar event id (up to 1024 characters) behind the "gcal:" prefix.
+DISMISSED_ITEM_ID_MAX = 1100
+DISMISSED_PROVIDER_MAX = 50
+
+
+class DismissedItem(Base):
+    """A briefing item the user dismissed, hidden from the briefing until ``expires_at`` (issue #390).
+
+    One row per item (``item_id`` is unique): dismissing it again moves both timestamps forward. ``provider`` is the
+    provider that showed the item, or the id's prefix when no briefing this process generated showed it. Expired rows
+    are deleted by the next dismiss, so the table holds roughly one expiry window of dismissals.
+    """
+
+    __tablename__ = "dismissed_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    item_id: Mapped[str] = mapped_column(String(DISMISSED_ITEM_ID_MAX), nullable=False)
+    provider: Mapped[str] = mapped_column(String(DISMISSED_PROVIDER_MAX), nullable=False)
+    dismissed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_dismissed_items_item_id", "item_id", unique=True),)

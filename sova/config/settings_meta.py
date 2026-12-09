@@ -2371,6 +2371,13 @@ REGISTRY: list[SettingMeta] = [
         "GitHub username for review-requested detection across projects",
         "awareness",
     ),
+    SettingMeta(
+        "awareness.dismiss_expiry_days",
+        "Dismiss expiry (days)",
+        "How long a dismissed briefing item stays hidden; after that it shows again if it still applies (1 to 365)",
+        "awareness",
+        "number",
+    ),
     # Oversight Agent
     SettingMeta(
         "oversight.enabled",

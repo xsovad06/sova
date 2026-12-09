@@ -175,6 +175,11 @@ The briefing appears in the activity feed (owl icon in bottom-right corner):
 2. Click the floating owl button
 3. Scroll to the top for the briefing summary
 
+The Briefing page's dismiss button hides an item for `awareness.dismiss_expiry_days` (default 7, from 1 to 365). The
+dismissal is stored in the project's database, so it survives a server restart; once it expires the item shows again
+if its source still lists it. Items that are no longer actionable at the source (a read email, a closed PR, a
+completed reminder, a retried run) drop out on the next fetch without a dismiss.
+
 ### Cron (Planned)
 
 ```bash
