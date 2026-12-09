@@ -325,6 +325,10 @@ class WorkflowEngine:
             group=self._ctx.notification_group,
             **self._ctx.notification_item,
         )
+        # The failure marker above already tells the dashboard not to announce it, so this push is the only one:
+        # let it finish its retries before a short-lived `sova run` exits and asyncio.run() cancels it.
+        if not await drain_notifications():
+            log.warning("workflow.failure_notice_undrained", run_id=self._task_run_id)
 
         log.error(
             "workflow.step.failed",

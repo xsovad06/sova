@@ -56,6 +56,23 @@ can read it) and are not end-to-end encrypted, so issue titles, step errors and 
 your network.
 
 All backends are fire-and-forget. Errors are logged but never block agent execution. The one wait is at the
-engine's pause and finish: `drain_notifications()` lets the queued sends complete (10 s at most) before the process
+engine's pause and finish: `drain_notifications()` lets the queued sends complete (25 s at most) before the process
 exits, since `asyncio.run()` cancels a send still pending, and the finish and pause markers are written only when they did, so an
 undelivered finish or pause is announced by the dashboard's exit summary instead.
+
+An ntfy push is the one send that is retried: a network error, a timeout, a 429 or a 5xx answer is tried again
+after 1 s and then 2 s (three attempts, each bounded end to end to 5 s, so the whole sequence plus a 1 s allowance for the state-file write and a 5 s one for the desktop banner fits the 25 s drain; each is cut off at its own bound, and the file lock gives up after 0.8 s so a stuck lock frees its thread, the outcome then staying in the process's memory);
+any other answer (a wrong token or topic) is final at once and logs `notify.ntfy_failed` with its status, never the
+token. Only the final outcome counts: every process that pushes for a project (the server and each agent's own
+`sova run`) records when a push last got through and how many failed in a row since in one shared file,
+`.claude/agent-control/ntfy-push.json` (mode 0600, under a file lock; counters and timestamps only, no URL, topic or
+token), so the count is per project and survives a restart. A directory without `.claude/` keeps it in that
+process's memory instead. `/api/health` reports it under `push` (`{"projects": {name: {configured,
+last_success_at, last_failure_at, consecutive_failures}}}`, keyed by slug on the hub and by directory name on a
+single-project server; `configured` is null when the project's config does not load), never as a reason for
+`degraded`, and the phone Home page shows a warning line while pushes fail (`GET /api/health/push`; a failed read
+keeps a warning already shown). A file that cannot be written leaves the outcome in memory, and the health report folds it in. A push that still fails logs `notify.ntfy_undelivered`; where the desktop backend is
+on (`desktop = true`), which already showed the event itself, the first failure of a run of failures (across all
+of the project's processes) also shows one desktop banner saying the phone is not getting alerts. A failed step's
+push is drained before the run returns, like the pause and finish notices, since the failure is already marked
+announced and the dashboard does not send its own.

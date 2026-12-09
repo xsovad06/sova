@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
+import os
+import stat
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,8 +15,10 @@ import httpx
 import pytest
 
 from sova.config.models import NotificationConfig
+from sova.ipc import notifications as notifications_mod
 from sova.ipc.notifications import (
     NotificationKind,
+    SendOutcome,
     build_item_url,
     notify,
     send_ntfy_notification,
@@ -112,7 +118,9 @@ class TestNtfyDispatch:
     )
     async def test_kind_filter(self, kind: str, events: list[str], sent: bool) -> None:
         config = _ntfy_config(ntfy_events=events)
-        with patch("sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock) as mock_ntfy:
+        with patch(
+            "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
+        ) as mock_ntfy:
             notify(config, "SOVA", "Body", kind=kind)
             await _drain()
         assert mock_ntfy.await_count == (1 if sent else 0)
@@ -120,14 +128,18 @@ class TestNtfyDispatch:
     @pytest.mark.parametrize(("url", "topic"), [("", "sova"), ("https://ntfy.example.com", ""), ("", "")])
     async def test_skipped_when_url_or_topic_empty(self, url: str, topic: str) -> None:
         config = _ntfy_config(ntfy_url=url, ntfy_topic=topic)
-        with patch("sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock) as mock_ntfy:
+        with patch(
+            "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
+        ) as mock_ntfy:
             notify(config, "SOVA", "Body", kind=NotificationKind.FAILED)
             await _drain()
         mock_ntfy.assert_not_awaited()
 
     async def test_unknown_event_entries_are_ignored_not_raised(self) -> None:
         config = _ntfy_config(ntfy_events=["bogus", "failed"])
-        with patch("sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock) as mock_ntfy:
+        with patch(
+            "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
+        ) as mock_ntfy:
             notify(config, "SOVA", "Body", kind=NotificationKind.FAILED)
             await _drain()
         assert mock_ntfy.await_count == 1
@@ -138,7 +150,9 @@ class TestNtfyDispatch:
         notifications._warned_unknown_events.clear()
         config = _ntfy_config(ntfy_events=["bogus", "failed"])
         with (
-            patch("sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock),
+            patch(
+                "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
+            ),
             patch("sova.ipc.notifications.log") as mock_log,
         ):
             for _ in range(3):
@@ -153,7 +167,9 @@ class TestNtfyDispatch:
         config = _ntfy_config(ntfy_events=["failed"], webhook_url="https://hooks.example.com/sova")
         with (
             patch("sova.ipc.notifications.send_webhook_notification", new_callable=AsyncMock) as mock_webhook,
-            patch("sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock) as mock_ntfy,
+            patch(
+                "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
+            ) as mock_ntfy,
         ):
             notify(config, "SOVA", "Body", kind=NotificationKind.INFO)
             await _drain()
@@ -162,7 +178,9 @@ class TestNtfyDispatch:
 
     async def test_each_call_posts_once_without_dedup(self) -> None:
         config = _ntfy_config()
-        with patch("sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock) as mock_ntfy:
+        with patch(
+            "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
+        ) as mock_ntfy:
             for _ in range(2):
                 notify(config, "SOVA", "Body", kind=NotificationKind.NEEDS_HUMAN, issue="9", run_id=3)
             await _drain()
@@ -175,7 +193,9 @@ class TestNtfyDispatch:
     async def test_ntfy_title_is_the_subtitle_when_there_is_one(self, subtitle: str, expected_title: str) -> None:
         """The subtitle names the event, so it leads; without one the title stays, and the body is never merged."""
         config = _ntfy_config()
-        with patch("sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock) as mock_ntfy:
+        with patch(
+            "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
+        ) as mock_ntfy:
             notify(config, "SOVA", "proj | boom", kind=NotificationKind.FAILED, subtitle=subtitle)
             await _drain()
         assert mock_ntfy.call_args.args[1] == expected_title
@@ -183,7 +203,9 @@ class TestNtfyDispatch:
 
     async def test_click_url_passed_to_ntfy(self) -> None:
         config = _ntfy_config(link_base_url="https://sova.example.com/")
-        with patch("sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock) as mock_ntfy:
+        with patch(
+            "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
+        ) as mock_ntfy:
             notify(config, "SOVA", "Body", kind=NotificationKind.FAILED, run_id=12)
             await _drain()
         assert mock_ntfy.call_args.kwargs["click_url"] == "https://sova.example.com/work/12"
@@ -320,6 +342,443 @@ class TestSendNtfy:
         assert "pw" not in str(args) + str(kwargs)
 
 
+def _status_error(status: int) -> MagicMock:
+    request = httpx.Request("POST", "https://ntfy.example.com/")
+    response = MagicMock()
+    response.raise_for_status.side_effect = httpx.HTTPStatusError(
+        str(status), request=request, response=httpx.Response(status, request=request)
+    )
+    return response
+
+
+@pytest.fixture
+def push_states():
+    """The in-memory push records; conftest's autouse ``_reset_push_states`` clears them around every test."""
+    from sova.ipc import notifications
+
+    return notifications._push_states
+
+
+class TestNtfyRetry:
+    @pytest.mark.parametrize(
+        ("response", "side_effect", "expected"),
+        [
+            (MagicMock(status_code=200), None, SendOutcome.SENT),
+            (_status_error(503), None, SendOutcome.RETRYABLE),
+            (_status_error(429), None, SendOutcome.RETRYABLE),
+            (_status_error(401), None, SendOutcome.REJECTED),
+            (_status_error(404), None, SendOutcome.REJECTED),
+            (None, httpx.ConnectError("refused"), SendOutcome.RETRYABLE),
+            (None, httpx.ReadTimeout("slow"), SendOutcome.RETRYABLE),
+            (None, httpx.InvalidURL("bad port"), SendOutcome.REJECTED),
+            (None, httpx.UnsupportedProtocol("ftp"), SendOutcome.REJECTED),
+        ],
+    )
+    async def test_one_attempt_classifies_its_failure(
+        self, response: MagicMock | None, side_effect: Exception | None, expected: SendOutcome
+    ) -> None:
+        patcher, client = _mock_http(response)
+        client.post.side_effect = side_effect
+        try:
+            assert await send_ntfy_notification(_ntfy_config(), "SOVA", "Body") is expected
+        finally:
+            patcher.stop()
+        assert client.post.call_args.kwargs["timeout"] == notifications_mod._NTFY_ATTEMPT_TIMEOUT_SECONDS
+
+    @pytest.mark.parametrize(
+        ("outcomes", "delivered", "failures", "sleeps"),
+        [
+            ([SendOutcome.SENT], True, 0, []),
+            ([SendOutcome.RETRYABLE, SendOutcome.RETRYABLE, SendOutcome.SENT], True, 0, [1.0, 2.0]),
+            ([SendOutcome.RETRYABLE] * 3, False, 1, [1.0, 2.0]),
+            ([SendOutcome.REJECTED], False, 1, []),
+            ([SendOutcome.RETRYABLE, SendOutcome.REJECTED], False, 1, [1.0]),
+        ],
+    )
+    async def test_retries_only_a_retryable_failure_and_counts_the_final_outcome(
+        self, push_states: dict, tmp_path: Path, outcomes: list, delivered: bool, failures: int, sleeps: list
+    ) -> None:
+        from sova.ipc.notifications import _deliver_ntfy, push_status
+
+        send = AsyncMock(side_effect=outcomes)
+        with (
+            patch("sova.ipc.notifications.send_ntfy_notification", new=send),
+            patch("sova.ipc.notifications.asyncio.sleep", new_callable=AsyncMock) as sleep,
+        ):
+            result = await _deliver_ntfy(
+                _ntfy_config(), "T", "Body", kind=NotificationKind.FAILED, click_url="", project_dir=tmp_path
+            )
+
+        assert result is delivered
+        assert send.await_count == len(outcomes)
+        assert [c.args[0] for c in sleep.await_args_list] == sleeps
+        status = push_status(tmp_path, _ntfy_config())
+        assert status["consecutive_failures"] == failures
+        assert (status["last_success_at"] is not None) is delivered
+        assert (status["last_failure_at"] is not None) is not delivered
+
+    async def test_success_resets_the_failure_count_and_projects_are_kept_apart(
+        self, push_states: dict, tmp_path: Path
+    ) -> None:
+        from sova.ipc.notifications import push_status, record_push_result
+
+        alpha, beta = tmp_path / "alpha", tmp_path / "beta"
+        assert [record_push_result(alpha, False) for _ in range(2)] == [1, 2]
+        record_push_result(beta, True)
+        assert push_status(alpha, _ntfy_config())["consecutive_failures"] == 2
+        assert push_status(beta, _ntfy_config())["consecutive_failures"] == 0
+        assert record_push_result(alpha, True) == 0
+        status = push_status(alpha, _ntfy_config())
+        assert status["consecutive_failures"] == 0
+        assert status["last_success_at"] is not None
+        assert status["last_failure_at"] is not None
+
+    async def test_unconfigured_ntfy_reports_nothing_and_records_nothing(
+        self, push_states: dict, tmp_path: Path
+    ) -> None:
+        from sova.ipc.notifications import _deliver_ntfy, push_status
+
+        config = _ntfy_config(ntfy_topic="")
+        assert not await _deliver_ntfy(
+            config, "T", "Body", kind=NotificationKind.FAILED, click_url="", project_dir=tmp_path
+        )
+        assert push_states == {}
+        assert push_status(tmp_path, config) == {
+            "configured": False,
+            "last_success_at": None,
+            "last_failure_at": None,
+            "consecutive_failures": 0,
+        }
+
+    @pytest.mark.parametrize(("desktop", "banners"), [(True, 1), (False, 0)])
+    async def test_desktop_fallback_once_per_run_of_failures_where_configured(
+        self, push_states: dict, tmp_path: Path, desktop: bool, banners: int
+    ) -> None:
+        """notify() already put each event on the desktop, so the fallback only says the phone is missing alerts."""
+        from sova.ipc.notifications import _deliver_ntfy
+
+        config = _ntfy_config(desktop=desktop)
+        send = AsyncMock(return_value=SendOutcome.REJECTED)
+        with (
+            patch("sova.ipc.notifications.send_ntfy_notification", new=send),
+            patch("sova.ipc.notifications.send_desktop_notification", new_callable=AsyncMock) as banner,
+        ):
+            for _ in range(2):
+                await _deliver_ntfy(
+                    config,
+                    "Developer failed #12",
+                    "Body",
+                    kind=NotificationKind.FAILED,
+                    click_url="",
+                    project_dir=tmp_path,
+                )
+
+        assert banner.await_count == banners
+        if banners:
+            assert "Developer failed #12" in banner.await_args.args[1]
+
+    async def test_a_success_re_arms_the_desktop_fallback_for_the_next_outage(
+        self, push_states: dict, tmp_path: Path
+    ) -> None:
+        """Fail, fail, succeed, fail: one banner per run of failures, so two in all."""
+        from sova.ipc.notifications import _deliver_ntfy
+
+        config = _ntfy_config(desktop=True)
+        outcomes = [SendOutcome.REJECTED, SendOutcome.REJECTED, SendOutcome.SENT, SendOutcome.REJECTED]
+        send = AsyncMock(side_effect=outcomes)
+        with (
+            patch("sova.ipc.notifications.send_ntfy_notification", new=send),
+            patch("sova.ipc.notifications.send_desktop_notification", new_callable=AsyncMock) as banner,
+        ):
+            for _ in outcomes:
+                await _deliver_ntfy(
+                    config, "T", "Body", kind=NotificationKind.FAILED, click_url="", project_dir=tmp_path
+                )
+
+        assert banner.await_count == 2
+
+    async def test_a_hanging_desktop_banner_is_cut_off_at_its_budget(self, push_states: dict, tmp_path: Path) -> None:
+        """The fallback shares the drain window, so a stuck notifier must not outlast its allowance."""
+        from sova.ipc.notifications import _deliver_ntfy
+
+        async def hang(*_args: object, **_kwargs: object) -> None:
+            await asyncio.sleep(60)
+
+        with (
+            patch("sova.ipc.notifications.send_ntfy_notification", new=AsyncMock(return_value=SendOutcome.REJECTED)),
+            patch("sova.ipc.notifications.send_desktop_notification", new=hang),
+            patch.object(notifications_mod, "_DESKTOP_FALLBACK_BUDGET_SECONDS", 0.05),
+        ):
+            async with asyncio.timeout(5):
+                delivered = await _deliver_ntfy(
+                    _ntfy_config(desktop=True),
+                    "T",
+                    "Body",
+                    kind=NotificationKind.FAILED,
+                    click_url="",
+                    project_dir=tmp_path,
+                )
+
+        assert delivered is False
+
+    async def test_drain_waits_for_the_whole_retry_sequence(self, push_states: dict, tmp_path: Path) -> None:
+        from sova.ipc.notifications import drain_notifications, push_status
+
+        send = AsyncMock(side_effect=[SendOutcome.RETRYABLE, SendOutcome.RETRYABLE, SendOutcome.SENT])
+        with (
+            patch("sova.ipc.notifications.send_ntfy_notification", new=send),
+            patch.object(notifications_mod, "_NTFY_RETRY_DELAYS_SECONDS", (0.01, 0.01)),
+        ):
+            notify(_ntfy_config(), "SOVA", "Body", kind=NotificationKind.FAILED, project_dir=tmp_path)
+            assert await drain_notifications()
+
+        assert send.await_count == 3
+        assert push_status(tmp_path, _ntfy_config())["last_success_at"] is not None
+
+    async def test_a_hanging_post_is_bounded_end_to_end_and_retried(self, tmp_path: Path) -> None:
+        """httpx's timeout is per phase; a trickling server must still end each attempt at the attempt bound."""
+        from sova.ipc.notifications import _deliver_ntfy, push_status
+
+        async def hang(*_args: object, **_kwargs: object) -> None:
+            await asyncio.sleep(60)
+
+        patcher, client = _mock_http(None)
+        client.post.side_effect = hang
+        try:
+            with (
+                patch.object(notifications_mod, "_NTFY_ATTEMPT_TIMEOUT_SECONDS", 0.05),
+                patch.object(notifications_mod, "_NTFY_RETRY_DELAYS_SECONDS", (0.01, 0.01)),
+            ):
+                async with asyncio.timeout(5):
+                    delivered = await _deliver_ntfy(
+                        _ntfy_config(), "T", "Body", kind=NotificationKind.FAILED, click_url="", project_dir=tmp_path
+                    )
+        finally:
+            patcher.stop()
+
+        assert delivered is False
+        assert client.post.await_count == notifications_mod._NTFY_ATTEMPTS
+        assert push_status(tmp_path, _ntfy_config())["consecutive_failures"] == 1
+
+    def test_another_processes_push_outcome_is_visible_here(self, tmp_path: Path) -> None:
+        """An agent's own `sova run` process records into the project's shared file, which the server reads."""
+        import subprocess
+        import sys
+
+        from sova.ipc.notifications import PUSH_STATE_FILENAME, push_status
+
+        (tmp_path / ".claude").mkdir()
+        script = (
+            "import sys; from pathlib import Path; from sova.ipc.notifications import record_push_result; "
+            "[record_push_result(Path(sys.argv[1]), False) for _ in range(2)]"
+        )
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [repo_root, os.environ.get("PYTHONPATH")]))}
+        subprocess.run([sys.executable, "-c", script, str(tmp_path)], check=True, timeout=60, env=env)
+
+        status = push_status(tmp_path, _ntfy_config())
+        assert status["consecutive_failures"] == 2
+        assert status["last_failure_at"] is not None
+        state_file = tmp_path / ".claude" / "agent-control" / PUSH_STATE_FILENAME
+        assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
+
+    def test_a_failed_credentialed_push_in_another_process_leaves_no_credentials_in_the_state_file(
+        self, tmp_path: Path
+    ) -> None:
+        """Drive the real delivery path with a URL, topic and token, and a failing send, in a separate process."""
+        import subprocess
+        import sys
+
+        from sova.ipc.notifications import PUSH_STATE_FILENAME
+
+        (tmp_path / ".claude").mkdir()
+        script = (
+            "import asyncio, sys\n"
+            "from pathlib import Path\n"
+            "from unittest.mock import AsyncMock, patch\n"
+            "from sova.config.models import NotificationConfig\n"
+            "from sova.ipc import notifications as n\n"
+            "cfg = NotificationConfig(ntfy_url='https://user:pw@ntfy.example.com', ntfy_topic='secret-topic',\n"
+            "                         ntfy_token='tk_secret_value', desktop=False)\n"
+            "async def main():\n"
+            "    with patch.object(n, 'send_ntfy_notification', new=AsyncMock(return_value=n.SendOutcome.REJECTED)):\n"
+            "        await n._deliver_ntfy(cfg, 'T', 'B', kind=n.NotificationKind.FAILED, click_url='',\n"
+            "                              project_dir=Path(sys.argv[1]))\n"
+            "asyncio.run(main())\n"
+        )
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [repo_root, os.environ.get("PYTHONPATH")]))}
+        subprocess.run([sys.executable, "-c", script, str(tmp_path)], check=True, timeout=60, env=env)
+
+        content = (tmp_path / ".claude" / "agent-control" / PUSH_STATE_FILENAME).read_text(encoding="utf-8")
+        assert json.loads(content)["consecutive_failures"] == 1
+        for secret in ("ntfy.example.com", "pw", "secret-topic", "tk_secret_value"):
+            assert secret not in content
+
+    def test_a_newer_failure_from_another_process_beats_this_processs_older_success(self, tmp_path: Path) -> None:
+        """The server records a success itself; agents then write newer failures to the file: the outage shows."""
+        import subprocess
+        import sys
+
+        from sova.ipc.notifications import push_status, record_push_result
+
+        (tmp_path / ".claude").mkdir()
+        with patch("sova.ipc.notifications._record_in_file", side_effect=PermissionError("read-only")):
+            record_push_result(tmp_path, True)  # kept in this process's memory only
+        script = (
+            "import sys; from pathlib import Path; from sova.ipc.notifications import record_push_result; "
+            "[record_push_result(Path(sys.argv[1]), False) for _ in range(3)]"
+        )
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [repo_root, os.environ.get("PYTHONPATH")]))}
+        subprocess.run([sys.executable, "-c", script, str(tmp_path)], check=True, timeout=60, env=env)
+
+        status = push_status(tmp_path, _ntfy_config())
+        assert status["consecutive_failures"] == 3
+        assert status["last_failure_at"] > status["last_success_at"]
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            b'{"consecutive_failures": Infinity}',
+            b'{"consecutive_failures": 2, "last_failure_at": "2026-01-01T00:00:00"}',
+        ],
+        ids=["infinite-count", "naive-timestamp"],
+    )
+    def test_oddly_damaged_state_files_never_raise(self, tmp_path: Path, content: bytes) -> None:
+        from sova.ipc.notifications import PUSH_STATE_FILENAME, push_status, record_push_result
+
+        state_file = tmp_path / ".claude" / "agent-control" / PUSH_STATE_FILENAME
+        state_file.parent.mkdir(parents=True)
+        state_file.write_bytes(content)
+        with patch("sova.ipc.notifications._record_in_file", side_effect=PermissionError("read-only")):
+            record_push_result(tmp_path, True)  # an aware in-memory stamp to merge against the file's
+
+        status = push_status(tmp_path, _ntfy_config())
+
+        assert isinstance(status["consecutive_failures"], int)
+        assert record_push_result(tmp_path, False) >= 1
+
+    def test_a_held_state_file_lock_times_out_instead_of_blocking(self, tmp_path: Path) -> None:
+        import fcntl
+
+        from sova.ipc.notifications import PUSH_STATE_FILENAME, record_push_result
+
+        state_file = tmp_path / ".claude" / "agent-control" / PUSH_STATE_FILENAME
+        state_file.parent.mkdir(parents=True)
+        with state_file.open("wb") as holder:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+            with patch.object(notifications_mod, "_STATE_LOCK_TIMEOUT_SECONDS", 0.1):
+                started = time.monotonic()
+                # The outcome falls back to this process's memory, so the caller still gets a count.
+                assert record_push_result(tmp_path, False) == 1
+                assert time.monotonic() - started < 2
+
+    async def test_a_state_write_that_outlasts_its_budget_does_not_hold_the_delivery(self, tmp_path: Path) -> None:
+        import threading
+
+        from sova.ipc.notifications import _deliver_ntfy
+
+        release = threading.Event()
+        config = _ntfy_config(desktop=True)
+        try:
+            with (
+                patch("sova.ipc.notifications.send_ntfy_notification", new=AsyncMock(return_value=SendOutcome.SENT)),
+                patch("sova.ipc.notifications.record_push_result", side_effect=lambda *_a: release.wait(5)),
+                patch.object(notifications_mod, "_STATE_FILE_BUDGET_SECONDS", 0.05),
+            ):
+                started = time.monotonic()
+                delivered = await _deliver_ntfy(
+                    config, "T", "Body", kind=NotificationKind.FAILED, click_url="", project_dir=tmp_path
+                )
+        finally:
+            release.set()
+
+        assert delivered is True
+        assert time.monotonic() - started < 2
+
+    def test_a_damaged_state_file_starts_the_record_over(self, tmp_path: Path) -> None:
+        from sova.ipc.notifications import PUSH_STATE_FILENAME, push_status, record_push_result
+
+        state_file = tmp_path / ".claude" / "agent-control" / PUSH_STATE_FILENAME
+        state_file.parent.mkdir(parents=True)
+        state_file.write_text("{not json", encoding="utf-8")
+
+        assert push_status(tmp_path, _ntfy_config())["consecutive_failures"] == 0
+        assert record_push_result(tmp_path, False) == 1
+
+    def test_concurrent_writers_never_lose_a_count(self, tmp_path: Path) -> None:
+        """Every agent process records into one file; two failing at once must both count (the flock)."""
+        import subprocess
+        import sys
+
+        from sova.ipc.notifications import push_status
+
+        (tmp_path / ".claude").mkdir()
+        script = (
+            "import sys; from pathlib import Path; from sova.ipc.notifications import record_push_result; "
+            "[record_push_result(Path(sys.argv[1]), False) for _ in range(10)]"
+        )
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [repo_root, os.environ.get("PYTHONPATH")]))}
+        workers = [subprocess.Popen([sys.executable, "-c", script, str(tmp_path)], env=env) for _ in range(4)]
+        for worker in workers:
+            assert worker.wait(timeout=120) == 0
+
+        assert push_status(tmp_path, _ntfy_config())["consecutive_failures"] == 40
+
+    def test_a_state_file_that_is_not_utf8_starts_the_record_over(self, tmp_path: Path) -> None:
+        """The writer decodes like the reader: a corrupt byte must not freeze the counters or skip the fallback."""
+        from sova.ipc.notifications import PUSH_STATE_FILENAME, push_status, record_push_result
+
+        state_file = tmp_path / ".claude" / "agent-control" / PUSH_STATE_FILENAME
+        state_file.parent.mkdir(parents=True)
+        state_file.write_bytes(b"\xff\xfe")
+
+        assert push_status(tmp_path, _ntfy_config())["consecutive_failures"] == 0
+        assert record_push_result(tmp_path, False) == 1
+        assert push_status(tmp_path, _ntfy_config())["consecutive_failures"] == 1
+        assert json.loads(state_file.read_text(encoding="utf-8"))["consecutive_failures"] == 1
+
+    def test_an_unwritable_state_file_still_shows_this_processs_failures(
+        self, push_states: dict, tmp_path: Path
+    ) -> None:
+        """The outcome kept in memory must reach health and the phone page, not the stale file contents."""
+        from sova.ipc.notifications import PUSH_STATE_FILENAME, push_status, record_push_result
+
+        state_file = tmp_path / ".claude" / "agent-control" / PUSH_STATE_FILENAME
+        state_file.parent.mkdir(parents=True)
+        assert record_push_result(tmp_path, True) == 0
+        with patch("sova.ipc.notifications._record_in_file", side_effect=PermissionError("read-only")):
+            assert record_push_result(tmp_path, False) == 1
+            assert record_push_result(tmp_path, False) == 2
+
+        status = push_status(tmp_path, _ntfy_config())
+        assert status["consecutive_failures"] == 2
+        assert status["last_failure_at"] is not None
+        assert status["last_success_at"] is not None
+
+    def test_worst_case_retry_sequence_fits_the_default_drain_wait(self) -> None:
+        """A short-lived command drains before exiting; the whole task must fit, banner and state file included."""
+        from sova.ipc.notifications import (
+            _DESKTOP_FALLBACK_BUDGET_SECONDS,
+            _DRAIN_TIMEOUT_SECONDS,
+            _NTFY_ATTEMPT_TIMEOUT_SECONDS,
+            _NTFY_ATTEMPTS,
+            _NTFY_RETRY_DELAYS_SECONDS,
+            _NTFY_WORST_CASE_SECONDS,
+            _STATE_FILE_BUDGET_SECONDS,
+            _STATE_LOCK_TIMEOUT_SECONDS,
+        )
+
+        assert _NTFY_WORST_CASE_SECONDS == _NTFY_ATTEMPTS * _NTFY_ATTEMPT_TIMEOUT_SECONDS + sum(
+            _NTFY_RETRY_DELAYS_SECONDS
+        )
+        assert _STATE_LOCK_TIMEOUT_SECONDS < _STATE_FILE_BUDGET_SECONDS
+        worst = _NTFY_WORST_CASE_SECONDS + _STATE_FILE_BUDGET_SECONDS + _DESKTOP_FALLBACK_BUDGET_SECONDS
+        assert worst < _DRAIN_TIMEOUT_SECONDS
+
+
 class TestTokenAbsentFromRenderedLogs:
     """Run the failure branch through the project's real logging config and inspect the rendered output.
 
@@ -438,7 +897,9 @@ class TestNtfyConfig:
 
     async def test_padded_mixed_case_events_still_fire(self) -> None:
         config = _ntfy_config(ntfy_events=["Failed", " needs_human"])
-        with patch("sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock) as mock_ntfy:
+        with patch(
+            "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
+        ) as mock_ntfy:
             notify(config, "SOVA", "Body", kind=NotificationKind.FAILED)
             await _drain()
 
@@ -1136,7 +1597,9 @@ class TestWorkflowEngineKinds:
 
         with (
             patch("sova.ipc.notifications.send_desktop_notification", new_callable=AsyncMock) as desktop,
-            patch("sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock) as ntfy,
+            patch(
+                "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
+            ) as ntfy,
         ):
             with patch("sova.core.steps.spec.invoke", new_callable=AsyncMock, return_value=llm_result):
                 result = await WorkflowEngine(steps=[SpecStep()], ctx=ctx).run()
@@ -1187,7 +1650,9 @@ class TestWorkflowEngineKinds:
 
         with (
             patch("sova.ipc.notifications.send_desktop_notification", new_callable=AsyncMock) as desktop,
-            patch("sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock) as ntfy,
+            patch(
+                "sova.ipc.notifications.send_ntfy_notification", new_callable=AsyncMock, return_value=SendOutcome.SENT
+            ) as ntfy,
         ):
             result = await WorkflowEngine(steps=[step], ctx=ctx).run()
             assert result.final_status == "done"
@@ -1378,6 +1843,32 @@ class TestWorkflowEngineKinds:
 
         assert await _engine_announced_pause(result.task_run_id, tmp_path) is False
 
+    @pytest.mark.parametrize("drained", [True, False])
+    async def test_a_failed_step_drains_its_push_before_the_run_returns(self, engine_parts, drained: bool) -> None:
+        """The failure is already marked announced, so its push must finish its retries before `sova run` exits."""
+        from sova.core.workflow import WorkflowEngine
+
+        ctx, _ = engine_parts
+        step = _OutcomeStep.make("boom", {"success": False, "error": "it broke"})
+        order: list[str] = []
+
+        async def drain() -> bool:
+            order.append("drain")
+            return drained
+
+        with (
+            patch("asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.workflow.notify", side_effect=lambda *_a, **_k: order.append("notify")),
+            patch("sova.core.workflow.drain_notifications", new=drain),
+            patch("sova.core.workflow.log") as log,
+        ):
+            result = await WorkflowEngine(steps=[step], ctx=ctx).run()
+
+        assert result.final_status == "failed"
+        assert order[:2] == ["notify", "drain"]
+        undrained = [c for c in log.warning.call_args_list if c.args[:1] == ("workflow.failure_notice_undrained",)]
+        assert bool(undrained) is not drained
+
     async def test_an_unreadable_pause_marker_reads_as_not_announced(self, tmp_path: Path) -> None:
         from sqlalchemy.exc import SQLAlchemyError
 
@@ -1395,7 +1886,9 @@ class TestWorkflowEngineKinds:
         task = asyncio.ensure_future(gate.wait())
         notifications._background_tasks.add(task)
         try:
-            assert await notifications.drain_notifications(timeout=0.01) is False
+            with patch.object(notifications, "_DRAIN_TIMEOUT_SECONDS", 0.01):
+                assert await notifications.drain_notifications() is False
+            assert not task.done(), "a timed-out drain must leave the queued send running"
             gate.set()
             assert await notifications.drain_notifications() is True
         finally:
