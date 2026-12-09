@@ -7,11 +7,17 @@ from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.git import operations as git_ops
 from sova.git.operations import DivergenceCheck, DivergenceStatus
 from sova.utils.logging import get_logger
+from sova.utils.retry import retry_async
 from sova.utils.shell import run
 
 log = get_logger(component="step.push")
 
 _MAX_LOGGED_DROPPED_COMMITS = 20
+_PUSH_ATTEMPTS = 2
+
+
+class _RemoteMovedError(Exception):
+    """The remote branch moved between a rejected force push and its retry. Not a RuntimeError, so never retried."""
 
 
 def _capped_commit_list(dropped: list[str]) -> list[str]:
@@ -60,35 +66,43 @@ class PushStep(BaseStep):
         # that must surface as a clear error instead of a second attempt. A
         # plain push (ANCESTOR) that gets rejected is never retried into a
         # force for the same reason.
-        error = ""
-        first_lease: str | None = None
-        for attempt in range(2):
+        leases: list[str | None] = []  # the lease each attempt observed, the first one included
+        forced = False
+
+        async def _attempt() -> DivergenceCheck | None:
+            nonlocal forced
             force, lease_sha, divergence = await self._resolve_force(ctx)
-            if attempt == 0:
-                first_lease = lease_sha
-            elif lease_sha != first_lease:
-                error = (
+            if leases and lease_sha != leases[0]:
+                raise _RemoteMovedError(
                     f"origin/{ctx.branch_name} moved during push retry "
-                    f"({first_lease} -> {lease_sha}); refusing to force-push over a concurrent writer"
+                    f"({leases[0]} -> {lease_sha}); refusing to force-push over a concurrent writer"
                 )
-                break
-            try:
-                await self._push(ctx, force=force, lease_sha=lease_sha, no_verify=no_verify)
-            except RuntimeError as exc:
-                error = str(exc)
-                if attempt == 1 or not force or not git_ops.is_push_rejection(error):
-                    break
-                log.warning("step.push.rejected_retrying", branch=ctx.branch_name, error=error[:200])
-                continue
+            leases.append(lease_sha)
+            forced = force
+            await self._push(ctx, force=force, lease_sha=lease_sha, no_verify=no_verify)
+            return divergence if force else None
 
-            # Only announce dropped commits once the push has actually taken
-            # effect: emitting on the decision instead of the outcome would
-            # report discards for a push a concurrent writer just rejected.
-            if force and divergence is not None:
-                await self._log_dropped_commits(ctx, divergence)
-            return StepResult(success=True, summary=f"Pushed {ctx.branch_name}")
+        def _log_retry(_attempt: int, exc: BaseException, _delay: float) -> None:
+            log.warning("step.push.rejected_retrying", branch=ctx.branch_name, error=str(exc)[:200])
 
-        return StepResult(success=False, summary="Push failed", error=error)
+        try:
+            divergence = await retry_async(
+                _attempt,
+                attempts=_PUSH_ATTEMPTS,
+                base_delay=0,
+                retry_on=RuntimeError,
+                retry_if=lambda exc: forced and git_ops.is_push_rejection(str(exc)),
+                on_retry=_log_retry,
+            )
+        except (RuntimeError, _RemoteMovedError) as exc:
+            return StepResult(success=False, summary="Push failed", error=str(exc))
+
+        # Only announce dropped commits once the push has actually taken
+        # effect: emitting on the decision instead of the outcome would
+        # report discards for a push a concurrent writer just rejected.
+        if divergence is not None:
+            await self._log_dropped_commits(ctx, divergence)
+        return StepResult(success=True, summary=f"Pushed {ctx.branch_name}")
 
     async def _resolve_force(self, ctx: ExecutionContext) -> tuple[bool, str | None, DivergenceCheck | None]:
         """Decide whether this push needs --force-with-lease.

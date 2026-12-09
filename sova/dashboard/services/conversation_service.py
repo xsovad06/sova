@@ -48,6 +48,7 @@ from sova.llm.models import LLMResult, StreamEvent, resolve_model_alias
 from sova.utils.formatting import decimal_to_json, normalize_issue_key
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import quote_untrusted
+from sova.utils.retry import retry_async
 
 log = get_logger(component="dashboard.conversations")
 
@@ -938,6 +939,9 @@ async def _finish_turn(project_dir: Path, turn: _Turn, outcome: _Outcome, publis
         )
 
 
+_STORE_ATTEMPTS = 2
+
+
 async def _store_with_retry(project_dir: Path, turn: _Turn, content: str, outcome: _Outcome) -> None:
     """Store the terminal answer, once more on a failure; when both fail, report the turn as failed, not finished.
 
@@ -945,16 +949,25 @@ async def _store_with_retry(project_dir: Path, turn: _Turn, content: str, outcom
     is failed best-effort (startup recovery is the backstop) and *outcome* says so, so the announced end matches
     what a reload will show instead of claiming the stored status.
     """
-    for attempt in (1, 2):
-        try:
-            await _store_answer(
+
+    def _log_store_failure(attempt: int, *_retry: object) -> None:
+        log.warning(
+            "conversation.store_answer_failed", conversation=turn.conversation_id, attempt=attempt, exc_info=True
+        )
+
+    try:
+        await retry_async(
+            lambda: _store_answer(
                 project_dir, turn, content, outcome.status, outcome.error, outcome.cost, outcome.session
-            )
-            return
-        except Exception:  # noqa: BLE001 (the turn must still end: it is retried, then reported as failed)
-            log.warning(
-                "conversation.store_answer_failed", conversation=turn.conversation_id, attempt=attempt, exc_info=True
-            )
+            ),
+            attempts=_STORE_ATTEMPTS,
+            base_delay=0,
+            retry_on=Exception,
+            on_retry=_log_store_failure,
+        )
+        return
+    except Exception:  # noqa: BLE001 (the turn must still end: it is retried, then reported as failed)
+        _log_store_failure(_STORE_ATTEMPTS)
     outcome.status = MessageStatus.FAILED
     outcome.error = _NOT_SAVED_REASON
     await _fail_unowned_answer(project_dir, turn.message_id, _NOT_SAVED_REASON)

@@ -12,7 +12,6 @@ warning spam).
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import time
@@ -27,6 +26,7 @@ from sova.llm.errors import LLMTimeoutError
 from sova.supervisor.decisions import resolve_project_slug
 from sova.utils.json import extract_json
 from sova.utils.logging import get_logger
+from sova.utils.retry import retry_async
 from sova.work.feed import FeedEventSeverity, emit_safe
 from sova.work.pr_state import list_open_prs_with_state
 
@@ -504,11 +504,13 @@ class SupervisorPlanner:
     @runs_as_role("planner")
     async def _call_llm(self, system_prompt: str, user_prompt: str, model: str) -> dict | None:
         max_attempts = self._config.supervisor.planner_max_attempts
-        backoff = self._config.supervisor.planner_retry_backoff_seconds
 
-        for attempt in range(max_attempts):
-            try:
-                result = await invoke(
+        def _log_retry(attempt: int, _exc: BaseException, delay: float) -> None:
+            log.warning("planner.llm_timeout_retry", attempt=attempt, max_attempts=max_attempts, delay_s=delay)
+
+        try:
+            result = await retry_async(
+                lambda: invoke(
                     user_prompt,
                     model=model,
                     task_type="planner",
@@ -516,44 +518,37 @@ class SupervisorPlanner:
                     max_tokens=_MAX_TOKENS,
                     timeout=self._config.supervisor.planner_timeout_seconds,
                     cwd=self._project_dir,
-                )
-                json_str = extract_json(result.text)
-                if not json_str:
-                    log.warning("planner.no_json_found", response_preview=result.text[:200])
-                    return None
-                parsed = json.loads(json_str)
-                self._record_outcome("success")
-                return parsed
-            except json.JSONDecodeError as exc:
-                log.warning("planner.parse_error", raw_response=str(exc)[:200])
+                ),
+                attempts=max_attempts,
+                base_delay=self._config.supervisor.planner_retry_backoff_seconds,
+                retry_on=LLMTimeoutError,
+                on_retry=_log_retry,
+            )
+            json_str = extract_json(result.text)
+            if not json_str:
+                log.warning("planner.no_json_found", response_preview=result.text[:200])
                 return None
-            except LLMTimeoutError as exc:
-                final_error = _sanitize_error(str(exc))
-                attempt_number = attempt + 1
-                if attempt_number < max_attempts:
-                    delay = backoff * (2**attempt)
-                    log.warning(
-                        "planner.llm_timeout_retry",
-                        attempt=attempt_number,
-                        max_attempts=max_attempts,
-                        delay_s=delay,
-                    )
-                    await asyncio.sleep(delay)
-                    continue
-                log.warning("planner.llm_call_exhausted", attempts=max_attempts, final_error=final_error)
-                self._record_outcome("failure")
-                emit_safe(
-                    "Supervisor planner failed after retries",
-                    severity=FeedEventSeverity.warning,
-                    detail=f"Planner LLM timed out after {max_attempts} attempts: {final_error}",
-                    category="planner",
-                    metadata={"attempts": max_attempts, "final_error": final_error},
-                )
-                return None
-            except Exception:  # noqa: BLE001 (LLM call and JSON parse both fail here; either falls back to deterministic mode)
-                log.warning("planner.llm_call_error", exc_info=True)
-                return None
-        return None
+            parsed = json.loads(json_str)
+        except json.JSONDecodeError as exc:
+            log.warning("planner.parse_error", raw_response=str(exc)[:200])
+            return None
+        except LLMTimeoutError as exc:
+            final_error = _sanitize_error(str(exc))
+            log.warning("planner.llm_call_exhausted", attempts=max_attempts, final_error=final_error)
+            self._record_outcome("failure")
+            emit_safe(
+                "Supervisor planner failed after retries",
+                severity=FeedEventSeverity.warning,
+                detail=f"Planner LLM timed out after {max_attempts} attempts: {final_error}",
+                category="planner",
+                metadata={"attempts": max_attempts, "final_error": final_error},
+            )
+            return None
+        except Exception:  # noqa: BLE001 (LLM call and JSON parse both fail here; either falls back to deterministic mode)
+            log.warning("planner.llm_call_error", exc_info=True)
+            return None
+        self._record_outcome("success")
+        return parsed
 
     def _record_outcome(self, event_type: str) -> None:
         """Record a planner success/failure outcome for the dashboard health widget.

@@ -161,6 +161,13 @@ Two modes in `sova/utils/shell.py`:
 - `subprocess_error()` factory truncates stderr to 500 chars
 - Always catch `ProcessLookupError` when calling `proc.kill()`: the process may already be dead; for `os.killpg` also catch `PermissionError` (macOS, zombie leader) and log it at debug
 
+## Retrying Transient Failures
+
+Retry a transient failure raised as an exception (a locked database, a 429, a timed-out call) with `sova/utils/retry.py:retry_async(fn, *, attempts, base_delay, retry_on)`, never a hand-written `for attempt in` loop. It waits `base_delay * 2 ** (attempt - 1)` with equal jitter (half to all of it) between tries, retries only `retry_on` (narrowed by `retry_if`), and re-raises the last attempt's exception unchanged, so the caller keeps its own fail-open or fail-closed policy. Log each retry through `on_retry`, which runs inside the `except` block (`exc_info=True` works); tests patch `sova.utils.retry.asyncio.sleep` or set the caller's delay constant to 0.
+
+- Not a retry: a loop that re-prompts an LLM with the previous attempt's error (`schema_validation`, `panel_review`, the bounded fix loops in `monitor_ci`, `validate` and `rebase`), a poll that waits for a state (`pr_phases` mergeability), and an `IntegrityError` upsert race. Those keep their own loops.
+- A retry decided on a returned result rather than an exception keeps its loop: `_run_gh_read()` in `sova/git/pr.py` (a transport failure, `ShellResult.is_network_unreachable`) and the ntfy push in `sova/ipc/notifications.py` (`SendOutcome.RETRYABLE`, fixed delays). A `gh` write is never retried, and a new `gh` wrapper decides per caller.
+
 ## Step-Level Retry
 
 `WorkflowEngine._execute_with_retries()` handles bounded retries:

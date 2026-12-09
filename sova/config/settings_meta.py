@@ -2074,8 +2074,8 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "supervisor.planner_retry_backoff_seconds",
         "Planner retry backoff (seconds)",
-        "Base delay between planner retry attempts; doubles after each attempt (backoff_seconds * 2^attempt). "
-        "0 retries immediately with no delay.",
+        "Base delay between planner retry attempts; doubles after each attempt, and each wait is jittered to "
+        "between half and all of it. 0 retries immediately with no delay.",
         "supervisor",
         "number",
     ),

@@ -246,15 +246,16 @@ class TestCallLLMRetry:
                 new_callable=AsyncMock,
                 side_effect=[LLMTimeoutError("timed out"), LLMTimeoutError("timed out"), mock_result],
             ) as mock_invoke,
-            patch("sova.supervisor.planner.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            patch("sova.utils.retry.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
         ):
             result = await planner._call_llm("system", "user", _DEFAULT_MODEL)
 
         assert result == {"reasoning": "ok", "actions": []}
         assert mock_invoke.call_count == 3
         assert mock_sleep.call_count == 2
-        assert mock_sleep.call_args_list[0].args[0] == 1.0
-        assert mock_sleep.call_args_list[1].args[0] == 2.0
+        # Exponential from planner_retry_backoff_seconds (1.0), with equal jitter (sova.utils.retry.backoff_delay)
+        assert 0.5 <= mock_sleep.call_args_list[0].args[0] <= 1.0
+        assert 1.0 <= mock_sleep.call_args_list[1].args[0] <= 2.0
 
     async def test_planner_call_llm_no_retry_on_parse_failure(self, planner: SupervisorPlanner) -> None:
         from sova.llm.errors import LLMInvocationError
@@ -278,7 +279,7 @@ class TestCallLLMRetry:
                 new_callable=AsyncMock,
                 side_effect=LLMTimeoutError("timed out"),
             ) as mock_invoke,
-            patch("sova.supervisor.planner.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.utils.retry.asyncio.sleep", new_callable=AsyncMock),
         ):
             result = await planner._call_llm("system", "user", _DEFAULT_MODEL)
 
@@ -294,7 +295,7 @@ class TestCallLLMRetry:
                 new_callable=AsyncMock,
                 side_effect=LLMTimeoutError("timed out"),
             ),
-            patch("sova.supervisor.planner.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.utils.retry.asyncio.sleep", new_callable=AsyncMock),
             patch("sova.supervisor.planner.emit_safe") as mock_emit,
         ):
             result = await planner._call_llm("system", "user", _DEFAULT_MODEL)
@@ -327,7 +328,7 @@ class TestCallLLMRetry:
                 new_callable=AsyncMock,
                 side_effect=LLMTimeoutError("timed out"),
             ),
-            patch("sova.supervisor.planner.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.utils.retry.asyncio.sleep", new_callable=AsyncMock),
             patch.object(planner, "_record_outcome") as mock_record,
         ):
             await planner._call_llm("system", "user", _DEFAULT_MODEL)
