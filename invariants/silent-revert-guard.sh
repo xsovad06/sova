@@ -84,14 +84,17 @@ MIN_LINE_LENGTH=8
 # Measured over the last 600 commits: core (199 commits) and dashboard (130)
 # each delete lines across tests/, sova/dashboard, sova/supervisor, sova/roles
 # and more, so a path map for them would either flag routine commits or be so
-# wide it constrains nothing.
+# wide it constrains nothing. The cli scope owns the rendered copies of
+# sova/commands/data/commands/, so regenerating them stays in scope.
+# sova/core/steps/commit_convention.py:SCOPE_PATHS mirrors this map (a test keeps
+# them equal) to pick a PR title scope that covers the PR's deletions.
 
 scope_paths() {
   case "$1" in
     core | dashboard) echo "*" ;;
     adapters) echo "sova/adapters/" ;;
     awareness) echo "sova/awareness/" ;;
-    cli) echo "sova/cli/ sova/commands/data/commands/ .github/" ;;
+    cli) echo "sova/cli/ sova/commands/data/commands/ .claude/commands/ .agents/skills/ plugins/sova/ .github/" ;;
     commands) echo ".claude/commands/ .agents/ plugins/ sova/commands/ .claude-plugin/" ;;
     config) echo "sova/config/ sova/settings/ sova/dashboard/ sova/llm/ sova.toml sova.toml.default" ;;
     db) echo "sova/db/" ;;

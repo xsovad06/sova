@@ -194,6 +194,18 @@ class TestScopeAndProse:
         repo.commit("fix(db,ipc): cleanup")
         assert repo.run(GUARD).returncode == 0
 
+    def test_cli_owns_the_rendered_command_copies(self, repo: InvariantRepo) -> None:
+        """Regenerating .claude/commands/ and .agents/skills/ from sova/commands/data/commands/ is cli work (#1650)."""
+        copies = (".claude/commands/address-pr.md", ".agents/skills/sova-address-pr/SKILL.md")
+        for path in copies:
+            seed_on_main(repo, path, 120)
+        repo.start_branch()
+        for path in copies:
+            repo.write(path, lines(20))
+        repo.commit("refactor(cli): trim the address-pr command")
+        result = repo.run(GUARD)
+        assert result.returncode == 0, result.stdout
+
     def test_generated_files_are_exempt(self, seeded: Seeded) -> None:
         repo = rewrite_on_branch(
             seeded,
