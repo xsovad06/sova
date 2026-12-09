@@ -1281,6 +1281,14 @@ REGISTRY: list[SettingMeta] = [
         "number",
         requires_restart=True,
     ),
+    SettingMeta(
+        "server.db_backup_generations",
+        "Daily database backups kept",
+        "How many daily SQLite backups (sova.db.daily, sova.db.daily.1, ...) the server keeps (default 7, at least 1). "
+        "A lower value removes the surplus at the next daily backup. The pre-migration backup is separate.",
+        "server",
+        "number",
+    ),
     # External Reviews
     SettingMeta(
         "external_reviews.enabled",

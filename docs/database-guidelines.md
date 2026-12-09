@@ -316,6 +316,64 @@ that is not a SOVA project at all, just because a read-only diagnostic command w
 `status` additionally checks the file exists before creating an engine against it, so it never
 even opens a connection to a path with no database file.
 
+### Daily backups and `sova db restore`
+
+The server backs up every project's SQLite database once a day from `_periodic_recovery_loop`
+(`sova/dashboard/app.py`, every 5 minutes), through `maintenance_service.run_daily_upkeep()` and
+`sova/db/backup.py:run_daily_backup()`. The hub does it for each registered project, each with its own
+config. Backups go beside the database: `.claude/sova.db.daily` (newest), `sova.db.daily.1`, and so on,
+keeping `server.db_backup_generations` of them (default 7, at least 1; a lower value removes the surplus
+at the next backup). They use the same Online Backup API write as the pre-migration backup
+(`session._write_backup_sync()`, mode 0600, under `_migration_lock`), but in their own slots, so they
+never rotate `.db.bak` and `.db.bak.1`. The new copy is written to `sova.db.daily.tmp` and the slots rotate
+only after the write succeeded, so a failed backup (`daily_backup.failed` in the log, retried on the next
+pass) leaves every older generation in place. The last-run time is the newest backup's mtime rather than a
+stored date: a restart loop backs up at most once a day, and a server that was down for days backs up on
+its first pass. A missing, empty or non-SQLite database is skipped with an info log. The same pass runs the
+three retention cleanups (`cleanup_old_output()` with `output.retention_days`, the feed's
+`prune_old_events()` with `feed.retention_days`, `cleanup_old_resources()`) once a day; they also run at
+startup, so their clock is kept in memory and a restart starts it over. Each helper returns None when it failed
+(never 0, a successful empty prune), and the clock advances only when all three succeeded, so a failed prune is
+retried on the next pass (`daily_retention.incomplete` in the log) rather than a day later.
+
+`sova db restore <backup> [--project DIR] [--yes]` replaces the database with a backup file (any of the
+files above, a `sova db backup` copy, or a file kept elsewhere; a relative or symlinked path is resolved):
+
+1. It refuses while a SOVA server is running: this project's own server or the multi-project hub (their PID
+   files), or anything listening on the configured `server.host:server.port`. Stop it with
+   `sova server stop` first. A standalone agent that is mid-write is also refused (a no-wait `BEGIN EXCLUSIVE`
+   on the live file fails, and the command says to stop the agent); an agent holding the file idle is not
+   detected, so stop agents first, and the pre-restore copy below covers that mistake.
+2. It checks the file is a regular SQLite database that passes `PRAGMA quick_check`, opened read-only, and
+   reads its `alembic_version`. A revision this code does not know means the backup was written by a newer
+   SOVA, which this checkout cannot migrate and may not read: the command says so and restores only with
+   `--yes`. So does a file with no `alembic_version` table at all (it may be another application's SQLite
+   file): the command warns that it is not known to be a SOVA database and restores only with `--yes`. An
+   older known revision is fine: the next server start migrates it to head.
+3. Under the migration lock it copies the backup (opened read-only, so the backup file is never changed) to
+   `sova.db.restore.tmp`, renames an earlier `sova.db.pre-restore` to `sova.db.pre-restore.<UTC timestamp>` so a
+   second restore never loses the database the first kept (the newest five of these are kept, older ones are
+   deleted), and keeps the current database as `sova.db.pre-restore`. If keeping the current database fails, the
+   earlier copy is renamed back, so `sova.db.pre-restore` is never left missing. Only a file SQLite reports as not a database (`SQLITE_NOTADB`) or as malformed (`SQLITE_CORRUPT`, which a
+   truncated file reports) is kept as a byte copy at 0600, with its `-wal` and `-shm` copied beside it as `sova.db.pre-restore-wal` and `-shm`; any other SQLite
+   error (a locked database, a disk I/O error) aborts the restore with the live database untouched, and the
+   command exits 1 with a one-line message rather than a traceback. It then
+   deletes the live `-wal` and `-shm` sidecars (so SQLite cannot replay a stale log onto the restored file) and
+   moves the copy into place with `os.replace`, so a crash leaves either the old or the new file, never half of
+   one. A failure after that swap (setting the file's mode, pruning old pre-restore copies) is logged
+   (`restore.housekeeping_failed`) and never reported as a failed restore. To undo a restore, restore
+   `sova.db.pre-restore`.
+
+Like `sova db backup`, it reports SQLite-only and exits 1 against PostgreSQL.
+
+To roll back past a migration (a release whose migration broke something, or a downgrade to an older
+release): stop the server, check out the older release, and restore the backup taken before the migration
+ran, `sova db restore .claude/sova.db.bak` (or a daily backup older than the upgrade). Then start the
+server. Rows written since that backup are lost from the live database but stay in `sova.db.pre-restore`.
+Restoring a backup from before the migration while still on the new release also works: the next start
+runs the migration again. Do not start an older release against a database already migrated past its head;
+it cannot downgrade the schema itself, which is what the `--yes` warning above guards against.
+
 ### SQLite foreign keys
 
 `_register_sqlite_pragmas()`'s connect listener sets `PRAGMA foreign_keys=ON`, so
