@@ -47,7 +47,7 @@ import asyncio
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from sova.config.loader import load_config
 from sova.llm.errors import ComponentMisconfiguredError
@@ -58,6 +58,32 @@ if TYPE_CHECKING:
     from sova.config.models import ProjectConfig
 
 log = get_logger(component="dashboard.models")
+
+
+class AvailableModel(TypedDict):
+    """One model entry of ``GET /models/available`` (``_serialize_model()``)."""
+
+    id: str
+    family: str
+    display_name: str
+    tier: str
+
+
+class AvailableModelsResponse(TypedDict):
+    """``GET /models/available``: one layer's models and where they came from.
+
+    ``honours_model_override`` is on the runtime layer only (``None`` when no runtime could be built).
+    """
+
+    layer: str
+    provider_identity: str
+    models: list[AvailableModel]
+    source: str
+    detail: str
+    cached_at: str
+    cached: bool
+    honours_model_override: NotRequired[bool | None]
+
 
 # 10 minutes: long enough that a dropdown polling periodically doesn't pay
 # config-load/provider-construction cost every time, short enough that a
@@ -136,7 +162,7 @@ class ModelsRefreshRateLimitedError(Exception):
         super().__init__(f"Refresh rate-limited; retry after {self.retry_after_seconds}s")
 
 
-def _serialize_model(model: ModelInfo) -> dict:
+def _serialize_model(model: ModelInfo) -> AvailableModel:
     """Project a ModelInfo onto the fields this endpoint contracts to expose.
 
     An explicit literal rather than a dataclass dump: ``source`` is aggregated
@@ -171,7 +197,7 @@ def _aggregate_source(models: list[ModelInfo]) -> str:
 
 def _build_result(
     provider_identity: str, models: list[ModelInfo], *, layer: str, detail: str = "", source: str | None = None
-) -> dict:
+) -> AvailableModelsResponse:
     """Build a freshly enumerated payload.
 
     ``cached`` is part of the stored value so a cache read only has to
@@ -204,7 +230,9 @@ def _check_refresh_rate_limit(cache_key: str, now: float) -> None:
         raise ModelsRefreshRateLimitedError(_REFRESH_MIN_INTERVAL - (now - last_refresh))
 
 
-async def get_available_models(project_dir: Path, *, layer: str = "llm", refresh: bool = False) -> dict:
+async def get_available_models(
+    project_dir: Path, *, layer: str = "llm", refresh: bool = False
+) -> AvailableModelsResponse:
     """Assemble the read-only available-models payload for the dashboard.
 
     Cached per layer and project directory for ``_MODELS_CACHE_TTL`` seconds,
@@ -249,7 +277,7 @@ async def get_available_models(project_dir: Path, *, layer: str = "llm", refresh
 
 async def _resolve_llm_models(
     cfg: ProjectConfig, project_dir: Path, *, refresh: bool, cache_key: str, now: float
-) -> dict:
+) -> AvailableModelsResponse:
     """Enumerate layer-2 (LLM provider) models. Runs with the per-project lock already held."""
     from sova.llm.backends import detect_backend
     from sova.llm.client import clear_enumeration
@@ -330,7 +358,9 @@ async def _resolve_llm_models(
     return result
 
 
-def _runtime_unavailable(provider_identity: str, detail: str, *, honours_model_override: bool | None = None) -> dict:
+def _runtime_unavailable(
+    provider_identity: str, detail: str, *, honours_model_override: bool | None = None
+) -> AvailableModelsResponse:
     """Report a runtime that could not be enumerated.
 
     There is no universal cross-runtime curated fallback to fall open to: a
@@ -348,7 +378,9 @@ def _runtime_unavailable(provider_identity: str, detail: str, *, honours_model_o
     return result
 
 
-async def _resolve_runtime_models(cfg: ProjectConfig, *, refresh: bool, cache_key: str, now: float) -> dict:
+async def _resolve_runtime_models(
+    cfg: ProjectConfig, *, refresh: bool, cache_key: str, now: float
+) -> AvailableModelsResponse:
     """Enumerate layer-1 (agent runtime) models. Runs with the per-project lock already held.
 
     Every failure path reports through ``_runtime_unavailable()``; see its

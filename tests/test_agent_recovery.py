@@ -1841,6 +1841,21 @@ class TestGetInterruptedRunsAndTotal:
         assert len(runs) == 2
         assert total == 3
 
+    async def test_since_narrows_the_window_for_runs_and_total(self) -> None:
+        from sova.dashboard.services.run_service import get_interrupted_runs_and_total
+
+        now = datetime.now(timezone.utc)
+        session = await get_session()
+        async with session.begin():
+            session.add(
+                TaskRun(issue_number="70", role="developer", status="interrupted", ended_at=now - timedelta(hours=5))
+            )
+            session.add(TaskRun(issue_number="71", role="developer", status="interrupted", ended_at=now))
+
+        runs, total = await get_interrupted_runs_and_total(since=now - timedelta(hours=1))
+        assert [run["issue_number"] for run in runs] == ["71"]
+        assert total == 1
+
     async def test_excludes_runs_outside_recency_window(self) -> None:
         """A run interrupted long ago must not keep the banner permanently stuck."""
         from sova.dashboard.services.run_service import get_interrupted_runs_and_total

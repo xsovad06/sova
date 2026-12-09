@@ -17,10 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from sova.core.state import PHASE_ORDER, PHASE_TRANSITIONS, LifecyclePhase, PhaseStatus
+from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX
 from sova.db.models import IssueLifecycle, LifecyclePhaseRecord, TaskRun
 from sova.git.pr import get_pr_status
 from sova.ipc.control import EXIT_OUTCOME_UNKNOWN
-from sova.utils.formatting import iso_utc
+from sova.utils.formatting import as_utc, iso_utc
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.lifecycle")
@@ -112,8 +113,16 @@ async def get_lifecycle_for_issue(
 async def list_active_lifecycles(
     session: AsyncSession,
     project_slug: str = "",
-) -> list[IssueLifecycle]:
-    """List all non-terminal lifecycles for a project."""
+    *,
+    limit: int = LIST_LIMIT_DEFAULT,
+    since: datetime | None = None,
+) -> tuple[list[IssueLifecycle], bool]:
+    """List the project's non-terminal lifecycles, most recently updated first, and whether more were left out.
+
+    At most ``limit`` (capped at ``LIST_LIMIT_MAX``); ``since`` keeps those updated at or after it. One extra row is
+    read to tell a full page from a cut one, so the flag is exact.
+    """
+    page_size = min(limit, LIST_LIMIT_MAX)
     stmt = (
         select(IssueLifecycle)
         .options(selectinload(IssueLifecycle.phases))
@@ -122,9 +131,13 @@ async def list_active_lifecycles(
             IssueLifecycle.current_phase.notin_(_LIFECYCLE_TERMINAL),
         )
         .order_by(IssueLifecycle.updated_at.desc())
+        .limit(page_size + 1)
     )
+    if since is not None:
+        stmt = stmt.where(IssueLifecycle.updated_at >= as_utc(since))
     result = await session.execute(stmt)
-    return list(result.scalars().all())
+    rows = list(result.scalars().all())
+    return rows[:page_size], len(rows) > page_size
 
 
 # Phase queries (direct DB, avoids identity map staleness) -----------------

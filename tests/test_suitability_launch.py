@@ -19,7 +19,7 @@ import typer
 from httpx import ASGITransport, AsyncClient
 
 from sova.adapters.base import Task, TaskState
-from sova.config.models import ProjectConfig, RolesConfig
+from sova.config.models import DashboardConfig, LLMConfig, ProjectConfig, RolesConfig
 from sova.dashboard.services.batch_service import start_batch_run
 from sova.runs import approval as agent_approval
 from sova.runs import lifecycle as agent_lifecycle
@@ -92,7 +92,10 @@ def _tracker(
     else:
         adapter.get_task = AsyncMock(return_value=Task(id="7", title="t", labels=labels, state=state))
     record = MagicMock(suitability=local) if local else None
-    cfg = MagicMock(github_repo="o/r", roles=RolesConfig(nicknames=nicknames or {}))
+    # Real llm and dashboard sections: the complexity endpoint's typed response carries their string values.
+    cfg = MagicMock(
+        github_repo="o/r", roles=RolesConfig(nicknames=nicknames or {}), llm=LLMConfig(), dashboard=DashboardConfig()
+    )
     return (
         _patch_load_config(cfg),
         patch("sova.adapters.create_adapter", return_value=adapter),
@@ -806,7 +809,7 @@ class TestRouters:
         assert start.call_args.kwargs["override_suitability"] is False
 
     async def test_agents_start_forwards_the_override(self, client: AsyncClient) -> None:
-        start = AsyncMock(return_value={"status": "started", "run_id": 1})
+        start = AsyncMock(return_value={"status": "started", "run_id": 1, "pid": 4242, "role": "researcher"})
         with patch("sova.runs.lifecycle.start_agent", start):
             resp = await client.post(
                 "/api/agents/start", json={"issue": "7", "role": "researcher", "override_suitability": True}

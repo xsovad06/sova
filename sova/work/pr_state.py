@@ -13,8 +13,9 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
+from pydantic import ConfigDict, with_config
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.config.loader import load_config
@@ -34,6 +35,36 @@ if TYPE_CHECKING:
     from sova.ipc.handoff import DashboardHandoff
 
 log = get_logger(component="dashboard.pr_service")
+
+
+@with_config(ConfigDict(extra="allow"))
+class OpenPR(TypedDict):
+    """One open PR row (``_enrich_pr()``): the fields the PR tracker reads, declared with their types.
+
+    ``extra="allow"`` passes every other key the row carries (the rest of ``_enrich_pr()``'s fields, and any a
+    later helper adds) through to the wire untouched, so the schema documents the row without dropping a key. Every
+    field but ``number`` is ``NotRequired`` because a cached or synthetic row may lack it, and ``linked_issue`` is
+    an issue number or, on Jira, a key.
+    """
+
+    number: int
+    title: NotRequired[str]
+    url: NotRequired[str]
+    computed_state: NotRequired[str]
+    state_label: NotRequired[str]
+    state_color: NotRequired[str]
+    ci_status: NotRequired[str]
+    is_draft: NotRequired[bool]
+    author: NotRequired[str]
+    linked_issue: NotRequired[int | str | None]
+    age_seconds: NotRequired[int]
+
+
+class OpenPRsResponse(TypedDict):
+    """``GET /prs/open``: every open PR with its computed lifecycle state."""
+
+    prs: list[OpenPR]
+
 
 _JIRA_LINK_KEY_RE = re.compile(
     r"\[([A-Z][A-Z0-9]*-\d+)\]\(https?://[^\s)]+/browse/([A-Z][A-Z0-9]*-\d+)\)", re.IGNORECASE

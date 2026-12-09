@@ -986,6 +986,131 @@ async def test_get_all_agent_statuses_skips_run_that_raises(session: AsyncSessio
 
 
 @pytest.mark.asyncio
+async def test_get_unified_agents_bounds_external_runs_by_limit_and_since(session: AsyncSession, monkeypatch):
+    from sova.runs.lifecycle import get_unified_agents
+
+    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
+    monkeypatch.setattr("sova.runs.recovery._is_process_alive", lambda pid: True)
+    for minutes, issue in ((30, "120"), (20, "121"), (10, "122")):
+        session.add(
+            TaskRun(
+                issue_number=issue,
+                role="developer",
+                status="running",
+                pid=54400 + minutes,
+                started_at=NOW - timedelta(minutes=minutes),
+            )
+        )
+    await session.commit()
+
+    newest = await get_unified_agents(limit=2)
+    recent = await get_unified_agents(since=NOW - timedelta(minutes=25))
+
+    assert [a["issue"] for a in newest["agents"]] == ["122", "121"]
+    assert sorted(a["issue"] for a in recent["agents"]) == ["121", "122"]
+
+
+@pytest.mark.asyncio
+async def test_get_unified_agents_limit_counts_only_live_external_runs(session: AsyncSession, monkeypatch):
+    """A newer row whose pid died before the liveness sweep repaired it does not take an older live run's place."""
+    from sova.runs.lifecycle import get_unified_agents
+
+    monkeypatch.setattr("sova.runs.pool.list_all_pools", lambda: {})
+    dead_pids = {54611, 54612}
+    monkeypatch.setattr("sova.runs.recovery._is_process_alive", lambda pid: pid not in dead_pids)
+    for minutes, issue in ((30, "140"), (20, "141"), (12, "142"), (11, "143")):
+        session.add(
+            TaskRun(
+                issue_number=issue,
+                role="developer",
+                status="running",
+                pid=54600 + minutes,
+                started_at=NOW - timedelta(minutes=minutes),
+            )
+        )
+    await session.commit()
+
+    one = await get_unified_agents(limit=1)
+    three = await get_unified_agents(limit=3)
+
+    assert [a["issue"] for a in one["agents"]] == ["141"]
+    assert [a["issue"] for a in three["agents"]] == ["141", "140"]
+    # A cut list says so; a list holding every live run does not.
+    assert one["truncated"] is True
+    assert three["truncated"] is False
+
+
+@pytest.mark.asyncio
+async def test_live_external_runs_reads_dead_rows_in_pages_not_one_per_query(session: AsyncSession, monkeypatch):
+    """A small limit over many dead rows costs a few queries, not one per row: the page size is not the limit."""
+    from sova.db.limits import LIST_LIMIT_DEFAULT
+    from sova.runs import lifecycle
+
+    monkeypatch.setattr("sova.runs.recovery._is_process_alive", lambda pid: pid == 1)
+    dead = LIST_LIMIT_DEFAULT * 2
+    session.add_all(
+        TaskRun(issue_number=str(i), role="developer", status="running", pid=1000 + i, started_at=NOW)
+        for i in range(dead)
+    )
+    session.add(
+        TaskRun(issue_number="live", role="developer", status="running", pid=1, started_at=NOW - timedelta(hours=1))
+    )
+    await session.commit()
+
+    executed: list[object] = []
+    real_get_session = lifecycle.get_session
+
+    async def counting_session(**kwargs: object) -> object:
+        sess = await real_get_session(**kwargs)
+        real_execute = sess.execute
+
+        async def execute(*args: object, **kw: object) -> object:
+            executed.append(args[0])
+            return await real_execute(*args, **kw)
+
+        sess.execute = execute  # type: ignore[method-assign]
+        return sess
+
+    monkeypatch.setattr(lifecycle, "get_session", counting_session)
+    runs, truncated = await lifecycle._live_external_runs(Path("."), set(), limit=1, since=None)
+
+    assert [r.issue_number for r in runs] == ["live"]
+    assert truncated is False
+    assert len(executed) == 3  # two full pages of dead rows, then the short page holding the live run
+
+
+@pytest.mark.asyncio
+async def test_get_unified_agents_limit_counts_only_external_runs(session: AsyncSession, monkeypatch, tmp_path: Path):
+    """The pool's own run is never one of the ``limit`` external rows, so a newer pool run cannot hide a CLI run."""
+    import time
+
+    from sova.runs.lifecycle import get_unified_agents
+    from sova.runs.pool import AgentState, ProjectAgents
+
+    external = TaskRun(issue_number="130", role="developer", status="running", pid=54501, started_at=NOW)
+    pooled = TaskRun(
+        issue_number="131", role="developer", status="running", pid=54502, started_at=NOW + timedelta(minutes=1)
+    )
+    session.add_all([external, pooled])
+    await session.commit()
+    pa = ProjectAgents(project_dir=tmp_path, max_concurrent=2)
+    pa.agents[pooled.id] = AgentState(
+        run_id=pooled.id,
+        issue="131",
+        role="developer",
+        process=SimpleNamespace(pid=54502),
+        started_at=time.monotonic(),
+        project_dir=tmp_path,
+    )
+    monkeypatch.setattr("sova.runs.lifecycle.get_project_agents", lambda slug=None: pa)
+    monkeypatch.setattr("sova.runs.recovery._is_process_alive", lambda pid: True)
+
+    agents = (await get_unified_agents(limit=1))["agents"]
+
+    assert {(a["issue"], a["source"]) for a in agents} == {("131", "dashboard"), ("130", "external")}
+
+
+@pytest.mark.asyncio
 async def test_get_unified_agents_is_strict_subset_of_agent_status(session: AsyncSession, monkeypatch):
     """Mechanically verify the module docstring's claim: every field in a single
     get_unified_agents() agent dict (the /agents/active REST shape) must also appear on the
