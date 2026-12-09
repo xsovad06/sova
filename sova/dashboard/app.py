@@ -577,6 +577,19 @@ async def _startup_gc(project_dir: Path) -> None:
         log.warning("lifespan.gc_failed", exc_info=True)
 
 
+async def _step_retention_sweep(targets: list[tuple[Path, int]]) -> None:
+    """Prune each project's old step rows after startup, one project after another.
+
+    Run as a background task, not awaited by the lifespan: the first sweep after an upgrade can walk a long history,
+    and the dashboard must accept requests meanwhile. Each batch commits on its own, so a shutdown that cancels the
+    sweep loses at most the batch in flight, and the next start continues from there.
+    """
+    from sova.core.output import cleanup_old_step_executions
+
+    for project_dir, retention_days in targets:
+        await cleanup_old_step_executions(project_dir, retention_days)
+
+
 async def _shutdown_tasks(
     sweep_task: asyncio.Task,
     pr_throttle_tasks: list[asyncio.Task],
@@ -588,6 +601,7 @@ async def _shutdown_tasks(
     supervisor_daemons: list[SupervisorDaemon] | None = None,
     gc_task: asyncio.Task | None = None,
     merge_queue_tasks: list[asyncio.Task] | None = None,
+    step_sweep_task: asyncio.Task | None = None,
 ) -> None:
     """Cancel all background tasks during lifespan shutdown."""
     from sova.dashboard.routers.agents import _ws_manager
@@ -624,6 +638,8 @@ async def _shutdown_tasks(
         cancel_tasks.append(recovery_task)
     if gc_task is not None:
         cancel_tasks.append(gc_task)
+    if step_sweep_task is not None:
+        cancel_tasks.append(step_sweep_task)
     for t in cancel_tasks:
         t.cancel()
     await asyncio.gather(*cancel_tasks, return_exceptions=True)
@@ -839,6 +855,8 @@ def create_app(
         from sova.work.feed import get_feed_service
 
         gc_task: asyncio.Task | None = None
+        # Projects whose old step rows the background sweep prunes once startup is done (see _step_retention_sweep).
+        step_retention_targets: list[tuple[Path, int]] = []
         if is_multi:
             for component, reason in _HUB_SKIPPED_COMPONENTS:
                 log.info("hub.component_skipped", component=component, reason=reason)
@@ -854,6 +872,7 @@ def create_app(
                     await mark_interrupted_turns(p)
                     await _kill_terminal_zombies(p)
                     await cleanup_old_output(p, pcfg.output.retention_days)
+                    step_retention_targets.append((p, pcfg.output.step_retention_days))
                     await get_feed_service().prune_old_events(retention_days=pcfg.feed.retention_days, project_dir=p)
                     await get_feed_service().init_counter(p)
                     await cleanup_old_resources(p)
@@ -863,6 +882,7 @@ def create_app(
             await mark_interrupted_turns(resolved)
             await _kill_terminal_zombies(resolved)
             await cleanup_old_output(resolved, cfg.output.retention_days)
+            step_retention_targets.append((resolved, cfg.output.step_retention_days))
             await get_feed_service().prune_old_events(retention_days=cfg.feed.retention_days, project_dir=resolved)
             await get_feed_service().init_counter(resolved)
             await cleanup_old_resources(resolved)
@@ -873,6 +893,7 @@ def create_app(
         # Start each project's PR throttle loop from its own config
         await _start_pr_throttle_loops(resolved, cfg, is_multi=is_multi)
 
+        step_sweep_task = asyncio.create_task(_step_retention_sweep(step_retention_targets))
         sweep_task = asyncio.create_task(_liveness_sweep_loop(project_dir, is_multi))
         recovery_task = asyncio.create_task(_periodic_recovery_loop(project_dir, is_multi))
 
@@ -999,6 +1020,7 @@ def create_app(
                         supervisor_daemons=supervisor_daemons,
                         gc_task=gc_task,
                         merge_queue_tasks=merge_queue_tasks,
+                        step_sweep_task=step_sweep_task,
                     ),
                     timeout=5.0,
                 )

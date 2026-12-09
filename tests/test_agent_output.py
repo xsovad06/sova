@@ -348,6 +348,86 @@ class TestOutputService:
         assert total == 1
 
     @pytest.mark.asyncio
+    async def test_step_cleanup_prunes_only_old_finished_runs_in_batches(self, session, tmp_path: Path) -> None:
+        from sqlalchemy import select
+
+        from sova.core.output import cleanup_old_step_executions
+        from sova.db.models import StepExecution
+
+        old = datetime.now(timezone.utc) - timedelta(days=60)
+        runs = {
+            200: ("done", old),
+            201: ("failed", old),
+            202: ("done", datetime.now(timezone.utc) - timedelta(days=5)),
+            203: ("paused", old),
+            204: ("awaiting_approval", old),
+            205: ("running", None),
+        }
+        async with session.begin():
+            for run_id, (status, ended_at) in runs.items():
+                session.add(TaskRun(id=run_id, role="developer", status=status, ended_at=ended_at))
+                session.add_all(
+                    StepExecution(task_run_id=run_id, step_name=name, status="done") for name in ("sync", "develop")
+                )
+
+        deleted = await cleanup_old_step_executions(tmp_path / "fake", retention_days=30, batch_size=3)
+
+        assert deleted == 4
+        kept = (await session.execute(select(StepExecution.task_run_id))).scalars().all()
+        assert sorted(set(kept)) == [202, 203, 204, 205]
+
+    @pytest.mark.asyncio
+    async def test_step_cleanup_pages_runs_and_records_their_completed_steps(self, session, tmp_path: Path) -> None:
+        """One run per batch still reaches every run, and a resume of a pruned run skips the steps it finished."""
+        from sova.cli.commands.run import _load_checkpoint
+        from sova.core.output import PRUNED_COMPLETED_STEPS_KEY, cleanup_old_step_executions
+        from sova.db.models import StepExecution
+
+        old = datetime.now(timezone.utc) - timedelta(days=60)
+        async with session.begin():
+            session.add(TaskRun(id=210, role="developer", status="failed", ended_at=old, assessment_json={"x": 1}))
+            session.add(TaskRun(id=211, role="developer", status="done", ended_at=old))
+            session.add(TaskRun(id=212, role="developer", status="stopped", ended_at=old))
+            # An interrupted run is resumable from the Agents page banner (only within 24 hours): an old one is
+            # pruned like any finished run, and its resume still skips what it completed.
+            session.add(TaskRun(id=213, role="developer", status="interrupted", ended_at=old))
+            session.add_all(
+                [
+                    StepExecution(task_run_id=210, step_name="sync", status="done"),
+                    StepExecution(task_run_id=210, step_name="develop", status="passed"),
+                    StepExecution(task_run_id=210, step_name="commit", status="failed"),
+                    StepExecution(task_run_id=211, step_name="sync", status="done"),
+                    StepExecution(task_run_id=212, step_name="sync", status="failed"),
+                    StepExecution(task_run_id=213, step_name="sync", status="done"),
+                    StepExecution(task_run_id=213, step_name="develop", status="done"),
+                    StepExecution(task_run_id=213, step_name="commit", status="running"),
+                ]
+            )
+
+        assert await cleanup_old_step_executions(tmp_path / "fake", retention_days=30, batch_size=1) == 8
+
+        session.expire_all()
+        assert (await session.get(TaskRun, 210)).assessment_json == {
+            "x": 1,
+            PRUNED_COMPLETED_STEPS_KEY: ["develop", "sync"],
+        }
+        assert (await session.get(TaskRun, 211)).assessment_json == {PRUNED_COMPLETED_STEPS_KEY: ["sync"]}
+        assert PRUNED_COMPLETED_STEPS_KEY not in ((await session.get(TaskRun, 212)).assessment_json or {})
+        assert (await _load_checkpoint(210, ""))["completed_steps"] == {"sync", "develop"}
+        assert (await session.get(TaskRun, 213)).assessment_json == {PRUNED_COMPLETED_STEPS_KEY: ["develop", "sync"]}
+        assert (await _load_checkpoint(213, ""))["completed_steps"] == {"sync", "develop"}
+        assert await cleanup_old_step_executions(tmp_path / "fake", retention_days=30, batch_size=1) == 0
+
+    @pytest.mark.asyncio
+    async def test_step_cleanup_failure_is_not_a_zero_count(self, tmp_path: Path) -> None:
+        from unittest.mock import patch
+
+        from sova.core.output import cleanup_old_step_executions
+
+        with patch("sova.core.output.get_session", side_effect=RuntimeError("db down")):
+            assert await cleanup_old_step_executions(tmp_path, retention_days=30) is None
+
+    @pytest.mark.asyncio
     async def test_legacy_file_read(self, tmp_path) -> None:
         from sova.core.output import read_lines_from_file
 

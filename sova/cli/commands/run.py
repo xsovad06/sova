@@ -405,6 +405,7 @@ async def _load_checkpoint(run_id: int, issue: str) -> dict:
     from sqlalchemy import select
 
     from sova.core.context import ADDRESS_CYCLE_KEY
+    from sova.core.output import COMPLETED_STEP_STATUSES, PRUNED_COMPLETED_STEPS_KEY
     from sova.db.models import StepExecution, TaskRun
 
     async with await get_session() as session:
@@ -428,7 +429,10 @@ async def _load_checkpoint(run_id: int, issue: str) -> dict:
             result = await session.execute(stmt)
             steps = result.scalars().all()
 
-            completed_steps = {s.step_name for s in steps if s.status in ("passed", "done")}
+            # A run past output.step_retention_days lost its step rows; the pruning recorded the completed ones.
+            assessment = task_run.assessment_json or {}
+            completed_steps = {s.step_name for s in steps if s.status in COMPLETED_STEP_STATUSES}
+            completed_steps |= set(assessment.get(PRUNED_COMPLETED_STEPS_KEY) or ())
 
             worktree_dir = None
             if task_run.worktree_path:
@@ -436,7 +440,6 @@ async def _load_checkpoint(run_id: int, issue: str) -> dict:
                 if wt.exists():
                     worktree_dir = wt
 
-            assessment = task_run.assessment_json or {}
             chain_cost = await _resume_chain_cost(session, task_run)
 
             return {

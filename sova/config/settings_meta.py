@@ -1628,6 +1628,15 @@ REGISTRY: list[SettingMeta] = [
         "Days to keep agent output lines after run completion",
         "dashboard",
         "number",
+        requires_restart=True,
+    ),
+    SettingMeta(
+        "output.step_retention_days",
+        "Step history retention (days)",
+        "Days to keep a finished run's step rows after it ends; paused runs and runs awaiting approval keep theirs",
+        "dashboard",
+        "number",
+        requires_restart=True,
     ),
     # Activity Feed
     SettingMeta(
