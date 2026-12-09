@@ -95,11 +95,14 @@ def _sanitize_for_pr_body(text: str) -> str:
     return _ISSUE_REF_RE.sub(r"`#\1`", _MD_HEADING_RE.sub(r"\\\1", text))
 
 
-def _clamp_score(value: object) -> int:
+def _clamp_score(value: object) -> int | None:
+    """The LLM's score clamped to 0..100, or None when it is not a finite number (0 is a real, lowest score)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
     try:
-        score = int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return 0
+        score = int(value)
+    except (OverflowError, ValueError):  # inf, nan
+        return None
     return max(0, min(100, score))
 
 
@@ -126,6 +129,12 @@ class ConfidenceScoreStep(BaseStep):
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         log.info("step.confidence_score", pr=ctx.pr_number)
+
+        # A resumed run can restore the score of an earlier, closed PR. Every skip path below returns without
+        # assigning, so clear it first: a skipped assessment must leave "no score", never a stale one that the
+        # handoff's confidence gate would offer Integrate on.
+        ctx.confidence_score = None
+        ctx.confidence_details = None
 
         # Refresh the remote-tracking ref before diffing against it: this step
         # runs after external-review and CI steps, long enough after SyncStep's
@@ -199,15 +208,14 @@ class ConfidenceScoreStep(BaseStep):
             )
 
         raw_score = data.get("score")
-        if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+        score = _clamp_score(raw_score)
+        if score is None:
             log.warning("step.confidence_score.invalid_score", raw_score=raw_score)
             return StepResult(
                 success=True,
                 summary="Confidence scoring skipped: LLM response missing a valid score",
                 cost_usd=result.cost_usd,
             )
-
-        score = _clamp_score(raw_score)
         risks = _parse_risks(data.get("risks"))
         summary = str(data.get("summary", ""))
 

@@ -259,7 +259,7 @@ class CreatePRStep(BaseStep):
         return _title_from_branch(ctx.branch_name)
 
     @staticmethod
-    async def _resolve_changed_files(ctx: ExecutionContext) -> list[str]:
+    async def _resolve_changed_files(ctx: ExecutionContext) -> list[str] | None:
         """Return the paths changed by this branch since it diverged from its base, for scope inference.
 
         Uses the merge-base (three-dot) diff rather than a direct comparison
@@ -272,9 +272,11 @@ class CreatePRStep(BaseStep):
         otherwise mix the base's own commits into the scope inference input.
 
         Only the GitHub title path infers a scope; JIRA titles use a bracketed
-        ticket key instead, so this skips the git call there. Fails open to an
-        empty list (``_build_pr_title`` then falls back to the default scope)
-        rather than letting a git failure abort PR creation.
+        ticket key instead, so this skips the git call there. Returns None
+        when the diff could not be read, never an empty list that would claim
+        the branch changed nothing; the caller fails open (``_build_pr_title``
+        falls back to the default scope and type) rather than letting a git
+        failure abort PR creation.
         """
         if ctx.config.task_source.is_jira:
             return []
@@ -282,10 +284,10 @@ class CreatePRStep(BaseStep):
             result = await run("git", "diff", f"origin/{ctx.base_branch}...HEAD", "--name-only", cwd=ctx.working_dir)
         except OSError:
             log.warning("step.create_pr.changed_files_failed", branch=ctx.branch_name, exc_info=True)
-            return []
+            return None
         if not result.success:
-            log.warning("step.create_pr.changed_files_failed", branch=ctx.branch_name)
-            return []
+            log.warning("step.create_pr.changed_files_failed", branch=ctx.branch_name, stderr=result.stderr[:200])
+            return None
         return [line for line in result.stdout.splitlines() if line.strip()]
 
     async def _create_pr_immediate(self, ctx: ExecutionContext, title: str, body: str) -> StepResult:

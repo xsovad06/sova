@@ -266,3 +266,29 @@ class TestTierIsRecordedOnTheRun:
         async with await get_session(ctx.project_dir) as session:
             run = (await session.execute(select(TaskRun).where(TaskRun.id == engine._task_run_id))).scalar_one()
         assert COMPLEXITY_KEY not in (run.assessment_json or {})
+
+
+class TestClearedConfidenceIsNotKept:
+    @staticmethod
+    def _engine(tmp_path: Path, score: int | None) -> WorkflowEngine:
+        ctx = ExecutionContext(
+            project_dir=tmp_path,
+            config=ProjectConfig(github_user="u", github_repo="o/r"),
+            adapter=AsyncMock(),
+            issue_number="42",
+            role="developer",
+        )
+        ctx.confidence_score = score
+        ctx.confidence_details = {"risks": []} if score is not None else None
+        return WorkflowEngine(steps=[], ctx=ctx)
+
+    def test_a_cleared_score_drops_the_stored_one_and_keeps_other_fields(self, tmp_path: Path) -> None:
+        stored = {"confidence_score": 95, "confidence_details": {"risks": []}, "suitability": "ok"}
+        assert self._engine(tmp_path, None)._merged_assessment(stored) == {"suitability": "ok"}
+
+    @pytest.mark.parametrize("score", [0, 82])
+    def test_a_valid_score_including_zero_is_stored(self, tmp_path: Path, score: int) -> None:
+        stored = {"confidence_score": 95, "suitability": "ok"}
+        merged = self._engine(tmp_path, score)._merged_assessment(stored)
+        assert merged["confidence_score"] == score
+        assert merged["suitability"] == "ok"

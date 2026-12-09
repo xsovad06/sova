@@ -831,6 +831,46 @@ class TestConfidenceScoreStep:
         assert ctx.confidence_score is None
         assert "skipped" in result.summary.lower()
 
+    @pytest.mark.parametrize("score", [float("inf"), float("nan")])
+    async def test_execute_skips_when_score_is_not_finite(self, tmp_path: Path, score: float) -> None:
+        """json.loads accepts Infinity and NaN: neither may crash the step or be recorded as a real score."""
+        ctx = _make_ctx(
+            tmp_path, config=ProjectConfig(confidence={"enabled": True}), worktree_dir=tmp_path / "worktree"
+        )
+
+        result, _, _ = await self._execute(ctx, self._llm_result({"score": score, "risks": [], "summary": "x"}))
+
+        assert result.success
+        assert ctx.confidence_score is None
+        assert "missing a valid score" in result.summary
+
+    async def test_skipped_assessment_clears_a_restored_score(self, tmp_path: Path) -> None:
+        """A score restored from an earlier PR must not survive a skipped assessment of the new one."""
+        ctx = _make_ctx(
+            tmp_path, config=ProjectConfig(confidence={"enabled": True}), worktree_dir=tmp_path / "worktree"
+        )
+        ctx.confidence_score = 95
+        ctx.confidence_details = {"risks": [], "summary": "old PR"}
+
+        result, _, _ = await self._execute(ctx, self._llm_result({"score": float("nan"), "risks": [], "summary": "x"}))
+
+        assert result.success
+        assert ctx.confidence_score is None
+        assert ctx.confidence_details is None
+
+    @pytest.mark.parametrize("value", ["high", None, True, float("inf"), float("-inf"), float("nan"), [80]])
+    def test_clamp_score_returns_none_for_a_non_score(self, value: object) -> None:
+        """0 is the lowest real confidence, so an unparseable score must not collapse into it."""
+        from sova.core.steps.confidence_score import _clamp_score
+
+        assert _clamp_score(value) is None
+
+    @pytest.mark.parametrize(("value", "expected"), [(0, 0), (73.9, 73), (150, 100), (-5, 0)])
+    def test_clamp_score_clamps_a_real_score(self, value: float, expected: int) -> None:
+        from sova.core.steps.confidence_score import _clamp_score
+
+        assert _clamp_score(value) == expected
+
     def test_prioritizes_critical_paths_over_tests_and_docs(self) -> None:
         from sova.core.steps.confidence_score import _file_priority
 

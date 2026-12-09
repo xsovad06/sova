@@ -1024,27 +1024,27 @@ class TestResolveChangedFiles:
         mock_run.assert_called_once_with("git", "diff", "origin/main...HEAD", "--name-only", cwd=ctx.working_dir)
 
     @patch("sova.core.steps.create_pr.run", new_callable=AsyncMock)
-    async def test_git_failure_fails_open_to_empty_list(self, mock_run, tmp_path: Path) -> None:
-        """A failed git diff must not abort PR creation; scope inference falls back to core."""
+    async def test_git_failure_returns_none_not_an_empty_diff(self, mock_run, tmp_path: Path) -> None:
+        """A failed git diff is unknown, not "the branch changed nothing": the caller still falls back to core."""
         from sova.core.steps.create_pr import CreatePRStep
 
         mock_run.return_value = MagicMock(success=False, returncode=128, stdout="", stderr="fatal: bad revision")
         ctx = _make_ctx(tmp_path, config=ProjectConfig(task_source=TaskSourceConfig(type="github")))
         result = await CreatePRStep._resolve_changed_files(ctx)
 
-        assert result == []
+        assert result is None
 
     @patch("sova.core.steps.create_pr.run", new_callable=AsyncMock)
-    async def test_missing_git_binary_fails_open_to_empty_list(self, mock_run, tmp_path: Path) -> None:
+    async def test_missing_git_binary_returns_none(self, mock_run, tmp_path: Path) -> None:
         """A missing `git` binary raises FileNotFoundError from the subprocess call, not a
-        failed ShellResult; this must also fail open rather than aborting PR creation."""
+        failed ShellResult; this must also report the diff as unknown rather than aborting PR creation."""
         from sova.core.steps.create_pr import CreatePRStep
 
         mock_run.side_effect = FileNotFoundError("git")
         ctx = _make_ctx(tmp_path, config=ProjectConfig(task_source=TaskSourceConfig(type="github")))
         result = await CreatePRStep._resolve_changed_files(ctx)
 
-        assert result == []
+        assert result is None
 
     @patch("sova.core.steps.create_pr.run", new_callable=AsyncMock)
     async def test_blank_lines_are_filtered_out(self, mock_run, tmp_path: Path) -> None:
