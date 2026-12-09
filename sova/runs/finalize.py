@@ -31,6 +31,7 @@ from sova.runs.db import (
     _engine_announced_pause,
     _finalize_task_run,
     _get_task_run_status,
+    _has_wrapped_failure,
     _validate_command_outcome,
     _validate_pipeline_outcome,
     _validate_triage_outcome,
@@ -691,6 +692,12 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
     # stamp the run "interrupted" in the window between pop and finalize.
     finalize_kwargs = {"outcome_error": triage_error} if triage_error is not None else {}
     status_changed = await _finalize_task_run(run_id, exit_code=exit_code, agent=agent, **finalize_kwargs)
+
+    # A wrapped role `sova run` already failed: the wrapper itself exits 0, which must not announce success.
+    if exit_code == 0 and run_id and await _has_wrapped_failure(run_id, agent.project_dir):
+        log.info("finalize.wrapped_failure_stands", run_id=run_id)
+        exit_code = 1
+        status = "failed"
 
     # Validate that command runs actually produced expected outcomes.
     # Downgrades "done" to "failed" if the command exited cleanly but

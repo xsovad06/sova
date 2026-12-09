@@ -242,6 +242,53 @@ def canonical_role(role: str | None, cfg: ProjectConfig | None) -> str:
     return resolve_role_nickname(role or "developer", cfg.roles if cfg is not None else None)
 
 
+# The code of a start refused because its role is neither built in nor a stored custom role (HTTP 400).
+UNKNOWN_ROLE = "unknown_role"
+# The code of a start refused because the custom roles could not be read to check its role (HTTP 503): the role
+# may well be valid, so a retry can succeed.
+ROLES_UNAVAILABLE = "roles_unavailable"
+
+
+async def unknown_role_refusal(role: str, project_dir: Path) -> dict | None:
+    """The refusal of a start whose `sova run --role <role> --canonical-role` would fail on an unknown role, or None.
+
+    Mirrors ``get_role_async()``: a built-in role or a custom role stored in this project's database (the
+    nickname is resolved by the caller, as the spawned run is told the role is canonical). Checked before a
+    start spawns anything, so a wrong name is refused (``UNKNOWN_ROLE``) with the valid ones listed instead of
+    a run that fails inside its agent. An unreadable role table refuses the start as well, since the role cannot
+    be shown to be valid, but as ``ROLES_UNAVAILABLE``: the name may be a valid custom role.
+    """
+    from sqlalchemy import select
+
+    from sova.db.models import WorkflowDefinition
+    from sova.roles.dispatcher import BUILTIN_ROLE_NAMES
+
+    if role in BUILTIN_ROLE_NAMES:
+        return None
+    try:
+        async with await get_session(project_dir=project_dir) as session:
+            custom = set((await session.execute(select(WorkflowDefinition.name))).scalars().all())
+    except (OSError, RuntimeError, SQLAlchemyError):
+        log.warning("start_agent.custom_roles_unreadable", role=role, exc_info=True)
+        return {
+            "error": f"Could not read the custom roles to check role {role!r}. Check database access and retry.",
+            "code": ROLES_UNAVAILABLE,
+        }
+    if role in custom:
+        return None
+    return {"error": unknown_role_message(role, BUILTIN_ROLE_NAMES | custom), "code": UNKNOWN_ROLE}
+
+
+def unknown_role_message(role: str, valid_roles: set[str] | frozenset[str]) -> str:
+    """The detail of an ``UNKNOWN_ROLE`` refusal: the valid roles, and that a command such as address-pr is no role."""
+    valid = ", ".join(sorted(valid_roles))
+    return (
+        f"Unknown role {role!r}. Valid roles: {valid}. "
+        "A command such as address-pr is not a role: run it as a command (the dashboard's Address PR action, "
+        "or sova_address_review over MCP)."
+    )
+
+
 def dispatched_role(role: str | None, task: Task, cfg: ProjectConfig | None) -> str | None:
     """The role a run launches as: *role* resolved, or for no role the one `dispatch()` picks from the state.
 

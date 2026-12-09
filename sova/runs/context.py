@@ -658,9 +658,12 @@ async def _resolve_issue_from_pr(pr_number: int | str, project_dir: Path) -> str
     order and the first that is actually an issue (not another PR, checked against the GitHub
     Issues API) is returned. When GitHub lists closing references only the primary is tried, and a
     listed one is returned without the check. Any failure to fetch or parse the PR resolves to ``""``.
+
+    Every ``gh`` call runs as the project's ``github_user`` (a ``--multi`` hub's own login may not see the repo).
     """
     try:
         pr_str = str(int(pr_number))
+        env = await _resolve_project_gh_env(project_dir)
         result = await run_shell(
             "gh",
             "pr",
@@ -670,6 +673,7 @@ async def _resolve_issue_from_pr(pr_number: int | str, project_dir: Path) -> str
             "body,title,headRefName,closingIssuesReferences",
             cwd=project_dir,
             timeout=10,
+            env=env,
         )
         if result.success and result.stdout:
             payload = json.loads(result.stdout)
@@ -695,7 +699,7 @@ async def _resolve_issue_from_pr(pr_number: int | str, project_dir: Path) -> str
                 fallback = github_title_or_branch_issue(payload.get("title") or "", payload.get("headRefName") or "")
                 candidates = (fallback,) if fallback is not None else ()
             for candidate in candidates:
-                if await _is_issue(candidate, project_dir):
+                if await _is_issue(candidate, project_dir, env=env):
                     return candidate
                 log.debug("resolve_issue_from_pr.not_issue", pr=pr_number, ref=candidate)
     except (RuntimeError, OSError, ValueError):
@@ -703,8 +707,12 @@ async def _resolve_issue_from_pr(pr_number: int | str, project_dir: Path) -> str
     return ""
 
 
-async def _is_issue(number: str, project_dir: Path) -> bool:
-    """Return True if the GitHub number is an issue (not a PR)."""
+async def _is_issue(number: str, project_dir: Path, *, env: dict[str, str] | None) -> bool:
+    """Return True if the GitHub number is an issue (not a PR).
+
+    *env* is the project's ``gh`` environment (``_resolve_project_gh_env``), required so no caller can fall
+    back to the server's ambient login by omission.
+    """
     try:
         result = await run_shell(
             "gh",
@@ -714,6 +722,7 @@ async def _is_issue(number: str, project_dir: Path) -> bool:
             ".pull_request // empty",
             cwd=project_dir,
             timeout=10,
+            env=env,
         )
         return result.success and not result.stdout.strip()
     except (RuntimeError, OSError):
@@ -784,7 +793,7 @@ async def _resolve_project_gh_env(
     try:
         cfg = config if config is not None else await asyncio.to_thread(load_config, project_dir)
     except Exception:  # noqa: BLE001 (optional command launches retain their inherited environment)
-        log.debug("gh_env.config_load_failed", exc_info=True)
+        log.warning("gh_env.config_load_failed", project_dir=str(project_dir), exc_info=True)
         if required:
             raise LaunchCredentialError(
                 "SOVA could not load the GitHub account settings. Check the server log."
@@ -800,7 +809,7 @@ async def _resolve_project_gh_env(
         if env is not None:
             return env
     except Exception:  # noqa: BLE001 (optional auth is best-effort; required auth returns a launch error)
-        log.debug("gh_env.resolve_failed", exc_info=True)
+        log.warning("gh_env.resolve_failed", user=github_user, exc_info=True)
 
     if required:
         raise LaunchCredentialError(

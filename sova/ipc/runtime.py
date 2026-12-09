@@ -1046,6 +1046,9 @@ def _openai_extra_env(env: Mapping[str, str] | None = None) -> dict[str, str] | 
 #       custom-role runs and every dashboard-triggered slash command execute
 #       inside a single autonomous agent session.
 _PIPELINE_ROLES = frozenset({"developer", "researcher", "planner"})
+# Every role the dashboard spawns with spawn_direct(); any other role runs `sova run` inside an AgentRuntime,
+# whose exit code is the wrapper's, not that `sova run`'s.
+DIRECT_SPAWN_ROLES = _PIPELINE_ROLES | {"reviewer", "triage"}
 
 
 async def spawn_direct(

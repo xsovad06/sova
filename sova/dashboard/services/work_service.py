@@ -15,7 +15,7 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from sova.core.state import TASK_RUN_TERMINAL
+from sova.core.state import OUTCOME_UNVERIFIED_KEY, TASK_RUN_TERMINAL
 from sova.dashboard.services.run_outcome import run_outcome
 from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX
 from sova.db.models import StepExecution, TaskRun
@@ -43,6 +43,8 @@ class RunListEntry(TypedDict):
 
     ``confidence_score`` and ``confidence_details`` are present only when the run's assessment carries a score,
     and ``peak_cpu_percent`` and ``peak_memory_rss_bytes`` only when its resource summary was loaded and exists.
+    ``outcome_unverified`` is true only on a run whose outcome could not be verified, whose ``error_message`` is
+    then that validation reason rather than a restart's, and false on every other run.
     """
 
     id: int
@@ -63,6 +65,7 @@ class RunListEntry(TypedDict):
     confidence_details: NotRequired[Any]
     peak_cpu_percent: NotRequired[float | None]
     peak_memory_rss_bytes: NotRequired[int | None]
+    outcome_unverified: bool
 
 
 class WorkHistoryItem(TypedDict):
@@ -645,6 +648,7 @@ def _run_to_dict(run: TaskRun) -> RunListEntry:
         "resumed_from_id": run.resumed_from_id,
         "started_at": iso_utc(run.started_at),
         "ended_at": iso_utc(run.ended_at),
+        "outcome_unverified": bool(run.assessment_json and run.assessment_json.get(OUTCOME_UNVERIFIED_KEY)),
     }
     if run.assessment_json and "confidence_score" in run.assessment_json:
         result["confidence_score"] = run.assessment_json["confidence_score"]

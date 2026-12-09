@@ -897,28 +897,38 @@ async def dismiss_interrupted_runs(run_ids: list[int], *, preserve_diagnostic: b
     every interrupted run, since the banner's `get_interrupted_runs_and_total()` caps its
     result at `limit` and a run the user never saw must not be dismissed.
 
-    `preserve_diagnostic=True` leaves `error_message` untouched: used when the
-    dismissal is a side effect of relaunching the run rather than an explicit
-    user dismissal, so the original interruption cause (used by
-    get_failure_taxonomy()) is not overwritten with "Dismissed by user".
+    An explicit dismissal writes "Dismissed by user", except on a run whose outcome could not be verified
+    (``OUTCOME_UNVERIFIED_KEY``): its validation reason is what the run failed of, and the dismissal must not
+    erase it. Any other reason (a restart's stale-run sweep) is replaced, as before, so the run is recorded as
+    one the user dismissed; so is a blank one, which would leave neither. `preserve_diagnostic=True` leaves
+    `error_message` untouched altogether: used when the dismissal is a side effect of relaunching the run
+    rather than an explicit user dismissal.
     """
-    from sqlalchemy import update
+    from sqlalchemy import select, update
 
+    from sova.core.state import OUTCOME_UNVERIFIED_KEY
     from sova.db.models import TaskRun
 
     if not run_ids:
         return 0
 
-    values: dict[str, str] = {"status": "failed"}
-    if not preserve_diagnostic:
-        values["error_message"] = "Dismissed by user"
-
     try:
         async with await get_session() as session:
             async with session.begin():
-                stmt = update(TaskRun).where(TaskRun.status == "interrupted", TaskRun.id.in_(run_ids)).values(**values)
-                result = await session.execute(stmt)
-                return result.rowcount
+                stmt = select(TaskRun).where(TaskRun.status == "interrupted", TaskRun.id.in_(run_ids))
+                runs = (await session.execute(stmt)).scalars().all()
+                dismissed = 0
+                for run in runs:
+                    values: dict[str, str] = {"status": "failed"}
+                    unverified = bool((run.assessment_json or {}).get(OUTCOME_UNVERIFIED_KEY))
+                    if not preserve_diagnostic and not (unverified and (run.error_message or "").strip()):
+                        values["error_message"] = "Dismissed by user"
+                    # The status stays part of each write, so a row another writer moved since the read is left alone.
+                    result = await session.execute(
+                        update(TaskRun).where(TaskRun.id == run.id, TaskRun.status == "interrupted").values(**values)
+                    )
+                    dismissed += result.rowcount
+                return dismissed
     except (OSError, RuntimeError, SQLAlchemyError):
         log.warning("dismiss_interrupted.failed", exc_info=True)
         return -1

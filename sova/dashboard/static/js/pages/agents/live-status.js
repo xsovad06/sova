@@ -116,12 +116,21 @@ export async function checkInterrupted() {
           'data-role="' + escapeHtml(run.role || '') + '" data-pr="' + escapeHtml(String(run.pr_number || '')) + '" ' +
           'data-run-id="' + escapeHtml(String(run.id)) + '">Restart</button>'
         : '';
-      return '<div class="flex items-center justify-between bg-surface rounded px-3 py-2 border border-gray-700/30">' +
-        '<span class="text-sm text-gray-300">' + issueOrPrLink(run.issue_number, run.pr_number) + roleLabel +
-          ' <span class="text-xs text-gray-500">' + escapeHtml(started) + '</span></span>' +
+      // A run whose outcome could not be verified carries its validation reason; any other run here was
+      // stopped by a restart, whose sweep message is not a reason to show.
+      var reasonHtml = run.outcome_unverified && run.error_message
+        ? '<span class="block text-xs text-gray-500 break-words">' + escapeHtml(run.error_message) + '</span>'
+        : '';
+      return '<div class="flex items-center justify-between gap-3 bg-surface rounded px-3 py-2 border border-gray-700/30">' +
+        '<span class="min-w-0 text-sm text-gray-300">' + issueOrPrLink(run.issue_number, run.pr_number) + roleLabel +
+          ' <span class="text-xs text-gray-500">' + escapeHtml(started) + '</span>' + reasonHtml + '</span>' +
         rerunHtml +
       '</div>';
     }).join('');
+    var anyReason = runs.some(function(run) { return !!(run.outcome_unverified && run.error_message); });
+    var introText = anyReason
+      ? 'These agent runs stopped before their outcome was confirmed. Each shows its reason; a run without one was interrupted by a dashboard restart.'
+      : 'These agent runs were interrupted when the dashboard was restarted.';
 
     var totalHint = data.total && data.total > runs.length
       ? ' <span class="text-xs text-gray-600">(showing ' + runs.length + ' of ' + data.total + ')</span>'
@@ -132,7 +141,7 @@ export async function checkInterrupted() {
         '<h3 class="text-sm font-medium text-accent-yellow">Interrupted Runs' + totalHint + '</h3>' +
         '<button type="button"' + actionAttrs('dismiss-interrupted') + ' class="sova-btn sova-btn-ghost sova-btn-xs">Dismiss</button>' +
       '</div>' +
-      '<p class="text-xs text-gray-500 mb-3">These agent runs were interrupted when the dashboard was restarted.</p>' +
+      '<p class="text-xs text-gray-500 mb-3">' + introText + '</p>' +
       '<div class="space-y-2">' + rowsHtml + '</div>' +
     '</div>';
     banner.classList.remove('hidden');

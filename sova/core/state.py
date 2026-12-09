@@ -79,6 +79,16 @@ PHASE_STATUS_TERMINAL = frozenset({PhaseStatus.COMPLETED, PhaseStatus.FAILED, Ph
 # always involuntary.
 TASK_RUN_TERMINAL = frozenset({"done", "failed", "rejected", "interrupted", "paused", "awaiting_approval", "stopped"})
 
+# TaskRun.assessment_json key set on a run recorded "interrupted" because its outcome could not be verified
+# (sova.runs.db._downgrade_to_failed()). Its error_message is then the validation reason, which the interrupted-runs
+# banner names; any other interrupted run (a restart's stale-run sweep) keeps the restart wording.
+OUTCOME_UNVERIFIED_KEY = "outcome_unverified"
+
+# TaskRun.assessment_json key marking a "failed" status ``sova run`` wrote itself for a wrapped (non direct-spawn)
+# role, which a later attempt of the same run may replace and which the wrapper's own exit 0 must not override
+# when the dashboard finalizes the run.
+WRAPPED_FAILURE_KEY = "wrapped_failure"
+
 # Step statuses that count as completed progress (executed successfully or intentionally skipped).
 # Legacy runs used "passed"; current WorkflowEngine uses "done".
 STEP_DONE_STATUSES = frozenset({"done", "passed", "skipped"})

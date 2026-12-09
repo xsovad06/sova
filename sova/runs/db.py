@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Sequence
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -17,12 +19,12 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters.base import TaskState
 from sova.config.loader import load_config
-from sova.core.state import TaskStatus
+from sova.core.state import OUTCOME_UNVERIFIED_KEY, TaskStatus
 from sova.db.session import get_session
 from sova.ipc.control import EXIT_OUTCOME_UNKNOWN, normalize_signal_exit
 from sova.llm.phase_usage import PhaseTally
 from sova.runs import hooks
-from sova.runs.context import jira_credential_error
+from sova.runs.context import _resolve_project_gh_env, jira_credential_error
 from sova.runs.pool import AgentState
 from sova.utils.formatting import format_cost_usd
 from sova.utils.logging import get_logger
@@ -39,6 +41,8 @@ except ImportError:
     _PSUTIL_AVAILABLE = False
 
 log = get_logger(component="dashboard.agent_db")
+
+_HEX_SHA_RE = re.compile(r"[0-9a-fA-F]{7,64}")
 
 _ERROR_MESSAGE_MAX_LENGTH = 2000
 _OUTPUT_TAIL_MAX_LINES = 20
@@ -509,6 +513,29 @@ async def _get_task_run_status(run_id: int, project_dir: Path) -> str | None:
         return None
 
 
+async def _has_wrapped_failure(run_id: int, project_dir: Path) -> bool:
+    """True when ``sova run`` already recorded this run ``failed`` for a wrapped role (``WRAPPED_FAILURE_KEY``).
+
+    The wrapping agent's own exit is 0 once it ends its turn, so ``_wait_and_finalize`` reads the stored row to
+    keep that 0 from announcing a success (notification, lifecycle phase, auto-handoff) the row contradicts.
+    False (rather than raising) when the row cannot be read: the exit code then stands as before.
+    """
+    try:
+        from sova.core.state import WRAPPED_FAILURE_KEY
+        from sova.db.models import TaskRun
+
+        async with await get_session(project_dir=project_dir) as session:
+            task_run = await session.get(TaskRun, run_id)
+            return (
+                task_run is not None
+                and task_run.status == "failed"
+                and bool((task_run.assessment_json or {}).get(WRAPPED_FAILURE_KEY))
+            )
+    except (SQLAlchemyError, OSError):
+        log.debug("task_run.wrapped_failure_read_failed", run_id=run_id, exc_info=True)
+        return False
+
+
 async def _engine_announced_failure(run_id: int, project_dir: Path) -> bool:
     """True when the workflow engine already sent the FAILED push for this run (its newest FailureRecord says so).
 
@@ -621,7 +648,33 @@ async def _fetch_output_lines(run_id: int, project_dir: Path | None) -> list[str
         return None
 
 
-async def _fetch_pr_fields(pr_number: int, project_dir: Path, fields: str, jq_expr: str) -> tuple[str | None, bool]:
+# The project gh environments one outcome validation resolved, by project, so its several PR reads pay for one
+# config load and `gh auth token` each rather than one per read. Set by `_validate_command_outcome()` for exactly
+# the duration of its validator; unset (None) everywhere else, where each read resolves its own.
+_validation_gh_envs: ContextVar[dict[Path, dict[str, str] | None] | None] = ContextVar(
+    "_validation_gh_envs", default=None
+)
+
+
+async def _project_gh_env(project_dir: Path) -> dict[str, str] | None:
+    """The project's ``gh`` environment, resolved once per outcome validation (``_validation_gh_envs``)."""
+    resolved = _validation_gh_envs.get()
+    if resolved is None:
+        return await _resolve_project_gh_env(project_dir)
+    if project_dir not in resolved:
+        resolved[project_dir] = await _resolve_project_gh_env(project_dir)
+    return resolved[project_dir]
+
+
+async def _fetch_pr_fields(
+    pr_number: int,
+    project_dir: Path,
+    fields: str,
+    jq_expr: str,
+    *,
+    cwd: Path | None = None,
+    warn_event: str | None = None,
+) -> tuple[str | None, bool]:
     """Fetch PR fields via gh CLI with standard timeout and error handling.
 
     Returns ``(value, network_blocked)``: the stripped stdout on success, else
@@ -629,10 +682,16 @@ async def _fetch_pr_fields(pr_number: int, project_dir: Path, fields: str, jq_ex
     Callers need that second value to tell "verified: nothing happened" apart
     from "could not verify", which during an outage is the difference between
     blaming the agent and reporting the outage.
+
+    ``gh`` runs as the project's ``github_user`` (``_resolve_project_gh_env``): a ``--multi`` hub's own login
+    may not see this project's repo, and with no account configured it inherits the environment as before.
+    *cwd* (default *project_dir*) is where ``gh`` resolves the repo; *warn_event* names a warning logged with
+    the cause when the read fails, for a caller whose failure is not otherwise reported.
     """
     from sova.utils.shell import run as run_shell
 
     try:
+        env = await _project_gh_env(project_dir) if project_dir is not None else None
         result = await run_shell(
             "gh",
             "pr",
@@ -642,16 +701,23 @@ async def _fetch_pr_fields(pr_number: int, project_dir: Path, fields: str, jq_ex
             fields,
             "--jq",
             jq_expr,
-            cwd=project_dir,
+            cwd=cwd or project_dir,
             timeout=10,
+            env=env,
         )
         # This is a gh call that bypasses the adapter and sova/git/pr.py, so it
         # would otherwise be invisible to the connectivity tracker.
         _track_connectivity_safe(result)
         if result.success and (output := result.stdout.strip()):
             return output, False
+        if warn_event:
+            stderr = str(result.stderr or "").strip()[:300]
+            cause = "gh returned no value" if result.success else (stderr or "gh failed")
+            log.warning(warn_event, pr=pr_number, fields=fields, cause=cause)
         return None, result.is_network_unreachable
-    except (RuntimeError, OSError):
+    except (RuntimeError, OSError) as exc:
+        if warn_event:
+            log.warning(warn_event, pr=pr_number, fields=fields, cause=str(exc) or type(exc).__name__)
         log.debug("fetch_pr_fields.failed", pr=pr_number, fields=fields, exc_info=True)
     return None, False
 
@@ -669,10 +735,12 @@ def _track_connectivity_safe(result: object) -> None:
 async def _capture_pr_head_sha(pr_number: int, project_dir: Path) -> str | None:
     """Capture the current headRefOid of a PR before an agent run starts.
 
-    Returns None on any error (API failure, timeout, missing PR). Address PR
-    validation treats a missing baseline as unverified.
+    Returns None on any error (API failure, timeout, missing PR), logging a warning with the cause. Address
+    PR validation then falls back to the run's own address summary (``_validate_address_pr_without_baseline``).
     """
-    sha, _ = await _fetch_pr_fields(pr_number, project_dir, "headRefOid", ".headRefOid")
+    sha, _ = await _fetch_pr_fields(
+        pr_number, project_dir, "headRefOid", ".headRefOid", warn_event="capture_pr_head_sha.failed"
+    )
     if sha:
         log.debug("capture_pr_head_sha.ok", pr=pr_number, sha=sha[:12])
     return sha
@@ -741,6 +809,28 @@ async def _check_pr_pushed_via_sha(agent: AgentState) -> tuple[bool | None, bool
     return False, False
 
 
+def _address_summary_shas(reviews: list, agent: AgentState) -> list[str | None]:
+    """The marker sha of each address summary submitted since this run started (None for a marker without one)."""
+    started = agent.started_at_utc
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    shas: list[str | None] = []
+    for review in reviews:
+        if not isinstance(review, dict):
+            continue
+        marker = SOVA_ADDRESSED_MARKER_RE.search(review.get("body") or "")
+        submitted = review.get("submittedAt")
+        if marker is None or not isinstance(submitted, str):
+            continue
+        try:
+            submitted_at = datetime.fromisoformat(submitted.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if submitted_at.tzinfo is not None and submitted_at >= started:
+            shas.append(marker.group(1))
+    return shas
+
+
 async def _check_address_summary(agent: AgentState) -> tuple[bool | None, bool]:
     """Check for an addressed review posted during this command run."""
     output, network_blocked = await _fetch_pr_fields(agent.pr_number, agent.project_dir, "reviews", ".reviews")
@@ -752,23 +842,7 @@ async def _check_address_summary(agent: AgentState) -> tuple[bool | None, bool]:
         return None, False
     if not isinstance(reviews, list):
         return None, False
-
-    started = agent.started_at_utc
-    if started.tzinfo is None:
-        started = started.replace(tzinfo=timezone.utc)
-    for review in reviews:
-        if not isinstance(review, dict) or not SOVA_ADDRESSED_MARKER_RE.search(review.get("body") or ""):
-            continue
-        submitted = review.get("submittedAt")
-        if not isinstance(submitted, str):
-            continue
-        try:
-            submitted_at = datetime.fromisoformat(submitted.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if submitted_at.tzinfo is not None and submitted_at >= started:
-            return True, False
-    return False, False
+    return bool(_address_summary_shas(reviews, agent)), False
 
 
 class OutcomeValidation(NamedTuple):
@@ -870,12 +944,12 @@ async def _check_pr_diff_guard(agent: AgentState) -> OutcomeValidation:
     fallback exists only for a run that has no worktree at all.
 
     Falls back to ``agent.pre_run_head_sha`` (the worktree's local HEAD at
-    spawn time, set only when there is no ``pr_number``) when
+    spawn time, captured whenever ``pre_run_sha`` could not be) when
     ``agent.pre_run_sha`` is unset: a non-PR command run (e.g. an operator
     hand-posting ``rearrange-commits`` without a PR number) never gets a
     ``pre_run_sha``, since that field is only ever captured from a PR's
-    ``headRefOid``, which would otherwise leave this guard permanently
-    unreachable for that path.
+    ``headRefOid``, and a PR run whose head could not be read at spawn gets
+    the local HEAD instead. The guard skips only when both are unset.
     """
     baseline_sha = agent.pre_run_sha if agent.pre_run_sha is not None else agent.pre_run_head_sha
     if baseline_sha is None:
@@ -893,7 +967,11 @@ async def _check_pr_diff_guard(agent: AgentState) -> OutcomeValidation:
         base_branch = cfg.base_branch
         if agent.pr_number:
             fields, network_blocked = await _fetch_pr_fields(
-                agent.pr_number, repo_dir, "headRefName,baseRefName", "[.headRefName, .baseRefName] | @tsv"
+                agent.pr_number,
+                agent.project_dir,
+                "headRefName,baseRefName",
+                "[.headRefName, .baseRefName] | @tsv",
+                cwd=repo_dir,
             )
             if fields:
                 parts = fields.split("\t")
@@ -979,9 +1057,7 @@ async def _validate_address_pr(run_id: int, agent: AgentState) -> OutcomeValidat
         return OutcomeValidation("address-pr produced no output (agent never ran meaningfully)")
 
     if agent.pre_run_sha is None:
-        return OutcomeValidation(
-            "address-pr outcome unverified: PR head baseline was unavailable", network_blocked=True
-        )
+        return await _validate_address_pr_without_baseline(agent)
 
     sha_pushed, sha_blocked = await _check_pr_pushed_via_sha(agent)
     if sha_pushed is True:
@@ -1001,6 +1077,135 @@ async def _validate_address_pr(run_id: int, agent: AgentState) -> OutcomeValidat
         )
 
     return OutcomeValidation("address-pr completed without pushing changes")
+
+
+# The ``gh`` filters of the no-baseline address-pr check: the PR's head and reviews, then the head commit's own
+# committer date, read by sha rather than from ``gh pr view --json commits``, a connection gh reads only the
+# first 100 entries of, so a longer PR would leave its head out.
+_ADDRESS_PR_FIELDS = "headRefOid,reviews,url"
+_ADDRESS_PR_FIELDS_JQ = "{headRefOid, reviews, url}"
+# ``gh pr view --json reviews`` reads one fixed first page of this size, oldest first: a list this long may have
+# left the newest address summary out, so an empty summary set read from it proves nothing.
+_GH_REVIEWS_PAGE_CAP = 100
+_PR_URL_RE = re.compile(r"^https://(?P<host>[^/\s]+)/(?P<owner>[^/\s]+)/(?P<repo>[^/\s]+)/pull/\d+")
+_HEAD_COMMIT_DATE_JQ = ".commit.committer.date"
+
+
+async def _validate_address_pr_without_baseline(agent: AgentState) -> OutcomeValidation:
+    """Verify an address-pr run that has no pre-run PR head from its own address summary and the PR's head commit.
+
+    The summary's marker names the commit the run addressed. A summary submitted during this run whose sha is
+    the PR's current head, on a head commit committed during this run, shows both the push and the summary; a
+    summary naming an unchanged head committed before the run would not prove a push. With several summaries in
+    the run, the newest one decides. No summary posted during
+    the run is a fact read from the PR, as on the baseline path, so that run fails. Anything that cannot be tied
+    to the head (a marker naming another commit after a later force-push, a head older than the run or of an
+    unreadable date, an unreadable PR) is unverified and keeps its reason, never promoted to done on a guess.
+
+    A verified run still goes through ``_check_pr_diff_guard()``, but with no pre-run commit to diff from that
+    guard skips: neither the summary's commit nor the PR base is the head before the run (the run may have
+    rewritten every commit), so the skip is logged rather than run against a substitute baseline.
+    """
+    prefix = "address-pr outcome unverified: PR head baseline was unavailable"
+    output, _ = await _fetch_pr_fields(agent.pr_number, agent.project_dir, _ADDRESS_PR_FIELDS, _ADDRESS_PR_FIELDS_JQ)
+    try:
+        payload = json.loads(output) if output else None
+    except json.JSONDecodeError:
+        payload = None
+    head = payload.get("headRefOid") if isinstance(payload, dict) else None
+    reviews = payload.get("reviews") if isinstance(payload, dict) else None
+    if not isinstance(head, str) or not head or not isinstance(reviews, list):
+        return OutcomeValidation(f"{prefix} and PR #{agent.pr_number} could not be read", network_blocked=True)
+
+    shas = _address_summary_shas(reviews, agent)
+    if not shas and len(reviews) >= _GH_REVIEWS_PAGE_CAP:
+        return OutcomeValidation(
+            f"{prefix} and PR #{agent.pr_number} has {len(reviews)} reviews, so its newest address summary may be "
+            "past the page gh reads",
+            network_blocked=True,
+        )
+    if not shas:
+        return OutcomeValidation(
+            f"address-pr exited before posting the address summary for PR #{agent.pr_number} "
+            "(no PR head baseline was captured)"
+        )
+    # The newest summary decides (gh lists reviews oldest first): an earlier one naming a commit since replaced
+    # proves nothing, and a newer one naming another commit means the head moved after the run's last summary.
+    named = shas[-1]
+    if not (named and head.lower().startswith(named.lower())):
+        detail = f"names {named[:12]}" if named else "names no commit"
+        return OutcomeValidation(
+            f"{prefix} and the address summary {detail}, not the current head {head[:12]}", network_blocked=True
+        )
+    committed = await _fetch_head_committed_date(agent, head, payload.get("url"))
+    if committed is None:
+        return OutcomeValidation(
+            f"{prefix} and the commit date of the head {head[:12]} could not be read", network_blocked=True
+        )
+    if not _committed_during_run(committed, agent):
+        return OutcomeValidation(
+            f"{prefix} and the head {head[:12]} the address summary names was not committed during this run",
+            network_blocked=True,
+        )
+    log.info("validate_address_pr.verified_from_summary", pr=agent.pr_number, head=head[:12])
+    if agent.pre_run_head_sha is None:
+        log.warning("validate_address_pr.diff_guard_skipped", pr=agent.pr_number, reason="no pre-run baseline")
+    return await _check_pr_diff_guard(agent)
+
+
+async def _fetch_head_committed_date(agent: AgentState, head: str, pr_url: object = None) -> str | None:
+    """The committer date of commit *head* in the PR's repo, or None (logged) when it cannot be read.
+
+    The repo comes from the PR's own *pr_url* when it parses, so the read never depends on which remote the cwd
+    resolves; otherwise ``gh`` resolves ``{owner}/{repo}`` from the run's checkout, as ``_check_pr_diff_guard`` does.
+    """
+    from sova.utils.shell import run as run_shell
+
+    if not _HEX_SHA_RE.fullmatch(head):
+        log.warning("validate_address_pr.head_date_failed", pr=agent.pr_number, cause="head is not a commit sha")
+        return None
+    try:
+        env = await _project_gh_env(agent.project_dir) if agent.project_dir is not None else None
+        match = _PR_URL_RE.match(pr_url) if isinstance(pr_url, str) else None
+        endpoint = (
+            f"repos/{match['owner']}/{match['repo']}/commits/{head}"
+            if match
+            else f"repos/{{owner}}/{{repo}}/commits/{head}"
+        )
+        host = ("--hostname", match["host"]) if match and match["host"] != "github.com" else ()
+        result = await run_shell(
+            "gh",
+            "api",
+            *host,
+            endpoint,
+            "--jq",
+            _HEAD_COMMIT_DATE_JQ,
+            cwd=agent.worktree_path or agent.project_dir,
+            timeout=10,
+            env=env,
+        )
+        _track_connectivity_safe(result)
+        if result.success and (output := result.stdout.strip()):
+            return output
+        cause = "gh returned no value" if result.success else (str(result.stderr or "").strip()[:300] or "gh failed")
+    except (RuntimeError, OSError) as exc:
+        cause = str(exc) or type(exc).__name__
+    log.warning("validate_address_pr.head_date_failed", pr=agent.pr_number, head=head[:12], cause=cause)
+    return None
+
+
+def _committed_during_run(committed: object, agent: AgentState) -> bool:
+    """Whether a GitHub ``committedDate`` is at or after the run's start (to the second, git's precision)."""
+    if not isinstance(committed, str):
+        return False
+    try:
+        committed_at = datetime.fromisoformat(committed.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    started = agent.started_at_utc
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return committed_at.tzinfo is not None and committed_at >= started.replace(microsecond=0)
 
 
 async def _check_pr_branch_pushed(agent: AgentState) -> tuple[bool | None, bool]:
@@ -1241,6 +1446,7 @@ async def _validate_command_outcome(run_id: int, agent: AgentState) -> OutcomeVa
     if not validator_fn:
         return _VALID
 
+    gh_envs = _validation_gh_envs.set({})
     try:
         return await validator_fn(run_id, agent)
     except Exception:  # noqa: BLE001 (external validation can raise unexpectedly)
@@ -1248,6 +1454,8 @@ async def _validate_command_outcome(run_id: int, agent: AgentState) -> OutcomeVa
         if cmd_name == "address-pr":
             return OutcomeValidation("address-pr outcome unverified: validation failed")
         return _VALID
+    finally:
+        _validation_gh_envs.reset(gh_envs)
 
 
 def _collect_bypass_diagnostics(
@@ -1464,6 +1672,9 @@ async def _downgrade_to_failed(run_id: int, reason: str, project_dir: Path, *, s
                 if task_run and task_run.status == "done":
                     task_run.status = status
                     task_run.error_message = reason
+                    if status == "interrupted":
+                        # Marks the reason as an unverified outcome's, not a restart's (OUTCOME_UNVERIFIED_KEY).
+                        task_run.assessment_json = {**(task_run.assessment_json or {}), OUTCOME_UNVERIFIED_KEY: True}
                     log.warning("task_run.downgraded", run_id=run_id, reason=reason, status=status)
 
         from sova.runs.recovery import rollback_issue_state
