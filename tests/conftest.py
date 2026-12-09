@@ -677,6 +677,20 @@ def no_tracker_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _reset_push_states() -> Iterator[None]:
+    """Clear ``sova.ipc.notifications``' in-memory ntfy push records before and after every test.
+
+    Any test that reaches ``_deliver_ntfy()`` (a dispatch test calling ``notify()``) records an outcome there for a
+    directory without ``.claude/``; the project-backed records live in each test's own ``tmp_path``.
+    """
+    from sova.ipc.notifications import reset_push_states
+
+    reset_push_states()
+    yield
+    reset_push_states()
+
+
+@pytest.fixture(autouse=True)
 def _dashboard_run_hooks() -> Iterator[None]:
     """Give run code the dashboard's hooks, as every server and CLI process has, and drop any a test installed.
 
