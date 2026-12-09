@@ -1038,7 +1038,7 @@ class TestDuplicateAgentPrevention:
 
         assert result["status"] == "started"
         mock_branch.assert_awaited_once_with(332, pa.project_dir)
-        mock_wt.assert_awaited_once_with("55", pa.project_dir, branch_name="fix/issue-55", pr_number=332)
+        mock_wt.assert_awaited_once_with("55", pa.project_dir, branch_name="fix/issue-55", pr_number=332, reasons=[])
         actual_cwd = mock_spawn_direct.call_args[0][1]
         assert actual_cwd == worktree_path
 
@@ -1602,6 +1602,13 @@ class TestTriageLaunchCredentials:
 class TestStartCommandWorktreeResolution:
     """start_command() should use an existing worktree as cwd when available."""
 
+    @pytest.fixture
+    def pr_branch(self, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch) -> None:
+        """GitHub reports PR 10's head branch as the one ``add_issue_worktree`` checks out (#1666 checks it)."""
+        monkeypatch.setenv("SOVA_GITHUB_REPO", "owner/repo")
+        fake_gh.respond("pr", "view", "10", "--json headRefName", stdout='{"headRefName": "feat/issue-42"}\n')
+
+    @pytest.mark.usefixtures("pr_branch")
     async def test_uses_worktree_when_exists(
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, fake_gh: FakeGh, git_project: Path
     ) -> None:
@@ -1622,6 +1629,7 @@ class TestStartCommandWorktreeResolution:
         assert run.role == "command:address-pr"
         assert run.status == "running"
 
+    @pytest.mark.usefixtures("pr_branch")
     async def test_a_command_agent_is_leased_for_its_lifetime(
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, fake_gh: FakeGh, git_project: Path
     ) -> None:
@@ -1653,6 +1661,7 @@ class TestStartCommandWorktreeResolution:
         ("operator_value", "expected"),
         [pytest.param(None, "3", id="configured"), pytest.param("5", "5", id="operator-wins")],
     )
+    @pytest.mark.usefixtures("pr_branch")
     async def test_spawn_env_carries_the_pytest_worker_cap(
         self,
         project_agents: ProjectAgents,
@@ -1677,6 +1686,7 @@ class TestStartCommandWorktreeResolution:
         assert result["status"] == "started"
         assert fake_runtime.last_spawn["env"][PYTEST_WORKERS_ENV_KEY] == expected
 
+    @pytest.mark.usefixtures("pr_branch")
     async def test_spawn_env_carries_the_project_gh_token(
         self,
         project_agents: ProjectAgents,
@@ -1704,6 +1714,24 @@ class TestStartCommandWorktreeResolution:
         result = await start_command("address-pr", {"issue": "42", "pr": 10})
 
         assert "worktree isolation failed" in result["error"]
+        assert fake_runtime.spawn_calls == []
+        assert project_agents.agents == {}
+
+    @pytest.mark.usefixtures("pr_branch")
+    async def test_rejects_pr_command_on_a_base_only_issue_worktree(
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, git_project: Path
+    ) -> None:
+        """#1666: worktrees/42 holds PR 10's branch with no commits of its own; nothing is spawned to edit it."""
+        from tests.process_fakes import git
+
+        git(git_project, "update-ref", "refs/remotes/origin/main", "main")
+        worktree = git_project / ".claude" / "worktrees" / "42"
+        git(git_project, "worktree", "add", "-q", "-b", "feat/issue-42", str(worktree))
+
+        result = await start_command("address-pr", {"issue": "42", "pr": 10})
+
+        assert "worktree isolation failed" in result["error"]
+        assert "no commits ahead of origin/main" in result["error"]
         assert fake_runtime.spawn_calls == []
         assert project_agents.agents == {}
 
@@ -1916,7 +1944,7 @@ class TestStartCommandWorktreeResolution:
         from dataclasses import dataclass
         from unittest.mock import AsyncMock, call, patch
 
-        from sova.runs.context import _resolve_issue_worktree
+        from sova.runs.context import _locate_issue_worktree
 
         @dataclass
         class FakeWorktreeInfo:
@@ -1950,6 +1978,7 @@ class TestStartCommandWorktreeResolution:
             success_result,  # unstage runtime paths
             stash_result,
             success_result,  # checkout
+            success_result,  # branch start point
             pop_result,
         ]
 
@@ -1974,7 +2003,7 @@ class TestStartCommandWorktreeResolution:
                 return_value=fake_info,
             ),
         ):
-            result = await _resolve_issue_worktree("", tmp_path, branch_name="fix/stuff", pr_number=99)
+            result = await _locate_issue_worktree("", tmp_path, branch_name="fix/stuff", pr_number=99)
 
         assert result == wt_path
         assert mock_shell.await_args_list == [
@@ -1998,6 +2027,7 @@ class TestStartCommandWorktreeResolution:
                 timeout=10,
             ),
             call("git", "checkout", "main", cwd=tmp_path, timeout=10),
+            call("git", "rev-parse", "--verify", "--quiet", "fix/stuff", cwd=tmp_path, timeout=10),
             call("git", "stash", "pop", cwd=tmp_path, timeout=10),
         ]
         # The stash-pathspec probe runs on this request path too, so it gets the same 10 s budget.
@@ -2008,7 +2038,7 @@ class TestStartCommandWorktreeResolution:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
 
-        from sova.runs.context import _resolve_issue_worktree
+        from sova.runs.context import _locate_issue_worktree
 
         wt_path = tmp_path / ".claude" / "worktrees" / "pr-99"
         mock_shell = AsyncMock(
@@ -2018,6 +2048,7 @@ class TestStartCommandWorktreeResolution:
                 SimpleNamespace(success=True, stdout="", stderr=""),
                 SimpleNamespace(success=True, stdout="No local changes to save\n", stderr=""),
                 SimpleNamespace(success=True, stdout="", stderr=""),
+                SimpleNamespace(success=True, stdout="abc123\n", stderr=""),  # branch start point
             ]
         )
         with (
@@ -2038,7 +2069,7 @@ class TestStartCommandWorktreeResolution:
                 return_value=SimpleNamespace(path=wt_path, branch="fix/stuff", issue_id="pr-99"),
             ),
         ):
-            result = await _resolve_issue_worktree("", tmp_path, branch_name="fix/stuff", pr_number=99)
+            result = await _locate_issue_worktree("", tmp_path, branch_name="fix/stuff", pr_number=99)
 
         assert result == wt_path
         assert not any("pop" in c.args for c in mock_shell.await_args_list)
@@ -2047,7 +2078,7 @@ class TestStartCommandWorktreeResolution:
         """When git checkout fails, stash is popped and project_dir returned without attempting create_worktree."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.runs.context import _resolve_issue_worktree
+        from sova.runs.context import _locate_issue_worktree
 
         mock_shell = AsyncMock()
         dirty_result = AsyncMock()
@@ -2098,7 +2129,7 @@ class TestStartCommandWorktreeResolution:
             patch("sova.runs.context.run_shell", mock_shell),
             patch("sova.git.worktree.create_worktree", mock_create),
         ):
-            result = await _resolve_issue_worktree("", tmp_path, branch_name="fix/stuff", pr_number=99)
+            result = await _locate_issue_worktree("", tmp_path, branch_name="fix/stuff", pr_number=99)
 
         assert result == tmp_path
         mock_create.assert_not_awaited()
@@ -2109,7 +2140,7 @@ class TestStartCommandWorktreeResolution:
         from dataclasses import dataclass
         from unittest.mock import AsyncMock, patch
 
-        from sova.runs.context import _resolve_issue_worktree
+        from sova.runs.context import _locate_issue_worktree
 
         @dataclass
         class FakeWorktreeInfo:
@@ -2129,7 +2160,7 @@ class TestStartCommandWorktreeResolution:
         success_result.success = True
         success_result.stdout = "origin/main\n"
 
-        mock_shell.side_effect = [success_result, clean_status, success_result]
+        mock_shell.side_effect = [success_result, clean_status, success_result, success_result]
 
         with (
             patch(
@@ -2140,10 +2171,10 @@ class TestStartCommandWorktreeResolution:
             patch("sova.runs.context.run_shell", mock_shell),
             patch("sova.git.worktree.create_worktree", new_callable=AsyncMock, return_value=fake_info),
         ):
-            result = await _resolve_issue_worktree("", tmp_path, branch_name="fix/clean", pr_number=50)
+            result = await _locate_issue_worktree("", tmp_path, branch_name="fix/clean", pr_number=50)
 
         assert result == wt_path
-        assert mock_shell.await_count == 3
+        assert mock_shell.await_count == 4
 
     async def test_non_issue_command_uses_project_dir(
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, git_project: Path

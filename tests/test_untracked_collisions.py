@@ -501,7 +501,7 @@ class TestIgnoredRuntimePaths:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, patch
 
-        from sova.runs.context import _resolve_issue_worktree
+        from sova.runs.context import _locate_issue_worktree
 
         work = repo.dir
         repo.write("base.txt", "base\n")
@@ -517,7 +517,7 @@ class TestIgnoredRuntimePaths:
             patch("sova.runs.context.find_worktree_by_branch", AsyncMock(return_value=work)),
             patch("sova.git.worktree.create_worktree", create),
         ):
-            result = await _resolve_issue_worktree("", work, branch_name="feat/work", pr_number=99)
+            result = await _locate_issue_worktree("", work, branch_name="feat/work", pr_number=99)
 
         assert result == work / "wt"
         assert repo.git("branch", "--show-current") == "main"
