@@ -14,6 +14,7 @@ import pytest
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig, TaskSourceConfig
 from tests.core_helpers import _make_ctx, _mock_adapter
+from tests.process_fakes import add_worktree, git, init_pr_repo
 
 # Every test in this module runs against the shared per-worker in-memory DB
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -545,15 +546,17 @@ class TestWorktreeStep:
 
 
 class TestEnsureWorktreeStep:
+    """Real git repositories (``init_pr_repo``): the PR checkout check runs unstubbed (issue #1666)."""
+
     async def test_skips_when_worktree_exists(self, tmp_path: Path) -> None:
         from sova.core.steps.ensure_worktree import EnsureWorktreeStep
 
-        wt = tmp_path / ".claude" / "worktrees" / "42"
-        ctx = _make_ctx(tmp_path, worktree_dir=wt, branch_name="feat/issue-42")
+        project = init_pr_repo(tmp_path)
+        wt = add_worktree(project, "42", "feat/new")
+        ctx = _make_ctx(tmp_path, worktree_dir=wt, branch_name="feat/new", project_dir=project)
         step = EnsureWorktreeStep()
 
-        with patch.object(Path, "exists", return_value=True):
-            assert await step.can_skip(ctx) is True
+        assert await step.can_skip(ctx) is True
 
     async def test_fails_without_branch_name(self, tmp_path: Path) -> None:
         from sova.core.steps.ensure_worktree import EnsureWorktreeStep
@@ -567,60 +570,28 @@ class TestEnsureWorktreeStep:
     async def test_finds_existing_worktree_by_branch(self, tmp_path: Path) -> None:
         from sova.core.steps.ensure_worktree import EnsureWorktreeStep
 
-        ctx = _make_ctx(tmp_path, branch_name="feat/issue-42", project_dir=tmp_path / "proj")
+        project = init_pr_repo(tmp_path)
+        wt_path = add_worktree(project, "elsewhere", "feat/new")
+        ctx = _make_ctx(tmp_path, branch_name="feat/new", project_dir=project)
         step = EnsureWorktreeStep()
-        wt_path = tmp_path / "proj" / ".claude" / "worktrees" / "42"
 
-        with patch(
-            "sova.core.steps.ensure_worktree.find_worktree_by_branch",
-            new_callable=AsyncMock,
-            return_value=wt_path,
-        ):
-            result = await step.execute(ctx)
+        result = await step.execute(ctx)
 
-        assert result.success
+        assert result.success, result.error
         assert ctx.worktree_dir == wt_path
 
     async def test_creates_worktree_for_pr(self, tmp_path: Path) -> None:
         from sova.core.steps.ensure_worktree import EnsureWorktreeStep
 
-        ctx = _make_ctx(
-            tmp_path,
-            issue_number="",
-            pr_number=55,
-            branch_name="fix/standalone",
-            project_dir=tmp_path / "proj",
-        )
+        project = init_pr_repo(tmp_path)
+        ctx = _make_ctx(tmp_path, issue_number="", pr_number=55, branch_name="feat/new", project_dir=project)
         step = EnsureWorktreeStep()
-        wt_path = tmp_path / "proj" / ".claude" / "worktrees" / "pr-55"
 
-        with (
-            patch(
-                "sova.core.steps.ensure_worktree.find_worktree_by_branch",
-                new_callable=AsyncMock,
-                return_value=None,
-            ),
-            patch(
-                "sova.core.steps.ensure_worktree.create_worktree",
-                new_callable=AsyncMock,
-            ) as mock_create,
-            patch.object(
-                EnsureWorktreeStep,
-                "_resolve_base_branch",
-                new_callable=AsyncMock,
-                return_value="fix/standalone",
-            ),
-        ):
-            mock_info = MagicMock()
-            mock_info.path = wt_path
-            mock_create.return_value = mock_info
-            result = await step.execute(ctx)
+        result = await step.execute(ctx)
 
-        assert result.success
-        assert ctx.worktree_dir == wt_path
-        mock_create.assert_awaited_once()
-        call_kwargs = mock_create.call_args
-        assert call_kwargs[1]["issue_id"] == "pr-55"
+        assert result.success, result.error
+        assert ctx.worktree_dir == project / ".claude" / "worktrees" / "pr-55"
+        assert git(ctx.worktree_dir, "branch", "--show-current") == "feat/new"
 
     async def test_rejects_project_dir_as_worktree(self, tmp_path: Path) -> None:
         from sova.core.steps.ensure_worktree import EnsureWorktreeStep
@@ -643,24 +614,14 @@ class TestEnsureWorktreeStep:
     async def test_clears_project_dir_worktree_and_discovers(self, tmp_path: Path) -> None:
         from sova.core.steps.ensure_worktree import EnsureWorktreeStep
 
-        project = tmp_path / "proj"
-        wt_path = tmp_path / "proj" / ".claude" / "worktrees" / "42"
-        ctx = _make_ctx(
-            tmp_path,
-            worktree_dir=project,
-            branch_name="feat/issue-42",
-            project_dir=project,
-        )
+        project = init_pr_repo(tmp_path)
+        wt_path = add_worktree(project, "42", "feat/new")
+        ctx = _make_ctx(tmp_path, worktree_dir=project, branch_name="feat/new", project_dir=project)
         step = EnsureWorktreeStep()
 
-        with patch(
-            "sova.core.steps.ensure_worktree.find_worktree_by_branch",
-            new_callable=AsyncMock,
-            return_value=wt_path,
-        ):
-            result = await step.execute(ctx)
+        result = await step.execute(ctx)
 
-        assert result.success
+        assert result.success, result.error
         assert ctx.worktree_dir == wt_path
 
     async def test_validate_output_rejects_project_dir(self, tmp_path: Path) -> None:
