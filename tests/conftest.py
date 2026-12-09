@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -1771,6 +1772,33 @@ async def project_agents(git_project: Path, fake_runtime: Any, fake_gh: Any, mon
     agent_pool.set_project_dir(git_project)
     yield pool
     await cancel_background_tasks()
+
+
+@contextmanager
+def restored_default_project() -> Iterator[None]:
+    """Undo what ``create_app(project_dir=...)`` leaves process-wide: the agent pool's and the handoff store's
+    default project dir (including the unset case) and the default pool's project dir.
+
+    For a test or fixture that builds its own app, so a later test does not resolve this one's project.
+    """
+    from sova.runs import handoff_store
+    from sova.runs import pool as agent_pool
+
+    pool_dir = agent_pool._default_project_dir
+    handoff_dir = handoff_store._default_project_dir
+    # The whole pool mapping, and each pool's project dir: create_app() may replace a slug's pool object or register
+    # new slugs, and restoring only the captured object's dir would leave the dict pointing at the temp project.
+    saved_projects = dict(agent_pool._projects)
+    saved_dirs = {slug: pa.project_dir for slug, pa in saved_projects.items()}
+    try:
+        yield
+    finally:
+        agent_pool._default_project_dir = pool_dir
+        handoff_store._default_project_dir = handoff_dir
+        agent_pool._projects.clear()
+        agent_pool._projects.update(saved_projects)
+        for slug, pa in saved_projects.items():
+            pa.project_dir = saved_dirs[slug]
 
 
 INVARIANTS_DIR = Path(__file__).parent.parent / "invariants"

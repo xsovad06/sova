@@ -618,7 +618,8 @@ async def _active_runs(project_dir: Path | None) -> dict[str, dict] | None:
 
     try:
         async with await get_session(project_dir=project_dir) as session, session.begin():
-            runs = await get_active_work(session, project_dir)
+            # The board places every active run, so it opts out of the list cap explicitly.
+            runs = await get_active_work(session, project_dir, limit=None)
     except Exception:  # noqa: BLE001 (the board still renders without per-run details)
         log.warning("work_board.active_runs_failed", exc_info=True)
         return None

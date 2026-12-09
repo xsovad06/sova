@@ -95,6 +95,68 @@ return {"status": "deleted", "name": name}
 return {"has_handoff": True, "handoff": data, "handoffs": [data]}
 ```
 
+### Response Schemas
+
+Every new route declares a named response schema. The service that builds the payload declares a `TypedDict`
+(`...Response` for the top level, `NotRequired[...]` for a key only some branches send) next to the function that
+returns it, or keeps the dataclass or Pydantic model it already has; the route returns that type (`-> XResponse`),
+or names it in `response_model=` when another branch returns a `Response`. FastAPI publishes it in
+`app.openapi()["components"]["schemas"]`. The router imports the type from the service, never the reverse, and
+class names stay unique so the component names stay unqualified.
+
+A response model documents the existing wire format; it never reshapes it. FastAPI drops every key a `TypedDict`
+does not declare, at any depth, so a schema lists every key any branch sends, and a nested part that is open-ended
+stays `dict[str, Any]`. A row that carries many fields but has a few a page reads declares those few and passes the
+rest through with `@with_config(ConfigDict(extra="allow"))` (`OpenPR` in `sova/work/pr_state.py`). A declared
+field's type must match what every branch sends, `None` included: pydantic rejects `None` for a plain `str` or
+`int`, which turns the poll into a 500. `tests/test_dashboard_agents_modules.py` round-trips each Agents page route's
+payload, built by the real service with fakes for GitHub and the CLI, through its schema to prove no key is lost,
+degraded branches included (a logged-out or unbuildable provider, an unavailable runtime). The same file derives
+the endpoints the Agents page modules fetch from their `apiUrl()` calls and fails when one is missing from its
+typed-route list, so a newly consumed endpoint cannot stay untyped.
+
+`tests/test_dashboard_response_models.py` pins the number of routes still answering without a named schema: a
+response model that is a mapping in any form (`dict`, `dict[str, Any]`, `Mapping[...]`), a list of mappings, a
+shapeless model (a bare `list`, `Any` or `object`), or no response model at all on an API route (`response_model=None`, a raw `JSONResponse`, no annotation); a route
+returning a page, a redirect or a stream is exempt. The number only goes down: a PR that types a route lowers it in
+the same change, and a new untyped route fails the test. #1385 counted 156 bare-`dict` routes, the first walk found
+158 (two landed in between), typing the Agents page routes took that to 143, counting the other forms as well
+gave 185, and typing `GET /api/agents/next-tasks` (`NextTasksResponse`) gives the current 184.
+
+### List Limits
+
+A list endpoint a page polls takes `limit` and `since` as optional query parameters, so existing callers keep
+working, and the list stays a list (no envelope, cursor or `total` count is added; only `GET /api/queue`,
+`GET /api/agents/active` and `GET /api/lifecycle/active` add a `truncated` flag). `limit` defaults to
+`LIST_LIMIT_DEFAULT` (100), or `PANEL_LIMIT_DEFAULT` (5) on a compact panel (`GET /api/agents/next-tasks`,
+`GET /api/agents/interrupted`), and is declared `Query(ge=1, le=LIST_LIMIT_MAX)` (500), all from
+`sova/db/limits.py`, so no client can ask for an unbounded page. `since` is an ISO 8601 timestamp, an inclusive lower bound on the
+timestamp the view already sorts by (a naive one is UTC), applied before the limit: `GET /api/lifecycle/active`
+(`updated_at`, newest first), `GET /api/queue` (the issue's `created_at`, the queue keeping its priority order, an
+issue with no creation time left out), `GET /api/agents/active` (`started_at`, newest first) and
+`GET /api/agents/interrupted` (`ended_at`, within the banner's 24 hour window). The timestamp differs per
+endpoint, so `since` is not one incremental-polling cursor: on `GET /api/queue` it is the issue's tracker creation
+time, so `?since=<last poll>` returns only issues created since then and drops every older issue still queued (a
+client wanting the whole queue sends no `since`), while on the run endpoints it is the run's own start, end or
+update time.
+`GET /api/work/history` already took both. `GET /api/work/active` and `GET /api/work/issue/{n}` take neither but
+read at most `LIST_LIMIT_DEFAULT` runs, newest first (the run detail page's issue history shows at most 100 runs);
+no page script reads `GET /api/work/active` or `GET /api/lifecycle/active`. Those two routes pass the page size
+explicitly too, though `get_active_work()` and `get_runs_for_issue()` default to `LIST_LIMIT_DEFAULT` themselves
+(capped at `LIST_LIMIT_MAX`): a reader that needs every active run (the Work board, `GET /api/work/active-grouped`)
+opts out with `limit=None`. `GET /api/lifecycle/active` reads one row past the page to set an exact `truncated`.
+The queue applies them after each issue's runs are reduced to the latest (in the query, binding the queue's issues
+in chunks of 400 to stay under SQLite's bound-variable cap), so a limit never drops an issue's newest run, and the
+Queue page, which filters and counts the queue client-side, asks for `limit=500`. Its response carries `truncated`
+(the limit left matching issues out), and the page then says it shows only the first issues loaded. `GET /api/agents/active`'s `limit` counts only live CLI-spawned runs (read in pages of at least
+`LIST_LIMIT_DEFAULT` rows, following a `(started_at, id)` keyset rather than an offset, until one live run past the
+limit is found or none remain, so a dead pid the sweep has not repaired yet hides no older live run, a run turning
+terminal between pages cannot shift one out of the scan, and a small limit costs no query per dead row), never the dashboard's own pool;
+its `truncated` says the limit left live runs out, and the Work page's log tab strip then says more agents are
+running than it shows.
+`GET /api/work/summary`'s `active` is a count query, never the length of the bounded active list. The liveness sweep and the recovery selects are not list
+views: they must see every active run and take no limit.
+
 ### System Metrics Agent Rows
 
 `GET /api/resources/system/metrics` returns `get_system_metrics()`'s dict with each `agents` row (`{run_id, issue, role, pipeline_variant, cpu_percent, memory_rss_bytes}`, the request project's own pool) carrying `pipeline_variant`, a string or `null`: `resource_service.with_agent_variants()` fills it on a copy of the cached dict from `work_service.get_run_variants()`, the same resolution as the Work board's running entries, and leaves it `null` for a row without a run id, a run with no TaskRun row or a failed lookup, so the popup's badge falls back to the stored role's base action (`formatRole()`, `roleColor()`).
@@ -117,7 +179,7 @@ Any payload that carries a `state` string for the UI also carries `state_label` 
 
 `rank_next_tasks()` (`sova/supervisor/suitability.py`) is the one pure, LLM-free function that orders the issues an agent should pick up next. Two endpoints read it, both through `work_item_service.py` (`rank_graph_entries()` and `ranked_task_payload()`), so they cannot disagree on order or entry shape:
 
-- `GET /api/agents/next-tasks?limit=5` (`limit` 1 to 50) returns `{tasks, unclassified_count}`.
+- `GET /api/agents/next-tasks?limit=5` (`limit` 1 to `LIST_LIMIT_MAX`, default `PANEL_LIMIT_DEFAULT`) returns `{tasks, unclassified_count}`.
 - `GET /api/dependencies/ready[?milestone=]` returns `{ready}`, unbounded. **Breaking change**: it used to list every `autonomous` or `unclassified` issue in any non-excluded state in id order. It now lists only `autonomous` issues in `triaged` or `researched` state with no running agent and no open PR, ranked. Nothing in-repo outside tests read the old shape. With `?milestone=X` (a number or a title, as `gh issue list --milestone` takes it) the list holds only the issues that fetch returned, which the graph records as `requested_issues`; the endpoint never compares `X` with an issue's `milestone` string, so a number or a differently-cased title cannot turn the list empty. The filtered graph also carries the out-of-milestone dependencies it fetched individually (so blockers classify), and those are never offered. `unblocks` then counts dependents inside that milestone's subgraph, so it can be lower than the same issue's count from `next-tasks`, which ranks over the full graph.
 
 Both share one entry shape: `id`, `title`, `state`, `state_label`, `state_color`, `milestone`, `url`, `priority` (the level), `mode`, `rank` (1-based position in the full ordering, even when `limit` truncates), `why`. Order is priority rank (`Priority.rank`, no local table), then most transitive dependents unblocked, then milestone phase (`sova/adapters/milestone.py`, `Phase 0` before `Phase 1`, no milestone last), then issue number, so the order is total and independent of input order. `why` is an ordered token list: `priority:<level>` always, `unblocks:<n>` only when n is above 0, `phase:<n>` only when the milestone parses, `state:<state>` always. Unblock counting skips `DONE` and epic dependents and does not walk through them, and is cycle-safe.
@@ -140,7 +202,7 @@ With `owner=mine`, Up next filters before the five-card limit; each entry's `min
 
 `POST /api/agents/start` with `role: "developer"` (or no role, checked only when `dispatch()` would route the issue to the developer: BACKLOG, TRIAGED and IN_REVIEW still start triage, the researcher and the reviewer), no PR and no `force` reads the issue first and refuses one whose state `DeveloperRole` would refuse (`check_developer_state()`) with a 409 whose `detail` is `{code: "state_not_ready", message, state, next_role}`, `next_role` being the role `role_for_state()` gives the state (`researcher` for triaged) or `null`. An unreadable issue fails open to the role's own gate.
 
-`GET /api/queue/untriaged` returns `{untriaged}`: the queue's issues whose state is `backlog`, as `{issue, title}` in queue order, or `null` when the tracker could not be read (no config, a GitHub source with no repository, an adapter failure or an empty read under a rate limit: the queue service returns that failure with the tasks, `_TaskRead.failed`, rather than keeping it in module state). It reads only the cached adapter list, not the run history, PR and spec lookups `GET /api/queue` adds, so the Work page's Triage all refreshes its count with the side figures cheaply. A triage or harden batch drops that cached list as it ends, before its status reads as done, so the page's re-read after the batch never offers the issues it just triaged again. Triage all reads it (the page never names a tracker state) and starts `POST /api/queue/batch` with `action: "triage"` for the confirmed issues still listed. `GET /api/queue` returns `{queue}`, the priority-sorted issue list (`issue`, `title`, `state`, `state_label`, `state_color`, `action`, `labels`, `url`, `last_run`, ...).
+`GET /api/queue/untriaged` returns `{untriaged}`: the queue's issues whose state is `backlog`, as `{issue, title}` in queue order, or `null` when the tracker could not be read (no config, a GitHub source with no repository, an adapter failure or an empty read under a rate limit: the queue service returns that failure with the tasks, `_TaskRead.failed`, rather than keeping it in module state). It reads only the cached adapter list, not the run history, PR and spec lookups `GET /api/queue` adds, so the Work page's Triage all refreshes its count with the side figures cheaply. A triage or harden batch drops that cached list as it ends, before its status reads as done, so the page's re-read after the batch never offers the issues it just triaged again. Triage all reads it (the page never names a tracker state) and starts `POST /api/queue/batch` with `action: "triage"` for the confirmed issues still listed. `GET /api/queue[?limit=&since=]` returns `{queue, truncated}`, the priority-sorted issue list (`issue`, `title`, `state`, `state_label`, `state_color`, `action`, `labels`, `url`, `last_run`, ...), at most `limit` (default 100) issues (see "List Limits").
 
 `PUT /api/supervisor/queue` takes `{issue_numbers, based_on?}`. Without `based_on` it replaces the stored queue outright. With `based_on` (the queue the new order was computed from, as the Work board's Move up and Move down send it) the write is rebased onto the stored queue, so a concurrent add or removal is kept, and the response carries the queue as saved.
 

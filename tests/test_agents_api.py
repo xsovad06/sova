@@ -27,6 +27,83 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 # ---------------------------------------------------------------------------
 
 
+class TestAgentsListBoundsRoutes:
+    """``limit`` and ``since`` on the two lists the Agents page polls are validated and reach the service."""
+
+    @pytest.mark.parametrize("path", ["/api/agents/active", "/api/agents/interrupted"])
+    @pytest.mark.parametrize("query", ["limit=0", "limit=501", "limit=abc", "since=not-a-date"])
+    async def test_an_invalid_bound_is_422(self, client: AsyncClient, path: str, query: str) -> None:
+        resp = await client.get(f"{path}?{query}")
+        assert resp.status_code == 422
+
+    async def test_active_forwards_limit_and_since(self, client: AsyncClient) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        payload = {"agents": [], "completed": [], "max_concurrent": 3, "slots_available": 3, "truncated": False}
+        with patch(
+            "sova.dashboard.routers.agents.agent_lifecycle.get_unified_agents",
+            new_callable=AsyncMock,
+            return_value=payload,
+        ) as unified:
+            resp = await client.get("/api/agents/active?limit=7&since=2026-12-01T00:00:00Z")
+        assert resp.status_code == 200
+        assert unified.await_args.kwargs == {"limit": 7, "since": datetime(2026, 12, 1, tzinfo=timezone.utc)}
+
+    async def test_active_defaults_to_the_shared_list_limit(self, client: AsyncClient) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from sova.db.limits import LIST_LIMIT_DEFAULT
+
+        payload = {"agents": [], "completed": [], "max_concurrent": 3, "slots_available": 3, "truncated": False}
+        with patch(
+            "sova.dashboard.routers.agents.agent_lifecycle.get_unified_agents",
+            new_callable=AsyncMock,
+            return_value=payload,
+        ) as unified:
+            resp = await client.get("/api/agents/active")
+        assert resp.status_code == 200
+        assert unified.await_args.kwargs == {"limit": LIST_LIMIT_DEFAULT, "since": None}
+
+    async def test_a_just_started_external_run_survives_the_schema(
+        self, client: AsyncClient, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A CLI run that has not reached its first step (``current_step`` NULL, no issue yet) is listed: the
+        builder normalizes the step, so ``ActiveAgentsResponse`` validation never turns the poll into a 500."""
+        monkeypatch.setattr("sova.runs.recovery._is_process_alive", lambda pid: True)
+        run = TaskRun(
+            issue_number=None,
+            role="developer",
+            status="running",
+            pid=54321,
+            current_step=None,
+            started_at=datetime.now(timezone.utc) - timedelta(seconds=5),
+        )
+        session.add(run)
+        await session.commit()
+
+        resp = await client.get("/api/agents/active")
+
+        assert resp.status_code == 200
+        entry = next(a for a in resp.json()["agents"] if a["run_id"] == run.id)
+        assert (entry["issue"], entry["current_step"], entry["pipeline_variant"]) == (None, "agent", "developer")
+        assert entry["source"] == "external"
+
+    async def test_interrupted_forwards_limit_and_since(self, client: AsyncClient) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        with patch(
+            "sova.dashboard.services.run_service.get_interrupted_runs_and_total",
+            new_callable=AsyncMock,
+            return_value=([], 0),
+        ) as interrupted:
+            resp = await client.get("/api/agents/interrupted?limit=9&since=2026-12-01T00:00:00Z")
+            default = await client.get("/api/agents/interrupted")
+        assert resp.status_code == 200
+        assert default.status_code == 200
+        assert interrupted.await_args_list[0].args == (9, datetime(2026, 12, 1, tzinfo=timezone.utc))
+        assert interrupted.await_args_list[1].args == (5, None)
+
+
 class TestAgentsInterruptedAPI:
     async def test_interrupted_runs_returns_interrupted(self, client: AsyncClient, session: AsyncSession) -> None:
         """Interrupted TaskRuns should appear in the interrupted endpoint."""
@@ -281,7 +358,7 @@ class TestAgentsAPI:
         with patch(
             "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
-            return_value={"run_id": 1, "status": "started"},
+            return_value={"run_id": 1, "status": "started", "pid": 4242, "role": "developer"},
         ):
             resp = await client.post(
                 "/api/agents/start",
@@ -307,7 +384,7 @@ class TestAgentsAPI:
         with patch(
             "sova.runs.lifecycle.start_agent",
             new_callable=AsyncMock,
-            return_value={"run_id": 1, "status": "started"},
+            return_value={"run_id": 1, "status": "started", "pid": 4242, "role": "developer"},
         ):
             resp = await client.post(
                 "/api/agents/start",
@@ -323,6 +400,12 @@ class TestAgentsAPI:
             "running_count": 0,
             "slots_available": 3,
             "max_concurrent": 3,
+            "agents_running": 0,
+            "github_user": "",
+            "owner_check_user": "",
+            "jira_display_name": "",
+            "api_health": {"status": "ok"},
+            "graph": None,
         }
         with patch(
             "sova.dashboard.services.work_item_service.get_work_items",
@@ -341,7 +424,21 @@ class TestAgentsAPI:
         from unittest.mock import AsyncMock, patch
 
         mock_result = {
-            "tasks": [{"id": 7, "rank": 1, "why": ["priority:high", "state:researched"]}],
+            "tasks": [
+                {
+                    "id": 7,
+                    "title": "Fix the login",
+                    "state": "researched",
+                    "state_label": "Researched",
+                    "state_color": "blue",
+                    "milestone": "",
+                    "url": "https://t.example/7",
+                    "priority": "high",
+                    "mode": "autonomous",
+                    "rank": 1,
+                    "why": ["priority:high", "state:researched"],
+                }
+            ],
             "unclassified_count": 2,
         }
         with patch(
@@ -366,7 +463,7 @@ class TestAgentsAPI:
         assert resp.status_code == 200
         assert mock_next.await_args.kwargs == {"limit": 12}
 
-    @pytest.mark.parametrize("limit", ["0", "-1", "51", "abc"])
+    @pytest.mark.parametrize("limit", ["0", "-1", "501", "abc"])
     async def test_next_tasks_rejects_an_invalid_limit(self, client: AsyncClient, limit: str) -> None:
         resp = await client.get(f"/api/agents/next-tasks?limit={limit}")
         assert resp.status_code == 422

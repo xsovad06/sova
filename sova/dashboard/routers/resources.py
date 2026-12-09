@@ -10,6 +10,7 @@ from sova.config.context import get_project_dir, get_project_slug
 from sova.dashboard.services import resource_service
 from sova.db.session import get_session
 from sova.monitoring import system_metrics as monitoring_metrics
+from sova.monitoring.system_metrics import SystemMetricsResponse
 
 router = APIRouter(prefix="/resources")
 
@@ -52,7 +53,7 @@ async def system_info() -> dict:
 
 
 @router.get("/system/metrics", responses={500: {"description": "Internal error"}})
-async def system_metrics() -> dict:
+async def system_metrics() -> SystemMetricsResponse:
     metrics = await asyncio.to_thread(monitoring_metrics.get_system_metrics)
     return await resource_service.with_agent_variants(metrics, get_project_dir())
 

@@ -32,6 +32,8 @@ export const validStates = {
 
 var selectedItems = {};
 var queueData = [];
+// True when the response was cut at its limit, so the queue holds more issues than the page shows.
+var queueTruncated = false;
 
 function renderRunStatusBadge(item) {
   if (!item.last_run) return '';
@@ -278,8 +280,11 @@ export function updateSelectionUI() {
 
 export async function loadQueue() {
   try {
-    var data = await fetchAPI(apiUrl('/queue'));
+    // The page groups, filters and counts the whole queue client-side, so it asks for the largest page
+    // (LIST_LIMIT_MAX in sova/db/limits.py) rather than the endpoint's default of 100.
+    var data = await fetchAPI(apiUrl('/queue?limit=500'));
     queueData = data.queue;
+    queueTruncated = data.truncated === true;
     var selectAllWrapper = document.getElementById('select-all-wrapper');
     var filterBar = document.getElementById('filter-bar');
 
@@ -300,6 +305,14 @@ export async function loadQueue() {
   }
 }
 
+// The queue holds more issues than one response carries: say so, since the filters, counts and bulk selection
+// below cover only the issues loaded.
+function truncationNoticeHtml() {
+  if (!queueTruncated) return '';
+  return '<p class="text-xs text-accent-yellow mb-3">Showing the first ' + queueData.length + ' queued issues; ' +
+    'the queue holds more. Filters, counts and selection cover only these; the rest are in the tracker.</p>';
+}
+
 export function renderFilteredQueue() {
   var container = document.getElementById('queue-content');
   var filtered = getFilteredItems();
@@ -307,7 +320,8 @@ export function renderFilteredQueue() {
   if (clearBtn) clearBtn.style.display = hasActiveFilters() ? 'inline-flex' : 'none';
 
   if (queueData.length > 0 && filtered.length === 0) {
-    container.innerHTML = emptyStateHtml('No issues match filters', 'Try adjusting your search or filter criteria');
+    container.innerHTML = truncationNoticeHtml() +
+      emptyStateHtml('No issues match filters', 'Try adjusting your search or filter criteria');
     return;
   }
 
@@ -364,7 +378,7 @@ export function renderFilteredQueue() {
     html += '</div></div>';
   });
 
-  container.innerHTML = html;
+  container.innerHTML = truncationNoticeHtml() + html;
   updateSelectionUI();
 }
 

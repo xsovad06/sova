@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
-from typing import Protocol
+from typing import Protocol, TypedDict
 
 from sova.adapters.label_catalog import AREA_CHOICES
 from sova.adapters.priority import Priority
@@ -14,6 +14,21 @@ from sova.utils.logging import get_logger
 log = get_logger(component="dashboard.planner_issues")
 
 _CREATE_CONCURRENCY = 4
+
+
+class CreatedPlannerIssue(TypedDict):
+    """One issue ``POST /agents/planner/create-issues`` created: the tracker's id and URL, and labels it dropped."""
+
+    number: str
+    url: str
+    title: str
+    dropped_labels: list[str]
+
+
+class CreatePlannerIssuesResponse(TypedDict):
+    """``POST /agents/planner/create-issues`` when every task was created, in request order."""
+
+    created: list[CreatedPlannerIssue]
 
 
 class PlannedTask(Protocol):

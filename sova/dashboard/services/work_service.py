@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NotRequired, TypedDict
 
 from sqlalchemy import ColumnElement, and_, exists, false, func, or_, select
 from sqlalchemy import inspect as sa_inspect
@@ -17,6 +17,7 @@ from sqlalchemy.orm import selectinload
 
 from sova.core.state import TASK_RUN_TERMINAL
 from sova.dashboard.services.run_outcome import run_outcome
+from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX
 from sova.db.models import StepExecution, TaskRun
 from sova.runs.progress import (
     _ADDRESS_REVIEW_ONLY,
@@ -27,7 +28,7 @@ from sova.runs.progress import (
     _resolve_pipelines,
     get_step_progress,
 )
-from sova.utils.formatting import decimal_to_json, format_cost_usd, iso_utc
+from sova.utils.formatting import as_utc, decimal_to_json, format_cost_usd, iso_utc
 from sova.utils.logging import get_logger
 from sova.work.display import ROLE_ACTIONS, VARIANT_ACTIONS
 from sova.work.state import AUTO_ACTION_KEY, COMMAND_PREFIX, run_action
@@ -35,6 +36,65 @@ from sova.work.state import AUTO_ACTION_KEY, COMMAND_PREFIX, run_action
 logger = get_logger(component="dashboard.work_service")
 
 _TERMINAL = TASK_RUN_TERMINAL
+
+
+class RunListEntry(TypedDict):
+    """One run as ``_run_to_dict()`` serializes it.
+
+    ``confidence_score`` and ``confidence_details`` are present only when the run's assessment carries a score,
+    and ``peak_cpu_percent`` and ``peak_memory_rss_bytes`` only when its resource summary was loaded and exists.
+    """
+
+    id: int
+    issue_number: str | None
+    role: str
+    status: str
+    current_step: str | None
+    pipeline_variant: str
+    branch_name: str | None
+    pr_number: int | None
+    total_cost_usd: str
+    error_message: str | None
+    project_slug: str | None
+    resumed_from_id: int | None
+    started_at: str | None
+    ended_at: str | None
+    confidence_score: NotRequired[Any]
+    confidence_details: NotRequired[Any]
+    peak_cpu_percent: NotRequired[float | None]
+    peak_memory_rss_bytes: NotRequired[int | None]
+
+
+class WorkHistoryItem(TypedDict):
+    """One finished run in the run history (``_build_history_item()``)."""
+
+    id: int
+    issue_number: str | None
+    role: str
+    action: str
+    action_label: str
+    action_color: str
+    status: str
+    current_step: str | None
+    pipeline_variant: str
+    branch_name: str | None
+    pr_number: int | None
+    total_cost_usd: str
+    duration_ms: int | None
+    duration_formatted: str | None
+    error_message: str | None
+    outcome: str
+    started_at: str | None
+    ended_at: str | None
+
+
+class WorkHistoryResponse(TypedDict):
+    """``GET /work/history`` without ``group``: one page of finished runs and the filtered totals."""
+
+    tasks: list[WorkHistoryItem]
+    total: int
+    total_cost_usd: str
+    failed_total: int
 
 
 def _init_step_positions(pipelines: dict[str, list[str]]) -> dict[tuple[str, str], tuple[str, int]]:
@@ -106,9 +166,17 @@ async def _build_run_summary(
     }
 
 
-async def get_active_work(session: AsyncSession, project_dir: Path | None = None) -> list[dict]:
-    """Get non-terminal task runs with step progress info."""
+async def get_active_work(
+    session: AsyncSession, project_dir: Path | None = None, *, limit: int | None = LIST_LIMIT_DEFAULT
+) -> list[dict]:
+    """Get non-terminal task runs with step progress info, newest first.
+
+    Capped like every list read: ``limit`` defaults to ``LIST_LIMIT_DEFAULT`` and is capped at ``LIST_LIMIT_MAX``.
+    A reader that must see every active run (the board and the grouped view) opts out with ``limit=None``.
+    """
     stmt = select(TaskRun).where(TaskRun.status.notin_(_TERMINAL)).order_by(TaskRun.started_at.desc())
+    if limit is not None:
+        stmt = stmt.limit(min(limit, LIST_LIMIT_MAX))
     result = await session.execute(stmt)
     runs = result.scalars().all()
 
@@ -160,7 +228,7 @@ async def get_work_history(
     until: datetime | None = None,
     limit: int = 25,
     offset: int = 0,
-) -> dict:
+) -> WorkHistoryResponse:
     """Finished runs, newest first by start time, with the filtered count, cost and failed count.
 
     ``since`` is inclusive and ``until`` exclusive, both on ``started_at``, which is also the sort key, so a window
@@ -218,11 +286,6 @@ def history_filters(
     if until is not None:
         shared.append(TaskRun.started_at < as_utc(until))
     return shared, [*shared, TaskRun.status == status] if status else shared
-
-
-def as_utc(dt: datetime) -> datetime:
-    """An aware UTC datetime; a naive one is taken as UTC, the way the database stores every timestamp."""
-    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def _number_clause(number: str | None) -> ColumnElement[bool] | None:
@@ -316,7 +379,7 @@ def _resolve_variant(step_names: set[str], current_step: str | None, role: str |
     return _detect_variant(current_step, role=role, pr_number=pr_number)
 
 
-def _build_history_item(r: TaskRun, step_names: set[str]) -> dict:
+def _build_history_item(r: TaskRun, step_names: set[str]) -> WorkHistoryItem:
     """Build a single history item dict from a run and its step names."""
     duration_ms = _compute_duration_ms(r.started_at, r.ended_at)
     variant = _resolve_variant(step_names, r.current_step, r.role, r.pr_number)
@@ -370,15 +433,35 @@ async def get_work_detail(session: AsyncSession, run_id: int, project_dir: Path 
     }
 
 
-async def get_work_summary(session: AsyncSession, project_dir: Path | None = None) -> dict:
+async def get_work_summary(session: AsyncSession) -> dict:
     """Aggregate counts for overview cards."""
     total = await session.scalar(select(func.count(TaskRun.id))) or 0
     done = await session.scalar(select(func.count(TaskRun.id)).where(TaskRun.status == "done")) or 0
     failed = await session.scalar(select(func.count(TaskRun.id)).where(TaskRun.status == "failed")) or 0
-    active_groups = await get_active_work_grouped(session, project_dir)
-    active = len(active_groups)
+    active = await _count_active_issues(session)
 
     return {"total": total, "done": done, "failed": failed, "active": active}
+
+
+async def _count_active_issues(session: AsyncSession) -> int:
+    """How many groups ``get_active_work_grouped()`` would list with no limit: an aggregate, never a page's length.
+
+    One per issue with a non-terminal run whose latest run (by id) is not terminal, plus one for the issue-less
+    non-terminal runs, which that function groups together under ``None``.
+    """
+    latest_ids = select(func.max(TaskRun.id)).where(TaskRun.issue_number.isnot(None)).group_by(TaskRun.issue_number)
+    superseded = select(TaskRun.issue_number).where(TaskRun.id.in_(latest_ids), TaskRun.status.in_(_TERMINAL))
+    issues = await session.scalar(
+        select(func.count(TaskRun.issue_number.distinct())).where(
+            TaskRun.status.notin_(_TERMINAL),
+            TaskRun.issue_number.isnot(None),
+            TaskRun.issue_number.notin_(superseded),
+        )
+    )
+    issueless = await session.scalar(
+        select(exists().where(TaskRun.status.notin_(_TERMINAL), TaskRun.issue_number.is_(None)))
+    )
+    return (issues or 0) + (1 if issueless else 0)
 
 
 async def get_active_work_grouped(session: AsyncSession, project_dir: Path | None = None) -> list[dict]:
@@ -390,7 +473,8 @@ async def get_active_work_grouped(session: AsyncSession, project_dir: Path | Non
     Returns a list of issue groups:
       [{"issue_number": "42", "latest_run": {...}, "previous_runs": [...], "run_count": 3}]
     """
-    items = await get_active_work(session, project_dir)
+    # Grouping needs every active run (a capped page could split an issue's runs), so the read opts out of the cap.
+    items = await get_active_work(session, project_dir, limit=None)
     if not items:
         return []
 
@@ -443,8 +527,11 @@ async def _find_superseded_issues(session: AsyncSession, issue_numbers: list[str
     return {r.issue_number for r in rows2 if r.status in _TERMINAL}
 
 
-async def get_runs_for_issue(session: AsyncSession, issue_number: str) -> list[dict]:
-    """Get all runs for a specific issue, most recent first."""
+async def get_runs_for_issue(
+    session: AsyncSession, issue_number: str, *, limit: int | None = LIST_LIMIT_DEFAULT
+) -> list[RunListEntry]:
+    """Get the runs for a specific issue, newest first: at most ``limit`` (default ``LIST_LIMIT_DEFAULT``, capped at
+    ``LIST_LIMIT_MAX``); ``limit=None`` reads every run."""
     issue_number = issue_number.lstrip("#").strip()
     stmt = (
         select(TaskRun)
@@ -452,6 +539,8 @@ async def get_runs_for_issue(session: AsyncSession, issue_number: str) -> list[d
         .where(TaskRun.issue_number == issue_number)
         .order_by(TaskRun.started_at.desc())
     )
+    if limit is not None:
+        stmt = stmt.limit(min(limit, LIST_LIMIT_MAX))
     result = await session.execute(stmt)
     return [_run_to_dict(r) for r in result.scalars().all()]
 
@@ -462,7 +551,7 @@ async def list_runs(
     limit: int = 50,
     status: str | None = None,
     since_ended: datetime | None = None,
-) -> list[dict]:
+) -> list[RunListEntry]:
     """List task runs, most recent first. Unified replacement for run_service.list_runs.
 
     `since_ended` bounds `coalesce(ended_at, started_at)`, for callers that care about
@@ -538,14 +627,16 @@ async def _get_run_with_summary(session: AsyncSession, run_id: int) -> TaskRun |
     return run
 
 
-def _run_to_dict(run: TaskRun) -> dict:
-    result = {
+def _run_to_dict(run: TaskRun) -> RunListEntry:
+    result: RunListEntry = {
         "id": run.id,
         "issue_number": run.issue_number,
         "role": run.role,
         "status": run.status,
         "current_step": run.current_step,
         "pipeline_variant": _detect_variant(run.current_step, role=run.role, pr_number=run.pr_number),
+        # A database migrated from the initial schema lets these two be NULL (the ORM declares them NOT NULL only
+        # for a fresh one): the wire value stays null and the response model allows it.
         "branch_name": run.branch_name,
         "pr_number": run.pr_number,
         "total_cost_usd": decimal_to_json(run.total_cost_usd),

@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import TypedDict
 
 from sqlalchemy import ColumnElement, Over, Select, String, Subquery, and_, case, cast, func, literal_column, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,16 +20,16 @@ from sqlalchemy.orm import aliased
 from sova.dashboard.services.run_outcome import ADDRESS_REVIEW_NEXT_ACTION, next_action_of
 from sova.dashboard.services.work_service import (
     _TERMINAL,
+    WorkHistoryItem,
     _action_clause,
     _batch_step_names,
     _build_history_item,
     _format_duration_ms,
-    as_utc,
     history_filters,
 )
 from sova.dashboard.services.work_title_service import resolve_titles
 from sova.db.models import TaskRun
-from sova.utils.formatting import format_cost_usd
+from sova.utils.formatting import as_utc, format_cost_usd
 from sova.work.state import (
     HistoryState,
     history_state_color,
@@ -39,6 +40,65 @@ from sova.work.state import (
 SUCCEEDED = "done"
 _RESEARCH_DONE = frozenset({"done", "awaiting_approval"})
 FAILED = "failed"
+
+
+class WorkHistoryGroupStateInputs(TypedDict):
+    """What a group's state was judged from: its newest finished run and whether an Integrate run merged it."""
+
+    merged: bool
+    newest_run_id: int
+    newest_action: str
+    newest_status: str
+    next_action: str
+
+
+class WorkHistoryGroupResult(TypedDict):
+    """A group's result line: the newest matching run's outcome and its colour token."""
+
+    text: str
+    color: str
+
+
+class WorkHistoryGroup(TypedDict):
+    """One group of ``get_grouped_history()``: an issue, else a PR, else a run alone, with its matching runs."""
+
+    key: str
+    issue_number: str | None
+    pr_number: int | None
+    title: str | None
+    state: str
+    state_label: str
+    state_color: str
+    state_inputs: WorkHistoryGroupStateInputs
+    run_count: int
+    duration_ms: int | None
+    duration_formatted: str | None
+    total_cost_usd: str
+    started_at: str | None
+    last_started_at: str | None
+    result: WorkHistoryGroupResult
+    runs: list[WorkHistoryItem]
+
+
+class WorkHistorySummary(TypedDict):
+    """Group counts over every matching group, not only the page's."""
+
+    groups: int
+    merged: int
+    need_you: int
+    failed: int
+
+
+class GroupedWorkHistoryResponse(TypedDict):
+    """``GET /work/history?group=issue``: one page of groups and the filtered totals."""
+
+    groups: list[WorkHistoryGroup]
+    total: int
+    summary: WorkHistorySummary
+    runs_total: int
+    total_cost_usd: str
+    failed_total: int
+
 
 # The group a run belongs to: its issue, else the issue of the newest run carrying the same PR (an Integrate or
 # Address review started from a PR number alone joins its issue; a run with no PR never joins by this rule), else its
@@ -209,7 +269,7 @@ async def merged_runs(session: AsyncSession, since: datetime, until: datetime) -
     return [(started, gk) for started, gk in rows]
 
 
-async def history_items(session: AsyncSession, runs: list[TaskRun]) -> dict[int, dict]:
+async def history_items(session: AsyncSession, runs: list[TaskRun]) -> dict[int, WorkHistoryItem]:
     """The history item (action, outcome, times) of each run, by run id, whatever its status."""
     steps = await _batch_step_names(session, [run.id for run in runs])
     return {run.id: _build_history_item(run, steps.get(run.id, set())) for run in runs}
@@ -239,7 +299,9 @@ async def _summarize(session: AsyncSession, filters: list) -> dict:
     return summary
 
 
-def _group_payload(key: str, runs: list[dict], newest_run: TaskRun, newest: dict, merged: bool, pr: int | None) -> dict:
+def _group_payload(
+    key: str, runs: list[WorkHistoryItem], newest_run: TaskRun, newest: WorkHistoryItem, merged: bool, pr: int | None
+) -> WorkHistoryGroup:
     next_action = next_action_of(newest_run.handoff_json)
     state = history_state(merged, newest, next_action)
     latest = runs[0]
@@ -332,7 +394,7 @@ async def get_grouped_history(
     until: datetime | None = None,
     limit: int = 25,
     offset: int = 0,
-) -> dict:
+) -> GroupedWorkHistoryResponse:
     """One page of groups (by issue, else PR, else the run alone), each with its matching runs and its state.
 
     A group is listed when any of its runs match the filters, ordered by its newest matching run; its run count,
@@ -351,7 +413,7 @@ async def get_grouped_history(
     ).one()
     failed_total = await session.scalar(select(func.count(TaskRun.id)).where(*shared, TaskRun.status == FAILED))
     summary = {"groups": total, **await _summarize(session, filters)}
-    payload = {
+    payload: GroupedWorkHistoryResponse = {
         "groups": [],
         "total": total,
         "summary": summary,

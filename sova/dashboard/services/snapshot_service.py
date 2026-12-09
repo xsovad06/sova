@@ -24,6 +24,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 from fastapi.encoders import jsonable_encoder
 
@@ -43,6 +44,14 @@ Build = Callable[[], Awaitable[dict]]
 ChangeListener = Callable[[str, Path | None], Awaitable[None]]
 
 
+class SnapshotMeta(TypedDict):
+    """``Snapshot.meta()``: the age of a snapshotted payload and whether its latest rebuild failed."""
+
+    age_seconds: float
+    refresh_failed: bool
+    last_error: str | None
+
+
 @dataclass
 class Snapshot:
     """The last good payload of one kind for one project, with the bookkeeping the response needs."""
@@ -53,7 +62,7 @@ class Snapshot:
     failed_at: float | None = None  # time.monotonic() of the latest failed rebuild after built_at
     last_error: str | None = None
 
-    def meta(self) -> dict:
+    def meta(self) -> SnapshotMeta:
         """Volatile metadata, kept out of the digest: how old the payload is and whether its latest rebuild failed."""
         return {
             "age_seconds": round(time.monotonic() - self.built_at, 1),

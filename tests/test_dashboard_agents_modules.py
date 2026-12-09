@@ -15,6 +15,7 @@ import json
 import re
 import shutil
 import subprocess
+import types
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -26,7 +27,7 @@ from sova.work import pr_state
 from sova.work import state as work_state
 from sova.work.display import COLOR_TOKENS, TASK_ONLY_STATES, WORK_ITEM_STATES, display_payload
 from sova.work.state import WorkItemState, state_color, state_label
-from tests.conftest import AGENTS_PAGE_JS_DIR, DASHBOARD_DIR, WORK_PAGE_JS_DIR, page_source
+from tests.conftest import AGENTS_PAGE_JS_DIR, DASHBOARD_DIR, WORK_PAGE_JS_DIR, page_source, restored_default_project
 from tests.core_js import (
     CORE_JS_DIR,
     NODE_CORE_JS_READER,
@@ -618,6 +619,23 @@ viewerModule.updateLogTabs([]);
 out.openRun = viewerModule.getActiveLogRunId();
 out.tabs = globalThis.__logTabs.innerHTML;
 // The open viewer keeps timers and a stream alive: end the script once the result is flushed.
+process.stdout.write(JSON.stringify(out), () => process.exit(0));
+"""
+
+_LOG_TRUNCATED_TABS_SCENARIO = r"""
+globalThis.__logTabs = { innerHTML: '' };
+const cardsModule = await load('agent-cards');
+const active = (truncated) => ({
+  agents: [{ run_id: 7, status: 'running', role: 'developer', issue: 1 }], completed: [], truncated,
+});
+globalThis.__onFetch = (url) => (url.includes('/agents/active') ? Promise.resolve(active(true))
+  : Promise.reject(new Error('offline')));
+await cardsModule.loadAgents();
+out.cut = globalThis.__logTabs.innerHTML;
+globalThis.__onFetch = (url) => (url.includes('/agents/active') ? Promise.resolve(active(false))
+  : Promise.reject(new Error('offline')));
+await cardsModule.loadAgents();
+out.whole = globalThis.__logTabs.innerHTML;
 process.stdout.write(JSON.stringify(out), () => process.exit(0));
 """
 
@@ -3330,6 +3348,13 @@ class TestLogViewerResumeAfterHiddenTab:
         assert result["openRun"] == 7, "a finished run's log opened from the board must stay open"
         assert result["tabs"] == ""
 
+    def test_a_cut_active_list_says_more_agents_are_running(self, tmp_path: Path) -> None:
+        """``GET /agents/active`` caps the CLI-started runs it lists: a cut list must not pass for all of them."""
+        result = self._run(tmp_path, _LOG_TRUNCATED_TABS_SCENARIO)
+        assert "More running agents not shown" in result["cut"]
+        assert "More running agents not shown" not in result["whole"]
+        assert "#1" in result["whole"]
+
     def _run(self, tmp_path: Path, scenario: str) -> dict:
         require_node("node is required to run the log viewer")
         script = tmp_path / "scenario.mjs"
@@ -5054,3 +5079,574 @@ console.log(JSON.stringify(out));
         assert proc.returncode == 0, proc.stderr
         # The box shows what the link carried; the match ignores case and surrounding spaces.
         assert json.loads(proc.stdout) == {"input": " FIX ", "matched": [1]}
+
+
+# The Agents page's JSON routes and the three the typing issue names (#1385): each answers with a named
+# response model, so the OpenAPI document describes the payload the page reads.
+_TYPED_ROUTES: tuple[tuple[str, str], ...] = (
+    ("GET", "/api/agents/work-items"),
+    ("GET", "/api/agents/next-tasks"),
+    ("GET", "/api/agents/active"),
+    ("GET", "/api/agents/interrupted"),
+    ("POST", "/api/agents/interrupted/dismiss"),
+    ("POST", "/api/agents/start"),
+    ("GET", "/api/agents/issue/{issue_number}/complexity"),
+    ("POST", "/api/agents/planner/create-issues"),
+    ("GET", "/api/auth/status"),
+    ("GET", "/api/connections"),
+    ("GET", "/api/handoff"),
+    ("GET", "/api/models/available"),
+    ("GET", "/api/resources/system/metrics"),
+    ("GET", "/api/prs/open"),
+    ("GET", "/api/work/history"),
+)
+_NOW = "2026-12-09T10:00:00+00:00"
+
+# The ``apiUrl()`` calls in static/js/pages/agents/ whose argument is computed, not a string literal, and the route
+# each one reaches. A new computed call fails TestAgentsPageResponseSchemas until it is listed here.
+_COMPUTED_AGENTS_API_CALLS: dict[str, str] = {
+    "complexityUrl": "/api/agents/issue/{issue_number}/complexity",
+    "_query(": "/api/work/history",
+}
+
+
+def _agents_page_api_paths() -> set[str]:
+    """The ``/api`` paths the Agents page modules fetch: every literal ``apiUrl('...')`` (query string dropped) plus
+    the routes of the computed calls listed in ``_COMPUTED_AGENTS_API_CALLS``."""
+    source = "\n".join(p.read_text(encoding="utf-8") for p in sorted(AGENTS_PAGE_JS_DIR.rglob("*.js")))
+    paths = set()
+    for argument in re.findall(r"apiUrl\(([^)]*)\)", source):
+        literal = re.fullmatch(r"'(/[^'?]*)(?:\?[^']*)?'", argument.strip())
+        if literal:
+            paths.add("/api" + literal.group(1))
+            continue
+        computed = [route for marker, route in _COMPUTED_AGENTS_API_CALLS.items() if argument.startswith(marker)]
+        assert computed, f"apiUrl({argument}) is computed: list the route it reaches in _COMPUTED_AGENTS_API_CALLS"
+        paths.update(computed)
+    return paths
+
+
+def _response_model_names(model: object) -> set[str]:
+    """The class names behind a route's response model: one, or each member of a union (``A | B``, ``Union[A, B]``,
+    ``Optional[A]``); a member without a class name fails with a message naming it."""
+    import typing
+
+    members = typing.get_args(model) if typing.get_origin(model) in (typing.Union, types.UnionType) else (model,)
+    names = set()
+    for member in members:
+        name = getattr(member, "__name__", None)
+        assert name is not None, f"response model member {member!r} has no class name"
+        names.add(name)
+    return names
+
+
+def _schema_refs(schema: object) -> set[str]:
+    """Every component name a JSON schema fragment references."""
+    if isinstance(schema, dict):
+        refs = {schema["$ref"].rsplit("/", 1)[-1]} if "$ref" in schema else set()
+        return refs.union(*(_schema_refs(value) for value in schema.values()))
+    if isinstance(schema, list):
+        return set().union(*(_schema_refs(value) for value in schema))
+    return set()
+
+
+async def _seed_runs() -> None:
+    """One interrupted run with a confidence score and a resource summary, and one finished PR run."""
+    from datetime import datetime, timezone
+    from decimal import Decimal
+
+    from sova.db.models import ResourceSummaryRecord, TaskRun
+    from sova.db.session import get_session
+
+    now = datetime.now(timezone.utc)
+    async with await get_session() as session, session.begin():
+        interrupted = TaskRun(
+            issue_number="42",
+            role="developer",
+            status="interrupted",
+            current_step="develop",
+            branch_name="feat/issue-42",
+            pr_number=7,
+            total_cost_usd=Decimal("1.25"),
+            error_message="Dashboard restarted",
+            assessment_json={"confidence_score": 8, "confidence_details": {"tests": "pass"}},
+            started_at=now,
+            ended_at=now,
+        )
+        session.add(interrupted)
+        await session.flush()
+        session.add(
+            ResourceSummaryRecord(task_run_id=interrupted.id, peak_cpu_percent=42.5, peak_memory_rss_bytes=1024)
+        )
+        session.add(
+            TaskRun(
+                issue_number="42",
+                role="developer",
+                status="done",
+                current_step="complete",
+                pr_number=7,
+                total_cost_usd=Decimal("0.50"),
+                started_at=now,
+                ended_at=now,
+            )
+        )
+
+
+async def _interrupted_payload(tmp_path: Path) -> dict:
+    from sova.dashboard.services.run_service import get_interrupted_runs_and_total
+
+    await _seed_runs()
+    runs, total = await get_interrupted_runs_and_total()
+    assert {"confidence_score", "peak_cpu_percent"} <= runs[0].keys()  # the optional keys are in the payload
+    return {"interrupted": runs, "total": total}
+
+
+async def _history_payload(tmp_path: Path) -> dict:
+    from sova.dashboard.services.work_service import get_work_history
+    from sova.db.session import get_session
+
+    await _seed_runs()
+    async with await get_session() as session, session.begin():
+        return dict(await get_work_history(session, status="done"))
+
+
+async def _grouped_history_payload(tmp_path: Path) -> dict:
+    from sova.dashboard.services.work_history_service import get_grouped_history
+    from sova.db.session import get_session
+
+    await _seed_runs()
+    async with await get_session() as session, session.begin():
+        payload = dict(await get_grouped_history(session))
+    payload["groups"] = [{**group, "title": "Fix the login"} for group in payload["groups"]]
+    assert payload["groups"][0]["runs"]
+    return payload
+
+
+# The builders below run the real service (the payload the route serializes), with fakes only for what reaches
+# outside the process (GitHub, the LLM CLI, psutil-free pool state), so a key the service emits and its schema
+# lacks is lost in the round trip. A few routes keep a literal: see the comment on _ROUND_TRIP_PAYLOADS.
+
+
+def _pool_agent(run_id: int, issue: str) -> object:
+    """An in-memory pool agent with one resource sample, as ``start_agent()`` registers it."""
+    from sova.runs.pool import AgentState
+
+    collector = MagicMock(samples=[types.SimpleNamespace(cpu_percent=12.5, memory_rss_bytes=2048)])
+    return AgentState(
+        run_id=run_id, issue=issue, role="developer", process=MagicMock(pid=4242), resource_collector=collector
+    )
+
+
+async def _active_payload(tmp_path: Path) -> dict:
+    """``get_unified_agents()`` with a pool agent, a recently completed one and a just-started CLI run."""
+    from datetime import datetime, timezone
+
+    from sova.db.models import TaskRun
+    from sova.db.session import get_session
+    from sova.runs.lifecycle import get_unified_agents
+    from sova.runs.pool import CompletedAgent, get_project_agents
+
+    async with await get_session() as session, session.begin():
+        external = TaskRun(
+            issue_number=None, role="developer", status="running", pid=4343, started_at=datetime.now(timezone.utc)
+        )
+        session.add(external)
+    pa = get_project_agents()
+    pa.agents[900001] = _pool_agent(900001, "42")
+    completed = CompletedAgent(run_id=900002, issue="41", role="reviewer", status="done", cost=0.3)
+    pa.recently_completed.append(completed)
+    try:
+        with patch("sova.runs.recovery._is_process_alive", return_value=True):
+            payload = dict(await get_unified_agents())
+    finally:
+        pa.agents.pop(900001, None)
+        if completed in pa.recently_completed:
+            pa.recently_completed.remove(completed)
+    sources = {agent["source"] for agent in payload["agents"]}
+    # every branch is in the payload
+    assert sources == {"dashboard", "external"}
+    assert payload["completed"]
+    return payload
+
+
+async def _system_metrics_payload(tmp_path: Path) -> dict:
+    """``get_system_metrics()`` plus ``with_agent_variants()``, as the route answers, with one pool agent."""
+    import sova.monitoring.system_metrics as system_metrics
+    from sova.dashboard.services.resource_service import with_agent_variants
+    from sova.runs.pool import get_project_agents
+
+    pa = get_project_agents()
+    pa.agents[900003] = _pool_agent(900003, "42")
+    system_metrics._metrics_cache.clear()
+    try:
+        payload = await with_agent_variants(system_metrics.get_system_metrics())
+    finally:
+        pa.agents.pop(900003, None)
+        system_metrics._metrics_cache.clear()
+    assert payload["available"]
+    assert payload["agents"]
+    return dict(payload)
+
+
+async def _work_items_payload(tmp_path: Path) -> dict:
+    """``get_work_items()`` on its degraded path (no config, tracker and PR listing down, GitHub unreachable), plus the
+    snapshot metadata the route adds."""
+    import time
+
+    from sova.dashboard.services import work_item_service
+    from sova.dashboard.services.snapshot_service import Snapshot
+
+    svc = "sova.dashboard.services.work_item_service"
+    with (
+        patch(f"{svc}._load_config_or_none", return_value=None),
+        patch(f"{svc}._fetch_all_sources", AsyncMock(return_value=([], None, [], {"agents": [], "completed": []}))),
+        patch(f"{svc}._load_graph_or_none", AsyncMock(return_value=None)),
+        patch(f"{svc}.fetch_sova_verdicts", AsyncMock(return_value={})),
+        patch(
+            "sova.supervisor.network_health.get_connectivity_status",
+            return_value=types.SimpleNamespace(is_down=True, down_for_seconds=42.0),
+        ),
+    ):
+        payload = await work_item_service.get_work_items(tmp_path)
+    assert payload["api_health"]["status"] == "unreachable"
+    snapshot = Snapshot(payload=dict(payload), digest="d", built_at=time.monotonic(), failed_at=time.monotonic())
+    snapshot.last_error = "tracker down"
+    return {**payload, "snapshot": snapshot.meta()}
+
+
+async def _auth_status_payload(tmp_path: Path) -> dict:
+    """``get_auth_status()`` for a logged-in provider that reports an account (and a field it must not leak)."""
+    from sova.dashboard.services import setup_service
+
+    provider = MagicMock()
+    provider.check_available = AsyncMock(return_value=(True, "ok"))
+    provider.get_auth_details = AsyncMock(
+        return_value={"email": "octo@example.test", "subscriptionType": "max", "token": "secret"}
+    )
+    cfg = types.SimpleNamespace(llm=types.SimpleNamespace(provider="claude-code", api_key=""))
+    setup_service._auth_status_cache.clear()
+    try:
+        with (
+            patch.object(setup_service, "load_config", return_value=cfg),
+            patch("sova.llm.provider.create_provider", return_value=provider),
+        ):
+            payload = await setup_service.get_auth_status(tmp_path)
+    finally:
+        setup_service._auth_status_cache.clear()
+    assert payload["account"] == {"email": "octo@example.test", "subscriptionType": "max"}
+    return dict(payload)
+
+
+async def _connections_payload(tmp_path: Path) -> dict:
+    """``get_connection_catalog()`` with every candidate checked (the claude-code one carries ``routing_backend``)."""
+    from sova.dashboard.services import setup_service
+
+    cfg = types.SimpleNamespace(
+        llm=types.SimpleNamespace(provider="claude-code", model="", api_base="", api_key=""),
+        agent=types.SimpleNamespace(runtime="claude-code"),
+    )
+    with (
+        patch.object(setup_service, "load_config", return_value=cfg),
+        patch.object(setup_service, "_check_llm_candidate", AsyncMock(return_value={"available": True, "detail": ""})),
+        patch.object(
+            setup_service, "_check_runtime_candidate", AsyncMock(return_value={"available": False, "detail": "no"})
+        ),
+        patch.object(setup_service, "_claude_cli_backend", return_value="firstParty"),
+        patch("sova.llm.keyring_store.is_keyring_available", return_value=True),
+    ):
+        payload = await setup_service.get_connection_catalog(tmp_path)
+    assert any("routing_backend" in entry for entry in payload["llm_providers"])
+    return dict(payload)
+
+
+async def _handoff_payload(tmp_path: Path) -> dict:
+    """``read_handoff()`` over a project with one handoff, one unreadable file and one schema-invalid file."""
+    from sova.runs import handoff_store
+
+    handoff = {"issue": "42", "actions": [{"id": "review", "label": "Review"}], "extra": {"a": 1}}
+
+    def all_handoffs(*, unreadable_out: list[str], schema_invalid_out: list[str]) -> list[dict]:
+        unreadable_out.append("handoff-9.json")
+        schema_invalid_out.append("handoff-8.json")
+        return [handoff]
+
+    with patch.object(handoff_store, "get_all_handoffs", side_effect=all_handoffs):
+        return dict(await handoff_store.read_handoff(None))
+
+
+async def _models_payload(tmp_path: Path) -> dict:
+    """``get_available_models()`` on the runtime layer, whose payload adds ``honours_model_override``."""
+    from sova.settings import model_catalog
+
+    runtime = MagicMock(honours_model_override=True)
+    runtime.list_available_models = AsyncMock(return_value=["claude-opus-5"])
+    cfg = types.SimpleNamespace(agent=types.SimpleNamespace(runtime="claude-code"), codex=None)
+    model_catalog._models_cache.clear()
+    try:
+        with (
+            patch.object(model_catalog, "load_config", return_value=cfg),
+            patch("sova.ipc.runtime.create_runtime", return_value=runtime),
+        ):
+            payload = await model_catalog.get_available_models(tmp_path, layer="runtime")
+    finally:
+        model_catalog._models_cache.clear()
+    assert payload["models"]
+    assert "honours_model_override" in payload
+    return dict(payload)
+
+
+async def _auth_logged_out_payload(tmp_path: Path) -> dict:
+    """``get_auth_status()`` for a provider that reports no login (no account, a detail saying why)."""
+    from sova.dashboard.services import setup_service
+
+    provider = MagicMock()
+    provider.check_available = AsyncMock(return_value=(False, "not logged in"))
+    provider.get_auth_details = AsyncMock(return_value=None)
+    cfg = types.SimpleNamespace(llm=types.SimpleNamespace(provider="claude-code", api_key=""))
+    setup_service._auth_status_cache.clear()
+    try:
+        with (
+            patch.object(setup_service, "load_config", return_value=cfg),
+            patch("sova.llm.provider.create_provider", return_value=provider),
+        ):
+            payload = await setup_service.get_auth_status(tmp_path)
+    finally:
+        setup_service._auth_status_cache.clear()
+    assert payload["authenticated"] is False
+    assert payload["account"] is None
+    return dict(payload)
+
+
+async def _auth_misconfigured_payload(tmp_path: Path) -> dict:
+    """``get_auth_status()`` when the provider cannot be built (an unknown type): reported, never raised."""
+    from sova.dashboard.services import setup_service
+
+    cfg = types.SimpleNamespace(llm=types.SimpleNamespace(provider="nope", api_key="k"))
+    setup_service._auth_status_cache.clear()
+    try:
+        with (
+            patch.object(setup_service, "load_config", return_value=cfg),
+            patch("sova.llm.provider.create_provider", side_effect=ValueError("unknown provider")),
+        ):
+            payload = await setup_service.get_auth_status(tmp_path)
+    finally:
+        setup_service._auth_status_cache.clear()
+    assert payload["detail"] == "unknown provider"
+    return dict(payload)
+
+
+async def _models_runtime_unavailable_payload(tmp_path: Path) -> dict:
+    """``get_available_models()`` on the runtime layer when no runtime can be built (``_runtime_unavailable()``)."""
+    from sova.settings import model_catalog
+
+    cfg = types.SimpleNamespace(agent=types.SimpleNamespace(runtime="nope"), codex=None)
+    model_catalog._models_cache.clear()
+    try:
+        with (
+            patch.object(model_catalog, "load_config", return_value=cfg),
+            patch("sova.ipc.runtime.create_runtime", side_effect=ValueError("unknown runtime")),
+        ):
+            payload = await model_catalog.get_available_models(tmp_path, layer="runtime")
+    finally:
+        model_catalog._models_cache.clear()
+    assert payload["source"] == "unavailable"
+    assert payload["honours_model_override"] is None
+    return dict(payload)
+
+
+async def _models_llm_payload(tmp_path: Path) -> dict:
+    """``get_available_models()`` on the LLM layer when the provider cannot be built: the curated fallback."""
+    from sova.config.models import LLMConfig
+    from sova.settings import model_catalog
+
+    cfg = types.SimpleNamespace(llm=LLMConfig())
+    model_catalog._models_cache.clear()
+    try:
+        with (
+            patch.object(model_catalog, "load_config", return_value=cfg),
+            patch("sova.llm.provider.create_provider", side_effect=ValueError("no sdk")),
+        ):
+            payload = await model_catalog.get_available_models(tmp_path, layer="llm")
+    finally:
+        model_catalog._models_cache.clear()
+    assert payload["layer"] == "llm"
+    assert payload["models"]
+    assert "honours_model_override" not in payload
+    return dict(payload)
+
+
+async def _next_tasks_payload(tmp_path: Path) -> dict:
+    """``get_next_tasks()`` with one ranked issue: the ranker's input sources are faked, its payload is real."""
+    from sova.dashboard.services import work_item_service
+    from sova.supervisor.suitability import RankedTask, SuitabilityMode
+
+    task = Task(
+        id="42", title="Fix the login", state=TaskState.RESEARCHED, milestone="Phase 1", url="https://t.example/42"
+    )
+    ranked = RankedTask(
+        task=task, rank=1, unblocks=2, phase=1, mode=SuitabilityMode.AUTONOMOUS, why=["priority:high", "unblocks:2"]
+    )
+    svc = "sova.dashboard.services.work_item_service"
+    with (
+        patch(f"{svc}.load_ranking_graph", AsyncMock(return_value=MagicMock(requested_issues=[]))),
+        patch(f"{svc}.next_task_exclusions", AsyncMock(return_value=(set(), set()))),
+        patch(f"{svc}.rank_and_count_next_tasks", return_value=([ranked], 3)),
+    ):
+        payload = await work_item_service.get_next_tasks(tmp_path, limit=5)
+    assert payload["tasks"][0]["why"] == ["priority:high", "unblocks:2"]
+    return dict(payload)
+
+
+async def _open_prs_payload(tmp_path: Path) -> dict:
+    """A PR row as ``_enrich_pr()`` builds it from a ``gh pr list`` entry."""
+    import time
+
+    raw = {
+        "number": 7,
+        "title": "Fix the login",
+        "headRefName": "fix/issue-42",
+        "headRefOid": "abc123",
+        "url": "https://github.example/o/r/pull/7",
+        "state": "OPEN",
+        "isDraft": False,
+        "reviewDecision": "REVIEW_REQUIRED",
+        "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "FAILURE", "name": "ci"}],
+        "author": {"login": "octo"},
+        "createdAt": "2026-12-01T00:00:00Z",
+        "labels": [{"name": "type: bug"}],
+        "body": "Closes #42",
+    }
+    row = pr_state._enrich_pr(raw, time.time())
+    assert row["linked_issue"] == 42
+    return {"prs": [row]}
+
+
+# Built by the real service where the route's payload comes from one (see the builders above). The rest keep a
+# literal because their service spawns a process or writes to the tracker or an LLM (start, create-issues,
+# complexity) or answers one integer (dismiss).
+_ROUND_TRIP_PAYLOADS: dict[str, tuple[str, str, object]] = {
+    "work-items": ("GET", "/api/agents/work-items", _work_items_payload),
+    "next-tasks": ("GET", "/api/agents/next-tasks", _next_tasks_payload),
+    "active": ("GET", "/api/agents/active", _active_payload),
+    "interrupted": ("GET", "/api/agents/interrupted", _interrupted_payload),
+    "dismiss": ("POST", "/api/agents/interrupted/dismiss", {"dismissed": 2}),
+    "start": (
+        "POST",
+        "/api/agents/start",
+        {"status": "started", "pid": 4242, "run_id": 7, "role": "developer", "warnings": ["Model ignored"]},
+    ),
+    "complexity": (
+        "GET",
+        "/api/agents/issue/{issue_number}/complexity",
+        {
+            "complexity": "complex",
+            "suggested_model": "opus",
+            "suggested_model_id": "claude-opus-5",
+            "reason": "complex tier",
+            "confirm_model": "complex_only",
+            "suitability": {"mode": "epic", "reasons": [{"source": "label", "value": "type: epic"}]},
+        },
+    ),
+    "create-issues": (
+        "POST",
+        "/api/agents/planner/create-issues",
+        {"created": [{"number": "12", "url": "https://t.example/12", "title": "Add docs", "dropped_labels": ["x"]}]},
+    ),
+    "auth-status": ("GET", "/api/auth/status", _auth_status_payload),
+    "auth-status-logged-out": ("GET", "/api/auth/status", _auth_logged_out_payload),
+    "auth-status-misconfigured": ("GET", "/api/auth/status", _auth_misconfigured_payload),
+    "connections": ("GET", "/api/connections", _connections_payload),
+    "handoff": ("GET", "/api/handoff", _handoff_payload),
+    "models": ("GET", "/api/models/available", _models_payload),
+    "models-runtime-unavailable": ("GET", "/api/models/available", _models_runtime_unavailable_payload),
+    "models-llm": ("GET", "/api/models/available", _models_llm_payload),
+    "system-metrics": ("GET", "/api/resources/system/metrics", _system_metrics_payload),
+    "prs-open": ("GET", "/api/prs/open", _open_prs_payload),
+    "work-history": ("GET", "/api/work/history", _history_payload),
+    "work-history-grouped": ("GET", "/api/work/history", _grouped_history_payload),
+}
+
+
+@pytest.fixture(scope="module")
+def typed_routes_app(tmp_path_factory: pytest.TempPathFactory) -> object:
+    """The single-project dashboard app, built once: only its routes and OpenAPI document are read.
+
+    The default project ``create_app()`` sets is undone at once, so no other test resolves this app's project.
+    """
+    from sova.dashboard.app import create_app
+
+    with restored_default_project():
+        app = create_app(project_dir=tmp_path_factory.mktemp("typed-routes"))
+    return app
+
+
+class TestAgentsPageResponseSchemas:
+    """Every route the Agents page reads declares a named response model that passes its payload through whole.
+
+    FastAPI validates a response against its model and drops any key the model does not declare, at every level,
+    so a model that misses a key the service emits silently removes it from the wire.
+    """
+
+    @staticmethod
+    def _response_model(app: object, method: str, path: str) -> object:
+        from fastapi import routing
+
+        for context in routing.iter_route_contexts(app.routes):  # type: ignore[attr-defined]
+            if context.path == path and method in context.methods:
+                return context.route.response_model
+        raise AssertionError(f"no {method} {path} route")
+
+    def test_a_run_row_with_null_legacy_columns_still_validates(self) -> None:
+        """A database migrated from the initial schema lets ``branch_name`` and ``project_slug`` be NULL: the
+        interrupted banner's rows must still match ``RunListEntry`` (a mismatch is a 500 on the banner poll)."""
+        from datetime import datetime, timezone
+        from decimal import Decimal
+
+        from pydantic import TypeAdapter
+
+        from sova.dashboard.services.work_service import RunListEntry, _run_to_dict
+        from sova.db.models import TaskRun
+
+        run = TaskRun(
+            id=9,
+            issue_number=None,
+            role="command:review",
+            status="interrupted",
+            branch_name=None,
+            project_slug=None,
+            total_cost_usd=Decimal("0"),
+            started_at=datetime(2026, 12, 9, tzinfo=timezone.utc),
+        )
+        run.resource_summary = None
+        row = _run_to_dict(run)
+        assert (row["branch_name"], row["project_slug"]) == (None, None)  # the wire value is not reshaped
+        TypeAdapter(RunListEntry).validate_python(row)
+
+    def test_every_endpoint_the_agents_page_fetches_is_a_typed_route(self) -> None:
+        """``_TYPED_ROUTES`` is hand-listed: an endpoint the page starts fetching cannot stay off it (and untyped)."""
+        consumed = _agents_page_api_paths()
+        assert {"/api/agents/active", "/api/work/history"} <= consumed  # the scan still sees the modules' calls
+        assert consumed - {path for _, path in _TYPED_ROUTES} == set()
+
+    @pytest.mark.parametrize(("method", "path"), _TYPED_ROUTES, ids=[f"{m} {p}" for m, p in _TYPED_ROUTES])
+    def test_route_declares_a_named_response_schema(self, typed_routes_app: object, method: str, path: str) -> None:
+        app = typed_routes_app
+        names = _response_model_names(self._response_model(app, method, path))
+        openapi = app.openapi()  # type: ignore[attr-defined]
+        ok_schema = openapi["paths"][path][method.lower()]["responses"]["200"]["content"]["application/json"]["schema"]
+        assert names - {"dict"} == names
+        assert names <= openapi["components"]["schemas"].keys()
+        assert _schema_refs(ok_schema) == names
+
+    @pytest.mark.usefixtures("reset_db_rows")
+    @pytest.mark.parametrize("case", list(_ROUND_TRIP_PAYLOADS))
+    async def test_response_model_keeps_every_key_of_a_populated_payload(
+        self, typed_routes_app: object, case: str, tmp_path: Path
+    ) -> None:
+        from fastapi.encoders import jsonable_encoder
+        from pydantic import TypeAdapter
+
+        method, path, source = _ROUND_TRIP_PAYLOADS[case]
+        payload = await source(tmp_path) if callable(source) else source
+        adapter = TypeAdapter(self._response_model(typed_routes_app, method, path))
+        assert adapter.dump_python(adapter.validate_python(payload), mode="json") == jsonable_encoder(payload)

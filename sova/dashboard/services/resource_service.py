@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.config.loader import load_config
 from sova.db.models import ResourceSampleRecord, ResourceSummaryRecord, TaskRun
+from sova.monitoring.system_metrics import SystemMetricsResponse
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.resources")
@@ -140,7 +141,7 @@ async def _agent_variants(run_ids: frozenset[int], project_dir: Path | None) -> 
     return variants
 
 
-async def with_agent_variants(metrics: dict, project_dir: Path | None = None) -> dict:
+async def with_agent_variants(metrics: SystemMetricsResponse, project_dir: Path | None = None) -> SystemMetricsResponse:
     """Return *metrics* with each agent row's ``pipeline_variant``, as the Work board's running card reads it.
 
     A copy is returned: ``get_system_metrics()`` caches its dict, which must stay DB-free. The variant comes from

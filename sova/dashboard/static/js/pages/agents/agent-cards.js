@@ -12,18 +12,22 @@ var _lastFingerprint = null;
 // Create Issues button must go) and after a handoff fetch failed (so the next load retries it).
 var _plannerStale = false;
 var _lastActiveAgents = [];
+var _lastActiveTruncated = false;
 
 // The last load's running agents, for the log viewer's tab strip: a click on "View log" has no fetch of its
 // own, and the strip must repaint at once. A getter, never an exported `var`: an importer cannot assign to one.
 export function getActiveAgents() { return _lastActiveAgents; }
+// Whether the last load's list was cut by the endpoint's limit (more CLI-started runs are running than it lists).
+export function isActiveListTruncated() { return _lastActiveTruncated; }
 
 export async function loadAgents() {
   try {
     var data = await fetchAPI(apiUrl('/agents/active'));
     _lastActiveAgents = data.agents;
+    _lastActiveTruncated = data.truncated === true;
     var planners = (data.completed || []).filter(function(a) { return a.role === 'planner'; });
     var fp = data.agents.map(function(a) { return a.run_id + ':' + a.status; }).join(',') + '|' +
-      planners.map(function(a) { return a.run_id + ':' + a.status; }).join(',');
+      planners.map(function(a) { return a.run_id + ':' + a.status; }).join(',') + '|' + _lastActiveTruncated;
     if (fp === _lastFingerprint && !_plannerStale) return;
     _lastFingerprint = fp;
     _plannerStale = false;

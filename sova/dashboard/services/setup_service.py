@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 import httpx
 
@@ -36,6 +36,66 @@ if TYPE_CHECKING:
     from sova.llm.provider import LLMProvider
 
 log = get_logger(component="dashboard.setup")
+
+
+class AuthStatusResponse(TypedDict):
+    """``GET /auth/status``: the configured LLM provider's auth state, as ``get_auth_status()`` reports it.
+
+    ``account`` holds the provider's ``_ACCOUNT_FIELDS`` it reported, or None when it reported none.
+    """
+
+    provider: str
+    authenticated: bool
+    detail: str
+    account: dict[str, Any] | None
+    api_key_configured: bool
+    routing_warnings: list[str]
+    checked_at: str
+    cached: bool
+
+
+class ReconnectAvailability(TypedDict):
+    """Whether a CLI-owned reconnect flow can run here (``reconnect_availability()``); ``reason`` is "" when it can."""
+
+    can_reconnect: bool
+    reason: str
+    detail: str
+
+
+class LLMProviderCandidate(TypedDict):
+    """One ``llm.provider`` candidate on the Connections page; ``routing_backend`` is on ``claude-code`` only."""
+
+    id: str
+    label: str
+    active: bool
+    requires_model: bool
+    configured_model: str
+    configured_api_base: str
+    available: bool
+    detail: str
+    routing_backend: NotRequired[str]
+
+
+class RuntimeCandidate(TypedDict):
+    """One ``agent.runtime`` candidate on the Connections page."""
+
+    id: str
+    label: str
+    active: bool
+    available: bool
+    detail: str
+
+
+class ConnectionCatalogResponse(TypedDict):
+    """``GET /connections``: every LLM provider and agent runtime with its readiness state."""
+
+    llm_providers: list[LLMProviderCandidate]
+    runtimes: list[RuntimeCandidate]
+    api_key_configured: bool
+    keyring_available: bool
+    reconnect: ReconnectAvailability
+    checked_at: str
+
 
 _PACKAGE_JSON = "package.json"
 _PYPROJECT_TOML = "pyproject.toml"
@@ -542,7 +602,7 @@ def get_github_user(project_dir: Path | None) -> str | None:
     return user
 
 
-async def get_auth_status(project_dir: Path) -> dict:
+async def get_auth_status(project_dir: Path) -> AuthStatusResponse:
     """Assemble the read-only LLM provider auth status for the dashboard widget.
 
     Cached per project directory for ``_AUTH_STATUS_CACHE_TTL`` seconds so the
@@ -779,7 +839,7 @@ def _claude_cli_backend() -> Backend:
     return detect_backend(SimpleNamespace(provider="claude-code"), env=env)
 
 
-async def get_connection_catalog(project_dir: Path, *, is_loopback_bind: bool = True) -> dict:
+async def get_connection_catalog(project_dir: Path, *, is_loopback_bind: bool = True) -> ConnectionCatalogResponse:
     """List every supported LLM provider and agent runtime with its readiness state.
 
     Backs the Connections page. Every candidate is probed concurrently (each
@@ -808,10 +868,10 @@ async def get_connection_catalog(project_dir: Path, *, is_loopback_bind: bool = 
     # claude-code candidate regardless of whether that candidate is active.
     routing_backend = str(_claude_cli_backend())
 
-    llm_candidates = []
+    llm_candidates: list[LLMProviderCandidate] = []
     for provider_id, check in zip(llm_ids, llm_checks, strict=True):
         is_active = provider_id == cfg.llm.provider
-        entry = {
+        entry: LLMProviderCandidate = {
             "id": provider_id,
             "label": _LLM_PROVIDER_LABELS[provider_id],
             "active": is_active,
@@ -828,7 +888,7 @@ async def get_connection_catalog(project_dir: Path, *, is_loopback_bind: bool = 
             entry["routing_backend"] = routing_backend
         llm_candidates.append(entry)
 
-    runtime_candidates = [
+    runtime_candidates: list[RuntimeCandidate] = [
         {
             "id": runtime_id,
             "label": _RUNTIME_LABELS[runtime_id],
@@ -1093,7 +1153,7 @@ def _is_headless_environment() -> bool:
     return not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or os.environ.get("BROWSER"))
 
 
-def reconnect_availability(*, is_loopback_bind: bool, flow: str = "claude") -> dict:
+def reconnect_availability(*, is_loopback_bind: bool, flow: str = "claude") -> ReconnectAvailability:
     """Determine whether a CLI-owned reconnect flow (`claude auth login` by default) can run.
 
     Combines three independent signals (issue #1148, design decision 4): the

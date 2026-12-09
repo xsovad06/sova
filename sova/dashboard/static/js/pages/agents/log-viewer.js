@@ -1,5 +1,5 @@
 import { actionAttrs, registerActions } from './actions.js';
-import { getActiveAgents } from './agent-cards.js';
+import { getActiveAgents, isActiveListTruncated } from './agent-cards.js';
 
 // The stream, its polling fallback and the row renderer are sovaOutputStream() and sovaOutputRenderer() in core/output.js,
 // shared with the run page; this module owns only the viewer chrome (open, close, tabs, button labels).
@@ -50,7 +50,9 @@ export function updateLogTabs(agents) {
     return '<button' + actionAttrs('view-logs', [a.run_id, a.status]) + ' class="px-4 py-2 text-xs transition-colors whitespace-nowrap ' + activeClass + '">' +
       escapeHtml(tabLabel) + ' <span class="' + colors.text + '">' + escapeHtml(formatRole(a.role, a.pipeline_variant)) + '</span>' +
     '</button>';
-  }).join('');
+  }).join('') + (isActiveListTruncated()
+    ? '<span class="px-4 py-2 text-xs text-accent-yellow whitespace-nowrap">More running agents not shown</span>'
+    : '');
 }
 
 // Auto-opens a freshly started run's logs only when no viewer is already

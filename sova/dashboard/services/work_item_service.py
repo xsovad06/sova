@@ -21,13 +21,14 @@ from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from sova.adapters.base import Task
 from sova.adapters.priority import Priority
 from sova.config.loader import load_config
 from sova.core.ownership import assignees_are_logins, issue_owned_by_other, pr_owned_by_other
 from sova.core.state import TaskStatus
+from sova.dashboard.services.snapshot_service import SnapshotMeta
 from sova.git.pr import PROpenState, pr_open_state_from_list
 from sova.supervisor.suitability import (
     RankedTask,
@@ -60,6 +61,48 @@ if TYPE_CHECKING:
     from sova.supervisor.dependency_graph import DependencyGraph
 
 log = get_logger(component="dashboard.work_item")
+
+
+class WorkItemsApiHealth(TypedDict):
+    """The tracker and network banner: ``status`` is ``ok``, ``unreachable`` or ``rate_limited``."""
+
+    status: str
+    detail: NotRequired[str]
+    down_seconds: NotRequired[int]  # unreachable only
+    cooldown_seconds: NotRequired[int]  # rate_limited only
+    hits: NotRequired[int]  # rate_limited only
+
+
+class GraphAgeMeta(TypedDict):
+    """``graph_age_meta()``: how old the held dependency graph is and whether its latest rebuild failed."""
+
+    graph_age_seconds: float
+    graph_refresh_failed: bool
+
+
+class WorkItemsPayload(TypedDict):
+    """``get_work_items()``: the payload the work-items snapshot stores.
+
+    An item is the open-ended row ``_build_item()`` assembles and later helpers extend (merge blockers on an
+    action, for one), so it stays a plain mapping rather than a declared shape that would drop a key.
+    """
+
+    items: list[dict[str, Any]]
+    running_count: int
+    slots_available: int
+    max_concurrent: int
+    agents_running: int
+    github_user: str
+    owner_check_user: str
+    jira_display_name: str
+    api_health: WorkItemsApiHealth
+    graph: GraphAgeMeta | None
+
+
+class WorkItemsResponse(WorkItemsPayload):
+    """``GET /agents/work-items``: the snapshot payload plus its ``snapshot`` age metadata."""
+
+    snapshot: SnapshotMeta
 
 
 # Handoff helpers -------------------------------------------------------------
@@ -412,7 +455,7 @@ def _previous_graph_refreshing(key: str) -> DependencyGraph | None:
     return known.graph
 
 
-def graph_age_meta(project_dir: Path | None) -> dict | None:
+def graph_age_meta(project_dir: Path | None) -> GraphAgeMeta | None:
     """How old the graph a board or work-items response may have used is, or None when no graph is held.
 
     ``graph_age_seconds`` is the age of the graph a caller is answered from while a rebuild runs, and
@@ -910,7 +953,83 @@ def _attach_merge_blockers(
 # Main entry point ------------------------------------------------------------
 
 
-async def get_work_items(project_dir: Path | None = None) -> dict:
+@dataclass(frozen=True)
+class _ItemSettings:
+    """The config values ``get_work_items()`` reads, with the defaults it falls back to when config is unavailable."""
+
+    external_reviews_enabled: bool = True
+    # 0 disables the review_budget_exhausted rule: fail open to the
+    # pre-budget-cap routing rather than inventing an exhausted state.
+    max_address_cycles: int = 0
+    # Empty turns the owner note off, as supervisor.respect_ownership=false turns the gate off.
+    owner_check_user: str = ""
+    github_user: str = ""
+    is_jira: bool = False
+    compare_assignees: bool = True
+    jira_project_key: str = ""
+    jira_base_url: str = ""
+    jira_display_name: str = ""
+    max_parallel_agents: int = 3
+
+    @classmethod
+    def from_config(cls, cfg: ProjectConfig | None) -> _ItemSettings:
+        if cfg is None:
+            return cls()
+        source = cfg.task_source
+        is_jira = source.type == "jira"
+        return cls(
+            external_reviews_enabled=cfg.external_reviews.enabled,
+            max_address_cycles=cfg.pipeline.max_address_review_cycles,
+            owner_check_user=cfg.github_user if cfg.supervisor.respect_ownership else "",
+            github_user=cfg.github_user,
+            is_jira=is_jira,
+            compare_assignees=assignees_are_logins(source.type),
+            jira_project_key=(source.jira_project_key or "") if is_jira else "",
+            jira_base_url=source.jira_base_url if is_jira else "",
+            jira_display_name=source.jira_display_name,
+            max_parallel_agents=cfg.max_parallel_agents,
+        )
+
+
+def _load_config_or_none(project_dir: Path | None) -> ProjectConfig | None:
+    """The project's config, or None when it cannot be loaded (work items then render with default settings)."""
+    try:
+        return load_config(project_dir)
+    except Exception:  # noqa: BLE001 (work items still render with default settings when config is unavailable)
+        log.warning("work_items.config_load_failed", project_dir=str(project_dir), exc_info=True)
+        return None
+
+
+def _api_health(github_user: str) -> WorkItemsApiHealth:
+    """The tracker and network banner: unreachable before rate limited, ok when neither (or unreadable)."""
+    try:
+        from sova.supervisor.github_quota import get_github_quota_status
+        from sova.supervisor.network_health import get_connectivity_status
+
+        # Unreachable is checked first: an outage supersedes throttling, and
+        # during one the rate-limit cooldown is not what the operator needs to
+        # know about. A throttled call reached GitHub; an unreachable one did not.
+        net_status = get_connectivity_status()
+        gh_status = get_github_quota_status(github_user)
+        if net_status.is_down:
+            return {
+                "status": "unreachable",
+                "detail": "No connection to GitHub or the LLM provider. Agent spawning is paused.",
+                "down_seconds": round(net_status.down_for_seconds),
+            }
+        if gh_status.is_limited:
+            return {
+                "status": "rate_limited",
+                "detail": "GitHub API rate limit exceeded. Data may be stale.",
+                "cooldown_seconds": round(gh_status.cooldown_remaining_seconds),
+                "hits": gh_status.hits_in_window,
+            }
+    except Exception:  # noqa: BLE001 (quota banner is optional context)
+        log.debug("work_items.quota_status_failed", exc_info=True)
+    return {"status": "ok"}
+
+
+async def get_work_items(project_dir: Path | None = None) -> WorkItemsPayload:
     """Assemble unified work items from all state sources.
 
     Returns: {items, running_count, slots_available, max_concurrent, agents_running, github_user, jira_display_name,
@@ -927,20 +1046,8 @@ async def get_work_items(project_dir: Path | None = None) -> dict:
     if project_dir:
         slug = project_dir.name
 
-    try:
-        cfg = load_config(project_dir)
-        external_reviews_enabled = cfg.external_reviews.enabled
-        max_address_cycles = cfg.pipeline.max_address_review_cycles
-    except Exception:  # noqa: BLE001 (work items still render with default settings when config is unavailable)
-        log.warning("work_items.config_load_failed", project_dir=str(project_dir), exc_info=True)
-        cfg = None
-        external_reviews_enabled = True
-        # 0 disables the review_budget_exhausted rule: fail open to the
-        # pre-budget-cap routing rather than inventing an exhausted state.
-        max_address_cycles = 0
-    # Empty turns the owner note off, as supervisor.respect_ownership=false turns the gate off.
-    owner_check_user = cfg.github_user if cfg and cfg.supervisor.respect_ownership else ""
-    is_jira = bool(cfg and cfg.task_source.type == "jira")
+    cfg = _load_config_or_none(project_dir)
+    settings = _ItemSettings.from_config(cfg)
 
     (queue, fetched_prs, handoffs, agents_data), graph = await asyncio.gather(
         _fetch_all_sources(project_dir=project_dir, slug=slug, cfg=cfg),
@@ -949,8 +1056,8 @@ async def get_work_items(project_dir: Path | None = None) -> dict:
     last_run_prs = [pr for task in queue if (pr := (task.get("last_run") or {}).get("pr_number"))]
     open_pr_numbers = await confirm_open_pr_numbers(known_open_pr_numbers(fetched_prs, cfg), last_run_prs, cfg)
     prs = fetched_prs if fetched_prs is not None else []
-    if cfg and cfg.task_source.type == "jira" and cfg.task_source.jira_project_key:
-        prs = _jira_project_prs(prs, cfg.task_source.jira_project_key)
+    if settings.jira_project_key:
+        prs = _jira_project_prs(prs, settings.jira_project_key)
 
     running_by_issue = _index_running_agents(agents_data)
     handoffs_by_issue = _index_handoffs(handoffs)
@@ -959,10 +1066,9 @@ async def get_work_items(project_dir: Path | None = None) -> dict:
     unlinked_prs = [pr for pr in prs if not pr.get("linked_issue")]
     verdicts_by_issue = await fetch_sova_verdicts(prs_by_issue, unlinked_prs=unlinked_prs, project_dir=project_dir)
 
-    linked_issue_numbers: set[str] = set()
     issues_with_open_pr = _issues_linked_by_prs(prs)
-
     items: list[dict] = []
+    linked_issue_numbers: set[str] = set()
     for task in queue:
         issue_num = str(task["issue"])
         pr_data = prs_by_issue.get(issue_num)
@@ -975,12 +1081,12 @@ async def get_work_items(project_dir: Path | None = None) -> dict:
                 running_by_issue.get(issue_num),
                 handoffs_by_issue.get(issue_num),
                 sova_verdict=verdicts_by_issue.get(issue_num) if pr_data else None,
-                external_reviews_enabled=external_reviews_enabled,
-                max_address_cycles=max_address_cycles,
+                external_reviews_enabled=settings.external_reviews_enabled,
+                max_address_cycles=settings.max_address_cycles,
                 suitability=_classify_queue_item(task, graph),
                 open_pr_numbers=open_pr_numbers,
-                github_user=owner_check_user,
-                compare_assignees=assignees_are_logins(cfg.task_source.type) if cfg else True,
+                github_user=settings.owner_check_user,
+                compare_assignees=settings.compare_assignees,
                 linked_by_open_pr=issue_num in issues_with_open_pr,
             )
         )
@@ -994,50 +1100,20 @@ async def get_work_items(project_dir: Path | None = None) -> dict:
         handoffs_by_issue,
         verdicts_by_issue=verdicts_by_issue,
         graph=graph,
-        jira_base_url=cfg.task_source.jira_base_url if cfg and cfg.task_source.type == "jira" else "",
-        is_jira=is_jira,
-        external_reviews_enabled=external_reviews_enabled,
-        max_address_cycles=max_address_cycles,
+        jira_base_url=settings.jira_base_url,
+        is_jira=settings.is_jira,
+        external_reviews_enabled=settings.external_reviews_enabled,
+        max_address_cycles=settings.max_address_cycles,
         jira_tickets=jira_tickets,
-        github_user=owner_check_user,
+        github_user=settings.owner_check_user,
     )
 
     sort_items(items)
 
     running_count = sum(1 for i in items if i["state"] == WorkItemState.AGENT_RUNNING)
     max_concurrent, agents_running = _pool_limit_and_running(
-        get_project_agents(slug), running_count, cfg.max_parallel_agents if cfg else 3
+        get_project_agents(slug), running_count, settings.max_parallel_agents
     )
-
-    github_user = cfg.github_user if cfg else ""
-
-    api_health: dict[str, object] = {"status": "ok"}
-    try:
-        from sova.supervisor.github_quota import get_github_quota_status
-        from sova.supervisor.network_health import get_connectivity_status
-
-        # Unreachable is checked first: an outage supersedes throttling, and
-        # during one the rate-limit cooldown is not what the operator needs to
-        # know about. A throttled call reached GitHub; an unreachable one did not.
-        net_status = get_connectivity_status()
-        gh_status = get_github_quota_status(github_user)
-        if net_status.is_down:
-            api_health = {
-                "status": "unreachable",
-                "detail": "No connection to GitHub or the LLM provider. Agent spawning is paused.",
-                "down_seconds": round(net_status.down_for_seconds),
-            }
-        elif gh_status.is_limited:
-            api_health = {
-                "status": "rate_limited",
-                "detail": "GitHub API rate limit exceeded. Data may be stale.",
-                "cooldown_seconds": round(gh_status.cooldown_remaining_seconds),
-                "hits": gh_status.hits_in_window,
-            }
-    except Exception:  # noqa: BLE001 (quota banner is optional context)
-        log.debug("work_items.quota_status_failed", exc_info=True)
-
-    jira_display_name = cfg.task_source.jira_display_name if cfg else ""
 
     return {
         "items": items,
@@ -1045,11 +1121,11 @@ async def get_work_items(project_dir: Path | None = None) -> dict:
         "slots_available": max(0, max_concurrent - agents_running),
         "max_concurrent": max_concurrent,
         "agents_running": agents_running,
-        "github_user": github_user,
+        "github_user": settings.github_user,
         # The login the owner note compares assignees with: "" while it is off or on Jira (#1594).
-        "owner_check_user": "" if is_jira else owner_check_user,
-        "jira_display_name": jira_display_name,
-        "api_health": api_health,
+        "owner_check_user": "" if settings.is_jira else settings.owner_check_user,
+        "jira_display_name": settings.jira_display_name,
+        "api_health": _api_health(settings.github_user),
         # How old the graph the classification came from is, and whether its rebuild failed (None without one).
         "graph": graph_age_meta(project_dir),
     }
@@ -1080,7 +1156,7 @@ async def _lookup_outside_queue_tickets(
     return await lookup_jira_tickets(cfg, keys)
 
 
-async def build_work_items(project_dir: Path | None) -> dict:
+async def build_work_items(project_dir: Path | None) -> WorkItemsPayload:
     """One full build of the work items: the snapshot service's builder (``get_work_items`` under another name)."""
     return await get_work_items(project_dir)
 
@@ -1111,7 +1187,32 @@ def normalize_work_items_for_digest(payload: dict) -> dict:
 # Next tasks ------------------------------------------------------------------
 
 
-def ranked_task_payload(ranked: RankedTask) -> dict:
+class RankedTaskEntry(TypedDict):
+    """One ranked "Up next" entry (``ranked_task_payload()``), shared by ``/agents/next-tasks`` and
+    ``/dependencies/ready``. ``why`` is ``RankedTask.why``, its machine-readable explanation."""
+
+    id: int
+    title: str
+    state: str
+    state_label: str
+    state_color: str
+    milestone: str | None
+    url: str | None
+    priority: str
+    mode: str
+    rank: int
+    why: list[str]
+
+
+class NextTasksResponse(TypedDict):
+    """``GET /agents/next-tasks``: the ranked "Up next" entries, best first, and how many unclassified issues in
+    the ranker's pool would join them once they gain ``agent:ready``."""
+
+    tasks: list[RankedTaskEntry]
+    unclassified_count: int
+
+
+def ranked_task_payload(ranked: RankedTask) -> RankedTaskEntry:
     """The entry shape shared by ``/agents/next-tasks`` and ``/dependencies/ready``."""
     task = ranked.task
     state = task.state.value
@@ -1147,7 +1248,7 @@ def rank_graph_entries(
     running: Collection[int],
     open_prs: Collection[int],
     limit: int | None = None,
-) -> list[dict]:
+) -> list[RankedTaskEntry]:
     """Ranked next-task entries for the issues ``graph`` was built for (``limit=None`` is unbounded).
 
     For a milestone-filtered graph the pool is that milestone's issues, but ``unblocks`` still
@@ -1258,7 +1359,7 @@ async def _scoped_open_prs(project_dir: Path) -> list[dict] | None:
     return prs
 
 
-async def get_next_tasks(project_dir: Path | None = None, *, limit: int | None = None) -> dict:
+async def get_next_tasks(project_dir: Path | None = None, *, limit: int | None = None) -> NextTasksResponse:
     """Rank the issues an agent should pick up next: ``{tasks, unclassified_count}``.
 
     ``unclassified_count`` covers the unclassified issues in the ranker's own pool

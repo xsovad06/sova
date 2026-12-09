@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from datetime import datetime
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Path
+from fastapi import APIRouter, HTTPException, Path, Query
 from pydantic import BaseModel, Field, field_validator
 
 from sova.config.context import get_project_dir
 from sova.dashboard.services import batch_service
-from sova.dashboard.services.queue_service import get_priority_queue, untriaged_issues
+from sova.dashboard.services.queue_service import QueuePage, get_priority_queue, page_queue, untriaged_issues
+from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX
 from sova.runs.lifecycle import start_agent
 from sova.runs.validation import suitability_blocked_detail
 
@@ -51,11 +53,17 @@ class BatchRequest(BaseModel):
 
 
 @router.get("")
-async def queue() -> dict:
-    """Get the priority-sorted issue queue."""
+async def queue(
+    limit: Annotated[int, Query(ge=1, le=LIST_LIMIT_MAX)] = LIST_LIMIT_DEFAULT,
+    since: datetime | None = None,
+) -> QueuePage:
+    """Get the priority-sorted issue queue: its first ``limit`` issues, created at or after ``since``.
+
+    ``truncated`` is true when the limit left some matching issues out.
+    """
     project_dir = get_project_dir()
     items = await get_priority_queue(project_dir)
-    return {"queue": items}
+    return page_queue(items, limit=limit, since=since)
 
 
 @router.get("/untriaged")

@@ -11,18 +11,18 @@ from pathlib import Path
 
 from sova.config.context import get_project_dir
 from sova.dashboard.services.snapshot_service import get_snapshot, invalidate_snapshot, refresh_snapshot
-from sova.runs.handoff_store import read_handoff
+from sova.runs.handoff_store import HandoffResponse, read_handoff
 
 
 def _snapshot_project_dir() -> Path | None:
     return get_project_dir()
 
 
-async def _build_project_handoff() -> dict:
+async def _build_project_handoff() -> HandoffResponse:
     return await read_handoff(None)
 
 
-async def get_handoff_snapshot() -> dict:
+async def get_handoff_snapshot() -> HandoffResponse:
     """Return the project-wide handoff from the last build; a stale one is rebuilt in the background.
 
     The synthesized handoff can wait on GitHub, so the project-wide read never builds on the request path.

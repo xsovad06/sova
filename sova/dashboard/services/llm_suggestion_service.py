@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -22,6 +22,25 @@ from sova.supervisor.suitability import AGENT_ELIGIBLE_MODES, Suitability
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.llm_suggestion")
+
+
+class ComplexitySuitability(TypedDict):
+    """The launch modal's suitability warning: the issue's mode and the reasons behind it."""
+
+    mode: str
+    reasons: list[dict[str, Any]]
+
+
+class IssueComplexityResponse(TypedDict):
+    """``GET /agents/issue/{issue_number}/complexity``: the tier, the model it routes to, and any warning."""
+
+    complexity: str
+    suggested_model: str
+    suggested_model_id: str
+    reason: str
+    confirm_model: str
+    suitability: ComplexitySuitability | None
+
 
 # The launch modal's warning waits this long for the tracker, the dependency graph and the classification
 # together, and the tier this long for the tracker, so a slow tracker delays the modal by at most this and costs
@@ -149,7 +168,7 @@ async def _recorded_tier(issue_number: str, project_dir: Path | None) -> str | N
         return None
 
 
-async def get_issue_complexity(issue_number: str, role: str | None = None) -> dict:
+async def get_issue_complexity(issue_number: str, role: str | None = None) -> IssueComplexityResponse:
     """Return complexity tier and suggested model for an issue.
 
     The tier is the one AssessStep will route the run by (``resolve_issue_tier()``: the spec's rating, else

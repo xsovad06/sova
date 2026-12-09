@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException
 from sova.config.context import resolve_project_dir
 from sova.runs.pool import get_default_project_dir
 from sova.settings import model_catalog
+from sova.settings.model_catalog import AvailableModelsResponse
 from sova.utils.logging import get_logger
 
 router = APIRouter(prefix="/models")
@@ -22,7 +23,7 @@ log = get_logger(component="dashboard.models")
         503: {"description": "Model enumeration unavailable"},
     },
 )
-async def available_models(layer: Literal["llm", "runtime"], refresh: bool = False) -> dict:
+async def available_models(layer: Literal["llm", "runtime"], refresh: bool = False) -> AvailableModelsResponse:
     project_dir = resolve_project_dir(default_project_dir=get_default_project_dir())
     try:
         return await model_catalog.get_available_models(project_dir, layer=layer, refresh=refresh)

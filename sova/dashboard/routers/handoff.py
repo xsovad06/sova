@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from sova.dashboard.services import handoff_snapshot
 from sova.runs import handoff_store
+from sova.runs.handoff_store import HandoffResponse
 
 router = APIRouter(prefix="/handoff")
 
@@ -23,7 +24,7 @@ class ClearHandoffRequest(BaseModel):
 
 
 @router.get("")
-async def get_handoff(issue: Annotated[str | None, Query()] = None) -> dict:
+async def get_handoff(issue: Annotated[str | None, Query()] = None) -> HandoffResponse:
     """Get active handoff files, optionally filtered by issue.
 
     The project-wide read (no ``issue``) answers from the last build and rebuilds in the background when it is
