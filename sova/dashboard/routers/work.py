@@ -20,7 +20,10 @@ from sova.dashboard.services import (
     work_history_service,
     work_service,
 )
+from sova.dashboard.services.work_history_service import GroupedWorkHistoryResponse
 from sova.dashboard.services.work_item_service import GraphConfigError
+from sova.dashboard.services.work_service import WorkHistoryResponse
+from sova.db.limits import LIST_LIMIT_DEFAULT
 from sova.db.session import get_session
 from sova.utils.logging import get_logger
 
@@ -37,7 +40,7 @@ async def get_active() -> dict:
     project_dir = get_project_dir()
     async with await get_session() as session:
         async with session.begin():
-            items = await work_service.get_active_work(session, project_dir)
+            items = await work_service.get_active_work(session, project_dir, limit=LIST_LIMIT_DEFAULT)
         return {"tasks": items}
 
 
@@ -62,7 +65,7 @@ async def get_history(
     limit: int = 25,
     offset: int = 0,
     group: Literal["issue"] | None = None,
-) -> dict:
+) -> WorkHistoryResponse | GroupedWorkHistoryResponse:
     """Finished runs, newest first by start time, with the filtered count, cost and failed count.
 
     ``group=issue`` pages over issues instead (a PR when a run has no issue): each group carries its matching runs,
@@ -105,19 +108,18 @@ async def get_history(
 @router.get("/summary")
 async def get_summary() -> dict:
     """Get aggregate counts for overview cards."""
-    project_dir = get_project_dir()
     async with await get_session() as session:
         async with session.begin():
-            summary = await work_service.get_work_summary(session, project_dir)
+            summary = await work_service.get_work_summary(session)
         return summary
 
 
 @router.get("/issue/{issue_number}")
 async def get_issue_runs(issue_number: str) -> dict:
-    """Get all runs for a specific issue."""
+    """Get the issue's runs, newest first, at most ``LIST_LIMIT_DEFAULT``."""
     async with await get_session() as session:
         async with session.begin():
-            runs = await work_service.get_runs_for_issue(session, issue_number)
+            runs = await work_service.get_runs_for_issue(session, issue_number, limit=LIST_LIMIT_DEFAULT)
         return {"runs": runs}
 
 

@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import AsyncClient
@@ -68,12 +68,154 @@ class TestQueueServicePrLookup:
         result = await _get_last_runs_by_issue(None)
         assert result["50"]["pr_number"] is None
 
+    async def test_issue_scope_bounds_the_read_to_the_queue(self) -> None:
+        from sova.dashboard.services.queue_service import _get_last_runs_by_issue
+
+        session = await get_session()
+        async with session.begin():
+            session.add(TaskRun(issue_number="60", role="developer", status="done", pr_number=160))
+            session.add(TaskRun(issue_number="61", role="developer", status="done", pr_number=161))
+
+        result = await _get_last_runs_by_issue(None, {"60"})
+        assert list(result) == ["60"]
+        assert result["60"]["pr_candidates"] == [160]
+
+    @pytest.mark.parametrize("chunk", [1, 2, 400], ids=["one-issue-per-chunk", "split-chunks", "one-chunk"])
+    @pytest.mark.parametrize("scoped", [True, False], ids=["issue-scoped", "unscoped"])
+    async def test_each_issue_keeps_its_newest_run(self, chunk: int, scoped: bool) -> None:
+        """The reduction to an issue's latest run happens before any bound: interleaved older and newer runs across
+        issues never swap an issue's newest run for a stale one, scoped or not, whatever the chunking."""
+        from sova.dashboard.services import queue_service
+
+        session = await get_session()
+        async with session.begin():
+            for issue, role, pr in (
+                ("80", "developer", 180),
+                ("81", "developer", 181),
+                ("80", "reviewer", None),
+                ("82", "developer", 182),
+                ("81", "developer", 281),
+                ("80", "developer", 380),
+            ):
+                session.add(TaskRun(issue_number=issue, role=role, status="done", pr_number=pr))
+            session.add(TaskRun(issue_number="83", role="developer", status="done", pr_number=183))
+
+        with patch.object(queue_service, "_ISSUE_SCOPE_CHUNK", chunk):
+            result = await queue_service._get_last_runs_by_issue(None, {"80", "81", "82"} if scoped else None)
+
+        assert {issue: run["pr_number"] for issue, run in result.items() if issue != "83"} == {
+            "80": 380,
+            "81": 281,
+            "82": 182,
+        }
+        assert result["80"]["pr_candidates"] == [380, 180]
+        # One entry per issue: the read is bounded by the issues, never by the run history's length.
+        assert set(result) == ({"80", "81", "82"} if scoped else {"80", "81", "82", "83"})
+
     async def test_unreadable_run_history_is_none_not_empty(self) -> None:
         """No runs and could-not-read differ: the board marks an in-review issue with no run as having no PR."""
         from sova.dashboard.services.queue_service import _get_last_runs_by_issue
 
         with patch("sova.dashboard.services.queue_service.get_session", side_effect=OSError("db gone")):
             assert await _get_last_runs_by_issue(None) is None
+
+
+class TestQueuePage:
+    _ITEMS = [
+        {"issue": "1", "created_at": "2026-12-01T00:00:00Z"},
+        {"issue": "2", "created_at": ""},
+        {"issue": "3", "created_at": "2026-12-05T10:00:00+00:00"},
+        {"issue": "4", "created_at": "2026-11-01T00:00:00Z"},
+    ]
+
+    @pytest.mark.parametrize(
+        ("limit", "since", "expected"),
+        [
+            pytest.param(2, None, ["1", "2"], id="limit-keeps-queue-order"),
+            pytest.param(100, datetime(2026, 12, 1, tzinfo=timezone.utc), ["1", "3"], id="since-is-inclusive"),
+            pytest.param(1, datetime(2026, 12, 1), ["1"], id="naive-since-is-utc-then-limit"),
+        ],
+    )
+    def test_page_queue(self, limit: int, since: datetime | None, expected: list[str]) -> None:
+        from sova.dashboard.services.queue_service import page_queue
+
+        assert [item["issue"] for item in page_queue(self._ITEMS, limit=limit, since=since)["queue"]] == expected
+
+    @pytest.mark.parametrize(
+        ("limit", "since", "truncated"),
+        [
+            pytest.param(2, None, True, id="limit-cut-the-queue"),
+            pytest.param(4, None, False, id="limit-fits-the-queue"),
+            pytest.param(1, datetime(2026, 11, 15, tzinfo=timezone.utc), True, id="limit-cut-the-since-matches"),
+            pytest.param(2, datetime(2026, 11, 15, tzinfo=timezone.utc), False, id="limit-fits-the-since-matches"),
+        ],
+    )
+    def test_page_queue_reports_what_the_limit_left_out(
+        self, limit: int, since: datetime | None, truncated: bool
+    ) -> None:
+        from sova.dashboard.services.queue_service import page_queue
+
+        page = page_queue(self._ITEMS, limit=limit, since=since)
+        # No total count: the list views carry no pagination envelope (spec scope boundary).
+        assert set(page) == {"queue", "truncated"}
+        assert page["truncated"] is truncated
+
+    def test_page_queue_since_leaves_out_an_unreadable_creation_time(self) -> None:
+        from sova.dashboard.services.queue_service import page_queue
+
+        items = [{"issue": "5", "created_at": "not a date"}, {"issue": "6", "created_at": "2026-12-02T00:00:00Z"}]
+        page = page_queue(items, limit=10, since=datetime(2026, 12, 1, tzinfo=timezone.utc))
+        assert [item["issue"] for item in page["queue"]] == ["6"]
+
+    async def test_route_pages_the_built_queue(self, client: AsyncClient) -> None:
+        with patch("sova.dashboard.routers.queue.get_priority_queue", new_callable=AsyncMock, return_value=self._ITEMS):
+            paged = await client.get("/api/queue?limit=1&since=2026-11-15T00:00:00Z")
+            too_big = await client.get("/api/queue?limit=501")
+        assert paged.json() == {"queue": [self._ITEMS[0]], "truncated": True}
+        assert too_big.status_code == 422
+
+
+def test_the_queue_page_asks_for_exactly_the_server_ceiling() -> None:
+    """The Queue page requests ``LIST_LIMIT_MAX`` rows: a lowered ceiling would turn its request into a 422."""
+    import re
+
+    from sova.db.limits import LIST_LIMIT_MAX
+
+    source = (DASHBOARD_DIR / "static" / "js" / "pages" / "queue" / "queue.js").read_text(encoding="utf-8")
+    limits = re.findall(r"/queue\?limit=(\d+)", source)
+    assert limits, "the Queue page no longer requests a limit: update this test"
+    assert {int(limit) for limit in limits} == {LIST_LIMIT_MAX}
+
+
+class TestQueueSinceThroughTheBuiltQueue:
+    """``GET /queue?since=`` filters the queue ``get_priority_queue()`` builds, whose items carry the tracker's
+    ``created_at``: a populated queue must not come back empty."""
+
+    async def test_since_keeps_the_issues_created_after_it(self, client: AsyncClient) -> None:
+        from sova.adapters.base import Task, TaskState
+
+        tasks = [
+            Task(id="10", title="old", state=TaskState.TRIAGED, metadata={"created_at": "2026-11-01T00:00:00Z"}),
+            Task(id="11", title="new", state=TaskState.TRIAGED, metadata={"created_at": "2026-12-03T08:00:00Z"}),
+            Task(id="12", title="unknown", state=TaskState.TRIAGED),
+        ]
+        svc = "sova.dashboard.services.queue_service"
+        with (
+            patch(f"{svc}._get_actionable_tasks", new_callable=AsyncMock, return_value=tasks),
+            patch(f"{svc}._get_last_runs_by_issue", new_callable=AsyncMock, return_value={}),
+            patch(f"{svc}._drop_closed_pr_numbers", new_callable=AsyncMock),
+            patch(f"{svc}._enrich_spec_status", new_callable=AsyncMock),
+        ):
+            everything = (await client.get("/api/queue")).json()
+            recent = (await client.get("/api/queue?since=2026-12-01T00:00:00Z")).json()
+
+        assert {item["issue"]: item["created_at"] for item in everything["queue"]} == {
+            "10": "2026-11-01T00:00:00Z",
+            "11": "2026-12-03T08:00:00Z",
+            "12": "",
+        }
+        assert [item["issue"] for item in recent["queue"]] == ["11"]
+        assert recent["truncated"] is False
 
 
 class TestQueueServiceEnrichment:
@@ -704,6 +846,44 @@ class TestWorkServiceDirect:
         assert summary["failed"] == 1
         assert summary["active"] == 1
 
+    async def test_get_work_summary_active_is_not_capped_by_the_list_limit(self, session: AsyncSession) -> None:
+        from sova.dashboard.services.work_service import get_active_work, get_active_work_grouped, get_work_summary
+        from sova.db.limits import LIST_LIMIT_DEFAULT
+
+        now = datetime.now(timezone.utc)
+        async with session.begin():
+            session.add_all(
+                TaskRun(issue_number=str(i), role="dev", status="developing", started_at=now)
+                for i in range(LIST_LIMIT_DEFAULT + 1)
+            )
+
+        # The service default is a capped page like every list read; the grouping (like the Work board) opts out.
+        assert len(await get_active_work(session)) == LIST_LIMIT_DEFAULT
+        assert len(await get_active_work(session, limit=None)) == LIST_LIMIT_DEFAULT + 1
+        assert len(await get_active_work_grouped(session)) == LIST_LIMIT_DEFAULT + 1
+        assert (await get_work_summary(session))["active"] == LIST_LIMIT_DEFAULT + 1
+
+    async def test_get_work_summary_active_matches_the_grouping(self, session: AsyncSession) -> None:
+        """Superseded issues drop out, and the issue-less runs count once, as get_active_work_grouped() groups them."""
+        from sova.dashboard.services.work_service import get_active_work_grouped, get_work_summary
+
+        now = datetime.now(timezone.utc)
+        async with session.begin():
+            session.add(TaskRun(issue_number="7", role="dev", status="developing", started_at=now))
+            session.add(TaskRun(issue_number="7", role="dev", status="developing", started_at=now))
+            session.add(TaskRun(issue_number="8", role="dev", status="developing", started_at=now))
+            session.add(TaskRun(issue_number="8", role="dev", status="done", started_at=now, ended_at=now))
+            session.add(TaskRun(issue_number=None, role="command:x", status="running", started_at=now))
+            session.add(TaskRun(issue_number=None, role="command:y", status="running", started_at=now))
+            # A resumed run: the higher id has the older started_at and is terminal, so the issue is superseded
+            # (latest by id, never by started_at).
+            session.add(TaskRun(issue_number="9", role="dev", status="developing", started_at=now))
+            session.add(
+                TaskRun(issue_number="9", role="dev", status="done", started_at=now - timedelta(hours=2), ended_at=now)
+            )
+
+        assert (await get_work_summary(session))["active"] == len(await get_active_work_grouped(session)) == 2
+
     async def test_mark_run_failed(self, session: AsyncSession) -> None:
         from sova.dashboard.services.work_service import mark_run_failed
 
@@ -750,6 +930,20 @@ class TestWorkServiceDirect:
         assert len(result) == 1
         assert result[0]["status"] == "running"
 
+    async def test_get_runs_for_issue_defaults_to_a_capped_page(self, session: AsyncSession) -> None:
+        from sova.dashboard.services.work_service import get_runs_for_issue
+        from sova.db.limits import LIST_LIMIT_DEFAULT
+
+        now = datetime.now(timezone.utc)
+        async with session.begin():
+            session.add_all(
+                TaskRun(issue_number="42", role="dev", status="done", started_at=now)
+                for _ in range(LIST_LIMIT_DEFAULT + 1)
+            )
+
+        assert len(await get_runs_for_issue(session, "42")) == LIST_LIMIT_DEFAULT
+        assert len(await get_runs_for_issue(session, "42", limit=None)) == LIST_LIMIT_DEFAULT + 1
+
     async def test_get_runs_for_issue(self, session: AsyncSession) -> None:
         from sova.dashboard.services.work_service import get_runs_for_issue
 
@@ -762,6 +956,19 @@ class TestWorkServiceDirect:
         result = await get_runs_for_issue(session, "#42")
         assert len(result) == 2
         assert all(r["issue_number"] == "42" for r in result)
+
+    async def test_get_runs_for_issue_keeps_the_newest_within_limit(self, session: AsyncSession) -> None:
+        from sova.dashboard.services.work_service import get_runs_for_issue
+
+        now = datetime.now(timezone.utc)
+        async with session.begin():
+            for age in (3, 1, 2):
+                session.add(
+                    TaskRun(issue_number="42", role=f"dev{age}", status="done", started_at=now - timedelta(hours=age))
+                )
+
+        result = await get_runs_for_issue(session, "42", limit=2)
+        assert [r["role"] for r in result] == ["dev1", "dev2"]
 
     async def test_terminal_set_includes_interrupted(self) -> None:
         from sova.dashboard.services.work_service import _TERMINAL

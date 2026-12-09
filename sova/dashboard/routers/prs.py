@@ -9,13 +9,13 @@ from sova.config.loader import load_config
 from sova.dashboard.config_errors import load_config_or_http
 from sova.git.pr import PRLookupError
 from sova.runs.pool import get_default_project_dir
-from sova.work.pr_state import list_open_prs_with_state
+from sova.work.pr_state import OpenPRsResponse, list_open_prs_with_state
 
 router = APIRouter(prefix="/prs", tags=["prs"])
 
 
 @router.get("/open", responses={502: {"description": "The GitHub open-PR listing failed"}})
-async def get_open_prs() -> dict:
+async def get_open_prs() -> OpenPRsResponse:
     """List all open PRs with computed lifecycle state.
 
     A failed GitHub listing is a 502, not ``{"prs": []}``: an empty list would tell the PR tracker

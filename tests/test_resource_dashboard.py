@@ -1120,6 +1120,34 @@ class TestSystemMetricsRouter:
         assert variants == {address.id: "address_review", plain.id: "developer", 424242: None}
 
     @pytest.mark.asyncio
+    async def test_an_agent_row_without_an_issue_or_run_id_survives_the_schema(self, client: AsyncClient) -> None:
+        """The route validates against ``SystemMetricsResponse``: a command run with no issue (or a row with no run
+        id) must come back as null, never turn every poll into a 500."""
+        from unittest.mock import patch
+
+        import sova.monitoring.system_metrics as rs
+
+        payload = {
+            "available": True,
+            "agents": [
+                {
+                    "run_id": None,
+                    "issue": None,
+                    "role": "command:integrate-pr",
+                    "pipeline_variant": None,
+                    "cpu_percent": None,
+                    "memory_rss_bytes": None,
+                }
+            ],
+        }
+        rs._metrics_cache.clear()
+        with patch("sova.monitoring.system_metrics.get_system_metrics", return_value=payload):
+            resp = await client.get("/api/resources/system/metrics")
+        assert resp.status_code == 200
+        row = resp.json()["agents"][0]
+        assert (row["run_id"], row["issue"], row["pipeline_variant"]) == (None, None, None)
+
+    @pytest.mark.asyncio
     async def test_active_work_carries_the_variant_the_board_reads(self, session: AsyncSession) -> None:
         """get_active_work() feeds the Work board's running entries: it must pass each run's step history on, which
         is what settles a step both pipelines share, and leave a command run without a developer variant."""

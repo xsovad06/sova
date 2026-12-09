@@ -1146,14 +1146,33 @@ class TestActiveRuns:
         session.__aenter__ = AsyncMock(return_value=session)
         session.__aexit__ = AsyncMock(return_value=False)
         session.begin = MagicMock(return_value=session)
+        active_work = AsyncMock(return_value=runs)
+        with (
+            patch("sova.dashboard.services.work_board_service.get_session", AsyncMock(return_value=session)),
+            patch("sova.dashboard.services.work_service.get_active_work", active_work),
+        ):
+            indexed = await board._active_runs(PROJECT)
+
+        assert indexed["issue:5"]["id"] == 9
+        assert set(indexed) == {"run:9", "run:3", "issue:5"}
+        # The board places every active run, so it opts out of the list cap explicitly.
+        assert active_work.await_args.kwargs["limit"] is None
+
+    async def test_more_than_the_list_limit_of_runs_are_all_indexed(self) -> None:
+        from sova.db.limits import LIST_LIMIT_DEFAULT
+
+        runs = [{"id": i, "issue_number": str(i)} for i in range(LIST_LIMIT_DEFAULT + 20, 0, -1)]
+        session = MagicMock()
+        session.__aenter__ = AsyncMock(return_value=session)
+        session.__aexit__ = AsyncMock(return_value=False)
+        session.begin = MagicMock(return_value=session)
         with (
             patch("sova.dashboard.services.work_board_service.get_session", AsyncMock(return_value=session)),
             patch("sova.dashboard.services.work_service.get_active_work", AsyncMock(return_value=runs)),
         ):
             indexed = await board._active_runs(PROJECT)
 
-        assert indexed["issue:5"]["id"] == 9
-        assert set(indexed) == {"run:9", "run:3", "issue:5"}
+        assert len([k for k in indexed if k.startswith("run:")]) == LIST_LIMIT_DEFAULT + 20
 
     async def test_a_failed_lookup_is_unavailable_never_no_runs(self) -> None:
         with patch(

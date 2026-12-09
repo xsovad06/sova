@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 
@@ -22,19 +23,27 @@ from sova.core.state import TASK_RUN_TERMINAL
 from sova.dashboard.security import validate_websocket_origin
 from sova.dashboard.services import llm_suggestion_service, planner_issue_service, work_service
 from sova.dashboard.services.action_registry import tracked_action
+from sova.dashboard.services.llm_suggestion_service import IssueComplexityResponse
+from sova.dashboard.services.planner_issue_service import CreatePlannerIssuesResponse
+from sova.dashboard.services.run_service import DismissInterruptedResponse, InterruptedRunsResponse
 from sova.dashboard.services.snapshot_service import (
     get_snapshot,
     refresh_snapshot,
     set_change_listener,
 )
 from sova.dashboard.services.work_board_service import keep_board_keys_alive, refresh_board_snapshots
-from sova.dashboard.services.work_item_service import set_graph_change_listener
+from sova.dashboard.services.work_item_service import (
+    NextTasksResponse,
+    WorkItemsResponse,
+    set_graph_change_listener,
+)
 from sova.dashboard.services.work_refresh_service import (
     RunMark,
     apply_run_changes,
     mark_runs,
     run_github_probe,
 )
+from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, PANEL_LIMIT_DEFAULT
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.llm.backends import TIER_NAMES
@@ -46,6 +55,8 @@ from sova.runs.lifecycle import (
     COMMAND_INPUT_ERRORS,
     LLM_MODEL_OVERRIDE_ROLES,
     NO_FREE_SLOT,
+    ActiveAgentsResponse,
+    StartAgentResponse,
     command_request_rejection,
 )
 from sova.runs.output_stream import get_output_stream_service
@@ -620,7 +631,7 @@ class DismissInterruptedRequest(BaseModel):
     "/planner/create-issues",
     responses={502: {"description": "Some issues could not be created on the tracker"}},
 )
-async def create_planner_issues(req: CreateIssuesRequest) -> dict:
+async def create_planner_issues(req: CreateIssuesRequest) -> CreatePlannerIssuesResponse:
     """Create GitHub issues from planner-proposed tasks.
 
     A 502 here may carry side effects: ``detail.results`` lists every task in request order, the created ones with
@@ -641,13 +652,13 @@ async def create_planner_issues(req: CreateIssuesRequest) -> dict:
 
 
 @router.get("/issue/{issue_number}/complexity")
-async def get_issue_complexity(issue_number: str, role: str | None = None) -> dict:
+async def get_issue_complexity(issue_number: str, role: str | None = None) -> IssueComplexityResponse:
     """Return complexity tier, suggested model and suitability warning for an issue (see the service)."""
     return await llm_suggestion_service.get_issue_complexity(issue_number, role)
 
 
 @router.get("/work-items")
-async def get_work_items() -> dict:
+async def get_work_items() -> WorkItemsResponse:
     """Get unified work items with computed state and actions, from the last build.
 
     The payload answers at once from the snapshot; one older than its TTL is rebuilt in the background and a change
@@ -674,7 +685,9 @@ async def get_work_items() -> dict:
         503: {"description": "Project configuration unavailable"},
     },
 )
-async def get_next_tasks(limit: Annotated[int, Query(ge=1, le=50)] = 5) -> dict:
+async def get_next_tasks(
+    limit: Annotated[int, Query(ge=1, le=LIST_LIMIT_MAX)] = PANEL_LIMIT_DEFAULT,
+) -> NextTasksResponse:
     """Get the ranked "Up next" list: the autonomous issues an agent should pick up next, best first.
 
     Returns ``{tasks, unclassified_count}``. A failure to build the dependency graph is an
@@ -692,22 +705,34 @@ async def get_next_tasks(limit: Annotated[int, Query(ge=1, le=50)] = 5) -> dict:
 
 
 @router.get("/active")
-async def get_active_agents() -> dict:
-    """Get all running + recently completed agents (dashboard + external)."""
-    return await agent_lifecycle.get_unified_agents()
+async def get_active_agents(
+    limit: Annotated[int, Query(ge=1, le=LIST_LIMIT_MAX)] = LIST_LIMIT_DEFAULT,
+    since: datetime | None = None,
+) -> ActiveAgentsResponse:
+    """Get all running + recently completed agents (dashboard + external).
+
+    ``limit`` and ``since`` bound the external (CLI-spawned) runs: newest first, started at or after ``since``.
+    """
+    return await agent_lifecycle.get_unified_agents(limit=limit, since=since)
 
 
 @router.get("/interrupted")
-async def interrupted_runs() -> dict:
-    """Get recently interrupted runs (from dashboard crash/restart)."""
+async def interrupted_runs(
+    limit: Annotated[int, Query(ge=1, le=LIST_LIMIT_MAX)] = PANEL_LIMIT_DEFAULT,
+    since: datetime | None = None,
+) -> InterruptedRunsResponse:
+    """Get recently interrupted runs (from dashboard crash/restart): the banner's five unless ``limit`` asks more.
+
+    ``since`` narrows the 24 hour window to runs that ended at or after it.
+    """
     from sova.dashboard.services.run_service import get_interrupted_runs_and_total
 
-    runs, total = await get_interrupted_runs_and_total()
+    runs, total = await get_interrupted_runs_and_total(limit, since)
     return {"interrupted": runs, "total": total}
 
 
 @router.post("/interrupted/dismiss")
-async def dismiss_interrupted(req: DismissInterruptedRequest) -> dict:
+async def dismiss_interrupted(req: DismissInterruptedRequest) -> DismissInterruptedResponse:
     """Mark the given interrupted runs as failed so they no longer show in the banner."""
     from sova.runs.recovery import dismiss_interrupted_runs
 
@@ -813,7 +838,7 @@ async def _check_run_terminal(run_id: int) -> bool:
         503: {"description": "Model discovery unavailable to verify a model or internal LLM model override"},
     },
 )
-async def start_agent(req: StartAgentRequest) -> dict:
+async def start_agent(req: StartAgentRequest) -> StartAgentResponse:
     """Start a new agent process.
 
     Every request here is a user's click (internal continuations call ``agent_lifecycle.start_agent`` directly),

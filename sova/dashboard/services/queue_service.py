@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Collection
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import takewhile
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -15,7 +16,7 @@ from sova.adapters.base import Task, TaskState
 from sova.adapters.milestone import extract_phase_order
 from sova.config.loader import load_config
 from sova.db.session import get_session
-from sova.utils.formatting import iso_utc
+from sova.utils.formatting import as_utc, iso_utc
 from sova.utils.logging import get_logger
 from sova.work.state import state_color, state_label
 
@@ -141,7 +142,7 @@ async def get_priority_queue(
         return []
 
     queued = {t.id for t in actionable}
-    fetched_runs = await _get_last_runs_by_issue(project_dir)
+    fetched_runs = await _get_last_runs_by_issue(project_dir, queued)
     last_runs = {issue: run for issue, run in (fetched_runs or {}).items() if issue in queued}
     await _drop_closed_pr_numbers(last_runs, project_dir, open_prs, cfg)
 
@@ -184,6 +185,40 @@ async def get_priority_queue(
 
     await _enrich_spec_status(queue, project_dir)
     return queue
+
+
+class QueuePage(TypedDict):
+    """``GET /queue``: one page of the queue, and whether the limit left matching issues out.
+
+    No ``total`` count: the list views carry no pagination envelope, so a cut page says only that it was cut.
+    """
+
+    queue: list[dict]
+    truncated: bool
+
+
+def page_queue(items: list[dict], *, limit: int, since: datetime | None = None) -> QueuePage:
+    """The first ``limit`` queue items in queue order, keeping only issues created at or after ``since``.
+
+    Applied to the built queue, after each issue's run history is reduced to its latest run, so a limit never
+    drops an issue's latest run. With ``since``, an issue whose creation time is unknown is left out. A page the
+    limit cut says so (``truncated``) instead of passing for the whole queue.
+    """
+    if since is not None:
+        cutoff = as_utc(since)
+        items = [item for item in items if (created := _parse_created_at(item.get("created_at"))) and created >= cutoff]
+    page = items[:limit]
+    return {"queue": page, "truncated": len(page) < len(items)}
+
+
+def _parse_created_at(value: object) -> datetime | None:
+    """A tracker's ISO 8601 creation time as an aware UTC datetime, or None when absent or unreadable."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return as_utc(datetime.fromisoformat(value))
+    except ValueError:
+        return None
 
 
 async def _get_actionable_tasks(project_dir: Path | None) -> list[Task]:
@@ -302,10 +337,19 @@ async def _enrich_spec_status(queue: list[dict], project_dir: Path | None) -> No
     await asyncio.to_thread(_enrich_sync)
 
 
-async def _get_last_runs_by_issue(project_dir: Path | None) -> dict[str, dict] | None:
+# Issues bound per IN (...) clause: well under SQLite's 999 bound-variable cap on builds older than 3.32.
+_ISSUE_SCOPE_CHUNK = 400
+
+
+async def _get_last_runs_by_issue(
+    project_dir: Path | None, issues: Collection[str] | None = None
+) -> dict[str, dict] | None:
     """Get the most recent TaskRun for each issue number, or None when the run history cannot be read.
 
-    Uses a subquery to find max(id) per issue, avoiding loading all rows.
+    Uses a subquery to find max(id) per issue, avoiding loading all rows: the reduction to each issue's latest
+    run happens in the query, so no bound can swap an issue's newest run for a stale one. ``issues`` bounds the read
+    to those issues (the queue's own), so it grows with the queue rather than with the whole run history; it is
+    bound in chunks of ``_ISSUE_SCOPE_CHUNK`` so a large queue stays under SQLite's bound-variable cap.
     Also collects the PR numbers of ALL the issue's runs (reviewer runs often lack it) as
     ``pr_candidates``: the run's own first, then the rest highest first. ``pr_number`` is the first
     of them until ``_drop_closed_pr_numbers()`` skips the ones the open-PR list proves closed.
@@ -315,20 +359,36 @@ async def _get_last_runs_by_issue(project_dir: Path | None) -> dict[str, dict] |
 
         from sova.db.models import TaskRun
 
+        if issues is None:
+            scopes: list[list] = [[]]
+        else:
+            ordered = sorted(set(issues))
+            scopes = [
+                [TaskRun.issue_number.in_(ordered[i : i + _ISSUE_SCOPE_CHUNK])]
+                for i in range(0, len(ordered), _ISSUE_SCOPE_CHUNK)
+            ]
+        runs: list[TaskRun] = []
+        prs_by_issue: dict[str, list[int]] = {}
         async with await get_session(project_dir=project_dir) as session:
             async with session.begin():
-                latest_ids = select(func.max(TaskRun.id).label("max_id")).group_by(TaskRun.issue_number).subquery()
-                stmt = select(TaskRun).where(TaskRun.id.in_(select(latest_ids.c.max_id)))
-                result = await session.execute(stmt)
-                runs = result.scalars().all()
+                # Each issue falls in exactly one chunk, so the chunks' results merge without overlap.
+                for scope in scopes:
+                    latest_ids = (
+                        select(func.max(TaskRun.id).label("max_id"))
+                        .where(*scope)
+                        .group_by(TaskRun.issue_number)
+                        .subquery()
+                    )
+                    stmt = select(TaskRun).where(TaskRun.id.in_(select(latest_ids.c.max_id)))
+                    runs.extend((await session.execute(stmt)).scalars().all())
 
-                pr_stmt = (
-                    select(TaskRun.issue_number, TaskRun.pr_number).where(TaskRun.pr_number.isnot(None)).distinct()
-                )
-                pr_result = await session.execute(pr_stmt)
-                prs_by_issue: dict[str, list[int]] = {}
-                for row in pr_result:
-                    prs_by_issue.setdefault(row.issue_number, []).append(row.pr_number)
+                    pr_stmt = (
+                        select(TaskRun.issue_number, TaskRun.pr_number)
+                        .where(TaskRun.pr_number.isnot(None), *scope)
+                        .distinct()
+                    )
+                    for row in await session.execute(pr_stmt):
+                        prs_by_issue.setdefault(row.issue_number, []).append(row.pr_number)
 
         last_runs = {}
         for r in runs:

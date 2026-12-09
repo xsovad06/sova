@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from datetime import datetime
+from typing import Annotated
+
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from sova.config.context import get_project_dir
 from sova.config.loader import load_config
 from sova.core.state import LifecyclePhase
+from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX
 from sova.db.session import get_session
 from sova.runs import issue_lifecycle
 from sova.utils.logging import get_logger
@@ -27,11 +31,17 @@ class AdvanceRequest(BaseModel):
 
 
 @router.get("/active")
-async def list_active() -> dict:
-    """List all active lifecycles."""
+async def list_active(
+    limit: Annotated[int, Query(ge=1, le=LIST_LIMIT_MAX)] = LIST_LIMIT_DEFAULT,
+    since: datetime | None = None,
+) -> dict:
+    """List active lifecycles, most recently updated first: at most ``limit``, updated at or after ``since``.
+
+    ``truncated`` is true when more matched than the page carries.
+    """
     async with await get_session() as session, session.begin():
-        lifecycles = await issue_lifecycle.list_active_lifecycles(session)
-        return {"lifecycles": [issue_lifecycle.lifecycle_to_dict(lc) for lc in lifecycles]}
+        lifecycles, truncated = await issue_lifecycle.list_active_lifecycles(session, limit=limit, since=since)
+        return {"lifecycles": [issue_lifecycle.lifecycle_to_dict(lc) for lc in lifecycles], "truncated": truncated}
 
 
 @router.get("/issue/{issue_number}")

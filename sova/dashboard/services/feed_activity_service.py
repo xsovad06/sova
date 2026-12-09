@@ -61,10 +61,9 @@ from sova.dashboard.services.work_history_service import (
     round_counts,
     unsettled_keys,
 )
-from sova.dashboard.services.work_service import as_utc
 from sova.db.models import FeedEventRecord, TaskRun
 from sova.db.session import get_session
-from sova.utils.formatting import iso_utc
+from sova.utils.formatting import as_utc, iso_utc
 from sova.utils.logging import get_logger
 from sova.work.state import (
     HistoryState,

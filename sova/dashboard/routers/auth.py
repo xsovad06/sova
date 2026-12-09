@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from sova.config.context import resolve_project_dir
 from sova.dashboard.security import require_same_origin_csrf
 from sova.dashboard.services import setup_service
+from sova.dashboard.services.setup_service import AuthStatusResponse, ConnectionCatalogResponse
 from sova.runs.pool import get_default_project_dir
 from sova.utils.logging import get_logger
 
@@ -25,7 +26,7 @@ def _project_dir() -> Path:
 
 
 @router.get("/status", responses={503: {"description": "Provider auth status unavailable"}})
-async def auth_status() -> dict:
+async def auth_status() -> AuthStatusResponse:
     project_dir = _project_dir()
     try:
         return await setup_service.get_auth_status(project_dir)
@@ -35,7 +36,7 @@ async def auth_status() -> dict:
 
 
 @connections_router.get("", responses={503: {"description": "Connection catalog unavailable"}})
-async def connections_catalog(request: Request) -> dict:
+async def connections_catalog(request: Request) -> ConnectionCatalogResponse:
     """List every supported LLM provider and agent runtime with its readiness state."""
     project_dir = _project_dir()
     is_loopback_bind = bool(getattr(request.app.state, "is_loopback_bind", True))
