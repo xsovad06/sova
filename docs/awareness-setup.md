@@ -99,8 +99,10 @@ gmail_ignore_labels = ["SPAM", "TRASH"]             # Labels to skip
 
 **What it surfaces:**
 - Unread emails (urgency based on age and sender)
-- Threads where you're mentioned but haven't replied
+- Unread threads where you're mentioned but haven't replied
 - Emails with calendar invites
+
+Mail you have already read in Gmail is left out: reading it there counts as handling it.
 
 ### Google Calendar Provider
 
@@ -138,6 +140,9 @@ No configuration needed. Automatically surfaces:
 - Interrupted runs (recovered after dashboard restart)
 - Recently completed runs
 - Runs with warnings or errors
+
+A failed, stopped or paused run drops out once a newer run of the same role starts on the same issue (a retry or a
+resume), so a retry that failed again shows one failure, not two.
 
 ### Apple Reminders Provider
 
