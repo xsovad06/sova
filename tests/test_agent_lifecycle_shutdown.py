@@ -626,7 +626,7 @@ class TestCrashRecoveryCleanup:
 
         from sova.db.models import TaskRun
         from sova.ipc.control import FileAgentProcess
-        from sova.runs.db import OutcomeValidation
+        from sova.runs.outcome import OutcomeValidation
         from sova.runs.pool import AgentState, ProjectAgents
 
         # Create a TaskRun in the database

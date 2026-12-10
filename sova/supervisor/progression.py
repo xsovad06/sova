@@ -108,7 +108,7 @@ _ACTION_TO_ROLE: dict[ProgressionAction, str] = {
 # and raises "Unknown role: 'command:integrate-pr'". The spawned agent was then
 # left to improvise the workflow from a failed CLI call. start_command() sends
 # the real slash command instead, and produces the same `command:{name}` role
-# string that _validate_command_outcome() (agent_db.py) matches on.
+# string that _validate_command_outcome() (sova/runs/outcome.py) matches on.
 # The _ACTION_TO_ROLE entries above stay for display and logging.
 _ACTION_TO_COMMAND: dict[ProgressionAction, str] = {
     ProgressionAction.SPAWN_INTEGRATE: "integrate-pr",

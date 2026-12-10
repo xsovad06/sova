@@ -30,6 +30,7 @@ from sova.db.session import get_session
 from sova.utils.logging import get_logger
 from sova.utils.process import is_process_alive
 from sova.work.feed import FeedEventSeverity, emit_safe
+from sova.work.state import COMMAND_PREFIX
 
 try:
     import psutil
@@ -39,12 +40,6 @@ except ImportError:
     _PSUTIL_AVAILABLE = False
 
 log = get_logger(component="supervisor.watchdog")
-
-# Role prefix of a dashboard slash-command run (`command:address-pr`). Such a run
-# is a Claude Code session, not a WorkflowEngine pipeline, so it never replaces
-# the "agent" step sentinel. Mirrors agent_db._COMMAND_ROLE_PREFIX, kept local
-# so the supervisor does not import a dashboard service for one string.
-_COMMAND_ROLE_PREFIX = "command:"
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -272,7 +267,7 @@ class AgentWatchdog:
         A command run (`command:*` role) holds the "agent" sentinel for its whole life,
         so it is left to the zombie and no-output checks instead of being killed here.
         """
-        if (run.role or "").startswith(_COMMAND_ROLE_PREFIX):
+        if (run.role or "").startswith(COMMAND_PREFIX):
             return None
         if run.started_at is None:
             return None

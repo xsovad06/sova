@@ -66,8 +66,10 @@ async def maintain_queue(
     Includes an empty-list guard: if the adapter returns [] but the queue
     is non-empty, the queue is returned unchanged (prevents data loss when
     the API succeeds but returns an empty result due to query filter issues
-    or transient backend problems). Rate limit and network errors are caught
-    separately via the AdapterError exception path above.
+    or transient backend problems). A rate limit or outage already known is
+    caught by the gates below, before any adapter call; one that surfaces
+    while `adapter.list_tasks()` runs is caught by the broad handler around
+    that call (any exception, not only `AdapterError`), which skips the pass.
 
     Runs the same rate-limit and connectivity gates `ProgressionEngine.evaluate_all()`
     checks before its own `build_dependency_graph()` call, in the same order

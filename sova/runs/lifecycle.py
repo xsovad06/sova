@@ -725,7 +725,7 @@ async def start_agent(
     that state and the run would otherwise fail after being reported as started.
     """
     from sova.adapters.base import TaskState
-    from sova.runs.db import _capture_pr_head_sha
+    from sova.runs.gh_reads import _capture_pr_head_sha
     from sova.runs.output import _read_output, _read_stderr
 
     if llm_model_override:
@@ -1259,7 +1259,7 @@ async def start_command(
     *_skip_handoff_clear* leaves the issue's handoff in place for a caller that clears it itself once the start
     succeeded, like ``start_agent()``'s flag of the same name.
     """
-    from sova.runs.db import _capture_pr_head_sha, _capture_worktree_head_sha
+    from sova.runs.gh_reads import _capture_pr_head_sha, _capture_worktree_head_sha
     from sova.runs.output import _buffer_line, _read_output, _read_stderr
 
     pa = get_project_agents(slug)

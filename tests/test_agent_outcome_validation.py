@@ -46,7 +46,7 @@ class TestCommandOutcomeValidation:
     async def test_role_skipped(self, role: str) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_command_outcome
+        from sova.runs.outcome import _validate_command_outcome
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -65,14 +65,14 @@ class TestCommandOutcomeValidation:
         """
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import OutcomeValidation, _validate_command_outcome
+        from sova.runs.outcome import OutcomeValidation, _validate_command_outcome
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
         agent.role = f"command:{command}"
 
         with patch(
-            "sova.runs.db._check_pr_diff_guard",
+            "sova.runs.outcome._check_pr_diff_guard",
             new_callable=AsyncMock,
             return_value=OutcomeValidation(f"{command} possible silent revert: shared.py"),
         ) as mock_guard:
@@ -86,7 +86,7 @@ class TestCommandOutcomeValidation:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.db.models import OutputLine
-        from sova.runs.db import _validate_command_outcome
+        from sova.runs.outcome import _validate_command_outcome
         from sova.runs.pool import AgentState
 
         session = await get_session()
@@ -106,7 +106,7 @@ class TestCommandOutcomeValidation:
         agent.project_dir = None
         agent.started_at_utc = datetime(2026, 12, 9, tzinfo=timezone.utc)
         payload = json.dumps({"headRefOid": "abc123", "reviews": []})
-        with patch("sova.runs.db._fetch_pr_fields", new_callable=AsyncMock, return_value=(payload, False)):
+        with patch("sova.runs.gh_reads._fetch_pr_fields", new_callable=AsyncMock, return_value=(payload, False)):
             result = await _validate_command_outcome(run_id, agent)
         assert result.failure_reason == (
             "address-pr exited before posting the address summary for PR #100 (no PR head baseline was captured)"
@@ -117,7 +117,7 @@ class TestCommandOutcomeValidation:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.db.models import OutputLine
-        from sova.runs.db import _validate_command_outcome
+        from sova.runs.outcome import _validate_command_outcome
         from sova.runs.pool import AgentState
 
         session = await get_session()
@@ -138,7 +138,7 @@ class TestCommandOutcomeValidation:
         agent.project_dir = None
         agent.started_at_utc = datetime(2026, 12, 9, tzinfo=timezone.utc)
         payload = json.dumps({"headRefOid": "abc123", "reviews": []})
-        with patch("sova.runs.db._fetch_pr_fields", new_callable=AsyncMock, return_value=(payload, False)):
+        with patch("sova.runs.gh_reads._fetch_pr_fields", new_callable=AsyncMock, return_value=(payload, False)):
             result = await _validate_command_outcome(run_id, agent)
         assert result.failure_reason is not None
         assert "exited before posting the address summary" in result.failure_reason
@@ -147,7 +147,7 @@ class TestCommandOutcomeValidation:
         """A changed remote PR head confirms that this run pushed."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _VALID, _validate_command_outcome
+        from sova.runs.outcome import _VALID, _validate_command_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -164,21 +164,21 @@ class TestCommandOutcomeValidation:
         agent.project_dir = None
         with (
             patch(
-                "sova.runs.db._fetch_output_lines",
+                "sova.runs.outcome._fetch_output_lines",
                 new_callable=AsyncMock,
                 return_value=["some output"],
             ),
             patch(
-                "sova.runs.db._check_pr_pushed_via_sha",
+                "sova.runs.outcome._check_pr_pushed_via_sha",
                 new_callable=AsyncMock,
                 return_value=(True, False),
             ),
             patch(
-                "sova.runs.db._check_address_summary",
+                "sova.runs.outcome._check_address_summary",
                 new_callable=AsyncMock,
                 return_value=(True, False),
             ),
-            patch("sova.runs.db._check_pr_diff_guard", new_callable=AsyncMock, return_value=_VALID),
+            patch("sova.runs.outcome._check_pr_diff_guard", new_callable=AsyncMock, return_value=_VALID),
         ):
             result = await _validate_command_outcome(run_id, agent)
         assert result.failure_reason is None
@@ -187,7 +187,7 @@ class TestCommandOutcomeValidation:
         """An unchanged remote PR head proves this run made no push."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _validate_command_outcome
+        from sova.runs.outcome import _validate_command_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -204,12 +204,12 @@ class TestCommandOutcomeValidation:
         agent.project_dir = None
         with (
             patch(
-                "sova.runs.db._fetch_output_lines",
+                "sova.runs.outcome._fetch_output_lines",
                 new_callable=AsyncMock,
                 return_value=["some output"],
             ),
             patch(
-                "sova.runs.db._check_pr_pushed_via_sha",
+                "sova.runs.outcome._check_pr_pushed_via_sha",
                 new_callable=AsyncMock,
                 return_value=(False, False),
             ),
@@ -222,7 +222,7 @@ class TestCommandOutcomeValidation:
         from unittest.mock import MagicMock
 
         from sova.db.models import OutputLine
-        from sova.runs.db import _validate_command_outcome
+        from sova.runs.outcome import _validate_command_outcome
         from sova.runs.pool import AgentState
 
         session = await get_session()
@@ -247,7 +247,7 @@ class TestCommandOutcomeValidation:
         from unittest.mock import MagicMock
 
         from sova.db.models import OutputLine
-        from sova.runs.db import _validate_command_outcome
+        from sova.runs.outcome import _validate_command_outcome
         from sova.runs.pool import AgentState
 
         session = await get_session()
@@ -277,7 +277,7 @@ class TestCommandOutcomeValidation:
         """When no output lines exist, fail-closed: agent never ran meaningfully."""
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_command_outcome
+        from sova.runs.outcome import _validate_command_outcome
         from sova.runs.pool import AgentState
 
         session = await get_session()
@@ -322,18 +322,18 @@ class TestReviewPrVerdictPersistence:
         ],
     )
     async def test_extract_marker(self, lines: list[str], expected: tuple[str, str | None]) -> None:
-        from sova.runs.db import _extract_review_verdict_marker
+        from sova.runs.outcome import _extract_review_verdict_marker
 
         assert _extract_review_verdict_marker(lines) == expected
 
     async def test_extract_marker_none_when_absent(self) -> None:
-        from sova.runs.db import _extract_review_verdict_marker
+        from sova.runs.outcome import _extract_review_verdict_marker
 
         lines = ["no marker here", "just regular output"]
         assert _extract_review_verdict_marker(lines) is None
 
     async def test_persist_writes_handoff_json_approve(self) -> None:
-        from sova.runs.db import _persist_review_verdict
+        from sova.runs.outcome import _persist_review_verdict
 
         session = await get_session()
         async with session.begin():
@@ -351,7 +351,7 @@ class TestReviewPrVerdictPersistence:
             assert run.handoff_json["pending_findings"] == []
 
     async def test_persist_writes_handoff_json_revise(self) -> None:
-        from sova.runs.db import _persist_review_verdict
+        from sova.runs.outcome import _persist_review_verdict
 
         session = await get_session()
         async with session.begin():
@@ -368,7 +368,7 @@ class TestReviewPrVerdictPersistence:
             assert run.handoff_json["next_action"] == "address_review"
 
     async def test_persist_writes_handoff_json_block(self) -> None:
-        from sova.runs.db import _persist_review_verdict
+        from sova.runs.outcome import _persist_review_verdict
 
         session = await get_session()
         async with session.begin():
@@ -384,7 +384,7 @@ class TestReviewPrVerdictPersistence:
             assert run.handoff_json["next_action"] == "address_review"
 
     async def test_persist_writes_review_head_sha_metadata(self) -> None:
-        from sova.runs.db import _persist_review_verdict
+        from sova.runs.outcome import _persist_review_verdict
 
         session = await get_session()
         async with session.begin():
@@ -400,7 +400,7 @@ class TestReviewPrVerdictPersistence:
             assert run.handoff_json["metadata"]["review_head_sha"] == "abc1234"
 
     async def test_persist_skips_when_handoff_already_set(self) -> None:
-        from sova.runs.db import _persist_review_verdict
+        from sova.runs.outcome import _persist_review_verdict
 
         existing = {"next_action": "approve", "pending_findings": []}
         session = await get_session()
@@ -426,7 +426,7 @@ class TestReviewPrVerdictPersistence:
         from unittest.mock import MagicMock
 
         from sova.db.models import OutputLine
-        from sova.runs.db import _validate_review_pr
+        from sova.runs.outcome import _validate_review_pr
         from sova.runs.pool import AgentState
 
         session = await get_session()
@@ -464,7 +464,7 @@ class TestReviewPrVerdictPersistence:
         from unittest.mock import MagicMock
 
         from sova.db.models import OutputLine
-        from sova.runs.db import _validate_review_pr
+        from sova.runs.outcome import _validate_review_pr
         from sova.runs.pool import AgentState
 
         session = await get_session()
@@ -500,7 +500,7 @@ class TestReviewPrVerdictPersistence:
         from unittest.mock import MagicMock
 
         from sova.db.models import OutputLine
-        from sova.runs.db import _validate_review_pr
+        from sova.runs.outcome import _validate_review_pr
         from sova.runs.pool import AgentState
 
         session = await get_session()
@@ -534,7 +534,7 @@ class TestReviewPrVerdictPersistence:
     async def test_validate_review_pr_fails_when_no_pr_number(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_review_pr
+        from sova.runs.outcome import _validate_review_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -547,21 +547,21 @@ class TestReviewPrVerdictPersistence:
     async def test_validate_review_pr_fails_when_no_output(self) -> None:
         from unittest.mock import MagicMock, patch
 
-        from sova.runs.db import _validate_review_pr
+        from sova.runs.outcome import _validate_review_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
         agent.pr_number = 300
         agent.project_dir = None
 
-        with patch("sova.runs.db._fetch_output_lines", return_value=None):
+        with patch("sova.runs.outcome._fetch_output_lines", return_value=None):
             result = await _validate_review_pr(1, agent)  # run_id is arbitrary; mock bypasses DB
         assert result.failure_reason == "review-pr has no recorded output"
 
     async def test_validate_review_pr_fails_when_no_post_evidence(self) -> None:
         from unittest.mock import MagicMock, patch
 
-        from sova.runs.db import _validate_review_pr
+        from sova.runs.outcome import _validate_review_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -569,7 +569,7 @@ class TestReviewPrVerdictPersistence:
         agent.project_dir = None
 
         with patch(
-            "sova.runs.db._fetch_output_lines",
+            "sova.runs.outcome._fetch_output_lines",
             return_value=["some unrelated output", "no evidence here"],
         ):
             result = await _validate_review_pr(1, agent)
@@ -587,7 +587,7 @@ class TestValidateMergeCommand:
     async def test_skips_when_no_pr_number(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_merge_command
+        from sova.runs.outcome import _validate_merge_command
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -607,7 +607,7 @@ class TestValidateMergeCommand:
     async def test_passes_when_pr_finished(self, state: str) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _validate_merge_command
+        from sova.runs.outcome import _validate_merge_command
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -618,7 +618,7 @@ class TestValidateMergeCommand:
         mock_cfg = MagicMock(github_repo="owner/repo", github_user="user")
         mock_status = MagicMock(state=state)
         with (
-            patch("sova.runs.db.load_config", return_value=mock_cfg),
+            patch("sova.runs.outcome.load_config", return_value=mock_cfg),
             patch("sova.git.pr.get_pr_status", new_callable=AsyncMock, return_value=mock_status),
         ):
             assert (await _validate_merge_command(1, agent)).failure_reason is None
@@ -626,7 +626,7 @@ class TestValidateMergeCommand:
     async def test_fails_when_pr_still_open(self) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _validate_merge_command
+        from sova.runs.outcome import _validate_merge_command
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -637,7 +637,7 @@ class TestValidateMergeCommand:
         mock_cfg = MagicMock(github_repo="owner/repo", github_user="user")
         mock_status = MagicMock(state="OPEN")
         with (
-            patch("sova.runs.db.load_config", return_value=mock_cfg),
+            patch("sova.runs.outcome.load_config", return_value=mock_cfg),
             patch("sova.git.pr.get_pr_status", new_callable=AsyncMock, return_value=mock_status),
         ):
             result = await _validate_merge_command(1, agent)
@@ -649,7 +649,7 @@ class TestValidateMergeCommand:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.db.models import MergeQueueEntry
-        from sova.runs.db import _validate_merge_command
+        from sova.runs.outcome import _validate_merge_command
         from sova.runs.pool import AgentState
 
         session = await get_session()
@@ -675,7 +675,7 @@ class TestValidateMergeCommand:
         mock_cfg = MagicMock(github_repo="owner/repo", github_user="user")
         mock_status = MagicMock(state="OPEN")
         with (
-            patch("sova.runs.db.load_config", return_value=mock_cfg),
+            patch("sova.runs.outcome.load_config", return_value=mock_cfg),
             patch("sova.git.pr.get_pr_status", new_callable=AsyncMock, return_value=mock_status),
         ):
             assert (await _validate_merge_command(1, agent)).failure_reason is None
@@ -686,7 +686,7 @@ class TestValidateMergeCommand:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.db.models import MergeQueueEntry
-        from sova.runs.db import _validate_merge_command
+        from sova.runs.outcome import _validate_merge_command
         from sova.runs.pool import AgentState
 
         session = await get_session()
@@ -713,7 +713,7 @@ class TestValidateMergeCommand:
         mock_cfg = MagicMock(github_repo="owner/repo", github_user="user")
         mock_status = MagicMock(state="OPEN")
         with (
-            patch("sova.runs.db.load_config", return_value=mock_cfg),
+            patch("sova.runs.outcome.load_config", return_value=mock_cfg),
             patch("sova.git.pr.get_pr_status", new_callable=AsyncMock, return_value=mock_status),
         ):
             result = await _validate_merge_command(1, agent)
@@ -722,7 +722,7 @@ class TestValidateMergeCommand:
     async def test_fails_open_on_gh_api_error(self) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _validate_merge_command
+        from sova.runs.outcome import _validate_merge_command
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -732,7 +732,7 @@ class TestValidateMergeCommand:
 
         mock_cfg = MagicMock(github_repo="owner/repo", github_user="user")
         with (
-            patch("sova.runs.db.load_config", return_value=mock_cfg),
+            patch("sova.runs.outcome.load_config", return_value=mock_cfg),
             patch("sova.git.pr.get_pr_status", new_callable=AsyncMock, side_effect=RuntimeError("not found")),
         ):
             assert (await _validate_merge_command(1, agent)).failure_reason is None
@@ -740,7 +740,7 @@ class TestValidateMergeCommand:
     async def test_skips_when_no_github_repo_configured(self) -> None:
         from unittest.mock import MagicMock, patch
 
-        from sova.runs.db import _validate_merge_command
+        from sova.runs.outcome import _validate_merge_command
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -749,7 +749,7 @@ class TestValidateMergeCommand:
         agent.project_dir = None
 
         mock_cfg = MagicMock(github_repo="")
-        with patch("sova.runs.db.load_config", return_value=mock_cfg):
+        with patch("sova.runs.outcome.load_config", return_value=mock_cfg):
             assert (await _validate_merge_command(1, agent)).failure_reason is None
 
 
@@ -871,13 +871,13 @@ class TestTriageOutcome:
         from unittest.mock import patch
 
         from sova.config.models import ProjectConfig, TaskSourceConfig, TriageConfig
-        from sova.runs import db as agent_db
+        from sova.runs import outcome
         from sova.runs.pool import AgentState
 
         cfg = ProjectConfig(task_source=TaskSourceConfig(type="jira"), triage=TriageConfig(**triage))
         agent = AgentState(run_id=1, issue="53014", role="triage", process=None, project_dir=tmp_path)
-        with patch.object(agent_db, "load_config", return_value=cfg):
-            result = await agent_db._validate_triage_outcome(1, agent)
+        with patch.object(outcome, "load_config", return_value=cfg):
+            result = await outcome._validate_triage_outcome(1, agent)
 
         if needs_tracker:
             assert result.failure_reason is not None
@@ -892,17 +892,17 @@ class TestTriageOutcome:
 
         from sova.adapters import github
         from sova.config.models import ProjectConfig
-        from sova.runs import db as agent_db
+        from sova.runs import outcome
         from sova.runs.pool import AgentState
 
         cfg = ProjectConfig(github_user="configured", github_repo="owner/repo")
         agent = AgentState(run_id=1, issue="53014", role="triage", process=None, project_dir=tmp_path)
         with (
-            patch.object(agent_db, "load_config", return_value=cfg),
+            patch.object(outcome, "load_config", return_value=cfg),
             patch.object(github, "resolve_gh_env", AsyncMock(return_value=None)),
             patch.object(github, "run", AsyncMock()) as gh,
         ):
-            result = await agent_db._validate_triage_outcome(1, agent)
+            result = await outcome._validate_triage_outcome(1, agent)
 
         assert result.network_blocked
         assert result.failure_reason is not None
@@ -923,7 +923,7 @@ class TestPipelineOutcomeValidation:
     async def test_role_skipped(self, role: str | None) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -934,7 +934,7 @@ class TestPipelineOutcomeValidation:
     async def test_developer_pipeline_bypassed(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -961,7 +961,7 @@ class TestPipelineOutcomeValidation:
     async def test_researcher_pipeline_bypassed(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -987,7 +987,7 @@ class TestPipelineOutcomeValidation:
     async def test_planner_pipeline_bypassed(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1027,7 +1027,7 @@ class TestPipelineOutcomeValidation:
         from unittest.mock import MagicMock
 
         from sova.db.models import StepExecution
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1055,7 +1055,7 @@ class TestPipelineOutcomeValidation:
         from unittest.mock import MagicMock
 
         from sova.db.models import StepExecution
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1084,7 +1084,7 @@ class TestPipelineOutcomeValidation:
         from unittest.mock import MagicMock
 
         from sova.db.models import StepExecution
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1110,7 +1110,7 @@ class TestPipelineOutcomeValidation:
     async def test_sentinel_cleared_zero_steps(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1135,7 +1135,7 @@ class TestPipelineOutcomeValidation:
         from unittest.mock import MagicMock
 
         from sova.db.models import StepExecution
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1160,7 +1160,7 @@ class TestPipelineOutcomeValidation:
     async def test_logs_prompt_on_bypass(self) -> None:
         from unittest.mock import MagicMock, patch
 
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1181,7 +1181,7 @@ class TestPipelineOutcomeValidation:
         agent.project_dir = None
         agent.prompt = "Run sova run 99 --run-id 500"
 
-        with patch("sova.runs.db.log") as mock_log:
+        with patch("sova.runs.outcome.log") as mock_log:
             result = await _validate_pipeline_outcome(run_id, agent)
 
         assert result is not None
@@ -1196,7 +1196,7 @@ class TestPipelineOutcomeValidation:
         from unittest.mock import MagicMock
 
         from sova.db.models import StepExecution
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1226,7 +1226,7 @@ class TestPipelineOutcomeValidation:
         from unittest.mock import MagicMock
 
         from sova.db.models import StepExecution
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1257,7 +1257,7 @@ class TestPipelineOutcomeValidation:
         from unittest.mock import MagicMock
 
         from sova.db.models import StepExecution
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1283,7 +1283,7 @@ class TestPipelineOutcomeValidation:
     async def test_bypass_message_includes_diagnostics(self, tmp_path: Path) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1313,7 +1313,7 @@ class TestPipelineOutcomeValidation:
     async def test_bypass_message_omits_empty_diagnostics(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1754,7 +1754,7 @@ class TestCheckPrBranchPushed:
         """Returns None immediately when agent has no pr_number."""
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _check_pr_branch_pushed
+        from sova.runs.outcome import _check_pr_branch_pushed
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -1765,7 +1765,7 @@ class TestCheckPrBranchPushed:
         """Returns None when the gh CLI fails to return a branch name."""
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _check_pr_branch_pushed
+        from sova.runs.outcome import _check_pr_branch_pushed
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -1786,7 +1786,7 @@ class TestCheckPrBranchPushed:
         """Returns None when git fetch fails, to prevent stale-ref false result."""
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _check_pr_branch_pushed
+        from sova.runs.outcome import _check_pr_branch_pushed
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -1814,7 +1814,7 @@ class TestCheckPrBranchPushed:
         """Returns True when rev-list count is 0 (branch is pushed)."""
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _check_pr_branch_pushed
+        from sova.runs.outcome import _check_pr_branch_pushed
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -1843,7 +1843,7 @@ class TestCheckPrBranchPushed:
         """Returns False when rev-list count > 0 (commits not pushed)."""
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _check_pr_branch_pushed
+        from sova.runs.outcome import _check_pr_branch_pushed
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -1875,7 +1875,7 @@ class TestCapturePrHeadSha:
     async def test_returns_sha_on_success(self, tmp_path: Path, monkeypatch) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _capture_pr_head_sha
+        from sova.runs.gh_reads import _capture_pr_head_sha
 
         async def mock_run(*args, **kwargs):
             result = MagicMock()
@@ -1899,7 +1899,7 @@ class TestCapturePrHeadSha:
     ) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _capture_pr_head_sha
+        from sova.runs.gh_reads import _capture_pr_head_sha
 
         async def mock_run(*args, **kwargs):
             result = MagicMock()
@@ -1912,7 +1912,7 @@ class TestCapturePrHeadSha:
         assert sha is None
 
     async def test_returns_none_on_exception(self, tmp_path: Path, monkeypatch) -> None:
-        from sova.runs.db import _capture_pr_head_sha
+        from sova.runs.gh_reads import _capture_pr_head_sha
 
         async def mock_run(*args, **kwargs):
             raise TimeoutError("timed out")
@@ -1928,7 +1928,7 @@ class TestCaptureWorktreeHeadSha:
     async def test_returns_sha_on_success(self, tmp_path: Path, monkeypatch) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _capture_worktree_head_sha
+        from sova.runs.gh_reads import _capture_worktree_head_sha
 
         async def mock_run(*args, **kwargs):
             result = MagicMock()
@@ -1952,7 +1952,7 @@ class TestCaptureWorktreeHeadSha:
     ) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _capture_worktree_head_sha
+        from sova.runs.gh_reads import _capture_worktree_head_sha
 
         async def mock_run(*args, **kwargs):
             result = MagicMock()
@@ -1965,7 +1965,7 @@ class TestCaptureWorktreeHeadSha:
         assert sha is None
 
     async def test_returns_none_on_exception(self, tmp_path: Path, monkeypatch) -> None:
-        from sova.runs.db import _capture_worktree_head_sha
+        from sova.runs.gh_reads import _capture_worktree_head_sha
 
         async def mock_run(*args, **kwargs):
             raise TimeoutError("timed out")
@@ -1988,7 +1988,7 @@ class TestCheckPrPushedViaSha:
     async def test_returns_none_without_inputs(self, pre_run_sha: str | None, pr_number: int | None) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _check_pr_pushed_via_sha
+        from sova.runs.outcome import _check_pr_pushed_via_sha
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2018,7 +2018,7 @@ class TestCheckPrPushedViaSha:
     ) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _check_pr_pushed_via_sha
+        from sova.runs.outcome import _check_pr_pushed_via_sha
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2039,7 +2039,7 @@ class TestCheckPrPushedViaSha:
     async def test_returns_none_on_exception(self, tmp_path: Path, monkeypatch) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _check_pr_pushed_via_sha
+        from sova.runs.outcome import _check_pr_pushed_via_sha
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2060,7 +2060,7 @@ class TestValidateAddressPrWithSha:
     async def test_pr_number_none_returns_error(self, tmp_path: Path) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_address_pr
+        from sova.runs.outcome import _validate_address_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2074,7 +2074,7 @@ class TestValidateAddressPrWithSha:
     async def test_no_output_returns_error(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _validate_address_pr
+        from sova.runs.outcome import _validate_address_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2082,7 +2082,7 @@ class TestValidateAddressPrWithSha:
         agent.project_dir = tmp_path
 
         with patch(
-            "sova.runs.db._fetch_output_lines",
+            "sova.runs.outcome._fetch_output_lines",
             new_callable=AsyncMock,
             return_value=None,
         ):
@@ -2093,7 +2093,7 @@ class TestValidateAddressPrWithSha:
     async def test_sha_check_short_circuits_on_push_detected(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _VALID, _validate_address_pr
+        from sova.runs.outcome import _VALID, _validate_address_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2103,26 +2103,26 @@ class TestValidateAddressPrWithSha:
 
         with (
             patch(
-                "sova.runs.db._fetch_output_lines",
+                "sova.runs.outcome._fetch_output_lines",
                 new_callable=AsyncMock,
                 return_value=["some output"],
             ),
             patch(
-                "sova.runs.db._check_pr_pushed_via_sha",
+                "sova.runs.outcome._check_pr_pushed_via_sha",
                 new_callable=AsyncMock,
                 return_value=(True, False),
             ) as sha_mock,
             patch(
-                "sova.runs.db._check_address_summary",
+                "sova.runs.outcome._check_address_summary",
                 new_callable=AsyncMock,
                 return_value=(True, False),
             ),
             patch(
-                "sova.runs.db._check_pr_branch_pushed",
+                "sova.runs.outcome._check_pr_branch_pushed",
                 new_callable=AsyncMock,
             ) as branch_mock,
             patch(
-                "sova.runs.db._check_pr_diff_guard",
+                "sova.runs.outcome._check_pr_diff_guard",
                 new_callable=AsyncMock,
                 return_value=_VALID,
             ),
@@ -2135,7 +2135,7 @@ class TestValidateAddressPrWithSha:
     async def test_inconclusive_sha_cannot_pass_from_synchronized_branch(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _VALID, _validate_address_pr
+        from sova.runs.outcome import _VALID, _validate_address_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2145,22 +2145,22 @@ class TestValidateAddressPrWithSha:
 
         with (
             patch(
-                "sova.runs.db._fetch_output_lines",
+                "sova.runs.outcome._fetch_output_lines",
                 new_callable=AsyncMock,
                 return_value=["some output"],
             ),
             patch(
-                "sova.runs.db._check_pr_pushed_via_sha",
+                "sova.runs.outcome._check_pr_pushed_via_sha",
                 new_callable=AsyncMock,
                 return_value=(None, False),
             ),
             patch(
-                "sova.runs.db._check_pr_branch_pushed",
+                "sova.runs.outcome._check_pr_branch_pushed",
                 new_callable=AsyncMock,
                 return_value=(True, False),
             ),
             patch(
-                "sova.runs.db._check_pr_diff_guard",
+                "sova.runs.outcome._check_pr_diff_guard",
                 new_callable=AsyncMock,
                 return_value=_VALID,
             ),
@@ -2173,7 +2173,7 @@ class TestValidateAddressPrWithSha:
         """An unknown PR head cannot prove that the command pushed fixes."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _validate_address_pr
+        from sova.runs.outcome import _validate_address_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2183,17 +2183,17 @@ class TestValidateAddressPrWithSha:
 
         with (
             patch(
-                "sova.runs.db._fetch_output_lines",
+                "sova.runs.outcome._fetch_output_lines",
                 new_callable=AsyncMock,
                 return_value=["addressed review comments", "fixed the bug"],
             ),
             patch(
-                "sova.runs.db._check_pr_pushed_via_sha",
+                "sova.runs.outcome._check_pr_pushed_via_sha",
                 new_callable=AsyncMock,
                 return_value=(None, False),
             ),
             patch(
-                "sova.runs.db._check_pr_branch_pushed",
+                "sova.runs.outcome._check_pr_branch_pushed",
                 new_callable=AsyncMock,
                 return_value=(None, False),
             ),
@@ -2206,7 +2206,7 @@ class TestValidateAddressPrWithSha:
         """One keyword match is not sufficient (reduces false positives)."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _validate_address_pr
+        from sova.runs.outcome import _validate_address_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2216,17 +2216,17 @@ class TestValidateAddressPrWithSha:
 
         with (
             patch(
-                "sova.runs.db._fetch_output_lines",
+                "sova.runs.outcome._fetch_output_lines",
                 new_callable=AsyncMock,
                 return_value=["ran git push origin branch"],
             ),
             patch(
-                "sova.runs.db._check_pr_pushed_via_sha",
+                "sova.runs.outcome._check_pr_pushed_via_sha",
                 new_callable=AsyncMock,
                 return_value=(None, False),
             ),
             patch(
-                "sova.runs.db._check_pr_branch_pushed",
+                "sova.runs.outcome._check_pr_branch_pushed",
                 new_callable=AsyncMock,
                 return_value=(None, False),
             ),
@@ -2239,7 +2239,7 @@ class TestValidateAddressPrWithSha:
         """A model's text cannot prove that a remote ref moved."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _VALID, _validate_address_pr
+        from sova.runs.outcome import _VALID, _validate_address_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2249,22 +2249,22 @@ class TestValidateAddressPrWithSha:
 
         with (
             patch(
-                "sova.runs.db._fetch_output_lines",
+                "sova.runs.outcome._fetch_output_lines",
                 new_callable=AsyncMock,
                 return_value=["git push --force-with-lease origin branch", "pushed to remote"],
             ),
             patch(
-                "sova.runs.db._check_pr_pushed_via_sha",
+                "sova.runs.outcome._check_pr_pushed_via_sha",
                 new_callable=AsyncMock,
                 return_value=(None, False),
             ),
             patch(
-                "sova.runs.db._check_pr_branch_pushed",
+                "sova.runs.outcome._check_pr_branch_pushed",
                 new_callable=AsyncMock,
                 return_value=(None, False),
             ),
             patch(
-                "sova.runs.db._check_pr_diff_guard",
+                "sova.runs.outcome._check_pr_diff_guard",
                 new_callable=AsyncMock,
                 return_value=_VALID,
             ),
@@ -2276,7 +2276,7 @@ class TestValidateAddressPrWithSha:
         """Branch check returning False (unpushed commits exist) fails immediately."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _validate_address_pr
+        from sova.runs.outcome import _validate_address_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2286,17 +2286,17 @@ class TestValidateAddressPrWithSha:
 
         with (
             patch(
-                "sova.runs.db._fetch_output_lines",
+                "sova.runs.outcome._fetch_output_lines",
                 new_callable=AsyncMock,
                 return_value=["some output"],
             ),
             patch(
-                "sova.runs.db._check_pr_pushed_via_sha",
+                "sova.runs.outcome._check_pr_pushed_via_sha",
                 new_callable=AsyncMock,
                 return_value=(False, False),
             ),
             patch(
-                "sova.runs.db._check_pr_branch_pushed",
+                "sova.runs.outcome._check_pr_branch_pushed",
                 new_callable=AsyncMock,
                 return_value=(False, False),
             ),
@@ -2315,7 +2315,7 @@ class TestValidateAddressPrWithSha:
         """
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _validate_address_pr
+        from sova.runs.outcome import _validate_address_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2325,17 +2325,17 @@ class TestValidateAddressPrWithSha:
 
         with (
             patch(
-                "sova.runs.db._fetch_output_lines",
+                "sova.runs.outcome._fetch_output_lines",
                 new_callable=AsyncMock,
                 return_value=["addressed review comments"],
             ),
             patch(
-                "sova.runs.db._check_pr_pushed_via_sha",
+                "sova.runs.outcome._check_pr_pushed_via_sha",
                 new_callable=AsyncMock,
                 return_value=(None, True),
             ),
             patch(
-                "sova.runs.db._check_pr_branch_pushed",
+                "sova.runs.outcome._check_pr_branch_pushed",
                 new_callable=AsyncMock,
                 return_value=(None, True),
             ),
@@ -2351,7 +2351,7 @@ class TestValidateAddressPrWithSha:
         """Fail-closed is preserved: only a network-blocked check gets the benefit of the doubt."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _validate_address_pr
+        from sova.runs.outcome import _validate_address_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2361,17 +2361,17 @@ class TestValidateAddressPrWithSha:
 
         with (
             patch(
-                "sova.runs.db._fetch_output_lines",
+                "sova.runs.outcome._fetch_output_lines",
                 new_callable=AsyncMock,
                 return_value=["did some thinking"],
             ),
             patch(
-                "sova.runs.db._check_pr_pushed_via_sha",
+                "sova.runs.outcome._check_pr_pushed_via_sha",
                 new_callable=AsyncMock,
                 return_value=(None, False),
             ),
             patch(
-                "sova.runs.db._check_pr_branch_pushed",
+                "sova.runs.outcome._check_pr_branch_pushed",
                 new_callable=AsyncMock,
                 return_value=(None, False),
             ),
@@ -2388,7 +2388,7 @@ class TestCheckPrDiffGuard:
     async def test_no_baseline_returns_valid(self, tmp_path: Path) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _check_pr_diff_guard
+        from sova.runs.outcome import _check_pr_diff_guard
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2408,7 +2408,7 @@ class TestCheckPrDiffGuard:
         from unittest.mock import AsyncMock, MagicMock, call, patch
 
         from sova.core.pr_diff_guard import GuardResult
-        from sova.runs.db import _check_pr_diff_guard
+        from sova.runs.outcome import _check_pr_diff_guard
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2420,9 +2420,9 @@ class TestCheckPrDiffGuard:
         agent.role = "command:address-pr"
 
         with (
-            patch("sova.runs.db.load_config") as mock_cfg,
+            patch("sova.runs.outcome.load_config") as mock_cfg,
             patch(
-                "sova.runs.db._fetch_pr_fields",
+                "sova.runs.gh_reads._fetch_pr_fields",
                 new_callable=AsyncMock,
                 return_value=("feat/issue-42", False),
             ) as mock_fetch,
@@ -2461,7 +2461,7 @@ class TestCheckPrDiffGuard:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.core.pr_diff_guard import GuardResult
-        from sova.runs.db import _check_pr_diff_guard
+        from sova.runs.outcome import _check_pr_diff_guard
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2474,9 +2474,9 @@ class TestCheckPrDiffGuard:
         agent.role = "command:address-pr"
 
         with (
-            patch("sova.runs.db.load_config") as mock_cfg,
+            patch("sova.runs.outcome.load_config") as mock_cfg,
             patch(
-                "sova.runs.db._fetch_pr_fields",
+                "sova.runs.gh_reads._fetch_pr_fields",
                 new_callable=AsyncMock,
                 return_value=("feat/issue-42\trelease/1.0", False),
             ),
@@ -2507,7 +2507,7 @@ class TestCheckPrDiffGuard:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.core.pr_diff_guard import GuardResult
-        from sova.runs.db import _check_pr_diff_guard
+        from sova.runs.outcome import _check_pr_diff_guard
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2520,9 +2520,9 @@ class TestCheckPrDiffGuard:
         agent.role = "command:address-pr"
 
         with (
-            patch("sova.runs.db.load_config") as mock_cfg,
+            patch("sova.runs.outcome.load_config") as mock_cfg,
             patch(
-                "sova.runs.db._fetch_pr_fields",
+                "sova.runs.gh_reads._fetch_pr_fields",
                 new_callable=AsyncMock,
                 return_value=("feat/issue-42", False),
             ),
@@ -2552,7 +2552,7 @@ class TestCheckPrDiffGuard:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.core.pr_diff_guard import GuardResult
-        from sova.runs.db import _check_pr_diff_guard
+        from sova.runs.outcome import _check_pr_diff_guard
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2565,7 +2565,7 @@ class TestCheckPrDiffGuard:
         agent.role = "command:rearrange-commits"
 
         with (
-            patch("sova.runs.db.load_config") as mock_cfg,
+            patch("sova.runs.outcome.load_config") as mock_cfg,
             patch(
                 "sova.core.pr_diff_guard.check_silent_revert",
                 new_callable=AsyncMock,
@@ -2587,7 +2587,7 @@ class TestCheckPrDiffGuard:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.core.pr_diff_guard import GuardResult
-        from sova.runs.db import _check_pr_diff_guard
+        from sova.runs.outcome import _check_pr_diff_guard
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2599,7 +2599,7 @@ class TestCheckPrDiffGuard:
         agent.role = "command:address-pr"
 
         with (
-            patch("sova.runs.db.load_config") as mock_cfg,
+            patch("sova.runs.outcome.load_config") as mock_cfg,
             patch(
                 "sova.core.pr_diff_guard.check_silent_revert",
                 new_callable=AsyncMock,
@@ -2621,7 +2621,7 @@ class TestCheckPrDiffGuard:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.core.pr_diff_guard import GuardResult
-        from sova.runs.db import _check_pr_diff_guard
+        from sova.runs.outcome import _check_pr_diff_guard
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2633,9 +2633,9 @@ class TestCheckPrDiffGuard:
         agent.role = "command:address-pr"
 
         with (
-            patch("sova.runs.db.load_config") as mock_cfg,
+            patch("sova.runs.outcome.load_config") as mock_cfg,
             patch(
-                "sova.runs.db._fetch_pr_fields",
+                "sova.runs.gh_reads._fetch_pr_fields",
                 new_callable=AsyncMock,
                 return_value=("feat/issue-42", False),
             ),
@@ -2666,7 +2666,7 @@ class TestCheckPrDiffGuard:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.core.pr_diff_guard import GuardResult
-        from sova.runs.db import _check_pr_diff_guard
+        from sova.runs.outcome import _check_pr_diff_guard
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2678,9 +2678,9 @@ class TestCheckPrDiffGuard:
         agent.role = "command:address-pr"
 
         with (
-            patch("sova.runs.db.load_config") as mock_cfg,
+            patch("sova.runs.outcome.load_config") as mock_cfg,
             patch(
-                "sova.runs.db._fetch_pr_fields",
+                "sova.runs.gh_reads._fetch_pr_fields",
                 new_callable=AsyncMock,
                 return_value=("feat/issue-42", False),
             ),
@@ -2703,7 +2703,7 @@ class TestCheckPrDiffGuard:
     async def test_branch_name_fetch_network_blocked_is_network_blocked_not_failed(self, tmp_path: Path) -> None:
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.runs.db import _check_pr_diff_guard
+        from sova.runs.outcome import _check_pr_diff_guard
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2715,9 +2715,9 @@ class TestCheckPrDiffGuard:
         agent.role = "command:address-pr"
 
         with (
-            patch("sova.runs.db.load_config") as mock_cfg,
+            patch("sova.runs.outcome.load_config") as mock_cfg,
             patch(
-                "sova.runs.db._fetch_pr_fields",
+                "sova.runs.gh_reads._fetch_pr_fields",
                 new_callable=AsyncMock,
                 return_value=(None, True),
             ),
@@ -2732,7 +2732,7 @@ class TestCheckPrDiffGuard:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.core.pr_diff_guard import GuardResult
-        from sova.runs.db import _check_pr_diff_guard
+        from sova.runs.outcome import _check_pr_diff_guard
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2744,9 +2744,9 @@ class TestCheckPrDiffGuard:
         agent.role = "command:address-pr"
 
         with (
-            patch("sova.runs.db.load_config") as mock_cfg,
+            patch("sova.runs.outcome.load_config") as mock_cfg,
             patch(
-                "sova.runs.db._fetch_pr_fields",
+                "sova.runs.gh_reads._fetch_pr_fields",
                 new_callable=AsyncMock,
                 return_value=("feat/issue-42", False),
             ),
@@ -2770,7 +2770,7 @@ class TestCheckPrDiffGuard:
         """A guard crash must not block an otherwise-valid push (additive, not a new failure mode)."""
         from unittest.mock import MagicMock, patch
 
-        from sova.runs.db import _check_pr_diff_guard
+        from sova.runs.outcome import _check_pr_diff_guard
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2781,7 +2781,7 @@ class TestCheckPrDiffGuard:
         agent.issue = None
         agent.role = "command:address-pr"
 
-        with patch("sova.runs.db.load_config", side_effect=RuntimeError("boom")):
+        with patch("sova.runs.outcome.load_config", side_effect=RuntimeError("boom")):
             result = await _check_pr_diff_guard(agent)
 
         assert result.failure_reason is None
@@ -2790,7 +2790,7 @@ class TestCheckPrDiffGuard:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.core.pr_diff_guard import GuardResult, PinDowngrade
-        from sova.runs.db import _check_pr_diff_guard
+        from sova.runs.outcome import _check_pr_diff_guard
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2803,9 +2803,9 @@ class TestCheckPrDiffGuard:
         agent.prompt = "Fix the flaky test"
 
         with (
-            patch("sova.runs.db.load_config") as mock_cfg,
+            patch("sova.runs.outcome.load_config") as mock_cfg,
             patch(
-                "sova.runs.db._fetch_pr_fields",
+                "sova.runs.gh_reads._fetch_pr_fields",
                 new_callable=AsyncMock,
                 return_value=("feat/issue-42", False),
             ),
@@ -2844,7 +2844,7 @@ class TestCheckPrDiffGuard:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.core.pr_diff_guard import GuardResult, PinDowngrade
-        from sova.runs.db import _check_pr_diff_guard
+        from sova.runs.outcome import _check_pr_diff_guard
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2857,9 +2857,9 @@ class TestCheckPrDiffGuard:
         agent.prompt = "Pin requests back down in requirements.txt to fix the regression"
 
         with (
-            patch("sova.runs.db.load_config") as mock_cfg,
+            patch("sova.runs.outcome.load_config") as mock_cfg,
             patch(
-                "sova.runs.db._fetch_pr_fields",
+                "sova.runs.gh_reads._fetch_pr_fields",
                 new_callable=AsyncMock,
                 return_value=("feat/issue-42", False),
             ),
@@ -2901,7 +2901,7 @@ class TestCheckPrDiffGuard:
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from sova.core.pr_diff_guard import GuardResult, PinDowngrade
-        from sova.runs.db import _check_pr_diff_guard
+        from sova.runs.outcome import _check_pr_diff_guard
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -2917,9 +2917,9 @@ class TestCheckPrDiffGuard:
         mock_task.body = "Please pin requests back down in requirements.txt to fix the regression"
 
         with (
-            patch("sova.runs.db.load_config") as mock_cfg,
+            patch("sova.runs.outcome.load_config") as mock_cfg,
             patch(
-                "sova.runs.db._fetch_pr_fields",
+                "sova.runs.gh_reads._fetch_pr_fields",
                 new_callable=AsyncMock,
                 return_value=("feat/issue-42", False),
             ),
@@ -2962,7 +2962,7 @@ class TestPipelineBypassDiagnosticLogging:
     async def test_logs_prompt_on_bypass(self) -> None:
         from unittest.mock import MagicMock, patch
 
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -2981,7 +2981,7 @@ class TestPipelineBypassDiagnosticLogging:
         agent.role = "developer"
         agent.project_dir = None
         agent.prompt = "Run sova run 99"
-        with patch("sova.runs.db.log") as mock_log:
+        with patch("sova.runs.outcome.log") as mock_log:
             result = await _validate_pipeline_outcome(run_id, agent)
         assert result is not None
         assert "Pipeline bypassed" in result
@@ -2999,9 +2999,9 @@ class TestBuildBypassMessage:
     def test_developer_no_pr(self) -> None:
         from unittest.mock import patch
 
-        from sova.runs.db import _build_bypass_message
+        from sova.runs.outcome import _build_bypass_message
 
-        with patch("sova.runs.db.log"):
+        with patch("sova.runs.outcome.log"):
             msg = _build_bypass_message("developer", None, "some prompt", 1)
         assert "Pipeline bypassed" in msg
         assert "no PR was created" in msg
@@ -3009,9 +3009,9 @@ class TestBuildBypassMessage:
     def test_developer_with_pr(self) -> None:
         from unittest.mock import patch
 
-        from sova.runs.db import _build_bypass_message
+        from sova.runs.outcome import _build_bypass_message
 
-        with patch("sova.runs.db.log"):
+        with patch("sova.runs.outcome.log"):
             msg = _build_bypass_message("developer", 42, "some prompt", 1)
         assert "Pipeline bypassed" in msg
         assert "no PR was created" not in msg
@@ -3019,9 +3019,9 @@ class TestBuildBypassMessage:
     def test_researcher_role(self) -> None:
         from unittest.mock import patch
 
-        from sova.runs.db import _build_bypass_message
+        from sova.runs.outcome import _build_bypass_message
 
-        with patch("sova.runs.db.log"):
+        with patch("sova.runs.outcome.log"):
             msg = _build_bypass_message("researcher", None, None, 1)
         assert "researcher" in msg
         assert "no PR was created" not in msg
@@ -3029,26 +3029,26 @@ class TestBuildBypassMessage:
     def test_no_prompt_skips_log(self) -> None:
         from unittest.mock import patch
 
-        from sova.runs.db import _build_bypass_message
+        from sova.runs.outcome import _build_bypass_message
 
-        with patch("sova.runs.db.log") as mock_log:
+        with patch("sova.runs.outcome.log") as mock_log:
             _build_bypass_message("developer", None, None, 1)
         mock_log.warning.assert_not_called()
 
     def test_prompt_truncated_to_500(self) -> None:
         from unittest.mock import patch
 
-        from sova.runs.db import _build_bypass_message
+        from sova.runs.outcome import _build_bypass_message
 
         long_prompt = "x" * 1000
-        with patch("sova.runs.db.log") as mock_log:
+        with patch("sova.runs.outcome.log") as mock_log:
             _build_bypass_message("developer", None, long_prompt, 5)
         mock_log.warning.assert_called_once()
         call_kwargs = mock_log.warning.call_args
         assert len(call_kwargs[1]["prompt_sent"]) == 500
 
     def test_includes_diagnostic_fields(self, tmp_path: Path) -> None:
-        from sova.runs.db import _build_bypass_message, _collect_bypass_diagnostics
+        from sova.runs.outcome import _build_bypass_message, _collect_bypass_diagnostics
 
         diag = _collect_bypass_diagnostics(
             "2026-08-13T10:00:00", str(tmp_path / "worktrees" / "99"), str(tmp_path / "project")
@@ -3059,7 +3059,7 @@ class TestBuildBypassMessage:
         assert f"project_dir={tmp_path / 'project'}" in msg
 
     def test_omits_diagnostics_when_none(self) -> None:
-        from sova.runs.db import _build_bypass_message
+        from sova.runs.outcome import _build_bypass_message
 
         msg = _build_bypass_message("researcher", None, None, 42)
         assert "Pipeline bypassed" in msg
@@ -3071,7 +3071,7 @@ class TestCheckIncompletePr:
     """Tests for _check_incomplete_pr helper."""
 
     async def test_returns_none_when_no_pr_steps(self) -> None:
-        from sova.runs.db import _check_incomplete_pr
+        from sova.runs.outcome import _check_incomplete_pr
 
         async with await get_session() as session:
             async with session.begin():
@@ -3088,7 +3088,7 @@ class TestCheckIncompletePr:
     async def test_returns_message_when_create_pr_done(self) -> None:
         from sova.core.state import STEP_DONE_STATUSES
         from sova.db.models import StepExecution
-        from sova.runs.db import _check_incomplete_pr
+        from sova.runs.outcome import _check_incomplete_pr
 
         done_status = next(iter(STEP_DONE_STATUSES))
 
@@ -3148,7 +3148,7 @@ class TestProjectGhEnv:
     async def test_fetch_pr_fields_runs_gh_as_the_project_account(
         self, tmp_path: Path, monkeypatch, project_gh_login, github_user: str | None, token: str | None
     ) -> None:
-        from sova.runs.db import _fetch_pr_fields
+        from sova.runs.gh_reads import _fetch_pr_fields
 
         calls = project_gh_login(github_user)
 
@@ -3188,33 +3188,33 @@ class TestProjectGhEnv:
         """Several PR reads in one outcome validation share one resolve (each may run `gh auth token`)."""
         from unittest.mock import AsyncMock, MagicMock
 
-        from sova.runs import db
+        from sova.runs import gh_reads, outcome
         from sova.runs.pool import AgentState
 
         resolve = AsyncMock(return_value={"GH_TOKEN": "alice-token"})
-        monkeypatch.setattr(db, "_resolve_project_gh_env", resolve)
+        monkeypatch.setattr(gh_reads, "_resolve_project_gh_env", resolve)
         envs: list[dict[str, str] | None] = []
 
         async def gh(*_args: str, env: dict[str, str] | None = None, **_kwargs: object) -> object:
             envs.append(env)
             return _shell("x\n")
 
-        async def validator(_run_id: int, _agent: object) -> db.OutcomeValidation:
+        async def validator(_run_id: int, _agent: object) -> outcome.OutcomeValidation:
             for _ in range(3):
-                await db._fetch_pr_fields(7, tmp_path, "headRefOid", ".headRefOid")
-            return db.OutcomeValidation(None)
+                await gh_reads._fetch_pr_fields(7, tmp_path, "headRefOid", ".headRefOid")
+            return outcome.OutcomeValidation(None)
 
         monkeypatch.setattr("sova.utils.shell.run", gh)
-        monkeypatch.setitem(db._COMMAND_VALIDATORS, "address-pr", validator)
+        monkeypatch.setitem(outcome._COMMAND_VALIDATORS, "address-pr", validator)
         agent = MagicMock(spec=AgentState)
         agent.role = "command:address-pr"
 
-        assert await db._validate_command_outcome(1, agent) == db.OutcomeValidation(None)
+        assert await outcome._validate_command_outcome(1, agent) == outcome.OutcomeValidation(None)
         assert resolve.await_count == 1
         assert envs == [{"GH_TOKEN": "alice-token"}] * 3
 
         # Outside a validation nothing is remembered: a later read resolves the account again.
-        await db._fetch_pr_fields(7, tmp_path, "headRefOid", ".headRefOid")
+        await gh_reads._fetch_pr_fields(7, tmp_path, "headRefOid", ".headRefOid")
         assert resolve.await_count == 2
 
     @pytest.mark.parametrize(
@@ -3234,7 +3234,7 @@ class TestProjectGhEnv:
         from structlog.testing import capture_logs
 
         from sova.config.models import ProjectConfig
-        from sova.runs import db
+        from sova.runs import gh_reads, outcome
         from sova.runs.pool import AgentState
 
         def load(_dir: Path) -> ProjectConfig:
@@ -3253,30 +3253,30 @@ class TestProjectGhEnv:
             envs.append(env)
             return _shell("x\n")
 
-        async def validator(_run_id: int, agent: object) -> db.OutcomeValidation:
-            await db._fetch_pr_fields(7, agent.project_dir, "headRefOid", ".headRefOid")
-            return db.OutcomeValidation(None)
+        async def validator(_run_id: int, agent: object) -> outcome.OutcomeValidation:
+            await gh_reads._fetch_pr_fields(7, agent.project_dir, "headRefOid", ".headRefOid")
+            return outcome.OutcomeValidation(None)
 
         monkeypatch.setattr("sova.runs.context.load_config", load)
         monkeypatch.setattr("sova.utils.gh.run", token)
         monkeypatch.setattr("sova.utils.shell.run", gh)
-        monkeypatch.setitem(db._COMMAND_VALIDATORS, "address-pr", validator)
+        monkeypatch.setitem(outcome._COMMAND_VALIDATORS, "address-pr", validator)
         agent = MagicMock(spec=AgentState)
         agent.role = "command:address-pr"
         agent.project_dir = tmp_path
 
         with capture_logs() as logs:
-            assert await db._validate_command_outcome(1, agent) == db.OutcomeValidation(None)
+            assert await outcome._validate_command_outcome(1, agent) == outcome.OutcomeValidation(None)
         assert envs == [None]
         assert [e["log_level"] for e in logs if e["event"] == event] == ["warning"]
 
     async def test_a_run_without_a_project_dir_inherits_the_environment(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.runs import db
+        from sova.runs import gh_reads
 
         resolve = AsyncMock()
-        monkeypatch.setattr(db, "_resolve_project_gh_env", resolve)
+        monkeypatch.setattr(gh_reads, "_resolve_project_gh_env", resolve)
         envs: list[dict[str, str] | None] = []
 
         async def gh(*_args: str, env: dict[str, str] | None = None, **_kwargs: object) -> object:
@@ -3284,7 +3284,7 @@ class TestProjectGhEnv:
             return _shell("x\n")
 
         monkeypatch.setattr("sova.utils.shell.run", gh)
-        assert await db._fetch_pr_fields(7, None, "headRefOid", ".headRefOid") == ("x", False)
+        assert await gh_reads._fetch_pr_fields(7, None, "headRefOid", ".headRefOid") == ("x", False)
         assert envs == [None]
         resolve.assert_not_awaited()
 
@@ -3292,7 +3292,7 @@ class TestProjectGhEnv:
         """A --multi hub validating two projects' runs at once never lends one project's token to the other."""
         from unittest.mock import MagicMock
 
-        from sova.runs import db
+        from sova.runs import gh_reads, outcome
         from sova.runs.pool import AgentState
 
         alpha, beta = tmp_path / "alpha", tmp_path / "beta"
@@ -3309,14 +3309,14 @@ class TestProjectGhEnv:
             await asyncio.sleep(0)
             return _shell("x\n")
 
-        async def validator(_run_id: int, agent: object) -> db.OutcomeValidation:
+        async def validator(_run_id: int, agent: object) -> outcome.OutcomeValidation:
             for _ in range(3):
-                await db._fetch_pr_fields(7, agent.project_dir, "headRefOid", ".headRefOid")
-            return db.OutcomeValidation(None)
+                await gh_reads._fetch_pr_fields(7, agent.project_dir, "headRefOid", ".headRefOid")
+            return outcome.OutcomeValidation(None)
 
-        monkeypatch.setattr(db, "_resolve_project_gh_env", resolve)
+        monkeypatch.setattr(gh_reads, "_resolve_project_gh_env", resolve)
         monkeypatch.setattr("sova.utils.shell.run", gh)
-        monkeypatch.setitem(db._COMMAND_VALIDATORS, "address-pr", validator)
+        monkeypatch.setitem(outcome._COMMAND_VALIDATORS, "address-pr", validator)
 
         def agent_for(project_dir: Path) -> object:
             agent = MagicMock(spec=AgentState)
@@ -3325,7 +3325,8 @@ class TestProjectGhEnv:
             return agent
 
         await asyncio.gather(
-            db._validate_command_outcome(1, agent_for(alpha)), db._validate_command_outcome(2, agent_for(beta))
+            outcome._validate_command_outcome(1, agent_for(alpha)),
+            outcome._validate_command_outcome(2, agent_for(beta)),
         )
         assert len(seen) == 6
         assert all(token == tokens[cwd] for cwd, token in seen)
@@ -3334,7 +3335,7 @@ class TestProjectGhEnv:
         self, tmp_path: Path, monkeypatch, project_gh_login
     ) -> None:
         """A --multi hub logged in as another account (its ambient GH_TOKEN) cannot see the project's repo."""
-        from sova.runs.db import _capture_pr_head_sha
+        from sova.runs.gh_reads import _capture_pr_head_sha
 
         project_gh_login("alice")
 
@@ -3360,7 +3361,7 @@ class TestProjectGhEnv:
     ) -> None:
         from structlog.testing import capture_logs
 
-        from sova.runs.db import _capture_pr_head_sha
+        from sova.runs.gh_reads import _capture_pr_head_sha
 
         project_gh_login(None)
 
@@ -3413,13 +3414,17 @@ class TestValidateAddressPrWithoutBaseline:
         """Validate *agent* against a PR at *head* with *reviews*, whose head commit is dated *committed*."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.runs.db import _validate_address_pr
+        from sova.runs.outcome import _validate_address_pr
 
         payload = json.dumps({"headRefOid": head, "reviews": reviews})
         with (
-            patch("sova.runs.db._fetch_output_lines", new_callable=AsyncMock, return_value=["output"]),
-            patch("sova.runs.db._fetch_pr_fields", new_callable=AsyncMock, return_value=(payload, False)) as fetch,
-            patch("sova.runs.db._fetch_head_committed_date", new_callable=AsyncMock, return_value=committed) as dated,
+            patch("sova.runs.outcome._fetch_output_lines", new_callable=AsyncMock, return_value=["output"]),
+            patch(
+                "sova.runs.gh_reads._fetch_pr_fields", new_callable=AsyncMock, return_value=(payload, False)
+            ) as fetch,
+            patch(
+                "sova.runs.outcome._fetch_head_committed_date", new_callable=AsyncMock, return_value=committed
+            ) as dated,
         ):
             result = await _validate_address_pr(1, agent)
         return result, fetch, dated
@@ -3515,13 +3520,13 @@ class TestValidateAddressPrWithoutBaseline:
         """The summary path, with no baseline at all, hands the run to the diff guard and returns its verdict."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.runs.db import OutcomeValidation
+        from sova.runs.outcome import OutcomeValidation
 
         agent = self._agent(tmp_path)
         assert agent.pre_run_sha is None
         assert agent.pre_run_head_sha is None
         guarded = OutcomeValidation("address-pr introduced a dependency pin downgrade: x 2->1 in pyproject.toml")
-        with patch("sova.runs.db._check_pr_diff_guard", new_callable=AsyncMock, return_value=guarded) as guard:
+        with patch("sova.runs.outcome._check_pr_diff_guard", new_callable=AsyncMock, return_value=guarded) as guard:
             result, _, _ = await self._validate(agent, [_address_review(_HEAD)])
         guard.assert_awaited_once_with(agent)
         assert result == guarded
@@ -3577,22 +3582,22 @@ class TestValidateAddressPrWithoutBaseline:
         self, tmp_path: Path
     ) -> None:
         """gh reads one fixed first page of reviews, so a summary missing from a full page is not proven missing."""
-        from sova.runs import db
+        from sova.runs import outcome
 
         other = {"body": "looks fine", "submittedAt": "2026-12-09T10:05:00Z"}
-        result, _, _ = await self._validate(self._agent(tmp_path), [other] * db._GH_REVIEWS_PAGE_CAP)
+        result, _, _ = await self._validate(self._agent(tmp_path), [other] * outcome._GH_REVIEWS_PAGE_CAP)
         assert "has 100 reviews, so its newest address summary may be past the page gh reads" in result.failure_reason
         assert result.network_blocked
 
-        short, _, _ = await self._validate(self._agent(tmp_path), [other] * (db._GH_REVIEWS_PAGE_CAP - 1))
+        short, _, _ = await self._validate(self._agent(tmp_path), [other] * (outcome._GH_REVIEWS_PAGE_CAP - 1))
         assert not short.network_blocked
         assert short.failure_reason.startswith("address-pr exited before posting the address summary")
 
     async def test_a_summary_found_in_a_capped_reviews_list_still_verifies(self, tmp_path: Path) -> None:
-        from sova.runs import db
+        from sova.runs import outcome
 
         other = {"body": "looks fine", "submittedAt": "2026-12-09T10:05:00Z"}
-        reviews = [other] * (db._GH_REVIEWS_PAGE_CAP - 1) + [_address_review(_HEAD)]
+        reviews = [other] * (outcome._GH_REVIEWS_PAGE_CAP - 1) + [_address_review(_HEAD)]
         result, _, _ = await self._validate(self._agent(tmp_path), reviews)
         assert result.failure_reason is None
 
@@ -3607,10 +3612,10 @@ class TestValidateAddressPrWithoutBaseline:
         clean = MagicMock(ok=True, inconclusive=False, pre_merge_base=None, post_merge_base=None)
         with (
             patch("sova.core.pr_diff_guard.check_silent_revert", new_callable=AsyncMock, return_value=clean) as revert,
-            patch("sova.runs.db.load_config"),
-            patch("sova.runs.db._fetch_pr_fields", new_callable=AsyncMock, return_value=(None, False)),
+            patch("sova.runs.outcome.load_config"),
+            patch("sova.runs.gh_reads._fetch_pr_fields", new_callable=AsyncMock, return_value=(None, False)),
         ):
-            from sova.runs.db import _check_pr_diff_guard
+            from sova.runs.outcome import _check_pr_diff_guard
 
             result = await _check_pr_diff_guard(agent)
         assert result.failure_reason is None
@@ -3638,7 +3643,7 @@ class TestValidateAddressPrWithoutBaseline:
     ) -> None:
         from unittest.mock import AsyncMock
 
-        from sova.runs import db
+        from sova.runs import gh_reads, outcome
 
         seen: list[tuple[tuple[str, ...], object]] = []
 
@@ -3648,9 +3653,11 @@ class TestValidateAddressPrWithoutBaseline:
 
         agent = self._agent(tmp_path)
         agent.worktree_path = tmp_path / "wt"
-        monkeypatch.setattr(db, "_resolve_project_gh_env", AsyncMock(return_value=None))
+        resolve = AsyncMock(return_value=None)
+        monkeypatch.setattr(gh_reads, "_resolve_project_gh_env", resolve)
         monkeypatch.setattr("sova.utils.shell.run", gh)
-        assert await db._fetch_head_committed_date(agent, _HEAD, pr_url) == "2026-12-09T10:03:00Z"
+        assert await outcome._fetch_head_committed_date(agent, _HEAD, pr_url) == "2026-12-09T10:03:00Z"
+        resolve.assert_awaited_once_with(tmp_path)
         ((args, cwd),) = seen
         assert args[:2] == ("gh", "api")
         assert args[2 : 2 + len(host_args)] == host_args
@@ -3661,14 +3668,14 @@ class TestValidateAddressPrWithoutBaseline:
         """Through the real gh reads, with what gh prints for each command after its --jq filter."""
         from unittest.mock import AsyncMock, patch
 
-        from sova.runs import db
+        from sova.runs import gh_reads, outcome
 
         calls: list[tuple[str, ...]] = []
 
         async def gh(*args: str, **_kwargs: object) -> object:
             calls.append(args)
             if args[:3] == ("gh", "pr", "view"):
-                assert args[-2:] == ("--jq", db._ADDRESS_PR_FIELDS_JQ)
+                assert args[-2:] == ("--jq", outcome._ADDRESS_PR_FIELDS_JQ)
                 return _shell(
                     json.dumps(
                         {
@@ -3679,14 +3686,16 @@ class TestValidateAddressPrWithoutBaseline:
                     )
                     + "\n"
                 )
-            assert args[-2:] == ("--jq", db._HEAD_COMMIT_DATE_JQ)
+            assert args[-2:] == ("--jq", outcome._HEAD_COMMIT_DATE_JQ)
             return _shell("2026-12-09T10:03:00Z\n")
 
-        monkeypatch.setattr(db, "_resolve_project_gh_env", AsyncMock(return_value=None))
+        resolve = AsyncMock(return_value=None)
+        monkeypatch.setattr(gh_reads, "_resolve_project_gh_env", resolve)
         monkeypatch.setattr("sova.utils.shell.run", gh)
-        with patch("sova.runs.db._fetch_output_lines", new_callable=AsyncMock, return_value=["output"]):
-            result = await db._validate_address_pr(1, self._agent(tmp_path))
-        assert result == db.OutcomeValidation(None)
+        with patch("sova.runs.outcome._fetch_output_lines", new_callable=AsyncMock, return_value=["output"]):
+            result = await outcome._validate_address_pr(1, self._agent(tmp_path))
+        assert result == outcome.OutcomeValidation(None)
+        resolve.assert_awaited_with(tmp_path)
         assert [args[:3] for args in calls] == [
             ("gh", "pr", "view"),
             ("gh", "api", f"repos/acme/widgets/commits/{_HEAD}"),
@@ -3695,7 +3704,7 @@ class TestValidateAddressPrWithoutBaseline:
     @pytest.mark.skipif(shutil.which("jq") is None, reason="needs the jq binary to run gh's --jq filters")
     def test_the_jq_filters_read_real_gh_documents(self) -> None:
         """The filters applied to the JSON gh and the REST API return, as gh's --jq applies them."""
-        from sova.runs import db
+        from sova.runs import outcome
 
         def jq(expr: str, document: dict) -> str:
             return subprocess.run(
@@ -3705,7 +3714,7 @@ class TestValidateAddressPrWithoutBaseline:
         review = {"author": {"login": "sova"}, "state": "COMMENTED", **_address_review(_HEAD)}
         url = "https://github.com/acme/widgets/pull/7"
         pr_view = {"headRefOid": _HEAD, "reviews": [review], "number": 7, "url": url}
-        assert json.loads(jq(db._ADDRESS_PR_FIELDS_JQ, pr_view)) == {
+        assert json.loads(jq(outcome._ADDRESS_PR_FIELDS_JQ, pr_view)) == {
             "headRefOid": _HEAD,
             "reviews": [review],
             "url": url,
@@ -3719,7 +3728,7 @@ class TestValidateAddressPrWithoutBaseline:
                 "message": "fix: x",
             },
         }
-        assert jq(db._HEAD_COMMIT_DATE_JQ, commit) == '"2026-12-09T10:03:00Z"'
+        assert jq(outcome._HEAD_COMMIT_DATE_JQ, commit) == '"2026-12-09T10:03:00Z"'
 
     @pytest.mark.parametrize(
         ("answer", "head"),
@@ -3737,7 +3746,7 @@ class TestValidateAddressPrWithoutBaseline:
 
         from structlog.testing import capture_logs
 
-        from sova.runs import db
+        from sova.runs import gh_reads, outcome
 
         async def gh(*_args: str, **_kwargs: object) -> object:
             if answer is None:
@@ -3746,10 +3755,12 @@ class TestValidateAddressPrWithoutBaseline:
                 raise answer
             return answer
 
-        monkeypatch.setattr(db, "_resolve_project_gh_env", AsyncMock(return_value=None))
+        resolve = AsyncMock(return_value=None)
+        monkeypatch.setattr(gh_reads, "_resolve_project_gh_env", resolve)
         monkeypatch.setattr("sova.utils.shell.run", gh)
         with capture_logs() as logs:
-            assert await db._fetch_head_committed_date(self._agent(tmp_path), head) is None
+            assert await outcome._fetch_head_committed_date(self._agent(tmp_path), head) is None
+        assert resolve.await_count == (0 if answer is None else 1), "the patched resolver is the one gh reads use"
         assert [e["log_level"] for e in logs if e["event"] == "validate_address_pr.head_date_failed"] == ["warning"]
 
     @pytest.mark.parametrize(
@@ -3763,11 +3774,11 @@ class TestValidateAddressPrWithoutBaseline:
     async def test_an_unreadable_pr_is_unverified(self, tmp_path: Path, fetched: tuple[str | None, bool]) -> None:
         from unittest.mock import AsyncMock, patch
 
-        from sova.runs.db import _validate_address_pr
+        from sova.runs.outcome import _validate_address_pr
 
         with (
-            patch("sova.runs.db._fetch_output_lines", new_callable=AsyncMock, return_value=["output"]),
-            patch("sova.runs.db._fetch_pr_fields", new_callable=AsyncMock, return_value=fetched),
+            patch("sova.runs.outcome._fetch_output_lines", new_callable=AsyncMock, return_value=["output"]),
+            patch("sova.runs.gh_reads._fetch_pr_fields", new_callable=AsyncMock, return_value=fetched),
         ):
             result = await _validate_address_pr(1, self._agent(tmp_path))
         assert result.failure_reason == (

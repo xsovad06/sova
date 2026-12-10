@@ -17,6 +17,7 @@ import pytest
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.runs import db as agent_db
+from sova.runs import outcome as run_outcome
 
 
 def _broken_session(exc: Exception | None = None):
@@ -50,7 +51,7 @@ def _agent(project_dir: Path, **overrides) -> MagicMock:
     return agent
 
 
-class TestAgentDbSessionFailures:
+class TestRunDbSessionFailures:
     """`sova/runs/db.py` DB-boundary handlers."""
 
     async def test_create_task_run_returns_none_when_session_fails(self, tmp_path: Path) -> None:
@@ -86,10 +87,6 @@ class TestAgentDbSessionFailures:
         session.execute = AsyncMock(side_effect=SQLAlchemyError("locked"))
         assert await agent_db._finalize_orphaned_steps(session, 1) is None
 
-    async def test_validate_pipeline_outcome_returns_none_on_db_error(self, tmp_path: Path) -> None:
-        with patch("sova.runs.db.get_session", _broken_session()):
-            assert await agent_db._validate_pipeline_outcome(1, _agent(tmp_path)) is None
-
     async def test_downgrade_to_failed_swallows_db_error(self, tmp_path: Path) -> None:
         with patch("sova.runs.db.get_session", _broken_session()):
             assert await agent_db._downgrade_to_failed(1, "bypassed", tmp_path) is None
@@ -119,28 +116,37 @@ class TestAgentDbSessionFailures:
         assert task_run.status == "failed"
         assert task_run.error_message == "bypassed"
 
+    async def test_finalize_task_run_returns_false_on_unexpected_error(self, tmp_path: Path) -> None:
+        with patch("sova.runs.db.get_session", _broken_session(ValueError("bad state"))):
+            assert await agent_db._finalize_task_run(1, exit_code=1, agent=_agent(tmp_path)) is False
+
+
+class TestRunOutcomeSessionFailures:
+    """`sova/runs/outcome.py` DB and ``gh`` boundary handlers."""
+
+    async def test_validate_pipeline_outcome_returns_none_on_db_error(self, tmp_path: Path) -> None:
+        with patch("sova.runs.outcome.get_session", _broken_session()):
+            assert await run_outcome._validate_pipeline_outcome(1, _agent(tmp_path)) is None
+
     async def test_persist_review_verdict_reraises_after_logging(self, tmp_path: Path) -> None:
         with (
-            patch("sova.runs.db.get_session", _broken_session()),
+            patch("sova.runs.outcome.get_session", _broken_session()),
             pytest.raises(SQLAlchemyError),
         ):
-            await agent_db._persist_review_verdict(1, "approve", tmp_path)
+            await run_outcome._persist_review_verdict(1, "approve", tmp_path)
 
     async def test_validate_command_outcome_returns_none_when_validator_raises(self, tmp_path: Path) -> None:
         agent = _agent(tmp_path, role="command:/review-pr")
         with patch.dict(
-            agent_db._COMMAND_VALIDATORS,
+            run_outcome._COMMAND_VALIDATORS,
             {"review-pr": AsyncMock(side_effect=RuntimeError("validator exploded"))},
         ):
-            assert (await agent_db._validate_command_outcome(1, agent)).failure_reason is None
+            assert (await run_outcome._validate_command_outcome(1, agent)).failure_reason is None
 
     async def test_check_pr_branch_pushed_returns_none_when_shell_raises(self, tmp_path: Path) -> None:
-        with patch("sova.runs.db._fetch_pr_fields", side_effect=OSError("no gh")):
-            assert await agent_db._check_pr_branch_pushed(_agent(tmp_path)) == (None, False)
-
-    async def test_finalize_task_run_returns_false_on_unexpected_error(self, tmp_path: Path) -> None:
-        with patch("sova.runs.db.get_session", _broken_session(ValueError("bad state"))):
-            assert await agent_db._finalize_task_run(1, exit_code=1, agent=_agent(tmp_path)) is False
+        with patch("sova.runs.gh_reads._fetch_pr_fields", side_effect=OSError("no gh")) as fetch:
+            assert await run_outcome._check_pr_branch_pushed(_agent(tmp_path)) == (None, False)
+        fetch.assert_called_once()
 
 
 # Emits feed events, whose background write needs the shared DB and its teardown drain

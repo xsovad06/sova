@@ -32,6 +32,8 @@ from sova.runs.db import (
     _finalize_task_run,
     _get_task_run_status,
     _has_wrapped_failure,
+)
+from sova.runs.outcome import (
     _validate_command_outcome,
     _validate_pipeline_outcome,
     _validate_triage_outcome,

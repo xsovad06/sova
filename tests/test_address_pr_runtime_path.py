@@ -72,7 +72,7 @@ class TestAddressPrOutcome:
     async def test_summary_must_be_posted_during_run(self, tmp_path: Path, reviews: list[dict], expected: bool) -> None:
         import json
 
-        from sova.runs.db import _check_address_summary
+        from sova.runs.outcome import _check_address_summary
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -80,7 +80,7 @@ class TestAddressPrOutcome:
         agent.project_dir = tmp_path
         agent.started_at_utc = datetime(2026, 11, 18, 18, 0, tzinfo=timezone.utc)
         with patch(
-            "sova.runs.db._fetch_pr_fields",
+            "sova.runs.gh_reads._fetch_pr_fields",
             new_callable=AsyncMock,
             return_value=(json.dumps(reviews), False),
         ):
@@ -98,14 +98,14 @@ class TestAddressPrOutcome:
     async def test_check_address_summary_is_unknown_when_reviews_cannot_be_read(
         self, tmp_path: Path, fetched: tuple[str | None, bool], expected: tuple[bool | None, bool]
     ) -> None:
-        from sova.runs.db import _check_address_summary
+        from sova.runs.outcome import _check_address_summary
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
         agent.pr_number = 1496
         agent.project_dir = tmp_path
         agent.started_at_utc = datetime(2026, 11, 18, 18, 0, tzinfo=timezone.utc)
-        with patch("sova.runs.db._fetch_pr_fields", new_callable=AsyncMock, return_value=fetched):
+        with patch("sova.runs.gh_reads._fetch_pr_fields", new_callable=AsyncMock, return_value=fetched):
             assert await _check_address_summary(agent) == expected
 
     @pytest.mark.parametrize(
@@ -118,7 +118,7 @@ class TestAddressPrOutcome:
         ],
     )
     def test_address_summary_shas_skips_unusable_reviews(self, reviews: list) -> None:
-        from sova.runs.db import _address_summary_shas
+        from sova.runs.outcome import _address_summary_shas
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -127,7 +127,7 @@ class TestAddressPrOutcome:
         assert _address_summary_shas(reviews, agent) == []
 
     async def test_pushed_run_without_summary_fails(self, tmp_path: Path) -> None:
-        from sova.runs.db import _validate_address_pr
+        from sova.runs.outcome import _validate_address_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -136,17 +136,17 @@ class TestAddressPrOutcome:
         agent.pre_run_sha = "before"
         with (
             patch(
-                "sova.runs.db._fetch_output_lines",
+                "sova.runs.outcome._fetch_output_lines",
                 new_callable=AsyncMock,
                 return_value=["pushed fixes"],
             ),
             patch(
-                "sova.runs.db._check_pr_pushed_via_sha",
+                "sova.runs.outcome._check_pr_pushed_via_sha",
                 new_callable=AsyncMock,
                 return_value=(True, False),
             ),
             patch(
-                "sova.runs.db._check_address_summary",
+                "sova.runs.outcome._check_address_summary",
                 new_callable=AsyncMock,
                 return_value=(False, False),
             ),
@@ -156,7 +156,7 @@ class TestAddressPrOutcome:
         assert result.failure_reason == "address-pr exited before posting the address summary for PR #1496"
 
     async def test_unreachable_reviews_leave_outcome_unverified(self, tmp_path: Path) -> None:
-        from sova.runs.db import _validate_address_pr
+        from sova.runs.outcome import _validate_address_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -165,17 +165,17 @@ class TestAddressPrOutcome:
         agent.pre_run_sha = "before"
         with (
             patch(
-                "sova.runs.db._fetch_output_lines",
+                "sova.runs.outcome._fetch_output_lines",
                 new_callable=AsyncMock,
                 return_value=["pushed fixes"],
             ),
             patch(
-                "sova.runs.db._check_pr_pushed_via_sha",
+                "sova.runs.outcome._check_pr_pushed_via_sha",
                 new_callable=AsyncMock,
                 return_value=(True, False),
             ),
             patch(
-                "sova.runs.db._check_address_summary",
+                "sova.runs.outcome._check_address_summary",
                 new_callable=AsyncMock,
                 return_value=(None, True),
             ),
@@ -186,13 +186,13 @@ class TestAddressPrOutcome:
         assert "unverified" in result.failure_reason
 
     async def test_validator_exception_cannot_mark_run_done(self, tmp_path: Path) -> None:
-        from sova.runs.db import _validate_command_outcome
+        from sova.runs.outcome import _validate_command_outcome
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
         agent.role = "command:/address-pr"
         with patch.dict(
-            "sova.runs.db._COMMAND_VALIDATORS",
+            "sova.runs.outcome._COMMAND_VALIDATORS",
             {"address-pr": AsyncMock(side_effect=RuntimeError("lookup failed"))},
         ):
             result = await _validate_command_outcome(1, agent)
@@ -203,7 +203,7 @@ class TestAddressPrOutcome:
     async def test_unchanged_or_unverified_head_is_not_a_completed_run(
         self, tmp_path: Path, head_result: tuple[bool | None, bool]
     ) -> None:
-        from sova.runs.db import _validate_address_pr
+        from sova.runs.outcome import _validate_address_pr
         from sova.runs.pool import AgentState
 
         agent = MagicMock(spec=AgentState)
@@ -212,17 +212,17 @@ class TestAddressPrOutcome:
         agent.project_dir = tmp_path
         with (
             patch(
-                "sova.runs.db._fetch_output_lines",
+                "sova.runs.outcome._fetch_output_lines",
                 new_callable=AsyncMock,
                 return_value=["git push --force-with-lease", "pushed to remote"],
             ),
             patch(
-                "sova.runs.db._check_pr_pushed_via_sha",
+                "sova.runs.outcome._check_pr_pushed_via_sha",
                 new_callable=AsyncMock,
                 return_value=head_result,
             ),
             patch(
-                "sova.runs.db._check_pr_branch_pushed",
+                "sova.runs.outcome._check_pr_branch_pushed",
                 new_callable=AsyncMock,
                 return_value=(True, False),
             ),

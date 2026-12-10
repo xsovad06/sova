@@ -236,11 +236,11 @@ async def _derive_exit_code(
             return 0
     elif await asyncio.to_thread(_find_pr_completion_handoff, project_dir, pr_number, started_at):
         return 0
-    from sova.runs.db import _COMMAND_ROLE_PREFIX
+    from sova.work.state import COMMAND_PREFIX
 
     # Only a command run's stdout is stream-json; a pipeline run's holds CLI output, which proves nothing
     # (the same rule as ``_derive_finished_outcome``, so a run gets one answer whenever it ended).
-    if role.startswith(_COMMAND_ROLE_PREFIX):
+    if role.startswith(COMMAND_PREFIX):
         is_error = await asyncio.to_thread(_read_result_is_error, stdout_path, role, project_dir)
         if is_error is not None:
             return 1 if is_error else 0
@@ -307,9 +307,9 @@ async def _resolve_adopted_worktree(run: TaskRun, root: Path, role: str) -> Path
     resolved so the push-verification tiers run against the run's own checkout, not the primary one.
     """
     from sova.git.worktree import find_worktree_by_branch
-    from sova.runs.db import _COMMAND_ROLE_PREFIX
+    from sova.work.state import COMMAND_PREFIX
 
-    if not role.startswith(_COMMAND_ROLE_PREFIX) or not run.pr_number:
+    if not role.startswith(COMMAND_PREFIX) or not run.pr_number:
         return None
     log.warning("adopt.diff_guard_baseline_unavailable", run_id=run.id, role=role, pr=run.pr_number)
     try:

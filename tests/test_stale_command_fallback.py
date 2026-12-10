@@ -875,7 +875,7 @@ def _start_command_patches(project_dir: Path, worktree: Path, *, stale: list, pr
         patch("sova.runs.lifecycle.check_memory_pressure", return_value=(None, None)),
         patch("sova.runs.lifecycle.check_network_connectivity", return_value=(None, None)),
         patch("sova.runs.lifecycle.check_stale_command", side_effect=stale),
-        patch("sova.runs.db._capture_pr_head_sha", AsyncMock(return_value="abc")),
+        patch("sova.runs.gh_reads._capture_pr_head_sha", AsyncMock(return_value="abc")),
         patch("sova.runs.lifecycle._check_issue_conflict", AsyncMock(return_value=None)),
         patch("sova.runs.lifecycle._evict_completed_for_issue"),
         patch("sova.runs.lifecycle._resolve_branch_name", AsyncMock(return_value="feat/x")),

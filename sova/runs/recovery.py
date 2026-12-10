@@ -262,7 +262,7 @@ async def _derive_finished_outcome(run: TaskRun, project_dir: Path | None) -> bo
     """
     import asyncio
 
-    from sova.runs.db import _COMMAND_ROLE_PREFIX
+    from sova.work.state import COMMAND_PREFIX
 
     root = project_dir or Path.cwd()
     if run.role == "triage":
@@ -271,7 +271,7 @@ async def _derive_finished_outcome(run: TaskRun, project_dir: Path | None) -> bo
         if await asyncio.to_thread(_find_pr_completion_handoff, root, run.pr_number, run.started_at):
             return True
     role = run.role or ""
-    if role.startswith(_COMMAND_ROLE_PREFIX):
+    if role.startswith(COMMAND_PREFIX):
         stdout_path = root / ".claude" / "agent-output" / f"{run.id}.stdout"
         is_error = await asyncio.to_thread(_read_result_is_error, stdout_path, role)
         if is_error is not None:
@@ -421,12 +421,19 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
     ``sova parallel`` or ``sova server``, including one created before the run that recorded its own
     PID for an in-process run) and is left running, at startup and in the sweep alike.
 
-    Three-phase approach to keep startup fast regardless of stale-run count:
+    Phased so every network call stays outside the single status-write transaction. Only the concurrent merge
+    checks are bounded as a whole; the work after the write (Codex spend, queue entries, rollbacks) runs in sequence
+    and grows with the number of recovered runs:
       1. Read-only query + handoff checks (synchronous, fast).
       2. Merge checks for crashed merge-role runs: run concurrently, total
          budget capped at ``_RECOVERY_TOTAL_TIMEOUT`` seconds. Previously these
          ran sequentially inside a write transaction, causing N×15s freezes.
       3. Single write transaction to persist all status updates.
+      3b. After that transaction: the spend of Codex spawns the dead process never reported
+          (``_retry_codex_recovery``).
+      4. Also outside it, each with its own writes: an attempt to register a MergeQueueEntry for each recovered
+         run whose PR is still queued (best effort: a failed write is logged, and the run, already terminal, is not
+         swept again), then the issue-state rollback for every interrupted run except triage.
     """
     import asyncio
 
