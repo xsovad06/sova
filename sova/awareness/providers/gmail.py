@@ -35,7 +35,7 @@ try:
 except ImportError:
     pass
 
-_log = get_logger(component="awareness.gmail")
+log = get_logger(component="awareness.gmail")
 
 _MAX_RESULTS = 50
 
@@ -126,7 +126,7 @@ class GmailProvider(AwarenessProvider):
 
     async def is_configured(self) -> bool:
         if not _HAS_GOOGLE:
-            _log.debug("gmail.google_libs_missing")
+            log.debug("gmail.google_libs_missing")
             return False
         try:
             # interactive=False: a configuration probe must never open the
@@ -134,7 +134,7 @@ class GmailProvider(AwarenessProvider):
             authenticate_google(self.config, interactive=False)
             return True
         except Exception:  # noqa: BLE001 (Google API client surfaces arbitrary transport and auth errors)
-            _log.debug("gmail.auth_failed", exc_info=True)
+            log.debug("gmail.auth_failed", exc_info=True)
             return False
 
     async def fetch_items(
@@ -147,7 +147,7 @@ class GmailProvider(AwarenessProvider):
         try:
             creds = authenticate_google(self.config)
         except Exception:  # noqa: BLE001 (Google API client surfaces arbitrary transport and auth errors)
-            _log.warning("gmail.auth_failed", exc_info=True)
+            log.warning("gmail.auth_failed", exc_info=True)
             return []
 
         lookback_hours = self.config.gmail_lookback_hours
@@ -158,7 +158,7 @@ class GmailProvider(AwarenessProvider):
             service = build_service("gmail", "v1", credentials=creds, cache_discovery=False)
             messages = _list_messages(service, since, self.config.gmail_ignore_labels)
         except Exception:  # noqa: BLE001 (Google API client surfaces arbitrary transport and auth errors)
-            _log.warning("gmail.list_failed", exc_info=True)
+            log.warning("gmail.list_failed", exc_info=True)
             return []
 
         items: list[AwarenessItem] = []
@@ -175,7 +175,7 @@ class GmailProvider(AwarenessProvider):
             try:
                 msg = _get_message(service, msg_id)
             except Exception:  # noqa: BLE001 (Google API client surfaces arbitrary transport and auth errors)
-                _log.debug("gmail.get_message_failed", msg_id=msg_id, exc_info=True)
+                log.debug("gmail.get_message_failed", msg_id=msg_id, exc_info=True)
                 continue
 
             item = _build_item(msg)
@@ -324,7 +324,7 @@ def _decode_base64(data: str) -> str:
     try:
         return base64.urlsafe_b64decode(data).decode("utf-8", errors="replace")
     except (ValueError, TypeError):
-        _log.debug("gmail.base64_decode_failed", exc_info=True)
+        log.debug("gmail.base64_decode_failed", exc_info=True)
         return ""
 
 

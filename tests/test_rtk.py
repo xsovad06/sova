@@ -496,7 +496,7 @@ def test_warnings_carry_no_traceback(tmp_path: Path) -> None:
 
     (tmp_path / "settings.json").write_bytes(b'{"env": {"TOKEN": "secret-\xe9"}}')
 
-    with patch.object(rtk, "logger") as mock_logger:
+    with patch.object(rtk, "log") as mock_logger:
         assert remove_rtk_hook(tmp_path) is HookRemovalResult.ERROR
 
     mock_logger.warning.assert_called_once()

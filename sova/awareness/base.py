@@ -13,7 +13,7 @@ from sova.utils.logging import get_logger
 if TYPE_CHECKING:
     from sova.config.models import AwarenessConfig
 
-_log = get_logger(component="awareness.base")
+log = get_logger(component="awareness.base")
 
 
 class ItemCategory(StrEnum):
@@ -81,5 +81,5 @@ class AwarenessProvider(ABC):
                 return False, f"{self.display_name}: not configured"
             return True, f"{self.display_name}: ok"
         except Exception as e:  # noqa: BLE001 (health check reports any failure as unhealthy)
-            _log.warning("health_check_failed", provider=self.name, error=str(e), exc_info=True)
+            log.warning("health_check_failed", provider=self.name, error=str(e), exc_info=True)
             return False, f"{self.display_name}: {e}"

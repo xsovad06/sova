@@ -12,7 +12,7 @@ from rich.table import Table
 from sova.cli._project import resolve_cli_project
 from sova.utils.logging import get_logger
 
-logger = get_logger(component="cli.migrate")
+log = get_logger(component="cli.migrate")
 console = Console(stderr=True)
 
 try:
@@ -101,7 +101,7 @@ def migrate_config(
     try:
         _save_config_to_db_sync(project_dir, save_config)
     except Exception:  # noqa: BLE001 (logged and reported; the command exits non-zero)
-        logger.exception("migrate.write_to_db_failed")
+        log.exception("migrate.write_to_db_failed")
         typer.echo("Error: failed to write settings to database.", err=True)
         raise typer.Exit(1)
 

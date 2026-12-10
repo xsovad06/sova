@@ -17,7 +17,7 @@ from sova.awareness.base import AwarenessItem, AwarenessProvider, ItemCategory
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
 
-_log = get_logger(component="awareness.reminders")
+log = get_logger(component="awareness.reminders")
 
 
 class RemindersProvider(AwarenessProvider):
@@ -29,10 +29,10 @@ class RemindersProvider(AwarenessProvider):
     async def is_configured(self) -> bool:
         """Check if running on macOS with osascript available."""
         if sys.platform != "darwin":
-            _log.debug("reminders.platform_skip", platform=sys.platform)
+            log.debug("reminders.platform_skip", platform=sys.platform)
             return False
         if shutil.which("osascript") is None:
-            _log.debug("reminders.osascript_missing")
+            log.debug("reminders.osascript_missing")
             return False
         return True
 
@@ -49,21 +49,21 @@ class RemindersProvider(AwarenessProvider):
         try:
             result = await run("osascript", "-l", "JavaScript", "-e", script)
         except (RuntimeError, OSError):
-            _log.warning("reminders.fetch_failed", exc_info=True)
+            log.warning("reminders.fetch_failed", exc_info=True)
             return []
 
         if not result.success:
-            _log.warning("reminders.osascript_error", stderr=result.stderr)
+            log.warning("reminders.osascript_error", stderr=result.stderr)
             return []
 
         try:
             reminders = json.loads(result.stdout)
         except json.JSONDecodeError:
-            _log.warning("reminders.malformed_json", stdout=result.stdout[:100])
+            log.warning("reminders.malformed_json", stdout=result.stdout[:100])
             return []
 
         if not isinstance(reminders, list):
-            _log.warning("reminders.unexpected_format", type=type(reminders).__name__)
+            log.warning("reminders.unexpected_format", type=type(reminders).__name__)
             return []
 
         items: list[AwarenessItem] = []
@@ -127,7 +127,7 @@ def _build_item(reminder: dict, now: datetime) -> AwarenessItem | None:
         # A naive due date is local time; astimezone() makes both forms local-aware.
         due_date = datetime.fromisoformat(due_date_str.replace("Z", "+00:00")).astimezone()
     except (ValueError, AttributeError):
-        _log.debug("reminders.invalid_date", due_date_str=due_date_str)
+        log.debug("reminders.invalid_date", due_date_str=due_date_str)
         return None
 
     result = _categorize(due_date, now)

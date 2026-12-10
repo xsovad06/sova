@@ -2506,7 +2506,7 @@ class TestRunMigrationsHelpers:
         await _run_migrations(engine)
         with (
             patch("sova.db.session._find_missing_columns", return_value=["task_runs.ghost"]),
-            patch("sova.db.session._log") as log,
+            patch("sova.db.session.log") as log,
         ):
             assert await _run_migrations(engine) is False
         await engine.dispose()
@@ -2525,7 +2525,7 @@ class TestRunMigrationsHelpers:
         await _run_migrations(engine)
         with (
             patch("sova.db.session._find_missing_columns", side_effect=RuntimeError("inspect boom")),
-            patch("sova.db.session._log") as log,
+            patch("sova.db.session.log") as log,
         ):
             assert await _run_migrations(engine) is False
         await engine.dispose()
@@ -2544,7 +2544,7 @@ class TestRunMigrationsHelpers:
         with (
             patch("alembic.command.upgrade", side_effect=RuntimeError("upgrade boom")),
             patch("alembic.command.stamp", side_effect=RuntimeError("stamp boom")),
-            patch("sova.db.session._log") as log,
+            patch("sova.db.session.log") as log,
         ):
             assert await _run_migrations(engine) is True
 
@@ -4692,7 +4692,7 @@ class TestFindMissingColumns:
             await conn.execute(text("ALTER TABLE task_assessments DROP COLUMN sub_tasks"))
 
         mock_logger = MagicMock()
-        with patch("sova.db.session._log", mock_logger):
+        with patch("sova.db.session.log", mock_logger):
             result = await _run_migrations(engine)
         await engine.dispose()
 
@@ -4713,7 +4713,7 @@ class TestFindMissingColumns:
         mock_logger = MagicMock()
         with (
             patch("sova.db.session._find_missing_columns", side_effect=RuntimeError("inspection blew up")),
-            patch("sova.db.session._log", mock_logger),
+            patch("sova.db.session.log", mock_logger),
         ):
             result = await _run_migrations(engine)
         await engine.dispose()
@@ -4731,7 +4731,7 @@ class TestFindMissingColumns:
         engine = await _migrated_engine(tmp_path / "at-head-clean.db")
 
         mock_logger = MagicMock()
-        with patch("sova.db.session._log", mock_logger):
+        with patch("sova.db.session.log", mock_logger):
             result = await _run_migrations(engine)
         await engine.dispose()
 

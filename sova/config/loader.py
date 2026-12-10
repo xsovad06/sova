@@ -37,7 +37,7 @@ try:
 except ImportError:
     import tomli as tomllib  # type: ignore[no-redef]
 
-logger = get_logger(component="config.loader")
+log = get_logger(component="config.loader")
 
 
 @dataclass(frozen=True)
@@ -166,11 +166,11 @@ def load_config(project_dir: Path | None = None) -> ProjectConfig:
         # log that stored settings are applied when they are not.
         has_db_layer = False
         if entry is not None and entry.has_db_layer and entry.fingerprint[:2] == fingerprint[:2]:
-            logger.warning("loader.db_unreachable_serving_last_good_config", project_dir=str(project_dir))
+            log.warning("loader.db_unreachable_serving_last_good_config", project_dir=str(project_dir))
             served = entry.config
             has_db_layer = True
         else:
-            logger.warning("loader.db_unreachable_settings_not_applied", project_dir=str(project_dir))
+            log.warning("loader.db_unreachable_settings_not_applied", project_dir=str(project_dir))
             served = config
         failures = (entry.failures if entry is not None else 0) + 1
         degraded = _CacheEntry(
@@ -240,7 +240,7 @@ def _merged_layers(project_dir: Path) -> dict[str, Any]:
         _auto_migrate_toml_to_db(project_dir, toml_flat)
         db_overrides = _try_load_from_db(project_dir)
         if db_overrides is not None:
-            logger.debug("loader.auto_migrated_to_db")
+            log.debug("loader.auto_migrated_to_db")
 
     if db_overrides:
         return _deep_merge(toml_flat, db_overrides)
@@ -341,7 +341,7 @@ def persist_commit_lists(project_dir: Path) -> dict[Kind, ResolvedList]:
     reset_db_read_failure()
     unset = unset_commit_kinds(project_dir)
     if db_read_failed():
-        logger.warning("loader.commit_lists_skipped_db_unreadable", project_dir=str(project_dir))
+        log.warning("loader.commit_lists_skipped_db_unreadable", project_dir=str(project_dir))
         return {}
     resolved = {
         kind: entry
@@ -357,9 +357,9 @@ def persist_commit_lists(project_dir: Path) -> dict[Kind, ResolvedList]:
     still_unset = unset_commit_kinds(project_dir)
     stored = {kind: entry for kind, entry in resolved.items() if kind not in still_unset}
     if len(stored) < len(resolved):
-        logger.warning("loader.commit_lists_not_stored", kinds=sorted(set(resolved) - set(stored)))
+        log.warning("loader.commit_lists_not_stored", kinds=sorted(set(resolved) - set(stored)))
     if stored:
-        logger.info("loader.commit_lists_persisted", sources={kind: entry.source for kind, entry in stored.items()})
+        log.info("loader.commit_lists_persisted", sources={kind: entry.source for kind, entry in stored.items()})
     return stored
 
 
@@ -389,7 +389,7 @@ def _resolve_keychain_markers(merged: dict, project_dir: Path) -> None:
         resolved = keyring_store.resolve_secret(name, keyring_store.SENTINEL)
         if not resolved:
             _keychain_state.unresolved = True
-            logger.warning(
+            log.warning(
                 _MISSING_KEYCHAIN_ENTRY_EVENTS.get(key, "loader.keychain_entry_missing"), key=key, keychain_entry=name
             )
         section[field] = resolved
@@ -635,4 +635,4 @@ def _auto_migrate_toml_to_db(project_dir: Path, toml_flat: dict[str, Any]) -> No
     try:
         _save_config_to_db_sync(project_dir, toml_flat, only_if_empty=True)
     except Exception:  # noqa: BLE001 (auto-migration is best-effort; the file config stays authoritative)
-        logger.warning("loader.auto_migration_failed", exc_info=True)
+        log.warning("loader.auto_migration_failed", exc_info=True)

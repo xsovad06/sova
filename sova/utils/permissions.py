@@ -8,7 +8,7 @@ from pathlib import Path
 
 from sova.utils.logging import get_logger
 
-logger = get_logger(component="utils.permissions")
+log = get_logger(component="utils.permissions")
 # No warning in this module passes ``exc_info=True``: settings.json can hold an ``env`` block with credentials, and
 # these frames hold its raw text (``json.loads``) or parsed content (``data``), which a renderer that shows frame
 # locals (rich's, outside the fallback configured in ``sova/utils/logging.py``) would print. A
@@ -52,31 +52,31 @@ def inject_agent_permissions(claude_dir: Path) -> bool:
         except FileNotFoundError:
             data = {}
         except (json.JSONDecodeError, UnicodeDecodeError):
-            logger.warning("permissions.settings_malformed", path=str(settings_path))
+            log.warning("permissions.settings_malformed", path=str(settings_path))
             return False
 
         if not isinstance(data, dict):
-            logger.warning("permissions.settings_malformed", path=str(settings_path))
+            log.warning("permissions.settings_malformed", path=str(settings_path))
             return False
 
         permissions = data.setdefault("permissions", {})
         if not isinstance(permissions, dict):
-            logger.warning("permissions.permissions_type_unexpected", path=str(settings_path))
+            log.warning("permissions.permissions_type_unexpected", path=str(settings_path))
             return False
 
         allow = permissions.setdefault("allow", [])
         if not isinstance(allow, list):
-            logger.warning("permissions.allow_type_unexpected", path=str(settings_path))
+            log.warning("permissions.allow_type_unexpected", path=str(settings_path))
             return False
 
         try:
             existing_set = set(allow)
         except TypeError:
-            logger.warning(_ALLOW_NOT_HASHABLE_EVENT, path=str(settings_path))
+            log.warning(_ALLOW_NOT_HASHABLE_EVENT, path=str(settings_path))
             return False
         required_set = set(_REQUIRED_PERMISSIONS)
         if required_set.issubset(existing_set):
-            logger.debug("permissions.already_present", path=str(settings_path))
+            log.debug("permissions.already_present", path=str(settings_path))
             return False
 
         added = [perm for perm in _REQUIRED_PERMISSIONS if perm not in existing_set]
@@ -86,7 +86,7 @@ def inject_agent_permissions(claude_dir: Path) -> bool:
         _record_added_permissions(claude_dir, added)
         return True
     except OSError as exc:
-        logger.warning("permissions.inject_failed", path=str(settings_path), error=str(exc))
+        log.warning("permissions.inject_failed", path=str(settings_path), error=str(exc))
         return False
 
 
@@ -97,7 +97,7 @@ def _record_added_permissions(claude_dir: Path, added: list[str]) -> None:
         combined = sorted(set(_read_added_permissions(marker_path)) | set(added))
         marker_path.write_text(json.dumps({"added": combined}, indent=2) + "\n", encoding="utf-8")
     except OSError as exc:
-        logger.warning("permissions.record_added_failed", path=str(marker_path), error=str(exc))
+        log.warning("permissions.record_added_failed", path=str(marker_path), error=str(exc))
 
 
 def _read_added_permissions(marker_path: Path) -> list[str]:
@@ -117,7 +117,7 @@ def _unlink_marker(marker_path: Path) -> None:
     try:
         marker_path.unlink(missing_ok=True)
     except OSError:
-        logger.debug("Failed to remove the agent permissions marker file", exc_info=True)
+        log.debug("Failed to remove the agent permissions marker file", exc_info=True)
 
 
 def check_agent_permissions(claude_dir: Path) -> tuple[bool, list[str]]:
@@ -149,7 +149,7 @@ def check_agent_permissions(claude_dir: Path) -> tuple[bool, list[str]]:
         try:
             existing_set = set(allow)
         except TypeError:
-            logger.warning(_ALLOW_NOT_HASHABLE_EVENT, path=str(settings_path))
+            log.warning(_ALLOW_NOT_HASHABLE_EVENT, path=str(settings_path))
             return (False, _REQUIRED_PERMISSIONS.copy())
         required_set = set(_REQUIRED_PERMISSIONS)
         missing = sorted(required_set - existing_set)
@@ -193,7 +193,7 @@ def remove_agent_permissions(claude_dir: Path) -> PermissionRemovalResult:
             # Undecodable is not the same as absent or malformed: the entries SOVA added are
             # probably still in the file, so keep the marker that records them and report the
             # failure instead of letting every later uninstall become a no-op.
-            logger.warning("permissions.remove_unreadable", path=str(settings_path), error=str(exc))
+            log.warning("permissions.remove_unreadable", path=str(settings_path), error=str(exc))
             return PermissionRemovalResult.ERROR
 
         if not isinstance(data, dict):
@@ -212,7 +212,7 @@ def remove_agent_permissions(claude_dir: Path) -> PermissionRemovalResult:
             added_set = set(added)
             allow[:] = [p for p in allow if p not in added_set]
         except TypeError:
-            logger.warning(_ALLOW_NOT_HASHABLE_EVENT, path=str(settings_path))
+            log.warning(_ALLOW_NOT_HASHABLE_EVENT, path=str(settings_path))
             return PermissionRemovalResult.ERROR
 
         if len(allow) == original_len:
@@ -227,7 +227,7 @@ def remove_agent_permissions(claude_dir: Path) -> PermissionRemovalResult:
 
         settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     except OSError as exc:
-        logger.warning("permissions.remove_failed", path=str(settings_path), error=str(exc))
+        log.warning("permissions.remove_failed", path=str(settings_path), error=str(exc))
         return PermissionRemovalResult.ERROR
 
     _unlink_marker(marker_path)

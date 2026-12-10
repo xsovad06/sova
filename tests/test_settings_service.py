@@ -1733,7 +1733,7 @@ class TestJiraKeychainCredential:
         await _store_rows(project_dir, {"task_source.type": "jira", "task_source.jira_api_token": SENTINEL})
         with (
             patch("sova.llm.keyring_store.get_secret", return_value=None),
-            patch.object(loader.logger, "warning") as warning,
+            patch.object(loader.log, "warning") as warning,
         ):
             loader.load_config(project_dir)
         warning.assert_called_once()
@@ -1785,7 +1785,7 @@ class TestSmtpPasswordKeychainCredential:
         await _store_rows(tmp_path, {_SMTP_KEY: SENTINEL})
         with (
             patch("sova.llm.keyring_store.get_secret", return_value=None),
-            patch.object(loader.logger, "warning") as warning,
+            patch.object(loader.log, "warning") as warning,
         ):
             cfg = loader.load_config(tmp_path)
 
@@ -1840,7 +1840,7 @@ class TestSmtpPasswordKeychainCredential:
         await _store_rows(tmp_path, {_SMTP_KEY: "legacy-plain"})
         with (
             patch("sova.llm.keyring_store.get_secret") as get_secret,
-            patch.object(loader.logger, "warning") as warning,
+            patch.object(loader.log, "warning") as warning,
         ):
             cfg = loader.load_config(tmp_path)
 

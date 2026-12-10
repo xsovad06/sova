@@ -21,7 +21,7 @@ from sova.config.loader import load_config
 from sova.config.registry import list_projects
 from sova.utils.logging import get_logger
 
-_log = get_logger(component="awareness.dependency_health")
+log = get_logger(component="awareness.dependency_health")
 
 _QUERY_TIMEOUT_SECONDS = 15.0
 _MAX_CONCURRENT = 5
@@ -63,7 +63,7 @@ def _project_enabled(project_dir: Path) -> bool:
         cfg = load_config(project_dir)
         return cfg.dependency_health.enabled
     except Exception:  # noqa: BLE001 (config may fail for many reasons; fail closed to not-enabled)
-        _log.debug("dependency_health.config_load_failed", project_dir=str(project_dir), exc_info=True)
+        log.debug("dependency_health.config_load_failed", project_dir=str(project_dir), exc_info=True)
         return False
 
 
@@ -72,10 +72,10 @@ async def _safe_project_items(slug: str, project_dir: Path, sem: asyncio.Semapho
         try:
             return await asyncio.wait_for(_project_items(slug, project_dir), timeout=_QUERY_TIMEOUT_SECONDS)
         except TimeoutError:
-            _log.warning("dependency_health.query_timeout", slug=slug, exc_info=True)
+            log.warning("dependency_health.query_timeout", slug=slug, exc_info=True)
             return []
         except Exception:  # noqa: BLE001 (per-project isolation: one project's failure must not sink the briefing)
-            _log.warning("dependency_health.query_failed", slug=slug, exc_info=True)
+            log.warning("dependency_health.query_failed", slug=slug, exc_info=True)
             return []
 
 

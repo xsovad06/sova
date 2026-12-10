@@ -31,7 +31,7 @@ from sova.db.models import ProjectSetting
 from sova.db.session import _get_database_url, get_session
 from sova.utils.logging import get_logger
 
-logger = get_logger(component="config.db_loader")
+log = get_logger(component="config.db_loader")
 
 # The failures load_config() is expected to raise, its database read included; anything else is a bug and goes to
 # the dashboard's catch-all handler. A caller that handles a load failure itself catches this tuple, never a bare
@@ -126,7 +126,7 @@ def _rows_to_nested(rows: Any) -> dict[str, Any] | None:
         except (json.JSONDecodeError, TypeError):
             # Rendered text is documented user-facing troubleshooting guidance
             # (CLAUDE.md, docs/troubleshooting-config.md): keep it verbatim.
-            logger.warning(f"Skipping setting {row.key!r}: invalid JSON value")
+            log.warning(f"Skipping setting {row.key!r}: invalid JSON value")
             continue
         _set_nested(nested, row.key, value)
     return nested if nested else None
@@ -217,7 +217,7 @@ async def _swap_task_queue(project_dir: Path | None, rebuild: Callable[[Any], li
         if swapped:
             invalidate_config_cache(project_dir or Path.cwd())
             return updated
-        logger.info("db_loader.task_queue_swap_lost", attempt=_attempt + 1)
+        log.info("db_loader.task_queue_swap_lost", attempt=_attempt + 1)
     raise TaskQueueConflictError(f"supervisor.task_queue changed concurrently {_QUEUE_SWAP_ATTEMPTS} times")
 
 
@@ -266,7 +266,7 @@ async def load_task_queue(project_dir: Path | None) -> list[int]:
     if not isinstance(queue, list):
         return []
     if not all(type(x) is int and x > 0 for x in queue):
-        logger.warning("db_loader.task_queue_corrupted", queue=repr(queue))
+        log.warning("db_loader.task_queue_corrupted", queue=repr(queue))
         return []
     return queue
 
@@ -303,7 +303,7 @@ async def remove_from_task_queue(project_dir: Path | None, issue_ids: Collection
     kept = await _swap_task_queue(project_dir, rebuild)
     if kept is None:
         return []
-    logger.info("db_loader.task_queue_pruned", removed=removed, queue_size=len(kept))
+    log.info("db_loader.task_queue_pruned", removed=removed, queue_size=len(kept))
     return removed
 
 
@@ -416,14 +416,14 @@ def _save_with_immediate_lock(engine: Any, config: dict[str, Any], flat: dict[st
         try:
             conn.execute(text("SELECT 1 FROM project_settings LIMIT 0"))
         except (OperationalError, ProgrammingError):
-            logger.debug("db_loader.project_settings_table_missing")
+            log.debug("db_loader.project_settings_table_missing")
             return
 
         conn.execute(text("BEGIN IMMEDIATE"))
         try:
             row_count = conn.execute(text("SELECT COUNT(*) FROM project_settings")).fetchone()
             if row_count and row_count[0] > 0:
-                logger.debug("db_loader.migration_skipped_not_empty", row_count=row_count[0])
+                log.debug("db_loader.migration_skipped_not_empty", row_count=row_count[0])
                 conn.execute(text("ROLLBACK"))
                 return
 
@@ -446,7 +446,7 @@ def _save_within_transaction(
         try:
             conn.execute(text("SELECT 1 FROM project_settings LIMIT 0"))
         except (OperationalError, ProgrammingError):
-            logger.debug("db_loader.project_settings_table_missing")
+            log.debug("db_loader.project_settings_table_missing")
             return
 
         _write_flat_config(conn, config, flat, insert_only=insert_only)
@@ -474,7 +474,7 @@ def _save_config_to_db_sync(
     db_file = _sqlite_file(url)
     is_sqlite = url.get_backend_name() == "sqlite"
     if is_sqlite and (db_file is None or not db_file.exists()):
-        logger.debug("db_loader.db_file_missing", project_dir=str(project_dir))
+        log.debug("db_loader.db_file_missing", project_dir=str(project_dir))
         return
     if only_if_empty and not is_sqlite:
         # The atomic emptiness check is BEGIN IMMEDIATE, a SQLite statement. Say so rather than
@@ -499,7 +499,7 @@ def _save_config_to_db_sync(
             engine.dispose()
         touch_settings_stamp(project_dir)
     except Exception:  # noqa: BLE001 (config save is best-effort; the file-based config remains authoritative)
-        logger.warning("db_loader.save_sync_failed", exc_info=True)
+        log.warning("db_loader.save_sync_failed", exc_info=True)
 
 
 def _flatten_config_dict(config: dict[str, Any], prefix: str = "") -> dict[str, Any]:
@@ -579,7 +579,7 @@ def _warn_once(message: str) -> None:
         if message in _warned_once:
             return
         _warned_once.add(message)
-    logger.error(message)
+    log.error(message)
 
 
 @functools.lru_cache(maxsize=1)
@@ -723,7 +723,7 @@ def touch_settings_stamp(project_dir: Path | None) -> None:
         tmp.write_text(str(time.time_ns()), encoding="utf-8")
         os.replace(tmp, stamp)
     except OSError:
-        logger.warning("db_loader.settings_stamp_failed", exc_info=True)
+        log.warning("db_loader.settings_stamp_failed", exc_info=True)
         tmp.unlink(missing_ok=True)
 
 
@@ -798,7 +798,7 @@ def _is_db_confirmed_empty(project_dir: Path | str | None) -> bool:
         finally:
             engine.dispose()
     except Exception:  # noqa: BLE001 (fail-closed: docstring guarantees False on any error)
-        logger.debug("db_config.emptiness_probe_failed", exc_info=True)
+        log.debug("db_config.emptiness_probe_failed", exc_info=True)
         return False
 
 
@@ -835,7 +835,7 @@ def _read_setting_rows(project_dir: Path | str | None, *, flag_failure: bool) ->
     except Exception:  # noqa: BLE001 (fallback to file-based config on any DB failure; flagged for the cache)
         if flag_failure:
             _read_state.failed = True
-        logger.debug("db_loader.load_skipped", exc_info=True)
+        log.debug("db_loader.load_skipped", exc_info=True)
         return None
 
 

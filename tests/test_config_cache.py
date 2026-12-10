@@ -150,7 +150,7 @@ class TestEnvUrlReadsSameDatabaseAsWrites:
     def test_unsupported_dialect_warns_once_and_falls_back(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setenv("SOVA_DATABASE_URL", f"mysql+aiomysql://user:{SECRET}@host/db")
         messages: list[str] = []
-        monkeypatch.setattr(db_loader.logger, "error", messages.append)
+        monkeypatch.setattr(db_loader.log, "error", messages.append)
         assert _try_load_from_db(tmp_path) is None
         assert _try_load_from_db(tmp_path) is None
         assert len(messages) == 1
@@ -350,7 +350,7 @@ class TestConfigCache:
 
         monkeypatch.setattr("sqlalchemy.create_engine", locked)
         warnings: list[str] = []
-        monkeypatch.setattr(loader.logger, "warning", lambda event, **kw: warnings.append(event))
+        monkeypatch.setattr(loader.log, "warning", lambda event, **kw: warnings.append(event))
         assert load_config(project).base_branch == "one"
         assert warnings == ["loader.db_unreachable_serving_last_good_config"]
 
@@ -399,7 +399,7 @@ class TestConfigCache:
         monkeypatch.setattr(loader.time, "monotonic", lambda: clock[0])
         monkeypatch.setattr("sqlalchemy.create_engine", locked)
         warnings: list[str] = []
-        monkeypatch.setattr(loader.logger, "warning", lambda event, **kw: warnings.append(event))
+        monkeypatch.setattr(loader.log, "warning", lambda event, **kw: warnings.append(event))
         for _ in range(4):
             assert load_config(project).base_branch == "one"
         assert len(engines) == 1
@@ -448,7 +448,7 @@ class TestConfigCache:
         monkeypatch.setattr(loader.time, "monotonic", lambda: clock[0])
         monkeypatch.setattr("sqlalchemy.create_engine", locked)
         events: list[str] = []
-        monkeypatch.setattr(loader.logger, "warning", lambda event, **kw: events.append(event))
+        monkeypatch.setattr(loader.log, "warning", lambda event, **kw: events.append(event))
         assert load_config(tmp_path).base_branch == "main"  # no entry: non-DB layers
         clock[0] += db_loader.DB_FAILURE_BACKOFF_S + 1
         assert load_config(tmp_path).base_branch == "main"
@@ -607,7 +607,7 @@ class TestConfigCache:
         monkeypatch.setenv("SOVA_DATABASE_URL", "postgresql+asyncpg://u:pw@127.0.0.1:1/db")
         monkeypatch.setattr(db_loader, "_warned_once", set())
         errors: list[str] = []
-        monkeypatch.setattr(db_loader.logger, "error", lambda message, **kw: errors.append(message))
+        monkeypatch.setattr(db_loader.log, "error", lambda message, **kw: errors.append(message))
         db_loader._save_config_to_db_sync(tmp_path, {"github_repo": "a/b"}, only_if_empty=True)
         assert len(errors) == 1
         assert "SQLite" in errors[0]

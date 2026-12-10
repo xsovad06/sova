@@ -20,7 +20,7 @@ except ImportError:
     build = None  # type: ignore[assignment,misc]
     authenticate_google = None  # type: ignore[assignment,misc]
 
-_log = get_logger(component="awareness.gcal")
+log = get_logger(component="awareness.gcal")
 
 _IMMINENT_THRESHOLD_MINUTES = 30
 
@@ -34,7 +34,7 @@ class CalendarProvider(AwarenessProvider):
     async def is_configured(self) -> bool:
         """Check if Google Calendar API credentials are available with calendar scope."""
         if build is None or authenticate_google is None:
-            _log.debug("gcal.import_missing")
+            log.debug("gcal.import_missing")
             return False
 
         try:
@@ -48,15 +48,15 @@ class CalendarProvider(AwarenessProvider):
             scopes = getattr(creds, "scopes", [])
             required_scope = "https://www.googleapis.com/auth/calendar.readonly"
             if required_scope not in scopes:
-                _log.debug("gcal.missing_calendar_scope", scopes=scopes)
+                log.debug("gcal.missing_calendar_scope", scopes=scopes)
                 return False
 
             return True
         except (FileNotFoundError, ImportError):
-            _log.debug("gcal.credentials_unavailable", exc_info=True)
+            log.debug("gcal.credentials_unavailable", exc_info=True)
             return False
         except Exception:  # noqa: BLE001 (Google API client surfaces arbitrary transport and auth errors)
-            _log.warning("gcal.auth_check_failed", exc_info=True)
+            log.warning("gcal.auth_check_failed", exc_info=True)
             return False
 
     async def fetch_items(
@@ -75,13 +75,13 @@ class CalendarProvider(AwarenessProvider):
         try:
             creds = authenticate_google(self.config)
         except Exception:  # noqa: BLE001 (Google API client surfaces arbitrary transport and auth errors)
-            _log.warning("gcal.auth_failed", exc_info=True)
+            log.warning("gcal.auth_failed", exc_info=True)
             return []
 
         try:
             service = build("calendar", "v3", credentials=creds)
         except Exception:  # noqa: BLE001 (Google API client surfaces arbitrary transport and auth errors)
-            _log.warning("gcal.service_build_failed", exc_info=True)
+            log.warning("gcal.service_build_failed", exc_info=True)
             return []
 
         now_utc = datetime.now(timezone.utc)
@@ -120,11 +120,11 @@ class CalendarProvider(AwarenessProvider):
                         break
 
             except Exception:  # noqa: BLE001 (Google API client surfaces arbitrary transport and auth errors)
-                _log.warning("gcal.calendar_fetch_failed", calendar=calendar_id, exc_info=True)
+                log.warning("gcal.calendar_fetch_failed", calendar=calendar_id, exc_info=True)
                 continue
 
         items = _process_recurring_events(all_events, now)
-        _log.info("gcal.fetch_complete", total=len(items))
+        log.info("gcal.fetch_complete", total=len(items))
         return items
 
 
@@ -140,7 +140,7 @@ def _build_item(event: dict, now: datetime) -> AwarenessItem | None:
     start = event.get("start", {})
     start_dt = _parse_start_time(start)
     if start_dt is None:
-        _log.debug("gcal.invalid_start_time", event_id=event_id)
+        log.debug("gcal.invalid_start_time", event_id=event_id)
         return None
 
     is_all_day = "date" in start
