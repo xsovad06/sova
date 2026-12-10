@@ -66,4 +66,5 @@ One line per check; each pointer leads to the full rule, its exemptions and its 
 - **`cdn-integrity`**: every remote script or stylesheet in `sova/dashboard/templates/` needs `integrity`, `crossorigin` and an exact pinned version (full entry: docs/invariants.md).
 - **`structured-logging`**: added lines under `sova/` use `get_logger(component=...)`, never `logging.getLogger`; exempt with `# stdlib-logging: <reason>` (full entry: docs/invariants.md).
 - **`file-encoding`**: every `read_text()`/`write_text()` under `sova/` passes the literal `encoding="utf-8"`; exempt with `# file-encoding: <reason>` (full entry: docs/invariants.md).
+- **`logger-name`**: a module logger under `sova/` is named `log` (`log = get_logger(component=...)`), never `_log` or `logger`; exempt with `# logger-name: <reason>` (full entry: docs/invariants.md).
 - **New markdown subsections must not reuse a heading text already used elsewhere in the same file** (full entry: docs/invariants.md).

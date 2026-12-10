@@ -1,7 +1,8 @@
 """The whole-tree invariant scans run in `make lint` and CI's invariants job, not in pytest.
 
 `invariants/no-double-dash.sh --all` and `invariants/file-encoding.sh --all` used to run
-inside the suite (issue #1191 moved them: 33 s of a local run for the double-dash scan alone).
+inside the suite (issue #1191 moved them: 33 s of a local run for the double-dash scan alone);
+`invariants/logger-name.sh --all` joined them in #1387.
 Nothing else would notice if a later edit dropped them from both places, so this pins them.
 """
 
@@ -11,7 +12,11 @@ import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCANS = ("bash invariants/no-double-dash.sh --all .", "bash invariants/file-encoding.sh --all .")
+SCANS = (
+    "bash invariants/no-double-dash.sh --all .",
+    "bash invariants/file-encoding.sh --all .",
+    "bash invariants/logger-name.sh --all .",
+)
 
 
 def _make_target(name: str) -> tuple[list[str], list[str]]:
@@ -29,7 +34,7 @@ def _ci_job(name: str) -> str:
     return match.group(1)
 
 
-def test_lint_tree_runs_both_whole_tree_scans() -> None:
+def test_lint_tree_runs_every_whole_tree_scan() -> None:
     _prereqs, recipe = _make_target("lint-tree")
     assert recipe == list(SCANS)
 

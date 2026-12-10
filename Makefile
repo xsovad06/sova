@@ -79,9 +79,10 @@ lint-py: ## Ruff lint + format check
 lint-imports: ## Import layering contract (import-linter, pyproject.toml); CI runs the same command
 	$(LINT_IMPORTS)
 
-lint-tree: ## Whole-tree invariant scans (every tracked file, not just a diff); CI's invariants job runs the same two
+lint-tree: ## Whole-tree invariant scans (every tracked file, not just a diff); CI's invariants job runs the same target
 	bash invariants/no-double-dash.sh --all .
 	bash invariants/file-encoding.sh --all .
+	bash invariants/logger-name.sh --all .
 
 # A classic script is one a template loads with a plain <script src="/static/...">: the templates decide, so there is no
 # list to keep here. That is static/js/core/ (templates/_core_scripts.html), the corner widgets and the role editor;
