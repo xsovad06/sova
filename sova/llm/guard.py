@@ -14,7 +14,7 @@ import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from sova.config.loader import load_config
+from sova.config.models import ProjectConfig, SecurityConfig
 from sova.utils.log_dedup import warn_once
 from sova.utils.logging import get_logger
 
@@ -303,10 +303,14 @@ def scan_prompt(text: str, *, custom_deny_patterns: list[str] | None = None) -> 
     )
 
 
-def guard_prompt(prompt: str, *, untrusted_segments: Sequence[str] = ()) -> None:
+def guard_prompt(prompt: str, *, config: ProjectConfig | None, untrusted_segments: Sequence[str] = ()) -> None:
     """Check a prompt and raise PromptInjectionError if it exceeds the threshold.
 
-    When the guard is disabled via config, this is a no-op.
+    *config* is the calling project's config, as the invoke path loaded it for its ``cwd``: the guard reads no
+    config of its own, so on a hub a project is screened with its own ``security`` settings, never the process
+    working directory's. ``None`` means that load failed, and the built-in ``SecurityConfig`` defaults apply
+    with a warning: a broken config never turns the guard off. A project that disables the guard
+    (``security.prompt_guard = false``) makes this a no-op.
 
     ``untrusted_segments`` are data blocks embedded verbatim in *prompt* (a reviewed diff, for
     example). Each is removed by exact text before the scan, so a fixture string inside reviewed
@@ -315,13 +319,13 @@ def guard_prompt(prompt: str, *, untrusted_segments: Sequence[str] = ()) -> None
     verbatim removes nothing, so the whole prompt stays guarded (fail closed). The caller must only
     pass a segment for a call that reaches no tools (see ``invoke(tools=False)``).
     """
-    try:
-        config = load_config()
-    except Exception:  # noqa: BLE001 (config may fail for many reasons, guard is non-essential)
-        log.debug("guard_prompt: config load failed, guard bypassed", exc_info=True)
-        return
-
-    security = config.security
+    if config is None:
+        log.warning("guard.config_unavailable", fallback="built-in security defaults")
+        # model_construct takes the declared defaults and reads no environment: a malformed SOVA_SECURITY_* value
+        # (the likely reason the load failed) would make SecurityConfig() raise here instead of scanning.
+        security = SecurityConfig.model_construct()
+    else:
+        security = config.security
     if not security.prompt_guard:
         return
 
