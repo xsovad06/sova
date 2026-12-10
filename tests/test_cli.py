@@ -2396,9 +2396,30 @@ class TestDbCommand:
         result = runner.invoke(app, ["db", "backup", "--project", str(tmp_path)])
 
         assert result.exit_code == 0
-        backup_path = tmp_path / ".claude" / "sova.db.bak"
+        backup_path = tmp_path / ".claude" / "sova.db.manual"
         assert backup_path.exists()
         assert "Backup written to" in result.output
+
+    @pytest.mark.usefixtures("no_cli_provider_init")
+    def test_backup_leaves_the_pre_migration_slots_alone(self, tmp_path: Path, monkeypatch) -> None:
+        """Two manual backups rotate their own slots, never the pre-migration ``.db.bak`` pair (issue #1675)."""
+        import asyncio
+
+        from sova.cli.app import app
+        from sova.db.session import close_db, init_db
+
+        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
+        asyncio.run(init_db(project_dir=tmp_path))
+        asyncio.run(close_db())
+        claude_dir = tmp_path / ".claude"
+        (claude_dir / "sova.db.bak").write_bytes(b"pre-migration copy")
+
+        for _ in range(2):
+            assert runner.invoke(app, ["db", "backup", "--project", str(tmp_path)]).exit_code == 0
+
+        assert (claude_dir / "sova.db.bak").read_bytes() == b"pre-migration copy"
+        assert not (claude_dir / "sova.db.bak.1").exists()
+        assert (claude_dir / "sova.db.manual.1").exists()
 
     def test_backup_acquires_migration_lock(self, tmp_path: Path, monkeypatch) -> None:
         """A manual backup must be serialized with migration backup rotation, not race it."""

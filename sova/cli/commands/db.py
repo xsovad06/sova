@@ -89,8 +89,9 @@ async def _backup(*, project_dir: Path | None) -> None:
         console.print("[yellow]Nothing to back up: no database file exists yet, or it is empty.[/yellow]")
         raise typer.Exit(1)
 
+    # Its own slots: a manual backup must never rotate the pre-migration copies ``_run_migrations()`` keeps.
     async with db_session._migration_lock(url):
-        path = await db_session._backup_db(url)
+        path = await db_session._backup_db(url, backup_suffix=db_session.MANUAL_BACKUP_SUFFIX)
     if path is None:
         console.print("[yellow]Nothing to back up: no database file exists yet, or it is empty.[/yellow]")
         raise typer.Exit(1)

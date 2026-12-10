@@ -69,6 +69,23 @@ class ProjectNotResolvedError(RuntimeError):
     """
 
 
+# The pre-migration restore point ``_run_migrations()`` keeps (``sova.db.bak`` and ``sova.db.bak.1``), and the
+# separate slots ``sova db backup`` writes, so a manual backup never rotates a pre-migration copy out.
+PRE_MIGRATION_BACKUP_SUFFIX = ".db.bak"
+MANUAL_BACKUP_SUFFIX = ".db.manual"
+# Appended to the database's name (``sova.db.migrate.pending``): the stored revision of a migration that started
+# and has not finished, so only a retry of that failed attempt reuses the copy taken before it.
+MIGRATION_PENDING_SUFFIX = ".migrate.pending"
+
+
+class UnknownRevisionError(RuntimeError):
+    """The database's stored migration revision is one this code's migrations do not know.
+
+    A newer SOVA migrated the database; this checkout can neither upgrade nor downgrade it. Raised before any
+    backup is written, so a pre-migration slot is never filled with a copy this code cannot use.
+    """
+
+
 def _get_database_url(project_dir: Path | None = None, *, create_dirs: bool = True) -> str:
     """Resolve the database URL.
 
@@ -207,7 +224,7 @@ def _ensure_db_file_secured_before_open(db_path: Path) -> None:
         _secure_db_file(db_path)
 
 
-def _backup_db_sync(db_path: Path, *, backup_suffix: str = ".db.bak") -> Path:
+def _backup_db_sync(db_path: Path, *, backup_suffix: str = PRE_MIGRATION_BACKUP_SUFFIX) -> Path:
     """Write a WAL-consistent backup, keeping one prior generation.
 
     Uses ``sqlite3.Connection.backup()`` (the SQLite Online Backup API) rather
@@ -259,7 +276,7 @@ def _write_backup_sync(db_path: Path, dest_path: Path, *, read_only_source: bool
         source.close()
 
 
-async def _backup_db(url: str, *, backup_suffix: str = ".db.bak") -> Path | None:
+async def _backup_db(url: str, *, backup_suffix: str = PRE_MIGRATION_BACKUP_SUFFIX) -> Path | None:
     """Back up a SQLite database before migrations (or other destructive writes) apply."""
     db_path = _get_db_path_from_url(url)
     if db_path is None or not db_path.exists() or db_path.stat().st_size == 0:
@@ -271,6 +288,156 @@ async def _backup_db(url: str, *, backup_suffix: str = ".db.bak") -> Path | None
     backup = await asyncio.to_thread(_backup_db_sync, db_path, backup_suffix=backup_suffix)
     _secure_db_file(backup)
     return backup
+
+
+def _pre_migration_slot_at(db_path: Path, revision: str) -> Path | None:
+    """The pre-migration slot (``sova.db.bak``, then ``.bak.1``) holding a copy taken at *revision*, if any.
+
+    The revision is read from the backup itself (``inspect_backup()``), not from a sidecar record, so a slot
+    someone copied over or restored from is judged by what it holds. An unreadable or damaged slot never matches.
+    """
+    from sova.db.backup import RestoreError, inspect_backup
+
+    newest = db_path.with_suffix(PRE_MIGRATION_BACKUP_SUFFIX)
+    for slot in (newest, db_path.with_suffix(f"{PRE_MIGRATION_BACKUP_SUFFIX}.1")):
+        if not slot.exists():
+            continue
+        try:
+            if inspect_backup(slot).revision == revision:
+                return slot
+        except RestoreError:
+            _log.warning("db.pre_migration_backup_unreadable", path=str(slot), exc_info=True)
+    return None
+
+
+def _migration_pending_path(db_path: Path) -> Path:
+    return db_path.with_name(db_path.name + MIGRATION_PENDING_SUFFIX)
+
+
+def _database_identity(db_path: Path) -> str | None:
+    """The file identity (device and inode) of the database at *db_path*, or None when it cannot be read.
+
+    A database replaced by another file (``sova db restore``, a backup moved into place) has a new identity, so a
+    pending record written for the file it replaced no longer matches it.
+    """
+    try:
+        st = db_path.stat()
+    except OSError:
+        return None
+    return f"{st.st_dev}:{st.st_ino}"
+
+
+def _pending_migration_revision(db_path: Path) -> str | None:
+    """The stored revision of a migration that started on this database file and never finished, else None.
+
+    The record holds the revision and the identity of the database file it was written for. A record written for
+    another file (the database was replaced since), or one without an identity, is not this database's.
+    """
+    from sova.utils.files import read_text_or_none
+
+    text = read_text_or_none(_migration_pending_path(db_path))
+    if text is None:
+        return None
+    revision, _, identity = text.strip().partition("\n")
+    identity = identity.strip()
+    if not revision.strip() or not identity or identity != _database_identity(db_path):
+        return None
+    return revision.strip()
+
+
+def _mark_migration_pending(db_path: Path, revision: str) -> None:
+    identity = _database_identity(db_path)
+    if identity is None:
+        return
+    try:
+        _migration_pending_path(db_path).write_text(f"{revision}\n{identity}\n", encoding="utf-8")
+    except OSError:
+        # Non-fatal: without the record a retry takes a fresh backup instead of reusing this one.
+        _log.warning("db.migration_pending_unwritable", path=str(db_path), exc_info=True)
+
+
+def forget_migration_pending(db_path: Path) -> None:
+    """Remove *db_path*'s pending-migration record, so the next migration backs the database up afresh."""
+    try:
+        _migration_pending_path(db_path).unlink(missing_ok=True)
+    except OSError:
+        _log.warning("db.migration_pending_unremovable", path=str(db_path), exc_info=True)
+
+
+def _clear_migration_pending(url: str) -> None:
+    """Forget a pending migration: the database now runs at this code's head, after an upgrade or a rollback."""
+    db_path = _get_db_path_from_url(url)
+    if db_path is not None:
+        forget_migration_pending(db_path)
+
+
+async def _pre_migration_backup(url: str, revision: str | None) -> Path | None:
+    """Back up before migrations run, unless this is a retry of a failed migration from *revision*.
+
+    A start that fails mid-upgrade rolls back to the revision it started from, so the next start would otherwise
+    rotate the clean copy to ``.bak.1`` and then out, two failed starts later, replacing it with copies of
+    whatever the failed attempts left behind. While ``sova.db.migrate.pending`` records that unfinished attempt's
+    starting revision and a pre-migration slot holds a copy at it, retries write nothing, even when the failed
+    attempt applied some of its steps and the database now stands at a later revision (the clean copy is the one
+    taken before the first attempt, not one of the partly migrated states after it). The record is removed once the
+    database runs at this code's head, and is bound to the database file it was written for and removed by ``sova db
+    restore``, so a database that comes back to *revision* later (a restore, or a rollback to the older release) is
+    backed up afresh instead of trusting a copy that predates everything written since. A release older than the
+    record cannot remove it, so rows that release writes at *revision* before the next upgrade are not in the reused
+    copy. A start at a different revision rotates the earlier copy to ``.bak.1`` rather than overwriting it. An
+    unversioned (pre-Alembic) database is always backed up before its stamp. None for a non-SQLite database or
+    an empty file.
+    """
+    db_path = _get_db_path_from_url(url)
+    if db_path is None:
+        return None
+    pending = await asyncio.to_thread(_pending_migration_revision, db_path) if revision is not None else None
+    if pending is not None:
+        # The unfinished attempt may have applied some of its steps, so *revision* can be past *pending*: the copy
+        # at *pending* is still the clean one, and the record stays at it until the database reaches head.
+        kept = await asyncio.to_thread(_pre_migration_slot_at, db_path, pending)
+        if kept is not None:
+            _log.info("db.pre_migration_backup_kept", path=str(kept), revision=revision, pending_revision=pending)
+            return kept
+    backup = await _backup_db(url)
+    if backup is not None:
+        _log.info("db.pre_migration_backup_written", path=str(backup), revision=revision)
+    if revision is not None:
+        await asyncio.to_thread(_mark_migration_pending, db_path, revision)
+    return backup
+
+
+def _refuse_unknown_revision(url: str, revision: str, head: str | None, project_dir: Path | None = None) -> None:
+    """Raise ``UnknownRevisionError`` when this code's migrations do not know *revision*.
+
+    Upgrading from it would fail inside Alembic with a bare "Can't locate revision", after a backup had already
+    rotated a pre-migration slot, so the check runs first and names both revisions and the way back. The restore
+    command names the project it restores into (*project_dir*, else the project whose ``.claude/`` holds the
+    database), since ``sova db restore`` otherwise picks the database of the directory it is run from.
+    """
+    import shlex
+
+    from sova.db.backup import classify_revision
+
+    if classify_revision(revision) != "newer":
+        return
+    db_path = _get_db_path_from_url(url)
+    if db_path is not None:
+        if project_dir is None and db_path.name == _DB_FILENAME and db_path.parent.name == _PROJECT_STATE_DIR:
+            project_dir = db_path.parent.parent
+        command = f"sova db restore {shlex.quote(str(db_path.with_suffix(PRE_MIGRATION_BACKUP_SUFFIX)))}"
+        if project_dir is not None:
+            command += f" --project {shlex.quote(str(project_dir))}"
+        way_back = (
+            "Run the SOVA release that migrated it, or stop the server and restore a backup taken before that "
+            f"upgrade: {command}"
+        )
+    else:
+        way_back = "Run the SOVA release that migrated it, or restore the database from a backup taken before it."
+    raise UnknownRevisionError(
+        f"The database is at migration {revision}, which this SOVA does not know (its newest migration is "
+        f"{head}): a newer SOVA migrated it. {way_back}"
+    )
 
 
 _ALEMBIC_HEAD_CACHE: str | None = None
@@ -510,17 +677,23 @@ async def _run_migrations(engine, project_dir: Path | None = None) -> bool:
 
     # Fast path: DB is already at migration head, skip the upgrade entirely.
     # This saves ~300ms of Alembic script loading on every server restart.
-    if has_alembic:
+    if current_version is not None:
         head = _get_alembic_head(alembic_cfg)
         if head is not None and current_version == head:
+            _clear_migration_pending(str(engine.url))
             await _report_schema_drift(engine, head)
             return False  # Already at head, no DDL needed
+        # Before any backup: a revision from newer code cannot be migrated, and must not rotate a slot either.
+        # A database with no other table holds no data to protect and still self-heals (case 1).
+        if has_tables:
+            _refuse_unknown_revision(str(engine.url), current_version, head, project_dir)
 
-    backup_path = await _backup_db(str(engine.url))
-    if backup_path is not None:
-        _log.info("db.pre_migration_backup_written", path=backup_path)
+    # A database with no tables (case 1) holds nothing a backup could restore.
+    if has_tables:
+        await _pre_migration_backup(str(engine.url), current_version)
 
     await _upgrade_or_create(engine, alembic_cfg, has_tables=has_tables, has_alembic=has_alembic)
+    _clear_migration_pending(str(engine.url))
     return True  # DDL was executed
 
 

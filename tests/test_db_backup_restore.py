@@ -469,7 +469,7 @@ class TestRestoreCommand:
         _make_db(db, ["lost"])
         db.with_name("sova.db-shm").write_bytes(b"stale")
 
-        result = self._invoke(str(db.with_suffix(".db.bak")), "--project", str(tmp_path))
+        result = self._invoke(str(db.with_suffix(".db.manual")), "--project", str(tmp_path))
 
         assert result.exit_code == 0, result.output
         assert _rows(db) == ["kept"]
