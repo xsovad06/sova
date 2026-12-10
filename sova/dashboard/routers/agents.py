@@ -46,7 +46,7 @@ from sova.dashboard.services.work_refresh_service import (
 )
 from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX, PANEL_LIMIT_DEFAULT
 from sova.db.models import TaskRun
-from sova.db.session import get_session
+from sova.db.session import ProjectNotResolvedError, get_session
 from sova.llm.backends import TIER_NAMES
 from sova.runs import approval as agent_approval
 from sova.runs import lifecycle as agent_lifecycle
@@ -944,21 +944,28 @@ async def stop_agent(run_id: int, project_dir: ActiveProject) -> dict:
     A run the dashboard did not start (``sova run`` in a terminal, another server) is not in its pool, so
     the stop cannot reach it: that answers 409 with the reason, never a silent success.
     """
-    issue, pr = await _run_issue_and_pr(run_id)
+    issue, pr = await _run_issue_and_pr(run_id, project_dir)
     async with tracked_action(project_dir, kind="stop", label="Stopping", issue=issue, pr=pr) as action:
         result = await agent_lifecycle.stop_agent(run_id=run_id)
         if result.get("status") == "not_found":
-            raise HTTPException(status_code=409, detail=await _unstoppable_reason(run_id))
+            raise HTTPException(status_code=409, detail=await _unstoppable_reason(run_id, project_dir))
         action.message = "Stopped"
     return result
 
 
-async def _run_issue_and_pr(run_id: int) -> tuple[int | None, int | None]:
-    """The issue and PR a run works on, for labelling its action; (None, None) when the lookup fails."""
+async def _run_issue_and_pr(run_id: int, project_dir: Path) -> tuple[int | None, int | None]:
+    """The issue and PR a run works on, for labelling its action; (None, None) when the lookup fails.
+
+    Opening the project's database can first create and migrate it, so a failure there (an unwritable project
+    directory, a migration error) is caught too: a lookup failure must never turn the stop or approval into a 500,
+    except an unresolved project (a programming error, re-raised).
+    """
     try:
-        async with await get_session() as session:
+        async with await get_session(project_dir) as session:
             run = await session.get(TaskRun, run_id)
-    except SQLAlchemyError:
+    except ProjectNotResolvedError:
+        raise  # a programming error (the explicit project was dropped), never a degraded label
+    except Exception:  # noqa: BLE001 (opening or initialising the database may fail in any way; the label is optional)
         log.warning("agents.stop_run_lookup_failed", run_id=run_id, exc_info=True)
         return None, None
     if run is None:
@@ -966,12 +973,14 @@ async def _run_issue_and_pr(run_id: int) -> tuple[int | None, int | None]:
     return _issue_number(run.issue_number), run.pr_number
 
 
-async def _unstoppable_reason(run_id: int) -> str:
-    """Why the dashboard cannot stop a run its pool does not hold."""
+async def _unstoppable_reason(run_id: int, project_dir: Path) -> str:
+    """Why the dashboard cannot stop a run its pool does not hold; the generic reason when the lookup fails."""
     try:
-        async with await get_session() as session:
+        async with await get_session(project_dir) as session:
             run = await session.get(TaskRun, run_id)
-    except SQLAlchemyError:
+    except ProjectNotResolvedError:
+        raise  # a programming error (the explicit project was dropped), never the generic reason
+    except Exception:  # noqa: BLE001 (opening or initialising the database may fail in any way; the 409 must stand)
         log.warning("agents.stop_reason_lookup_failed", run_id=run_id, exc_info=True)
         return f"The dashboard is not running run {run_id}, so it cannot stop it"
     if run is None:
@@ -994,11 +1003,11 @@ async def _unstoppable_reason(run_id: int) -> str:
 )
 async def resume_from_approval(run_id: int, project_dir: ActiveProject) -> dict:
     """Resume a paused pipeline run after human approval."""
-    issue, pr = await _run_issue_and_pr(run_id)
+    issue, pr = await _run_issue_and_pr(run_id, project_dir)
     async with tracked_action(
         project_dir, kind="approve", label="Approving and starting", issue=issue, pr=pr
     ) as action:
-        result = await agent_approval.resume_from_approval(run_id)
+        result = await agent_approval.resume_from_approval(run_id, project_dir)
         if result.get("error") == "not_found":
             raise HTTPException(status_code=404, detail=result["detail"])
         if result.get("error") == "conflict":

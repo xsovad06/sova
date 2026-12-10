@@ -166,7 +166,9 @@ async def approve_spec(issue_number: str, project_dir: ActiveProject, req: Appro
         raise HTTPException(status_code=404, detail=result["error"])
 
     # Transition the researcher's TaskRun from awaiting_approval to done
-    updated_run_id = await agent_approval.complete_awaiting_approval_by_issue(issue_number, "done")
+    updated_run_id = await agent_approval.complete_awaiting_approval_by_issue(
+        issue_number, "done", project_dir=project_dir
+    )
     if updated_run_id:
         log.info("spec.approve.taskrun_completed", issue=issue_number, run_id=updated_run_id)
 
@@ -226,7 +228,9 @@ async def revise_spec(issue_number: str, project_dir: ActiveProject) -> dict:
 
         # Transition the researcher's TaskRun from awaiting_approval to rejected (spec sent back), only once the
         # revision started: a refused start leaves the run awaiting approval, matching the issue's restored state.
-        updated_run_id = await agent_approval.complete_awaiting_approval_by_issue(issue_number, "rejected")
+        updated_run_id = await agent_approval.complete_awaiting_approval_by_issue(
+            issue_number, "rejected", project_dir=project_dir
+        )
         if updated_run_id:
             log.info("spec.revise.taskrun_rejected", issue=issue_number, run_id=updated_run_id)
         handoff_store.clear_handoff(project_dir=project_dir, issue=issue_number)
@@ -237,7 +241,9 @@ async def revise_spec(issue_number: str, project_dir: ActiveProject) -> dict:
 async def skip_spec(issue_number: str, project_dir: ActiveProject) -> dict:
     """Skip spec review and proceed to development."""
     # Transition the researcher's TaskRun from awaiting_approval to done
-    updated_run_id = await agent_approval.complete_awaiting_approval_by_issue(issue_number, "done")
+    updated_run_id = await agent_approval.complete_awaiting_approval_by_issue(
+        issue_number, "done", project_dir=project_dir
+    )
     if updated_run_id:
         log.info("spec.skip.taskrun_completed", issue=issue_number, run_id=updated_run_id)
 
@@ -259,7 +265,9 @@ async def reject_spec(issue_number: str, project_dir: ActiveProject) -> dict:
         raise HTTPException(status_code=404, detail=result["error"])
 
     # Transition the researcher's TaskRun from awaiting_approval to rejected
-    updated_run_id = await agent_approval.complete_awaiting_approval_by_issue(issue_number, "rejected")
+    updated_run_id = await agent_approval.complete_awaiting_approval_by_issue(
+        issue_number, "rejected", project_dir=project_dir
+    )
     if updated_run_id:
         log.info("spec.reject.taskrun_rejected", issue=issue_number, run_id=updated_run_id)
 
