@@ -2246,7 +2246,7 @@ class TestReviewerRole:
             result = await ReviewerRole().execute(ctx)
 
         assert result.success, result.error
-        assert "**Issue**: PR #60" in mock_invoke.call_args.args[0]
+        assert '">\nPR #60\n</issue_title id="' in mock_invoke.call_args.args[0]
 
     @pytest.mark.parametrize(("force", "reviewed"), [(False, False), (True, True)])
     async def test_execute_issue_less_pr_requires_open_pr(self, tmp_path: Path, force: bool, reviewed: bool) -> None:

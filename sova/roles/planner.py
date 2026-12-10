@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters.base import Task, TaskState
 from sova.adapters.label_catalog import AREA_CHOICES
+from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
 from sova.core.planning import PLANNER_PRIORITY_CHOICES
 from sova.ipc.handoff import (
@@ -28,6 +29,7 @@ from sova.llm.client import runs_as_role
 from sova.roles.base import AgentRole, RoleResult, TaskAssessment
 from sova.utils.json import extract_json
 from sova.utils.logging import get_logger
+from sova.utils.prompt_quoting import TRACKER_TEXT_NOTE, quote_block
 
 log = get_logger(component="role.planner")
 
@@ -93,6 +95,20 @@ If no new tasks are needed, return an empty array: []
 """
 
 
+def build_planning_prompt(config: ProjectConfig, project_name: str, open_issues: list[Task], vision: str) -> str:
+    """The planning prompt, with the open-issue titles quoted as tracker text."""
+    issue_lines = "\n".join(f"- #{t.id}: {t.title} [{t.state}]" for t in open_issues) or "(no open issues)"
+    return _PLANNING_PROMPT.format(
+        repo=config.github_repo or project_name,
+        base_branch=config.base_branch,
+        task_source=config.task_source.type,
+        open_issues=f"{TRACKER_TEXT_NOTE}\n\n{quote_block('open_issues', issue_lines)}",
+        vision=vision or "(no VISION.md found)",
+        priority_levels=" | ".join(f'"{level}"' for level in PLANNER_PRIORITY_CHOICES),
+        component_levels=" | ".join(f'"{area}"' for area in AREA_CHOICES),
+    )
+
+
 class PlannerRole(AgentRole):
     name = "planner"
     description = "Analyze project and propose new tasks"
@@ -119,19 +135,8 @@ class PlannerRole(AgentRole):
         open_issues = await self._gather_open_issues(ctx)
         vision = self._read_vision(ctx)
 
-        # Build prompt
         valid_issues = [t for t in open_issues if hasattr(t, "id") and hasattr(t, "title") and hasattr(t, "state")]
-        issue_lines = "\n".join(f"- #{t.id}: {t.title} [{t.state}]" for t in valid_issues) or "(no open issues)"
-
-        prompt = _PLANNING_PROMPT.format(
-            repo=ctx.config.github_repo or ctx.project_dir.name,
-            base_branch=ctx.config.base_branch,
-            task_source=ctx.config.task_source.type,
-            open_issues=issue_lines,
-            vision=vision or "(no VISION.md found)",
-            priority_levels=" | ".join(f'"{level}"' for level in PLANNER_PRIORITY_CHOICES),
-            component_levels=" | ".join(f'"{area}"' for area in AREA_CHOICES),
-        )
+        prompt = build_planning_prompt(ctx.config, ctx.project_dir.name, valid_issues, vision)
 
         # Invoke LLM (no explicit timeout: inherits cfg.llm.cli_timeout via _resolve_timeout())
         try:

@@ -21,6 +21,7 @@ from sova.utils.formatting import truncate
 from sova.utils.gh import CLOSES_RE, CLOSING_KEYWORDS, CLOSING_SEPARATOR, INLINE_CODE_RE
 from sova.utils.logging import get_logger
 from sova.utils.markdown import close_unterminated_fence, mask_fenced_blocks, upsert_section
+from sova.utils.prompt_quoting import TRACKER_TEXT_NOTE, quote_block
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -86,13 +87,9 @@ your output, by tooling.
 ---
 What was requested (Issue #{issue_number}):
 
-<issue_title>
-{issue_title}
-</issue_title>
+{issue_title_block}
 
-<issue_body>
-{issue_body}
-</issue_body>
+{issue_body_block}
 
 """
 
@@ -104,21 +101,15 @@ Do NOT use "Closes #N", "Fixes #N", or "Resolves #N" syntax.
 ---
 What was requested ({jira_key}):
 
-<issue_title>
-{issue_title}
-</issue_title>
+{issue_title_block}
 
-<issue_body>
-{issue_body}
-</issue_body>
+{issue_body_block}
 
 """
 
 _PR_BODY_NO_ISSUE_SECTION = """
 ---
-<issue_title>
-Task: {issue_title}
-</issue_title>
+{issue_title_block}
 
 """
 
@@ -232,21 +223,25 @@ def build_prompt(
     """
     ts = ctx.config.task_source
     request_title = request_title and not ts.is_jira
-
     if ctx.has_issue:
         truncated_body = truncate(issue_body or "(no description)", max_length=_ISSUE_BODY_EXCERPT_LIMIT)
+        # Tracker text: nonce-quoted, so a title or body cannot close its own block and speak as the prompt.
+        title_block = quote_block("issue_title", task_title)
+        body_block = quote_block("issue_body", truncated_body)
         if ts.is_jira:
             jira_key = ts.jira_issue_key(ctx.issue_number)
             jira_link = _jira_ticket_link(ts, ctx.issue_number)
             middle = _PR_BODY_ISSUE_SECTION_JIRA.format(
-                jira_link=jira_link, jira_key=jira_key, issue_title=task_title, issue_body=truncated_body
+                jira_link=jira_link, jira_key=jira_key, issue_title_block=title_block, issue_body_block=body_block
             )
         else:
             middle = _PR_BODY_ISSUE_SECTION_GITHUB.format(
-                issue_number=ctx.issue_number, issue_title=task_title, issue_body=truncated_body
+                issue_number=ctx.issue_number, issue_title_block=title_block, issue_body_block=body_block
             )
     else:
-        middle = _PR_BODY_NO_ISSUE_SECTION.format(issue_title=task_title)
+        middle = _PR_BODY_NO_ISSUE_SECTION.format(issue_title_block=quote_block("issue_title", f"Task: {task_title}"))
+
+    middle = f"{TRACKER_TEXT_NOTE}\n{middle}"
 
     output_instruction = _OUTPUT_BODY_THEN_EXTRA_INSTRUCTION if request_title else _OUTPUT_ONLY_BODY_INSTRUCTION
     prompt = (

@@ -14,6 +14,7 @@ from sova.core.context import ExecutionContext
 from sova.core.planning import PlanResult, ProjectScanResult
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.utils.logging import get_logger
+from sova.utils.prompt_quoting import TRACKER_TEXT_NOTE, quote_block
 from sova.utils.shell import run
 
 log = get_logger(component="step.scan_project")
@@ -60,10 +61,15 @@ def _build_raw_summary(scan: ProjectScanResult) -> str:
     parts: list[str] = []
 
     parts.append(f"## Open Issues ({len(scan.open_issues)})")
+    issue_lines: list[str] = []
     for issue in scan.open_issues[:50]:
         labels = ", ".join(issue.get("labels", []))
         label_str = f" [{labels}]" if labels else ""
-        parts.append(f"- #{issue.get('number', '?')}: {issue.get('title', 'untitled')}{label_str}")
+        issue_lines.append(f"- #{issue.get('number', '?')}: {issue.get('title', 'untitled')}{label_str}")
+    if issue_lines:
+        # Issue titles are tracker text, and this summary is the task-generation prompt's input.
+        parts.append(TRACKER_TEXT_NOTE)
+        parts.append(quote_block("open_issues", "\n".join(issue_lines)))
 
     parts.append(f"\n## Recent Commits ({len(scan.recent_commits)})")
     for commit in scan.recent_commits:
