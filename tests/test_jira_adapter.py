@@ -882,6 +882,22 @@ class TestListTasks:
 
 class TestListTasksFiltering:
     @respx.mock
+    @pytest.mark.parametrize(("milestone", "expected"), [("v2", True), ("", False)])
+    async def test_milestone_filter_becomes_a_fix_version_predicate(self, milestone: str, expected: bool) -> None:
+        adapter = JiraAdapter(
+            base_url="https://test.atlassian.net",
+            email="test@example.com",
+            api_token="test-token",
+            project_key="TEST",
+        )
+        route = respx.post("https://test.atlassian.net/rest/api/3/search/jql").mock(
+            return_value=Response(200, json={"issues": []}),
+        )
+        await adapter.list_tasks(TaskFilters(state="open", milestone=milestone))
+        body = json.loads(route.calls[0].request.content)
+        assert ('fixVersion = "v2"' in body["jql"]) is expected
+
+    @respx.mock
     async def test_component_filter_in_jql(self) -> None:
         adapter = JiraAdapter(
             base_url="https://test.atlassian.net",

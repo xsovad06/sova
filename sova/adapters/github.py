@@ -13,6 +13,7 @@ from sova.adapters.base import (
     AdapterError,
     Milestone,
     NativeRelationships,
+    OriginCheck,
     PRReview,
     Task,
     TaskAdapter,
@@ -21,7 +22,7 @@ from sova.adapters.base import (
 )
 from sova.adapters.label_catalog import LABEL_CATALOG, REQUIRED_LABELS
 from sova.adapters.priority import Priority
-from sova.utils.gh import is_bot_author, resolve_gh_env
+from sova.utils.gh import TRUSTED_AUTHOR_ASSOCIATIONS, is_bot_author, resolve_gh_env, same_login
 from sova.utils.logging import get_logger
 from sova.utils.shell import ShellResult, run
 
@@ -75,6 +76,19 @@ _STATE_TO_BOARD_NAMES: dict[TaskState, list[str]] = {
 # can therefore resolve to a merged PR even though ``gh issue list`` correctly
 # excludes PRs.  Both tracker states are terminal from SOVA's perspective.
 _TERMINAL_TASK_STATES = {"CLOSED", "MERGED"}
+
+# The fields every issue read asks ``gh`` for (``_parse_issue()`` reads them). ``gh`` has no author association field.
+_ISSUE_FIELDS = "number,title,body,state,labels,assignees,author,milestone,url,createdAt"
+# Issues one paginated read returns at most (gh's own ceiling for --limit); reaching it is logged, not silent.
+_PAGINATE_LIMIT = 5000
+# Issues per author association query (one GraphQL alias each, one scalar field per alias).
+_ORIGIN_CHUNK = 100
+# Labelled events read per issue when checking who applied the accept label (the latest one decides).
+_LABEL_EVENT_PAGE = 100
+# Pages of labeled events read before the applier is reported unreadable (held, retried), never guessed.
+_LABEL_EVENT_MAX_PAGES = 10
+# Repository roles that may label an existing issue, so a label one of them applied is a maintainer's decision.
+_LABELING_ROLES = frozenset({"admin", "maintain", "write", "triage"})
 
 # Issues per native relationship query (one GraphQL alias each), and relationships read per issue and kind.
 # A longer relationship list is not paged: its issue is reported unverified rather than cut to one page.
@@ -172,12 +186,12 @@ class GitHubAdapter(TaskAdapter):
             "--state",
             filters.state,
             "--json",
-            "number,title,body,state,labels,assignees,milestone,url,createdAt",
+            _ISSUE_FIELDS,
         ]
 
         if filters.paginate:
             args.append("--limit")
-            args.append("5000")
+            args.append(str(_PAGINATE_LIMIT))
         else:
             args.append("--limit")
             args.append(str(filters.limit))
@@ -201,7 +215,129 @@ class GitHubAdapter(TaskAdapter):
             msg = f"Failed to parse issue list from {self.repo}: {e}"
             raise AdapterError(msg) from e
 
-        return [_parse_issue(issue) for issue in issues]
+        if filters.paginate and len(issues) >= _PAGINATE_LIMIT:
+            log.warning("list_tasks.paginate_ceiling", repo=self.repo, limit=_PAGINATE_LIMIT)
+        tasks = [_parse_issue(issue) for issue in issues]
+        if filters.with_origin and tasks:
+            await self._fill_author_associations(tasks)
+        return tasks
+
+    async def _fill_author_associations(self, tasks: list[Task]) -> None:
+        """Set each task's ``author_association``; one that cannot be read stays empty (unknown), and is logged."""
+        owner, name = self._owner_and_name()
+        by_number = {int(t.id): t for t in tasks if t.id.isdigit()}
+        numbers = sorted(by_number)
+        for start in range(0, len(numbers), _ORIGIN_CHUNK):
+            chunk = numbers[start : start + _ORIGIN_CHUNK]
+            aliases = " ".join(f"i{n}: issue(number: {n}) {{ authorAssociation }}" for n in chunk)
+            query = (
+                f"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {aliases} }} }}"
+            )
+            result = await self._gh(
+                "api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}"
+            )
+            repository = _graphql_repository(result)
+            if repository is None:
+                log.warning("author_association.failed", issues=len(chunk), stderr=(result.stderr or "")[:200])
+                continue
+            for number in chunk:
+                node = repository.get(f"i{number}")
+                association = node.get("authorAssociation") if isinstance(node, dict) else None
+                if isinstance(association, str):
+                    by_number[number].author_association = association
+
+    def _owner_and_name(self) -> tuple[str, str]:
+        return self.repo.split("/", 1) if "/" in self.repo else (self.github_user, self.repo)
+
+    async def check_origin(self, task: Task, *, accept_label: str) -> OriginCheck:
+        """Trusted when the author is ``github_user`` or an OWNER, MEMBER or COLLABORATOR, or a maintainer applied
+        *accept_label*.
+
+        Only an account with triage access or higher can label an existing issue, except through an issue
+        template, which applies its labels in the author's name: so the label counts only when its latest
+        ``labeled`` event was made by ``github_user`` or by an account that holds such a role. Anything that
+        cannot be read is untrusted.
+        """
+        if task.author and self.github_user and same_login(task.author, self.github_user):
+            return OriginCheck(trusted=True, reason="opened by github_user")
+        association = task.author_association or "unknown"
+        if association in TRUSTED_AUTHOR_ASSOCIATIONS:
+            return OriginCheck(trusted=True, reason=f"author_association={association}")
+        untrusted = OriginCheck(trusted=False, reason=f"author_association={association}")
+        wanted = accept_label.casefold()
+        if not wanted or wanted not in {label.casefold() for label in task.labels}:
+            return untrusted
+        actor = await self._label_actor(task.id, accept_label)
+        if actor is None:
+            return OriginCheck(
+                trusted=False, reason=f"{untrusted.reason}, {accept_label} applier could not be read (held, retried)"
+            )
+        if not actor:
+            return OriginCheck(
+                trusted=False, reason=f"{untrusted.reason}, {accept_label} applied by an unknown account"
+            )
+        if self.github_user and same_login(actor, self.github_user):
+            return OriginCheck(trusted=True, reason=f"{accept_label} applied by {actor}")
+        can_label = await self._can_label(actor)
+        if can_label is None:
+            return OriginCheck(
+                trusted=False,
+                reason=f"{untrusted.reason}, {actor}'s role could not be read (held, retried)",
+            )
+        if can_label:
+            return OriginCheck(trusted=True, reason=f"{accept_label} applied by {actor}")
+        return OriginCheck(trusted=False, reason=f"{untrusted.reason}, {accept_label} applied by {actor}")
+
+    async def _label_actor(self, task_id: str, label: str) -> str | None:
+        """The login that last applied *label* to issue *task_id*: ``""`` if no event names it, None if unreadable.
+
+        Reads the labeled events newest page first and stops at the first page that names the label, so an issue
+        with more labeled events than one page still finds the acceptance event.
+        """
+        owner, name = self._owner_and_name()
+        query = (
+            "query($owner: String!, $name: String!, $number: Int!, $before: String) {"
+            " repository(owner: $owner, name: $name) { issue(number: $number) {"
+            f" timelineItems(itemTypes: [LABELED_EVENT], last: {_LABEL_EVENT_PAGE}, before: $before) {{"
+            " pageInfo { hasPreviousPage startCursor }"
+            " nodes { ... on LabeledEvent { label { name } actor { login } } } } } } }"
+        )
+        wanted = label.casefold()
+        cursor = ""
+        for _ in range(_LABEL_EVENT_MAX_PAGES):
+            args = ["api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}"]
+            args += ["-F", f"number={task_id}"]
+            if cursor:
+                args += ["-f", f"before={cursor}"]
+            result = await self._gh(*args)
+            repository = _graphql_repository(result)
+            issue = repository.get("issue") if repository else None
+            timeline = issue.get("timelineItems") if isinstance(issue, dict) else None
+            nodes = timeline.get("nodes") if isinstance(timeline, dict) else None
+            if not isinstance(nodes, list):
+                log.warning("label_actor.failed", issue=task_id, stderr=(result.stderr or "")[:200])
+                return None
+            for node in reversed(nodes):
+                if isinstance(node, dict) and str((node.get("label") or {}).get("name") or "").casefold() == wanted:
+                    return str((node.get("actor") or {}).get("login") or "")
+            page_info = timeline.get("pageInfo")
+            cursor = str(page_info.get("startCursor") or "") if isinstance(page_info, dict) else ""
+            if not cursor or not page_info.get("hasPreviousPage"):
+                return ""
+        log.warning("label_actor.too_many_events", issue=task_id)
+        return None
+
+    async def _can_label(self, login: str) -> bool | None:
+        """Whether *login* holds a repository role that may label an issue; None when it cannot be read."""
+        result = await self._gh("api", f"repos/{self.repo}/collaborators/{quote(login, safe='')}/permission")
+        try:
+            role = str(json.loads(result.stdout).get("role_name") or "") if result.success else ""
+        except (json.JSONDecodeError, AttributeError):
+            role = ""
+        if not role:
+            log.warning("label_actor.permission_unreadable", login=login, stderr=(result.stderr or "")[:200])
+            return None
+        return role in _LABELING_ROLES
 
     async def get_task(self, task_id: str) -> Task:
         result = await self._gh(
@@ -211,7 +347,7 @@ class GitHubAdapter(TaskAdapter):
             "--repo",
             self.repo,
             "--json",
-            "number,title,body,state,labels,assignees,milestone,url,createdAt",
+            _ISSUE_FIELDS,
         )
         if not result.success:
             raise RuntimeError(f"Failed to fetch issue #{task_id}: {result.stderr[:200]}")
@@ -1245,6 +1381,19 @@ def _is_epic_label(name: str) -> bool:
     return name.lower().strip() == _EPIC_LABEL
 
 
+def _graphql_repository(result: ShellResult) -> dict | None:
+    """The ``data.repository`` object of a ``gh api graphql`` answer, or None when there is none.
+
+    A partial answer (one alias not found) exits non-zero but still carries the data for the other aliases.
+    """
+    try:
+        data = json.loads(result.stdout)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    repository = (data.get("data") or {}).get("repository") if isinstance(data, dict) else None
+    return repository if isinstance(repository, dict) else None
+
+
 def _errored_aliases(errors: object) -> set[str] | None:
     """The query aliases a GraphQL ``errors`` list names, or None when an error names no alias."""
     if errors is None:
@@ -1270,6 +1419,7 @@ def _parse_issue(data: dict) -> Task:
 
     milestone_data = data.get("milestone")
     milestone = milestone_data["title"] if milestone_data else ""
+    author = str((data.get("author") or {}).get("login") or "")
 
     # Closed issues and merged PR dependency references are DONE regardless of labels.
     if data.get("state") in _TERMINAL_TASK_STATES:
@@ -1310,4 +1460,5 @@ def _parse_issue(data: dict) -> Task:
         milestone=milestone,
         metadata=metadata,
         priority=Priority.from_labels(labels),
+        author=author,
     )
