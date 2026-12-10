@@ -270,7 +270,7 @@ async def _require_runtime(step: BaseStep, runtime: AgentRuntime | None = None) 
     return runtime
 
 
-def _guard_prompt_or_raise(prompt: str) -> None:
+def _guard_prompt_or_raise(prompt: str, cfg: ProjectConfig | None) -> None:
     """Run ``guard_prompt()`` and re-raise a rejection as a classified ``LLMError``.
 
     ``invoke()``/``invoke_command()`` let ``PromptInjectionError`` (a bare
@@ -285,7 +285,7 @@ def _guard_prompt_or_raise(prompt: str) -> None:
     from sova.llm.guard import PromptInjectionError, guard_prompt
 
     try:
-        guard_prompt(prompt)
+        guard_prompt(prompt, config=cfg)
     except PromptInjectionError as exc:
         raise LLMInvocationError(str(exc)) from exc
 
@@ -991,7 +991,7 @@ async def dispatch_command(
         # Guarded and compressed exactly as invoke_command() does it, so moving
         # a step to the tool path does not drop the injection check or restore
         # the uncompressed payload (develop's args carry a whole spec section).
-        _guard_prompt_or_raise(f"{command} {args}".strip())
+        _guard_prompt_or_raise(f"{command} {args}".strip(), cfg)
         args = client.maybe_compress(args, cwd, cfg=cfg)
 
     prompt = _assemble_prompt(body, args)
@@ -1119,7 +1119,7 @@ async def dispatch_runtime_prompt(
             runtime=runtime.name,
             message=f"{runtime.name} treats read_only as advisory: the prompt alone keeps the agent from writing",
         )
-    _guard_prompt_or_raise(prompt)
+    _guard_prompt_or_raise(prompt, cfg)
     original_prompt = prompt
     prompt = client.maybe_compress(prompt, cwd, cfg=cfg)
 

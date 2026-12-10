@@ -832,6 +832,7 @@ class TestInvokeBatch:
         Both provider sources resolve to the same mock, so *batch_provider*
         only selects which path invoke_batch takes to reach it.
         """
+        from sova.config.models import SecurityConfig
         from sova.llm.client import invoke_batch
 
         provider = AsyncMock()
@@ -848,6 +849,7 @@ class TestInvokeBatch:
             mock_cfg.return_value.llm.model_aliases = {}
             mock_cfg.return_value.compression.enabled = False
             mock_cfg.return_value.runaway.max_llm_calls = 0
+            mock_cfg.return_value.security = SecurityConfig()
             await invoke_batch([req], task_type=task_type)
 
         return [r.model for r in provider.invoke_batch.await_args.args[0]]

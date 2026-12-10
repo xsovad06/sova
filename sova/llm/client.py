@@ -983,16 +983,15 @@ async def invoke(
 
     if untrusted_segments and tools:
         raise ValueError("untrusted_segments requires tools=False: the guard protects calls that reach tools")
-    guard_prompt(prompt, untrusted_segments=untrusted_segments)
     original_prompt = prompt
-    # Config is loaded unconditionally, and before compression: the fallback
-    # chain lives in agent.fallback_models, so it is needed even when both
-    # model and timeout are supplied, and reusing the returned config in
-    # maybe_compress avoids loading it twice per call (it would otherwise
-    # reload internally).
+    # Config is loaded unconditionally, and before the guard and compression: the guard screens with the
+    # calling project's security settings, the fallback chain lives in agent.fallback_models (needed even
+    # when both model and timeout are supplied), and reusing the returned config in maybe_compress avoids
+    # loading it twice per call.
     cfg, resolved, resolved_timeout = await prepare_invocation(
         model=model, task_type=task_type, timeout=timeout, cwd=cwd
     )
+    guard_prompt(prompt, config=cfg, untrusted_segments=untrusted_segments)
     prompt = maybe_compress(prompt, cwd, cfg=cfg)
 
     async def _attempt(
@@ -1494,7 +1493,7 @@ async def invoke_command(
         from sova.llm.guard import guard_prompt
 
         assembled = f"{command} {args}".strip()
-        guard_prompt(assembled)
+        guard_prompt(assembled, config=cfg)
         args = maybe_compress(args, cwd, cfg=cfg)
 
     async def _attempt(
@@ -1584,7 +1583,7 @@ async def invoke_batch(
 
     prepared: list[BatchRequest] = []
     for req in requests:
-        guard_prompt(req.prompt)
+        guard_prompt(req.prompt, config=cfg)
         resolved = req.model
         if cfg is not None and not req.model:
             # Only consulted when req.model is empty: _resolve_task_type_model()
@@ -1630,12 +1629,12 @@ async def invoke_streaming(
     """Stream output from the active LLM provider."""
     from sova.llm.guard import guard_prompt
 
-    guard_prompt(prompt)
-    # Loaded once and shared, matching invoke(): compression, task-type routing
+    # Loaded once and shared, matching invoke(): the guard, compression, task-type routing
     # and the alias map all need it, and each would otherwise reload it. Also
     # needed before the counter increments, so the runaway call-limit check
     # can reject the invocation before any provider attempt.
     cfg = await _try_load_config_async(cwd)
+    guard_prompt(prompt, config=cfg)
     _check_runaway_call_limit(cfg)
     _increment_call_counter()
     prompt = maybe_compress(prompt, cwd, cfg=cfg)
