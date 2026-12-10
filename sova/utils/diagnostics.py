@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import Specifier
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
@@ -62,11 +64,15 @@ _LABEL_DATABASE_SCHEMA = "database schema"
 _LABEL_AWARENESS_PROVIDERS = "awareness providers"
 _LABEL_GH_LOGIN = "gh login matches github_user"
 _LABEL_DEPENDENCY_LOCK = "dependency lock"
+_LABEL_CORE_DEPENDENCIES = "core dependency floors"
 _LABEL_DATABASE_FILE_MODES = "database file modes"
 
 # uv.lock of the SOVA checkout this code runs from. A wheel install ships no lock, so the drift check has
 # nothing to compare against there and reports no row at all.
 _SOURCE_LOCK = Path(__file__).resolve().parents[2] / "uv.lock"
+# pyproject.toml of that checkout, the source of the declared dependency floors; a wheel install has none and
+# reads them from the installed distribution's metadata instead.
+_SOURCE_PYPROJECT = Path(__file__).resolve().parents[2] / "pyproject.toml"
 # How many drifted packages the row names before summarizing the rest as a count.
 _LOCK_DRIFT_SHOWN = 5
 # The lock's root package and the extras `make sync` installs (`uv export --locked --extra dev`).
@@ -283,12 +289,167 @@ def _check_dependency_lock(lock_path: Path = _SOURCE_LOCK) -> list[DiagnosticChe
         return [DiagnosticCheck(_LABEL_DEPENDENCY_LOCK, True, f"{compared} installed packages match uv.lock", False)]
     shown = "; ".join(drifted[:_LOCK_DRIFT_SHOWN])
     more = f"; and {len(drifted) - _LOCK_DRIFT_SHOWN} more" if len(drifted) > _LOCK_DRIFT_SHOWN else ""
-    # Outside a virtualenv, pinning every package to SOVA's lock would also move packages other tools on that
-    # interpreter depend on, so the advice is a dedicated virtualenv rather than pip's --break-system-packages.
-    in_venv = sys.prefix != sys.base_prefix
-    sync = "make sync" if in_venv else "python3 -m venv .venv && . .venv/bin/activate && make sync"
-    detail = f"{len(drifted)} installed outside uv.lock: {shown}{more}; run: {sync}"
+    detail = f"{len(drifted)} installed outside uv.lock: {shown}{more}; run: {_sync_advice()}"
     return [DiagnosticCheck(_LABEL_DEPENDENCY_LOCK, False, detail, False)]
+
+
+def _in_venv() -> bool:
+    """Whether this interpreter runs inside a virtualenv rather than a shared (often externally managed) one."""
+    return sys.prefix != sys.base_prefix
+
+
+def _venv_advice(command: str) -> str:
+    """*command* as is inside a virtualenv, or run in a new ``.venv`` outside one.
+
+    Outside a virtualenv, changing package versions would also move packages other tools on that interpreter
+    depend on (and PEP 668 refuses it on an externally managed one), so the advice is a dedicated virtualenv
+    rather than pip's --break-system-packages.
+    """
+    if _in_venv():
+        return command
+    return f"python3 -m venv .venv && . .venv/bin/activate && {command}"
+
+
+def _sync_advice() -> str:
+    """The command that installs SOVA's locked dependencies into a virtualenv."""
+    return _venv_advice("make sync")
+
+
+def _sova_project_table(pyproject_path: Path) -> dict[str, Any] | None:
+    """The ``[project]`` table of *pyproject_path* when it is SOVA's own, else None.
+
+    In a wheel install the path resolves into site-packages, where a stray ``pyproject.toml`` from another
+    distribution must not be read as SOVA's. A file that cannot be read or parsed cannot prove it is SOVA's either.
+    """
+    text = read_text_or_none(pyproject_path)
+    if text is None:
+        return None
+    try:
+        project = tomllib.loads(text).get("project")
+    except tomllib.TOMLDecodeError:
+        return None
+    if not isinstance(project, dict):
+        return None
+    name = project.get("name")
+    if not isinstance(name, str) or canonicalize_name(name) != canonicalize_name(_LOCK_ROOT):
+        return None
+    return project
+
+
+def _declared_core_requirements(pyproject_path: Path) -> tuple[list[str] | None, bool]:
+    """SOVA's core dependency specifiers (None when they cannot be read), and whether they came from a checkout.
+
+    From the checkout's ``pyproject.toml`` when it is SOVA's: after a ``git pull`` it holds the new floors, while
+    an editable install's metadata still holds the ones from install time. Otherwise (a wheel install) from the
+    installed distribution's metadata. Extras are filtered out by the caller.
+    """
+    project = _sova_project_table(pyproject_path)
+    if project is not None:
+        dependencies = project.get("dependencies", [])
+        if not isinstance(dependencies, list) or not all(isinstance(dep, str) for dep in dependencies):
+            return None, True
+        return list(dependencies), True
+    try:
+        requires = importlib.metadata.requires(_LOCK_ROOT)
+    except importlib.metadata.PackageNotFoundError:
+        return None, False
+    # SOVA always declares dependencies, so metadata with none is unreadable, not "nothing to check".
+    return requires, False
+
+
+# Specifier operators that bound a version from below. ``~=X.Y`` implies ``>=X.Y``, and ``==``/``===`` pin it.
+_LOWER_BOUND_OPERATORS = frozenset({">=", ">", "~=", "==", "==="})
+
+
+def _meets_lower_bound(installed: Version, spec: Specifier) -> bool:
+    """Whether *installed* is at or above the floor *spec* implies, ignoring any upper cap the spec also sets.
+
+    Plain ``Version`` ordering rather than ``spec.contains()``, so a pre-release or dev install above the floor
+    passes, and an install above ``~=``'s or ``==``'s upper end is not reported as below a floor.
+    """
+    operator, bound = spec.operator, spec.version
+    if operator == "==" and bound.endswith(".*"):
+        # ``.dev0`` of the prefix is the earliest version the wildcard matches.
+        return installed >= Version(f"{bound[:-2]}.dev0")
+    try:
+        floor = Version(bound)
+    except InvalidVersion:
+        # Only ``===`` admits a non-PEP 440 bound, and an exact string match was already checked by the caller.
+        return False
+    return installed > floor if operator == ">" else installed >= floor
+
+
+def _below_floor(req: Requirement) -> str | None:
+    """How the installed *req* misses its declared floor, or None when it meets it (or is an extra's requirement).
+
+    The floor comes from every lower-bounding specifier (``>=``, ``>``, ``~=``, ``==``, ``===``); upper caps are
+    not this check's concern.
+    """
+    if req.marker is not None and not req.marker.evaluate({"extra": ""}):
+        return None
+    try:
+        installed = importlib.metadata.version(req.name)
+    except importlib.metadata.PackageNotFoundError:
+        return f"{req.name} not installed"
+    bounds = [spec for spec in req.specifier if spec.operator in _LOWER_BOUND_OPERATORS]
+    pending = [spec for spec in bounds if not (spec.operator == "===" and spec.version == installed)]
+    if not pending:
+        return None
+    bounds_text = ",".join(str(spec) for spec in bounds)
+    try:
+        installed_version = Version(installed)
+    except InvalidVersion:
+        return f"{req.name} {installed} (unparseable version, requires {bounds_text})"
+    if all(_meets_lower_bound(installed_version, spec) for spec in pending):
+        return None
+    return f"{req.name} {installed} (requires {bounds_text})"
+
+
+def _pip_upgrade_advice(requirements: list[Requirement]) -> str:
+    """The pip command that brings *requirements* up to their floors, for an install with no checkout.
+
+    ``make sync`` needs SOVA's checkout (its Makefile and ``uv.lock``), which a wheel install does not have. With
+    no requirement to name, SOVA itself is reinstalled. Outside a virtualenv the new ``.venv`` also needs SOVA.
+    """
+    quoted = [shlex.quote(f"{req.name}{req.specifier}") for req in requirements]
+    if _in_venv():
+        targets = quoted or ["--force-reinstall", _LOCK_ROOT]
+        return f"{shlex.quote(sys.executable)} -m pip install --upgrade {' '.join(targets)}"
+    return _venv_advice(f"python -m pip install --upgrade {' '.join([_LOCK_ROOT, *quoted])}")
+
+
+def _check_core_dependency_floors(pyproject_path: Path = _SOURCE_PYPROJECT) -> list[DiagnosticCheck]:
+    """Fail when an installed core dependency is missing or below the floor SOVA declares for it.
+
+    Required, unlike the lock drift warning: a ``git pull`` that raised a floor, without ``make sync``, leaves the
+    server importing a package older than the code needs, which fails at run time on whichever path first uses it.
+    The fix is ``make sync`` in a checkout, and a pip upgrade of the unmet requirements in a wheel install. A
+    requirement that cannot be parsed fails too (its floor cannot be checked), with advice to fix that entry.
+    """
+    declared, from_checkout = _declared_core_requirements(pyproject_path)
+    if declared is None:
+        return [DiagnosticCheck(_LABEL_CORE_DEPENDENCIES, False, "cannot read SOVA's declared dependencies", True)]
+    invalid: list[str] = []
+    requirements: list[Requirement] = []
+    for spec in declared:
+        try:
+            requirements.append(Requirement(spec))
+        except InvalidRequirement:
+            invalid.append(spec)
+    unmet = [(req, problem) for req in requirements if (problem := _below_floor(req)) is not None]
+    if not unmet and not invalid:
+        return [DiagnosticCheck(_LABEL_CORE_DEPENDENCIES, True, "every core dependency meets its floor", True)]
+    parts: list[str] = []
+    if unmet:
+        advice = _sync_advice() if from_checkout else _pip_upgrade_advice([req for req, _ in unmet])
+        problems = "; ".join(problem for _, problem in unmet)
+        parts.append(f"{len(unmet)} below the declared floor: {problems}; run: {advice}")
+    if invalid:
+        names = "; ".join(f"{spec!r} is not a valid requirement" for spec in invalid)
+        # A sync cannot repair a malformed entry: the checkout's file needs editing, a wheel's metadata a reinstall.
+        fix = f"fix that entry in {pyproject_path}" if from_checkout else f"run: {_pip_upgrade_advice([])}"
+        parts.append(f"{names}; {fix}")
+    return [DiagnosticCheck(_LABEL_CORE_DEPENDENCIES, False, "; ".join(parts), True)]
 
 
 async def _check_git_hooks(project_dir: Path) -> DiagnosticCheck:
@@ -462,11 +623,11 @@ async def _check_llm_provider(project_dir: Path) -> list[DiagnosticCheck]:
     return checks
 
 
-# Files beside the database that share its ``sova.db`` prefix but hold no secrets: the migration lock
-# (sova/db/session.py) and the settings stamp with its temporary replacement (sova/config/db_loader.py,
-# ``<stamp>.<pid>.<thread>.tmp``). Exact names and one exact pattern, so a hand-made copy whose name merely
-# contains one of them (``sova.db.settings-stamp-backup``) is still checked.
-_NON_SECRET_DB_FILE_NAMES = frozenset({"sova.db.migrate.lock", "sova.db.settings-stamp"})
+# Files beside the database that share its ``sova.db`` prefix but hold no secrets: the migration lock and the
+# pending-migration record (sova/db/session.py), and the settings stamp with its temporary replacement
+# (sova/config/db_loader.py, ``<stamp>.<pid>.<thread>.tmp``). Exact names and one exact pattern, so a hand-made
+# copy whose name merely contains one of them (``sova.db.settings-stamp-backup``) is still checked.
+_NON_SECRET_DB_FILE_NAMES = frozenset({"sova.db.migrate.lock", "sova.db.migrate.pending", "sova.db.settings-stamp"})
 _NON_SECRET_DB_FILE_PATTERN = re.compile(r"sova\.db\.settings-stamp\.\d+\.\d+\.tmp")
 
 
@@ -1217,6 +1378,7 @@ async def run_all_checks(project_dir: Path) -> list[DiagnosticCheck]:
     # In a thread: parsing uv.lock and scanning every installed distribution takes ~0.1 s, which would
     # otherwise block the dashboard's event loop on each health-panel refresh.
     checks.extend(await _guarded(_LABEL_DEPENDENCY_LOCK, asyncio.to_thread, _check_dependency_lock))
+    checks.extend(await _guarded(_LABEL_CORE_DEPENDENCIES, asyncio.to_thread, _check_core_dependency_floors))
 
     checks.extend(await _guarded(_LABEL_GIT_IDENTITY, _check_git_identity, project_dir))
     checks.extend(await _guarded(_LABEL_GIT_HOOKS, _check_git_hooks, project_dir))
