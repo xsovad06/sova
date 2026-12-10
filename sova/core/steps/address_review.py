@@ -17,6 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sova.core.agent_dispatch import dispatch_prompt
 from sova.core.context import ExecutionContext
 from sova.core.ownership import operator_started
+from sova.core.state import TaskStatus
 from sova.core.steps._commit_fold import _changed_paths
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.core.steps.commit import is_agent_artifact
@@ -160,7 +161,9 @@ async def _load_review_findings_by_issue(issue_number: str) -> list[dict] | None
                 .where(
                     TaskRun.issue_number == issue,
                     TaskRun.role.in_(["reviewer", "command:review-pr"]),
-                    TaskRun.status.in_(["done", "failed", "interrupted", "stopped"]),
+                    TaskRun.status.in_(
+                        [TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.STOPPED]
+                    ),
                     TaskRun.handoff_json.isnot(None),
                 )
                 .order_by(TaskRun.started_at.desc())

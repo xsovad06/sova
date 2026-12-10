@@ -11,7 +11,7 @@ SOVA has four main components:
 
 ### 2. Agent Core (`sova/core/`, `sova/roles/`)
 - `core/workflow.py` (WorkflowEngine): executes step pipelines with DB persistence (TaskRun, StepExecution, FailureRecord)
-- `core/state.py`: 19-state TaskStatus StrEnum (no transition validation: `TaskRun.status` writes come from several pipeline variants and recovery paths that don't fit one table)
+- `core/state.py`: 21-state TaskStatus StrEnum, source of `TASK_RUN_TERMINAL` (no transition validation: many paths write `TaskRun.status`)
 - `core/context.py`: ExecutionContext dataclass threading state through steps
 - `core/output.py`: OutputWriter for per-run DB-backed output (timed flush), read_lines, retention cleanup
 - `core/steps/`: 32 BaseStep implementations with execute/validate_output/verify_output/can_skip. Four pipeline variants:
@@ -26,7 +26,7 @@ SOVA has four main components:
 - `roles/dispatcher.py`: routes tasks to appropriate roles based on state; `get_role_async()` falls back to DB lookup for custom roles
 - **Role chaining**: Developer -> Reviewer -> Developer handoff chain runs autonomously by default via `HandoffAction.auto_execute` (budget below); both auto-spawn directions (`pipeline.auto_handoff`, `pipeline.auto_address_review`) are configurable in `sova.toml`. Issue stays `IN_REVIEW` until a human merges via `/integrate-pr` (full entry: docs/architecture-deep-dive.md).
 - **Address-review budget is a resolver state, not a separate gate**: `resolve_next_action()`'s `review_budget_exhausted` rule compares completed `sova-addressed` cycles against `pipeline.max_address_review_cycles` (default 3, 0=unlimited) ahead of every verdict- and thread-based rule (conflict, draft and red or pending CI still win), resolves an over-budget PR to `PR_REVIEW_EXHAUSTED` with Integrate, and holds it (never Integrate) on an unreadable history or a pending bot re-review (full entry: docs/architecture-deep-dive.md).
-- **Step gate checks (two-phase)**: a fast structural `validate_output()` (`validation.gate_timeout`), then an optional heavyweight `verify_output()` (only `ValidateStep` overrides it). `validate_output()` checks every form of change (unstaged, staged, commits ahead of base, untracked); never return `GateCheckResult(passed=True)` unconditionally (full entry: docs/architecture-deep-dive.md).
+- **Step gate checks (two-phase)**: a fast structural `validate_output()` (`validation.gate_timeout`), then an optional heavyweight `verify_output()` (only `ValidateStep` overrides it). `validate_output()` checks every form of change (unstaged, staged, commits ahead of base, untracked); a step with no artefact sets `BaseStep.no_artifact`, else the base gate fails (full entry: docs/architecture-deep-dive.md).
 - **Context persistence at step boundaries**: `_sync_task_run_context()` persists `worktree_path`, `branch_name` and `pr_number` to the TaskRun after every step, so resume can restore them (full entry: docs/architecture-deep-dive.md).
 
 ### 3. Dashboard (`sova/dashboard/`)

@@ -528,9 +528,9 @@ async def test_unknown_step(session: AsyncSession):
 async def test_terminal_runs_are_excluded(session: AsyncSession, status: str):
     """A terminal run is never listed, however long ago its in-progress step started,
     so it can never be reported as stuck."""
-    from sova.runs.db import _TERMINAL_STATUSES
+    from sova.core.state import TASK_RUN_TERMINAL
 
-    assert status in _TERMINAL_STATUSES
+    assert status in TASK_RUN_TERMINAL
     run = TaskRun(
         issue_number="16",
         role="developer",
@@ -1485,11 +1485,3 @@ def test_format_status_update():
             "source": "dashboard",
         }
     ]
-
-
-def test_run_management_finishes_a_run_on_the_same_terminal_set_as_core() -> None:
-    """``sova.runs.db`` keeps its own literal; recovery, lifecycle and adopt use ``TASK_RUN_TERMINAL``. One set."""
-    from sova.core.state import TASK_RUN_TERMINAL
-    from sova.runs.db import _TERMINAL_STATUSES
-
-    assert _TERMINAL_STATUSES == TASK_RUN_TERMINAL

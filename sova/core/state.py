@@ -11,7 +11,10 @@ from enum import StrEnum
 
 
 class TaskStatus(StrEnum):
-    """All states in the task lifecycle."""
+    """All states in the task lifecycle, the values a ``TaskRun.status`` column holds.
+
+    A ``StrEnum``: each member compares and hashes equal to its stored string, so adding one needs no migration.
+    """
 
     RUNNING = "running"
     PENDING = "pending"
@@ -32,6 +35,10 @@ class TaskStatus(StrEnum):
     PAUSED = "paused"
     FAILED = "failed"
     REJECTED = "rejected"
+    # Involuntary end: dead-PID recovery, an orphaned run, or an outcome that could not be verified.
+    INTERRUPTED = "interrupted"
+    # Deliberate stop (see sova.ipc.control.TerminationRecord), distinct from INTERRUPTED.
+    STOPPED = "stopped"
 
 
 # Issue Lifecycle Phases ---------------------------------------------------
@@ -73,11 +80,19 @@ class PhaseStatus(StrEnum):
 
 PHASE_STATUS_TERMINAL = frozenset({PhaseStatus.COMPLETED, PhaseStatus.FAILED, PhaseStatus.SKIPPED, PhaseStatus.STOPPED})
 
-# Terminal statuses for TaskRun records (shared across services).
-# "stopped" is a deliberate stop (see sova.ipc.control.TerminationRecord),
-# distinct from "interrupted" (dead-PID recovery, orphaned runs) which is
-# always involuntary.
-TASK_RUN_TERMINAL = frozenset({"done", "failed", "rejected", "interrupted", "paused", "awaiting_approval", "stopped"})
+# Terminal statuses for TaskRun records (shared across services). Members are StrEnum values, so the set matches
+# plain stored strings in ``in`` tests, set arithmetic and SQL ``IN`` alike.
+TASK_RUN_TERMINAL = frozenset(
+    {
+        TaskStatus.DONE,
+        TaskStatus.FAILED,
+        TaskStatus.REJECTED,
+        TaskStatus.INTERRUPTED,
+        TaskStatus.PAUSED,
+        TaskStatus.AWAITING_APPROVAL,
+        TaskStatus.STOPPED,
+    }
+)
 
 # TaskRun.assessment_json key set on a run recorded "interrupted" because its outcome could not be verified
 # (sova.runs.db._downgrade_to_failed()). Its error_message is then the validation reason, which the interrupted-runs
@@ -95,7 +110,7 @@ STEP_DONE_STATUSES = frozenset({"done", "passed", "skipped"})
 
 # Terminal statuses that count as a failed run. classify_run_outcome() buckets every TASK_RUN_TERMINAL status
 # (tests/test_reliability_service.py, TestStatusPartition).
-FAILURE_STATUSES = frozenset({"failed", "rejected", "interrupted"})
+FAILURE_STATUSES = frozenset({TaskStatus.FAILED, TaskStatus.REJECTED, TaskStatus.INTERRUPTED})
 
 # TerminationRecord.cause of a stop the user asked for (the dashboard stop button). Any other cause
 # (watchdog signal names, memory pressure, dispatch timeouts) is SOVA stopping its own run.
@@ -125,12 +140,12 @@ def classify_run_outcome(status: str, termination_reason: str | None = None) -> 
     ``ValueError``: a non-terminal run has no outcome, and returning a bucket for it would let an unfinished run
     look finished.
     """
-    if status == "done":
+    if status == TaskStatus.DONE:
         return RunOutcome.SUCCESS
     if status in FAILURE_STATUSES:
         return RunOutcome.FAILURE
-    if status in ("paused", "awaiting_approval"):
+    if status in (TaskStatus.PAUSED, TaskStatus.AWAITING_APPROVAL):
         return RunOutcome.PAUSED_BY_SOVA
-    if status == "stopped":
+    if status == TaskStatus.STOPPED:
         return RunOutcome.STOPPED_BY_USER if termination_reason == MANUAL_STOP_CAUSE else RunOutcome.PAUSED_BY_SOVA
     raise ValueError(f"{status!r} is not a terminal TaskRun status")

@@ -34,7 +34,7 @@ def config() -> ProjectConfig:
     return ProjectConfig(
         supervisor=SupervisorConfig(
             enabled=True,
-            poll_interval_seconds=1,
+            poll_interval_seconds=60,
             log_retention_days=7,
         ),
         github_repo="test/repo",
@@ -61,7 +61,7 @@ class TestSupervisorDaemon:
         status = daemon.get_status()
         assert status["enabled"] is True
         assert status["running"] is False
-        assert status["poll_interval_seconds"] == 1
+        assert status["poll_interval_seconds"] == 60
         assert status["log_retention_days"] == 7
 
     async def test_start_stop(self, daemon: SupervisorDaemon) -> None:
@@ -282,7 +282,7 @@ class TestSupervisorDaemon:
         ):
             daemon._running = True
             with patch.object(daemon, "_config") as mock_cfg:
-                mock_cfg.supervisor.poll_interval_seconds = 0
+                mock_cfg.supervisor.poll_interval_seconds = 60
                 await daemon._run_loop()
         assert call_count >= 2
 
@@ -373,7 +373,7 @@ class TestSupervisorDaemon:
         from sova.supervisor.progression import BlockReason, ProgressionAction, ProgressionDecision
 
         cfg = ProjectConfig(
-            supervisor=SupervisorConfig(enabled=True, poll_interval_seconds=1, require_approval=False),
+            supervisor=SupervisorConfig(enabled=True, poll_interval_seconds=60, require_approval=False),
             github_repo="test/repo",
         )
         daemon = SupervisorDaemon(config=cfg, project_dir=tmp_path, session_factory=session_factory)
@@ -444,7 +444,7 @@ class TestSupervisorDaemon:
 
         cfg = ProjectConfig(
             supervisor=SupervisorConfig(
-                enabled=True, poll_interval_seconds=1, require_approval=True, llm_planning=True
+                enabled=True, poll_interval_seconds=60, require_approval=True, llm_planning=True
             ),
             github_repo="test/repo",
         )
@@ -652,7 +652,7 @@ class TestSupervisorDaemon:
     ) -> None:
         """Queue maintenance is skipped when auto_queue is False."""
         cfg = ProjectConfig(
-            supervisor=SupervisorConfig(enabled=True, auto_queue=False, poll_interval_seconds=1),
+            supervisor=SupervisorConfig(enabled=True, auto_queue=False, poll_interval_seconds=60),
             github_repo="test/repo",
         )
         d = SupervisorDaemon(config=cfg, project_dir=tmp_path, session_factory=session_factory)
@@ -699,38 +699,8 @@ class TestSupervisorDecisionModel:
             assert row.created_at is not None
 
 
-class TestPollIntervalFloor:
-    """The daemon enforces a minimum poll interval of 60 seconds."""
-
-    async def test_low_interval_clamped_to_60(self, session_factory: async_sessionmaker, tmp_path: Path) -> None:
-        cfg = ProjectConfig(
-            supervisor=SupervisorConfig(enabled=True, poll_interval_seconds=10),
-            github_repo="test/repo",
-        )
-        daemon = SupervisorDaemon(config=cfg, project_dir=tmp_path, session_factory=session_factory)
-
-        sleep_values: list[float] = []
-
-        async def capture_sleep(val: float) -> None:
-            sleep_values.append(val)
-            daemon._running = False
-
-        call_count = 0
-
-        async def mock_poll_once():
-            nonlocal call_count
-            call_count += 1
-            return {}
-
-        with (
-            patch.object(daemon, "_poll_once", side_effect=mock_poll_once),
-            patch.object(daemon, "_purge_old_logs", new_callable=AsyncMock),
-            patch.object(daemon, "_interruptible_sleep", side_effect=capture_sleep),
-        ):
-            daemon._running = True
-            await daemon._run_loop()
-
-        assert sleep_values[0] == 60
+class TestPollInterval:
+    """The daemon sleeps the configured interval; its 60 s floor is SupervisorConfig's (tests/test_progression.py)."""
 
     async def test_high_interval_unchanged(self, session_factory: async_sessionmaker, tmp_path: Path) -> None:
         cfg = ProjectConfig(

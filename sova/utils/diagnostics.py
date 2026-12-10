@@ -552,6 +552,16 @@ def _check_commit_convention(project_dir: Path) -> list[DiagnosticCheck]:
     return [DiagnosticCheck(name, False, detail, False) for name, detail in commit_convention_findings(project_dir)]
 
 
+def _check_out_of_range_settings(project_dir: Path) -> list[DiagnosticCheck]:
+    """Warn for each stored setting outside its allowed range, which the config load replaces with its default."""
+    from sova.config.loader import out_of_range_findings
+
+    return [
+        DiagnosticCheck(key, False, f"{detail}: set it with sova config set", False)
+        for key, detail in out_of_range_findings(project_dir)
+    ]
+
+
 def _check_github_config(cfg: ProjectConfig) -> list[DiagnosticCheck]:
     """Check GitHub-specific configuration fields."""
     return [
@@ -1385,6 +1395,8 @@ async def run_all_checks(project_dir: Path) -> list[DiagnosticCheck]:
     checks.extend(await _guarded("config", _check_sova_config, project_dir))
     checks.extend(await _guarded(_LABEL_GH_LOGIN, _check_gh_login, project_dir))
     checks.extend(await _guarded("commit convention", _check_commit_convention, project_dir))
+    # In a thread: an uncached read of the settings database, which can wait on a connect timeout.
+    checks.extend(await _guarded("settings in range", asyncio.to_thread, _check_out_of_range_settings, project_dir))
     checks.extend(await _guarded("install completeness", _check_install_completeness, project_dir))
     checks.extend(await _guarded(_LABEL_DATABASE_SCHEMA, _check_database_schema, project_dir))
     checks.extend(await _guarded(_LABEL_DATABASE_FILE_MODES, _check_database_file_modes, project_dir))

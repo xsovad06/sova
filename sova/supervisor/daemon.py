@@ -23,8 +23,6 @@ from sova.utils.logging import get_logger
 
 log = get_logger(component="supervisor.daemon")
 
-_MIN_POLL_INTERVAL = 60
-
 
 class SupervisorDaemon:
     """Coordinated polling daemon for supervisor sub-components."""
@@ -122,7 +120,7 @@ class SupervisorDaemon:
             except Exception:  # noqa: BLE001 (daemon loop must survive any single-cycle error)
                 consecutive_failures += 1
                 log.warning("daemon.poll_error", consecutive=consecutive_failures, exc_info=True)
-            base_interval = max(self._config.supervisor.poll_interval_seconds, _MIN_POLL_INTERVAL)
+            base_interval = self._config.supervisor.poll_interval_seconds
             if consecutive_failures > 0:
                 backoff = min(base_interval * (2**consecutive_failures), max_backoff)
                 log.info("daemon.backoff", sleep_s=backoff, consecutive=consecutive_failures)

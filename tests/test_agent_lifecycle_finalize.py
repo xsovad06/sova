@@ -830,7 +830,7 @@ class TestFinalizeTaskRunRuntimeSessionId:
     async def test_session_id_persisted_when_run_already_terminal(self) -> None:
         """The inner `sova run` usually finalizes the TaskRun before the wrapper exits.
 
-        _finalize_task_run() then takes the _TERMINAL_STATUSES early return, so a
+        _finalize_task_run() then takes the TASK_RUN_TERMINAL early return, so a
         session id recorded after that branch would never reach the database. The
         merge runs before the return precisely so this common path still keeps the
         diagnostic id. Regression test for the gap CodeRabbit flagged on PR #1085.

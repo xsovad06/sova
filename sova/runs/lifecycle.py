@@ -26,7 +26,7 @@ from sova.config.loader import load_config
 from sova.config.models import RUNTIME_MODEL_PIN_ROLES
 from sova.core.output import OutputWriter
 from sova.core.ownership import OPERATOR_START_ENV
-from sova.core.state import MANUAL_STOP_CAUSE, TASK_RUN_TERMINAL
+from sova.core.state import MANUAL_STOP_CAUSE, TASK_RUN_TERMINAL, TaskStatus
 from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX
 from sova.db.session import get_session
 from sova.ipc.codex_runtime import _codex_extra_env
@@ -305,7 +305,7 @@ async def get_all_agents(slug: str | None = None) -> ActiveAgentsResponse:
                 "run_id": agent.run_id,
                 "issue": agent.issue,
                 "role": agent.role,
-                "status": db.get("status", "running"),
+                "status": db.get("status", TaskStatus.RUNNING),
                 "pid": agent.process.pid,
                 "current_step": current_step,
                 "pipeline_variant": progress.get("pipeline_variant", "developer"),
@@ -537,7 +537,9 @@ async def _recover_last_pr_number(issue: str, project_dir: "Path") -> int | None
                     TaskRun.issue_number == issue,
                     TaskRun.role == "developer",
                     TaskRun.pr_number.is_not(None),
-                    TaskRun.status.in_({"interrupted", "failed", "paused", "stopped"}),
+                    TaskRun.status.in_(
+                        {TaskStatus.INTERRUPTED, TaskStatus.FAILED, TaskStatus.PAUSED, TaskStatus.STOPPED}
+                    ),
                 )
                 .order_by(TaskRun.id.desc())
                 .limit(_RECOVER_PR_RUN_LIMIT)
