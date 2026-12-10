@@ -118,6 +118,7 @@ from sova.db.session import ProjectNotResolvedError, close_db, get_session, init
 from sova.runs import handoff_store
 from sova.runs import pool as agent_pool
 from sova.runs.recovery import recover_stale_runs
+from sova.runs.restart_hold import notify_restart_required_once
 from sova.utils.logging import get_logger
 from sova.utils.origin import is_loopback_host
 from sova.utils.process import is_process_alive
@@ -582,6 +583,8 @@ async def _periodic_recovery_pass(d: Path) -> None:
         # load_config() may read the project's database on a cache miss: keep it off the event loop.
         pcfg = await asyncio.to_thread(_try_load_config, d)
         if pcfg is not None:
+            # Once per process: the hub's first project with a config carries the one notification for all.
+            notify_restart_required_once(pcfg, d)
             await maintenance_service.run_daily_upkeep(d, pcfg)
     except asyncio.CancelledError:
         raise

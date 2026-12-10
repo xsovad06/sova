@@ -9,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sova.config.loader import load_config
 from sova.db.session import get_session
 from sova.runs import hooks
+from sova.runs.restart_hold import RESTART_REQUIRED_CODE
 from sova.runs.validation import (
     GH_LOGIN_MISMATCH,
     OWNED_BY_OTHER,
@@ -215,6 +216,11 @@ def _slug_for_project(project_dir: Path | None, pool: ProjectAgents | None = Non
     return find_slug_for_path(resolved)
 
 
+def _read_handoff_issue(agent: AgentState, handoff: DashboardHandoff) -> str:
+    """The issue whose file the auto-handoff read *handoff* from, empty for the issue-less file of a PR-only one."""
+    return str(handoff.issue or agent.issue or "").lstrip("#").strip()
+
+
 def _clear_read_handoff(agent: AgentState, handoff: DashboardHandoff, data: dict) -> None:
     """Clear the handoff the auto-handoff read: its issue's file, or the issue-less file of a PR-only handoff.
 
@@ -223,7 +229,7 @@ def _clear_read_handoff(agent: AgentState, handoff: DashboardHandoff, data: dict
     """
     from sova.runs import handoff_store
 
-    issue = str(handoff.issue or agent.issue or "").lstrip("#").strip()
+    issue = _read_handoff_issue(agent, handoff)
     if issue:
         handoff_store.clear_handoff(agent.project_dir, issue=issue, expected=data)
     else:
@@ -358,16 +364,16 @@ async def _address_review_budget_blocked(
     return True
 
 
-def _write_memory_blocked_handoff(
-    agent: AgentState, action: HandoffAction, handoff: DashboardHandoff, summary: str
-) -> None:
-    """Write a manual-only copy of *action* so the user can retry it once memory frees up."""
-    from sova.ipc.handoff import DashboardHandoff, HandoffAction, write_handoff_file
+def _manual_handoff(
+    agent: AgentState, action: HandoffAction, handoff: DashboardHandoff, summary: str, *, source: str
+) -> DashboardHandoff:
+    """A manual-only copy of *action*, keyed by the issue *handoff* was read under so it lands in that same file."""
+    from sova.ipc.handoff import DashboardHandoff, HandoffAction
 
-    blocked_handoff = DashboardHandoff(
-        source="memory_guard",
+    return DashboardHandoff(
+        source=source,
         status="awaiting_action",
-        issue=handoff.issue,
+        issue=_read_handoff_issue(agent, handoff) or None,
         pr_number=handoff.pr_number,
         branch=handoff.branch,
         summary=summary,
@@ -382,7 +388,36 @@ def _write_memory_blocked_handoff(
             ),
         ],
     )
-    write_handoff_file(agent.project_dir, blocked_handoff)
+
+
+def _write_manual_handoff(
+    agent: AgentState, action: HandoffAction, handoff: DashboardHandoff, summary: str, *, source: str
+) -> None:
+    """Write a manual-only copy of *action* so the user can start it once *source*'s block lifts."""
+    from sova.ipc.handoff import write_handoff_file
+
+    write_handoff_file(agent.project_dir, _manual_handoff(agent, action, handoff, summary, source=source))
+
+
+def _replace_with_manual_handoff(
+    agent: AgentState, action: HandoffAction, handoff: DashboardHandoff, data: dict, summary: str, *, source: str
+) -> None:
+    """Swap the read handoff for a manual-only copy of *action*, writing the copy before the original goes.
+
+    A failed write (a full disk) raises with the original still pending, so the follow-up is never lost. The copy
+    usually lands in the file the original was read from, so the original is archived first, as a clear archives
+    it; the clear then leaves the copy, which no longer holds *data*, and removes only an original held elsewhere.
+    """
+    from sova.runs import handoff_store
+
+    handoff_store.archive_read_handoff(agent.project_dir, _read_handoff_issue(agent, handoff), expected=data)
+    _write_manual_handoff(agent, action, handoff, summary, source=source)
+    _clear_read_handoff(agent, handoff, data)
+
+
+_RESTART_HOLD_SUMMARY = (
+    "Automatic start held: the server runs older code than its checkout. Restart it (sova server restart)."
+)
 
 
 def _memory_pressure_blocked(agent: AgentState, action: HandoffAction, handoff: DashboardHandoff, data: dict) -> bool:
@@ -396,10 +431,46 @@ def _memory_pressure_blocked(agent: AgentState, action: HandoffAction, handoff: 
         issue=handoff.issue,
         error=mem_block.get("error", ""),
     )
-    _clear_read_handoff(agent, handoff, data)
     summary = mem_block.get("error", "Memory pressure blocked auto-handoff")
-    _write_memory_blocked_handoff(agent, action, handoff, summary)
+    _replace_with_manual_handoff(agent, action, handoff, data, summary, source="memory_guard")
     return True
+
+
+def _restart_hold_blocked(agent: AgentState, action: HandoffAction, handoff: DashboardHandoff, data: dict) -> bool:
+    """Return True while automatic starts are held for a restart, swapping the handoff for a manual-only one.
+
+    Checked before the handoff is cleared: the automatic follow-up would be refused (``restart_hold_refusal()``)
+    after the clear and the chain lost, while a person's start from the manual copy still goes ahead (issue #1675).
+    """
+    from sova.runs.restart_hold import automatic_starts_held
+
+    if not automatic_starts_held():
+        return False
+    log.info("auto_handoff.held_restart_required", run_id=agent.run_id, issue=handoff.issue, action_id=action.id)
+    _replace_with_manual_handoff(agent, action, handoff, data, _RESTART_HOLD_SUMMARY, source="restart_hold")
+    return True
+
+
+def _restore_restart_held_follow_up(agent: AgentState, action: HandoffAction, handoff: DashboardHandoff) -> None:
+    """Put a follow-up the start refused for a restart back as a manual action, unless a newer handoff took its place.
+
+    The hold can begin between ``_restart_hold_blocked()`` and the start's own check, after the handoff was
+    cleared: without this the chain would be lost. A handoff written since then for the issue the handoff was read
+    under (a legacy file naming it included) is newer and is kept; the copy is created only while its file is still
+    absent, in one step, so a handoff written between the check and the write is kept too.
+    """
+    from sova.ipc.handoff import read_owned_handoff
+    from sova.runs.handoff_store import write_handoff_if_absent
+
+    issue = _read_handoff_issue(agent, handoff)
+    if read_owned_handoff(agent.project_dir, issue or None, pr_number=agent.pr_number) is None and (
+        write_handoff_if_absent(
+            agent.project_dir,
+            _manual_handoff(agent, action, handoff, _RESTART_HOLD_SUMMARY, source="restart_hold"),
+        )
+    ):
+        return
+    log.info("auto_handoff.restart_hold_newer_handoff_kept", run_id=agent.run_id, issue=issue, action_id=action.id)
 
 
 async def _run_auto_handoff(agent: AgentState, pool: ProjectAgents | None) -> None:
@@ -433,7 +504,7 @@ async def _run_auto_handoff(agent: AgentState, pool: ProjectAgents | None) -> No
             _clear_read_handoff(agent, handoff, data)
             return
 
-    if _memory_pressure_blocked(agent, action, handoff, data):
+    if _memory_pressure_blocked(agent, action, handoff, data) or _restart_hold_blocked(agent, action, handoff, data):
         return
 
     log.info(
@@ -456,8 +527,11 @@ async def _run_auto_handoff(agent: AgentState, pool: ProjectAgents | None) -> No
     result = await _start_follow_up(action, target_issue, target_role, pr_num, slug)
     if result is not None and not start_succeeded(result):
         log.warning("auto_handoff.start_refused", run_id=agent.run_id, action_id=action.id, result=result)
-        if isinstance(result, dict) and result.get("code") in _OWNERSHIP_REFUSALS:
+        code = result.get("code") if isinstance(result, dict) else None
+        if code in _OWNERSHIP_REFUSALS:
             await _record_ownership_refusal(agent, action.id, result)
+        elif code == RESTART_REQUIRED_CODE:
+            _restore_restart_held_follow_up(agent, action, handoff)
 
 
 async def _process_auto_handoff(agent: AgentState, pool: ProjectAgents | None = None) -> None:

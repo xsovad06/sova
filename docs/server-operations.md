@@ -98,14 +98,45 @@ server is starting or stopping, so a rotation in that window is skipped, never f
 `.claude/sova.log` is rotated in-process and needs none of this.
 
 **Health monitoring**: The server exposes health and digest endpoints for external monitoring:
-- `GET /api/health`: `status` (`ok` or `degraded`), `database` (`ok` or `unreachable`, a probe bounded to 2s), uptime, scheduler state, active agent count, package version and git SHA. Answers HTTP 503 (same JSON body) when `degraded`: the watch loop's last completed scan is older than three times `watch.interval_idle` while no task is in flight, the scheduler is enabled on a single-project server and its watch loop crashed or is still missing 30s after it was started, or the database probe failed. On the multi-project hub, `databases` holds one probe per registered project (a removed project directory, or one with no `.claude/`, is `unreachable` without a probe), `database` is `ok` only when every one is (and with no project registered), and `registry` is `unreadable`, making it `degraded`, when the registry file cannot be read. `code_sha` (full HEAD when the server started), `checkout_sha` (full HEAD now, read from `.git` and cached for 5s) and `restart_required` (both known and different) report a server running older code than its checkout; informational only, it never changes `status` or the HTTP code, and every dashboard page shows a restart banner while it is true. `push` reports each project's ntfy delivery in one shape in both modes, `{"projects": {name: {configured, last_success_at, last_failure_at, consecutive_failures}}}` (keyed by slug on the hub, by directory name on a single-project server; `configured` is null when that project's config does not load; docs/notifications.md), bounded to 2s like the database probe (on a timeout it answers the last report with `"stale": true` added, `{"projects": {}, "stale": true}` when there is none yet; a fresh report has no `stale` key; an unreadable registry reports `{"projects": {}}`); it never changes `status`. An `ImportError` escaping any route answers 503 with a detail telling the operator to restart.
+- `GET /api/health`: `status` (`ok` or `degraded`), `database` (`ok` or `unreachable`, a probe bounded to 2s), uptime, scheduler state, active agent count, package version and git SHA. Answers HTTP 503 (same JSON body) when `degraded`: the watch loop's last completed scan is older than three times `watch.interval_idle` while no task is in flight, the scheduler is enabled on a single-project server and its watch loop crashed or is still missing 30s after it was started, or the database probe failed. On the multi-project hub, `databases` holds one probe per registered project (a removed project directory, or one with no `.claude/`, is `unreachable` without a probe), `database` is `ok` only when every one is (and with no project registered), and `registry` is `unreadable`, making it `degraded`, when the registry file cannot be read. `code_sha` (full HEAD when the server started), `checkout_sha` (full HEAD now, read from `.git` and cached for 5s) and `restart_required` (both known and different) report a server running older code than its checkout; it never changes `status` or the HTTP code (an external probe must not restart a working server because of a pull), and every dashboard page shows a restart banner while it is true. While it is true the server also holds every automatic start (the supervisor and the watch loop, refused with `code: restart_required`; an automatic handoff is left on its issue as a manual action) and sends one `needs_human` notification per server process (`sova/runs/restart_hold.py`); a person's start (a resume they asked for included) still goes ahead; a forced automatic start and an automatic resume (network self-healing) are held too. A restart ends the hold. `push` reports each project's ntfy delivery in one shape in both modes, `{"projects": {name: {configured, last_success_at, last_failure_at, consecutive_failures}}}` (keyed by slug on the hub, by directory name on a single-project server; `configured` is null when that project's config does not load; docs/notifications.md), bounded to 2s like the database probe (on a timeout it answers the last report with `"stale": true` added, `{"projects": {}, "stale": true}` when there is none yet; a fresh report has no `stale` key; an unreadable registry reports `{"projects": {}}`); it never changes `status`. An `ImportError` escaping any route answers 503 with a detail telling the operator to restart.
 - `GET /api/scheduler/health`: uptime, scan count, error count, agent slots, DB status
 - `GET /api/scheduler/digest?hours=24`: tasks completed/failed, cost summary
 
-**Log rotation**: The server and every `sova run` write `.claude/sova.log`, each through its own rotating handler built from the same two settings (10 MB max, 5 backups by default), so they agree on when to roll it. The server reads them at startup, so a change takes effect on the next restart. Configure via:
+**Log rotation**: The server and every `sova run` write `.claude/sova.log`, but only one process rotates it at a time (10 MB max, 5 backups by default). The server is its rotation owner (the only `setup_logging(rotate=True)` caller, guarded by a test): it rotates only while it holds `.claude/sova.log.rotate.lock`, which it keeps for its lifetime. A server that starts while another process still holds the lock (the previous server during a restart) appends and retries without waiting, taking over rotation once the lock is free. Every other writer appends without rotating and reopens the file after it was rolled over (`setup_logging()`'s default, a `WatchedFileHandler`), so concurrent processes never rename the file under one another. Without `fcntl` (non-POSIX) there is no lock: the server rotates alone and other writers never do. With no server running for the project (a standalone `sova run`, or a hub serving other projects), each `sova run` rolls an oversized file over once at its start, only while it can take that lock, so the limits still bound the file. The server reads the two settings at startup, so a change takes effect on the next restart. Configure via:
 
 ```toml
 [server]
 log_max_bytes = 10485760    # 10 MB
 log_backup_count = 5
 ```
+
+## Upgrading and Rolling Back
+
+Run the server from a checkout (or a virtualenv) of its own, not the checkout you develop in: every `git pull`
+or branch switch there changes the code under a running server, and it then runs older code than its checkout
+(`restart_required` above) until it restarts.
+
+To upgrade:
+
+1. `git fetch && git checkout <release tag or main>` (or `git pull`) in the server's checkout.
+2. `make sync` installs the dependency versions the new release locks. `sova doctor` fails, rather than warns,
+   when an installed core dependency is below the floor `pyproject.toml` declares.
+3. Restart the server: `sova server restart` (or `systemctl --user restart sova-server`). Its first start runs the
+   new migrations. Before any DDL it writes a pre-migration backup, `.claude/sova.db.bak`, keyed by the stored
+   revision: a start that fails and is retried keeps that copy instead of rotating it out, even when the failed
+   attempt applied some of its steps and moved the stored revision, and any other start moves the earlier copy to
+   `sova.db.bak.1`. `sova db backup` writes its own
+   `sova.db.manual` slots and never touches these.
+4. Check `sova server status` and `GET /api/health` (`restart_required` is false again).
+
+To roll back a release whose migration broke something:
+
+1. Stop the server: `sova server stop`.
+2. Check out the older release and `make sync`.
+3. Restore the backup taken before the migration: `sova db restore .claude/sova.db.bak` (or a daily backup
+   older than the upgrade). Rows written since then stay in `sova.db.pre-restore`.
+4. Start the server.
+
+Starting older code against a database a newer release migrated fails before any backup is written, naming the
+stored revision, this code's newest one and the restore command, because this code cannot downgrade the schema.
+Full detail: [database-guidelines.md](database-guidelines.md), "Daily backups and `sova db restore`".

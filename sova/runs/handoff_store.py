@@ -9,19 +9,25 @@ Supports multi-project mode via project context or set_project_dir().
 
 from __future__ import annotations
 
+import json
+import os
+import secrets
 import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from sova.config.context import resolve_project_dir
-from sova.ipc.handoff import is_schema_valid, prune_unreadable_warnings, read_handoff_json
+from sova.ipc.handoff import handoff_filename, is_schema_valid, prune_unreadable_warnings, read_handoff_json
 from sova.runs import hooks
 from sova.runs.recovery import get_synthesized_handoff, invalidate_synthesis_cache
-from sova.utils.files import remove_stale_temp_files
+from sova.utils.files import remove_stale_temp_files, write_text_atomic
 from sova.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from sova.ipc.handoff import DashboardHandoff
 
 log = get_logger(component="dashboard.handoff")
 
@@ -254,6 +260,47 @@ def archive_handoff(project_dir: Path | None = None, issue: str | None = None) -
         return None
     cdir = _control_dir(project_dir)
     return _archive_files(cdir, _issue_files(cdir, key), project_dir)
+
+
+def archive_read_handoff(project_dir: Path | None, issue: str | None, *, expected: dict) -> None:
+    """Copy the file(s) still holding the *expected* handoff of *issue* to the archive, removing nothing.
+
+    An empty *issue* means the handoff that names no issue. For a caller about to overwrite a handoff in place
+    (``write_handoff_file()``), so the version it replaces is archived as a clear would have archived it.
+    """
+    cdir = _control_dir(project_dir)
+    key = _normalize_issue(issue)
+    if key:
+        files = _issue_files(cdir, key)
+    else:
+        legacy = cdir / "handoff.json"
+        files = [legacy] if legacy.exists() and _legacy_matches(legacy, "") else []
+    _archive_files(cdir, _holding(files, expected), project_dir)
+
+
+def write_handoff_if_absent(project_dir: Path, handoff: DashboardHandoff) -> bool:
+    """Write *handoff* to its file only while no handoff file is there; True when this call wrote it.
+
+    For a caller that cleared a handoff, awaited something, and now puts a copy back: a handoff written for the
+    issue in the meantime is newer and must not be overwritten. The check and the write are one step: the content
+    goes to a temp file, which is hard-linked to the destination, and the link fails when the destination exists.
+    A reader sees no file or the complete one, never a partial write.
+    """
+    cdir = _control_dir(project_dir)
+    cdir.mkdir(parents=True, exist_ok=True)
+    path = cdir / handoff_filename(handoff.issue)
+    # A dot-prefixed ``.handoff*.tmp`` name, which no handoff glob lists and _archive_files() sweeps if left behind.
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    write_text_atomic(tmp, json.dumps(handoff.model_dump(), indent=2))
+    try:
+        os.link(tmp, path)
+    except FileExistsError:
+        log.info("handoff_file.write_skipped_present", path=str(path), source=handoff.source, issue=handoff.issue)
+        return False
+    finally:
+        tmp.unlink(missing_ok=True)
+    log.info("handoff_file.written", path=str(path), source=handoff.source, issue=handoff.issue)
+    return True
 
 
 def archive_all_handoffs(project_dir: Path | None = None) -> dict | None:

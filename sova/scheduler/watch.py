@@ -19,6 +19,7 @@ from sova.config.models import ProjectConfig
 from sova.core.spec_utils import find_spec_file, read_spec
 from sova.runs.lifecycle import start_agent
 from sova.runs.pool import ProjectAgents, get_project_agents
+from sova.runs.restart_hold import automatic_starts_held, notify_restart_required_once
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -229,6 +230,8 @@ class WatchLoop:
         acts, so the loop sleeps its idle interval instead of retrying it (and its veto wait) at the active one.
         """
         actionable = await self.scan()
+        if actionable and self._held_for_restart(actionable[0]):
+            return False
         acted = False
         for task in actionable:
             if not self._running:
@@ -247,6 +250,9 @@ class WatchLoop:
                     log.info("watch.dropped_after_veto", task_id=task.id)
                     acted = True
                     continue
+            # Checked again after the veto wait: the checkout can move during it.
+            if self._held_for_restart(task):
+                return acted
             self._processing = True
             try:
                 started = await self.process_task(task)
@@ -256,6 +262,14 @@ class WatchLoop:
                 acted = True
                 break
         return acted
+
+    def _held_for_restart(self, task: Task) -> bool:
+        """True (after notifying once) while the server runs older code than its checkout: hold the start."""
+        if not automatic_starts_held():
+            return False
+        notify_restart_required_once(self._config, self._project_dir)
+        log.info("watch.held_restart_required", task_id=task.id)
+        return True
 
     async def run(self) -> None:
         """Main watch loop. Runs until stop() is called or interrupted."""
