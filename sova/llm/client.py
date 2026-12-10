@@ -958,7 +958,7 @@ async def invoke(
     timeout: float | None = None,
     system_prompt: str | None = None,
     max_tokens: int | None = None,
-    tools: bool = True,
+    tools: bool = False,
     untrusted_segments: Sequence[str] = (),
 ) -> LLMResult:
     """Run a prompt via the active LLM provider.
@@ -972,8 +972,8 @@ async def invoke(
             it (``litellm`` or ``hybrid``).
         system_prompt: Optional system prompt for the LLM call.
         max_tokens: Optional max output tokens (provider-dependent).
-        tools: See ``LLMProvider.invoke()``: ``False`` forces a tool-free, hook-free
-            turn on a provider that would otherwise load workspace context.
+        tools: ``True`` opts in to a turn with tools and workspace context. The default is a
+            tool-free, hook-free turn; see ``LLMProvider.invoke()`` for when a caller needs tools.
         untrusted_segments: Data blocks embedded verbatim in *prompt* (a reviewed diff) that the
             injection guard scans separately and does not reject the prompt for; everything else in
             the prompt stays fully guarded. Allowed only with ``tools=False``: the guard protects

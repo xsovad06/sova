@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shutil
+import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from decimal import Decimal
@@ -18,7 +19,7 @@ from sova.llm.cli_args import write_system_prompt_file
 from sova.llm.cli_output_parsing import extract_claude_cli_failure_detail
 from sova.llm.client import cached_enumeration, get_availability_cache
 from sova.llm.egress import scan_and_redact
-from sova.llm.errors import ConfigurationError, LLMInvocationError, classify_error
+from sova.llm.errors import ConfigurationError, LLMInvocationError, LLMTimeoutError, classify_error
 from sova.llm.models import CURATED_MODELS, LLMResult, ModelInfo, StreamEvent, build_claude_cli_result
 from sova.llm.provider import LLMProvider, ProviderCapabilities
 from sova.utils.env import GIT_LOCATION_VARS, configured_passthrough, scrub_agent_env
@@ -79,10 +80,22 @@ class ClaudeCodeProvider(LLMProvider):
         timeout: float | None = None,
         system_prompt: str | None = None,
         max_tokens: int | None = None,
-        tools: bool = True,
+        tools: bool = False,
     ) -> LLMResult:
         isolated = not tools
-        spawn_cwd = await asyncio.to_thread(_isolated_cwd) if isolated else cwd
+        started = time.monotonic()
+        spawn_cwd = cwd
+        if isolated:
+            try:
+                async with asyncio.timeout(timeout):
+                    spawn_cwd = await asyncio.to_thread(_isolated_cwd)
+            except TimeoutError:
+                raise LLMTimeoutError(
+                    f"Claude CLI timed out after {timeout}s preparing the isolated directory"
+                ) from None
+            if timeout is not None:
+                # One deadline across the directory preparation and the subprocess.
+                timeout = max(timeout - (time.monotonic() - started), 0.001)
         system_prompt_path = write_system_prompt_file(system_prompt) if system_prompt else None
         try:
             args = _build_args(

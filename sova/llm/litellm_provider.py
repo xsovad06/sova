@@ -297,7 +297,7 @@ class LiteLLMProvider(LLMProvider):
         timeout: float | None = None,
         system_prompt: str | None = None,
         max_tokens: int | None = None,
-        tools: bool = True,  # noqa: ARG002 (no workspace or hook context, so no tools to grant; see ABC docstring)
+        tools: bool = False,  # noqa: ARG002 (no workspace or hook context, so no tools to grant; see ABC docstring)
     ) -> LLMResult:
         target_model = model or self.model
         effective_timeout = timeout if timeout is not None else self.timeout
