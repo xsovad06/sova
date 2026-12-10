@@ -1560,7 +1560,7 @@ class TestResumeFromApproval:
             result = await resume_from_approval(run_id)
 
         assert "error" not in result
-        mock_clear.assert_called_once_with(issue="52")
+        mock_clear.assert_called_once_with(project_dir=None, issue="52")
 
     async def test_resume_endpoint_404(self) -> None:
         """The router endpoint returns 404 for missing run."""

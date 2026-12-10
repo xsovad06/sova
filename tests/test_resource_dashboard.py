@@ -741,6 +741,7 @@ class TestRunToDict:
         run_dict = next(r for r in runs if r["id"] == seed_run_without_resources.id)
         assert "peak_cpu_percent" not in run_dict
 
+    @pytest.mark.slow(reason="two full gc.collect() passes walk the whole worker heap, which a full CI run inflates")
     @pytest.mark.asyncio
     async def test_get_run_loads_the_summary_of_a_run_the_session_holds(
         self, session: AsyncSession, seed_run_with_resources
