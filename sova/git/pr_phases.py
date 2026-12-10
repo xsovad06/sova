@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 from sova.config.models import IntegrationConfig
 from sova.git.merge import _build_merge_args
 from sova.git.pr import CheckConclusion, CICheck, UnknownCommitError, get_ci_checks_for_sha, sha_has_workflow_runs
-from sova.utils.gh import parse_issue_links
+from sova.utils.gh import TRUSTED_AUTHOR_ASSOCIATIONS, parse_issue_links
 from sova.utils.shell import run
 
 if TYPE_CHECKING:
@@ -408,9 +408,8 @@ async def dismiss_bot_reviews(repo: str, pr: int, **kwargs: object) -> DismissOu
     return await dismiss(repo, pr, **kwargs)  # type: ignore[arg-type]
 
 
-# A person's review counts as a decision only with this relation to the repository, as GitHub's own
-# ``reviewDecision`` counts only reviewers with write access: a drive-by request must not stall the merge.
-_TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+# A person's review counts as a decision only with a ``TRUSTED_AUTHOR_ASSOCIATIONS`` relation to the repository, as
+# GitHub's own ``reviewDecision`` counts only reviewers with write access: a drive-by request must not stall the merge.
 
 
 def active_change_requests(reviews: list[dict]) -> list[dict]:
@@ -423,7 +422,7 @@ def active_change_requests(reviews: list[dict]) -> list[dict]:
     for review in sorted(reviews, key=lambda r: str(r.get("submitted_at") or "")):
         user = review.get("user") or {}
         login = str(user.get("login") or "").lower()
-        if user.get("type") != "Bot" and str(review.get("author_association") or "") not in _TRUSTED_ASSOCIATIONS:
+        if user.get("type") != "Bot" and str(review.get("author_association") or "") not in TRUSTED_AUTHOR_ASSOCIATIONS:
             continue
         if login and review.get("state") in _DECISION_STATES:
             latest[login] = review

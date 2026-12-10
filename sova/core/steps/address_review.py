@@ -24,6 +24,7 @@ from sova.db.session import get_session
 from sova.ipc.handoff import handoff_findings, read_handoff, read_handoff_file
 from sova.llm.guard import sanitize_external_input, scan_prompt
 from sova.llm.payload import trim_payload
+from sova.utils.gh import TRUSTED_AUTHOR_ASSOCIATIONS
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import quote_untrusted
 from sova.utils.shell import run
@@ -44,11 +45,9 @@ log = get_logger(component="step.address_review")
 # one to be addressed.
 _FINDING_TEXT_LIMIT = 8000
 
-# GitHub author associations whose findings this step fixes besides its own login's and the named review bots'.
-# OWNER and COLLABORATOR have been granted access to the repository; MEMBER means only membership of the owning
-# organization (no push access implied), kept so an organization's team reviewers count. Every other author's
-# finding is still collected and listed (the shared collector reports one list), but is not acted on here.
-_TRUSTED_REVIEW_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+# Besides its own login's and the named review bots', this step fixes findings only from an author with a
+# ``TRUSTED_AUTHOR_ASSOCIATIONS`` association. Every other author's finding is still collected and listed (the shared
+# collector reports one list), but is not acted on here.
 # The review bots /address-pr trusts by name; any other bot can echo text a PR author controls.
 _TRUSTED_REVIEW_BOTS = frozenset({"coderabbitai", "coderabbit", "sourcery-ai"})
 _CODERABBIT_LOGINS = frozenset({"coderabbitai", "coderabbit"})
@@ -918,7 +917,7 @@ def _is_trusted(finding: ReviewFinding, own_logins: set[str]) -> bool:
     login = _bare_login(finding.author)
     return (
         login in own_logins
-        or finding.author_association in _TRUSTED_REVIEW_ASSOCIATIONS
+        or finding.author_association in TRUSTED_AUTHOR_ASSOCIATIONS
         or (finding.author_is_bot and login in _TRUSTED_REVIEW_BOTS)
     )
 
