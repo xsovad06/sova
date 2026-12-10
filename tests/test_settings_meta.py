@@ -487,3 +487,35 @@ class TestSettingsSections:
         assert len(set(switches)) == 13
         assert all(get_meta(key).value_type == "boolean" for key in switches)
         assert set(switches) <= set(OVERVIEW_KEYS)
+
+
+def test_secret_settings_are_exactly_the_fields_hidden_from_repr() -> None:
+    """A credential is both masked in the settings UI (value_type "secret") and kept out of repr()."""
+    import typing
+
+    from pydantic import BaseModel
+
+    from sova.config.models import ProjectConfig
+    from sova.config.settings_meta import SECRET_KEYS
+
+    hidden: set[str] = set()
+
+    def nested_models(annotation: object) -> list[type[BaseModel]]:
+        """Every BaseModel in an annotation, through unions, Optional and generic arguments."""
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            return [annotation]
+        return [m for arg in typing.get_args(annotation) for m in nested_models(arg)]
+
+    def walk(model: type[BaseModel], prefix: str) -> None:
+        for name, field in model.model_fields.items():
+            nested = nested_models(field.annotation)
+            for sub in nested:
+                walk(sub, f"{prefix}{name}.")
+            if not nested and field.repr is False:
+                hidden.add(f"{prefix}{name}")
+
+    walk(ProjectConfig, "")
+
+    assert "notification.webhook_url" in SECRET_KEYS
+    assert sorted(hidden - SECRET_KEYS) == []
+    assert sorted(SECRET_KEYS - hidden) == []

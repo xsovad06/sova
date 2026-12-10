@@ -386,8 +386,11 @@ def test_sensitive_fields_hidden_from_repr() -> None:
     ts = TaskSourceConfig(jira_api_token="secret-jira-token")
     assert "secret-jira-token" not in repr(ts)
 
-    nc = NotificationConfig(slack_webhook_url="https://hooks.slack.com/secret")
+    nc = NotificationConfig(
+        slack_webhook_url="https://hooks.slack.com/secret", webhook_url="https://hooks.example/t0k3n"
+    )
     assert "https://hooks.slack.com/secret" not in repr(nc)
+    assert "https://hooks.example/t0k3n" not in repr(nc)
     assert "desktop" in repr(nc)
 
     assert "mcp-signing-secret" not in repr(MCPConfig(token_secret="mcp-signing-secret"))
