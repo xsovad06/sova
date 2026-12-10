@@ -3,10 +3,41 @@
 Generated from the conventional commits by `make changelog` (scripts/changelog.py); do not edit by hand.
 Lists features, fixes and breaking changes; the full history is `git log`.
 
-## 0.1.0 (2026-11-27)
+## 0.2.0 (2026-12-10)
 
 **Features**
 
+- **scheduler**: report ntfy push health in /api/health
+- **dashboard**: run daily upkeep and show push health on phone Home
+- **ipc**: retry failed ntfy pushes and record push health
+- **db**: add daily database backup and sova db restore
+- **awareness**: drop read mail and retried agent runs from the briefing
+- **dashboard**: keep briefing dismissals in the database with an expiry
+- **dashboard**: redesign resource popup and fix hub machine section
+- **monitoring**: report per-machine resource metrics for the hub
+- **core**: resolve review threads only after verifying on current commit
+- **dashboard**: show each agent's kind of run in the resource popup
+- **dashboard**: give each agent run kind a distinct colour
+- **core**: send claude and codex the same full review findings
+- **adapters**: collect full review findings from threads and external reviews
+- **cli**: add sova pr subcommands for mechanical pr phases
+- **ipc**: estimate codex step cost from reported usage
+- **core**: price metered Codex tokens as an estimated cost
+- **cli**: add finish-address command
+- **adapters**: add shared review thread module
+- **core**: add head CI state reader
+- **core**: flag develop diffs out of proportion to the complexity tier
+- **ipc**: add output discipline rules to the headless preamble
+- **dashboard**: show the current-recipe notice, worktree sync counts and short card errors
+- **cli**: refresh worktrees after sova commands update and sync
+- **core**: refresh rendered commands and skills in idle worktrees
+- **core**: run SOVA's current recipe in place of a stale command copy
+- **config**: keep the SMTP password in the OS keychain
+- **core**: warn from doctor about database files that are not mode 0600
+- **dashboard**: one segmented control, a compact stepper and a tile grid on the phone Work page
+- **dashboard**: show spec facts on the card and fit the Work board on a desktop
+- **dashboard**: answer which model an issue of a given size will develop on
+- **core**: derive the version from git tags and generate the changelog
 - **supervisor**: treat native GitHub relationships as dependency edges
 - **adapters**: read native GitHub blocked_by and sub-issue links
 - **dashboard**: recover Codex spend when finalizing stale runs
@@ -311,6 +342,254 @@ Lists features, fixes and breaking changes; the full history is `git log`.
 - **core**: Migrate settings service write path to database (#707)
 - **#693**: close pipeline auto-execute gaps (review, integrate, spec approval) (#708)
 - **#33**: VM deployment and always-on operation mode (#705)
+
+**Fixes**
+
+- **runs**: stop misreporting finished and unknown-role run outcomes
+- **ipc**: limit Aider prompt rewrite to sova command prompts
+- **core**: validate PR title scopes against the diff in the revert gate
+- **invariants**: stop silent-revert guard blocking multi-scope PR titles
+- **core**: return None when a retention cleanup fails
+- **dashboard**: bound list endpoints and work board queries
+- **runs**: bound run lifecycle queries and normalise timestamps
+- **db**: bound unlimited selects and add step history retention
+- **runs**: pin command runs to the reviewed pull request
+- **core**: keep EnsureWorktreeStep on the reviewed pull request
+- **core**: add a PR checkout check for address-review worktrees
+- **dashboard**: log every run the liveness sweep marks interrupted
+- **runs**: claim an approved run straight to done so no sweep can interrupt it
+- **core**: announce each approval pause and run finish once across channels
+- **core**: address sonarcloud finding in tests/test_agent_dispatch.py
+- **core**: assess all reviewer findings one by one before they join a prompt
+- **core**: keep Codex reconnect notes out of the answer and fail unfinished turns
+- **core**: dismiss stale bot change requests before /integrate-pr merges
+- **dashboard**: rebuild tailwind bundle for resource popup classes
+- **runs**: tell address-review runs from developer runs on shared steps
+- **core**: address sonarcloud finding in address_review.py
+- **adapters**: address sonarcloud findings in review_threads.py
+- **knowledge**: count pre-rule PRs as no rule in force, not failure
+- **invariants**: stop no-double-dash skipping prose with command names
+- **dashboard**: mark estimated spend in the cost and overview figures
+- **roles**: record the review repo-context call's cost
+- **core**: address SonarCloud finding in head_ci.py
+- **adapters**: address SonarCloud findings in review_threads.py
+- **work**: skip dependency-bot PRs in address-pr and hide Address PR
+- **core**: store only a resumed run's own spend on its TaskRun
+- **core**: preserve complete Codex research assessments when publishing
+- **runs**: approve a researcher's spec instead of re-running SpecStep
+- **core**: rate each issue once, from its spec or research before the keyword heuristic
+- **dashboard**: find Work issues by full Jira key
+- **supervisor**: isolate cached graphs for Jira boards
+- **adapters**: report incomplete Jira issue listings
+- **db**: widen cost_records.model so long model IDs cannot fail a step
+- **dashboard**: classify develop_llm_timeout in the reliability service
+- **core**: reserve fix-loop budget inside the develop step LLM timeout
+- **config**: pin shipped model defaults to explicit IDs
+- **dashboard**: tell the develop model by size alone and keep a card tooltip inside the board
+- **runs**: make a start that does not say who asked for it fail closed
+- **dashboard**: warm node once per module so the first CSRF test stays inside the duration budget
+- **dashboard**: run a person's action on another login's PR and gate only automatic work
+- **dashboard**: address SonarCloud finding in tests/test_template_inline_script.py
+- **commands**: prune stale command and guideline entries on sync
+- **dashboard**: select and centre a Next up issue on the supervisor graph
+- **dashboard**: stub the DB probe in proxy identity tests
+- **knowledge**: map CodeRabbit TRIVIAL severity to low in retro report
+- **adapters**: read CodeRabbit severity instead of marking all MAJOR
+- **core**: run tool-free Claude CLI calls from a neutral directory
+- **adapters**: address SonarCloud finding in sova/adapters/github.py
+- **dashboard**: write spec answers through the canonical renderer
+- **core**: parse and render multi-line spec open questions
+- **dashboard**: exclude staleness from dependency health percentage
+- **roles**: move an issue with an open PR to in review instead of failing the reviewer
+- **commands**: post the review-pr review on a non-UTF-8 PR diff
+- **dashboard**: run triage directly and verify its outcome
+- **dashboard**: read Jira keys as a PR's issue only for a Jira task source
+- **core**: address CI failure in SonarCloud Analysis, Python Tests, Python Tests (py3.14), SonarCloud Analysis
+- **dashboard**: require proof before showing in-review issue as no PR
+- **core**: remove workflow labels from issues a merged PR closes
+- **dashboard**: scope every hub API to its project and drop unprefixed mounts
+- **db**: refuse to open the home-directory default database
+- **core**: split link_worktree_env to cut its cognitive complexity and cover its error paths
+- **supervisor**: stop the watchdog killing dashboard command runs as unadopted
+- **dashboard**: stop the Supervisor page throwing on unload
+- **roles**: address SonarCloud finding in tests/test_review_unreviewed_chunks.py
+- **adapters**: address SonarCloud finding in tests/test_jira_adapter.py
+- **core**: address CI failure in Python Tests, Python Tests (py3.14), Python Tests (py3.12)
+- **core**: resolve the LLM provider and agent runtime per project on the hub
+- **cli**: read a secret setting from stdin so it stays out of ps
+- **adapters**: post a Jira project's PR reviews to GitHub
+- **core**: retry a PR diff or file list read that never reached GitHub
+- **scheduler**: address sonarcloud finding in server.py
+- **scheduler**: watch every hub project and report a dead scheduler
+- **supervisor**: stop a hub project's agent in that project's own pool
+- **config**: refuse a shared SOVA_DATABASE_URL across several registered projects
+- **dashboard**: harden proxy auth, CSRF, project registration and logs
+- **dashboard**: pass Jinja values into scripts through tojson
+- **ipc**: keep webhook secrets out of logs and report delivery
+- **config**: mask the MCP token secret in repr and name invalid slugs
+- **core**: hide the database password when adopting a missing run
+- **db**: redact database URL passwords and keep loggers across migrations
+- **core**: exclude the settings stamp file from managed project commits (#1581)
+- **dashboard**: close coroutine leaks behind the warning allowlist (#1577)
+- **core**: trust only the reviewer's findings and validate command names (#1576)
+- **dashboard**: scope handoff clears to an issue and pass project slug (#1575)
+- **dashboard**: ignore stale bot reviews and re-trigger CodeRabbit (#1574)
+- **dashboard**: apply rate limits to every /api route again (#1562)
+- **core**: give tool-free CLI calls a system prompt that says they have no tools
+- **cli**: resume a run with the role it ran as
+- **core**: restore the branch when /rearrange-commits dies part way
+- **dashboard**: import reload_key by name so settings route tests patching the service still apply live updates
+- **core**: redact a whole private key block, not just its BEGIN marker
+- **cli**: fall back to GraphQL in sova board add on unknown owner type
+- **roles**: name why a review chunk went unreviewed, and stop resending a blocked prompt
+- **dashboard**: label content-filtered failures in the reliability report
+- **core**: fall back to the next model when a safety filter blocks a prompt
+- **dashboard**: move the issue to TRIAGED before the spec page re-researches it
+- **core**: address SonarCloud findings raised after CI passes
+- **adapters**: report a failed SonarCloud issue fetch as None
+- **dashboard**: show an agent's CPU as cores busy
+- **dashboard**: answer from the previous dependency graph instead of awaiting a rebuild
+- **dashboard**: keep an issue in review while another linked PR is open
+- **dashboard**: overlay the issue drawer on the Work board instead of narrowing it (#1517)
+- **oversight**: write the run row before persisting its findings (#1509)
+- **core**: kill the whole process tree of a timed-out check command
+- **config**: resolve Jira token from Keychain
+- **cli**: find a multi-project server's PID file from server commands
+- **scheduler**: scope the server PID file to the project without creating .claude
+- **supervisor**: retry failed rebase from Work board
+- **dashboard**: select project runtime for address PR (#1503)
+- **dashboard**: route Codex address PR through host pipeline (#1502)
+- **ipc**: allow dashboard Codex commands network access (#1500)
+- **dashboard**: align Work board stages and ownership
+- **dashboard**: scope Jira PRs by project key
+- **dashboard**: refuse a developer start its state cannot pass, and roll back only what a run set
+- **dashboard**: hide review action once the issue's last PR is no longer open
+- **core**: address CI failure in SonarCloud Analysis, Python Tests, Python Tests (py3.14), Python Tests (py3.12), SonarCloud Analysis
+- **dashboard**: read and save settings for the startup project in single-project mode
+- **dashboard**: stop reporting a restart for supervisor.enabled
+- **dashboard**: scope the agent-status websocket to its /p/{slug} project
+- **dashboard**: ignore stray closing keywords when linking PR to issue
+- **core**: retry a timed-out PR-body call with a smaller diff
+- **dashboard**: sum token usage across every result event in a session
+- **commands**: tell /research to write the body from the current issue
+- **core**: restore the issue body when the research step corrupts it
+- **supervisor**: run rebase PR lookup as the project's GitHub user
+- **cli**: replace removed typer click_type with an Enum transport
+- **commands**: wait for CI by polling checks in pr and integrate-pr
+- **core**: strip tool attribution footer from generated specs
+- **core**: blank CLI commit and PR attribution via a fixed --settings override
+- **core**: address sonarcloud finding in version.py
+- **dashboard**: address sonarcloud finding in app.py
+- **dashboard**: show restart banner when server code is stale
+- **core**: stage commits without the excludes git refuses for ignored runtime paths
+- **core**: drop the stash excludes git refuses for ignored runtime paths
+- **scheduler**: keep agents alive across server restarts, fail degraded health
+- **dashboard**: adopt live agent runs on restart
+- **ipc**: let a restarted server re-attach to a live agent
+- **dashboard**: invalidate config cache after settings writes
+- **cli**: refuse install, setup and migrate-config on an unreadable database
+- **config**: read settings via SOVA_DATABASE_URL and cache load_config
+- **core**: clear untracked files that origin tracks before stashing and switching branches
+- **core**: keep SOVA runtime files out of the sync stash and PR commit
+- **dashboard**: restrict setup wizard paths to configured roots
+- **dashboard**: authenticate telemetry ingest before validating the body
+- **dashboard**: validate the MCP JSON-RPC envelope and echo detectable ids
+- **dashboard**: check websocket Origin on the agent status socket
+- **core**: list only the PR's undone criteria in the Part-of comment
+- **roles**: record a TaskRun and CostRecord for a terminal reviewer run
+- **core**: label provider cost records with the model that served them
+- **roles**: cap each addressed finding in the re-review prompt
+- **core**: cap each review finding's text in the address-review prompt
+- **adapters**: condense CodeRabbit comments before capping them
+- **core**: set pytest-asyncio's fixture loop scope explicitly (#1405)
+- **roles**: let an address-review run past Gate 3 for an open PR
+- **core**: report the installed litellm version in doctor
+- **ipc**: recognize codex-cli 0.166's "API key configured" login status
+- **core**: hand /develop the issue when there is no approved spec
+- **core**: keep the orchestrator's SOVA_DATABASE_URL out of checks and coding agents
+- **dashboard**: leave live unmanaged runs alone in the periodic recovery sweep
+- **config**: let SOVA_<SECTION>_<FIELD> and a SQLite SOVA_DATABASE_URL reach load_config
+- **commands**: move an interactive PR's linked issues to in review
+- **roles**: say the developer dropped a closed PR's number
+- **dashboard**: drop a closed PR a developer start is given
+- **dashboard**: skip a closed PR in the queue's last-run PR fallback
+- **core**: detect phase markers chained with other commands
+- **dashboard**: match Mine filter on PR assignees and set PR github_user
+- **dashboard**: drop a closed PR from recovery and the open-PR poll
+- **core**: ignore merged or closed PRs when resuming or routing a developer run
+- **cli**: record role cost on the task run for roles outside WorkflowEngine (#1369)
+- **core**: count merge-gated check criteria as met in the PR closing decision (#1367)
+- **dashboard**: resolve PR issue by branch when body closes several (#1364)
+- **roles**: review a PR without a linked issue (#1355)
+- **commands**: pass stale-command check on branches editing the command (#1356)
+- **core**: close only the issues a merged PR body closes (#1351)
+- **core**: refresh a reused worktree's rendered commands and skills (#1352)
+- **commands**: remove punctuation double dashes inside fenced blocks (#1349)
+- **supervisor**: stop recording find-task BLOCKED tickets as human-only (#1343)
+- **supervisor**: start throttle loop per project, bound create_pr wait (#1346)
+- **commands**: catch PR files a rebase dropped in integrate-pr (#1344)
+- **core**: make local test runs match CI (#1342)
+- **dashboard**: sort not-started tasks by issue priority before workflow state (#1334)
+- **dashboard**: read and write text files with explicit utf-8 encoding (#1325)
+- **commands**: Fall back to every check in /pr's CI wait when the repo requires none (#1303)
+- **core**: write the RTK hook in the matcher format Claude Code requires (#1301)
+- **mcp**: Unblock the open dependency bump PRs (mcp 2.x, FastAPI 0.156, actions v7) (#1298)
+- **commands**: Verify squash recipes keep what the base gained and guard pr runs (#1282)
+- **commands**: Wait for every required check in /pr's CI wait, not one matched run (#1255)
+- **core**: infer a valid conventional scope for GitHub PR titles (#1250)
+- **dashboard**: Recover from stale-page CSRF rejections after a restart or deploy (#1247)
+- **commands**: harden PR, merge and review workflows and port evolved project improvements (#1172)
+- **commands**: stop appending a self-review note to review-pr comments (#1160)
+- **dashboard**: drop orphaned _crQuotaSyncInterval refs that broke agent page cleanup (#1135)
+- **dashboard**: restore key parameter so the settings page renders (#1118)
+- **supervisor**: hide merged PR dependencies (#1117)
+- **core**: isolate tests from the developer's own .claude/sova.db (#1093)
+- **dashboard**: detect completed address cycles for GitHub-sourced verdicts (#1066)
+- **adapters**: decouple Jira label update from workflow transition match (#1043)
+- **dashboard**: stop liveness sweep from marking successful researcher runs as crashed (#1017)
+- **cli**: stop /integrate-pr from re-running CI on documentation pushes (#1015)
+- **dashboard,db**: repair Logs and Memory pages, both 500ing (#1010)
+- **knowledge**: audit and repair knowledge system gaps and drift (#1007)
+- **commands**: remove benchmark log calls that duplicate SOVA's own DB-tracked run data (#998)
+- **core**: record token usage on every step CostRecord (#980)
+- **dashboard**: fix log viewer toggle behavior and format agent output (#982)
+- **core**: tolerate symlinked commands during worktree sync (#969)
+- **core**: rebase must verify conflict resolution, not assume it (#966)
+- SQLite write-lock deadlock that idled the fleet, plus two supervisor stalls (#959)
+- **dashboard**: detect integrate-pr/approve-merge runs that exit without merging (#958)
+- **supervisor**: reload daemon config snapshot on task queue edits
+- **dashboard**: sweep dead-PID awaiting_approval runs to interrupted
+- **core**: feed the pre-push hook the ref lines git sends on stdin
+- **core**: stop subprocesses from inheriting SOVA stdin
+- **#903**: harden create_worktree against stale git registrations (#906)
+- **core**: resolve coroutine resource warning in supervisor daemon test (#876)
+- **core**: robust JSON extraction for LLM responses (#870)
+- enable Vertex AI global region and fix supervisor planner (#862)
+- **#849**: unify review output format across ReviewerRole and /review-pr command (#858)
+- **dashboard**: preserve PATH in merge_mcp_env when gh_env is None (#855)
+- **#838**: WorkflowEngine hangs forever when worktree is deleted mid-pipeline (#847)
+- **config**: live config reload for all background daemons without server restart (#846)
+- **supervisor**: make task queue an exclusive filter (#845)
+- **supervisor**: require explicit review approval before auto-integrating PRs (#844)
+- **roles**: harden researcher spawn to prevent pipeline bypass (#832) (#840)
+- **#833**: reduce developer timeout failures (45 runs lost to timeouts) (#841)
+- **supervisor**: config changes from UI/TOML must take immediate effect on running daemons (#839)
+- **core**: pin model aliases to configured version, add availability fallback (#826) (#828)
+- **#782**: avoid redundant LLM enrichment call when triage quality gate fails (#829)
+- **core**: truncate CI failure logs to 12K chars in fix prompts (#827)
+- **oversight**: prevent duplicate issues via config reload and fingerprint dedup (#822)
+- **dashboard**: make settings controls and supervisor toggle functional (#819)
+- **core**: raise fix_timeout default from 180s to 600s (#800)
+- **dashboard**: retry liveness sweep write on SQLite lock contention (#803)
+- restore graph collapse, reduce GitHub API consumption, clean up oversight duplicates (#767)
+- **ipc**: prevent SOVA agent sessions from polluting benchmark JSONL logs (#756)
+
+## 0.1.0 (2026-08-20)
+
+**Features**
+
+- **core**: add deterministic ordering to memory discovery queries
+- **config**: close autonomous workflow gaps with config-gated progression
 - **#694**: developer failure gate + issue deprioritization for repeated failures (#706)
 - **#553**: Migrate supervisor and fleet manager config writes to database (#697)
 - **#687**: configurable CLI timeout (hardcoded 600s causes 44% of failures) (#699)
@@ -716,194 +995,6 @@ Lists features, fixes and breaking changes; the full history is `git log`.
 
 **Fixes**
 
-- **core**: run tool-free Claude CLI calls from a neutral directory
-- **adapters**: address SonarCloud finding in sova/adapters/github.py
-- **dashboard**: write spec answers through the canonical renderer
-- **core**: parse and render multi-line spec open questions
-- **dashboard**: exclude staleness from dependency health percentage
-- **roles**: move an issue with an open PR to in review instead of failing the reviewer
-- **commands**: post the review-pr review on a non-UTF-8 PR diff
-- **dashboard**: run triage directly and verify its outcome
-- **dashboard**: read Jira keys as a PR's issue only for a Jira task source
-- **core**: address CI failure in SonarCloud Analysis, Python Tests, Python Tests (py3.14), SonarCloud Analysis
-- **dashboard**: require proof before showing in-review issue as no PR
-- **core**: remove workflow labels from issues a merged PR closes
-- **dashboard**: scope every hub API to its project and drop unprefixed mounts
-- **db**: refuse to open the home-directory default database
-- **core**: split link_worktree_env to cut its cognitive complexity and cover its error paths
-- **supervisor**: stop the watchdog killing dashboard command runs as unadopted
-- **dashboard**: stop the Supervisor page throwing on unload
-- **roles**: address SonarCloud finding in tests/test_review_unreviewed_chunks.py
-- **adapters**: address SonarCloud finding in tests/test_jira_adapter.py
-- **core**: address CI failure in Python Tests, Python Tests (py3.14), Python Tests (py3.12)
-- **core**: resolve the LLM provider and agent runtime per project on the hub
-- **cli**: read a secret setting from stdin so it stays out of ps
-- **adapters**: post a Jira project's PR reviews to GitHub
-- **core**: retry a PR diff or file list read that never reached GitHub
-- **scheduler**: address sonarcloud finding in server.py
-- **scheduler**: watch every hub project and report a dead scheduler
-- **supervisor**: stop a hub project's agent in that project's own pool
-- **config**: refuse a shared SOVA_DATABASE_URL across several registered projects
-- **dashboard**: harden proxy auth, CSRF, project registration and logs
-- **dashboard**: pass Jinja values into scripts through tojson
-- **ipc**: keep webhook secrets out of logs and report delivery
-- **config**: mask the MCP token secret in repr and name invalid slugs
-- **core**: hide the database password when adopting a missing run
-- **db**: redact database URL passwords and keep loggers across migrations
-- **core**: exclude the settings stamp file from managed project commits (#1581)
-- **dashboard**: close coroutine leaks behind the warning allowlist (#1577)
-- **core**: trust only the reviewer's findings and validate command names (#1576)
-- **dashboard**: scope handoff clears to an issue and pass project slug (#1575)
-- **dashboard**: ignore stale bot reviews and re-trigger CodeRabbit (#1574)
-- **dashboard**: apply rate limits to every /api route again (#1562)
-- **core**: give tool-free CLI calls a system prompt that says they have no tools
-- **cli**: resume a run with the role it ran as
-- **core**: restore the branch when /rearrange-commits dies part way
-- **dashboard**: import reload_key by name so settings route tests patching the service still apply live updates
-- **core**: redact a whole private key block, not just its BEGIN marker
-- **cli**: fall back to GraphQL in sova board add on unknown owner type
-- **roles**: name why a review chunk went unreviewed, and stop resending a blocked prompt
-- **dashboard**: label content-filtered failures in the reliability report
-- **core**: fall back to the next model when a safety filter blocks a prompt
-- **dashboard**: move the issue to TRIAGED before the spec page re-researches it
-- **core**: address SonarCloud findings raised after CI passes
-- **adapters**: report a failed SonarCloud issue fetch as None
-- **dashboard**: show an agent's CPU as cores busy
-- **dashboard**: answer from the previous dependency graph instead of awaiting a rebuild
-- **dashboard**: keep an issue in review while another linked PR is open
-- **dashboard**: overlay the issue drawer on the Work board instead of narrowing it (#1517)
-- **oversight**: write the run row before persisting its findings (#1509)
-- **core**: kill the whole process tree of a timed-out check command
-- **config**: resolve Jira token from Keychain
-- **cli**: find a multi-project server's PID file from server commands
-- **scheduler**: scope the server PID file to the project without creating .claude
-- **supervisor**: retry failed rebase from Work board
-- **dashboard**: select project runtime for address PR (#1503)
-- **dashboard**: route Codex address PR through host pipeline (#1502)
-- **ipc**: allow dashboard Codex commands network access (#1500)
-- **dashboard**: align Work board stages and ownership
-- **dashboard**: scope Jira PRs by project key
-- **dashboard**: refuse a developer start its state cannot pass, and roll back only what a run set
-- **dashboard**: hide review action once the issue's last PR is no longer open
-- **core**: address CI failure in SonarCloud Analysis, Python Tests, Python Tests (py3.14), Python Tests (py3.12), SonarCloud Analysis
-- **dashboard**: read and save settings for the startup project in single-project mode
-- **dashboard**: stop reporting a restart for supervisor.enabled
-- **dashboard**: scope the agent-status websocket to its /p/{slug} project
-- **dashboard**: ignore stray closing keywords when linking PR to issue
-- **core**: retry a timed-out PR-body call with a smaller diff
-- **dashboard**: sum token usage across every result event in a session
-- **commands**: tell /research to write the body from the current issue
-- **core**: restore the issue body when the research step corrupts it
-- **supervisor**: run rebase PR lookup as the project's GitHub user
-- **cli**: replace removed typer click_type with an Enum transport
-- **commands**: wait for CI by polling checks in pr and integrate-pr
-- **core**: strip tool attribution footer from generated specs
-- **core**: blank CLI commit and PR attribution via a fixed --settings override
-- **core**: address sonarcloud finding in version.py
-- **dashboard**: address sonarcloud finding in app.py
-- **dashboard**: show restart banner when server code is stale
-- **core**: stage commits without the excludes git refuses for ignored runtime paths
-- **core**: drop the stash excludes git refuses for ignored runtime paths
-- **scheduler**: keep agents alive across server restarts, fail degraded health
-- **dashboard**: adopt live agent runs on restart
-- **ipc**: let a restarted server re-attach to a live agent
-- **dashboard**: invalidate config cache after settings writes
-- **cli**: refuse install, setup and migrate-config on an unreadable database
-- **config**: read settings via SOVA_DATABASE_URL and cache load_config
-- **core**: clear untracked files that origin tracks before stashing and switching branches
-- **core**: keep SOVA runtime files out of the sync stash and PR commit
-- **dashboard**: restrict setup wizard paths to configured roots
-- **dashboard**: authenticate telemetry ingest before validating the body
-- **dashboard**: validate the MCP JSON-RPC envelope and echo detectable ids
-- **dashboard**: check websocket Origin on the agent status socket
-- **core**: list only the PR's undone criteria in the Part-of comment
-- **roles**: record a TaskRun and CostRecord for a terminal reviewer run
-- **core**: label provider cost records with the model that served them
-- **roles**: cap each addressed finding in the re-review prompt
-- **core**: cap each review finding's text in the address-review prompt
-- **adapters**: condense CodeRabbit comments before capping them
-- **core**: set pytest-asyncio's fixture loop scope explicitly (#1405)
-- **roles**: let an address-review run past Gate 3 for an open PR
-- **core**: report the installed litellm version in doctor
-- **ipc**: recognize codex-cli 0.166's "API key configured" login status
-- **core**: hand /develop the issue when there is no approved spec
-- **core**: keep the orchestrator's SOVA_DATABASE_URL out of checks and coding agents
-- **dashboard**: leave live unmanaged runs alone in the periodic recovery sweep
-- **config**: let SOVA_<SECTION>_<FIELD> and a SQLite SOVA_DATABASE_URL reach load_config
-- **commands**: move an interactive PR's linked issues to in review
-- **roles**: say the developer dropped a closed PR's number
-- **dashboard**: drop a closed PR a developer start is given
-- **dashboard**: skip a closed PR in the queue's last-run PR fallback
-- **core**: detect phase markers chained with other commands
-- **dashboard**: match Mine filter on PR assignees and set PR github_user
-- **dashboard**: drop a closed PR from recovery and the open-PR poll
-- **core**: ignore merged or closed PRs when resuming or routing a developer run
-- **cli**: record role cost on the task run for roles outside WorkflowEngine (#1369)
-- **core**: count merge-gated check criteria as met in the PR closing decision (#1367)
-- **dashboard**: resolve PR issue by branch when body closes several (#1364)
-- **roles**: review a PR without a linked issue (#1355)
-- **commands**: pass stale-command check on branches editing the command (#1356)
-- **core**: close only the issues a merged PR body closes (#1351)
-- **core**: refresh a reused worktree's rendered commands and skills (#1352)
-- **commands**: remove punctuation double dashes inside fenced blocks (#1349)
-- **supervisor**: stop recording find-task BLOCKED tickets as human-only (#1343)
-- **supervisor**: start throttle loop per project, bound create_pr wait (#1346)
-- **commands**: catch PR files a rebase dropped in integrate-pr (#1344)
-- **core**: make local test runs match CI (#1342)
-- **dashboard**: sort not-started tasks by issue priority before workflow state (#1334)
-- **dashboard**: read and write text files with explicit utf-8 encoding (#1325)
-- **commands**: Fall back to every check in /pr's CI wait when the repo requires none (#1303)
-- **core**: write the RTK hook in the matcher format Claude Code requires (#1301)
-- **mcp**: Unblock the open dependency bump PRs (mcp 2.x, FastAPI 0.156, actions v7) (#1298)
-- **commands**: Verify squash recipes keep what the base gained and guard pr runs (#1282)
-- **commands**: Wait for every required check in /pr's CI wait, not one matched run (#1255)
-- **core**: infer a valid conventional scope for GitHub PR titles (#1250)
-- **dashboard**: Recover from stale-page CSRF rejections after a restart or deploy (#1247)
-- **commands**: harden PR, merge and review workflows and port evolved project improvements (#1172)
-- **commands**: stop appending a self-review note to review-pr comments (#1160)
-- **dashboard**: drop orphaned _crQuotaSyncInterval refs that broke agent page cleanup (#1135)
-- **dashboard**: restore key parameter so the settings page renders (#1118)
-- **supervisor**: hide merged PR dependencies (#1117)
-- **core**: isolate tests from the developer's own .claude/sova.db (#1093)
-- **dashboard**: detect completed address cycles for GitHub-sourced verdicts (#1066)
-- **adapters**: decouple Jira label update from workflow transition match (#1043)
-- **dashboard**: stop liveness sweep from marking successful researcher runs as crashed (#1017)
-- **cli**: stop /integrate-pr from re-running CI on documentation pushes (#1015)
-- **dashboard,db**: repair Logs and Memory pages, both 500ing (#1010)
-- **knowledge**: audit and repair knowledge system gaps and drift (#1007)
-- **commands**: remove benchmark log calls that duplicate SOVA's own DB-tracked run data (#998)
-- **core**: record token usage on every step CostRecord (#980)
-- **dashboard**: fix log viewer toggle behavior and format agent output (#982)
-- **core**: tolerate symlinked commands during worktree sync (#969)
-- **core**: rebase must verify conflict resolution, not assume it (#966)
-- SQLite write-lock deadlock that idled the fleet, plus two supervisor stalls (#959)
-- **dashboard**: detect integrate-pr/approve-merge runs that exit without merging (#958)
-- **supervisor**: reload daemon config snapshot on task queue edits
-- **dashboard**: sweep dead-PID awaiting_approval runs to interrupted
-- **core**: feed the pre-push hook the ref lines git sends on stdin
-- **core**: stop subprocesses from inheriting SOVA stdin
-- **#903**: harden create_worktree against stale git registrations (#906)
-- **core**: resolve coroutine resource warning in supervisor daemon test (#876)
-- **core**: robust JSON extraction for LLM responses (#870)
-- enable Vertex AI global region and fix supervisor planner (#862)
-- **#849**: unify review output format across ReviewerRole and /review-pr command (#858)
-- **dashboard**: preserve PATH in merge_mcp_env when gh_env is None (#855)
-- **#838**: WorkflowEngine hangs forever when worktree is deleted mid-pipeline (#847)
-- **config**: live config reload for all background daemons without server restart (#846)
-- **supervisor**: make task queue an exclusive filter (#845)
-- **supervisor**: require explicit review approval before auto-integrating PRs (#844)
-- **roles**: harden researcher spawn to prevent pipeline bypass (#832) (#840)
-- **#833**: reduce developer timeout failures (45 runs lost to timeouts) (#841)
-- **supervisor**: config changes from UI/TOML must take immediate effect on running daemons (#839)
-- **core**: pin model aliases to configured version, add availability fallback (#826) (#828)
-- **#782**: avoid redundant LLM enrichment call when triage quality gate fails (#829)
-- **core**: truncate CI failure logs to 12K chars in fix prompts (#827)
-- **oversight**: prevent duplicate issues via config reload and fingerprint dedup (#822)
-- **dashboard**: make settings controls and supervisor toggle functional (#819)
-- **core**: raise fix_timeout default from 180s to 600s (#800)
-- **dashboard**: retry liveness sweep write on SQLite lock contention (#803)
-- restore graph collapse, reduce GitHub API consumption, clean up oversight duplicates (#767)
-- **ipc**: prevent SOVA agent sessions from polluting benchmark JSONL logs (#756)
 - **#691**: queue persistence conflict with git merges + empty-list guard (#704)
 - **#692**: CodeRabbit CHANGES_REQUESTED persists after fixes, blocks state detection (#700)
 - dashboard backfill, fetchAPI POST, label auto-create, oversight attribute (#702)
