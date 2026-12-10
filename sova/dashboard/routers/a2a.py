@@ -14,6 +14,7 @@ from sova.config.context import resolve_project_dir_or_none
 from sova.config.loader import load_config
 from sova.config.models import ProjectConfig
 from sova.dashboard.project import resolve_active_project
+from sova.dashboard.security import require_same_origin_csrf
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.runs.mcp_token import get_or_generate_secret, validate_mcp_token
@@ -65,7 +66,12 @@ def _parse_run_id(task_id: str) -> int | None:
     return None
 
 
-@router.get("/tasks")
+# The reads take the CSRF guard every other router gets at registration (``_register_api_routers()``);
+# the router as a whole cannot, since cancel authenticates with its run-scoped bearer token instead.
+_READ_GUARD = [Depends(require_same_origin_csrf)]
+
+
+@router.get("/tasks", dependencies=_READ_GUARD)
 async def list_a2a_tasks(request: Request, limit: int = 50, offset: int = 0):
     """List recent SOVA tasks in A2A format with pagination."""
     _require_a2a_enabled()
@@ -85,7 +91,7 @@ async def list_a2a_tasks(request: Request, limit: int = 50, offset: int = 0):
     return {"tasks": tasks, "total": total, "limit": capped_limit, "offset": capped_offset}
 
 
-@router.get("/tasks/{task_id}")
+@router.get("/tasks/{task_id}", dependencies=_READ_GUARD)
 async def get_a2a_task(request: Request, task_id: str):
     """Get a single SOVA task in A2A format."""
     _require_a2a_enabled()
