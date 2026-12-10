@@ -7,6 +7,7 @@ import asyncio
 import json
 import re
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -823,8 +824,19 @@ class TestProjectDirValidation:
 
 
 @pytest.fixture
-def served_app(dashboard_app: Any, project: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """The shared dashboard app, serving ``project`` as its single project."""
+def served_app(
+    dashboard_app: Any, project: Path, monkeypatch: pytest.MonkeyPatch, _dispose_project_engines: None
+) -> Any:
+    """The shared dashboard app, serving ``project`` as its single project, with no ambient project state.
+
+    A single-project server installs no ``ProjectContextMiddleware`` and may never have run ``init_db()``, so a route
+    must reach the database through the project it resolved. Clearing every ambient source (the project context, the
+    factory an earlier ``init_db()`` bound, and a worker-wide ``SOVA_DATABASE_URL``) makes a route that falls back to a
+    bare ``get_session()`` fail here with ``ProjectNotResolvedError``. The engine a route opens on ``project`` is
+    disposed after the test (``_dispose_project_engines``), so no connection leaks into a later one.
+    """
+    from sova.config import context as project_context
+    from sova.db import session as db_session
     from sova.runs import handoff_store
     from sova.runs import pool as agent_pool
 
@@ -836,6 +848,10 @@ def served_app(dashboard_app: Any, project: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.chdir(project)
     agent_pool.set_project_dir(project.resolve())
     handoff_store.set_project_dir(project.resolve())
+    monkeypatch.setattr(db_session, "_session_factory", None)
+    # Replace the contextvar itself, so no import style of get_project_dir can still see a project.
+    monkeypatch.setattr(project_context, "_project_dir_var", ContextVar("project_dir", default=None))
+    monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
     return dashboard_app
 
 
@@ -934,6 +950,69 @@ class TestAgainstDashboardApp:
             pa.agents.pop(555, None)
 
         assert result.structured_content == {"status": "stopped", "pid": 4242, "run_id": 555}
+
+    async def test_the_served_app_leaves_no_ambient_database(self, served_app: Any) -> None:
+        # The guard the route tests rely on: a bare get_session() cannot find a database here.
+        from sova.db.session import ProjectNotResolvedError, get_session
+
+        with pytest.raises(ProjectNotResolvedError):
+            await get_session()
+
+    async def test_stop_answers_409_when_the_database_cannot_be_opened(
+        self, served_app: Any, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from sova.dashboard.routers import agents as agents_router
+
+        async def unopenable(*_args: Any, **_kwargs: Any) -> Any:
+            raise OSError("read-only project directory")
+
+        monkeypatch.setattr(agents_router, "get_session", unopenable)
+        tools = _real_tools(served_app, project)
+        with pytest.raises(ToolError, match="HTTP 409.*The dashboard is not running run 987654"):
+            await tools.call_tool("sova_stop_run", {"run_id": 987654})
+
+    async def test_a_stop_label_lookup_without_the_project_is_a_500_not_a_degraded_409(
+        self, served_app: Any, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A helper that drops its project_dir must fail the route, never be swallowed into the generic 409.
+        from sova.dashboard.routers import agents as agents_router
+        from sova.db.session import get_session
+
+        async def ambient(*_args: Any, **_kwargs: Any) -> Any:
+            return await get_session()
+
+        monkeypatch.setattr(agents_router, "get_session", ambient)
+        tools = _real_tools(served_app, project)
+        with pytest.raises(ToolError) as excinfo:
+            await tools.call_tool("sova_stop_run", {"run_id": 987654})
+        assert "409" not in str(excinfo.value)
+        assert "The dashboard is not running run" not in str(excinfo.value)
+
+    async def test_spec_rejection_and_completion_reach_the_named_projects_runs(
+        self, served_app: Any, project: Path
+    ) -> None:
+        from sova.db.models import TaskRun
+        from sova.db.session import get_session
+        from sova.runs import approval as agent_approval
+
+        async with await get_session(project) as session, session.begin():
+            rejected = TaskRun(issue_number="61", role="researcher", status="awaiting_approval")
+            completed = TaskRun(issue_number="62", role="researcher", status="awaiting_approval")
+            session.add_all([rejected, completed])
+        rejected_id, completed_id = rejected.id, completed.id
+
+        result = await agent_approval.reject_spec(rejected_id, project)
+        assert result == {"run_id": rejected_id, "issue": "61", "status": "rejected"}
+        assert await agent_approval.complete_awaiting_approval_by_issue("62", project_dir=project) == completed_id
+
+        async with await get_session(project) as session:
+            assert (await session.get(TaskRun, rejected_id)).status == "rejected"
+            assert (await session.get(TaskRun, completed_id)).status == "done"
+
+    async def test_resume_of_an_unknown_run_is_the_servers_404(self, served_app: Any, project: Path) -> None:
+        tools = _real_tools(served_app, project)
+        with pytest.raises(ToolError, match="HTTP 404.*TaskRun #987654 not found"):
+            await tools.call_tool("sova_resume_run", {"run_id": 987654})
 
     async def test_plan_approve_and_skip_against_a_real_plan(
         self, served_app: Any, project: Path, monkeypatch: pytest.MonkeyPatch

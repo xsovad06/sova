@@ -3091,7 +3091,7 @@ class TestReviseReturnsIssueToTriaged:
         self.complete.side_effect = lambda *a, **kw: calls.append("reject_run")
         with stack:
             await revise_spec("42", project_dir=tmp_path)
-        self.complete.assert_awaited_once_with("42", "rejected")
+        self.complete.assert_awaited_once_with("42", "rejected", project_dir=tmp_path)
 
         assert calls == ["get_state", "transition:triaged", "start", "reject_run"]
 
