@@ -100,11 +100,12 @@ target-version = "py312"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "W", "BLE"]
+select = ["E", "F", "I", "W", "BLE", "ANN201"]
 
 [tool.ruff.lint.per-file-ignores]
-# Test helpers legitimately catch broadly (fixtures, cleanup, failure injection).
-"tests/**" = ["BLE001"]
+# Test helpers legitimately catch broadly (fixtures, cleanup, failure injection), and test
+# functions return None by convention, so they are not annotated.
+"tests/**" = ["BLE001", "ANN201"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["sova", "app"]

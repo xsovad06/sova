@@ -21,6 +21,7 @@ from sova.scheduler.server import StopResult
 
 if TYPE_CHECKING:
     from click.testing import Result
+    from sqlalchemy.ext.asyncio import AsyncSession
 
     from sova.scheduler.server import SOVAServer
 
@@ -390,6 +391,46 @@ class TestSOVAServer:
         assert isinstance(data["tasks"]["completed"], int)
         assert isinstance(data["tasks"]["failed"], int)
         assert isinstance(data["cost_usd"], (int, float))
+
+    async def test_digest_summary_keeps_two_decimal_places(self) -> None:
+        from decimal import Decimal
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from sova.scheduler.server import SOVAServer
+
+        server = SOVAServer(config=_make_config())
+        session = MagicMock()
+        session.close = AsyncMock()
+        with (
+            patch("sova.scheduler.server.get_session", AsyncMock(return_value=session)),
+            patch("sova.scheduler.server.query_digest_stats", AsyncMock(return_value=(2, 1, 0, Decimal("1.5")))),
+        ):
+            digest = await server._get_scheduler_digest(24)
+
+        assert "$1.50 spent" in digest["summary"]
+        assert digest["cost_usd"] == 1.5
+
+    async def test_query_digest_stats_sums_cost_as_a_decimal(self, session: AsyncSession) -> None:
+        from decimal import Decimal
+
+        from sova.db.models import CostRecord
+        from sova.scheduler.server import query_digest_stats
+
+        cutoff = datetime.now(UTC) - timedelta(hours=1)
+        assert await query_digest_stats(session, cutoff) == (0, 0, 0, Decimal("0"))
+        *_, empty_total = await query_digest_stats(session, cutoff)
+        assert isinstance(empty_total, Decimal)
+
+        session.add_all(
+            [
+                CostRecord(phase="develop", issue="1", model="m", cost_usd=Decimal("1.25")),
+                CostRecord(phase="review", issue="1", model="m", cost_usd=Decimal("0.50")),
+            ]
+        )
+        await session.commit()
+        *_, total_cost = await query_digest_stats(session, cutoff)
+        assert total_cost == Decimal("1.75")
+        assert isinstance(total_cost, Decimal)
 
     async def test_server_has_scheduler_status_endpoint(self) -> None:
         import httpx

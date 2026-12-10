@@ -13,11 +13,13 @@ import os
 import signal
 import socket
 import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -30,6 +32,9 @@ from sova.utils.logging import get_logger
 from sova.utils.process import is_process_alive
 from sova.utils.service_manager import is_service_managed
 from sova.utils.version import get_code_staleness, get_git_sha, get_version
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 log = get_logger(component="scheduler.server")
 
@@ -85,14 +90,12 @@ def _build_ready_notifying_server(config: object) -> object:
     return _ReadyNotifyingServer(config)
 
 
-async def query_digest_stats(
-    session: object,
-    cutoff: object,
-) -> tuple[int, int, int, float]:
+async def query_digest_stats(session: AsyncSession, cutoff: datetime) -> tuple[int, int, int, Decimal]:
     """Query task and cost statistics for a time period.
 
     Shared by both the CLI ``digest`` command and the server API endpoint.
-    Returns (completed, failed, in_progress, total_cost).
+    Returns (completed, failed, in_progress, total_cost); the cost is the Decimal sum of
+    ``CostRecord.cost_usd``, ``Decimal("0")`` when nothing was recorded.
     """
     from sqlalchemy import func, select
 
@@ -127,7 +130,7 @@ async def query_digest_stats(
             CostRecord.recorded_at >= cutoff,
         )
     )
-    total_cost = cost_result.scalar() or 0.0
+    total_cost = cost_result.scalar() or Decimal("0")
 
     return completed, failed, in_progress, total_cost
 
@@ -196,7 +199,9 @@ class SOVAServer:
 
         return dashboard_app
 
-    def _create_combined_lifespan(self, original_lifespan):
+    def _create_combined_lifespan(
+        self, original_lifespan: Callable[[FastAPI], AbstractAsyncContextManager[Any]]
+    ) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
         """Create a combined lifespan context manager for scheduler and dashboard."""
         server = self
 
@@ -335,13 +340,15 @@ class SOVAServer:
         cutoff = datetime.now(UTC) - timedelta(hours=hours)
         session = await get_session(self._project_dir)
         try:
-            results = await self._query_digest_stats(session, cutoff)
-            completed, failed, in_progress, total_cost = results
+            completed, failed, in_progress, total_cost = await query_digest_stats(session, cutoff)
         finally:
             await session.close()
 
-        cost_formatted = round(total_cost, 2)
-        summary = f"{completed} tasks completed, {failed} failed, ${cost_formatted} spent in last {hours}h"
+        # The numeric field is a float, not the Decimal sum: under a response model pydantic serializes a
+        # Decimal as a JSON string, while this field is a number. The summary formats the Decimal itself so
+        # it keeps two places ("$1.50", not "$1.5").
+        cost_formatted = round(float(total_cost), 2)
+        summary = f"{completed} tasks completed, {failed} failed, ${total_cost:.2f} spent in last {hours}h"
 
         return {
             "period_hours": hours,
@@ -353,10 +360,6 @@ class SOVAServer:
             "cost_usd": cost_formatted,
             "summary": summary,
         }
-
-    async def _query_digest_stats(self, session, cutoff):
-        """Query task and cost statistics for digest."""
-        return await query_digest_stats(session, cutoff)
 
     async def _probe_database(self) -> bool:
         """The bounded ``SELECT 1`` probe (``sova.db.health.check_db_health``); False on failure or timeout."""

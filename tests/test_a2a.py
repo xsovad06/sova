@@ -553,3 +553,17 @@ class TestA2AReadGuard:
                 response = await client.get(path)
 
         assert response.status_code == 404  # past the guard: A2A is disabled for this bare app
+
+
+class TestA2AReadSerialization:
+    """The annotated reads keep ``jsonable_encoder`` serialization instead of a pydantic response model."""
+
+    @pytest.mark.parametrize("path", ["/a2a/tasks", "/a2a/tasks/{task_id}", "/a2a/{role}/agent.json"])
+    def test_a_read_route_has_no_inferred_response_model(self, path: str) -> None:
+        from fastapi.routing import APIRoute
+
+        from sova.dashboard.routers import a2a as a2a_router
+
+        [route] = [r for r in a2a_router.router.routes if isinstance(r, APIRoute) and r.path == path]
+        # A model inferred from ``-> dict[str, Any]`` would send a Decimal as a JSON string.
+        assert route.response_model is None

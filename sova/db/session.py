@@ -12,6 +12,7 @@ import fcntl
 import os
 import sqlite3
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -791,7 +792,7 @@ def _release_migration_lock_sync(fd: IO[str]) -> None:
 
 
 @asynccontextmanager
-async def _migration_lock(url: str):
+async def _migration_lock(url: str) -> AsyncIterator[None]:
     """Serialize the migration-and-backup section across processes.
 
     asyncio.Lock (_get_init_lock) only protects coroutines within this
