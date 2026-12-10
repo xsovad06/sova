@@ -77,7 +77,7 @@ transaction a write lands in, and the injected session can outlive the work it w
 | UTC timestamps | `DateTime(timezone=True)` with `lambda: datetime.now(timezone.utc)` |
 | `onupdate` for modified-at | `onupdate=lambda: datetime.now(timezone.utc)` |
 | FK constant | `_FK_TASK_RUNS_ID = "task_runs.id"` |
-| Indexes via `__table_args__` | `Index("ix_task_runs_issue", "issue_number")` |
+| Indexes via `__table_args__` | `Index("ix_task_runs_status", "status")` |
 | Input normalization | `@validates("issue_number")` strips `#` prefix |
 | JSON columns | `Mapped[dict | None] = mapped_column(JSON)` |
 
@@ -172,20 +172,31 @@ either commit. Consequences, all of which repeat for any column added this way:
 4. **Tests cannot see it.** They build their schema with `create_all`, which reflects the
    model perfectly, so ORM and migration chain diverge invisibly.
 
-`TestSchemaDriftGuard` in `tests/test_db.py` is the backstop: it replays the migrations onto
-an empty database and asserts the result contains every ORM table, column, and index. The
-index check matches on the column set rather than the index name, because
-`001_initial_schema` created two `task_assessments` indexes under names the model later
-diverged from (`ix_task_assessments_issue` versus the model's `ix_assessments_issue`), which
-is harmless name drift and must not be "fixed" by creating a second index over the same
-column. Migration `035_repair_schema_drift` repaired the original damage.
+`TestSchemaDriftGuard` in `tests/test_db.py` is the backstop. It builds one SQLite database with
+`create_all` and one by replaying the migrations, reflects both, and fails on any difference in
+either direction, in each of these aspects (one parametrized test per aspect, so a failure names it):
 
-Note that the guard deliberately checks names, not types: a full `compare_metadata()` diff
-reports 65 further entries of pre-existing cosmetic drift (51 nullability mismatches, 5
-foreign keys SQLite reflects differently, 4 index names, 3 VARCHAR lengths) whose repair
-would require batch-mode rebuilds of roughly 16 tables holding live run history. That
-cleanup is deliberately not planned (issue #1008), and the guard is scoped to stay green
-without it.
+- tables and columns;
+- column types, widths included (`VARCHAR(30)` against `VARCHAR(50)`);
+- nullability;
+- primary keys;
+- foreign keys, by constrained columns, referred table and columns, and `ondelete`/`onupdate`
+  (not by name: `Base.metadata` has no `naming_convention`, so `create_all` leaves a foreign key
+  unnamed where a migration names it);
+- unique constraints, by columns;
+- indexes, by name, columns and uniqueness.
+
+Server defaults are compared against `_MIGRATION_ONLY_SERVER_DEFAULTS`, an explicit list of the
+defaults the chain gives a column and the model does not (81 of them, from early migrations; they
+only matter to a raw `INSERT` that omits the column, since an ORM write sends the model's Python
+default). A default that only one side has and is not listed fails, and so does a listed entry
+that is no longer a difference, so the list cannot go stale. Meta tests prove the comparison
+catches a column made nullable and a foreign key removed, on either side.
+
+When the guard fails, fix the side that is wrong: add a migration for a model change, or change the
+model when every real install already has the migrated form (migration 050 widened three model
+columns that way). Listing a server default is the only allowed exception. Migration
+`035_repair_schema_drift` repaired missing columns and indexes; migration 050 repaired the rest.
 
 ### SQLite WAL mode, synchronous, and busy timeout
 
@@ -278,7 +289,7 @@ rather than each creating an engine and racing to dispose the other's mid-migrat
 3. **Sequential numbering**: `001` onward (not Alembic UUIDs)
 4. **Pre-migration backup**: `_backup_db()` writes a WAL-consistent copy (`sqlite3.Connection.backup()`, not a byte-level file copy) immediately before DDL executes, inside `_run_migrations()` itself, not after. Only runs when DDL is actually about to run, and only for a non-empty database file. Rotates any existing `.db.bak` to `.db.bak.1` first, so at least two generations survive a crash mid-write
 5. **Narrowed fallback**: Alembic failing on a database that already has tables (pre-Alembic with real data, or behind head) re-raises instead of being swallowed, so `init_db()` fails loudly. `create_all` + stamp only runs for a genuinely fresh database (no tables, no `alembic_version`) in the first place
-6. **Cross-process serialization**: `init_db()`/`init_db_for_project()` wrap both `_run_migrations()` and `_enable_sqlite_wal()` (WAL mode, pragmas, orphan cleanup, now run strictly *after* migrations, see "SQLite foreign keys" below) in a `flock()`-based lock file (`<db>.migrate.lock`, i.e. `sova.db.migrate.lock` beside the database: appended to the filename, not substituted for its suffix, so it cannot collide with a sibling SQLite file sharing the same stem), since the CLI, the dashboard/scheduler server, and every `sova run` subprocess are separate processes that can otherwise race the same `.claude/sova.db` with nothing stronger than SQLite's busy timeout between them. Released automatically if the holding process crashes. A hung (not crashed) holder is bounded too: acquisition polls with a non-blocking `flock()`, logs a warning naming the lock path after 5s of contention, and gives up with a clear error after 120s rather than hanging forever. The in-process guard (`_get_init_lock()`, an `asyncio.Lock`) is keyed per database url, not global, so `init_db_for_project()` calls for two different projects never queue behind each other even while one holds the cross-process flock for tens of seconds
+6. **Cross-process serialization**: `init_db()`/`init_db_for_project()` wrap both `_run_migrations()` and `_enable_sqlite_wal()` (WAL mode and pragmas, now run strictly *after* migrations, see "SQLite foreign keys" below) in a `flock()`-based lock file (`<db>.migrate.lock`, i.e. `sova.db.migrate.lock` beside the database: appended to the filename, not substituted for its suffix, so it cannot collide with a sibling SQLite file sharing the same stem), since the CLI, the dashboard/scheduler server, and every `sova run` subprocess are separate processes that can otherwise race the same `.claude/sova.db` with nothing stronger than SQLite's busy timeout between them. Released automatically if the holding process crashes. A hung (not crashed) holder is bounded too: acquisition polls with a non-blocking `flock()`, logs a warning naming the lock path after 5s of contention, and gives up with a clear error after 120s rather than hanging forever. The in-process guard (`_get_init_lock()`, an `asyncio.Lock`) is keyed per database url, not global, so `init_db_for_project()` calls for two different projects never queue behind each other even while one holds the cross-process flock for tens of seconds
 
 ### The five alembic_version cases
 
@@ -454,6 +465,46 @@ recomputed on every fetch.
 
 `cost_records.model` is `VARCHAR(255)` (issue #1426): a LiteLLM-routed ID such as an `ollama_chat/` name ran past the old 50, and on PostgreSQL that insert rolled back the step's whole write. `CostRecord._fit_model()` (`@validates("model")`) truncates anything still longer than the column and logs `cost_record.model_truncated` with the full ID, so the guard covers every writer that builds a `CostRecord` instance (`llm/cost.py`, `core/workflow.py`, `runs/db.py`, `ipc/codex_recovery.py`), not one call site; a Core `insert()`, `bulk_insert_mappings` or raw SQL write bypasses it. The upgrade widens any column narrower than 255, not only one at 50. The downgrade cuts longer rows to 50 before narrowing the column. Setting `SOVA_TEST_POSTGRES_URL` to an empty database runs the opt-in PostgreSQL migration test for 048 in `tests/test_db.py`; it builds the 047 schema from the models and stamps it, because the chain from base still runs SQLite `PRAGMA`s (001, 003).
 
+### Schema reconciliation (migration 050)
+
+`050_reconcile_schema_with_orm` (issue #1678) made a chain-built database match the ORM. It creates the foreign keys
+`step_executions.task_run_id`, `failure_records.task_run_id`, `cost_records.task_run_id` (all to `task_runs`) and
+`task_runs.lifecycle_id` (to `issue_lifecycles`), none with `ondelete`, since nothing deletes a `task_runs` row. First
+it clears every row any foreign key in the model would reject, the existing keys' too, so the upgraded database passes
+`PRAGMA foreign_key_check`: an orphan whose reference cannot be NULL or whose key cascades is deleted (a step
+execution, failure record, output line or resource sample of a missing run), otherwise the reference is set to NULL (a
+cost record's or lifecycle phase's run id, a run's lifecycle id). Such rows predate SQLite key enforcement or came from
+a connection without the pragma; the production database held 50, all for one missing run. It makes 46 columns
+NOT NULL after backfilling each NULL with the model's default for the column (`''`, `0`, `false`, `{}`, `[]`, `1`, `60`,
+`'moderate'`, `'developer'`), `'unknown'` for `cost_records.model`, `''` for `task_assessments.reasoning`, the fixed
+epoch `1970-01-01` for a missing creation time (never the upgrade time, which would sort an old feed event as the newest
+and send an old queued PR to the back of the queue; on SQLite the epoch sorts where the NULL did) and the row's
+`created_at` for a missing `updated_at`. Readers that age rows by these columns were checked: `budget_overrides.created_at` is audit only, and the feed retention prune (`work/feed.py`) and the 24 hour pending-PR sweep (`supervisor/pr_throttle.py`) treat an undated row as old, which is intended, since the ORM always writes the time and a NULL can only be a legacy or raw-SQL row. `output_lines.created_at` stays nullable, in the model too: a line stored
+before write times were recorded has none, and the output renderer shows such a row by its log line's own clock rather
+than marking it a replayed log. Each repair is
+logged at WARNING with its row count (`db.migration_050.orphans_cleared`, `db.migration_050.nulls_backfilled`). It
+widens `failure_records.failure_type` (50), `failure_records.resolved_by` (100) and
+`task_assessments.estimated_complexity` (30) wherever they are narrower; the chain had always built them at these
+widths, so the model was changed to match. On `task_runs` it adds `ix_task_runs_pr_number` and
+`ix_task_runs_issue_role_status` and drops `ix_task_runs_issue` (a prefix of the composite), `ix_task_runs_workflow`
+(a duplicate of `ix_task_runs_workflow_definition_id`) and `ix_task_runs_run_label` (no query filters on `run_label`).
+It renames the `task_assessments` indexes a `create_all` build named `ix_assessments_issue` and
+`ix_assessments_suitability` to the chain's `ix_task_assessments_issue` and `ix_task_assessments_suitability`, which the
+model now uses as well.
+
+Every step reflects the database first, so a table that needs nothing is not rebuilt, a re-run changes nothing, and a
+`create_all`-built database that already has the 050 shape (the fresh-database fallback, PostgreSQL today) is left alone. One built before 050 gets the three widenings and the `task_runs` and `task_assessments` index changes, and nothing else (`test_a_create_all_database_from_before_050_is_widened_and_reindexed`). The
+downgrade restores the `task_runs` indexes (not the `task_assessments` names, which were the chain's own before 050),
+drops the four foreign keys (naming an unnamed one the way migration 040 does) and makes the 46 columns nullable again.
+It keeps the widths, which a chain-built database already had, and the backfilled values, since nothing records which
+rows were NULL; cleared orphans are not restored. On SQLite the upgrade rebuilds the 14 tables it changes in batch mode; on a copy of
+a 70 MB production database it took under a second. A rebuild drops the original table, and with
+`PRAGMA foreign_keys=ON` dropping `task_runs` would cascade into `output_lines`, `resource_samples` and the other
+`ON DELETE CASCADE` children, so both directions raise before any change when the connection enforces foreign keys
+(the pragma is a no-op inside the migration's transaction; `_run_migrations()` leaves it off, see "SQLite foreign
+keys"). `TestMigration050` checks that the orphan rules name every foreign key of the 050 schema with the right action,
+and that the migration refuses to run with enforcement on.
+
 ## Multi-Project DB Support
 
 `init_db_for_project()` caches per-project engines in `_engines: dict[str, tuple]` keyed by URL. `get_session(project_dir=...)` routes to the correct engine. Each project gets its own `.claude/sova.db` file.
@@ -497,4 +548,4 @@ Tests share one in-memory SQLite engine per pytest-xdist worker, emptied before 
 
 ## Index Naming
 
-All indexes follow `ix_{table}_{column}` pattern: `ix_task_runs_issue`, `ix_memories_category`, `ix_assessments_project_slug`. Single-column indexes cover current query patterns.
+All indexes follow the `ix_{table}_{column}` pattern: `ix_task_runs_status`, `ix_task_runs_pr_number`, `ix_assessments_project_slug`. A composite index names its columns in order (`ix_task_runs_issue_role_status`) and also serves a filter on its leading column alone, so do not add a single-column index that duplicates that prefix. The drift guard compares index names, so a model index and its migration must use the same name.
