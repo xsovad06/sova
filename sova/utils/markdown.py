@@ -115,25 +115,6 @@ def extract_section(text: str, heading: str, *, ignore_case: bool = False) -> st
     return text[span[0] : span[1]].strip()
 
 
-def remove_section(text: str, heading: str) -> str:
-    """Remove a ``## heading`` section (through the next ``## `` heading or EOF).
-
-    Returns *text* stripped and otherwise unchanged if the heading is absent,
-    matching the normalization of the found-and-removed path below so a caller
-    cannot observe different whitespace handling depending on whether a section
-    was actually removed. Ignores ``## `` lines inside fenced code blocks so
-    they are not treated as section boundaries.
-    """
-    masked = _strip_fenced_blocks(text)
-    pattern = rf"^## {re.escape(heading)}\s*$"
-    match = re.search(pattern, masked, re.MULTILINE)
-    if not match:
-        return text.strip()
-    next_heading = re.search(r"^## ", masked[match.end() :], re.MULTILINE)
-    end = match.end() + next_heading.start() if next_heading else len(masked)
-    return (text[: match.start()] + text[end:]).strip()
-
-
 def upsert_section(text: str, heading: str, content: str) -> str:
     """Insert or replace a ``## heading`` section with *content*.
 

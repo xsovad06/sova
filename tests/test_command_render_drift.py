@@ -29,8 +29,8 @@ from sova.commands.self_render import (
     SELF_VARIABLES,
     render_self,
     repo_root,
-    used_placeholders,
 )
+from tests.render_helpers import used_placeholders
 
 _ROOT = repo_root()
 _CANONICAL_DIR = get_canonical_dir()

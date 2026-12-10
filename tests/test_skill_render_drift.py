@@ -19,9 +19,10 @@ import pytest
 from sova.agents.codex import CodexAdapter
 from sova.commands.catalog import get_canonical_dir, get_skills_dir
 from sova.commands.manifest import MANIFEST_FILENAME, file_hash
-from sova.commands.self_render import PLACEHOLDER_RE, repo_root, self_config, used_placeholders
+from sova.commands.self_render import PLACEHOLDER_RE, repo_root, self_config
 from sova.commands.skill_render import SKILL_NAME_PREFIX, render_codex_skills, render_self_skills
 from sova.commands.templates import build_variables
+from tests.render_helpers import used_placeholders
 
 _ROOT = repo_root()
 _STANDALONE_SKILLS_DIR = get_skills_dir()
