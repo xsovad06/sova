@@ -190,7 +190,7 @@ Non-goal: a Prometheus or OpenTelemetry metrics endpoint. Health, `/api/schedule
 | Max run steps | 100 | `runaway.max_run_steps` (0=disable) |
 | Max LLM calls | 250 | `runaway.max_llm_calls` (0=disable) |
 | Max step attempts | 80 | `runaway.max_step_attempts` (0=disable) |
-| Max CI fix attempts | 3 | `ci.max_fix_attempts` (0=disable) |
+| Max CI fix attempts | 2 | `ci.max_fix_attempts` (0=disable, at most 3) |
 | Max address-review cycles | 3 | `pipeline.max_address_review_cycles` (0=unlimited) |
 
 **`max_budget_usd` caps per attempt, not per call, when `agent.fallback_models` is

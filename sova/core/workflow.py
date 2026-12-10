@@ -1096,7 +1096,14 @@ class WorkflowEngine:
         async with await get_session(self._ctx.project_dir) as session:
             from sqlalchemy import func
 
-            _TERMINAL = ("done", "failed", "rejected", "interrupted", "paused", "stopped")
+            _TERMINAL = (
+                TaskStatus.DONE,
+                TaskStatus.FAILED,
+                TaskStatus.REJECTED,
+                TaskStatus.INTERRUPTED,
+                TaskStatus.PAUSED,
+                TaskStatus.STOPPED,
+            )
             stmt = (
                 select(func.coalesce(func.sum(TaskRun.total_cost_usd), Decimal("0")))
                 .where(TaskRun.issue_number == self._ctx.issue_number)

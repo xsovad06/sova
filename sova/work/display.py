@@ -196,8 +196,8 @@ VARIANT_ACTIONS: dict[str, dict[str, str]] = {"developer": {"address_review": "a
 
 # --- Values page scripts label or colour themselves (emitted as window.SOVA_DISPLAY) --------------------------------
 
-# A run's status: TaskStatus values (sova.core.state), the agent process states interrupted and stopped, and an
-# oversight cycle's error (OversightRunStatus). Active statuses are green, the three that wait on something outside
+# A run's status: TaskStatus values (sova.core.state), interrupted and stopped included, and an oversight cycle's
+# error (OversightRunStatus). Active statuses are green, the three that wait on something outside
 # the run peach. Every run status pill and badge reads this table, the Work board's last run and the Oversight runs
 # included.
 RUN_STATUSES: dict[str, Display] = {

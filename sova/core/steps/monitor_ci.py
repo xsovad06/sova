@@ -45,7 +45,6 @@ _LLMInvoker = Callable[..., Any]
 
 log = get_logger(component="step.monitor_ci")
 
-_MAX_CI_FIX_ATTEMPTS = 3
 _CI_LOG_LIMIT = 12_000
 
 # Operator-facing wording for each _pr_confirms_no_checks() non-confirmation
@@ -101,13 +100,34 @@ class MonitorCIStep(BaseStep):
         if result.success or not failed:
             return result
 
-        max_attempts = min(ctx.config.ci.max_fix_attempts, _MAX_CI_FIX_ATTEMPTS)
+        max_attempts = ctx.config.ci.max_fix_attempts
         if max_attempts == 0:
             return result
 
         return await self._try_fix_ci(ctx, failed, max_attempts)
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
+        """Gate: no commit on the working tree is missing from the PR branch.
+
+        The CI this step judged is the CI of the pushed head, so a fix commit the loop made but never pushed would
+        leave a verdict about a commit other than the one the run hands on. A head another actor pushed on top is
+        fine: only commits the remote branch lacks count.
+        """
+        from sova.utils.shell import run
+
+        if not ctx.branch_name:
+            return GateCheckResult(passed=False, reason="No branch to compare with the remote")
+        result = await run("git", "rev-list", "--count", f"origin/{ctx.branch_name}..HEAD", cwd=ctx.working_dir)
+        if not result.success:
+            return GateCheckResult(passed=False, reason=f"Could not compare HEAD with origin/{ctx.branch_name}")
+        try:
+            unpushed = int(result.stdout.strip() or "0")
+        except ValueError:
+            return GateCheckResult(passed=False, reason=f"Unexpected rev-list output: {result.stdout[:100]}")
+        if unpushed:
+            return GateCheckResult(
+                passed=False, reason=f"{unpushed} commit(s) on HEAD are not on origin/{ctx.branch_name}"
+            )
         return GateCheckResult(passed=True)
 
     # ------------------------------------------------------------------

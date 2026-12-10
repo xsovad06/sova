@@ -70,6 +70,19 @@ sqlite3 .claude/sova.db "UPDATE project_settings SET value = 'true' WHERE key = 
 
 ---
 
+## Stored Value Out of Range (`loader.setting_out_of_range`)
+
+A numeric setting whose stored value lies outside its allowed range (for example `ci.max_fix_attempts` above 3, or
+`supervisor.poll_interval_seconds` below 60, both bounds added after such values could be saved) does not stop the
+config from loading. The loader drops that value, uses the default, and logs `loader.setting_out_of_range` with the
+key, the stored value and the allowed range. `sova doctor` lists each such key. Save a value in range to clear it:
+
+```bash
+sova config set ci.max_fix_attempts 3
+```
+
+An out-of-range environment override (`SOVA_CI_MAX_FIX_ATTEMPTS=7`) is not dropped: the load fails and names the field.
+
 ## Setting an Unknown LLM Provider
 
 **Symptom**: `sova` commands print `Configuration error: Invalid configuration: llm.provider:

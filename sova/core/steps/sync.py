@@ -8,7 +8,7 @@ the assess step.
 from __future__ import annotations
 
 from sova.core.context import ExecutionContext
-from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.core.steps.base import BaseStep, StepResult
 from sova.git import operations as git_ops
 from sova.utils.gh import PushPermission, check_push_permission, get_active_gh_user
 from sova.utils.logging import get_logger
@@ -19,6 +19,7 @@ log = get_logger(component="step.sync")
 
 class SyncStep(BaseStep):
     name = "sync"
+    no_artifact = True
     max_retries = 1
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
@@ -68,6 +69,3 @@ class SyncStep(BaseStep):
                 log.warning("step.sync.task_fetch_failed", issue=ctx.issue_number, exc_info=True)
 
         return StepResult(success=True, summary=f"Synced {base}")
-
-    async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-        return GateCheckResult(passed=True)

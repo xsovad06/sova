@@ -27,11 +27,21 @@ from sova.utils.shell import run
 log = get_logger(component="step.refresh_pr_body")
 
 
+def _normalize_body(body: str) -> str:
+    """A PR body as compared after a round trip: GitHub may return CRLF line endings and trim the ends."""
+    return body.replace("\r\n", "\n").strip()
+
+
 class RefreshPrBodyStep(BaseStep):
     name = "refresh_pr_body"
 
+    def __init__(self) -> None:
+        # The body execute() last wrote to the PR, None when the refresh was skipped (the gate's artefact).
+        self._written_body: str | None = None
+
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         log.info("step.refresh_pr_body", pr=ctx.pr_number)
+        self._written_body = None
 
         if not ctx.pr_number:
             return StepResult(success=True, summary="No PR to refresh")
@@ -126,6 +136,7 @@ class RefreshPrBodyStep(BaseStep):
                 current_body = _closing_keyword_re(ctx.issue_number).sub("", current_body)
             new_body = apply_sections(current_body, sections)
             await update_pr_body(ctx.pr_number, body=new_body, repo=ctx.repo, github_user=ctx.config.github_user)
+            self._written_body = new_body
         except Exception:  # noqa: BLE001 (advisory step; a push/auth failure must not abort the round)
             log.warning("step.refresh_pr_body.update_failed", pr=ctx.pr_number, exc_info=True)
             return StepResult(success=True, summary="PR body refresh skipped (non-fatal): could not update PR body")
@@ -231,7 +242,18 @@ class RefreshPrBodyStep(BaseStep):
         return title_from_branch(ctx.branch_name), ""
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-        """Gate: always passes. Advisory step, like ConfidenceScoreStep: a
-        failure to refresh the body must never block the address-review
-        pipeline, so execute() never returns success=False."""
+        """Gate: a body this step wrote is the PR's body now.
+
+        A refresh the step skipped passes (advisory: a skipped refresh never blocks the address-review pipeline,
+        so execute() never returns success=False). Only a written body is read back, and a read that fails or
+        finds a different body fails the gate rather than report an update nobody confirmed.
+        """
+        if self._written_body is None or not ctx.pr_number:
+            return GateCheckResult(passed=True)
+        try:
+            body = await get_pr_body(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
+        except RuntimeError as exc:
+            return GateCheckResult(passed=False, reason=f"Could not read back the refreshed PR body: {exc}")
+        if _normalize_body(body) != _normalize_body(self._written_body):
+            return GateCheckResult(passed=False, reason=f"PR #{ctx.pr_number} body is not the refreshed body")
         return GateCheckResult(passed=True)

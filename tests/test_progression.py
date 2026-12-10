@@ -1377,11 +1377,12 @@ class TestSupervisorConfig:
         assert cfg.auto_develop is True
         assert cfg.poll_interval_seconds == 60
 
-    def test_poll_interval_must_be_positive(self) -> None:
+    @pytest.mark.parametrize("seconds", [0, 59])
+    def test_poll_interval_below_60_is_rejected(self, seconds: int) -> None:
         from pydantic import ValidationError
 
         with pytest.raises(ValidationError):
-            SupervisorConfig(poll_interval_seconds=0)
+            SupervisorConfig(poll_interval_seconds=seconds)
 
     def test_env_prefix(self) -> None:
         assert SupervisorConfig.model_config["env_prefix"] == "SOVA_SUPERVISOR_"
@@ -1405,11 +1406,11 @@ class TestConfigIntegration:
         from sova.config.loader import load_config
 
         toml_file = tmp_path / "sova.toml"
-        toml_file.write_text("[supervisor]\nenabled = true\nauto_research = false\npoll_interval_seconds = 30\n")
+        toml_file.write_text("[supervisor]\nenabled = true\nauto_research = false\npoll_interval_seconds = 90\n")
         cfg = load_config(tmp_path)
         assert cfg.supervisor.enabled is True
         assert cfg.supervisor.auto_research is False
-        assert cfg.supervisor.poll_interval_seconds == 30
+        assert cfg.supervisor.poll_interval_seconds == 90
 
     def test_supervisor_settings_metadata(self) -> None:
         from sova.config.settings_meta import GROUP_ORDER, GROUPS, get_meta

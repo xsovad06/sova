@@ -2022,3 +2022,30 @@ class TestMonitorCISonarCloud:
         prompt_arg = mock_invoke.call_args[0][0]
         assert "65.0%" in prompt_arg
         assert "test failure logs" in prompt_arg
+
+
+class TestMonitorCIGate:
+    """The gate fails while a commit on HEAD (a CI fix the loop made) is missing from the PR branch."""
+
+    @pytest.mark.parametrize(
+        ("success", "stdout", "passed"),
+        [(True, "0\n", True), (True, "1\n", False), (False, "", False), (True, "garbage", False)],
+        ids=["all_pushed", "unpushed_commit", "git_failed", "unreadable"],
+    )
+    async def test_gate_compares_head_with_the_remote_branch(
+        self, success: bool, stdout: str, passed: bool, tmp_path: Path
+    ) -> None:
+        from sova.core.steps.monitor_ci import MonitorCIStep
+
+        ctx = _make_ctx(tmp_path, pr_number=42, branch_name="feat/x")
+        result = MagicMock(success=success, stdout=stdout)
+        with patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=result) as mock_run:
+            gate = await MonitorCIStep().validate_output(ctx)
+        assert gate.passed is passed
+        assert "origin/feat/x..HEAD" in mock_run.call_args.args
+
+    async def test_gate_fails_without_a_branch(self, tmp_path: Path) -> None:
+        from sova.core.steps.monitor_ci import MonitorCIStep
+
+        gate = await MonitorCIStep().validate_output(_make_ctx(tmp_path, pr_number=42, branch_name=""))
+        assert gate.passed is False

@@ -445,6 +445,13 @@ class ResolveReviewThreadsStep(BaseStep):
         return await finish_cycle_for_context(ctx)
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
+        """Gate: a cycle this step finished recorded every GitHub write and its address summary as done."""
+        if _skip_result(ctx) is not None:
+            return GateCheckResult(passed=True)
+        if ctx.address_outcome.get("github") != "ok":
+            return GateCheckResult(passed=False, reason="The address cycle's GitHub writes are not recorded as done")
+        if not ctx.address_summary_posted:
+            return GateCheckResult(passed=False, reason="The address summary is not recorded as posted")
         return GateCheckResult(passed=True)
 
     async def can_skip(self, ctx: ExecutionContext) -> bool:

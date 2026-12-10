@@ -73,8 +73,12 @@ async def get_check_statuses(
     repo: str,
     tools: list[str],
     github_user: str | None = None,
-) -> list[ExternalCheckStatus]:
-    """Get the status of external review checks on a PR."""
+) -> list[ExternalCheckStatus] | None:
+    """Get the status of external review checks on a PR, one entry per tool.
+
+    Returns None when the poll itself failed (gh error or unreadable output), so a failure never reads as an
+    empty "no checks" list. A tool whose check has not posted yet is a ``completed=False`` entry.
+    """
     from sova.utils.gh import resolve_gh_env
 
     env = await resolve_gh_env(github_user)
@@ -91,12 +95,13 @@ async def get_check_statuses(
     )
     if not result.success:
         log.warning("external_reviews.check_status_failed", stderr=result.stderr[:200])
-        return []
+        return None
 
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError:
-        return []
+        log.warning("external_reviews.check_status_unparseable", stdout=result.stdout[:200])
+        return None
 
     checks = data.get("statusCheckRollup", [])
     statuses: list[ExternalCheckStatus] = []

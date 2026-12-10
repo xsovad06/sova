@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
-from sova.adapters.external_reviews import get_check_statuses
+from sova.adapters.external_reviews import ExternalCheckStatus, get_check_statuses
 from sova.core.context import ExecutionContext
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.utils.logging import get_logger
@@ -33,8 +33,12 @@ class WaitForExternalReviewsStep(BaseStep):
             timeout_min=ext.timeout,
         )
 
-        statuses = []
+        if not tools:
+            return StepResult(success=True, summary="No external review tools configured")
+
+        statuses: list[ExternalCheckStatus] | None = None
         while elapsed < max_wait:
+            # A failed poll (None) is never "all completed", and the loop never reuses an earlier good list.
             statuses = await get_check_statuses(
                 ctx.pr_number,
                 repo=ctx.repo,
@@ -42,8 +46,7 @@ class WaitForExternalReviewsStep(BaseStep):
                 github_user=ctx.config.github_user,
             )
 
-            all_completed = all(s.completed for s in statuses)
-            if all_completed:
+            if statuses and all(s.completed for s in statuses):
                 names = ", ".join(s.name for s in statuses)
                 log.info("step.wait_external_reviews.all_completed", checks=names)
                 return StepResult(
@@ -51,15 +54,26 @@ class WaitForExternalReviewsStep(BaseStep):
                     summary=f"External reviews completed: {names}",
                 )
 
-            pending = [s.name for s in statuses if not s.completed]
-            log.debug(
-                "step.wait_external_reviews.waiting",
-                pending=pending,
-                elapsed=elapsed,
-            )
+            if statuses is None:
+                log.warning("step.wait_external_reviews.poll_failed", pr=ctx.pr_number, elapsed=elapsed)
+            else:
+                pending = [s.name for s in statuses if not s.completed]
+                log.debug(
+                    "step.wait_external_reviews.waiting",
+                    pending=pending,
+                    elapsed=elapsed,
+                )
             await asyncio.sleep(poll_interval)
             elapsed += poll_interval
 
+        if statuses is None:
+            log.warning("step.wait_external_reviews.timeout_unreadable", elapsed=elapsed)
+            return StepResult(
+                success=True,
+                summary=(
+                    f"External review wait timed out after {ext.timeout}min: could not read check status, proceeding"
+                ),
+            )
         pending = [s.name for s in statuses if not s.completed]
         log.warning(
             "step.wait_external_reviews.timeout",
@@ -68,7 +82,7 @@ class WaitForExternalReviewsStep(BaseStep):
         )
         return StepResult(
             success=True,
-            summary=f"External review wait timed out after {ext.timeout}min, proceeding",
+            summary=f"External review wait timed out after {ext.timeout}min with checks still pending, proceeding",
         )
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:

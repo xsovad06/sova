@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from sova.core.context import ExecutionContext
 from sova.core.steps._handoff_helpers import HandoffSpec, write_step_handoff
-from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.core.steps.base import BaseStep, StepResult
 from sova.ipc.handoff import HandoffAction
 from sova.utils.logging import get_logger
 
@@ -13,6 +13,7 @@ log = get_logger(component="step.handoff_to_user")
 
 class HandoffToUserStep(BaseStep):
     name = "handoff_to_user"
+    no_artifact = True
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         label = ctx.display_label
@@ -44,9 +45,6 @@ class HandoffToUserStep(BaseStep):
                 result_summary=f"PR #{ctx.pr_number} ready for human review",
             ),
         )
-
-    async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-        return GateCheckResult(passed=True)
 
     async def can_skip(self, ctx: ExecutionContext) -> bool:
         return self.name in ctx.completed_steps

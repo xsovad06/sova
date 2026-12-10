@@ -288,6 +288,24 @@ def commit_convention_findings(project_dir: Path) -> list[tuple[str, str]]:
     return findings
 
 
+def out_of_range_findings(project_dir: Path) -> list[tuple[str, str]]:
+    """``(key, detail)`` for each stored value ``load_config()`` replaces with its default as out of range."""
+    stored = _merged_layers(owning_config_dir(project_dir))
+    try:
+        ProjectConfig(**stored)
+    except ValidationError as exc:
+        errors = exc.errors()
+    else:
+        return []
+    findings: list[tuple[str, str]] = []
+    for error in errors:
+        path = tuple(str(part) for part in error["loc"])
+        if error["type"] in _BOUND_ERRORS and _holds(stored, path):
+            detail = f"stored {error['input']!r} is outside {_allowed_range(path)}; the default is used"
+            findings.append((".".join(path), detail))
+    return findings
+
+
 # Scopes that name a SOVA subsystem and nothing a generic project would call its own.
 _SOVA_ONLY_SCOPES = frozenset({"supervisor", "adapters", "scheduler", "ipc", "personas", "invariants", "oversight"})
 _SOVA_ONLY_SCOPES_NEEDED = 3
@@ -407,7 +425,72 @@ def _build_config(project_dir: Path) -> ProjectConfig:
     try:
         return ProjectConfig(**merged) if merged else ProjectConfig()
     except ValidationError as exc:
+        if not _drop_out_of_range(merged, exc):
+            raise RuntimeError(_format_config_error(exc)) from exc
+    try:
+        return ProjectConfig(**merged)
+    except ValidationError as exc:
         raise RuntimeError(_format_config_error(exc)) from exc
+
+
+_BOUND_ERRORS = frozenset({"greater_than", "greater_than_equal", "less_than", "less_than_equal"})
+_BOUND_SYMBOLS = (("ge", ">="), ("gt", ">"), ("le", "<="), ("lt", "<"))
+
+
+def _drop_out_of_range(merged: dict[str, Any], exc: ValidationError) -> bool:
+    """Drop each stored value *exc* rejects only for a numeric bound, so its default applies; True when it did.
+
+    A bound added after a value was stored (``ci.max_fix_attempts`` at most 3) would otherwise make every load
+    raise, while ``sova config set`` and the settings page reject the value at save. Each dropped value logs a
+    warning naming the key and its allowed range. Any other error, or a bound error on a value no stored layer
+    holds (an environment override, read by the section model itself), drops nothing, so the load still fails.
+    """
+    errors = exc.errors()
+    if any(error["type"] not in _BOUND_ERRORS for error in errors):
+        return False
+    paths = [tuple(str(part) for part in error["loc"]) for error in errors]
+    if not all(_holds(merged, path) for path in paths):
+        return False
+    for path, error in zip(paths, errors, strict=True):
+        merged[path[0]] = _without(merged[path[0]], path[1:])
+        log.warning(
+            "loader.setting_out_of_range",
+            key=".".join(path),
+            value=error["input"],
+            allowed=_allowed_range(path),
+            using="default",
+        )
+    return True
+
+
+def _holds(stored: Any, path: tuple[str, ...]) -> bool:
+    """Whether the nested dict *stored* has a value at *path* (two parts or more: a section field)."""
+    for part in path[:-1]:
+        stored = stored.get(part) if isinstance(stored, dict) else None
+    return len(path) > 1 and isinstance(stored, dict) and path[-1] in stored
+
+
+def _without(section: dict[str, Any], path: tuple[str, ...]) -> dict[str, Any]:
+    """A copy of *section* without the value at *path*; replaced, not edited, since the TOML layer may share it."""
+    if len(path) == 1:
+        return {key: value for key, value in section.items() if key != path[0]}
+    return {**section, path[0]: _without(section[path[0]], path[1:])}
+
+
+def _allowed_range(path: tuple[str, ...]) -> str:
+    """The numeric bounds of the config field at *path*, for example ``>= 0, <= 3``."""
+    model: Any = ProjectConfig
+    field = None
+    for part in path:
+        field = model.model_fields[part]
+        model = field.annotation
+    bounds = [
+        f"{symbol} {getattr(item, attr)}"
+        for item in (field.metadata if field else [])
+        for attr, symbol in _BOUND_SYMBOLS
+        if getattr(item, attr, None) is not None
+    ]
+    return ", ".join(bounds)
 
 
 def _format_config_error(exc: ValidationError) -> str:
