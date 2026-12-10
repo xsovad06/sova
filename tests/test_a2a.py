@@ -516,3 +516,40 @@ class TestA2AConfig:
 
         cfg = load_config(disabled_project_dir)
         assert cfg.a2a.enabled is False
+
+
+class TestA2AReadGuard:
+    """The task reads carry the same CSRF guard as every other read; cancel keeps its bearer token."""
+
+    SECRET = "k" * 40
+
+    def _app(self):
+        from fastapi import FastAPI
+
+        from sova.dashboard.routers import a2a as a2a_router
+
+        app = FastAPI()
+        # A signed non-loopback bind: a read then needs the signed cookie.
+        app.state.csrf_signing_secret = self.SECRET
+        app.include_router(a2a_router.router)
+        return app
+
+    @pytest.mark.parametrize("path", ["/a2a/tasks", "/a2a/tasks/sova-run-1"])
+    async def test_a_read_without_the_signed_cookie_is_refused(self, path: str) -> None:
+        async with AsyncClient(transport=ASGITransport(app=self._app()), base_url="http://test") as client:
+            response = await client.get(path)
+
+        assert response.status_code == 403
+
+    @pytest.mark.parametrize("path", ["/a2a/tasks", "/a2a/tasks/sova-run-1"])
+    async def test_a_read_with_the_signed_cookie_reaches_the_route(self, path: str) -> None:
+        from sova.dashboard.security import CSRF_COOKIE_NAME, sign_csrf_token
+
+        cookies = {CSRF_COOKIE_NAME: sign_csrf_token(self.SECRET)}
+        with patch("sova.dashboard.routers.a2a._get_a2a_config", return_value=None):
+            async with AsyncClient(
+                transport=ASGITransport(app=self._app()), base_url="http://test", cookies=cookies
+            ) as client:
+                response = await client.get(path)
+
+        assert response.status_code == 404  # past the guard: A2A is disabled for this bare app
