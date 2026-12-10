@@ -90,8 +90,8 @@ else
   echo "  SKIP (fetch failed; invariants will use the existing origin/main)"
 fi
 
-# 4. Invariant checks (mirrors CI invariants job). no-double-dash and file-encoding
-# are skipped: `make lint` (step 1) already ran their --all mode on every tracked
+# 4. Invariant checks (mirrors CI invariants job). no-double-dash, file-encoding and
+# logger-name are skipped: `make lint` (step 1) already ran their --all mode on every tracked
 # file, a superset of the lines this per-diff mode checks. Steps 1-4 read the working
 # tree (the per-diff mode diffs it against origin/main), not the pushed commits, so
 # push from a clean tree; the gitleaks step scans git history instead.
@@ -101,7 +101,7 @@ inv_errors=0
 for script in invariants/*.sh; do
   name=$(basename "$script" .sh)
   case "$name" in
-    no-double-dash|file-encoding) continue ;;
+    no-double-dash|file-encoding|logger-name) continue ;;
   esac
   if bash "$script" . main 2>&1; then
     echo "    $name: PASS"
