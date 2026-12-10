@@ -873,8 +873,10 @@ def create_app(
         cfg = _load_config_or_fail(resolved)
 
         log_file = resolved / ".claude" / "sova.log"
+        # The server is the one rotation owner of this shared file (issue #1675); every other writer appends.
         setup_logging(
             log_file=log_file,
+            rotate=True,
             **rotation_kwargs(cfg.server.log_max_bytes, cfg.server.log_backup_count),
         )
 

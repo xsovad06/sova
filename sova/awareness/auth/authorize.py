@@ -22,18 +22,15 @@ def main(argv: list[str]) -> int:
     if len(argv) != 1:
         return 2
     from sova.awareness.auth.google_oauth import authenticate_google
-    from sova.utils.logging import rotation_kwargs, setup_logging
+    from sova.utils.logging import setup_logging
 
     project_dir = Path(argv[0])
     log_file = project_dir / ".claude" / "sova.log"
     try:
-        try:
-            config = load_config(project_dir)
-        except Exception:
-            # stderr is discarded by the parent, so even a config failure must reach the shared log file.
-            setup_logging(log_file=log_file)
-            raise
-        setup_logging(log_file=log_file, **rotation_kwargs(config.server.log_max_bytes, config.server.log_backup_count))
+        # Set up first: stderr is discarded by the parent, so even a config failure must reach the shared log file.
+        # The dashboard server that started this child rotates the file; the child only appends.
+        setup_logging(log_file=log_file, rotate=False)
+        config = load_config(project_dir)
         authenticate_google(config.awareness)
     except Exception:  # noqa: BLE001 (the parent only needs pass or fail; details stay in the log)
         _log.warning("authorize_failed", exc_info=True)
