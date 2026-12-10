@@ -21,6 +21,7 @@ from sova.adapters.review_threads import (
     SUMMARY_FAILED,
     FinishOutcome,
     RoundContext,
+    TreeDrift,
     apply_dispositions,
     post_address_summary,
     resolve_sova_login,
@@ -55,6 +56,38 @@ async def _local_head(ctx: ExecutionContext, rev: str = "HEAD") -> str | None:
         log.warning("step.resolve_review_threads.head_lookup_failed", cwd=str(ctx.working_dir), exc_info=True)
         return None
     return (head.stdout.strip() or None) if head.success else None
+
+
+async def _diff_paths(ctx: ExecutionContext, old: str, new: str) -> frozenset[str] | None:
+    """The paths that differ between two commits or trees, or None when git cannot tell."""
+    try:
+        result = await run("git", "diff", "--name-only", "--no-renames", "-z", old, new, cwd=ctx.working_dir)
+    except OSError:
+        log.warning("step.resolve_review_threads.diff_failed", exc_info=True)
+        return None
+    if not result.success:
+        log.warning("step.resolve_review_threads.diff_failed", stderr=result.stderr[:200])
+        return None
+    return frozenset(path for path in result.stdout.split("\0") if path)
+
+
+async def _tree_drift(ctx: ExecutionContext, local_tree: str | None) -> dict[str, TreeDrift]:
+    """What a later step of the cycle changed since each tree the decisions were checked at (:class:`TreeDrift`).
+
+    Read only when a later step recorded leaving HEAD at ``local_tree`` (``address_tree_changes``): any other tree
+    change is unexplained and keeps invalidating every decision. A tree git cannot diff gets no entry, which
+    invalidates its decisions as before; an unknown cycle base leaves the fix's own files unknown.
+    """
+    if not local_tree or local_tree not in ctx.address_tree_changes:
+        return {}
+    base = ctx.address_cycle_base_head
+    drift: dict[str, TreeDrift] = {}
+    for checked in {str(d.get("checked_tree") or "") for d in ctx.address_decisions} - {"", local_tree}:
+        later = await _diff_paths(ctx, checked, local_tree)
+        if later is None:
+            continue
+        drift[checked] = TreeDrift(later=later, fix=await _diff_paths(ctx, base, checked) if base else None)
+    return drift
 
 
 async def _remote_tip(ctx: ExecutionContext) -> str | None:
@@ -197,6 +230,7 @@ async def finish_cycle_for_context(ctx: ExecutionContext) -> StepResult:
         local_tree=local_tree,
         pushed=pushed,
         tree_changes=ctx.address_tree_changes,
+        tree_drift=await _tree_drift(ctx, local_tree),
     )
     assessment = _assessment_reasons(ctx)
     pending = {**assessment, **pending}

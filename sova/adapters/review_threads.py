@@ -1628,11 +1628,13 @@ _EVIDENCE_EXTENSIONS = "py|md|js|mjs|ts|tsx|jsx|json|toml|ya?ml|sh|html?|css|txt
 _EVIDENCE_DIRECTORIES = (
     "sova|tests|docs|invariants|knowledge|templates|deploy|assets|plugins|\\.claude|\\.github|\\.agents"
 )
-_EVIDENCE_ARTIFACT_RE = re.compile(
+_EVIDENCE_FILE = (
     rf"(?<![\w/.-])(?:[\w.-]+/)*[\w-]+\.(?:{_EVIDENCE_EXTENSIONS})(?![A-Za-z0-9_])"
     rf"|(?<![\w/.-])(?:{_EVIDENCE_DIRECTORIES})/[\w./-]+"
-    r"|::\w+|\btest_\w+"
-    r"|\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b"
+)
+_EVIDENCE_FILE_RE = re.compile(_EVIDENCE_FILE)
+_EVIDENCE_ARTIFACT_RE = re.compile(
+    rf"{_EVIDENCE_FILE}|::\w+|\btest_\w+|\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{{7,40}}\b"
 )
 
 
@@ -1745,21 +1747,78 @@ def _malformed_decision_reason(d: dict) -> str:
     return ""
 
 
+@dataclass(frozen=True)
+class TreeDrift:
+    """How the tree being pushed differs from the tree a decision was checked at.
+
+    ``later`` is the paths a later step of the cycle (a commit hook, an autofix, a pre-push fix) changed after the
+    decision was checked. ``fix`` is the paths the cycle's own change touched before that (from the cycle's base
+    head to the checked tree), or None when the base head is unknown.
+    """
+
+    later: frozenset[str]
+    fix: frozenset[str] | None = None
+
+
+def _names_path(text: str, path: str) -> bool:
+    """True when ``text`` names ``path``, its file name, or one of its parent directories written as a directory.
+
+    A directory counts only when written on its own (``sova/adapters/``), not as the start of a longer path, so a
+    claim naming ``sova/runs/db.py`` does not name every changed file under ``sova/``. A file name alone matches a
+    file of that name in any directory, which can only keep a decision open, never close one.
+    """
+    parts = path.split("/")
+    names = [path, parts[-1]]
+    names += ["/".join(parts[:i]) + "/" for i in range(1, len(parts))]
+    return any(re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", text) for name in names if name.strip("/"))
+
+
+def _drift_spares(d: dict, finding: ReviewFinding, drift: TreeDrift | None) -> bool:
+    """True when the code a later step changed cannot bear on this decision, so the decision still holds.
+
+    The decision rests on the finding's own file and on every changed path its claim, evidence or reason names; a
+    ``fixed`` decision also rests on every file the cycle's fix changed. It holds only when none of those is among
+    the paths the later step changed. A verified decision with no file to rest on (no finding path, and evidence
+    naming no file) never holds, nor does any decision when the changed paths, or a fix's own files, are unknown.
+    """
+    if drift is None or not drift.later:
+        return False
+    status = str(d.get("status"))
+    evidence = str(d.get("evidence") or "")
+    if finding.path and finding.path in drift.later:
+        return False
+    text = " ".join((finding.body, evidence, str(d.get("reply") or "")))
+    if any(_names_path(text, path) for path in drift.later):
+        return False
+    if status == "fixed" and (drift.fix is None or drift.fix & drift.later):
+        return False
+    return not (status in VERIFIED_STATUSES and not finding.path and not _EVIDENCE_FILE_RE.search(evidence))
+
+
 def _decision_pending_reason(
-    d: dict, finding: ReviewFinding, *, local_tree: str, pushed: bool, tree_changes: dict[str, str] | None = None
+    d: dict,
+    finding: ReviewFinding,
+    *,
+    local_tree: str,
+    pushed: bool,
+    tree_changes: dict[str, str] | None = None,
+    tree_drift: dict[str, TreeDrift] | None = None,
 ) -> str:
     """Why one recorded decision cannot be applied now (it stays open for re-assessment), or "" when it holds.
 
     A malformed record (:func:`_malformed_decision_reason`) is logged as a warning; it still never closes anything.
     ``tree_changes`` maps a tree a later step produced to that step's name, so a decision a commit hook, an autofix
-    or a pre-push fix invalidated says which step changed the code.
+    or a pre-push fix invalidated says which step changed the code. ``tree_drift`` maps a checked tree to what that
+    later step changed (:class:`TreeDrift`): a decision whose files it left alone still holds (:func:`_drift_spares`).
     """
     malformed = _malformed_decision_reason(d)
     if malformed:
         return malformed
     status = str(d.get("status"))
     checked_tree = str(d.get("checked_tree") or "")
-    if checked_tree != local_tree:
+    if checked_tree != local_tree and _drift_spares(d, finding, (tree_drift or {}).get(checked_tree)):
+        log.info("review_threads.decision_kept_after_tree_change", ref=str(d["ref"]), status=status)
+    elif checked_tree != local_tree:
         checked = str(d.get("checked_head") or "")[:7] or "an earlier commit"
         changed_by = (tree_changes or {}).get(local_tree)
         if changed_by:
@@ -1788,6 +1847,7 @@ def verify_decisions(
     local_tree: str | None,
     pushed: bool,
     tree_changes: dict[str, str] | None = None,
+    tree_drift: dict[str, TreeDrift] | None = None,
 ) -> tuple[list[Disposition], dict[str, str]]:
     """The recorded decisions still valid against a fresh read, and why each of the others is pending.
 
@@ -1798,7 +1858,9 @@ def verify_decisions(
     was assessed, a thread whose reviewer followed up since (:func:`followup_fingerprint`) was answered after it,
     and ``fixed`` with no change pushed is no fix: all stay open for re-assessment, as does a malformed record
     (:func:`_decision_pending_reason`, which names the step that changed the code when ``tree_changes`` records
-    it). A decision naming a ref the fresh read no longer knows is dropped. Never raises.
+    it). A later step's change invalidates only the decisions whose files it touched: ``tree_drift`` lists what it
+    changed per checked tree, and without an entry every decision on another tree is invalidated. A decision
+    naming a ref the fresh read no longer knows is dropped. Never raises.
     """
     decisions = [d for d in decisions if isinstance(d, dict) and d.get("ref")]
     reason = _head_pending_reason(head_sha, local_head, local_tree)
@@ -1813,7 +1875,9 @@ def verify_decisions(
         if finding is None:
             log.info("review_threads.decision_ref_gone", ref=ref)
             continue
-        why = _decision_pending_reason(d, finding, local_tree=str(local_tree), pushed=pushed, tree_changes=tree_changes)
+        why = _decision_pending_reason(
+            d, finding, local_tree=str(local_tree), pushed=pushed, tree_changes=tree_changes, tree_drift=tree_drift
+        )
         if why:
             pending[ref] = why
             continue
