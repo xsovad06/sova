@@ -12,6 +12,7 @@ import typer
 from rich.console import Console
 from rich.markup import escape
 
+from sova.cli._project import resolve_cli_project
 from sova.config.loader import load_config
 
 if TYPE_CHECKING:
@@ -35,7 +36,7 @@ def address_pr(
 async def _address_pr(*, pr: int, project_dir: Path | None) -> None:
     from sova.llm.client import invoke_command
 
-    resolved_dir = project_dir or Path.cwd()
+    resolved_dir = resolve_cli_project(project_dir)
     config = load_config(resolved_dir)
     if not (resolved_dir / ".claude" / "commands" / "address-pr.md").is_file():
         # A project whose installed commands predate /address-pr: say how to get it, rather than a provider error.
@@ -75,7 +76,7 @@ async def _maintain_pr(*, pr: int, project_dir: Path | None) -> None:
     from sova.utils.gh import resolve_gh_env
     from sova.utils.shell import run
 
-    resolved_dir = project_dir or Path.cwd()
+    resolved_dir = resolve_cli_project(project_dir)
     config = load_config(resolved_dir)
 
     console.print(f"[bold]Maintaining PR #{pr}...[/bold]")
@@ -124,7 +125,7 @@ async def _review_pr(*, pr: int, project_dir: Path | None) -> None:
     from sova.roles.reviewer import ReviewerRole
     from sova.utils.gh import resolve_linked_issue
 
-    resolved_dir = project_dir or Path.cwd()
+    resolved_dir = resolve_cli_project(project_dir)
     config = load_config(resolved_dir)
     await init_db(resolved_dir)
 

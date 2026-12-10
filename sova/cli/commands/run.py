@@ -13,6 +13,7 @@ import typer
 from rich.console import Console
 from sqlalchemy.exc import SQLAlchemyError
 
+from sova.cli._project import resolve_cli_project
 from sova.config.loader import load_config
 from sova.core.state import WRAPPED_FAILURE_KEY
 from sova.db.session import get_session
@@ -632,7 +633,7 @@ async def _watch(*, project_dir: Path | None) -> None:
     from sova.runs.pool import set_project_dir
     from sova.scheduler.watch import WatchLoop
 
-    resolved_dir = (project_dir or Path.cwd()).resolve()
+    resolved_dir = resolve_cli_project(project_dir)
     config = load_config(resolved_dir)
 
     await init_db(resolved_dir)
@@ -664,7 +665,7 @@ async def _parallel(*, issues: list[str], project_dir: Path | None, force: bool)
     from sova.roles.dispatcher import dispatch
     from sova.utils.agent_leases import pipeline_lease
 
-    resolved_dir = project_dir or Path.cwd()
+    resolved_dir = resolve_cli_project(project_dir)
     config = load_config(resolved_dir)
 
     await init_db(resolved_dir)

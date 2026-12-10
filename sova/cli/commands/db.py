@@ -11,6 +11,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from sova.cli._project import resolve_cli_project
 from sova.config.loader import load_config
 
 app = typer.Typer(name="db", help="Inspect, back up and restore the SOVA database.", no_args_is_help=True)
@@ -29,7 +30,7 @@ def status(
 async def _status(*, project_dir: Path | None) -> None:
     from sova.db import session as db_session
 
-    inspection = await db_session.inspect_schema(project_dir or Path.cwd())
+    inspection = await db_session.inspect_schema(resolve_cli_project(project_dir))
 
     if inspection.state == "no_file":
         console.print("[yellow]Database is not initialized (no database file found).[/yellow]")
@@ -71,7 +72,7 @@ def backup(
 async def _backup(*, project_dir: Path | None) -> None:
     from sova.db import session as db_session
 
-    resolved_dir = project_dir or Path.cwd()
+    resolved_dir = resolve_cli_project(project_dir)
     url = db_session._get_database_url(resolved_dir, create_dirs=False)
 
     db_path = db_session._get_db_path_from_url(url)
@@ -138,7 +139,7 @@ async def _restore(*, source: Path, project_dir: Path | None, yes: bool) -> None
     from sova.db import backup as db_backup
     from sova.db import session as db_session
 
-    resolved_dir = project_dir or Path.cwd()
+    resolved_dir = resolve_cli_project(project_dir)
     url = db_session._get_database_url(resolved_dir, create_dirs=False)
     if db_session._get_db_path_from_url(url) is None:
         console.print(

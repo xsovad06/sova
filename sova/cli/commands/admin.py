@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.table import Table
 from sqlalchemy import func, select
 
+from sova.cli._project import resolve_cli_project
 from sova.config.loader import load_config
 from sova.db.session import get_session
 
@@ -32,7 +33,7 @@ async def _status(*, project_dir: Path | None) -> None:
     from sova.db.models import TaskRun
     from sova.db.session import init_db
 
-    resolved_dir = project_dir or Path.cwd()
+    resolved_dir = resolve_cli_project(project_dir)
     await init_db(resolved_dir)
 
     async with await get_session() as session:
@@ -83,7 +84,7 @@ async def _costs(*, project_dir: Path | None) -> None:
     from sova.db.models import CostRecord
     from sova.db.session import init_db
 
-    resolved_dir = project_dir or Path.cwd()
+    resolved_dir = resolve_cli_project(project_dir)
     await init_db(resolved_dir)
 
     async with await get_session() as session:
@@ -159,7 +160,7 @@ def _print_gc_entries(gc: GCResult) -> None:
 async def _cleanup(*, project_dir: Path | None, dry_run: bool, clean_logs: bool, run_all: bool = False) -> None:
     from sova.git.worktree import cleanup_by_issue_state
 
-    resolved_dir = project_dir or Path.cwd()
+    resolved_dir = resolve_cli_project(project_dir)
 
     # Worktree removal always goes through the issue-aware, safety-checked path:
     # a worktree is only removed once its issue is confirmed closed, no agent

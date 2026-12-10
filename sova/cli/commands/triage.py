@@ -12,6 +12,7 @@ from rich.table import Table
 
 from sova.adapters import create_adapter
 from sova.adapters.base import Task, TaskAdapter, TaskFilters, TaskState
+from sova.cli._project import resolve_cli_project
 from sova.config.loader import load_config
 from sova.config.models import TriageConfig
 from sova.roles.base import TaskAssessment
@@ -60,7 +61,7 @@ async def _triage(
 ) -> None:
     from sova.db.session import init_db
 
-    resolved_dir = project_dir or Path.cwd()
+    resolved_dir = resolve_cli_project(project_dir)
     config = load_config(resolved_dir)
     await init_db(resolved_dir)
 

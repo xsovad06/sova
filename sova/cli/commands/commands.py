@@ -13,6 +13,7 @@ from rich.table import Table
 
 from sova.agents.claude_code import ClaudeCodeAdapter
 from sova.agents.sync import report_runtime_skills_sync, sync_runtime_skills, warn_orphaned_runtime_artifacts
+from sova.cli._project import resolve_cli_project
 from sova.commands.catalog import get_canonical_dir, get_guidelines_dir, get_skills_dir
 from sova.commands.distribution import (
     ReverseDiffResult,
@@ -52,7 +53,7 @@ def list_cmd(
     project: Annotated[Optional[Path], typer.Option("--project", "-p", help="Project directory.")] = None,
 ) -> None:
     """List installed commands (managed vs local)."""
-    project_dir = (project or Path.cwd()).resolve()
+    project_dir = resolve_cli_project(project)
     target_dir = project_dir / _COMMANDS_SUBDIR
 
     listing = list_commands(target_dir)
@@ -75,7 +76,7 @@ def diff_cmd(
     project: Annotated[Optional[Path], typer.Option("--project", "-p", help="Project directory.")] = None,
 ) -> None:
     """Show what changed since last install."""
-    project_dir = (project or Path.cwd()).resolve()
+    project_dir = resolve_cli_project(project)
     target_dir = project_dir / _COMMANDS_SUBDIR
     cfg = load_config(project_dir)
     canonical_dir = get_canonical_dir()
@@ -109,7 +110,7 @@ def update_cmd(
     force: Annotated[bool, typer.Option("--force", help="Overwrite customized commands without prompting.")] = False,
 ) -> None:
     """Sync commands to latest canonical versions."""
-    project_dir = (project or Path.cwd()).resolve()
+    project_dir = resolve_cli_project(project)
     target_dir = project_dir / _COMMANDS_SUBDIR
     # Store the commit types/scopes this project's docs or history define (best-effort: lists resolve lazily)
     try:
@@ -282,7 +283,7 @@ def skills_list_cmd(
     project: Annotated[Optional[Path], typer.Option("--project", "-p", help="Project directory.")] = None,
 ) -> None:
     """List installed skills."""
-    project_dir = (project or Path.cwd()).resolve()
+    project_dir = resolve_cli_project(project)
     target_dir = project_dir / _SKILLS_SUBDIR
 
     if not target_dir.is_dir():
@@ -299,7 +300,7 @@ def skills_diff_cmd(
     project: Annotated[Optional[Path], typer.Option("--project", "-p", help="Project directory.")] = None,
 ) -> None:
     """Show what changed since last skills install."""
-    project_dir = (project or Path.cwd()).resolve()
+    project_dir = resolve_cli_project(project)
     target_dir = project_dir / _SKILLS_SUBDIR
     cfg = load_config(project_dir)
     skills_dir = get_skills_dir()
@@ -345,7 +346,7 @@ def skills_update_cmd(
     force: Annotated[bool, typer.Option("--force", help="Overwrite customized skills without prompting.")] = False,
 ) -> None:
     """Sync skills to latest canonical versions."""
-    project_dir = (project or Path.cwd()).resolve()
+    project_dir = resolve_cli_project(project)
     target_dir = project_dir / _SKILLS_SUBDIR
     cfg = load_config(project_dir)
     skills_dir = get_skills_dir()
@@ -448,7 +449,7 @@ def drift_cmd(
     Detects files you changed after SOVA installed them. Useful for identifying
     improvements to back-port to the canonical source.
     """
-    project_dir = (project or Path.cwd()).resolve()
+    project_dir = resolve_cli_project(project)
     cfg = load_config(project_dir)
 
     has_drift = False
@@ -487,7 +488,7 @@ def backport_cmd(
 
     Use 'sova commands drift' first to identify candidates for back-porting.
     """
-    project_dir = (project or Path.cwd()).resolve()
+    project_dir = resolve_cli_project(project)
     cfg = load_config(project_dir)
     variables = build_variables(cfg)
 

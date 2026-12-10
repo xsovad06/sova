@@ -14,6 +14,7 @@ import typer
 from rich.console import Console
 from rich.markup import escape
 
+from sova.cli._project import resolve_cli_project
 from sova.config.loader import load_config
 
 if TYPE_CHECKING:
@@ -47,7 +48,7 @@ async def _briefing(
     from sova.awareness.briefing import BriefingService
     from sova.awareness.rendering.cli_renderer import render_briefing_cli
 
-    resolved_dir = project_dir or Path.cwd()
+    resolved_dir = resolve_cli_project(project_dir)
     cfg = load_config(resolved_dir)
 
     since_dt = _parse_and_validate_since(since_str)

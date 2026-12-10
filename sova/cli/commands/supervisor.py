@@ -10,6 +10,7 @@ from typing import Annotated, Optional
 import typer
 from rich.console import Console
 
+from sova.cli._project import resolve_cli_project
 from sova.config.loader import load_config
 
 app = typer.Typer(
@@ -27,7 +28,7 @@ def status(
     output_json: Annotated[bool, typer.Option("--json", help="Output as JSON.")] = False,
 ) -> None:
     """Show supervisor daemon status and recent decisions."""
-    resolved = (project or Path.cwd()).resolve()
+    resolved = resolve_cli_project(project)
     cfg = load_config(resolved)
 
     if output_json:
@@ -91,7 +92,7 @@ def poll(
     output_json: Annotated[bool, typer.Option("--json", help="Output as JSON.")] = False,
 ) -> None:
     """Run a single supervisor poll cycle."""
-    resolved = (project or Path.cwd()).resolve()
+    resolved = resolve_cli_project(project)
     cfg = load_config(resolved)
 
     if not cfg.supervisor.enabled:

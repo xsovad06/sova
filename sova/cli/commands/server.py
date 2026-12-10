@@ -8,6 +8,7 @@ from typing import Annotated, Optional
 import typer
 from rich.console import Console
 
+from sova.cli._project import resolve_cli_project
 from sova.config.loader import load_config
 from sova.db.session import get_session
 
@@ -58,7 +59,7 @@ def _start_server(project: Path | None, host: str, port: int, no_scheduler: bool
     """Common server startup logic."""
     from sova.scheduler.server import SOVAServer, resolve_multi_mode
 
-    resolved_dir = project or Path.cwd()
+    resolved_dir = resolve_cli_project(project)
     config = load_config(resolved_dir)
 
     multi = resolve_multi_mode(project, multi)
@@ -112,7 +113,7 @@ def start(
     """Start the SOVA server (dashboard + scheduler)."""
     from sova.scheduler.server import _is_port_listening, locate_running_server, resolve_multi_mode
 
-    resolved_dir = project or Path.cwd()
+    resolved_dir = resolve_cli_project(project)
     config = load_config(resolved_dir)
 
     # Refusing to start stops nothing, so the lookup always reaches the other mode's PID file too.
@@ -147,7 +148,7 @@ def stop(
         stop_server,
     )
 
-    resolved_dir = project or Path.cwd()
+    resolved_dir = resolve_cli_project(project)
     config = load_config(resolved_dir)
 
     # A named mode (--project or --multi/--no-multi) reads only that mode's PID file, so it never stops a server it
@@ -175,7 +176,7 @@ def status(
     """Show the SOVA server status."""
     from sova.scheduler.server import _is_port_listening, locate_running_server, resolve_multi_mode
 
-    resolved_dir = project or Path.cwd()
+    resolved_dir = resolve_cli_project(project)
     config = load_config(resolved_dir)
     _, pid = locate_running_server(config, resolved_dir, resolve_multi_mode(project), fallback=project is None)
 
@@ -211,7 +212,7 @@ def restart(
         stop_server,
     )
 
-    resolved_dir = project or Path.cwd()
+    resolved_dir = resolve_cli_project(project)
     config = load_config(resolved_dir)
 
     # Restart in the mode of the server it stops, unless the caller named a mode explicitly. A multi-project
@@ -250,7 +251,7 @@ def digest(
 
     from sova.scheduler.server import query_digest_stats
 
-    resolved_dir = project or Path.cwd()
+    resolved_dir = resolve_cli_project(project)
     cutoff = datetime.now(UTC) - timedelta(hours=hours)
 
     async def fetch_digest() -> dict:
@@ -386,7 +387,7 @@ def install_service(
     # The hub starts from a fixed working directory chosen here, so the settings it reads from the directory it
     # starts in (dashboard.proxy_origins, the PID file) never depend on where launchd or systemd happened to run it.
     dir_label = "working directory" if multi else "project directory"
-    resolved_dir = ((workdir or Path.home()) if multi else (project or Path.cwd())).resolve()
+    resolved_dir = (workdir or Path.home()).resolve() if multi else resolve_cli_project(project)
     if not resolved_dir.is_dir():
         console.print(f"[red]Error: {dir_label} does not exist: {resolved_dir}[/red]")
         raise typer.Exit(code=1)

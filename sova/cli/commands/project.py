@@ -18,6 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters import create_adapter
 from sova.adapters.starter_milestones import DEFAULT_PHASE_TITLES, create_starter_milestones
+from sova.cli._project import resolve_cli_project
 from sova.config.loader import invalidate_config_cache, load_config, persist_commit_lists
 from sova.db.session import get_session
 from sova.git.artifact_exclusions import INFO_EXCLUDE_ENTRIES
@@ -39,7 +40,7 @@ def install(
 
 
 async def _install(*, path: Path | None, no_dashboard: bool, update: bool) -> None:
-    project_dir = (path or Path.cwd()).resolve()
+    project_dir = resolve_cli_project(path)
 
     if not project_dir.is_dir():
         console.print(f"[red]Directory not found: {project_dir}[/red]")
@@ -730,7 +731,7 @@ def _uninstall(
     remove_memory: bool = False,
     remove_config: bool = False,
 ) -> list[str]:
-    project_dir = (path or Path.cwd()).resolve()
+    project_dir = resolve_cli_project(path)
 
     if not project_dir.is_dir():
         console.print(f"[red]Directory not found: {project_dir}[/red]")
@@ -867,7 +868,7 @@ def _detect_test_command(project_dir: Path) -> str:
 
 
 async def _setup(*, path: Path | None) -> None:
-    project_dir = (path or Path.cwd()).resolve()
+    project_dir = resolve_cli_project(path)
 
     if not project_dir.is_dir():
         console.print(f"[red]Directory not found: {project_dir}[/red]")

@@ -10,6 +10,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from sova.cli._project import resolve_cli_project
 from sova.utils.diagnostics import DiagnosticCheck, run_all_checks
 
 console = Console(stderr=True)
@@ -23,7 +24,7 @@ def doctor(
 
 
 async def _doctor(project: Path | None) -> None:
-    project_dir = (project or Path.cwd()).resolve()
+    project_dir = resolve_cli_project(project)
     checks = await run_all_checks(project_dir)
     _render_results(checks)
 
