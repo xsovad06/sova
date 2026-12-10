@@ -37,6 +37,7 @@ from sova.roles._review_format import (
     verdict_from_severities,
 )
 from sova.utils.issue_criteria import extract_issue_criteria_block as _extract_issue_criteria_block
+from sova.utils.json import extract_json
 from sova.utils.logging import get_logger
 from sova.utils.markdown import extract_section as _extract_section
 from sova.utils.markdown import strip_code_fences as _strip_code_fences
@@ -600,36 +601,6 @@ def _safe_severity(value: object, default: int = 5) -> int:
         return default
 
 
-def _extract_json(text: str) -> dict | None:
-    """Extract the best JSON object from *text* using ``raw_decode``.
-
-    Scans left-to-right through ``{`` positions.  Returns the first valid
-    JSON object that contains a ``"findings"`` key, or the first valid parse
-    if none has ``"findings"``.  Returns ``None`` when no valid JSON is found.
-    """
-    decoder = json.JSONDecoder()
-    first_valid: dict | None = None
-
-    pos = 0
-    while True:
-        idx = text.find("{", pos)
-        if idx < 0:
-            break
-        try:
-            obj, end_idx = decoder.raw_decode(text, idx)
-        except json.JSONDecodeError:
-            pos = idx + 1
-            continue
-        if isinstance(obj, dict):
-            if "findings" in obj:
-                return obj
-            if first_valid is None:
-                first_valid = obj
-        pos = end_idx
-
-    return first_valid
-
-
 def _load_findings_json(text: str) -> dict | None:
     """Parse a findings payload out of an LLM response, tolerating fences and prose."""
     stripped = _strip_code_fences(text)
@@ -637,8 +608,15 @@ def _load_findings_json(text: str) -> dict | None:
         data = json.loads(stripped)
     except json.JSONDecodeError:
         data = None
-    # A bare array or scalar is not a findings payload either; scan for an object instead.
-    return data if isinstance(data, dict) else _extract_json(stripped)
+    if isinstance(data, dict):
+        return data
+    # A bare array or scalar is not a findings payload either; scan for an object, preferring one
+    # with findings over an example or a stray object that comes before it.
+    try:
+        data = json.loads(extract_json(stripped, prefer_key="findings"))
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _findings_from_data(data: dict) -> list[ReviewFinding]:

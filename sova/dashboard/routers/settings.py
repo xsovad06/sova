@@ -24,6 +24,7 @@ from sova.db.session import get_session
 from sova.llm.errors import ComponentMisconfiguredError
 from sova.settings import model_profile, store
 from sova.settings.store import config_value_to_str, reload_key
+from sova.utils.formatting import decimal_to_float
 from sova.utils.logging import get_logger
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -199,19 +200,6 @@ async def test_agent_runtime_connection(project_dir: ActiveProject) -> dict:
     )
 
 
-def _decimal_to_float(obj: object) -> object:
-    """Convert Decimal values to float for JSON serialization."""
-    from decimal import Decimal
-
-    if isinstance(obj, Decimal):
-        return float(obj)
-    if isinstance(obj, dict):
-        return {k: _decimal_to_float(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_decimal_to_float(item) for item in obj]
-    return obj
-
-
 @router.get("/llm/cost-projection")
 async def llm_cost_projection(project_dir: ActiveProject) -> dict:
     """Return a lightweight monthly cost projection from recent usage.
@@ -228,7 +216,7 @@ async def llm_cost_projection(project_dir: ActiveProject) -> dict:
         log.warning("settings.llm.cost_projection.error", exc_info=True)
         return {"insufficient_data": True}
 
-    return _decimal_to_float(
+    return decimal_to_float(
         {
             "insufficient_data": projection["insufficient_data"],
             "window_days": projection["window_days"],

@@ -24,17 +24,18 @@ from sova.roles._review_comments import (
     _compact_spec_ref,
     _diff_file_excerpts,
     _extract_issue_criteria_block,
-    _extract_json,
     _extract_spec_sections,
     _format_addressed_findings,
     _format_findings_body,
     _format_findings_comment,
     _format_inline_comment,
     _format_review_body,
+    _load_findings_json,
     _parse_findings,
     _safe_severity,
     _severity_label,
     _sova_verdict_label_name,
+    _try_parse_findings,
     _verdict_label,
 )
 
@@ -160,47 +161,40 @@ class TestSafeSeverity:
         assert _safe_severity(0) == 0
 
 
-# _extract_json
-
-
-class TestExtractJson:
-    def test_plain_json(self) -> None:
-        text = '{"findings": [{"file": "a.py"}], "summary": "ok"}'
-        result = _extract_json(text)
-        assert result is not None
-        assert "findings" in result
-
-    def test_json_with_preamble(self) -> None:
-        text = 'Here is my review:\n{"findings": [], "summary": "clean"}'
-        result = _extract_json(text)
-        assert result is not None
-        assert result["summary"] == "clean"
-
-    def test_multiple_braces_prefers_findings(self) -> None:
-        text = '{"other": 1} some text {"findings": [{"file": "x.py"}]}'
-        result = _extract_json(text)
-        assert result is not None
-        assert "findings" in result
-
-    def test_no_findings_key_returns_first_valid(self) -> None:
-        text = '{"a": 1} {"b": 2}'
-        result = _extract_json(text)
-        assert result == {"a": 1}
-
-    def test_no_valid_json_returns_none(self) -> None:
-        assert _extract_json("no json here at all") is None
-
-    def test_invalid_brace_then_valid(self) -> None:
-        text = '{broken {"findings": []}'
-        result = _extract_json(text)
-        assert result is not None
-        assert "findings" in result
-
-
 # _parse_findings
 
 
 class TestParseFindings:
+    def test_prefers_the_findings_object_over_an_earlier_one(self) -> None:
+        text = (
+            'Context: {"pr": 7}\n'
+            '{"findings": [{"file": "a.py", "severity": 3, "category": "bug", "description": "d"}], "summary": "ok"}'
+        )
+        findings, summary = _parse_findings(text)
+        assert [f.file for f in findings] == ["a.py"]
+        assert summary == "ok"
+
+    def test_no_findings_object_fails_the_parse(self) -> None:
+        assert _try_parse_findings('Context: {"pr": 7} and {"note": "x"}') is None
+
+    def test_invalid_braces_only_fail_the_parse_without_raising(self) -> None:
+        assert _try_parse_findings("{invalid json}") is None
+
+    def test_a_findings_object_wrapped_in_another_object_is_rejected(self) -> None:
+        # The scan never descends into a decoded object, as the deleted reviewer helper did not either:
+        # a wrapped payload is not a review, and is retried rather than read as clean.
+        text = '{"review": {"findings": [], "summary": "clean"}}'
+        assert _load_findings_json(text) == {"review": {"findings": [], "summary": "clean"}}
+        assert _try_parse_findings(text) is None
+
+    def test_stray_bracket_before_an_object_without_findings_still_yields_that_object(self) -> None:
+        text = 'Counts [1, 2] and a stray { then {"summaries": {"bugs": "none"}, "summary": "s"}'
+        assert _load_findings_json(text) == {"summaries": {"bugs": "none"}, "summary": "s"}
+        # That object has no findings list, so it is not a review: the parse fails (and is retried)
+        # rather than reading as a clean review.
+        assert _try_parse_findings(text) is None
+        assert _parse_findings(text) == ([], "Failed to parse review response")
+
     def test_valid_json(self) -> None:
         text = '{"findings": [{"file": "a.py", "severity": 3, "category": "bug", "description": "d"}], "summary": "ok"}'
         findings, summary = _parse_findings(text)
