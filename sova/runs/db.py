@@ -16,7 +16,7 @@ from typing import Any, NamedTuple
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from sova.core.state import OUTCOME_UNVERIFIED_KEY, TaskStatus
+from sova.core.state import OUTCOME_UNVERIFIED_KEY, TASK_RUN_TERMINAL, TaskStatus
 from sova.db.session import get_session
 from sova.ipc.control import EXIT_OUTCOME_UNKNOWN, normalize_signal_exit
 from sova.llm.phase_usage import PhaseTally
@@ -54,12 +54,12 @@ def _classify_exit_status(exit_code: int, agent: AgentState) -> tuple[str, str |
     """
     record = agent.process.termination_record if agent.process is not None else None
     if record is not None:
-        return "stopped", record.cause
+        return TaskStatus.STOPPED, record.cause
     if exit_code == EXIT_OUTCOME_UNKNOWN:
-        return "interrupted", "outcome_unknown"
+        return TaskStatus.INTERRUPTED, "outcome_unknown"
     if normalize_signal_exit(exit_code) is not None:
-        return "interrupted", "external_signal"
-    return "failed", None
+        return TaskStatus.INTERRUPTED, "external_signal"
+    return TaskStatus.FAILED, None
 
 
 def _memory_snapshot_text() -> str | None:
@@ -237,14 +237,11 @@ async def _finalize_orphaned_run(run_id: int, project_dir: Path) -> None:
             async with session.begin():
                 task_run = await session.get(TaskRun, run_id)
                 if task_run:
-                    task_run.status = "failed"
+                    task_run.status = TaskStatus.FAILED
                     task_run.error_message = "Process spawn failed"
                     task_run.ended_at = datetime.now(timezone.utc)
     except (OSError, RuntimeError, SQLAlchemyError):
         log.warning("task_run.orphan_cleanup_failed", run_id=run_id, exc_info=True)
-
-
-_TERMINAL_STATUSES = frozenset({"done", "failed", "rejected", "interrupted", "paused", "awaiting_approval", "stopped"})
 
 
 def _read_file_handoff(project_dir: Path, issue: str = "") -> dict | None:
@@ -286,9 +283,9 @@ def _emit_finalize_event(
     issue = agent.issue
     label = f"#{issue}" if issue else "Agent"
     role_label = (agent.role or "agent").capitalize()
-    if status in ("failed", "interrupted"):
+    if status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
         sev = "error"
-    elif status == "stopped":
+    elif status == TaskStatus.STOPPED:
         sev = "warning"
     else:
         sev = "success"
@@ -399,7 +396,7 @@ async def _finalize_task_run(
         from sova.db.models import TaskRun
 
         if exit_code == 0:
-            status, termination_reason = "done", None
+            status, termination_reason = TaskStatus.DONE, None
         else:
             status, termination_reason = _classify_exit_status(exit_code, agent)
         cost = Decimal(str(agent.last_result_cost)) if agent.last_result_cost else Decimal("0")
@@ -436,7 +433,7 @@ async def _finalize_task_run(
                     if phase_usage is not None:
                         task_run.phase_usage = phase_usage
 
-                if task_run.status in _TERMINAL_STATUSES:
+                if task_run.status in TASK_RUN_TERMINAL:
                     await _handle_terminal_status(task_run, file_handoff, session, run_id)
                     return False
 
@@ -468,7 +465,7 @@ async def _finalize_task_run(
 
         # A lost triage exit or an unverified update does not prove the run owns the current labels.
         triage_unverified = agent.role == "triage" and (outcome_error is not None or exit_code == EXIT_OUTCOME_UNKNOWN)
-        if status in ("failed", "interrupted", "stopped") and not triage_unverified:
+        if status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.STOPPED) and not triage_unverified:
             from sova.runs.recovery import rollback_issue_state
 
             try:
@@ -518,7 +515,7 @@ async def _has_wrapped_failure(run_id: int, project_dir: Path) -> bool:
             task_run = await session.get(TaskRun, run_id)
             return (
                 task_run is not None
-                and task_run.status == "failed"
+                and task_run.status == TaskStatus.FAILED
                 and bool((task_run.assessment_json or {}).get(WRAPPED_FAILURE_KEY))
             )
     except (SQLAlchemyError, OSError):
@@ -638,7 +635,7 @@ async def _fetch_output_lines(run_id: int, project_dir: Path | None) -> list[str
         return None
 
 
-async def _downgrade_to_failed(run_id: int, reason: str, project_dir: Path, *, status: str = "failed") -> None:
+async def _downgrade_to_failed(run_id: int, reason: str, project_dir: Path, *, status: str = TaskStatus.FAILED) -> None:
     """Downgrade a 'done' TaskRun to a failure status with the given reason.
 
     ``status`` is "interrupted" when the outcome could not be verified rather
@@ -653,10 +650,10 @@ async def _downgrade_to_failed(run_id: int, reason: str, project_dir: Path, *, s
         async with await get_session(project_dir=project_dir) as session:
             async with session.begin():
                 task_run = await session.get(TaskRun, run_id)
-                if task_run and task_run.status == "done":
+                if task_run and task_run.status == TaskStatus.DONE:
                     task_run.status = status
                     task_run.error_message = reason
-                    if status == "interrupted":
+                    if status == TaskStatus.INTERRUPTED:
                         # Marks the reason as an unverified outcome's, not a restart's (OUTCOME_UNVERIFIED_KEY).
                         task_run.assessment_json = {**(task_run.assessment_json or {}), OUTCOME_UNVERIFIED_KEY: True}
                     log.warning("task_run.downgraded", run_id=run_id, reason=reason, status=status)

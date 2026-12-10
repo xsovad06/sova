@@ -13,7 +13,7 @@ from cachetools import TTLCache
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.config.loader import load_config
-from sova.core.state import TASK_RUN_TERMINAL
+from sova.core.state import TASK_RUN_TERMINAL, TaskStatus
 from sova.db.session import get_session
 from sova.runs import hooks
 from sova.runs.adopt import (
@@ -485,7 +485,7 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
                 continue
 
             was_status = run.status
-            final_status = "interrupted"
+            final_status = TaskStatus.INTERRUPTED
             cost_override = None
             error_msg = None
 
@@ -496,7 +496,7 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
                 else _find_completion_handoff(project_dir, run.issue_number, run.started_at)
             )
             if hf is not None:
-                final_status = "done"
+                final_status = TaskStatus.DONE
                 cost = hf.get("details", {}).get("cost_usd")
                 if cost is not None:
                     cost_override = Decimal(str(cost))
@@ -504,16 +504,16 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
             else:
                 outcome = await _derive_finished_outcome(run, project_dir)
                 if outcome is True:
-                    final_status = "done"
+                    final_status = TaskStatus.DONE
                     log.info("recovery.completed_with_result", run_id=run.id, role=run.role)
                 elif outcome is False:
-                    final_status = "failed"
+                    final_status = TaskStatus.FAILED
                     error_msg = "Agent process finished with an error result while no server was running"
                     log.info("recovery.failed_with_result", run_id=run.id, role=run.role)
 
             _role_parts = (run.role or "").removeprefix("command:").removeprefix("/").split()
             needs_merge_check = (
-                final_status == "interrupted"
+                final_status == TaskStatus.INTERRUPTED
                 and run.pr_number is not None
                 and bool(_role_parts)
                 and _role_parts[0] in _MERGE_ROLES
@@ -593,11 +593,11 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
                 for run_id, result_type, _extra in results:
                     rec = dead_by_id[run_id]
                     if result_type == "merged":
-                        rec["final_status"] = "done"
+                        rec["final_status"] = TaskStatus.DONE
                         rec["error_msg"] = f"Agent process died but PR #{rec['pr_number']} was merged successfully"
                         log.info("recovery.merge_succeeded_despite_crash", run_id=run_id, pr=rec["pr_number"])
                     elif result_type == "in_queue":
-                        rec["final_status"] = "done"
+                        rec["final_status"] = TaskStatus.DONE
                         rec["error_msg"] = f"PR #{rec['pr_number']} is in merge queue, tracked for post-merge cleanup"
                         rec["needs_queue_entry"] = True
                         log.info("recovery.pr_in_merge_queue", run_id=run_id, pr=rec["pr_number"])
@@ -623,7 +623,7 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
                     run.status = final_status
                     run.ended_at = datetime.now(timezone.utc)
                     finalized_ids.append(run.id)
-                    if final_status == "interrupted":
+                    if final_status == TaskStatus.INTERRUPTED:
                         run.error_message = f"Stale run recovered on startup (was {rec['was_status']!r})"
                         interrupted.append(
                             {
@@ -922,17 +922,19 @@ async def dismiss_interrupted_runs(run_ids: list[int], *, preserve_diagnostic: b
     try:
         async with await get_session() as session:
             async with session.begin():
-                stmt = select(TaskRun).where(TaskRun.status == "interrupted", TaskRun.id.in_(run_ids))
+                stmt = select(TaskRun).where(TaskRun.status == TaskStatus.INTERRUPTED, TaskRun.id.in_(run_ids))
                 runs = (await session.execute(stmt)).scalars().all()
                 dismissed = 0
                 for run in runs:
-                    values: dict[str, str] = {"status": "failed"}
+                    values: dict[str, str] = {"status": TaskStatus.FAILED}
                     unverified = bool((run.assessment_json or {}).get(OUTCOME_UNVERIFIED_KEY))
                     if not preserve_diagnostic and not (unverified and (run.error_message or "").strip()):
                         values["error_message"] = "Dismissed by user"
                     # The status stays part of each write, so a row another writer moved since the read is left alone.
                     result = await session.execute(
-                        update(TaskRun).where(TaskRun.id == run.id, TaskRun.status == "interrupted").values(**values)
+                        update(TaskRun)
+                        .where(TaskRun.id == run.id, TaskRun.status == TaskStatus.INTERRUPTED)
+                        .values(**values)
                     )
                     dismissed += result.rowcount
                 return dismissed
@@ -1236,7 +1238,7 @@ async def get_synthesized_handoff() -> dict | None:
                 stmt = (
                     select(TaskRun)
                     .where(
-                        TaskRun.status == "done",
+                        TaskRun.status == TaskStatus.DONE,
                         TaskRun.role.in_(["developer", "command:review-pr"]),
                         TaskRun.pr_number.isnot(None),
                         func.coalesce(TaskRun.ended_at, TaskRun.started_at) >= cutoff,
@@ -1275,7 +1277,7 @@ async def get_synthesized_handoff() -> dict | None:
 # checkpoint of its own, and auto-resuming a failed review risks posting a
 # stale verdict rather than a fresh one against the PR's current head.
 _SELF_HEAL_ROLES = frozenset({"developer", "researcher", "planner"})
-_SELF_HEAL_STATUSES = frozenset({"failed", "interrupted"})
+_SELF_HEAL_STATUSES = frozenset({TaskStatus.FAILED, TaskStatus.INTERRUPTED})
 
 
 async def attempt_network_self_heal(project_dir: Path | None = None) -> list[dict]:

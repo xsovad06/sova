@@ -14,6 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters import review_threads
 from sova.adapters.review_threads import ReviewSnapshot, handoff_ref, merge_handoff
+from sova.core.state import TaskStatus
 from sova.ipc.handoff import handoff_findings, read_pr_handoff
 from sova.utils.logging import get_logger
 
@@ -58,7 +59,9 @@ async def _db_reviewer_findings(project_dir: Path, pr_number: int) -> list[dict]
                 .where(
                     or_(TaskRun.pr_number == pr_number, TaskRun.pr_number.is_(None)),
                     TaskRun.role.in_(_REVIEWER_ROLES),
-                    TaskRun.status.in_(["done", "failed", "interrupted", "stopped"]),
+                    TaskRun.status.in_(
+                        [TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.STOPPED]
+                    ),
                     TaskRun.handoff_json.isnot(None),
                 )
                 .order_by(TaskRun.started_at.desc())

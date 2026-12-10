@@ -17,7 +17,7 @@ from __future__ import annotations
 from sova.adapters.base import TaskState
 from sova.core.context import ExecutionContext
 from sova.core.issue_tier import resolve_issue_tier
-from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.core.steps.base import BaseStep, StepResult
 from sova.git.operations import DivergenceStatus, check_branch_divergence
 from sova.git.pr import find_pr_for_issue, get_pr_branch
 from sova.llm.client import resolve_model
@@ -30,6 +30,7 @@ _READY_STATES = frozenset({TaskState.RESEARCHED, TaskState.IN_PROGRESS})
 
 class AssessStep(BaseStep):
     name = "assess"
+    no_artifact = True
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         unenforceable_budget = self._check_unenforceable_codex_budget(ctx)
@@ -188,9 +189,6 @@ class AssessStep(BaseStep):
                 "the remote branch; rebase or resolve manually before continuing."
             ),
         )
-
-    async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-        return GateCheckResult(passed=True)
 
     async def can_skip(self, ctx: ExecutionContext) -> bool:
         # Re-run assessment if routing state is missing on resume (unless force/no-issue)

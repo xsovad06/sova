@@ -28,7 +28,7 @@ from sova.adapters.review_threads import (
     verified_for_dismissal,
 )
 from sova.core.context import ExecutionContext
-from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.core.steps.base import BaseStep, StepResult
 from sova.core.steps.resolve_review_threads import finish_cycle_for_context
 from sova.git.head_ci import read_head_ci_state
 from sova.git.pr import get_pr_head_sha
@@ -103,6 +103,7 @@ def _dismissal_summary(outcome: DismissOutcome | None) -> str:
 
 class ResolveExternalReviewsStep(BaseStep):
     name = "resolve_external_reviews"
+    no_artifact = True
     max_retries = 0
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
@@ -150,9 +151,6 @@ class ResolveExternalReviewsStep(BaseStep):
         except Exception:  # noqa: BLE001 (external adapter failures must not look like success)
             log.warning("step.resolve_external_reviews.address_cycle_fallback_failed", exc_info=True)
             return StepResult(success=False, summary="Could not finish address review cycle")
-
-    async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-        return GateCheckResult(passed=True)
 
     async def can_skip(self, ctx: ExecutionContext) -> bool:
         if self.name in ctx.completed_steps:

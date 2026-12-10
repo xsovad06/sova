@@ -15,9 +15,8 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import Select, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from sova.core.state import STEP_DONE_STATUSES
+from sova.core.state import STEP_DONE_STATUSES, TASK_RUN_TERMINAL, TaskStatus
 from sova.db.session import get_session
-from sova.runs.db import _TERMINAL_STATUSES
 from sova.utils.formatting import format_cost_usd
 from sova.utils.logging import get_logger
 
@@ -112,7 +111,7 @@ async def get_all_agent_statuses(
 
     async with await get_session(project_dir=project_dir) as session:
         # Query 1: all non-terminal TaskRuns
-        run_result = await session.execute(select(TaskRun).where(TaskRun.status.notin_(_TERMINAL_STATUSES)))
+        run_result = await session.execute(select(TaskRun).where(TaskRun.status.notin_(TASK_RUN_TERMINAL)))
         runs = run_result.scalars().all()
         if not runs:
             return []
@@ -337,7 +336,7 @@ async def _fetch_step_averages(
         select(StepExecution.task_run_id)
         .join(TaskRun, TaskRun.id == StepExecution.task_run_id)
         .where(
-            TaskRun.status == "done",
+            TaskRun.status == TaskStatus.DONE,
             StepExecution.step_name.in_(pipeline_steps),
             StepExecution.status.in_(STEP_DONE_STATUSES),
         )

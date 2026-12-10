@@ -2,7 +2,9 @@
 
 Every workflow step inherits from BaseStep and implements:
 - execute(): do the work
-- validate_output(): structural gate check (fast, required)
+- validate_output(): structural gate check (fast); a step with nothing to
+  check sets ``no_artifact = True`` instead, and any other step that does not
+  override it fails its gate
 - verify_output(): heavyweight verification (optional, e.g. test suite)
 - can_skip(): should this step be skipped for this context?
 """
@@ -74,14 +76,26 @@ class BaseStep(ABC):
     # sova.llm.client.invoke_command() directly, so a text-only provider
     # fails fast instead of silently producing a no-op text response.
     requires_tools: bool = False
+    # True when this step leaves no artefact a gate could check (a best-effort side effect, a read, a handoff).
+    # Every other step must override validate_output(): the default fails closed, so a new step cannot inherit
+    # a silent pass.
+    no_artifact: bool = False
 
     @abstractmethod
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         """Execute the step and return a result."""
 
-    @abstractmethod
-    async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-        """Validate that the step produced acceptable output."""
+    async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:  # noqa: RUF029  # NOSONAR(S7503)
+        """Validate that the step produced acceptable output.
+
+        Passes only for a step that declares ``no_artifact``; a step with an artefact overrides this with a real
+        check. Stays a coroutine for the same polymorphic-await reason as verify_output() below.
+        """
+        if self.no_artifact:
+            return GateCheckResult(passed=True)
+        return GateCheckResult(
+            passed=False, reason=f"Step {self.name!r} has no output gate and does not declare no_artifact"
+        )
 
     async def verify_output(self, ctx: ExecutionContext) -> GateCheckResult:  # noqa: RUF029  # NOSONAR(S7503)
         """Heavyweight verification pass after the structural gate passes.

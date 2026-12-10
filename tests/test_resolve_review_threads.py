@@ -721,7 +721,27 @@ class TestStepAppliesDecisions:
         ctx = _ctx(tmp_path)
         ctx.completed_steps = frozenset({step.name})
         assert await step.can_skip(ctx) is True
-        assert (await step.validate_output(ctx)).passed is True
+
+    @pytest.mark.parametrize(
+        ("recorded", "github", "posted", "passed"),
+        [
+            (True, "ok", True, True),
+            (True, "failed", True, False),
+            (True, "ok", False, False),
+            (True, None, False, False),
+            # No cycle to finish: the step wrote nothing, so there is nothing to check.
+            (False, None, False, True),
+        ],
+        ids=["written", "write_failed", "summary_missing", "nothing_recorded", "no_cycle"],
+    )
+    async def test_gate_reads_the_recorded_cycle(
+        self, tmp_path: Path, recorded: bool, github: str | None, posted: bool, passed: bool
+    ) -> None:
+        ctx = _ctx(tmp_path)
+        ctx.address_cycle_recorded = recorded
+        ctx.address_outcome = {"github": github} if github else {}
+        ctx.address_summary_posted = posted
+        assert (await ResolveReviewThreadsStep().validate_output(ctx)).passed is passed
 
 
 class _FakeAddress(BaseStep):

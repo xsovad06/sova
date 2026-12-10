@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sova.core.state import TASK_RUN_TERMINAL
+from sova.core.state import TASK_RUN_TERMINAL, TaskStatus
 from sova.db.session import get_session
 from sova.utils.formatting import strip_ansi
 from sova.utils.logging import get_logger
@@ -367,7 +367,7 @@ async def cleanup_old_output(project_dir: Path, retention_days: int = 30) -> int
 
 # A paused run and one awaiting approval still wait on a person, and `sova run --resume` reads their steps, so
 # their step rows are kept however old the run is. Every other terminal status is a finished run.
-STEP_PRUNABLE_STATUSES = TASK_RUN_TERMINAL - {"paused", "awaiting_approval"}
+STEP_PRUNABLE_STATUSES = TASK_RUN_TERMINAL - {TaskStatus.PAUSED, TaskStatus.AWAITING_APPROVAL}
 # The step statuses `sova run --resume` skips as already completed.
 COMPLETED_STEP_STATUSES = frozenset({"passed", "done"})
 # The ``TaskRun.assessment_json`` key holding the names of the completed steps whose rows were pruned, so a resume of

@@ -22,16 +22,30 @@ from sova.llm.client import invoke
 from sova.utils.gh import parse_issue_links
 from sova.utils.logging import get_logger
 from sova.utils.markdown import extract_section, strip_preamble
+from sova.utils.retry import retry_async
 from sova.utils.shell import run
 
 log = get_logger(component="step.refresh_pr_body")
+
+# The gate's reads of the refreshed body: one retry, so a single transient gh failure does not pause the run.
+_READ_BACK_ATTEMPTS = 2
+
+
+def _normalize_body(body: str) -> str:
+    """A PR body as compared after a round trip: GitHub may return CRLF line endings and trim the ends."""
+    return body.replace("\r\n", "\n").strip()
 
 
 class RefreshPrBodyStep(BaseStep):
     name = "refresh_pr_body"
 
+    def __init__(self) -> None:
+        # The body execute() last wrote to the PR, None when the refresh was skipped (the gate's artefact).
+        self._written_body: str | None = None
+
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         log.info("step.refresh_pr_body", pr=ctx.pr_number)
+        self._written_body = None
 
         if not ctx.pr_number:
             return StepResult(success=True, summary="No PR to refresh")
@@ -126,6 +140,7 @@ class RefreshPrBodyStep(BaseStep):
                 current_body = _closing_keyword_re(ctx.issue_number).sub("", current_body)
             new_body = apply_sections(current_body, sections)
             await update_pr_body(ctx.pr_number, body=new_body, repo=ctx.repo, github_user=ctx.config.github_user)
+            self._written_body = new_body
         except Exception:  # noqa: BLE001 (advisory step; a push/auth failure must not abort the round)
             log.warning("step.refresh_pr_body.update_failed", pr=ctx.pr_number, exc_info=True)
             return StepResult(success=True, summary="PR body refresh skipped (non-fatal): could not update PR body")
@@ -231,7 +246,31 @@ class RefreshPrBodyStep(BaseStep):
         return title_from_branch(ctx.branch_name), ""
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-        """Gate: always passes. Advisory step, like ConfidenceScoreStep: a
-        failure to refresh the body must never block the address-review
-        pipeline, so execute() never returns success=False."""
+        """Gate: a body this step wrote is the PR's body now.
+
+        A refresh the step skipped passes (advisory: a skipped refresh never blocks the address-review pipeline,
+        so execute() never returns success=False, and a failed write leaves nothing to confirm). Only a written
+        body is read back. A failed read is retried once, so one transient ``gh`` error does not pause a run whose
+        refresh succeeded; a read that still fails, or finds a different body, fails the gate rather than report
+        an update nobody confirmed.
+        """
+        if self._written_body is None or not ctx.pr_number:
+            return GateCheckResult(passed=True)
+
+        def _log_retry(attempt: int, _exc: BaseException, _delay: float) -> None:
+            log.warning("step.refresh_pr_body.read_back_failed", pr=ctx.pr_number, attempt=attempt, exc_info=True)
+
+        try:
+            body = await retry_async(
+                lambda: get_pr_body(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user),
+                attempts=_READ_BACK_ATTEMPTS,
+                base_delay=0,
+                retry_on=RuntimeError,
+                on_retry=_log_retry,
+            )
+        except RuntimeError as exc:
+            log.warning("step.refresh_pr_body.read_back_failed", pr=ctx.pr_number, exc_info=True)
+            return GateCheckResult(passed=False, reason=f"Could not read back the refreshed PR body: {exc}")
+        if body is None or _normalize_body(body) != _normalize_body(self._written_body):
+            return GateCheckResult(passed=False, reason=f"PR #{ctx.pr_number} body is not the refreshed body")
         return GateCheckResult(passed=True)

@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sova.core.state import TASK_RUN_TERMINAL
+from sova.core.state import TASK_RUN_TERMINAL, TaskStatus
 from sova.ipc.control import EXIT_OUTCOME_UNKNOWN, AdoptedProcess, FileAgentProcess
 from sova.ipc.handoff import read_all_handoff_files
 from sova.utils.logging import get_logger
@@ -46,7 +46,7 @@ def _pool_for(project_dir: Path | None) -> ProjectAgents:
 
 
 # Statuses a run can end in without having failed: the pipeline finished, or stopped on purpose for a human.
-_NON_FAILURE_TERMINAL = frozenset({"done", "awaiting_approval", "paused"})
+_NON_FAILURE_TERMINAL = frozenset({TaskStatus.DONE, TaskStatus.AWAITING_APPROVAL, TaskStatus.PAUSED})
 
 # How much of the end of a run's stdout is scanned for its final stream-json result event.
 _RESULT_TAIL_BYTES = 256 * 1024

@@ -16,7 +16,7 @@ from pathlib import Path
 
 from sova.core.check_cache import clear_marker, seed_outputs, snapshot_untracked
 from sova.core.context import ExecutionContext
-from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.core.steps.base import BaseStep, StepResult
 from sova.core.test_baseline import baseline_path, run_test_suite, save_baseline
 from sova.git.worktree import link_worktree_env
 from sova.utils.logging import get_logger
@@ -51,6 +51,7 @@ async def _link_env(ctx: ExecutionContext, worktree: Path) -> None:
 
 class CaptureBaselineStep(BaseStep):
     name = "capture_baseline"
+    no_artifact = True
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         if not ctx.config.testing.baseline_enabled:
@@ -96,10 +97,6 @@ class CaptureBaselineStep(BaseStep):
                 success=True,
                 summary=f"Baseline capture failed (non-fatal): {exc}",
             )
-
-    async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-        # Non-fatal: always pass. The baseline is optional.
-        return GateCheckResult(passed=True)
 
     async def can_skip(self, ctx: ExecutionContext) -> bool:
         if self.name in ctx.completed_steps:

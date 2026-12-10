@@ -13,7 +13,7 @@ import re
 from decimal import Decimal
 
 from sova.core.context import BUDGET_SKIP_OPTIONAL_THRESHOLD, ExecutionContext
-from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.core.steps.base import BaseStep, StepResult
 from sova.git.operations import get_pr_body, update_pr_body
 from sova.llm.client import invoke
 from sova.utils.json import extract_json
@@ -134,6 +134,7 @@ def _parse_risks(raw: object) -> list[dict]:
 
 class ConfidenceScoreStep(BaseStep):
     name = "confidence_score"
+    no_artifact = True
     TASK_TYPE = "confidence_score"
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
@@ -296,9 +297,6 @@ class ConfidenceScoreStep(BaseStep):
                 entry = f"- [{risk['severity']}] {risk['category']}: {risk['description']}"
                 lines.append(_sanitize_for_pr_body(entry).replace("\n", " "))
         return "\n".join(lines)
-
-    async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-        return GateCheckResult(passed=True)
 
     async def can_skip(self, ctx: ExecutionContext) -> bool:
         if self.name in ctx.completed_steps or not ctx.config.confidence.enabled:

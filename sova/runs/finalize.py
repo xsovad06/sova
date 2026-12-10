@@ -16,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sova.config.loader import load_config
 from sova.config.models import CodexConfig
 from sova.core.output import OutputWriter
+from sova.core.state import TASK_RUN_TERMINAL, TaskStatus
 from sova.db.session import get_session
 from sova.git.merge import delete_remote_branch, handle_merged_pr_issues, handle_post_merge_state
 from sova.git.pr import get_pr_branch
@@ -260,7 +261,7 @@ async def _check_merge_queue_on_failure(
             pr=agent.pr_number,
             queue_state=queue_status.state,
         )
-        return "done", 0
+        return TaskStatus.DONE, 0
     except Exception:  # noqa: BLE001 (merge-queue probe spans config, DB and gh; failure keeps the original status)
         log.debug("finalize.merge_queue_check_failed", run_id=run_id, exc_info=True)
         return status, exit_code
@@ -273,14 +274,13 @@ async def _is_run_terminal_in_db(run_id: int, project_dir: Path | None) -> bool:
     but the process is still alive (e.g., cleanup hang, stuck I/O).
     """
     from sova.db.models import TaskRun
-    from sova.runs.db import _TERMINAL_STATUSES
 
     try:
         async with await get_session(project_dir=project_dir) as session:
             task_run = await session.get(TaskRun, run_id)
             if task_run is None:
                 return True
-            return task_run.status in _TERMINAL_STATUSES
+            return task_run.status in TASK_RUN_TERMINAL
     except Exception:  # noqa: BLE001 (safety-net check must fail open, not crash the finalize watchdog)
         log.debug("finalize.terminal_check_failed", run_id=run_id, exc_info=True)
         return False
@@ -504,7 +504,7 @@ async def _announce_agent_finished(agent: AgentState, *, status_changed: bool, s
 
 # TaskRun statuses where the run waits on a person: the engine inside the agent process already sent the
 # NEEDS_HUMAN push, so the exit-time summary must not claim a failure or a finish.
-_WAITING_ON_HUMAN_STATUSES = frozenset({"awaiting_approval", "paused", "rejected"})
+_WAITING_ON_HUMAN_STATUSES = frozenset({TaskStatus.AWAITING_APPROVAL, TaskStatus.PAUSED, TaskStatus.REJECTED})
 
 
 def _exit_notification_kind(
@@ -528,16 +528,16 @@ def _exit_notification_kind(
 
     if outcome_downgraded:
         return NotificationKind.FAILED
-    if announced_status == "awaiting_approval":
+    if announced_status == TaskStatus.AWAITING_APPROVAL:
         # Reaches a send only when the engine's pause notice was not delivered (_engine_already_announced).
         return NotificationKind.NEEDS_HUMAN
-    if announced_status in _WAITING_ON_HUMAN_STATUSES or announced_status == "stopped":
+    if announced_status in _WAITING_ON_HUMAN_STATUSES or announced_status == TaskStatus.STOPPED:
         return NotificationKind.INFO
-    if announced_status == "failed":
+    if announced_status == TaskStatus.FAILED:
         return NotificationKind.FAILED
-    if announced_status == "done":
+    if announced_status == TaskStatus.DONE:
         return NotificationKind.FINISHED if status_changed else NotificationKind.INFO
-    if announced_status == "interrupted":
+    if announced_status == TaskStatus.INTERRUPTED:
         return NotificationKind.FAILED
     return NotificationKind.FINISHED if exit_code == 0 else NotificationKind.FAILED
 
@@ -565,11 +565,11 @@ def _engine_already_announced(
     """
     if outcome_downgraded:
         return False
-    if announced_status == "awaiting_approval":
+    if announced_status == TaskStatus.AWAITING_APPROVAL:
         return engine_announced_pause
-    if announced_status == "failed":
+    if announced_status == TaskStatus.FAILED:
         return engine_announced_failure
-    return announced_status == "done" and not status_changed and engine_announced_finish
+    return announced_status == TaskStatus.DONE and not status_changed and engine_announced_finish
 
 
 async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
@@ -637,7 +637,7 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
             exit_code = EXIT_OUTCOME_UNKNOWN if triage_validation.network_blocked else 1
 
     outcome_unknown = exit_code == EXIT_OUTCOME_UNKNOWN
-    status = "done" if exit_code == 0 else ("interrupted" if outcome_unknown else "failed")
+    status = TaskStatus.DONE if exit_code == 0 else (TaskStatus.INTERRUPTED if outcome_unknown else TaskStatus.FAILED)
 
     if exit_code != 0 and agent.pr_number is not None:
         cmd_name = agent.role.removeprefix("command:").removeprefix("/").split()[0]
@@ -649,7 +649,7 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
                     pr=agent.pr_number,
                     exit_code=exit_code,
                 )
-                status = "done"
+                status = TaskStatus.DONE
                 exit_code = 0
 
                 try:
@@ -699,7 +699,7 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
     if exit_code == 0 and run_id and await _has_wrapped_failure(run_id, agent.project_dir):
         log.info("finalize.wrapped_failure_stands", run_id=run_id)
         exit_code = 1
-        status = "failed"
+        status = TaskStatus.FAILED
 
     # Validate that command runs actually produced expected outcomes.
     # Downgrades "done" to "failed" if the command exited cleanly but
@@ -717,7 +717,7 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
             failure_reason = await _validate_pipeline_outcome(run_id, agent)
             network_blocked = False
         if failure_reason:
-            status = "interrupted" if network_blocked else "failed"
+            status = TaskStatus.INTERRUPTED if network_blocked else TaskStatus.FAILED
             await _downgrade_to_failed(run_id, failure_reason, agent.project_dir, status=status)
             exit_code = 1
             outcome_downgraded = True
@@ -762,18 +762,18 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
         # Inside the best-effort block: this read only picks a notification kind, so whatever it raises must not
         # skip the lifecycle finalization or the auto-handoff that follow.
         engine_announced_failure = (
-            announced_status == "failed"
+            announced_status == TaskStatus.FAILED
             and not outcome_downgraded
             and await _engine_announced_failure(run_id, agent.project_dir)
         )
         engine_announced_finish = (
-            announced_status == "done"
+            announced_status == TaskStatus.DONE
             and not status_changed
             and not outcome_downgraded
             and await _engine_announced_finish(run_id, agent.project_dir)
         )
         engine_announced_pause = (
-            announced_status == "awaiting_approval"
+            announced_status == TaskStatus.AWAITING_APPROVAL
             and not outcome_downgraded
             and await _engine_announced_pause(run_id, agent.project_dir)
         )
@@ -802,7 +802,7 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
             status_changed=status_changed,
         ):
             log.info("notify.skipped_already_announced", run_id=run_id, status=announced_status)
-            if exit_code != 0 and announced_status != "failed":
+            if exit_code != 0 and announced_status != TaskStatus.FAILED:
                 # A pause or finish was announced, yet the process then exited abnormally (a failed run exits non-zero
                 # by design): nothing for a person to act on beyond the notice they had, but the exit is logged.
                 log.warning(
@@ -811,7 +811,7 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
                     exit_code=exit_code,
                     status=announced_status,
                 )
-        elif announced_status == "awaiting_approval":
+        elif announced_status == TaskStatus.AWAITING_APPROVAL:
             # The engine's pause notice never went out (its worker exited first): a person must still hear of it.
             notify(
                 cfg.notification,
