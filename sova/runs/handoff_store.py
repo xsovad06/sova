@@ -518,15 +518,15 @@ def _failure_outcome(result: dict) -> ActionResult:
     return ActionResult(outcome, detail=result.get("detail") or result.get("error") or "Action failed")
 
 
-async def find_awaiting_approval_run(issue: str) -> int | None:
-    """Find the most recent awaiting_approval TaskRun for an issue."""
+async def find_awaiting_approval_run(issue: str, project_dir: Path | None = None) -> int | None:
+    """Most recent awaiting_approval TaskRun for an issue, from *project_dir*'s database (None: the ambient one)."""
     from sqlalchemy import select
 
     from sova.core.state import TaskStatus
     from sova.db.models import TaskRun
     from sova.db.session import get_session
 
-    async with await get_session() as session, session.begin():
+    async with await get_session(project_dir) as session, session.begin():
         stmt = (
             select(TaskRun.id)
             .where(
@@ -544,13 +544,14 @@ async def _execute_spec_action(action_id: str, issue: str) -> ActionResult | Non
     """Approve or reject the spec of an awaiting_approval run of *issue*; ``None`` when there is no such run."""
     from sova.runs import approval as agent_approval
 
-    run_id = await find_awaiting_approval_run(issue)
+    project_dir = current_project_dir()
+    run_id = await find_awaiting_approval_run(issue, project_dir)
     if run_id is None:
         return None
     if action_id == "approve-spec":
-        result = await agent_approval.resume_from_approval(run_id)
+        result = await agent_approval.resume_from_approval(run_id, project_dir)
     else:
-        result = await agent_approval.reject_spec(run_id)
+        result = await agent_approval.reject_spec(run_id, project_dir)
     if result.get("error") == "not_found":
         return ActionResult(ActionOutcome.NOT_FOUND, detail=result["detail"])
     if result.get("error") == "conflict":
