@@ -617,68 +617,35 @@ async def _resume_chain_cost(session: AsyncSession, task_run: TaskRun) -> Decima
 
 def watch(
     project: Annotated[Optional[Path], typer.Option("--project", "-p", help="Project directory.")] = None,
-    force: Annotated[bool, typer.Option("--force", "-f", help="Skip pipeline gate checks.")] = False,
 ) -> None:
-    """Continuous autonomous mode: poll for issues and process them."""
-    asyncio.run(_watch(project_dir=project, force=force))
+    """Continuous autonomous mode: poll for issues and start each through the same checks as a dashboard start.
+
+    Picks up only issues from a trusted origin (see ``watch.accept_label``), within ``task_source.milestone`` and
+    ``task_source.labels``, and starts each as automatic work: a refused start is skipped, never forced.
+    """
+    asyncio.run(_watch(project_dir=project))
 
 
-async def _watch(*, project_dir: Path | None, force: bool) -> None:
+async def _watch(*, project_dir: Path | None) -> None:
     from sova.adapters import create_adapter
-    from sova.adapters.base import TaskFilters, TaskState
-    from sova.core.context import ExecutionContext
     from sova.db.session import init_db
-    from sova.roles.dispatcher import dispatch
-    from sova.utils.agent_leases import pipeline_lease
+    from sova.runs.pool import set_project_dir
+    from sova.scheduler.watch import WatchLoop
 
-    resolved_dir = project_dir or Path.cwd()
+    resolved_dir = (project_dir or Path.cwd()).resolve()
     config = load_config(resolved_dir)
 
     await init_db(resolved_dir)
+    # start_agent() runs each issue in the default agent pool, so point that pool at this project.
+    set_project_dir(resolved_dir)
 
-    adapter = create_adapter(config)
-    interval = config.watch.interval_active
-
-    console.print(f"[bold]Watch mode started (polling every {interval}s)[/bold]")
-
-    while True:
-        try:
-            tasks = await adapter.list_tasks(TaskFilters(state="open"))
-            actionable = [t for t in tasks if t.state in (TaskState.BACKLOG, TaskState.TRIAGED, TaskState.RESEARCHED)]
-
-            if actionable:
-                task = actionable[0]
-                console.print(f"\n[bold]Processing #{task.id}: {task.title}[/bold]")
-
-                ctx = ExecutionContext(
-                    project_dir=resolved_dir,
-                    config=config,
-                    adapter=adapter,
-                    issue_number=task.id,
-                    role=config.roles.default,
-                    force=force,
-                )
-
-                # One lease per dispatched task, as _run_workflow() holds for a `sova run`.
-                with pipeline_lease():
-                    _, result = await dispatch(ctx, config=config.roles)
-                if result.success:
-                    console.print(f"[green]Done: {result.summary}[/green]")
-                else:
-                    console.print(f"[yellow]Issue #{task.id}: {result.error}[/yellow]")
-            else:
-                console.print(f"[dim]No actionable issues. Sleeping {config.watch.interval_idle}s...[/dim]")
-                interval = config.watch.interval_idle
-
-        except KeyboardInterrupt:
-            console.print("\n[bold]Watch mode stopped.[/bold]")
-            break
-        except Exception as exc:  # noqa: BLE001 (watch loop must survive any single-cycle error)
-            log.warning("watch.cycle_failed", exc_info=True)
-            console.print(f"[red]Error: {exc}[/red]")
-
-        await asyncio.sleep(interval)
-        interval = config.watch.interval_active
+    loop = WatchLoop(config=config, adapter=create_adapter(config), project_dir=resolved_dir)
+    console.print(f"[bold]Watch mode started (polling every {config.watch.interval_active}s)[/bold]")
+    try:
+        await loop.run()
+    finally:
+        loop.stop()
+        console.print("\n[bold]Watch mode stopped.[/bold]")
 
 
 def parallel(

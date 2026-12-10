@@ -5,19 +5,17 @@ its lifetime, so any process on the machine can count the agents running across 
 reading a project database. ``decide_pytest_workers()`` in ``sova/utils/env.py`` divides the cores
 and memory by that count when it caps a check's pytest-xdist workers.
 
-A lease is ``{pid}-{uuid}.json`` holding the holder's pid, process create time and process name: one file
-per pipeline, not per process, so a process that runs several pipelines in-process (``sova parallel``, the
-server's ``WatchLoop``) holds one lease for each and counts as that many agents. A supervisor that spawns an
-agent it does not run the pipeline in (the dashboard's command agents) leases on the child's behalf with
-``acquire_lease_for()``, which writes ``{pid}-{uuid}.supervised.json`` for the child's pid and releases it
-when it reaps the child. A lease is live while that pid exists and both its create time and its name still
-match (a reused pid fails the check); a dead or mismatched lease, and a corrupt one, is stale and is deleted
-by the next count. A lease that cannot be read, or whose process cannot be inspected, is unknown rather than
-stale: the count keeps the file, counts it as one live agent and logs it at DEBUG, so one uninspectable lease
-(a pid reused by another user's process) does not degrade every spawn. Only an unreadable lease directory
-raises ``OSError``. The count is an estimate by design: two agents starting in the same instant may each
-miss the other.
-"""
+A lease is ``{pid}-{uuid}.json`` holding the holder's pid, process create time and process name: one file per
+pipeline, not per process, so a process that runs several pipelines in-process (``sova parallel``) holds one
+lease for each and counts as that many agents. A supervisor that spawns an agent it does not run the pipeline
+in (the dashboard's command agents) leases on the child's behalf with ``acquire_lease_for()``, which writes
+``{pid}-{uuid}.supervised.json`` for the child's pid and releases it when it reaps the child. A lease is live
+while that pid exists and both its create time and its name still match (a reused pid fails the check); a dead
+or mismatched lease, and a corrupt one, is stale and is deleted by the next count. A lease that cannot be
+read, or whose process cannot be inspected, is unknown rather than stale: the count keeps the file, counts it
+as one live agent and logs it at DEBUG, so one uninspectable lease (a pid reused by another user's process)
+does not degrade every spawn. Only an unreadable lease directory raises ``OSError``. The count is an estimate
+by design: two agents starting in the same instant may each miss the other."""
 
 from __future__ import annotations
 
@@ -56,7 +54,7 @@ _held: dict[Path, bool] = {}
 _held_lock = threading.Lock()
 
 # The lease of the pipeline the current task or thread belongs to. A process that runs several pipelines at
-# once (the server's WatchLoop, `sova parallel`) also serves callers that belong to none of them (a dashboard
+# once (`sova parallel`) also serves callers that belong to none of them (a dashboard
 # request spawning an independent agent), so "this process holds a lease" cannot say whether a caller is
 # counted. asyncio tasks and `asyncio.to_thread` copy the context, so a check inside a pipeline sees its
 # lease and a request handler does not.
@@ -227,8 +225,8 @@ def active_agent_count() -> int:
 
     One agent per live lease file. A caller is covered when its own pipeline's lease is live (it runs inside
     one), or the process is a single pipeline, or an ancestor's lease is live (it is a nested subprocess of
-    one); a spawn from an uncovered caller (the dashboard server between pipelines, or a request handler
-    while its WatchLoop runs tasks) is one more agent than the leases show.
+    one); a spawn from an uncovered caller (the dashboard server, or a request handler) is one more agent
+    than the leases show.
     Raises ``OSError`` when the lease directory cannot be read.
     """
     live = _live_leases()
