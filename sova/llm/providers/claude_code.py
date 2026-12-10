@@ -79,8 +79,9 @@ class ClaudeCodeProvider(LLMProvider):
         timeout: float | None = None,
         system_prompt: str | None = None,
         max_tokens: int | None = None,
-        isolated: bool = False,
+        tools: bool = True,
     ) -> LLMResult:
+        isolated = not tools
         spawn_cwd = await asyncio.to_thread(_isolated_cwd) if isolated else cwd
         system_prompt_path = write_system_prompt_file(system_prompt) if system_prompt else None
         try:

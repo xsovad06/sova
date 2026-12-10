@@ -132,14 +132,14 @@ class LLMProvider(ABC):
         timeout: float | None = None,
         system_prompt: str | None = None,
         max_tokens: int | None = None,
-        isolated: bool = False,
+        tools: bool = True,
     ) -> LLMResult:
         """Run a prompt and return the parsed result.
 
-        ``isolated=True`` asks a provider that spawns a workspace-aware
+        ``tools=False`` asks a provider that spawns a workspace-aware
         subprocess (``ClaudeCodeProvider``) to run this turn tool-free and
         without project hook/MCP discovery, matching ``_probe_model()``'s
-        ``--safe-mode``/``--tools ""`` argv: appropriate for an advisory,
+        ``--safe-mode``/``--tools ""`` argv (an "isolated" turn): appropriate for an advisory,
         tool-free call (a model probe, a review chunk) that has no
         business touching the inherited cwd's hooks or executing commands.
         Without a *system_prompt* of its own, an isolated Claude CLI turn also

@@ -313,7 +313,7 @@ def guard_prompt(prompt: str, *, untrusted_segments: Sequence[str] = ()) -> None
     code does not reject the whole prompt, and is scanned on its own: a score at or above the
     threshold logs ``guard.data_segment_flagged`` instead of raising. A segment that does not occur
     verbatim removes nothing, so the whole prompt stays guarded (fail closed). The caller must only
-    pass a segment for a call that reaches no tools (see ``invoke(isolated=True)``).
+    pass a segment for a call that reaches no tools (see ``invoke(tools=False)``).
     """
     try:
         config = load_config()

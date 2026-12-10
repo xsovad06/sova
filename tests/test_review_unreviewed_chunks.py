@@ -234,7 +234,7 @@ class TestSingleReviewUnreviewedChunks:
             await ReviewerRole()._run_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"])
 
         kwargs = mock_invoke.call_args.kwargs
-        assert kwargs["isolated"] is True
+        assert kwargs["tools"] is False
         assert kwargs["untrusted_segments"] == (ONE_FILE_DIFF,)
         assert kwargs["untrusted_segments"][0] in mock_invoke.call_args.args[0]
 
@@ -302,7 +302,7 @@ class TestPanelUnreviewedChunks:
         with patch("sova.roles.panel_review.invoke", invoke):
             await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], self.PANEL)
 
-        assert invoke.call_args.kwargs["isolated"] is True
+        assert invoke.call_args.kwargs["tools"] is False
         assert invoke.call_args.kwargs["untrusted_segments"][0] in invoke.call_args.args[0]
 
 

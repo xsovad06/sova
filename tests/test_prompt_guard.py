@@ -403,23 +403,23 @@ class TestGuardPromptUntrustedSegments:
 
 class TestInvokeUntrustedSegments:
     @pytest.mark.asyncio
-    async def test_requires_isolated(self) -> None:
+    async def test_requires_a_tool_free_call(self) -> None:
         from sova.llm.client import invoke
 
         with patch("sova.llm.guard.guard_prompt") as mock_guard:
-            with pytest.raises(ValueError, match="isolated"):
+            with pytest.raises(ValueError, match="tools=False"):
                 await invoke("prompt body", untrusted_segments=("body",))
         mock_guard.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_isolated_call_passes_segments_to_guard(self) -> None:
+    async def test_tool_free_call_passes_segments_to_guard(self) -> None:
         from sova.llm.client import invoke
 
         with (
             patch("sova.llm.guard.guard_prompt", side_effect=PromptInjectionError(ScanResult(False, 0.9))) as guard,
             pytest.raises(PromptInjectionError),
         ):
-            await invoke("prompt body", isolated=True, untrusted_segments=("body",))
+            await invoke("prompt body", tools=False, untrusted_segments=("body",))
         guard.assert_called_once_with("prompt body", untrusted_segments=("body",))
 
 

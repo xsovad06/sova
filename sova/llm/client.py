@@ -958,7 +958,7 @@ async def invoke(
     timeout: float | None = None,
     system_prompt: str | None = None,
     max_tokens: int | None = None,
-    isolated: bool = False,
+    tools: bool = True,
     untrusted_segments: Sequence[str] = (),
 ) -> LLMResult:
     """Run a prompt via the active LLM provider.
@@ -972,17 +972,17 @@ async def invoke(
             it (``litellm`` or ``hybrid``).
         system_prompt: Optional system prompt for the LLM call.
         max_tokens: Optional max output tokens (provider-dependent).
-        isolated: See ``LLMProvider.invoke()``: forces a tool-free, hook-free
+        tools: See ``LLMProvider.invoke()``: ``False`` forces a tool-free, hook-free
             turn on a provider that would otherwise load workspace context.
         untrusted_segments: Data blocks embedded verbatim in *prompt* (a reviewed diff) that the
             injection guard scans separately and does not reject the prompt for; everything else in
-            the prompt stays fully guarded. Allowed only with ``isolated=True``: the guard protects
+            the prompt stays fully guarded. Allowed only with ``tools=False``: the guard protects
             calls that reach tools, so a data block is exempt only on a tool-free turn.
     """
     from sova.llm.guard import guard_prompt
 
-    if untrusted_segments and not isolated:
-        raise ValueError("untrusted_segments requires isolated=True: the guard protects calls that reach tools")
+    if untrusted_segments and tools:
+        raise ValueError("untrusted_segments requires tools=False: the guard protects calls that reach tools")
     guard_prompt(prompt, untrusted_segments=untrusted_segments)
     original_prompt = prompt
     # Config is loaded unconditionally, and before compression: the fallback
@@ -1011,7 +1011,7 @@ async def invoke(
             timeout=attempt_timeout,
             system_prompt=system_prompt,
             max_tokens=max_tokens,
-            isolated=isolated,
+            tools=tools,
         )
 
     result = await _invoke_with_fallback(

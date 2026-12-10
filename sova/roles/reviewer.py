@@ -1166,7 +1166,7 @@ class ReviewerRole(AgentRole):
             remaining = chunk_budget - spent
             if len(result.llm_results) > first_call and remaining <= Decimal("0"):
                 raise RuntimeError("Chunk review budget exhausted, cannot retry")
-            # The review turn needs no tools, and isolated=True is what makes it sound to let the guard
+            # The review turn needs no tools, and tools=False is what makes it sound to let the guard
             # score the diff as data: an injection string inside reviewed code must not reject the chunk.
             llm_result = await invoke(
                 call_prompt,
@@ -1174,7 +1174,7 @@ class ReviewerRole(AgentRole):
                 task_type="review",
                 cwd=ctx.working_dir,
                 max_budget_usd=remaining,
-                isolated=True,
+                tools=False,
                 untrusted_segments=(chunk,),
             )
             # Counted as each call completes, so a cancellation of a later call still keeps this one.
