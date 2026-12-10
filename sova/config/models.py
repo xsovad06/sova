@@ -647,7 +647,8 @@ class NotificationConfig(BaseSettings):
     email_smtp_user: str = Field("", repr=False)
     email_smtp_password: str = Field("", repr=False)
 
-    webhook_url: str = ""
+    # The path of a webhook URL is often its credential (a token in the URL), so it is a secret like the Slack one.
+    webhook_url: str = Field("", repr=False)
     webhook_headers: str = Field("", repr=False)
 
     # Self-hosted ntfy server (JSON publish to the server root). Skipped when url or topic is empty.

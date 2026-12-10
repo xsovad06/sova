@@ -1215,6 +1215,7 @@ REGISTRY: list[SettingMeta] = [
         "Webhook URL",
         "HTTP POST endpoint for webhook notifications",
         "server",
+        "secret",
     ),
     SettingMeta(
         "notification.webhook_headers",

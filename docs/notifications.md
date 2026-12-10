@@ -19,7 +19,8 @@ email_smtp_port = 587
 email_smtp_starttls = true
 # Credentials via env: SOVA_NOTIFICATION_EMAIL_SMTP_USER, SOVA_NOTIFICATION_EMAIL_SMTP_PASSWORD
 
-# Generic webhook (HTTP POST)
+# Generic webhook (HTTP POST). A secret like slack_webhook_url: masked in the settings UI and kept out of repr(),
+# since a webhook URL's path is often its credential
 webhook_url = "https://hooks.example.com/sova"
 webhook_headers = '{"Authorization": "Bearer token123"}'  # JSON object with custom headers
 # The webhook payload also carries kind, issue (a string, or null), pr_number, run_id and url (null without link_base_url)
