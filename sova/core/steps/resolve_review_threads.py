@@ -331,9 +331,8 @@ async def _count_unapplied_cycle(ctx: ExecutionContext, head: str | None, why: s
         ctx.pr_number,
         rows=[],
         head_sha=head,
-        pushed=ctx.address_outcome.get("code") == "pushed",
+        round_ctx=RoundContext(cycle_id=ctx.address_cycle_id, pushed=ctx.address_outcome.get("code") == "pushed"),
         sova_login=await resolve_sova_login(ctx.config.github_user),
-        cycle_id=ctx.address_cycle_id,
         notice=f"This cycle's decisions could not be applied yet ({why}); every finding stays open.",
     )
     return status != SUMMARY_FAILED

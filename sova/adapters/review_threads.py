@@ -1477,14 +1477,12 @@ async def post_address_summary(
     *,
     rows: list[dict],
     head_sha: str | None,
-    pushed: bool = True,
+    round_ctx: RoundContext | None = None,
     ci_line: str | None = None,
     skip_if_on_head: bool = False,
     prior_reviews: Iterable[dict] | None = None,
     sova_login: str = "",
-    docs_only: bool = False,
     handled_refs: Iterable[str] = (),
-    cycle_id: str = "",
     notice: str = "",
     declined_closed: Iterable[str] = (),
 ) -> str:
@@ -1498,11 +1496,15 @@ async def post_address_summary(
     caller already read in full. ``handled_refs`` are the review-body claims this summary verified. A post the
     egress filter blocked counts as failed. Never raises.
 
-    ``cycle_id`` names the pipeline cycle the summary belongs to: SOVA's summary already carrying it means this
-    cycle's summary is on the PR (a retry or a resume whose earlier attempt posted it), so it is not posted again,
-    and a failed lookup fails too. ``notice`` is a line stated above the rows (:func:`format_address_summary`), and
+    ``round_ctx`` supplies ``pushed`` and ``docs_only`` (what the round's push carried, as in
+    :func:`format_address_summary`) and ``cycle_id``, the pipeline cycle the summary belongs to; the default is a
+    pushed round with no cycle. SOVA's summary already carrying ``cycle_id`` means this cycle's summary is on the PR
+    (a retry or a resume whose earlier attempt posted it), so it is not posted again, and a failed lookup fails too.
+    ``notice`` is a line stated above the rows (:func:`format_address_summary`), and
     ``declined_closed`` the threads SOVA resolved as declined on ``head_sha``.
     """
+    round_ctx = round_ctx if round_ctx is not None else RoundContext()
+    cycle_id = round_ctx.cycle_id
     round_no = 1
     try:
         if prior_reviews is None:
@@ -1526,9 +1528,9 @@ async def post_address_summary(
         rows,
         head_sha=head_sha,
         round_no=round_no,
-        pushed=pushed,
+        pushed=round_ctx.pushed,
         ci_line=ci_line,
-        docs_only=docs_only,
+        docs_only=round_ctx.docs_only,
         handled_refs=handled_refs,
         cycle_id=cycle_id,
         notice=notice,
@@ -2639,14 +2641,12 @@ async def _publish_summary(
             pr_number,
             rows=rows,
             head_sha=head_sha,
-            pushed=pushed,
+            round_ctx=round_ctx,
             ci_line=ci_line,
             skip_if_on_head=not new_round,
             prior_reviews=snapshot.reviews,
             sova_login=snapshot.sova_login,
-            docs_only=docs_only,
             handled_refs=handled,
-            cycle_id=round_ctx.cycle_id,
             declined_closed=declined_closed,
         )
     target = ours[position]
