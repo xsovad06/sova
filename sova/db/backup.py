@@ -25,6 +25,7 @@ from sova.db.session import (
     _migration_lock,
     _secure_db_file,
     _write_backup_sync,
+    forget_migration_pending,
 )
 from sova.utils.logging import get_logger
 
@@ -190,7 +191,8 @@ def restore_backup_sync(db_path: Path, source: Path) -> Path | None:
     changed); set an earlier ``sova.db.pre-restore`` aside under a timestamped name, so a second restore never
     loses the database the first one kept; keep the live database as ``sova.db.pre-restore`` (a byte copy, with
     its sidecars, when SQLite cannot read it); remove its ``-wal`` and ``-shm`` sidecars, so SQLite cannot replay a
-    stale log onto the restored file; then ``os.replace`` the temporary file into place. Returns the pre-restore
+    stale log onto the restored file; then ``os.replace`` the temporary file into place, and forget a pending
+    migration recorded for the replaced database (``forget_migration_pending()``). Returns the pre-restore
     copy's path, or None when there was no live database to keep.
     """
     if source.resolve() == db_path.resolve():
@@ -221,6 +223,9 @@ def restore_backup_sync(db_path: Path, source: Path) -> Path | None:
         raise
     # The swap is done: housekeeping from here on must not turn a completed restore into a reported failure,
     # which would invite a retry that overwrites the pre-restore copy with the restored database.
+    # A migration that failed on the replaced database left its pending record: the restored data must be backed
+    # up afresh before the next migration, not answered by the copy that attempt took (issue #1675).
+    forget_migration_pending(db_path)
     try:
         _secure_db_file(db_path)
         if pre_restore is not None:

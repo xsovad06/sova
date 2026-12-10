@@ -1784,16 +1784,16 @@ class TestMigrationFallback:
     """
 
     async def test_bogus_version_reraises_instead_of_self_healing(self, tmp_path) -> None:
-        """A stamped revision outside the chain must propagate, not self-heal.
+        """A stamped revision outside the chain fails before any backup, naming both revisions and the restore.
 
         Self-healing here would silently stamp a database with unverified prior
-        state at head, masking whatever DDL never actually ran.
+        state at head, masking whatever DDL never actually ran; backing it up first would rotate the clean
+        pre-migration copy out for one this code cannot use (issue #1675).
         """
-        from alembic.util.exc import CommandError
         from sqlalchemy import text
         from sqlalchemy.ext.asyncio import create_async_engine
 
-        from sova.db.session import _run_migrations
+        from sova.db.session import UnknownRevisionError, _get_alembic_head, _run_migrations
 
         db_path = tmp_path / "test.db"
         engine = create_async_engine(
@@ -1808,8 +1808,20 @@ class TestMigrationFallback:
         async with engine.begin() as conn:
             await conn.execute(text("UPDATE alembic_version SET version_num = 'bogus_xyz'"))
 
-        with pytest.raises(CommandError, match="Can't locate revision"):
+        with pytest.raises(UnknownRevisionError) as raised:
             await _run_migrations(engine)
+
+        from alembic.config import Config
+
+        from sova.db import session as db_session
+
+        message = str(raised.value)
+        head = _get_alembic_head(Config(str(Path(db_session.__file__).parent / "alembic.ini")))
+        assert head is not None
+        assert "bogus_xyz" in message
+        assert head in message
+        assert f"sova db restore {db_path.with_suffix('.db.bak')}" in message
+        assert not db_path.with_suffix(".db.bak").exists()
 
         # alembic_version must remain untouched, not silently repaired at head.
         async with engine.connect() as conn:
@@ -2724,6 +2736,204 @@ class TestBackupDb:
         assert result is False
         mock_backup.assert_not_awaited()
         await engine.dispose()
+
+    @staticmethod
+    async def _stamped_behind_head(db_path, revision: str):
+        """A migrated database rewound to *revision*, with a ``probe`` table holding one ``clean`` row."""
+        from sqlalchemy import text
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        from sova.db.session import _run_migrations
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", connect_args={"check_same_thread": False})
+        await _run_migrations(engine)
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE alembic_version SET version_num = :rev"), {"rev": revision})
+            await conn.execute(text("CREATE TABLE probe (value TEXT)"))
+            await conn.execute(text("INSERT INTO probe VALUES ('clean')"))
+        return engine
+
+    @staticmethod
+    def _probe_rows(path) -> list[str]:
+        import sqlite3
+
+        raw = sqlite3.connect(str(path))
+        try:
+            return [row[0] for row in raw.execute("SELECT value FROM probe ORDER BY rowid")]
+        finally:
+            raw.close()
+
+    async def test_repeated_failed_starts_keep_the_clean_backup(self, tmp_path) -> None:
+        """Three failed starts at the same stored revision never replace the copy taken before the first (#1675)."""
+        from unittest.mock import patch
+
+        from sqlalchemy import text
+
+        from sova.db.session import _run_migrations
+
+        db_path = tmp_path / "failed-starts.db"
+        engine = await self._stamped_behind_head(db_path, "001")
+
+        for attempt in range(3):
+            with (
+                patch("alembic.command.upgrade", side_effect=RuntimeError("migration failed")),
+                pytest.raises(RuntimeError, match="migration failed"),
+            ):
+                await _run_migrations(engine)
+            # Whatever happened between the failed starts must not reach the backup.
+            async with engine.begin() as conn:
+                await conn.execute(text("INSERT INTO probe VALUES (:v)"), {"v": f"after failed start {attempt}"})
+        await engine.dispose()
+
+        assert self._probe_rows(db_path.with_suffix(".db.bak")) == ["clean"]
+        assert not db_path.with_suffix(".db.bak.1").exists()
+
+    async def test_partly_applied_failed_upgrades_keep_the_copy_at_the_original_revision(self, tmp_path) -> None:
+        """A failed upgrade that applied some steps moves the stored revision; the copy taken before the first
+        attempt stays the one ``sova db restore`` offers first, however many partial attempts follow (#1675)."""
+        from unittest.mock import patch
+
+        from sqlalchemy import text
+
+        from sova.db.session import _run_migrations
+
+        db_path = tmp_path / "partial-upgrades.db"
+        engine = await self._stamped_behind_head(db_path, "001")
+
+        for reached in ("003", "005", "007"):
+            with (
+                patch("alembic.command.upgrade", side_effect=RuntimeError("migration failed")),
+                pytest.raises(RuntimeError, match="migration failed"),
+            ):
+                await _run_migrations(engine)
+            # The failed attempt left its early steps applied.
+            async with engine.begin() as conn:
+                await conn.execute(text("UPDATE alembic_version SET version_num = :rev"), {"rev": reached})
+                await conn.execute(text("INSERT INTO probe VALUES (:v)"), {"v": f"partly at {reached}"})
+        await engine.dispose()
+
+        assert self._probe_rows(db_path.with_suffix(".db.bak")) == ["clean"]
+        assert not db_path.with_suffix(".db.bak.1").exists()
+        assert db_path.with_name(db_path.name + ".migrate.pending").read_text(encoding="utf-8").startswith("001\n")
+
+    async def test_start_at_another_revision_rotates_the_earlier_copy(self, tmp_path) -> None:
+        """A start at a different stored revision writes a new copy and keeps the earlier one as ``.bak.1``."""
+        from unittest.mock import patch
+
+        from sqlalchemy import text
+
+        from sova.db.session import _run_migrations
+
+        db_path = tmp_path / "other-revision.db"
+        engine = await self._stamped_behind_head(db_path, "001")
+        with patch("alembic.command.upgrade"):
+            await _run_migrations(engine)
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE alembic_version SET version_num = '002'"))
+            await conn.execute(text("INSERT INTO probe VALUES ('at 002')"))
+        with patch("alembic.command.upgrade"):
+            await _run_migrations(engine)
+        await engine.dispose()
+
+        assert self._probe_rows(db_path.with_suffix(".db.bak.1")) == ["clean"]
+        assert self._probe_rows(db_path.with_suffix(".db.bak")) == ["clean", "at 002"]
+
+    async def test_revision_reached_again_after_a_finished_migration_is_backed_up_afresh(self, tmp_path) -> None:
+        """A database back at a revision after a finished migration (a restore and rollback) gets a new copy.
+
+        Only a retry of an unfinished migration reuses the copy at its revision: reusing it here would leave the
+        restore point without every row written since the rollback (#1675).
+        """
+        from unittest.mock import patch
+
+        from sqlalchemy import text
+
+        from sova.db.session import _run_migrations
+
+        db_path = tmp_path / "rolled-back.db"
+        engine = await self._stamped_behind_head(db_path, "001")
+        with patch("alembic.command.upgrade"):
+            await _run_migrations(engine)
+        assert not db_path.with_name(db_path.name + ".migrate.pending").exists()
+        async with engine.begin() as conn:
+            await conn.execute(text("INSERT INTO probe VALUES ('after rollback')"))
+        with patch("alembic.command.upgrade"):
+            await _run_migrations(engine)
+        await engine.dispose()
+
+        assert self._probe_rows(db_path.with_suffix(".db.bak")) == ["clean", "after rollback"]
+        assert self._probe_rows(db_path.with_suffix(".db.bak.1")) == ["clean"]
+
+    async def test_a_restored_database_is_backed_up_afresh_after_a_failed_start(self, tmp_path) -> None:
+        """A restore after a failed migration replaces the database the pending record was written for: the next
+        attempt backs up the restored data instead of reusing the failed attempt's copy (#1675)."""
+        from unittest.mock import patch
+
+        from sqlalchemy import text
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        from sova.db import backup as db_backup
+        from sova.db.session import _run_migrations, _write_backup_sync
+
+        db_path = tmp_path / "restored.db"
+        engine = await self._stamped_behind_head(db_path, "001")
+        with (
+            patch("alembic.command.upgrade", side_effect=RuntimeError("migration failed")),
+            pytest.raises(RuntimeError, match="migration failed"),
+        ):
+            await _run_migrations(engine)
+        async with engine.begin() as conn:
+            await conn.execute(text("INSERT INTO probe VALUES ('restored data')"))
+        await engine.dispose()
+        source = tmp_path / "snapshot.db"
+        _write_backup_sync(db_path, source)
+
+        db_backup.restore_backup_sync(db_path, source)
+
+        assert not db_path.with_name(db_path.name + ".migrate.pending").exists()
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", connect_args={"check_same_thread": False})
+        with (
+            patch("alembic.command.upgrade", side_effect=RuntimeError("migration failed")),
+            pytest.raises(RuntimeError, match="migration failed"),
+        ):
+            await _run_migrations(engine)
+        await engine.dispose()
+
+        assert self._probe_rows(db_path.with_suffix(".db.bak")) == ["clean", "restored data"]
+        assert self._probe_rows(db_path.with_suffix(".db.bak.1")) == ["clean"]
+
+    def test_a_pending_record_of_a_replaced_file_is_not_reused(self, tmp_path) -> None:
+        """The record names the file it was written for: a database moved into place is not that file."""
+        from sova.db.session import _mark_migration_pending, _pending_migration_revision
+
+        db_path = tmp_path / "sova.db"
+        db_path.write_bytes(b"first")
+        _mark_migration_pending(db_path, "001")
+        assert _pending_migration_revision(db_path) == "001"
+
+        replacement = tmp_path / "replacement.db"
+        replacement.write_bytes(b"second")
+        replacement.replace(db_path)
+
+        assert _pending_migration_revision(db_path) is None
+
+    def test_unknown_revision_restore_command_names_the_project(self, tmp_path) -> None:
+        """``sova db restore`` restores into the directory it runs from, so the advice names the project (#1675)."""
+        import shlex
+        from unittest.mock import patch
+
+        from sova.db import session as db_session
+
+        project = tmp_path / "my project"
+        db_path = project / ".claude" / "sova.db"
+        with (
+            patch("sova.db.backup.classify_revision", return_value="newer"),
+            pytest.raises(db_session.UnknownRevisionError) as raised,
+        ):
+            db_session._refuse_unknown_revision(f"sqlite+aiosqlite:///{db_path}", "zzz", "049")
+
+        backup = shlex.quote(str(db_path.with_suffix(".db.bak")))
+        assert f"sova db restore {backup} --project {shlex.quote(str(project))}" in str(raised.value)
 
 
 # ---------------------------------------------------------------------------
