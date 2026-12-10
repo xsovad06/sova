@@ -793,7 +793,7 @@ async def _mark_failed_step_done_tx(
     """The one transaction behind ``mark_failed_step_done()``: the refusal reason, or None once committed."""
     from sqlalchemy import select
 
-    from sova.db.models import FailureRecord, TaskRun
+    from sova.db.models import FAILURE_RESOLVED_BY_MAX_LENGTH, FailureRecord, TaskRun
 
     note = {"by": confirmed_by, "reason": reason, "at": datetime.now(timezone.utc).isoformat()}
     async with await get_session(project_dir=project_dir) as session, session.begin():
@@ -820,7 +820,7 @@ async def _mark_failed_step_done_tx(
         )
         for record in records:
             record.resolved = True
-            record.resolved_by = confirmed_by[:30]
+            record.resolved_by = confirmed_by[:FAILURE_RESOLVED_BY_MAX_LENGTH]
             # A new dict, never an in-place edit: SQLAlchemy does not track a mutated JSON value.
             record.context = {**(record.context or {}), "manual_resolution": note}
     return None

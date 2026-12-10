@@ -31,6 +31,8 @@ class Base(DeclarativeBase):
 
 
 _FK_TASK_RUNS_ID = "task_runs.id"
+# Width of failure_records.resolved_by; writers cut a longer name to it.
+FAILURE_RESOLVED_BY_MAX_LENGTH = 100
 _CASCADE_ALL_DELETE_ORPHAN = "all, delete-orphan"
 
 
@@ -99,7 +101,9 @@ class TaskRun(Base):
     )
 
     __table_args__ = (
-        Index("ix_task_runs_issue", "issue_number"),
+        # Also serves a lookup by issue_number alone, as its leading column (migration 050 dropped ix_task_runs_issue).
+        Index("ix_task_runs_issue_role_status", "issue_number", "role", "status"),
+        Index("ix_task_runs_pr_number", "pr_number"),
         Index("ix_task_runs_status", "status"),
         Index("ix_task_runs_project", "project_slug"),
         Index("ix_task_runs_started", "started_at"),
@@ -115,7 +119,11 @@ class OutputLine(Base):
     task_run_id: Mapped[int] = mapped_column(Integer, ForeignKey(_FK_TASK_RUNS_ID), nullable=False)
     line_number: Mapped[int] = mapped_column(Integer, nullable=False)
     text: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    # Nullable on purpose: a line stored before write times were recorded has none, and the output renderer shows
+    # such a row with its log line's own clock instead (migration 050 leaves these NULL rather than inventing a time).
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
 
     task_run: Mapped["TaskRun"] = relationship(back_populates="output_lines")
 
@@ -171,11 +179,11 @@ class FailureRecord(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     task_run_id: Mapped[int] = mapped_column(Integer, ForeignKey(_FK_TASK_RUNS_ID), nullable=False, index=True)
     step_name: Mapped[str] = mapped_column(String(50), nullable=False)
-    failure_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    failure_type: Mapped[str] = mapped_column(String(50), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)
     context: Mapped[dict] = mapped_column(JSON, default=dict)
     resolved: Mapped[bool] = mapped_column(Boolean, default=False)
-    resolved_by: Mapped[str | None] = mapped_column(String(30))
+    resolved_by: Mapped[str | None] = mapped_column(String(FAILURE_RESOLVED_BY_MAX_LENGTH))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     task_run: Mapped["TaskRun"] = relationship(back_populates="failure_records")
@@ -247,14 +255,14 @@ class TaskAssessmentRecord(Base):
     confidence: Mapped[Decimal] = mapped_column(Numeric(4, 3), nullable=False)
     reasoning: Mapped[str] = mapped_column(Text, nullable=False)
     missing_context: Mapped[list] = mapped_column(JSON, default=list)
-    estimated_complexity: Mapped[str] = mapped_column(String(20), default="moderate")
+    estimated_complexity: Mapped[str] = mapped_column(String(30), default="moderate")
     suggested_role: Mapped[str] = mapped_column(String(50), default="developer")
     sub_tasks: Mapped[list] = mapped_column(JSON, default=list)
     assessed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     __table_args__ = (
-        Index("ix_assessments_issue", "issue_number"),
-        Index("ix_assessments_suitability", "suitability"),
+        Index("ix_task_assessments_issue", "issue_number"),
+        Index("ix_task_assessments_suitability", "suitability"),
         Index("ix_assessments_project_slug", "project_slug"),
     )
 
