@@ -395,3 +395,23 @@ class TestEvictCompletedForIssue:
         _evict_completed_for_issue(pa, "99")
 
         assert len(pa.recently_completed) == 1
+
+
+@pytest.mark.parametrize(
+    ("role", "expected"),
+    [
+        ("command:/address-pr 7", "address-pr"),
+        ("command:review-pr", "review-pr"),
+        ("developer", "developer"),
+        (None, ""),
+        ("", ""),
+        ("command:", ""),
+        ("command:/", ""),
+        ("command:/ ", ""),
+        ("command:/address-pr 7 --flag", "address-pr"),
+        ("xcommand:foo", "xcommand:foo"),
+    ],
+)
+def test_strip_command_prefix_names_the_command_or_nothing(role: str | None, expected: str) -> None:
+    """A role naming no command answers "" instead of raising, so a bare or empty role never crashes a caller."""
+    assert pool_mod._strip_command_prefix(role) == expected

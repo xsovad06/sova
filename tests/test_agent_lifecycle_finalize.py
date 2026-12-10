@@ -389,8 +389,8 @@ class TestMergeAwareFinalization:
             patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
             patch.object(agent_lifecycle, "_resolve_branch_name", new_callable=AsyncMock, return_value=""),
             patch.object(agent_lifecycle, "_link_run_to_lifecycle", new_callable=AsyncMock),
-            patch("sova.runs.db._capture_pr_head_sha", new_callable=AsyncMock, return_value=None),
-            patch("sova.runs.db._capture_worktree_head_sha", new_callable=AsyncMock, return_value=None),
+            patch("sova.runs.gh_reads._capture_pr_head_sha", new_callable=AsyncMock, return_value=None),
+            patch("sova.runs.gh_reads._capture_worktree_head_sha", new_callable=AsyncMock, return_value=None),
             patch.object(agent_lifecycle, "check_memory_pressure", return_value=(None, None)),
             patch.object(agent_lifecycle, "check_network_connectivity", return_value=(None, None)),
             patch.object(agent_lifecycle, "check_stale_command", return_value=None),
@@ -607,7 +607,7 @@ class TestMergeAwareFinalization:
             patch.object(agent_finalize, "_finalize_task_run", new_callable=AsyncMock) as mock_finalize,
             patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
             patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock),
-            patch("sova.runs.db.load_config", side_effect=Exception("skip notifications")),
+            patch("sova.runs.outcome.load_config", side_effect=Exception("skip notifications")),
             patch("sova.runs.finalize.load_config", side_effect=Exception("skip notifications")),
             patch(
                 "sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip notifications")
@@ -1815,7 +1815,7 @@ class TestInterruptedStepValidation:
     async def test_interrupted_last_step_detected(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1845,7 +1845,7 @@ class TestInterruptedStepValidation:
     async def test_completed_last_step_passes(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1875,7 +1875,7 @@ class TestInterruptedStepValidation:
     async def test_researcher_interrupted_detected(self) -> None:
         from unittest.mock import MagicMock
 
-        from sova.runs.db import _validate_pipeline_outcome
+        from sova.runs.outcome import _validate_pipeline_outcome
         from sova.runs.pool import AgentState
 
         async with await get_session() as session:
@@ -1992,7 +1992,7 @@ class TestWaitAndFinalizeOrdering:
             ),
             patch("sova.runs.approval._finalize_lifecycle_phase", new_callable=AsyncMock),
             patch("sova.runs.handoff._process_auto_handoff", new_callable=AsyncMock),
-            patch("sova.runs.db.load_config", side_effect=Exception("skip notifications")),
+            patch("sova.runs.outcome.load_config", side_effect=Exception("skip notifications")),
             patch("sova.runs.finalize.load_config", side_effect=Exception("skip notifications")),
             patch(
                 "sova.dashboard.services.work_refresh_service.load_config", side_effect=Exception("skip notifications")

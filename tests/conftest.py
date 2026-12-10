@@ -639,11 +639,11 @@ def _no_real_gh() -> Iterator[list[str]]:
 
 @pytest.fixture
 def no_pr_head_gh(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Answer an agent start's PR head read (``agent_db._fetch_pr_fields``) as unreadable instead of running ``gh``.
+    """Answer an agent start's PR head read (``gh_reads._fetch_pr_fields``) as unreadable instead of running ``gh``.
 
     A start tolerates it: the PR head baseline stays unrecorded.
     """
-    monkeypatch.setattr("sova.runs.db._fetch_pr_fields", AsyncMock(return_value=(None, False)))
+    monkeypatch.setattr("sova.runs.gh_reads._fetch_pr_fields", AsyncMock(return_value=(None, False)))
 
 
 # The PR head ``stub_pr_head`` answers with, which the address-review step reads before it collects the findings.

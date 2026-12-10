@@ -515,8 +515,8 @@ class TestAPersonsStartGoesAhead:
             patch.object(agent_lifecycle, "_create_task_run", AsyncMock(return_value=5)),
             patch.object(agent_lifecycle, "_finalize_orphaned_run", AsyncMock()),
             patch.object(agent_lifecycle, "_project_runtime_async", AsyncMock(return_value=runtime)),
-            patch("sova.runs.db._capture_pr_head_sha", AsyncMock(return_value="abc")),
-            patch("sova.runs.db._capture_worktree_head_sha", AsyncMock(return_value="abc")),
+            patch("sova.runs.gh_reads._capture_pr_head_sha", AsyncMock(return_value="abc")),
+            patch("sova.runs.gh_reads._capture_worktree_head_sha", AsyncMock(return_value="abc")),
         ):
             result = await agent_lifecycle.start_command("address-pr", {"pr": 12}, autonomous=autonomous)
         assert result["code"] == agent_lifecycle.SPAWN_FAILED

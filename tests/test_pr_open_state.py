@@ -850,7 +850,7 @@ class TestDeveloperStartPrNumber:
             patch.object(agent_lifecycle, "get_project_agents", return_value=agents),
             patch.object(agent_lifecycle, "check_memory_pressure", return_value=(None, None)),
             patch.object(agent_lifecycle, "check_network_connectivity", return_value=(None, None)),
-            patch("sova.runs.db._capture_pr_head_sha", new=capture),
+            patch("sova.runs.gh_reads._capture_pr_head_sha", new=capture),
             pytest.raises(RuntimeError, match="stop here"),
         ):
             await agent_lifecycle.start_agent("42", role="developer", resume_run_id=5, pr_number=88)

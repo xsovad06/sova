@@ -18,6 +18,7 @@ from sova.config.context import get_project_dir, get_project_slug
 from sova.config.loader import load_config
 from sova.llm.phase_usage import PhaseTally
 from sova.utils.logging import get_logger
+from sova.work.state import COMMAND_PREFIX
 
 if TYPE_CHECKING:
     from sova.core.output import OutputWriter
@@ -36,6 +37,12 @@ STDERR_TAIL_LINES = 500
 
 MAX_RECENTLY_COMPLETED = 5
 RECENTLY_COMPLETED_TTL = 30.0
+
+
+def _strip_command_prefix(role: str | None) -> str:
+    """Extract the bare command name from a `command:/name ...` role string, "" when it names none."""
+    parts = (role or "").removeprefix(COMMAND_PREFIX).removeprefix("/").split()
+    return parts[0] if parts else ""
 
 
 @dataclass
