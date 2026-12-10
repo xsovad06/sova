@@ -92,6 +92,7 @@ from sova.runs.resource import (
     _background_tasks,
     _start_resource_monitoring,
 )
+from sova.runs.restart_hold import notify_restart_required_once, restart_hold_refusal
 from sova.runs.validation import (
     _check_issue_conflict,
     _transition_to_in_progress,
@@ -743,6 +744,10 @@ async def start_agent(
         log.warning("start_agent.config_unavailable", project_dir=str(project_dir), exc_info=True)
         return {"error": "SOVA could not load the project's settings. Check the server log and retry."}
 
+    if held := restart_hold_refusal(autonomous=autonomous):
+        notify_restart_required_once(cfg, project_dir)
+        return held
+
     if role is not None and (role_refusal := await unknown_role_refusal(canonical_role(role, cfg), project_dir)):
         return role_refusal
 
@@ -1266,6 +1271,15 @@ async def start_command(
     rejection = _command_request_rejection(command, args, pa.project_dir)
     if rejection is not None:
         return rejection
+    if held := restart_hold_refusal(autonomous=autonomous):
+        try:
+            hold_cfg = await asyncio.to_thread(load_config, pa.project_dir)
+        except (OSError, RuntimeError, ValueError):
+            # The hold stands either way; only its notification needs the settings.
+            log.warning("start_command.config_unavailable", project_dir=str(pa.project_dir), exc_info=True)
+        else:
+            notify_restart_required_once(hold_cfg, pa.project_dir)
+        return held
     safe_args = args or {}
     pr_number, issue = await _resolve_command_context(safe_args, command, pa.project_dir)
 

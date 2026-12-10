@@ -384,8 +384,8 @@ def notify(
     pr_number: int | None = None,
     run_id: int | None = None,
     project_dir: Path | None = None,
-) -> None:
-    """Send notifications as fire-and-forget background tasks.
+) -> bool:
+    """Send notifications as fire-and-forget background tasks; True when at least one channel was scheduled.
 
     This is the main entry point. It dispatches to desktop, Slack, email, webhook and ntfy
     based on the config via asyncio.create_task(). The caller does not
@@ -394,23 +394,28 @@ def notify(
     Every call site names its ``kind`` (a guard test enforces it); ``issue``, ``pr_number`` and
     ``run_id`` identify the item for the webhook payload and the ntfy click link. Only ntfy
     filters by kind (``notification.ntfy_events``): the other channels receive every event.
-    ``project_dir`` scopes the ntfy token's keyring lookup (defaults to the active project).
+    ``project_dir`` scopes the ntfy token's keyring lookup (defaults to the active project). False means no
+    channel is enabled for this event: nobody was told.
     """
     notification_kind = _coerce_kind(kind)
     url = build_item_url(config.link_base_url, run_id)
+    scheduled = False
 
     if config.desktop:
         coro = send_desktop_notification(title, message, subtitle=subtitle, group=group)
+        scheduled = True
         _fire_and_forget(_safe_notify("notify.desktop_failed", coro, title))
 
     if config.slack_webhook_url:
         slack_text = f"{subtitle}: {message}" if subtitle else message
         coro = send_slack_notification(config.slack_webhook_url, title, slack_text)
+        scheduled = True
         _fire_and_forget(_safe_notify("notify.slack_failed", coro, title))
 
     if config.email_enabled and config.email_to and config.email_from and config.email_smtp_host:
         email_text = f"{subtitle}: {message}" if subtitle else message
         coro = send_email_notification(config, title, email_text)
+        scheduled = True
         _fire_and_forget(_safe_notify("notify.email_failed", coro, title))
 
     if config.webhook_url:
@@ -423,6 +428,7 @@ def notify(
             "url": url or None,
         }
         coro = send_webhook_notification(config.webhook_url, config.webhook_headers, title, webhook_text, item=item)
+        scheduled = True
         _fire_and_forget(_safe_notify("notify.webhook_failed", coro, title))
 
     if _ntfy_wants(config, notification_kind):
@@ -432,7 +438,9 @@ def notify(
         coro = _deliver_ntfy(
             config, ntfy_title, message, kind=notification_kind, click_url=url, project_dir=project_dir
         )
+        scheduled = True
         _fire_and_forget(_safe_notify("notify.ntfy_failed", coro, title))
+    return scheduled
 
 
 async def _deliver_ntfy(

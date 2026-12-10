@@ -216,6 +216,41 @@ class TestWatchLoop:
 
         assert call_count == 1
 
+    @pytest.mark.parametrize(
+        "held_sequence",
+        [
+            pytest.param([True, True], id="held-at-scan"),
+            # The checkout moves during the veto wait: the hold is checked again before dispatch.
+            pytest.param([False, True], id="held-after-veto"),
+        ],
+    )
+    async def test_run_holds_tasks_while_a_restart_is_required(self, held_sequence: list[bool]) -> None:
+        """A server running older code than its checkout dispatches nothing and asks for a restart (#1675)."""
+        from sova.scheduler import watch as watch_module
+        from sova.scheduler.watch import WatchLoop
+
+        loop = WatchLoop(
+            config=_make_config(),
+            adapter=_mock_adapter(tasks=[_make_task("1", state=TaskState.RESEARCHED)]),
+            project_dir=_NO_SPECS_PROJECT,
+        )
+        loop._running = True
+        loop.process_task = AsyncMock()  # type: ignore[method-assign]
+        with (
+            # The veto always passes and no other hold applies, so only the restart hold can keep the task from
+            # starting.
+            patch.object(loop, "check_veto", AsyncMock(return_value=True)),
+            patch.object(loop, "hold_reason", AsyncMock(return_value=None)),
+            patch.object(watch_module, "automatic_starts_held", side_effect=held_sequence),
+            patch.object(watch_module, "notify_restart_required_once") as notify_once,
+        ):
+            acted = await loop._run_cycle()
+
+        # A held cycle counts as idle: the loop sleeps its idle interval rather than retrying at the active one.
+        assert acted is False
+        loop.process_task.assert_not_awaited()
+        notify_once.assert_called_once()
+
     async def test_veto_window_skips_task_when_vetoed(self) -> None:
         from sova.scheduler.watch import WatchLoop
 
