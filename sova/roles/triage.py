@@ -28,6 +28,7 @@ from sova.supervisor.dependency_graph import is_human_only, is_interactive_recom
 from sova.utils.issue_criteria import SCOPE_BOUNDARY_HEADINGS
 from sova.utils.logging import get_logger
 from sova.utils.markdown import strip_code_fences
+from sova.utils.prompt_quoting import quote_block, quote_issue
 
 if TYPE_CHECKING:
     from sova.adapters.ldap_client import LdapClient, Person
@@ -183,9 +184,9 @@ def _collect_missing_sections(quality: QualityScore) -> list[str]:
 _ASSESSMENT_PROMPT = """\
 Assess this GitHub issue for autonomous AI agent suitability.
 
-## Issue #{issue_id}: {title}
+## Issue #{issue_id}
 
-{body}
+{issue_block}
 
 ## Labels
 {labels}
@@ -226,10 +227,9 @@ agent to work on it. Your job is to:
 1. Rewrite the issue body with all missing sections filled in.
 2. Assess the issue for autonomous AI agent suitability.
 
-## Issue #{issue_id}: {title}
+## Issue #{issue_id}
 
-### Current Body
-{body}
+{issue_block}
 
 ### Labels
 {labels}
@@ -282,6 +282,29 @@ Respond with a JSON object (no markdown fencing) containing two top-level keys:
 
 IMPORTANT: Output ONLY the JSON object. No markdown fencing, no preamble, no postamble.
 """
+
+
+def _labels_text(task: Task) -> str:
+    return quote_block("issue_labels", ", ".join(task.labels) if task.labels else "none")
+
+
+def build_assessment_prompt(task: Task) -> str:
+    """The suitability-assessment prompt, with the issue's title and body quoted as tracker text."""
+    return _ASSESSMENT_PROMPT.format(
+        issue_id=task.id,
+        issue_block=quote_issue(task.title, task.body or "(no description)"),
+        labels=_labels_text(task),
+    )
+
+
+def build_assess_and_enrich_prompt(task: Task, missing: list[str]) -> str:
+    """The combined assess-and-rewrite prompt, with the issue's title and body quoted as tracker text."""
+    return _ASSESS_AND_ENRICH_PROMPT.format(
+        issue_id=task.id,
+        issue_block=quote_issue(task.title, task.body or "(empty)"),
+        labels=_labels_text(task),
+        missing_sections="\n".join(f"- {section}" for section in missing),
+    )
 
 
 # A config title-prefix/label match, or an existing suitability label already
@@ -561,12 +584,7 @@ class TriageRole(AgentRole):
             resolved = resolve_model("triage", ctx.config.roles, llm_config=ctx.config.llm)
             model = resolved[0] if resolved else None
             model_reason = resolved[1] if resolved else None
-            prompt = _ASSESSMENT_PROMPT.format(
-                issue_id=task.id,
-                title=task.title,
-                body=task.body or "(no description)",
-                labels=", ".join(task.labels) if task.labels else "none",
-            )
+            prompt = build_assessment_prompt(task)
 
             result = await invoke(
                 prompt,
@@ -671,12 +689,7 @@ class TriageRole(AgentRole):
                 heuristic_results.append((i, task, assessment))
                 continue
             llm_bound.append((i, task))
-            prompt = _ASSESSMENT_PROMPT.format(
-                issue_id=task.id,
-                title=task.title,
-                body=task.body or "(no description)",
-                labels=", ".join(task.labels) if task.labels else "none",
-            )
+            prompt = build_assessment_prompt(task)
             batch_requests.append(
                 BatchRequest(
                     custom_id=str(task.id),
@@ -1184,13 +1197,7 @@ class TriageRole(AgentRole):
         """Combined LLM call: assess suitability AND enrich the issue body."""
         missing = _collect_missing_sections(quality)
 
-        prompt = _ASSESS_AND_ENRICH_PROMPT.format(
-            issue_id=task.id,
-            title=task.title,
-            body=task.body or "(empty)",
-            labels=", ".join(task.labels) if task.labels else "none",
-            missing_sections="\n".join(f"- {s}" for s in missing),
-        )
+        prompt = build_assess_and_enrich_prompt(task, missing)
 
         try:
             from sova.llm.client import invoke, resolve_model

@@ -20,6 +20,7 @@ from sova.roles.triage import TriageRole
 from sova.utils.logging import get_logger
 from sova.utils.markdown import strip_code_fences as _strip_code_fences
 from sova.utils.markdown import strip_preamble as _strip_preamble
+from sova.utils.prompt_quoting import quote_block, quote_issue
 
 console = Console(stderr=True)
 log = get_logger(component="cli.harden")
@@ -311,16 +312,17 @@ Use the following section structure for the output:
 
     return f"""You are analyzing GitHub issue #{task.id} to prepare it for autonomous agent development.
 
-Issue #{task.id}: {task.title}
-Labels: {labels_str}
-Current body:
-{task.body}
+Issue #{task.id}
+{quote_issue(task.title, task.body)}
+
+Labels (tracker text, quoted under the same rule):
+{quote_block("issue_labels", labels_str)}
 
 Project vision, strategy documents, and issue templates:
 {project_docs or "No project vision/strategy documents found. Use your best judgment."}
 
-All open issues in this project (for dependency/overlap analysis):
-{all_issues_summary}
+All open issues in this project (for dependency/overlap analysis; tracker text, quoted under the same rule):
+{quote_block("open_issues", all_issues_summary)}
 
 Your task: Produce an UPDATED issue body that an autonomous agent can pick up and implement
 without ambiguity. The output replaces the current issue body entirely.

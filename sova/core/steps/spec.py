@@ -42,6 +42,7 @@ from sova.llm.guard import PromptInjectionError
 from sova.utils.logging import get_logger
 from sova.utils.markdown import extract_section as _extract_section
 from sova.utils.markdown import mask_fenced_blocks
+from sova.utils.prompt_quoting import quote_issue
 
 log = get_logger(component="step.spec")
 
@@ -227,17 +228,14 @@ _SPEC_PROMPT_TEMPLATE = """\
 You are a technical spec writer. Produce a structured specification document for the task below.
 
 Return ONLY the spec document in markdown format. Do not include any preamble, explanation, or \
-commentary outside the spec itself. The spec must start with ``# Spec: {{title}}`` and follow \
+commentary outside the spec itself. The spec must start with ``# Spec: `` followed by the issue title, and follow \
 the exact template structure shown below.
 
 ## Task
 
 **Issue**: #{{issue_number}}
-**Title**: {{title}}
 
-### Description
-
-{{body}}
+{{issue_block}}
 
 {{project_context}}
 
@@ -246,7 +244,7 @@ the exact template structure shown below.
 Use this exact structure:
 
 ```
-# Spec: {{title}}
+# Spec: <the issue title>
 
 **Issue**: #{{issue_number}}
 **Status**: draft
@@ -358,6 +356,9 @@ def _load_project_context(project_dir: Path) -> str:
     return "## Project Context\n\n" + "\n\n".join(sections)
 
 
+_SPEC_PLACEHOLDER_RE = re.compile(r"\{\{(issue_number|issue_block|date|project_context)\}\}")
+
+
 def _build_spec_prompt(issue_number: str, title: str, body: str, project_dir: Path | None = None) -> str:
     """Build the LLM prompt for spec generation."""
     from datetime import date
@@ -366,13 +367,14 @@ def _build_spec_prompt(issue_number: str, title: str, body: str, project_dir: Pa
     if project_dir is not None:
         context = _load_project_context(project_dir)
 
-    return (
-        _SPEC_PROMPT_TEMPLATE.replace("{{issue_number}}", issue_number)
-        .replace("{{title}}", title)
-        .replace("{{body}}", body)
-        .replace("{{date}}", date.today().isoformat())
-        .replace("{{project_context}}", context)
-    )
+    values = {
+        "issue_number": issue_number,
+        "issue_block": quote_issue(title, body),
+        "date": date.today().isoformat(),
+        "project_context": context,
+    }
+    # One pass, so a placeholder spelled inside the issue text is never expanded.
+    return _SPEC_PLACEHOLDER_RE.sub(lambda match: values[match.group(1)], _SPEC_PROMPT_TEMPLATE)
 
 
 def _sanitize_issue_number(issue_number: str) -> str:
