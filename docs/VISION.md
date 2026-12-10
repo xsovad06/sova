@@ -268,7 +268,7 @@ Target: October 2026.
 | #16 | Polish README | Done |
 | #6 | Measure velocity (SOVA vs manual) | Open |
 | #18 | Deploy to 2+ external projects | Done |
-| #20 | Tag v0.1.0 release | Open |
+| #20 | Tag v0.1.0 release | Done (2026-08-20) |
 | #22 | Make repository public | Done |
 | ~~#21~~ | ~~Write launch blog post~~ | Not planned |
 
