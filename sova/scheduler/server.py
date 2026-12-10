@@ -610,7 +610,7 @@ class SOVAServer:
             self._watch_loop = WatchLoop(
                 config=self._config,
                 adapter=adapter,
-                project_dir=str(self._project_dir) if self._project_dir else None,
+                project_dir=self._project_dir or Path.cwd(),
             )
             await self._watch_loop.run()
         except asyncio.CancelledError:

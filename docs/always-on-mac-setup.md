@@ -38,29 +38,31 @@ The second command should list `sleep 0` under "AC Power". `-c` changes only the
 ## Start the Server at Login
 
 ```bash
-sova config set server.scheduler_enabled false
 sova server install-service --type launchd --project /path/to/project
 launchctl load ~/Library/LaunchAgents/com.sova.server.plist
 curl -s http://127.0.0.1:8111/api/health
 ```
 
-Run these in the project directory. The first line is optional and stops the server from starting issues on its own (see "One project, and the scheduler" below). The [Server Management guide](server-operations.md) covers the service commands, log rotation with newsyslog and health monitoring. What matters for an unattended Mac:
+Run these in the project directory. The server starts no issue on its own unless you turn the scheduler on (see "One project, and the scheduler" below). The [Server Management guide](server-operations.md) covers the service commands, log rotation with newsyslog and health monitoring. What matters for an unattended Mac:
 
 - **It starts at login, not at boot.** The plist is a LaunchAgent, so launchd starts it in your login session. With FileVault on, the disk stays locked after a restart until someone logs in at the login window, so after a reboot (an update, a power cut) SOVA stays down until you log in once. This guide does not cover auto-login or a LaunchDaemon.
 - **PATH.** launchd starts a LaunchAgent with `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, which misses `~/.local/bin` (where `claude` installs) and `/opt/homebrew/bin` (`gh`, Homebrew's `git`). The generated plist sets `PATH` to the directory of each of `claude`, `node` (an npm-installed `claude` needs it), `gh`, `git`, `codex`, `terminal-notifier` and `uvx` found at install time, then `sova`'s own directory, then that default. Re-run `install-service --force` and reload after moving one of them, for example after a Python upgrade moves `sova`. Under a plist generated before SOVA added this, `sova doctor` fails `claude CLI`, `gh CLI`, `llm provider` and `agent runtime`, and `git` resolves to Apple's `/usr/bin/git`.
 - **Credentials.** The service runs in your login session, so `claude` uses your `claude auth login` credential from the login keychain and `gh` its own keyring login. Put no token in the plist. On the test Mac a server started from the generated plist spawned a Claude agent that ran `gh pr list`, `gh issue list` and `gh api graphql` and finished `done`.
-- **One project, and the scheduler.** The plist runs `sova server start --project <dir>`, which is single-project mode: the dashboard is at `/work` and the phone page at `/phone`, and the multi-project hub's `/p/<slug>/` paths return 404. Single-project mode also runs the scheduler's watch loop when `server.scheduler_enabled` is on (the default). On the test Mac it picked the top `agent:ready` issue within a minute of starting, waited the 30-second veto window and started a developer run. To start runs only yourself, set `server.scheduler_enabled` to `false` before loading the plist (it is read at startup). To run the multi-project hub under launchd instead, see [Start the Hub at Login](#start-the-hub-at-login).
+- **One project, and the scheduler.** The plist runs `sova server start --project <dir>`, which is single-project mode: the dashboard is at `/work` and the phone page at `/phone`, and the multi-project hub's `/p/<slug>/` paths return 404. Single-project mode also runs the scheduler's watch loop, which picks up tracker issues on its own, but only when `server.scheduler_enabled` is on. It is off by default (issue #1673); a project that saved `true` earlier keeps it, so check with `sova config get server.scheduler_enabled`. The setting is read at startup. To run the multi-project hub under launchd instead, see [Start the Hub at Login](#start-the-hub-at-login).
+- **What the watch loop picks up.** Turn it on only for a tracker where you accept automatic work: `sova config set server.scheduler_enabled true`, then restart. Each cycle it takes the most ready open issue (researched, then triaged, then new) within `task_source.milestone` and `task_source.labels`, waits the `watch.veto_seconds` window, and starts it through the same checks as a dashboard start (ownership, a run already live on the issue, suitability, budget). It never takes an issue that is already in progress or whose spec awaits approval. On GitHub it takes only an issue opened by `github_user` or by an `OWNER`, `MEMBER` or `COLLABORATOR` of the repository; an issue from anyone else waits until a maintainer (an account with triage access or higher) applies the `watch.accept_label` label (`sova:accepted` by default), and each skip is logged as `watch.pickup_held`. Jira issues are trusted, since filing one needs an account on the site. A run the loop starts is an ordinary agent, so it shows on the Work page and is handled as the table below describes. A person can still start any issue themselves.
 
 To restart the service, run `launchctl kickstart -k gui/$(id -u)/com.sova.server`; to stop it until the next login, `launchctl bootout gui/$(id -u)/com.sova.server`.
 
 ## What Happens to Running Agents
 
-| Event | Agent started from the dashboard, phone page or MCP tools | Run the watch loop started |
-|-------|------------------------------------------------------------|----------------------------|
-| Service restart (`launchctl kickstart -k`, or launchd restarting a crashed server) | Keeps running; the next server adopts it and records how it ends (tested: an adopted command run finished `done`) | Ends with the server, since the watch loop runs it inside the server process; the next server's startup recovery marks it `interrupted` (tested) |
-| Interactive `sova server start` or `sova dashboard` exits (Ctrl+C) | Stopped on the way out (from code: `agents_outlive_server()` is false without a service manager) | Stopped |
-| Reboot or power loss | Killed; at the next start, recovery records it from what it left behind (a PR handoff, a final `result` line) or as `interrupted` (from code) | Marked `interrupted` |
-| Sleep | Paused with every other process until the Mac wakes (a lid-close sleep was tested; sleep suspends every process) | Paused |
+A run the watch loop started is an agent like any other (from code: the loop starts it through `start_agent()`), so every row applies to it too.
+
+| Event | Agent started from the dashboard, phone page, MCP tools or the watch loop |
+|-------|----------------------------------------------------------------------------|
+| Service restart (`launchctl kickstart -k`, or launchd restarting a crashed server) | Keeps running; the next server adopts it and records how it ends (tested: an adopted command run finished `done`) |
+| Interactive `sova server start` or `sova dashboard` exits (Ctrl+C) | Stopped on the way out (from code: `agents_outlive_server()` is false without a service manager) |
+| Reboot or power loss | Killed; at the next start, recovery records it from what it left behind (a PR handoff, a final `result` line) or as `interrupted` (from code) |
+| Sleep | Paused with every other process until the Mac wakes (a lid-close sleep was tested; sleep suspends every process) |
 
 The adoption rules (process identity check, the adopt lock file, what is not diff-guarded after adoption) are in the [Server Management guide](server-operations.md).
 
@@ -211,7 +213,7 @@ The multi-project hub (`sova server start --multi`) serves every project in `~/.
 | `notification.ntfy_url`, `ntfy_topic`, `link_base_url` | The project's database | `sova config set` inside that project's checkout; `link_base_url` ends in that project's `/p/<slug>` |
 | The ntfy token | A keychain entry named by the project path | The [Tokens](#tokens) script, once per project |
 | `dashboard.proxy_origins`, `dashboard.proxy_allowed_logins` | The whole hub, read from the directory it was started in (the service's working directory) | Once, in that project |
-| `server.scheduler_enabled` | One project, but only a single-project server runs the watch loop (from code: `scheduler_enabled and not multi_project`) | The hub never runs it; `sova_status` shows `scheduler_running: false` |
+| `server.scheduler_enabled` (off by default) | One project, but only a single-project server runs the watch loop (from code: `scheduler_enabled and not multi_project`) | The hub never runs it; `sova_status` shows `scheduler_running: false` |
 | Agent watchdog (`watchdog.*`, `memory_guard.*`) | One watchdog per registered project, from that project's own settings, acting on that project's agents only. Free memory is machine-wide, so under memory pressure each project with `memory_guard.runtime_action = "stop_newest"` stops its own newest run at the same moment: with N such projects one pressure event can stop N runs, so enable `stop_newest` on only the projects whose runs you can afford to lose | In each project; a project registered after the hub started gets none until the hub restarts |
 | LLM provider and agent runtime | Each project, from its own settings: the hub builds one provider and one runtime per project (`provider_for()`, `runtime_for()`) for its in-process calls (supervisor planner, batch harden, oversight) and the commands it spawns, and rebuilds one when that project's `llm`, `agent.runtime` or `codex` settings change. A call that names no project uses the provider of the directory the hub was started in, which a settings save for that project also switches without a restart | In each project |
 | Oversight agent (`oversight.*`) | The whole hub, read from the directory it was started in | Once, in that project |

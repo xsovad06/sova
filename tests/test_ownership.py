@@ -421,6 +421,7 @@ class TestAPersonsStartGoesAhead:
         assert sorted(path for path, values in flags.items() if True in values) == [
             "sova/runs/handoff.py",
             "sova/runs/recovery.py",
+            "sova/scheduler/watch.py",
             "sova/supervisor/progression.py",
         ]
 

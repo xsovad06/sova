@@ -552,10 +552,19 @@ REGISTRY: list[SettingMeta] = [
     ),
     # Task Source
     SettingMeta("task_source.type", "Source type", "Where tasks come from (github, jira, linear)", "task_source"),
-    SettingMeta("task_source.config", "Config", "Source-specific configuration string", "task_source"),
-    SettingMeta("task_source.milestone", "Milestone filter", "Only process issues in this milestone", "task_source"),
     SettingMeta(
-        "task_source.labels", "Label filter", "Only process issues with these labels (comma-separated)", "task_source"
+        "task_source.milestone",
+        "Milestone filter",
+        "Limit automatic pickup (the watch loop) to issues in this milestone",
+        "task_source",
+        requires_restart=True,
+    ),
+    SettingMeta(
+        "task_source.labels",
+        "Label filter",
+        "Limit automatic pickup (the watch loop) to issues carrying all of these labels (comma-separated)",
+        "task_source",
+        requires_restart=True,
     ),
     SettingMeta(
         "task_source.github_project_number",
@@ -916,6 +925,13 @@ REGISTRY: list[SettingMeta] = [
         "watch",
         "number",
     ),
+    SettingMeta(
+        "watch.accept_label",
+        "Accept label",
+        "Label a maintainer applies to let the watch loop pick up an issue opened by someone outside the repository "
+        "(empty: never)",
+        "watch",
+    ),
     # Worktree
     SettingMeta(
         "worktree.copy_files",
@@ -1260,7 +1276,7 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "server.scheduler_enabled",
         "Scheduler enabled",
-        "Run the watch-loop scheduler alongside the dashboard",
+        "Run the watch loop, which picks up tracker issues on its own, alongside a single-project dashboard",
         "server",
         "boolean",
         requires_restart=True,
