@@ -977,7 +977,7 @@ class TestHandoffKind:
         ],
     )
     async def test_kind(self, tmp_path: Path, needs_human: bool, awaiting_approval: bool, expected: str | None) -> None:
-        from sova.core.steps._handoff_helpers import write_step_handoff
+        from sova.core.steps._handoff_helpers import HandoffSpec, write_step_handoff
 
         ctx = MagicMock(
             task_run_id=None,
@@ -996,16 +996,18 @@ class TestHandoffKind:
         ):
             await write_step_handoff(
                 ctx,
-                role="r",
-                phase="p",
-                summary="s",
-                next_action="n",
-                actions=[],
-                notification_message="m",
-                notification_subtitle="t",
-                result_summary="rs",
-                needs_human=needs_human,
-                awaiting_approval=awaiting_approval,
+                HandoffSpec(
+                    role="r",
+                    phase="p",
+                    summary="s",
+                    next_action="n",
+                    actions=(),
+                    notification_message="m",
+                    notification_subtitle="t",
+                    result_summary="rs",
+                    needs_human=needs_human,
+                    awaiting_approval=awaiting_approval,
+                ),
             )
 
         if expected is None:
@@ -1524,7 +1526,7 @@ class TestWorkflowEngineKinds:
 
     async def test_a_step_handoff_approval_pause_is_announced_once_with_the_steps_reason(self, engine_parts) -> None:
         """SpecStep's handoff notice and the engine's pause notice both went to the desktop (#1663): one remains."""
-        from sova.core.steps._handoff_helpers import write_step_handoff
+        from sova.core.steps._handoff_helpers import HandoffSpec, write_step_handoff
         from sova.core.steps.base import BaseStep, GateCheckResult
 
         ctx, _ = engine_parts
@@ -1535,15 +1537,17 @@ class TestWorkflowEngineKinds:
             async def execute(self, ctx):  # type: ignore[no-untyped-def]
                 return await write_step_handoff(
                     ctx,
-                    role="researcher",
-                    phase="spec",
-                    summary="Spec written",
-                    next_action="approve-spec",
-                    actions=[],
-                    notification_message="Spec for #42 ready for review (2 open questions)",
-                    notification_subtitle="Researcher finished #42",
-                    result_summary="Spec awaiting approval (2 open questions)",
-                    awaiting_approval=True,
+                    HandoffSpec(
+                        role="researcher",
+                        phase="spec",
+                        summary="Spec written",
+                        next_action="approve-spec",
+                        actions=(),
+                        notification_message="Spec for #42 ready for review (2 open questions)",
+                        notification_subtitle="Researcher finished #42",
+                        result_summary="Spec awaiting approval (2 open questions)",
+                        awaiting_approval=True,
+                    ),
                 )
 
             async def validate_output(self, ctx):  # type: ignore[no-untyped-def]
@@ -2000,7 +2004,7 @@ class TestNeedsHumanHandoffEndToEnd:
         self, http_client: MagicMock, tmp_path: Path
     ) -> None:
         """A real notify() with ntfy and link_base_url set yields exactly one POST carrying all five fields."""
-        from sova.core.steps._handoff_helpers import write_step_handoff
+        from sova.core.steps._handoff_helpers import HandoffSpec, write_step_handoff
         from sova.ipc import notifications
 
         config = _ntfy_config(link_base_url="https://sova.example.com/", ntfy_token=TOKEN)
@@ -2021,15 +2025,17 @@ class TestNeedsHumanHandoffEndToEnd:
         with patch("sova.core.steps._handoff_helpers.write_handoff_file"):
             await write_step_handoff(
                 ctx,
-                role="developer",
-                phase="p",
-                summary="s",
-                next_action="n",
-                actions=[],
-                notification_message="needs your review",
-                notification_subtitle="Developer needs you",
-                result_summary="rs",
-                needs_human=True,
+                HandoffSpec(
+                    role="developer",
+                    phase="p",
+                    summary="s",
+                    next_action="n",
+                    actions=(),
+                    notification_message="needs your review",
+                    notification_subtitle="Developer needs you",
+                    result_summary="rs",
+                    needs_human=True,
+                ),
             )
         # The token lookup runs in a thread, so wait for the sends rather than yielding a fixed number of ticks.
         await asyncio.gather(*notifications._background_tasks)

@@ -11,7 +11,7 @@ by pipeline.max_address_review_cycles in _process_auto_handoff().
 from __future__ import annotations
 
 from sova.core.context import ExecutionContext
-from sova.core.steps._handoff_helpers import write_step_handoff
+from sova.core.steps._handoff_helpers import HandoffSpec, write_step_handoff
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.ipc.handoff import HandoffAction
 from sova.utils.logging import get_logger
@@ -105,15 +105,17 @@ class HandoffToReviewerStep(BaseStep):
 
         return await write_step_handoff(
             ctx,
-            role="developer",
-            phase=phase,
-            summary=summary,
-            agent_summary=agent_summary,
-            next_action="review",
-            actions=actions,
-            notification_message=notification_message,
-            notification_subtitle=notification_subtitle,
-            result_summary=result_summary,
+            HandoffSpec(
+                role="developer",
+                phase=phase,
+                summary=summary,
+                agent_summary=agent_summary,
+                next_action="review",
+                actions=tuple(actions),
+                notification_message=notification_message,
+                notification_subtitle=notification_subtitle,
+                result_summary=result_summary,
+            ),
         )
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:

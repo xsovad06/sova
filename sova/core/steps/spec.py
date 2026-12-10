@@ -33,7 +33,7 @@ from sova.core.spec_utils import (
     find_spec_file,
     spec_complexity,
 )
-from sova.core.steps._handoff_helpers import write_step_handoff
+from sova.core.steps._handoff_helpers import HandoffSpec, write_step_handoff
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.ipc.handoff import HandoffAction
 from sova.llm.client import invoke
@@ -506,27 +506,29 @@ class SpecStep(BaseStep):
             )
             return await write_step_handoff(
                 ctx,
-                role="researcher",
-                phase="spec",
-                summary=f"Spec auto-approved for #{ctx.issue_number} (complexity: {complexity})",
-                agent_summary="Spec auto-approved, spawning developer",
-                next_action="develop",
-                actions=[
-                    HandoffAction(
-                        id="develop",
-                        label="Develop",
-                        description=f"Start development for #{ctx.issue_number}",
-                        style="approve",
-                        mode="agent",
-                        command="",
-                        args={"issue": ctx.issue_number, "role": "developer"},
-                        auto_execute=True,
+                HandoffSpec(
+                    role="researcher",
+                    phase="spec",
+                    summary=f"Spec auto-approved for #{ctx.issue_number} (complexity: {complexity})",
+                    agent_summary="Spec auto-approved, spawning developer",
+                    next_action="develop",
+                    actions=(
+                        HandoffAction(
+                            id="develop",
+                            label="Develop",
+                            description=f"Start development for #{ctx.issue_number}",
+                            style="approve",
+                            mode="agent",
+                            command="",
+                            args={"issue": ctx.issue_number, "role": "developer"},
+                            auto_execute=True,
+                        ),
                     ),
-                ],
-                notification_message=f"Spec auto-approved for #{ctx.issue_number}, starting developer",
-                notification_subtitle=f"Researcher finished #{ctx.issue_number}",
-                result_summary=f"Spec auto-approved (complexity: {complexity}), handed off to developer",
-                cost_usd=result.cost_usd,
+                    notification_message=f"Spec auto-approved for #{ctx.issue_number}, starting developer",
+                    notification_subtitle=f"Researcher finished #{ctx.issue_number}",
+                    result_summary=f"Spec auto-approved (complexity: {complexity}), handed off to developer",
+                    cost_usd=result.cost_usd,
+                ),
             )
 
         # Needs human review: write handoff and pause pipeline
@@ -545,58 +547,60 @@ class SpecStep(BaseStep):
 
         return await write_step_handoff(
             ctx,
-            role="researcher",
-            phase="spec",
-            summary=f"Spec for #{ctx.issue_number} needs review ({reason})",
-            agent_summary=f"Spec generated, awaiting approval ({reason})",
-            next_action="approve-spec",
-            actions=[
-                HandoffAction(
-                    id="approve-spec",
-                    label="Approve Spec",
-                    description="Accept the spec and proceed to development",
-                    style="approve",
-                    mode="agent",
-                    command="",
-                    args={"issue": ctx.issue_number, "role": "developer"},
-                    auto_execute=False,
+            HandoffSpec(
+                role="researcher",
+                phase="spec",
+                summary=f"Spec for #{ctx.issue_number} needs review ({reason})",
+                agent_summary=f"Spec generated, awaiting approval ({reason})",
+                next_action="approve-spec",
+                actions=(
+                    HandoffAction(
+                        id="approve-spec",
+                        label="Approve Spec",
+                        description="Accept the spec and proceed to development",
+                        style="approve",
+                        mode="agent",
+                        command="",
+                        args={"issue": ctx.issue_number, "role": "developer"},
+                        auto_execute=False,
+                    ),
+                    HandoffAction(
+                        id="revise-spec",
+                        label="Revise",
+                        description="Re-run spec generation with feedback",
+                        style="neutral",
+                        mode="agent",
+                        command="",
+                        args={"issue": ctx.issue_number, "role": "researcher"},
+                        auto_execute=False,
+                    ),
+                    HandoffAction(
+                        id="skip-spec",
+                        label="Skip Spec",
+                        description="Proceed to development without spec guidance",
+                        style="neutral",
+                        mode="agent",
+                        command="",
+                        args={"issue": ctx.issue_number, "role": "developer"},
+                        auto_execute=False,
+                    ),
+                    HandoffAction(
+                        id="reject-spec",
+                        label="Reject",
+                        description="Reject spec and mark issue as needs_spec",
+                        style="danger",
+                        mode="shell",
+                        command="",
+                        args={"issue": ctx.issue_number},
+                        auto_execute=False,
+                    ),
                 ),
-                HandoffAction(
-                    id="revise-spec",
-                    label="Revise",
-                    description="Re-run spec generation with feedback",
-                    style="neutral",
-                    mode="agent",
-                    command="",
-                    args={"issue": ctx.issue_number, "role": "researcher"},
-                    auto_execute=False,
-                ),
-                HandoffAction(
-                    id="skip-spec",
-                    label="Skip Spec",
-                    description="Proceed to development without spec guidance",
-                    style="neutral",
-                    mode="agent",
-                    command="",
-                    args={"issue": ctx.issue_number, "role": "developer"},
-                    auto_execute=False,
-                ),
-                HandoffAction(
-                    id="reject-spec",
-                    label="Reject",
-                    description="Reject spec and mark issue as needs_spec",
-                    style="danger",
-                    mode="shell",
-                    command="",
-                    args={"issue": ctx.issue_number},
-                    auto_execute=False,
-                ),
-            ],
-            notification_message=f"Spec for #{ctx.issue_number} ready for review ({reason})",
-            notification_subtitle=f"Researcher finished #{ctx.issue_number}",
-            result_summary=f"Spec awaiting approval ({reason})",
-            cost_usd=cost_usd,
-            awaiting_approval=True,
+                notification_message=f"Spec for #{ctx.issue_number} ready for review ({reason})",
+                notification_subtitle=f"Researcher finished #{ctx.issue_number}",
+                result_summary=f"Spec awaiting approval ({reason})",
+                cost_usd=cost_usd,
+                awaiting_approval=True,
+            ),
         )
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
