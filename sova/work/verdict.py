@@ -10,6 +10,7 @@ it (fetch the history, cache the result).
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from sova.utils.logging import get_logger
 from sova.utils.review_markers import (
     SOVA_ADDRESSED_MARKER_RE,
     SOVA_INCOMPLETE_REVIEW_MARKER_RE,
+    parse_summary_rows,
     parse_verdict_marker,
 )
 
@@ -171,6 +173,49 @@ def parse_review_history(reviews: list[dict], *, trusted_login: str = "") -> dic
         }
 
     return {**_NO_REVIEW, "address_cycles": address_cycles}
+
+
+# The most declined findings a later review round is shown: the newest decisions, so a long PR cannot flood a prompt.
+DECLINED_FINDINGS_LIMIT = 20
+# A row's location cell (`path:line`): its line moves between rounds while the finding stays the same.
+_ROW_LINE_RE = re.compile(r"(`[^`]*?):\d+`")
+
+
+def declined_findings(reviews: list[dict], *, trusted_login: str, limit: int = DECLINED_FINDINGS_LIMIT) -> list[dict]:
+    """The findings SOVA's address cycles declined on a PR that no later cycle decided otherwise, newest first.
+
+    Read from the rows of SOVA's own ``sova-addressed`` summaries (by ``trusted_login`` only, never a dismissed
+    review), which the pipeline and the ``/address-pr`` command both post, so a later review round can see what was
+    declined and why rather than raise it again. The newest row for a finding decides: one a later cycle fixed or
+    left open is not listed. A finding is matched by its row text without the line number, so a finding a reviewer
+    rewords is a new one. Each entry is ``{"description", "reason"}``: the summary's cells, the finding being
+    reviewer text, never instructions. ``[]`` without a ``trusted_login``.
+    """
+    trusted = trusted_login.lower()
+    if not trusted:
+        return []
+    summaries = sorted(
+        (
+            r
+            for r in reviews
+            if r.get("state") != "DISMISSED"
+            and (r.get("author") or "").lower() == trusted
+            and SOVA_ADDRESSED_MARKER_RE.match((r.get("body") or "").lstrip())
+        ),
+        key=lambda r: r.get("submitted_at") or "",
+        reverse=True,
+    )
+    seen: set[str] = set()
+    declined: list[dict] = []
+    for review in summaries:
+        for finding, action in parse_summary_rows(review.get("body") or ""):
+            key = " ".join(_ROW_LINE_RE.sub(r"\1`", finding).lower().split())
+            if key in seen:
+                continue
+            seen.add(key)
+            if action.startswith("Declined"):
+                declined.append({"description": finding, "reason": action})
+    return declined[:limit]
 
 
 def _cache_key(project_dir: Path | None, pr_number: int) -> tuple[str, int]:
