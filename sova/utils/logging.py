@@ -9,10 +9,18 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import os
 import sys
+import time
 from pathlib import Path
+from typing import IO
 
 import structlog
+
+try:
+    import fcntl
+except ImportError:  # non-POSIX (Windows): no flock, so the single-owner fallback applies (see setup_logging())
+    fcntl = None  # type: ignore[assignment]
 
 _NAME_TO_LEVEL: dict[str, int] = {
     "DEBUG": logging.DEBUG,
@@ -23,6 +31,15 @@ _NAME_TO_LEVEL: dict[str, int] = {
 }
 
 _log_file_handle: object | None = None
+
+# Beside the log (``sova.log.rotate.lock``): the server holds it for its lifetime, which makes it the file's one
+# rotation owner; a non-rotating writer rolls the file over only while it can take the lock itself.
+_ROTATION_LOCK_SUFFIX = ".rotate.lock"
+# How often a rotation owner that could not take the lock yet (the previous server still holds it during a restart
+# handover) retries, without waiting, on its next record.
+_OWNER_RETRY_S = 1.0
+# Every log file whose rotation lock this process holds, keyed by resolved path, and the open lock file holding it.
+_rotation_locks: dict[Path, IO[str]] = {}
 
 
 def _stderr_logger_factory(*_args: object) -> structlog.PrintLogger:
@@ -93,11 +110,10 @@ def rotation_kwargs(max_bytes: int, backup_count: int) -> dict[str, int]:
     Overriding an explicit operator value is logged rather than done in
     silence, so "I set 0 and it still rotates" is answerable from the log.
 
-    Every process that writes a project's ``.claude/sova.log`` resolves its
-    rotation through this one helper, since the server and each ``sova run``
-    subprocess opens its own handler on that shared file, and two handlers
-    disagreeing about when to roll it is how a configured limit stops
-    meaning anything.
+    The server owns a project's ``.claude/sova.log`` rotation; every other
+    writer opens it with ``rotate=False`` and uses these only to roll an
+    oversized file over at its start when no server owns it (see
+    ``setup_logging()``).
     """
     kwargs: dict[str, int] = {}
     if max_bytes > 0:
@@ -111,6 +127,156 @@ def rotation_kwargs(max_bytes: int, backup_count: int) -> dict[str, int]:
     return kwargs
 
 
+def _rotation_lock_path(log_file: Path) -> Path:
+    return log_file.with_name(log_file.name + _ROTATION_LOCK_SUFFIX)
+
+
+def _try_lock(lock_path: Path) -> IO[str] | None:
+    """Open *lock_path* and take its exclusive lock without waiting; None when another process holds it.
+
+    Any other ``flock`` failure (``ENOLCK``, ``EOPNOTSUPP`` on a filesystem without locks) closes the file and is
+    raised: it means the lock cannot work here, not that someone else holds it.
+    """
+    fd = open(lock_path, "a", encoding="utf-8")
+    try:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fd.close()
+        return None
+    except OSError:
+        fd.close()
+        raise
+    return fd
+
+
+def _claim_rotation(resolved_log: Path) -> bool:
+    """Take *resolved_log*'s rotation lock for this process's lifetime, without waiting; False while another holds it.
+
+    Raises ``OSError`` when the lock cannot be taken at all (see ``_try_lock()``).
+    """
+    if resolved_log in _rotation_locks:
+        return True
+    fd = _try_lock(_rotation_lock_path(resolved_log))
+    if fd is None:
+        return False
+    _rotation_locks[resolved_log] = fd
+    return True
+
+
+def _release_rotation_locks() -> None:
+    """Release every rotation lock this process holds (tests; a process exiting releases them anyway)."""
+    while _rotation_locks:
+        _, fd = _rotation_locks.popitem()
+        fd.close()
+
+
+class _OwnedRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """A ``RotatingFileHandler`` that rolls the file over only while this process holds its rotation lock.
+
+    Until it holds the lock it appends like a ``WatchedFileHandler``, reopening the file once another process
+    renamed it, and retries the lock without waiting at most every ``_OWNER_RETRY_S`` on a record. So the server
+    takes over rotation as soon as the previous holder (the old server during a restart handover, or a ``sova run``
+    rolling the file over at its start) releases it, and two processes never rotate one file.
+
+    Without ``fcntl``, or when ``flock`` fails for a reason other than contention, there is no lock to hold, and
+    this handler rotates as the single owner: only the server opens one, and every other writer then never rotates.
+    """
+
+    def __init__(self, filename: Path, *, max_bytes: int, backup_count: int) -> None:
+        super().__init__(filename, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8")
+        self._resolved = Path(self.baseFilename).resolve()
+        self._locking = fcntl is not None
+        self._next_claim_at = 0.0
+        self.lock_error: OSError | None = None
+        self._dev, self._ino = -1, -1
+        self._stat_stream()
+        self.owns_rotation()
+
+    def owns_rotation(self) -> bool:
+        """True while this handler may rotate: it holds the lock, or there is no usable lock (single owner)."""
+        if not self._locking or self._resolved in _rotation_locks:
+            return True
+        now = time.monotonic()
+        if now < self._next_claim_at:
+            return False
+        self._next_claim_at = now + _OWNER_RETRY_S
+        try:
+            return _claim_rotation(self._resolved)
+        except OSError as exc:
+            self.lock_error = exc
+            self._locking = False
+            return True
+
+    def _stat_stream(self) -> None:
+        if self.stream is None:
+            return
+        st = os.fstat(self.stream.fileno())
+        self._dev, self._ino = st.st_dev, st.st_ino
+
+    def _reopen_if_rotated(self) -> None:
+        """Reopen the file when another process renamed it (``WatchedFileHandler``'s check)."""
+        try:
+            st = os.stat(self.baseFilename)
+        except FileNotFoundError:
+            st = None
+        if st is not None and (st.st_dev, st.st_ino) == (self._dev, self._ino):
+            return
+        if self.stream is not None:
+            self.stream.flush()
+            self.stream.close()
+            self.stream = None
+        self.stream = self._open()
+        self._stat_stream()
+
+    def shouldRollover(self, record: logging.LogRecord) -> bool:  # noqa: N802 (stdlib override)
+        owner = self.owns_rotation()
+        self._reopen_if_rotated()
+        return owner and bool(super().shouldRollover(record))
+
+    def doRollover(self) -> None:  # noqa: N802 (stdlib override)
+        super().doRollover()
+        self._stat_stream()
+
+
+def _roll_over(log_file: Path, backup_count: int) -> None:
+    """Shift ``<log>.N`` up by one (dropping the oldest) and move *log_file* to ``<log>.1``, as RotatingFileHandler."""
+    for index in range(backup_count - 1, 0, -1):
+        source = log_file.with_name(f"{log_file.name}.{index}")
+        if source.exists():
+            os.replace(source, log_file.with_name(f"{log_file.name}.{index + 1}"))
+    os.replace(log_file, log_file.with_name(f"{log_file.name}.1"))
+
+
+def _rotate_unowned_log(log_file: Path, max_bytes: int, backup_count: int) -> OSError | None:
+    """Roll *log_file* over once when it passed *max_bytes* and no process owns its rotation; the error, if any.
+
+    For a non-rotating writer (``sova run``) of a project no server is running for: nothing else would ever bound
+    the file. Only under the rotation lock, taken without waiting, so a running server (which holds it) stays the
+    one rotation owner and two runs never rename the file under one another; the other writers' handlers reopen
+    the new file on their next record. The size is read under the lock, so a run that lost a race finds it small.
+    A non-positive limit never rolls over, as in ``RotatingFileHandler``, and without ``fcntl`` (no lock) a
+    non-rotating writer never rotates: the server is then the single owner.
+    """
+    if max_bytes <= 0 or backup_count <= 0 or fcntl is None:
+        return None
+    # The resolved path, as the server's handler locks it: a symlinked project path must take the same lock file.
+    log_file = log_file.resolve()
+    if log_file in _rotation_locks:
+        return None
+    try:
+        fd = _try_lock(_rotation_lock_path(log_file))
+        if fd is None:
+            return None
+        try:
+            if log_file.exists() and log_file.stat().st_size >= max_bytes:
+                _roll_over(log_file, backup_count)
+        finally:
+            fd.close()
+    except OSError as exc:
+        return exc
+    return None
+
+
 def setup_logging(
     *,
     json_output: bool = False,
@@ -118,6 +284,7 @@ def setup_logging(
     log_file: Path | None = None,
     max_bytes: int = 10_485_760,  # 10 MB
     backup_count: int = 5,
+    rotate: bool = False,
 ) -> None:
     """Configure structlog for SOVA.
 
@@ -128,6 +295,16 @@ def setup_logging(
         log_file: Optional path to a JSON-per-line log file (e.g. .claude/sova.log).
         max_bytes: Maximum size of log file before rotation (default 10 MB).
         backup_count: Number of rotated log files to keep (default 5).
+        rotate: True only for the SOVA server, the rotation owner of ``.claude/sova.log`` (opt-in, guarded by a
+            test). Several processes each rolling one shared file over rename it under one another and lose lines,
+            so the server alone rotates it, and only while it holds ``<log>.rotate.lock``: it takes the lock
+            without waiting, and while another process still holds it (the previous server during a restart,
+            or a run rolling the file over) appends and retries on later records, taking over once it is free
+            (``_OwnedRotatingFileHandler``). Every other writer (the default) appends and reopens the file when
+            it was rotated (``WatchedFileHandler``), and rolls an oversized file over once at its start, by
+            ``max_bytes`` and ``backup_count``, only while no process holds that lock (no server runs for the
+            project). Without ``fcntl`` (non-POSIX) there is no lock: the server rotates as the single owner
+            and the other writers never rotate.
     """
     global _log_file_handle
 
@@ -148,16 +325,21 @@ def setup_logging(
         structlog.processors.format_exc_info,
     ]
 
+    owner_pending = False
+    lock_error: OSError | None = None
+    rotation_error: OSError | None = None
     if log_file:
         log_file.parent.mkdir(parents=True, exist_ok=True)
 
-        # Use RotatingFileHandler for automatic log rotation
-        rotating_handler = logging.handlers.RotatingFileHandler(
-            log_file,
-            maxBytes=max_bytes,
-            backupCount=backup_count,
-            encoding="utf-8",
-        )
+        rotating_handler: logging.FileHandler
+        if rotate:
+            owned = _OwnedRotatingFileHandler(log_file, max_bytes=max_bytes, backup_count=backup_count)
+            lock_error = owned.lock_error
+            owner_pending = lock_error is None and fcntl is not None and owned._resolved not in _rotation_locks
+            rotating_handler = owned
+        else:
+            rotation_error = _rotate_unowned_log(log_file, max_bytes, backup_count)
+            rotating_handler = logging.handlers.WatchedFileHandler(log_file, encoding="utf-8")
         rotating_handler.setLevel(_NAME_TO_LEVEL.get(level.upper(), logging.INFO))
 
         # Add the handler to Python's root logger so structlog can use it
@@ -179,6 +361,17 @@ def setup_logging(
         logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
         cache_logger_on_first_use=True,
     )
+    if owner_pending:
+        # Normal during a restart handover: the handler takes over once the previous holder releases the lock.
+        get_logger(component="utils.logging").info("logging.rotation_owner_pending", log_file=str(log_file))
+    if lock_error is not None:
+        get_logger(component="utils.logging").warning(
+            "logging.rotation_lock_unavailable", log_file=str(log_file), error=str(lock_error)
+        )
+    if rotation_error is not None:
+        get_logger(component="utils.logging").warning(
+            "logging.unowned_rotation_failed", log_file=str(log_file), error=str(rotation_error)
+        )
 
 
 class _FileLogProcessor:

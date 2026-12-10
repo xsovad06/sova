@@ -108,11 +108,12 @@ async def _run_workflow(
     resolved_dir = project_dir or await get_primary_worktree_root()
     config = load_config(resolved_dir)
 
-    # Same rotation settings as the server: both open their own handler on this
-    # one shared file, so limits resolved differently here would leave the two
-    # disagreeing about when to roll it.
+    # Appends without rotating: the server owns this shared file's rotation, so concurrent runs never rename it
+    # under one another (issue #1675). With no server for the project, the run rolls an oversized file over once
+    # at its start, under the rotation lock, so the configured limits still bound it.
     setup_logging(
         log_file=resolved_dir / ".claude" / "sova.log",
+        rotate=False,
         **rotation_kwargs(config.server.log_max_bytes, config.server.log_backup_count),
     )
     await init_db(resolved_dir)
