@@ -318,6 +318,15 @@ class TestGitHubAdapter:
         limit_idx = call_args.index("--limit")
         assert call_args[limit_idx + 1] == "5000"
 
+    async def test_list_tasks_paginate_ceiling_is_logged(self, mock_run: AsyncMock) -> None:
+        issues = [{"number": n, "title": "t", "body": "", "state": "OPEN", "labels": []} for n in range(1, 5001)]
+        mock_run.return_value = _shell_result(stdout=json.dumps(issues))
+
+        with patch("sova.adapters.github.log") as log:
+            await self.adapter.list_tasks(filters=TaskFilters(paginate=True))
+
+        log.warning.assert_any_call("list_tasks.paginate_ceiling", repo=self.adapter.repo, limit=5000)
+
     async def test_list_tasks_default_limit_without_paginate(self, mock_run: AsyncMock) -> None:
         mock_run.return_value = _shell_result(stdout="[]")
 
@@ -2347,3 +2356,246 @@ class TestNativeRelationships:
         mock_run.assert_not_called()
         assert result.blockers == {}
         assert result.unverified == frozenset({10, 20})
+
+
+# ---------------------------------------------------------------------------
+# Issue origin: who opened an issue, for the watch loop's automatic pickup (#1673)
+# ---------------------------------------------------------------------------
+
+
+def _repository_answer(data: dict) -> str:
+    return json.dumps({"data": {"repository": data}})
+
+
+def _labeled_by(*events: tuple[str, str]) -> str:
+    nodes = [{"label": {"name": label}, "actor": {"login": login}} for label, login in events]
+    return _repository_answer({"issue": {"timelineItems": {"nodes": nodes}}})
+
+
+def _permission(role_name: str) -> str:
+    return json.dumps({"permission": "read", "role_name": role_name})
+
+
+def _origin_task(association: str, labels: list[str] | None = None, author: str = "stranger") -> Task:
+    return Task(id="42", title="t", labels=labels or [], author=author, author_association=association)
+
+
+class TestGitHubIssueOrigin:
+    def setup_method(self) -> None:
+        self.adapter = GitHubAdapter(repo="user/repo", github_user="operator")
+
+    @pytest.fixture
+    def mock_run(self):
+        with (
+            patch("sova.adapters.github.run", new_callable=AsyncMock) as mock,
+            patch("sova.adapters.github.resolve_gh_env", new_callable=AsyncMock, return_value=None),
+        ):
+            yield mock
+
+    def test_parse_issue_reads_the_author(self) -> None:
+        task = _parse_issue({"number": 1, "title": "t", "state": "OPEN", "author": {"login": "alice"}})
+
+        assert task.author == "alice"
+        assert task.author_association == ""
+
+    def test_parse_issue_without_an_author_leaves_it_empty(self) -> None:
+        task = _parse_issue({"number": 1, "title": "t", "state": "OPEN", "author": None})
+
+        assert task.author == ""
+
+    async def test_list_tasks_and_get_task_request_the_author(self, mock_run: AsyncMock) -> None:
+        mock_run.return_value = _shell_result(stdout="[]")
+        await self.adapter.list_tasks()
+        list_fields = mock_run.call_args[0][mock_run.call_args[0].index("--json") + 1]
+
+        mock_run.return_value = _shell_result(stdout=_gh_issue_view_json())
+        await self.adapter.get_task("42")
+        view_fields = mock_run.call_args[0][mock_run.call_args[0].index("--json") + 1]
+
+        assert "author" in list_fields.split(",")
+        assert "author" in view_fields.split(",")
+
+    async def test_list_tasks_without_origin_makes_one_call(self, mock_run: AsyncMock) -> None:
+        mock_run.return_value = _shell_result(stdout=_gh_issues_json())
+
+        tasks = await self.adapter.list_tasks()
+
+        assert mock_run.call_count == 1
+        assert [t.author_association for t in tasks] == ["", ""]
+
+    async def test_list_tasks_with_origin_fills_the_author_association(self, mock_run: AsyncMock) -> None:
+        associations = _repository_answer({"i42": {"authorAssociation": "OWNER"}, "i15": {"authorAssociation": "NONE"}})
+        mock_run.side_effect = [_shell_result(stdout=_gh_issues_json()), _shell_result(stdout=associations)]
+
+        tasks = await self.adapter.list_tasks(TaskFilters(with_origin=True))
+
+        assert {t.id: t.author_association for t in tasks} == {"42": "OWNER", "15": "NONE"}
+        query = next(a for a in mock_run.call_args[0] if a.startswith("query="))
+        assert "i42: issue(number: 42)" in query
+        assert "authorAssociation" in query
+
+    async def test_an_unreadable_origin_leaves_the_association_unknown(self, mock_run: AsyncMock) -> None:
+        mock_run.side_effect = [_shell_result(stdout=_gh_issues_json()), _shell_result(returncode=1, stderr="boom")]
+
+        with capture_logs() as logs:
+            tasks = await self.adapter.list_tasks(TaskFilters(with_origin=True))
+
+        assert [t.author_association for t in tasks] == ["", ""]
+        assert any(e["event"] == "author_association.failed" for e in logs)
+
+    @pytest.mark.parametrize("association", ["OWNER", "MEMBER", "COLLABORATOR"])
+    async def test_a_trusted_association_is_trusted_without_a_call(self, mock_run: AsyncMock, association: str) -> None:
+        check = await self.adapter.check_origin(_origin_task(association), accept_label="sova:accepted")
+
+        assert check.trusted is True
+        mock_run.assert_not_called()
+
+    async def test_the_operators_own_issue_is_trusted(self, mock_run: AsyncMock) -> None:
+        check = await self.adapter.check_origin(_origin_task("NONE", author="Operator"), accept_label="")
+
+        assert check.trusted is True
+
+    @pytest.mark.parametrize("association", ["NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER"])
+    async def test_an_outside_author_without_the_label_is_untrusted(
+        self, mock_run: AsyncMock, association: str
+    ) -> None:
+        check = await self.adapter.check_origin(_origin_task(association), accept_label="sova:accepted")
+
+        assert check.trusted is False
+        assert association in check.reason
+        mock_run.assert_not_called()
+
+    async def test_an_unknown_association_is_untrusted(self, mock_run: AsyncMock) -> None:
+        check = await self.adapter.check_origin(_origin_task(""), accept_label="sova:accepted")
+
+        assert check.trusted is False
+        assert "unknown" in check.reason
+
+    async def test_the_label_applied_by_a_maintainer_accepts_an_outside_issue(self, mock_run: AsyncMock) -> None:
+        mock_run.side_effect = [
+            _shell_result(stdout=_labeled_by(("sova:accepted", "stranger"), ("bug", "x"), ("sova:accepted", "maint"))),
+            _shell_result(stdout=_permission("triage")),
+        ]
+
+        check = await self.adapter.check_origin(
+            _origin_task("NONE", labels=["sova:accepted"]), accept_label="sova:accepted"
+        )
+
+        assert check.trusted is True
+        assert "maint" in check.reason
+        assert "repos/user/repo/collaborators/maint/permission" in mock_run.call_args[0]
+
+    async def test_the_acceptance_event_is_found_on_an_earlier_page_of_label_events(self, mock_run: AsyncMock) -> None:
+        def page(nodes: str, has_previous: bool, cursor: str) -> str:
+            data = json.loads(nodes)
+            data["data"]["repository"]["issue"]["timelineItems"]["pageInfo"] = {
+                "hasPreviousPage": has_previous,
+                "startCursor": cursor,
+            }
+            return json.dumps(data)
+
+        mock_run.side_effect = [
+            _shell_result(stdout=page(_labeled_by(("bug", "x")), True, "CUR1")),
+            _shell_result(stdout=page(_labeled_by(("sova:accepted", "operator")), False, "")),
+        ]
+
+        check = await self.adapter.check_origin(
+            _origin_task("NONE", labels=["sova:accepted"]), accept_label="sova:accepted"
+        )
+
+        assert check.trusted is True
+        assert mock_run.call_count == 2
+        assert "before=CUR1" in mock_run.call_args_list[1][0]
+
+    async def test_the_label_applied_by_its_author_does_not_accept_it(self, mock_run: AsyncMock) -> None:
+        """An issue template applies its labels in the author's name, so the label alone proves nothing."""
+        mock_run.side_effect = [
+            _shell_result(stdout=_labeled_by(("sova:accepted", "stranger"))),
+            _shell_result(stdout=_permission("read")),
+        ]
+
+        check = await self.adapter.check_origin(
+            _origin_task("NONE", labels=["sova:accepted"]), accept_label="sova:accepted"
+        )
+
+        assert check.trusted is False
+
+    async def test_the_label_applied_by_the_operator_needs_no_permission_read(self, mock_run: AsyncMock) -> None:
+        mock_run.return_value = _shell_result(stdout=_labeled_by(("sova:accepted", "operator")))
+
+        check = await self.adapter.check_origin(
+            _origin_task("NONE", labels=["sova:accepted"]), accept_label="sova:accepted"
+        )
+
+        assert check.trusted is True
+        assert mock_run.call_count == 1
+
+    @pytest.mark.parametrize(
+        "responses",
+        [
+            [_shell_result(returncode=1, stderr="boom")],
+            [_shell_result(stdout=_labeled_by(("bug", "maint")))],
+            [_shell_result(stdout=_labeled_by(("sova:accepted", "maint"))), _shell_result(returncode=1)],
+        ],
+        ids=["timeline_unreadable", "no_labeled_event", "permission_unreadable"],
+    )
+    async def test_an_unverifiable_label_does_not_accept(self, mock_run: AsyncMock, responses: list) -> None:
+        mock_run.side_effect = responses
+
+        check = await self.adapter.check_origin(
+            _origin_task("NONE", labels=["sova:accepted"]), accept_label="sova:accepted"
+        )
+
+        assert check.trusted is False
+
+    async def test_the_accept_label_matches_without_case_sensitivity(self, mock_run: AsyncMock) -> None:
+        mock_run.side_effect = [
+            _shell_result(stdout=_labeled_by(("SOVA:Accepted", "maint"))),
+            _shell_result(stdout=_permission("triage")),
+        ]
+
+        check = await self.adapter.check_origin(
+            _origin_task("NONE", labels=["SOVA:Accepted"]), accept_label="sova:accepted"
+        )
+
+        assert check.trusted is True
+
+    @pytest.mark.parametrize(
+        "responses",
+        [
+            [_shell_result(returncode=1, stderr="boom")],
+            [_shell_result(stdout=_labeled_by(("sova:accepted", "maint"))), _shell_result(returncode=1)],
+        ],
+        ids=["timeline_unreadable", "permission_unreadable"],
+    )
+    async def test_an_unreadable_origin_is_held_with_its_own_reason(self, mock_run: AsyncMock, responses: list) -> None:
+        mock_run.side_effect = responses
+
+        check = await self.adapter.check_origin(
+            _origin_task("NONE", labels=["sova:accepted"]), accept_label="sova:accepted"
+        )
+
+        assert check.trusted is False
+        assert "could not be read" in check.reason
+
+    async def test_no_accept_label_configured_ignores_labels(self, mock_run: AsyncMock) -> None:
+        check = await self.adapter.check_origin(_origin_task("NONE", labels=["sova:accepted"]), accept_label="")
+
+        assert check.trusted is False
+        mock_run.assert_not_called()
+
+
+class TestTrackerOriginDefaults:
+    async def test_a_tracker_without_an_origin_read_is_untrusted(self) -> None:
+        check = await TaskAdapter.check_origin(AsyncMock(), Task(id="1", title="t"), accept_label="x")
+
+        assert check.trusted is False
+
+    async def test_jira_is_trusted(self) -> None:
+        from sova.adapters.jira import JiraAdapter
+
+        adapter = JiraAdapter(base_url="https://t.atlassian.net", email="e@x", api_token="t", project_key="TEST")
+
+        check = await adapter.check_origin(Task(id="TEST-1", title="t"), accept_label="sova:accepted")
+
+        assert check.trusted is True

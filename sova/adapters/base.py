@@ -78,17 +78,35 @@ class Task:
     components: list[str] = field(default_factory=list)
     fix_versions: list[str] = field(default_factory=list)
     priority: Priority = Priority.UNDEFINED
+    # Who opened the issue: the login, and its relation to the repository (GitHub's ``authorAssociation``: OWNER,
+    # MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, ...). Empty is unknown: the GitHub adapter reads the association only
+    # for a listing that asks for it (``TaskFilters.with_origin``), and other trackers have none.
+    author: str = ""
+    author_association: str = ""
 
 
 @dataclass
 class TaskFilters:
-    """Filters for listing tasks."""
+    """Filters for listing tasks.
+
+    *with_origin* asks the adapter to fill each task's ``author_association`` too, which can cost a tracker call
+    of its own; only automatic pickup needs it.
+    """
 
     milestone: str = ""
     labels: list[str] = field(default_factory=list)
     state: str = "open"
     limit: int = 100
     paginate: bool = False
+    with_origin: bool = False
+
+
+@dataclass(frozen=True)
+class OriginCheck:
+    """Whether an issue comes from someone trusted to hand work to an agent, and why (``reason`` is for the log)."""
+
+    trusted: bool
+    reason: str
 
 
 @dataclass
@@ -174,6 +192,15 @@ class TaskAdapter(ABC):
         skips come back in ``unverified``.
         """
         return None
+
+    # Async without awaiting: the default answers at once, but callers await every adapter's override.
+    async def check_origin(self, task: Task, *, accept_label: str) -> OriginCheck:  # NOSONAR(S7503)
+        """Whether *task* comes from a trusted origin, so automatic pickup may hand it to an agent.
+
+        A tracker that cannot say who opened an issue is untrusted (this default): automatic pickup fails closed.
+        *accept_label* is the label with which a maintainer accepts an issue from an outsider (empty: none).
+        """
+        return OriginCheck(trusted=False, reason="the tracker reports no issue origin")
 
     @abstractmethod
     async def list_tasks(self, filters: TaskFilters | None = None) -> list[Task]:

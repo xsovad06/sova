@@ -17,6 +17,7 @@ import httpx
 from sova.adapters.base import (
     AdapterError,
     Milestone,
+    OriginCheck,
     PriorityUnavailableError,
     PRReview,
     Task,
@@ -341,7 +342,14 @@ class JiraAdapter(TaskAdapter):
             for label in filters.labels:
                 jql_parts.append(f'labels = "{self._sanitize_jql_value(label)}"')
 
+        if filters.milestone:
+            jql_parts.append(f'fixVersion = "{self._sanitize_jql_value(filters.milestone)}"')
+
         return " AND ".join(jql_parts)
+
+    async def check_origin(self, task: Task, *, accept_label: str) -> OriginCheck:  # NOSONAR(S7503)
+        """Trusted: filing an issue in a Jira project already takes an account its site admits (operator's choice)."""
+        return OriginCheck(trusted=True, reason="jira project issues need a site account")
 
     async def list_tasks(self, filters: TaskFilters | None = None) -> list[Task]:
         filters = filters or TaskFilters()
