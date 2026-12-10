@@ -425,7 +425,7 @@ class WorkflowEngine:
         """Handle a step requesting human approval: pause pipeline, notify.
 
         Two handoff patterns exist for steps that pause for approval:
-        (A) Step calls write_step_handoff(..., awaiting_approval=True) and writes its own
+        (A) Step calls write_step_handoff(ctx, HandoffSpec(..., awaiting_approval=True)) and writes its own
             handoff file. Return StepResult with awaiting_approval=True but no
             handoff_actions: the engine only sets DB status.
         (B) Step returns StepResult(awaiting_approval=True, handoff_actions=[...]) and lets
