@@ -376,8 +376,11 @@ class TestStepAppliesDecisions:
         assert "CI on" not in body
 
     @pytest.mark.asyncio
-    async def test_declined_and_needs_input_stay_open_with_their_reasons(self, tmp_path: Path) -> None:
-        """The false-positive date finding is declined; the exporter finding awaits staging evidence."""
+    async def test_a_declined_thread_is_answered_and_resolved_and_needs_input_stays_open(self, tmp_path: Path) -> None:
+        """The false-positive date finding is declined with its reason; the exporter finding awaits staging evidence.
+
+        Nothing was pushed: a declined thread needs no commit to be answered and resolved.
+        """
         date = _thread("T1", body="This date is parsed in the wrong timezone.")
         exporter = _thread("T2", body="The exporter drops rows.", path="exporter.py")
         ctx = _ctx(
@@ -391,15 +394,20 @@ class TestStepAppliesDecisions:
             result = await ResolveReviewThreadsStep().execute(ctx)
 
         assert result.success is True
-        gh.reply.assert_not_awaited()
-        gh.resolve.assert_not_awaited()
+        assert [c.args[0] for c in gh.reply.await_args_list] == ["T1"]
+        assert gh.reply.await_args.args[1].startswith("Declined at `")
+        assert "The date is UTC by contract." in gh.reply.await_args.args[1]
+        assert [c.args[0] for c in gh.resolve.await_args_list] == ["T1"]
         body = _body(ctx)
-        assert "Declined (open): The date is UTC by contract." in body
+        assert "| Declined: The date is UTC by contract. |" in body
         assert "Needs input (open): Awaiting staging evidence." in body
-        assert ctx.address_outcome["declined"] == [{"ref": "thread:T1", "reason": "declined"}]
+        assert ctx.address_outcome["declined"] == []
         assert ctx.address_outcome["needs_input"] == [{"ref": "thread:T2", "reason": "needs_input"}]
         assert ctx.address_outcome["unprocessed"] == []
-        assert "2 findings left open (1 declined, 1 needing input)" in result.summary
+        # A declined thread is never counted with the resolved (fixed) ones.
+        assert (
+            "GitHub: 1 declined thread answered and resolved, 1 finding left open (1 needing input)" in result.summary
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

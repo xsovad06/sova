@@ -112,8 +112,8 @@ def _decisions_prompt(nonce: str) -> list[str]:
         "one is rejected and the finding stays open), or gives the reason for declined",
         f"and needs_input. reply is a one-line public note for the reviewer (at most {_REPLY_MAX_CHARS} characters,",
         "no @mentions): optional for fixed and already_fixed, required for declined and needs_input, where it is the",
-        "reason shown in the summary. Give every ref exactly once, and never mark a finding fixed or already_fixed",
-        "unless you checked it against the code.",
+        "reason shown in the summary (a declined inline thread is answered with it, then resolved). Give every ref",
+        "exactly once, and never mark a finding fixed or already_fixed unless you checked it against the code.",
     ]
 
 

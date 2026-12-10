@@ -323,6 +323,10 @@ def format_coverage_findings_for_prompt(
     return "".join(lines)
 
 
+# ``lastComment`` reads a thread's last few comments: the last is its last word, and the two before it let a SOVA
+# declined reply followed by a reviewer's acknowledgement still be read as SOVA's decline (review_threads). Every
+# other reader takes only the last node. GitHub returns only the comments a thread has, so the window adds bodies
+# only to threads with replies; it is kept at three to bound the page size of 100 threads.
 _REVIEW_THREADS_QUERY = """
 query($owner: String!, $name: String!, $pr: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
@@ -350,7 +354,7 @@ query($owner: String!, $name: String!, $pr: Int!, $cursor: String) {
               pullRequestReview { databaseId }
             }
           }
-          lastComment: comments(last: 1) {
+          lastComment: comments(last: 3) {
             nodes {
               databaseId
               body

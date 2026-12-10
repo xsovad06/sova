@@ -12,10 +12,12 @@ collectors per runtime (``TestDashboardRuntimeRoutes``).
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import re
 from collections import Counter
+from collections.abc import Callable
 from contextlib import ExitStack
 from decimal import Decimal
 from pathlib import Path
@@ -535,22 +537,54 @@ def _trusted(data: dict) -> dict:
 
 
 class _Writes:
-    """GitHub's write side during one route's run: thread replies and resolutions, and the summary it published."""
+    """GitHub's write side during one route's run: thread replies and resolutions, and the summary it published.
 
-    def __init__(self, data: dict, *, record_posts: bool = False, failed_posts: int = 0) -> None:
+    ``events`` lists every thread write in order, as ``(action, thread id)``. With ``record_threads`` a reply becomes
+    the thread's last comment and a resolution resolves it in later reads, as on GitHub; the first
+    ``failed_resolves`` resolutions fail.
+    """
+
+    def __init__(
+        self,
+        data: dict,
+        *,
+        record_posts: bool = False,
+        failed_posts: int = 0,
+        record_threads: bool = False,
+        failed_resolves: int = 0,
+    ) -> None:
         self.reads = _gh(data)
-        self.reply = AsyncMock(return_value=True)
-        self.resolve = AsyncMock(return_value=True)
+        self.events: list[tuple[str, str]] = []
+        self._threads = {t["id"]: t for t in data["threads"]} if record_threads else {}
+        self._failed_resolves = failed_resolves
+        self.reply = AsyncMock(side_effect=self._reply)
+        self.resolve = AsyncMock(side_effect=self._resolve)
         self.adapter = MagicMock(
             post_pr_review=AsyncMock(side_effect=self._post), get_pr_reviews=AsyncMock(return_value=[])
         )
         self.updated: list[str] = []
-        # With ``record_posts``, a posted summary shows up in later reads, as on GitHub; the first ``failed_posts``
-        # posts fail.
+        # With ``record_posts``, a posted or rewritten summary shows up in later reads, as on GitHub; the first
+        # ``failed_posts`` posts fail.
         self._data = data
         self._record_posts = record_posts
         self._failed_posts = failed_posts
         self.posted: list[str] = []
+
+    async def _reply(self, thread_id: str, body: str, **_kwargs: object) -> bool:
+        self.events.append(("reply", thread_id))
+        if thread_id in self._threads:
+            last = {"body": body, "author": {"login": self._data["sova_login"]}, "authorAssociation": "MEMBER"}
+            self._threads[thread_id]["lastComment"] = {"nodes": [last]}
+        return True
+
+    async def _resolve(self, thread_id: str, **_kwargs: object) -> bool:
+        self.events.append(("resolve", thread_id))
+        if self._failed_resolves:
+            self._failed_resolves -= 1
+            return False
+        if thread_id in self._threads:
+            self._threads[thread_id].update(isResolved=True, resolvedBy={"login": self._data["sova_login"]})
+        return True
 
     async def _post(self, _pr: int, *, body: str, **_kwargs: object) -> bool:
         if self._failed_posts:
@@ -574,7 +608,13 @@ class _Writes:
 
     async def run(self, *args: str, **kwargs: object) -> MagicMock:
         if "PUT" in args:  # the rewrite of SOVA's summary already on the head
-            self.updated.append(next(a for a in args if a.startswith("body=")).removeprefix("body="))
+            body = next(a for a in args if a.startswith("body=")).removeprefix("body=")
+            self.updated.append(body)
+            if self._record_posts:  # the rewrite shows up in later reads, as on GitHub
+                review_id = int(next(a for a in args if "/reviews/" in a).rsplit("/", 1)[1])
+                for review in self._data["reviews"]:
+                    if review.get("id") == review_id:
+                        review["body"] = body
             return MagicMock(success=True, stdout="{}", stderr="")
         return await self.reads(*args, **kwargs)
 
@@ -593,10 +633,25 @@ class _Writes:
         return [line for line in bodies[0].splitlines() if line.startswith("| ") and not line.startswith("| #")]
 
 
-async def _finish_address(project: Path, data: dict) -> tuple[_Writes, dict, dict]:
+async def _finish_address(
+    project: Path,
+    data: dict,
+    *,
+    script: list[dict] | None = None,
+    writes: _Writes | None = None,
+    attempts: int = 1,
+    attempt_results: list[tuple[int, dict]] | None = None,
+    between: Callable[[], None] | None = None,
+    expect_ok: bool = True,
+) -> tuple[_Writes, dict, dict]:
     """``sova finish-address <pr> --list``, then ``--dispositions`` (the ``/address-pr`` writer) with the scripted
-    decisions, each bound to the head the listing printed; returns the writes, the outcome and the listing."""
-    writes = _Writes(data)
+    decisions (``script``, else the capture's), each bound to the head the listing printed, run ``attempts`` times (a
+    rerun after a failed write); returns the writes, the last outcome and the listing. ``attempt_results``, when
+    given, collects every attempt's exit code and outcome, so an earlier attempt can be checked too. ``between`` runs
+    before each attempt after the first (a person acting on GitHub between reruns); ``expect_ok=False`` lets the last
+    attempt exit non-zero."""
+    assert attempts >= 1
+    writes = writes or _Writes(data)
     path = project / "dispositions.json"
     config = _config(data)
     with ExitStack() as stack:
@@ -621,13 +676,19 @@ async def _finish_address(project: Path, data: dict) -> tuple[_Writes, dict, dic
         listing = json.loads(listed.stdout)
         by_ref = {f["ref"]: f for f in listing["findings"]}
         # The agent decides on what --list printed: every scripted ref is listed, with its fingerprints.
-        script = _SCRIPTS[data["pr"]][0]
+        script = script if script is not None else _SCRIPTS[data["pr"]][0]
         assert all(by_ref[d["ref"]]["fingerprint"] for d in script)
         entries = [{**d, "checked_head": listing["head"]} for d in script]
         path.write_text(json.dumps({"pr": data["pr"], "dispositions": entries}), encoding="utf-8")
         args = ["finish-address", str(data["pr"]), "--dispositions", str(path), "-p", str(project)]
-        result = await asyncio.to_thread(runner.invoke, app, args)
-    assert result.exit_code == 0, result.output
+        for attempt in range(attempts):
+            if attempt and between is not None:
+                between()
+            result = await asyncio.to_thread(runner.invoke, app, args)
+            if attempt_results is not None:
+                attempt_results.append((result.exit_code, json.loads(result.stdout)))
+    if expect_ok:
+        assert result.exit_code == 0, result.output
     return writes, json.loads(result.stdout), listing
 
 
@@ -642,13 +703,18 @@ async def _pipeline(
     writes: _Writes | None = None,
     resolve_attempts: int = 1,
     resumed_attempts: int = 0,
+    attempt_results: list[tuple[StepResult, dict]] | None = None,
+    between: Callable[[], None] | None = None,
 ) -> tuple[_Writes, ExecutionContext, StepResult]:
     """The native address-review steps (``address_review``, then ``resolve_review_threads``) for ``runtime``, its
     agent's reply closing with the scripted decisions (``script``, else the capture's). Nothing is pushed unless
     ``pushed_head`` names the commit the cycle's fix was pushed as; ``operator`` runs it as a person's start, and
     ``resolve_attempts`` runs the resolve step that many times (a retry of the same cycle). ``resumed_attempts``
     then runs it that many more times on a fresh context restored from the persisted cycle record, as a resumed
-    run does, with the record written before the summary was marked posted: only GitHub can show it was."""
+    run does, with the record written before the summary was marked posted: only GitHub can show it was.
+    ``attempt_results``, when given, collects each resolve attempt's result and a copy of its cycle outcome.
+    ``between`` runs before each resolve attempt after the first (a person acting on GitHub between retries)."""
+    assert resolve_attempts >= 1
     writes = writes or _Writes(data)
     head = data["head"]
     state = {"head": head}
@@ -714,8 +780,12 @@ async def _pipeline(
         assert {d["checked_tree"] for d in ctx.address_decisions} == {_TREE}
         # The commit and push steps between the two: the pushed commit is the branch tip and the PR head.
         state["head"] = pushed_head or head
-        for _ in range(resolve_attempts):
+        for attempt in range(resolve_attempts):
+            if attempt and between is not None:
+                between()
             result = await ResolveReviewThreadsStep().execute(ctx)
+            if attempt_results is not None:
+                attempt_results.append((result, copy.deepcopy(ctx.address_outcome)))
         for _ in range(resumed_attempts):
             record = ctx.address_cycle_state()
             assert record is not None
@@ -746,15 +816,24 @@ class TestReplayScriptedDecisions:
         command, outcome, listing = await _finish_address(tmp_path, data)
         native, ctx, result = await _pipeline(tmp_path, data, runtime, operator=operator)
 
-        # Only the already-fixed finding is answered and closed, with no push, by both routes.
-        thread_id = already_fixed.removeprefix("thread:")
+        # The already-fixed finding and the declined one (with its reason) are answered and closed, with no push, by
+        # both routes, each reply before its resolution; the finding awaiting evidence gets no write.
+        short = data["head"][:7]
+        replies = {d["ref"]: d["reply"] for d in script}
+        fixed_id, declined_id = already_fixed.removeprefix("thread:"), declined.removeprefix("thread:")
         for writes in (command, native):
-            assert [c.args[0] for c in writes.reply.await_args_list] == [thread_id]
-            assert [c.args[0] for c in writes.resolve.await_args_list] == [thread_id]
-            assert writes.reply.await_args.args[1].startswith(f"Already fixed at `{data['head'][:7]}`.")
-        assert command.reply.await_args.args[1] == native.reply.await_args.args[1]
-        # The declined finding, the one awaiting evidence, and every claim no decision named stay open, the same in
-        # both; the pipeline keeps the deliberate decisions apart from the unprocessed claims.
+            bodies = {c.args[0]: c.args[1] for c in writes.reply.await_args_list}
+            assert set(bodies) == {fixed_id, declined_id}
+            assert bodies[fixed_id].startswith(f"Already fixed at `{short}`.")
+            assert bodies[declined_id].startswith(f"Declined at `{short}`: {replies[declined]}")
+            for thread in (fixed_id, declined_id):
+                assert writes.events.index(("reply", thread)) < writes.events.index(("resolve", thread))
+            assert len(writes.events) == 4
+        assert [c.args for c in command.reply.await_args_list] == [c.args for c in native.reply.await_args_list]
+        # Closing the declined thread does not make it fixed: the command reports it handled as declined.
+        assert {(h["ref"], h["status"]) for h in outcome["handled"]} >= {(declined, "declined")}
+        # The finding awaiting evidence and every claim no decision named stay open, the same in both; the pipeline
+        # keeps the deliberate decisions apart from the unprocessed claims.
         native_open = {
             item["ref"]: item["reason"]
             for kind in ("declined", "needs_input", "pending", "needs_assessment", "unprocessed", "write_failed")
@@ -762,12 +841,12 @@ class TestReplayScriptedDecisions:
         }
         reasons = {r["ref"]: r["reason"] for r in outcome["remaining"]}
         assert native_open == reasons
-        assert (reasons[declined], reasons[needs_input]) == ("declined", "needs_input")
+        assert reasons[needs_input] == "needs_input"
+        assert declined not in reasons
         assert already_fixed not in reasons
         # A summary entry restating a decided thread shares its decision, and nothing decided reads as unprocessed:
         # the unprocessed findings are exactly the listed ones no decision names, directly or through the chain of
         # findings each one repeats.
-        assert declined in {r["ref"] for r in ctx.address_outcome["declined"]}
         assert needs_input in {r["ref"] for r in ctx.address_outcome["needs_input"]}
         listed = {f["ref"]: f for f in listing["findings"]}
         named = {d["ref"] for d in script}
@@ -789,11 +868,151 @@ class TestReplayScriptedDecisions:
         # round of its own (it counts against the budget), and both list each finding with the same action.
         rows = command.summary_rows()
         assert rows == native.summary_rows()
-        replies = {d["ref"]: d["reply"] for d in script}
-        assert any(f"Declined (open): {replies[declined]}" in row for row in rows)
+        assert any(f"| Declined: {replies[declined]} |" in row for row in rows)
+        assert not any("Declined (open)" in row for row in rows)
         assert any(f"Needs input (open): {replies[needs_input]}" in row for row in rows)
         assert result.success
-        assert result.summary.startswith("Code: no change pushed. GitHub: 1 thread resolved")
+        assert result.summary.startswith(
+            "Code: no change pushed. GitHub: 1 thread resolved, 1 declined thread answered and resolved"
+        )
+
+
+@pytest.mark.usefixtures("reset_db_rows", "no_cli_provider_init", "quiet_logs")
+class TestReplayDeclinedThreads:
+    """Issue #1669: each capture's false positive is declined with its reason, answered and resolved on both routes.
+
+    The first resolution fails, as GitHub can after the reply landed: the rerun resolves the thread and posts no
+    second reply, and the cycle's one summary then reads declined.
+    """
+
+    @pytest.mark.parametrize("pr", [3659, 3688])
+    @pytest.mark.parametrize("route", ["/address-pr", "claude-code", "codex"])
+    async def test_a_declined_thread_is_answered_then_resolved_and_a_retry_only_resolves(
+        self, tmp_path: Path, pr: int, route: str
+    ) -> None:
+        data = _trusted(_fixture(pr))
+        script, declined, *_ = _SCRIPTS[pr]
+        decision = next(d for d in script if d["ref"] == declined)
+        writes = _Writes(data, record_posts=True, record_threads=True, failed_resolves=1)
+        if route == "/address-pr":
+            attempts: list[tuple[int, dict]] = []
+            _, outcome, _ = await _finish_address(
+                tmp_path, data, script=[decision], writes=writes, attempts=2, attempt_results=attempts
+            )
+            # The first attempt: the reply landed, the resolution failed, so the thread is a failed write, still open.
+            (first_code, first), _ = attempts
+            assert first_code == 1
+            assert not first["ok"]
+            assert (declined, "write_failed") in {(r["ref"], r["kind"]) for r in first["remaining"]}
+            assert {"ref": declined, "action": "resolve", "error": "resolve failed"} in first["failed"]
+            assert declined not in {h["ref"] for h in first["handled"]}
+            assert outcome["ok"]
+            assert (declined, "declined") in {(h["ref"], h["status"]) for h in outcome["handled"]}
+            assert declined not in {r["ref"] for r in outcome["remaining"]}
+        else:
+            steps: list[tuple[StepResult, dict]] = []
+            _, ctx, result = await _pipeline(
+                tmp_path, data, route, script=[decision], writes=writes, resolve_attempts=2, attempt_results=steps
+            )
+            (first, first_outcome), _ = steps
+            assert not first.success
+            assert declined in {r["ref"] for r in first_outcome["write_failed"]}
+            assert "declined thread answered and resolved" not in first.summary
+            assert result.success, result.summary
+            assert "1 declined thread answered and resolved" in result.summary
+            assert ctx.address_outcome["declined"] == []
+
+        thread = declined.removeprefix("thread:")
+        # One reply carrying the visible reason, then the failed resolution, then the retry's resolution alone.
+        assert writes.events == [("reply", thread), ("resolve", thread), ("resolve", thread)]
+        body = writes.reply.await_args.args[1]
+        assert body.startswith(f"Declined at `{data['head'][:7]}`: {decision['reply']}")
+        assert "<!-- sova-declined -->" in body
+        assert "<!-- sova-reply -->" not in body
+        # The thread closed with SOVA's declined reply is no evidence of a fix, and the cycle's summary says declined.
+        summary = (writes.updated or writes.posted)[-1]
+        assert f"| Declined: {decision['reply']} |" in summary
+        # No second round on the retry: the command rewrites the round already on the head, the pipeline posts its
+        # cycle's round once and rewrites it.
+        assert len(writes.posted) == (0 if route == "/address-pr" else 1)
+
+    async def _rerun_after(
+        self, tmp_path: Path, data: dict, route: str, decision: dict, writes: _Writes, between: Callable[[], None]
+    ) -> list[dict]:
+        """Run the declined decision twice on one head, ``between`` acting on GitHub before the rerun; return each
+        attempt's open findings (the command's ``remaining``, the pipeline's pending and failed writes)."""
+        if route == "/address-pr":
+            attempts: list[tuple[int, dict]] = []
+            await _finish_address(
+                tmp_path,
+                data,
+                script=[decision],
+                writes=writes,
+                attempts=2,
+                attempt_results=attempts,
+                between=between,
+                expect_ok=False,
+            )
+            return [outcome["remaining"] for _, outcome in attempts]
+        steps: list[tuple[StepResult, dict]] = []
+        await _pipeline(
+            tmp_path,
+            data,
+            route,
+            script=[decision],
+            writes=writes,
+            resolve_attempts=2,
+            attempt_results=steps,
+            between=between,
+        )
+        return [[*outcome["pending"], *outcome["write_failed"]] for _, outcome in steps]
+
+    @pytest.mark.parametrize("route", ["/address-pr", "claude-code", "codex"])
+    async def test_a_reviewer_reply_after_a_failed_resolve_is_reassessed_not_closed(
+        self, tmp_path: Path, route: str
+    ) -> None:
+        data = _trusted(_fixture(3688))
+        script, declined, *_ = _SCRIPTS[3688]
+        decision = next(d for d in script if d["ref"] == declined)
+        writes = _Writes(data, record_posts=True, record_threads=True, failed_resolves=1)
+        thread_id = declined.removeprefix("thread:")
+        thread = next(t for t in data["threads"] if t["id"] == thread_id)
+        reviewer = thread["comments"]["nodes"][0]["author"]["login"]
+
+        def push_back() -> None:
+            # The reply landed, the resolve failed, and the reviewer answers SOVA's decline before the rerun.
+            sova_reply = thread["lastComment"]["nodes"][-1]
+            pushback = {"databaseId": 99, "body": "The date is still wrong in b.py.", "author": {"login": reviewer}}
+            thread["lastComment"] = {"nodes": [sova_reply, pushback]}
+
+        remaining = await self._rerun_after(tmp_path, data, route, decision, writes, push_back)
+
+        # One reply and the failed resolve from the first attempt; the rerun writes nothing to the thread.
+        assert writes.events == [("reply", thread_id), ("resolve", thread_id)]
+        assert not thread["isResolved"]
+        assert declined in {r["ref"] for r in remaining[-1]}
+
+    @pytest.mark.parametrize("route", ["/address-pr", "claude-code", "codex"])
+    async def test_a_thread_reopened_after_the_declined_close_stays_open_on_a_rerun(
+        self, tmp_path: Path, route: str
+    ) -> None:
+        data = _trusted(_fixture(3688))
+        script, declined, *_ = _SCRIPTS[3688]
+        decision = next(d for d in script if d["ref"] == declined)
+        writes = _Writes(data, record_posts=True, record_threads=True)
+        thread_id = declined.removeprefix("thread:")
+        thread = next(t for t in data["threads"] if t["id"] == thread_id)
+
+        def reopen() -> None:
+            # A person reopens the closed thread without a comment: SOVA's declined reply stays its last word.
+            thread.update(isResolved=False, resolvedBy=None)
+
+        remaining = await self._rerun_after(tmp_path, data, route, decision, writes, reopen)
+
+        assert declined not in {r["ref"] for r in remaining[0]}
+        assert writes.events == [("reply", thread_id), ("resolve", thread_id)]
+        assert not thread["isResolved"]
+        assert (declined, "pending") in {(r["ref"], r.get("kind", "pending")) for r in remaining[-1]}
 
 
 # Run 347 on #3688: the two decisions the agent made about Fullsend's findings before the stream failed.
@@ -820,10 +1039,13 @@ class TestUnfamiliarReviewerDecisions:
             tmp_path, data, runtime, script=[fix, *_SCRIPT_347[:1]], operator=True, pushed_head=pushed
         )
 
-        thread = _EXPORTER.removeprefix("thread:")
-        assert [c.args[0] for c in writes.resolve.await_args_list] == [thread]
-        assert writes.reply.await_args.args[1].startswith(f"Addressed in `{pushed[:7]}`. Kept the metrics port.")
-        assert _DATE in {r["ref"] for r in ctx.address_outcome["declined"]}
+        thread, date = _EXPORTER.removeprefix("thread:"), _DATE.removeprefix("thread:")
+        assert {c.args[0] for c in writes.resolve.await_args_list} == {thread, date}
+        bodies = {c.args[0]: c.args[1] for c in writes.reply.await_args_list}
+        assert bodies[thread].startswith(f"Addressed in `{pushed[:7]}`. Kept the metrics port.")
+        # The declined finding beside it is answered with its reason on the same head, and never as fixed.
+        assert bodies[date].startswith(f"Declined at `{pushed[:7]}`: The date is correct")
+        assert ctx.address_outcome["declined"] == []
         assert result.success
 
     async def test_a_fix_reported_without_a_push_stays_open(self, tmp_path: Path) -> None:
@@ -837,11 +1059,12 @@ class TestUnfamiliarReviewerDecisions:
     @pytest.mark.parametrize("failed_posts", [0, 1])
     # A retry on the same context, or a resumed run whose fresh context finds the posted summary on GitHub.
     @pytest.mark.parametrize(("resolve_attempts", "resumed_attempts"), [(3, 0), (1, 2)])
-    async def test_run_347s_decisions_are_kept_open_and_summarized_once(
+    async def test_run_347s_decisions_are_written_once_and_summarized_once(
         self, tmp_path: Path, runtime: str, failed_posts: int, resolve_attempts: int, resumed_attempts: int
     ) -> None:
         data = _fixture(3688)
-        writes = _Writes(data, record_posts=True, failed_posts=failed_posts)
+        writes = _Writes(data, record_posts=True, failed_posts=failed_posts, record_threads=True)
+        attempts: list[tuple[StepResult, dict]] = []
         writes, ctx, result = await _pipeline(
             tmp_path,
             data,
@@ -851,21 +1074,29 @@ class TestUnfamiliarReviewerDecisions:
             writes=writes,
             resolve_attempts=resolve_attempts,
             resumed_attempts=resumed_attempts,
+            attempt_results=attempts,
         )
 
+        # Only the attempt that resolved the declined thread counts it; a later attempt claims none of that work.
+        later = [step.summary for step, _ in attempts[1:]] + ([result.summary] if resumed_attempts else [])
+        assert all("declined thread answered and resolved" not in summary for summary in later)
         assert [(d["ref"], d["status"]) for d in ctx.address_decisions] == [
             (_DATE, "declined"),
             (_EXPORTER, "needs_input"),
         ]
         # Fullsend's report restates each inline finding: the restating entry shares its thread's decision.
-        assert {r["ref"] for r in ctx.address_outcome["declined"]} == {_DATE, "comment:7417385926#f_9cf41b0e7b136146"}
+        assert ctx.address_outcome["declined"] == []
         assert {r["ref"] for r in ctx.address_outcome["needs_input"]} == {
             _EXPORTER,
             "comment:7417385926#f_978eb1052398bebd",
         }
-        # Both stay open: no reply or resolution, and one summary for the cycle however often it is retried.
-        writes.reply.assert_not_awaited()
-        writes.resolve.assert_not_awaited()
+        # The declined date finding is answered with its reason and resolved once, however often the cycle is
+        # retried; the one awaiting evidence stays open. One summary for the cycle, which still reads declined.
+        date = _DATE.removeprefix("thread:")
+        assert writes.events == [("reply", date), ("resolve", date)]
+        assert "The date is correct: the schema was cached on 2026-12-04." in writes.reply.await_args.args[1]
         assert len(writes.posted) == 1
+        summary = (writes.updated or writes.posted)[-1]
+        assert "| Declined: The date is correct: the schema was cached on 2026-12-04. |" in summary
         assert ctx.address_summary_posted
         assert result.success

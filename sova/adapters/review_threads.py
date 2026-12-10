@@ -34,6 +34,7 @@ from sova.utils.review_markers import (
     SOVA_VERDICT_MARKER_RE,
     format_address_summary,
     parse_cycle_id,
+    parse_declined_closed,
     parse_handled_refs,
 )
 from sova.utils.shell import run
@@ -46,6 +47,10 @@ log = get_logger(component="adapters.review_threads")
 # Hidden marker every SOVA thread reply carries: a rerun that finds it on a thread's last comment retries only
 # the resolution, so a reply that landed before a failed resolve is never posted twice.
 REPLY_MARKER = "<!-- sova-reply -->"
+# A declined thread's reply: SOVA's word on the thread, never evidence that the finding was fixed.
+DECLINED_MARKER = "<!-- sova-declined -->"
+# Either kind of SOVA thread reply, for a caller asking whether SOVA has the last word rather than whether it fixed.
+_ANY_SOVA_REPLY = (REPLY_MARKER, DECLINED_MARKER)
 REPLY_MAX_CHARS = 280
 _BODY_MAX_CHARS = 2000
 # Every page of a PR's reviews; a hung gh call must not block a listing, a summary or a dismissal for good.
@@ -253,27 +258,55 @@ def _last_comment(thread: dict) -> dict:
     return (nodes[-1] or {}) if nodes else {}
 
 
-def _is_sova_reply(thread: dict, sova_login: str) -> bool:
-    """True when the thread's last comment carries :data:`REPLY_MARKER` and SOVA's own login wrote it.
+def _is_sova_reply(thread: dict, sova_login: str, *markers: str) -> bool:
+    """True when the thread's last comment carries one of ``markers`` and SOVA's own login wrote it.
 
-    The marker is visible in SOVA's source, so anyone who can comment can paste it: only its author makes it
-    SOVA's. An unknown ``sova_login`` recognizes no reply, which costs a repeated reply or a kept review,
-    never a resolution or a dismissal resting on someone else's words.
+    With no ``markers`` only :data:`REPLY_MARKER` (a fix reply) counts, so a caller asking "did SOVA state a fix
+    here?" can never read a declined reply as one; a caller that wants any SOVA reply passes
+    :data:`_ANY_SOVA_REPLY`. The marker is visible in SOVA's source, so anyone who can comment can paste it: only
+    its author makes it SOVA's. An unknown ``sova_login`` recognizes no reply, which costs a repeated reply or a
+    kept review, never a resolution or a dismissal resting on someone else's words.
     """
     last = _last_comment(thread)
-    if REPLY_MARKER not in str(last.get("body") or ""):
+    body = str(last.get("body") or "")
+    if not any(m in body for m in markers or (REPLY_MARKER,)):
         return False
     author = _bare_login((last.get("author") or {}).get("login"))
     return bool(sova_login) and author == _bare_login(sova_login)
 
 
-def thread_already_replied(thread: dict, head_sha: str | None = None, *, sova_login: str) -> bool:
+def _latest_sova_reply_kind(thread: dict, sova_login: str) -> str:
+    """The marker of SOVA's latest reply among the comments the thread query read, or "" when it read none.
+
+    Unlike :func:`_is_sova_reply` the reply need not be the last comment: a reviewer's acknowledgement after
+    SOVA's declined reply still leaves that reply as SOVA's last word on the thread. Only SOVA's own login counts.
+    """
+    if not sova_login:
+        return ""
+    login = _bare_login(sova_login)
+    for node in reversed((thread.get("lastComment") or {}).get("nodes") or []):
+        node = node or {}
+        if _bare_login((node.get("author") or {}).get("login")) != login:
+            continue
+        body = str(node.get("body") or "")
+        if DECLINED_MARKER in body:
+            return DECLINED_MARKER
+        if REPLY_MARKER in body:
+            return REPLY_MARKER
+    return ""
+
+
+def thread_already_replied(
+    thread: dict, head_sha: str | None = None, *, sova_login: str, marker: str | None = None
+) -> bool:
     """True when the thread's last comment is a SOVA reply, left by an earlier attempt that did not resolve it.
 
     With ``head_sha``, only a reply naming that head counts: a reply an earlier round left for another commit
-    does not explain this one, so the thread gets a new reply before it is resolved.
+    does not explain this one, so the thread gets a new reply before it is resolved. With ``marker``, only a reply
+    of that kind counts: a declined reply never stands in for a fix reply, nor the other way round. Without it,
+    either kind does.
     """
-    if not _is_sova_reply(thread, sova_login):
+    if not _is_sova_reply(thread, sova_login, *((marker,) if marker else _ANY_SOVA_REPLY)):
         return False
     return head_sha is None or f"`{head_sha[:7]}`" in str(_last_comment(thread).get("body") or "")
 
@@ -292,11 +325,13 @@ def _is_sova_summary(review: dict, sova_login: str) -> bool:
 
 
 def _resolved_by_sova_or_reviewer(thread: dict, sova_login: str) -> bool:
-    """True for a resolved thread whose last word is a SOVA reply, or that its own reviewer resolved.
+    """True for a resolved thread whose last word is a SOVA fix reply, or that its own reviewer resolved.
 
-    Anyone else resolving a thread (a person closing it as declined, say) is no evidence that it was fixed.
+    Anyone else resolving a thread (a person closing it as declined, say) is no evidence that it was fixed, and
+    neither is SOVA's own declined reply, whoever resolved the thread after it and whatever acknowledgement follows
+    it (:func:`_latest_sova_reply_kind`): a reviewer resolving a declined thread accepts the decline, not a fix.
     """
-    if not thread.get("isResolved"):
+    if not thread.get("isResolved") or _latest_sova_reply_kind(thread, sova_login) == DECLINED_MARKER:
         return False
     if _is_sova_reply(thread, sova_login):
         return True
@@ -347,9 +382,9 @@ def _reopened(thread: dict, sova_login: str) -> bool:
     that only thanks or confirms (the reviewer's "thanks" before the author resolved it, or a bot's "Thanks for
     the fix!" after SOVA's resolution) is no evidence the concern is back and leaves the thread closed. Only the
     thread's own reviewer reopens it, and only with a reply that is itself a claim (:func:`_reviewer_reply`). A
-    reviewer who resolved the thread themselves, or a SOVA reply as the last word, leaves it closed.
+    reviewer who resolved the thread themselves, or a SOVA reply (of either kind) as the last word, leaves it closed.
     """
-    if not thread.get("isResolved") or _is_sova_reply(thread, sova_login):
+    if not thread.get("isResolved") or _is_sova_reply(thread, sova_login, *_ANY_SOVA_REPLY):
         return False
     first = next(iter((thread.get("comments") or {}).get("nodes") or []), None) or {}
     reviewer = _bare_login((first.get("author") or {}).get("login"))
@@ -388,7 +423,7 @@ def _thread_finding(thread: dict, sova_login: str) -> ReviewFinding:
         provider_id=provider.group(1) if provider else "",
         reopened=_reopened(thread, sova_login),
         author_association=str(first.get("authorAssociation") or ""),
-        reply="" if _is_sova_reply(thread, sova_login) else _reviewer_reply(thread),
+        reply="" if _is_sova_reply(thread, sova_login, *_ANY_SOVA_REPLY) else _reviewer_reply(thread),
         followup_digest=_last_word_digest(thread, sova_login),
     )
 
@@ -400,7 +435,7 @@ def _last_word_digest(thread: dict, sova_login: str) -> str:
     or a pushback from another participant, is visible only as a new last comment: any such comment changes the
     digest (its id is part of it), an acknowledgement included, since it can hide an objection posted before it.
     """
-    if _is_sova_reply(thread, sova_login):
+    if _is_sova_reply(thread, sova_login, *_ANY_SOVA_REPLY):
         return ""
     first = next(iter((thread.get("comments") or {}).get("nodes") or []), None) or {}
     last = _last_comment(thread)
@@ -1294,9 +1329,31 @@ def _short_text(text: str, limit: int = REPLY_MAX_CHARS) -> str:
     return flat if len(flat) <= limit else flat[: limit - 3].rstrip() + "..."
 
 
+def declined_reason(text: str) -> str:
+    """A declined decision's public reason, made inert (:func:`_excerpt`), or "" when it states none.
+
+    The reason is written while reading untrusted review text, so a copied claim cannot ping anyone, link out or
+    forge a SOVA marker in the thread reply or the summary row. Hidden markers, HTML comments and collapsed blocks
+    are stripped first, so a reply made only of them (or of whitespace and punctuation) states no reason.
+    """
+    reason = _excerpt(text, REPLY_MAX_CHARS)
+    return reason if re.search(r"[^\W_]", reason) else ""
+
+
+def _has_declined_reason(disposition: Disposition) -> bool:
+    """True for a declined decision that states a reason: only such a decline may close its finding."""
+    return disposition.status == "declined" and bool(declined_reason(disposition.reply))
+
+
 def format_thread_reply(head_sha: str, *, status: str = "fixed", text: str = "") -> str:
-    """The short public reply for a verified thread; the full evidence stays in the run record."""
+    """The short public reply for a verified or declined thread; the full evidence stays in the run record.
+
+    A declined reply opens with "Declined" and carries :data:`DECLINED_MARKER` instead of :data:`REPLY_MARKER`, so it
+    is never read as evidence of a fix. Its reason is required: the caller writes no declined reply without one.
+    """
     short = head_sha[:7]
+    if status == "declined":
+        return f"Declined at `{short}`: {declined_reason(text)}\n\n{DECLINED_MARKER}"
     lead = f"Already fixed at `{short}`." if status == "already_fixed" else f"Addressed in `{short}`."
     note = _short_text(text)
     return f"{lead} {note}\n\n{REPLY_MARKER}" if note else f"{lead}\n\n{REPLY_MARKER}"
@@ -1309,6 +1366,8 @@ class ThreadWrite:
     thread_id: str
     replied: bool | None = None
     resolved: bool | None = None
+    # A declined thread SOVA resolved on this head before that someone has reopened since: left open, not written.
+    reopened: bool = False
 
     @property
     def failed(self) -> bool:
@@ -1316,23 +1375,30 @@ class ThreadWrite:
 
 
 async def reply_and_resolve(
-    replies: Iterable[tuple[str, str]],
+    replies: Iterable[tuple[str, str] | tuple[str, str, str]],
     threads: dict[str, dict],
     *,
     head_sha: str | None = None,
     github_user: str | None = None,
     sova_login: str = "",
+    settled: Collection[str] = (),
 ) -> list[ThreadWrite]:
-    """Reply to and resolve each (thread id, reply body) whose thread is still open.
+    """Reply to and resolve each (thread id, reply body[, reply marker]) whose thread is still open.
+
+    The marker (:data:`REPLY_MARKER` when omitted, or :data:`DECLINED_MARKER`) is the kind of reply the body is, stated
+    by the caller rather than read back from the body, so a retry recognizes only an earlier reply of that kind.
 
     A thread already resolved (unless its reviewer reopened it with a new claim, :func:`_reopened`), or absent,
     is skipped. A thread whose last comment already is a SOVA reply (by
-    ``sova_login``) for ``head_sha`` gets only the resolution. A failed reply leaves the thread open rather
-    than closed with no explanation, and one thread's failure, even a raised one, never stops the rest or
-    loses the record of what was already written.
+    ``sova_login``) for ``head_sha`` gets only the resolution, unless it is a declined thread an earlier call
+    already resolved on ``head_sha`` (``settled``): a person reopened it since, so it is left open
+    (:attr:`ThreadWrite.reopened`) rather than closed again without a new decision. A failed reply leaves the
+    thread open rather than closed with no explanation, and one thread's failure, even a raised one, never stops
+    the rest or loses the record of what was already written.
     """
     out: list[ThreadWrite] = []
-    for thread_id, body in replies:
+    for thread_id, body, *kind in replies:
+        marker = kind[0] if kind else REPLY_MARKER
         write = ThreadWrite(thread_id)
         out.append(write)
         thread = threads.get(thread_id)
@@ -1341,7 +1407,14 @@ async def reply_and_resolve(
             log.info("review_threads.thread_not_open", thread_id=thread_id)
             continue
         await _reply_and_resolve_one(
-            write, thread, body, head_sha=head_sha, github_user=github_user, sova_login=sova_login
+            write,
+            thread,
+            body,
+            marker=marker,
+            head_sha=head_sha,
+            github_user=github_user,
+            sova_login=sova_login,
+            settled=thread_id in settled,
         )
     return out
 
@@ -1351,17 +1424,28 @@ async def _reply_and_resolve_one(
     thread: dict,
     body: str,
     *,
+    marker: str = REPLY_MARKER,
     head_sha: str | None,
     github_user: str | None,
     sova_login: str,
+    settled: bool = False,
 ) -> None:
-    """Reply to and resolve one open thread, recording each outcome on ``write``. Never raises."""
+    """Reply to and resolve one open thread, recording each outcome on ``write``. Never raises.
+
+    ``marker`` is the kind of reply ``body`` is: only an earlier SOVA reply of that kind on ``head_sha`` stands in
+    for posting it again. ``settled`` says an earlier call on ``head_sha`` resolved this thread as declined: with
+    that reply still its last word, the thread being open again means a person reopened it, not a failed resolve.
+    """
     from sova.adapters import external_reviews
 
     thread_id = write.thread_id
     replying = True
     try:
-        if thread_already_replied(thread, head_sha, sova_login=sova_login):
+        if thread_already_replied(thread, head_sha, sova_login=sova_login, marker=marker):
+            if settled and marker == DECLINED_MARKER:
+                log.info("review_threads.declined_thread_reopened", thread_id=thread_id)
+                write.reopened = True
+                return
             log.info("review_threads.reply_already_posted", thread_id=thread_id)
         else:
             write.replied = await external_reviews.reply_to_review_thread(thread_id, body, github_user=github_user)
@@ -1402,6 +1486,7 @@ async def post_address_summary(
     handled_refs: Iterable[str] = (),
     cycle_id: str = "",
     notice: str = "",
+    declined_closed: Iterable[str] = (),
 ) -> str:
     """Post the ``sova-addressed`` summary as a COMMENT review. Returns posted, already_posted or failed.
 
@@ -1415,7 +1500,8 @@ async def post_address_summary(
 
     ``cycle_id`` names the pipeline cycle the summary belongs to: SOVA's summary already carrying it means this
     cycle's summary is on the PR (a retry or a resume whose earlier attempt posted it), so it is not posted again,
-    and a failed lookup fails too. ``notice`` is a line stated above the rows (:func:`format_address_summary`).
+    and a failed lookup fails too. ``notice`` is a line stated above the rows (:func:`format_address_summary`), and
+    ``declined_closed`` the threads SOVA resolved as declined on ``head_sha``.
     """
     round_no = 1
     try:
@@ -1446,6 +1532,7 @@ async def post_address_summary(
         handled_refs=handled_refs,
         cycle_id=cycle_id,
         notice=notice,
+        declined_closed=declined_closed,
     )
     try:
         posted = await adapter.post_pr_review(pr_number, body=body, event="COMMENT", comments=[])
@@ -1759,6 +1846,21 @@ def head_summary_handled_refs(reviews: Iterable[dict], head_sha: str, sova_login
     return parse_handled_refs(max(ours)[2])
 
 
+def head_declined_closed(reviews: Iterable[dict], head_sha: str, sova_login: str) -> set[str]:
+    """The threads SOVA's own summaries on ``head_sha`` record as answered as declined and resolved at that commit.
+
+    GitHub's thread state cannot tell a declined thread whose resolve failed from one a person reopened since:
+    both are unresolved with SOVA's declined reply as their last word. A thread named here was resolved, so it is
+    the second (:func:`reply_and_resolve`'s ``settled``).
+    """
+    closed: set[str] = set()
+    for review in reviews:
+        body = str(review.get("body") or "")
+        if _is_sova_summary(review, sova_login) and _summary_matches(body, head_sha):
+            closed |= parse_declined_closed(body)
+    return closed
+
+
 # ---------------------------------------------------------------------------
 # Bot-review dismissal
 # ---------------------------------------------------------------------------
@@ -1915,6 +2017,16 @@ _ACTIONS = {
     "needs_input": "Needs input (open)",
 }
 
+# A declined thread SOVA answered with its reason and resolved (or a claim restating one): still declined, never
+# fixed. Kept apart from ``_ACTIONS``, which maps disposition statuses only.
+_DECLINED_CLOSED_ACTION = "Declined"
+# A declined or needs-input decision on a thread someone else already resolved: still remaining work, but the row
+# must not call a resolved thread open.
+_RESOLVED_THREAD_ACTIONS = {
+    "declined": "Declined (thread already resolved)",
+    "needs_input": "Needs input (thread already resolved)",
+}
+
 
 # Why a finding stays open, as each ``FinishOutcome.remaining`` item's ``kind``: a deliberate decision, a decision
 # that no longer holds, a finding set aside for an operator's assessment, no decision at all, or a failed write.
@@ -2009,17 +2121,28 @@ def _row(finding: ReviewFinding, action: str) -> dict:
     }
 
 
+def _writes_thread(disposition: Disposition | None) -> bool:
+    """True for a decision that answers and resolves its open thread: verified, or declined with a stated reason."""
+    if disposition is None:
+        return False
+    return disposition.verified or _has_declined_reason(disposition)
+
+
 def _thread_replies(
     findings: Iterable[ReviewFinding], effective: dict[str, Disposition], head_sha: str
-) -> list[tuple[str, str]]:
-    """(thread id, reply body) for every open thread whose disposition is verified."""
-    replies: list[tuple[str, str]] = []
+) -> list[tuple[str, str, str]]:
+    """(thread id, reply body, reply marker) for each open thread verified, or declined with a reason.
+
+    A declined decision with no reason, a needs-input one and a finding with no valid decision write nothing. The
+    marker comes from the decision's status, never from the body text.
+    """
+    replies: list[tuple[str, str, str]] = []
     for finding in findings:
         disposition = effective.get(finding.ref)
-        if finding.kind == "thread" and disposition is not None and disposition.verified:
-            replies.append(
-                (finding.thread_id, format_thread_reply(head_sha, status=disposition.status, text=disposition.reply))
-            )
+        if finding.kind == "thread" and disposition is not None and _writes_thread(disposition):
+            body = format_thread_reply(head_sha, status=disposition.status, text=disposition.reply)
+            marker = DECLINED_MARKER if disposition.status == "declined" else REPLY_MARKER
+            replies.append((finding.thread_id, body, marker))
     return replies
 
 
@@ -2030,42 +2153,81 @@ def _record_finding(
     write: ThreadWrite | None,
     pending: str = "",
     pending_kind: str = "pending",
+    declined_closed: bool = False,
 ) -> str:
     """Record one finding as handled, remaining or failed in ``outcome``; return its summary action.
 
     A finding with no disposition is open: ``pending`` says why (a stale decision, an author not trusted) and
     ``pending_kind`` which of those it is, and with none it is unprocessed work. Each remaining item carries its
     ``kind`` (one of :data:`OPEN_KINDS`), so no caller reads it back from the wording of its reason.
+    ``declined_closed`` marks a declined finding whose thread SOVA answered and resolved (or a summary entry
+    restating it): it is handled as declined, never as fixed.
     """
     if disposition is None:
-        kind = pending_kind if pending else "unprocessed"
-        outcome.remaining.append(
-            {"ref": finding.ref, "kind": kind, "reason": pending or "unprocessed", "url": finding.url}
-        )
-        return f"Open: {pending}." if pending else "Open: not processed yet."
+        return _record_undecided(outcome, finding, pending, pending_kind)
+    if write is not None and write.reopened:
+        return _record_reopened(outcome, finding)
     if write is not None and write.failed:
-        step = "reply" if write.replied is False else "resolve"
-        outcome.failed.append({"ref": finding.ref, "action": step, "error": f"{step} failed"})
-        outcome.remaining.append(
-            {"ref": finding.ref, "kind": "write_failed", "reason": f"{step} failed", "url": finding.url}
+        return _record_write_failed(outcome, finding, write)
+    if declined_closed and _has_declined_reason(disposition):
+        written = write is not None and finding.kind == "thread"
+        return _record_declined_closed(
+            outcome,
+            finding.ref,
+            disposition,
+            replied=bool(written and write.replied),
+            resolved=bool(written and write.resolved),
         )
-        return f"Open: the {step} failed."
     if disposition.verified:
-        outcome.handled.append(
-            {
-                "ref": finding.ref,
-                "status": disposition.status,
-                "evidence": disposition.evidence,
-                "replied": bool(write and write.replied),
-                "resolved": bool(write and write.resolved),
-            }
-        )
-        return _ACTIONS[disposition.status].format(short=outcome.head[:7])
+        return _record_verified(outcome, finding.ref, disposition, write)
     return _record_open_decision(outcome, finding.ref, disposition, url=finding.url)
 
 
-def _record_open_decision(outcome: FinishOutcome, ref: str, disposition: Disposition, **extra: object) -> str:
-    """Record a declined or needs-input decision as remaining work; return its summary action."""
+def _record_undecided(outcome: FinishOutcome, finding: ReviewFinding, pending: str, pending_kind: str) -> str:
+    """Record a finding with no disposition as open work: pending (with its reason) or unprocessed."""
+    kind = pending_kind if pending else "unprocessed"
+    outcome.remaining.append({"ref": finding.ref, "kind": kind, "reason": pending or "unprocessed", "url": finding.url})
+    return f"Open: {pending}." if pending else "Open: not processed yet."
+
+
+def _record_reopened(outcome: FinishOutcome, finding: ReviewFinding) -> str:
+    """Record a declined thread a person reopened after SOVA resolved it as pending: its decline needs re-assessing."""
+    reason = "reopened after SOVA declined and resolved it: re-assess"
+    outcome.remaining.append({"ref": finding.ref, "kind": "pending", "reason": reason, "url": finding.url})
+    return "Open: reopened after SOVA declined it."
+
+
+def _record_write_failed(outcome: FinishOutcome, finding: ReviewFinding, write: ThreadWrite) -> str:
+    """Record a finding whose reply or resolve failed as failed and remaining; return its summary action."""
+    step = "reply" if write.replied is False else "resolve"
+    outcome.failed.append({"ref": finding.ref, "action": step, "error": f"{step} failed"})
+    outcome.remaining.append(
+        {"ref": finding.ref, "kind": "write_failed", "reason": f"{step} failed", "url": finding.url}
+    )
+    return f"Open: the {step} failed."
+
+
+def _record_verified(outcome: FinishOutcome, ref: str, disposition: Disposition, write: ThreadWrite | None) -> str:
+    """Record a verified decision as handled, with what this call wrote to its thread; return its summary action."""
+    outcome.handled.append(
+        {
+            "ref": ref,
+            "status": disposition.status,
+            "evidence": disposition.evidence,
+            "replied": bool(write and write.replied),
+            "resolved": bool(write and write.resolved),
+        }
+    )
+    return _ACTIONS[disposition.status].format(short=outcome.head[:7])
+
+
+def _record_open_decision(
+    outcome: FinishOutcome, ref: str, disposition: Disposition, *, thread_resolved: bool = False, **extra: object
+) -> str:
+    """Record a declined or needs-input decision as remaining work; return its summary action.
+
+    ``thread_resolved`` names a thread someone else already resolved: its row says so instead of "(open)".
+    """
     outcome.remaining.append(
         {
             "ref": ref,
@@ -2075,9 +2237,41 @@ def _record_open_decision(outcome: FinishOutcome, ref: str, disposition: Disposi
             **extra,
         }
     )
-    # The evidence stays in the run record; only the optional short reply note is public.
-    note = _short_text(disposition.reply, 100)
-    return f"{_ACTIONS[disposition.status]}: {note}" if note else f"{_ACTIONS[disposition.status]}."
+    # The evidence stays in the run record; only the optional short reply note is public, made inert.
+    note = _excerpt(disposition.reply, 100)
+    label = (_RESOLVED_THREAD_ACTIONS if thread_resolved else _ACTIONS)[disposition.status]
+    return f"{label}: {note}" if note else f"{label}."
+
+
+def _record_declined_closed(
+    outcome: FinishOutcome,
+    ref: str,
+    disposition: Disposition,
+    *,
+    replied: bool = False,
+    resolved: bool = False,
+    **extra: object,
+) -> str:
+    """Record a declined finding whose thread SOVA closed with its reason as handled; return its summary action.
+
+    It is handled with its ``declined`` status, never as a fix: dismissal and verification still read the decision.
+    Like a verified entry it always carries ``replied`` and ``resolved`` (what this call wrote to the thread, False
+    for a summary claim or a thread closed earlier), and ``thread`` says whether the ref names a review thread.
+    """
+    outcome.handled.append(
+        {
+            "ref": ref,
+            "status": "declined",
+            "evidence": disposition.evidence,
+            "replied": replied,
+            "resolved": resolved,
+            "thread": ref.startswith(_THREAD_REF_PREFIX),
+            **extra,
+        }
+    )
+    note = _excerpt(disposition.reply, 100)
+    action = _DECLINED_CLOSED_ACTION
+    return f"{action}: {note}" if note else f"{action}."
 
 
 def _record_repeat_failed(outcome: FinishOutcome, finding: ReviewFinding) -> str:
@@ -2096,6 +2290,7 @@ def _open_finding_action(
     blocked: set[str],
     pending: str = "",
     pending_kind: str = "pending",
+    declined_closed: bool = False,
 ) -> str:
     """Record one open finding's outcome and return its summary action, adding it to ``blocked`` on a failed write.
 
@@ -2106,7 +2301,7 @@ def _open_finding_action(
         return _record_repeat_failed(outcome, finding)
     if write is not None and write.failed:
         blocked.add(finding.ref)
-    return _record_finding(outcome, finding, disposition, write, pending, pending_kind)
+    return _record_finding(outcome, finding, disposition, write, pending, pending_kind, declined_closed)
 
 
 def _record_open(
@@ -2116,15 +2311,20 @@ def _record_open(
     written: Iterable[ThreadWrite],
     pending: dict[str, str],
     assessment: Collection[str] = (),
+    declined: _DeclinedThreads | None = None,
 ) -> tuple[list[dict], set[str], set[str]]:
     """Record every open finding; return the summary rows, the blocked refs and the verified body claims.
 
     A duplicate gets its own summary row only when its outcome differs from the original's, and follows the
-    nearest pending reason down its chain of originals when it has none of its own.
+    nearest pending reason down its chain of originals when it has none of its own. A declined thread this call
+    answered and resolved is handled as declined, and so is a declined entry repeating it or one SOVA closed as
+    declined earlier (``declined``), whatever order the snapshot lists them in (:func:`_closed_declined_refs`).
     """
+    declined = declined or _DeclinedThreads()
     findings = list(findings)
     by_ref = {f.ref: f for f in findings}
     writes = {w.thread_id: w for w in written}
+    closed = _closed_declined_refs(findings, effective, writes, declined)
     actions: dict[str, str] = {}
     rows: list[dict] = []
     blocked: set[str] = set()
@@ -2132,10 +2332,9 @@ def _record_open(
     for finding in findings:
         write = writes.get(finding.thread_id) if finding.kind == "thread" else None
         disposition = effective.get(finding.ref)
-        reason_ref = next((r for r in _duplicate_chain(finding, by_ref) if pending.get(r)), "")
-        reason = pending.get(reason_ref, "")
-        kind = "needs_assessment" if reason_ref in assessment else "pending"
-        action = _open_finding_action(outcome, finding, disposition, write, blocked, reason, kind)
+        reason, kind = _pending_reason(finding, by_ref, pending, assessment)
+        closes = finding.ref in closed
+        action = _open_finding_action(outcome, finding, disposition, write, blocked, reason, kind, closes)
         actions[finding.ref] = action
         verified_claim = finding.kind in ("summary", "handoff") and disposition is not None and disposition.verified
         if verified_claim and finding.ref not in blocked:
@@ -2143,6 +2342,154 @@ def _record_open(
         if not finding.duplicate_of or action != actions.get(finding.duplicate_of):
             rows.append(_row(finding, action))
     return rows, blocked, handled_claims
+
+
+def _pending_reason(
+    finding: ReviewFinding,
+    by_ref: dict[str, ReviewFinding],
+    pending: dict[str, str],
+    assessment: Collection[str],
+) -> tuple[str, str]:
+    """The nearest pending reason down ``finding``'s chain of originals, and its kind (empty when none applies)."""
+    reason_ref = next((r for r in _duplicate_chain(finding, by_ref) if pending.get(r)), "")
+    kind = "needs_assessment" if reason_ref in assessment else "pending"
+    return pending.get(reason_ref, ""), kind
+
+
+def _closes_declined(
+    finding: ReviewFinding,
+    disposition: Disposition | None,
+    write: ThreadWrite | None,
+    declined: _DeclinedThreads,
+    closed: Collection[str],
+) -> bool:
+    """Whether a declined ``finding`` is closed: its thread resolved now, or a summary entry restating a closed one.
+
+    Only a decline with a stated reason closes anything: a reasonless one stays remaining work.
+    """
+    if disposition is None or not _has_declined_reason(disposition):
+        return False
+    if finding.kind == "thread":
+        return write is not None and bool(write.resolved)
+    target = finding.duplicate_of or declined.followers.get(finding.ref, "")
+    return target in closed
+
+
+def _closed_declined_refs(
+    findings: list[ReviewFinding],
+    effective: dict[str, Disposition],
+    writes: dict[str, ThreadWrite],
+    declined: _DeclinedThreads,
+) -> set[str]:
+    """Every ref closed as declined: threads SOVA closed earlier or in this call, and the entries restating them.
+
+    Worked out before any finding is recorded and repeated until nothing changes, so a summary entry listed ahead of
+    the thread it restates (or of the entry it duplicates) is closed all the same.
+    """
+    closed = set(declined.closed)
+    changed = True
+    while changed:
+        changed = False
+        for finding in findings:
+            if finding.ref in closed:
+                continue
+            write = writes.get(finding.thread_id) if finding.kind == "thread" else None
+            if _closes_declined(finding, effective.get(finding.ref), write, declined, closed):
+                closed.add(finding.ref)
+                changed = True
+    return closed
+
+
+@dataclass(frozen=True)
+class _DeclinedThreads:
+    """The threads SOVA already closed as declined, and the summary claims restating one of them.
+
+    ``closed`` holds the refs of resolved, not reopened threads whose latest SOVA reply is its declined reply
+    (:func:`_declined_close`), and ``followers`` maps each summary claim, open or retired, that restates one of them
+    to that thread's ref.
+    """
+
+    closed: frozenset[str] = frozenset()
+    followers: dict[str, str] = field(default_factory=dict)
+
+
+def _declined_close(thread: dict, sova_login: str) -> bool:
+    """True for a resolved, not reopened thread whose latest SOVA reply is SOVA's declined reply.
+
+    The declined reply need not be the last comment: a reviewer's acknowledgement after it leaves the thread closed
+    as declined (:func:`_reopened` reads only a new claim as reopening). A later SOVA fix reply supersedes it. Only
+    the comments the thread query reads (its last few) are searched (:func:`_latest_sova_reply_kind`).
+    """
+    if _is_open(thread, sova_login) or not thread.get("isResolved"):
+        return False
+    return _latest_sova_reply_kind(thread, sova_login) == DECLINED_MARKER
+
+
+def _declined_threads(snapshot: ReviewSnapshot) -> _DeclinedThreads:
+    """The threads SOVA closed as declined in an earlier call, and the summary claims restating each one."""
+    login = snapshot.sova_login
+    closed = frozenset(
+        f"{_THREAD_REF_PREFIX}{thread_id}"
+        for thread_id, thread in snapshot.threads.items()
+        if thread_id and _declined_close(thread, login)
+    )
+    if not closed:
+        return _DeclinedThreads()
+    threads = [_thread_finding(t, login) for thread_id, t in snapshot.threads.items() if thread_id]
+    followers: dict[str, str] = {}
+    for finding in (*snapshot.findings, *snapshot.retired):
+        if finding.kind == "summary" and not finding.duplicate_of:
+            target = _restated_thread(finding, threads)
+            if target in closed:
+                followers[finding.ref] = target
+    return _DeclinedThreads(closed, followers)
+
+
+def _inherit_declined(
+    effective: dict[str, Disposition],
+    declined: _DeclinedThreads,
+    dispositions: Iterable[Disposition],
+    pending: Collection[str],
+    findings: Iterable[ReviewFinding] = (),
+) -> None:
+    """Give an open summary claim with no decision of its own the declined decision of the closed thread it restates.
+
+    A summary claim follows its thread through ``duplicate_of`` only while the thread is open: once SOVA closed the
+    thread as declined, a rerun on the same head still records the claim as declined, never as unprocessed. The
+    restored decision then passes down ``findings``' duplicate chains, as :func:`effective_dispositions` would pass
+    it: an entry duplicating such a claim inherits it too. A claim or thread whose decision no longer holds
+    (``pending``) inherits nothing and passes nothing on, and an explicit decision on the way stops the walk.
+    """
+    by_ref = {d.ref: d for d in dispositions}
+    restored: dict[str, Disposition] = {}
+    for ref, target in declined.followers.items():
+        decision = by_ref.get(target)
+        if ref in effective or ref in pending or target in pending or decision is None:
+            continue
+        if decision.status == "declined":
+            effective[ref] = restored[ref] = decision
+    if restored:
+        _pass_down_restored(effective, restored, by_ref, pending, list(findings))
+
+
+def _pass_down_restored(
+    effective: dict[str, Disposition],
+    restored: dict[str, Disposition],
+    explicit: Collection[str],
+    pending: Collection[str],
+    findings: list[ReviewFinding],
+) -> None:
+    """Give each undecided finding the restored decision its duplicate chain reaches first."""
+    by_finding = {f.ref: f for f in findings}
+    for finding in findings:
+        if finding.ref in effective:
+            continue
+        for ref in _duplicate_chain(finding, by_finding):
+            if ref in pending or ref in explicit:
+                break
+            if ref in restored:
+                effective[finding.ref] = restored[ref]
+                break
 
 
 async def apply_dispositions(
@@ -2179,16 +2526,31 @@ async def apply_dispositions(
         round_ctx = RoundContext()
     outcome = FinishOutcome(head=head_sha, ci=ci)
     effective = effective_dispositions(snapshot.findings, dispositions, round_ctx.pending)
+    declined = _declined_threads(snapshot)
+    _inherit_declined(effective, declined, dispositions, round_ctx.pending, snapshot.findings)
     replies = _thread_replies(snapshot.findings, effective, head_sha)
+    settled = head_declined_closed(snapshot.reviews, head_sha, snapshot.sova_login)
     written = await reply_and_resolve(
-        replies, snapshot.threads, head_sha=head_sha, github_user=github_user, sova_login=snapshot.sova_login
+        replies,
+        snapshot.threads,
+        head_sha=head_sha,
+        github_user=github_user,
+        sova_login=snapshot.sova_login,
+        settled=settled,
     )
+    declined_ids = {thread_id for thread_id, _body, marker in replies if marker == DECLINED_MARKER}
+    settled |= {w.thread_id for w in written if w.resolved and w.thread_id in declined_ids}
     rows, blocked, handled_claims = _record_open(
-        outcome, snapshot.findings, effective, written, round_ctx.pending, round_ctx.assessment
+        outcome, snapshot.findings, effective, written, round_ctx.pending, round_ctx.assessment, declined
     )
 
     closed_rows, replied_now = await _record_closed(
-        outcome, snapshot, dispositions, github_user=github_user, reply_on_closed=round_ctx.reply_on_closed
+        outcome,
+        snapshot,
+        dispositions,
+        github_user=github_user,
+        reply_on_closed=round_ctx.reply_on_closed,
+        declined=declined,
     )
     rows.extend(closed_rows)
     retired = {f.ref for f in snapshot.retired}
@@ -2205,6 +2567,7 @@ async def apply_dispositions(
         handled=handled_claims,
         unverified={d.ref for d in dispositions if not d.verified},
         round_ctx=round_ctx,
+        declined_closed=settled,
     )
     if allow_dismiss and still_head is not None and not await still_head():
         outcome.kept_reviews = [{"review_id": r, "reason": "the PR head moved during the call"} for r in allow_dismiss]
@@ -2238,6 +2601,7 @@ async def _publish_summary(
     handled: set[str],
     unverified: set[str],
     round_ctx: RoundContext,
+    declined_closed: Collection[str] = (),
 ) -> str:
     """Post this round's summary, or rewrite the one SOVA already posted for it. Returns posted, updated or failed.
 
@@ -2254,6 +2618,9 @@ async def _publish_summary(
     write failed or the run died): it is rewritten and re-anchored to ``head_sha``, whatever else the call says, so a
     retried or resumed cycle never posts a second marker. Otherwise ``round_ctx.new_round`` (a cycle that pushed
     nothing) posts a round of its own even on a head an earlier cycle's summary names.
+
+    ``declined_closed`` (the threads SOVA resolved as declined on ``head_sha``, this call or earlier) rides in the
+    summary's ``sova-declined-closed`` marker, so a later rerun on this head respects a person reopening one.
     """
     pushed, docs_only, new_round = round_ctx.pushed, round_ctx.docs_only, round_ctx.new_round
     ours = [r for r in snapshot.reviews if _is_sova_summary(r, snapshot.sova_login) and isinstance(r.get("id"), int)]
@@ -2280,6 +2647,7 @@ async def _publish_summary(
             docs_only=docs_only,
             handled_refs=handled,
             cycle_id=round_ctx.cycle_id,
+            declined_closed=declined_closed,
         )
     target = ours[position]
     # A claim this call left pending (its decision no longer holds) or declined is never carried forward. On a
@@ -2297,6 +2665,7 @@ async def _publish_summary(
         docs_only=docs_only,
         handled_refs=handled | kept,
         cycle_id=round_ctx.cycle_id or parse_cycle_id(bodies[position]),
+        declined_closed=declined_closed,
     )
     return await _update_summary(repo, pr_number, target["id"], body, github_user)
 
@@ -2321,17 +2690,22 @@ async def _closed_action(
     github_user: str | None,
     replied: set[str],
     reply_on_closed: bool = True,
+    declined_closed: bool = False,
 ) -> str:
     """Record one closed finding's disposition and return its summary action.
 
-    ``thread`` is the resolved thread to reply on (its last word is not a SOVA reply), else ``None``; a reply
+    ``thread`` is the resolved thread to reply on (its last word is not a SOVA fix reply), else ``None``; a reply
     that lands adds the ref to ``replied``. With ``reply_on_closed=False`` such a thread (one a person resolved) is
-    only recorded as already resolved: nothing is written to it.
+    only recorded as already resolved: nothing is written to it. ``declined_closed`` marks a thread SOVA closed as
+    declined, or a claim restating one: a declined decision on it is handled as declined, and nothing is written.
     """
     note = "reported in an earlier round" if earlier_round else "thread already resolved"
     entry = {"ref": d.ref, "status": d.status, "evidence": d.evidence, "note": note}
+    if declined_closed and _has_declined_reason(d):
+        return _record_declined_closed(outcome, d.ref, d, note=note)
     if not d.verified:
-        return _record_open_decision(outcome, d.ref, d, note=note)
+        on_thread = not earlier_round and d.ref.startswith(_THREAD_REF_PREFIX)
+        return _record_open_decision(outcome, d.ref, d, thread_resolved=on_thread, note=note)
     if earlier_round:
         outcome.handled.append(entry)
         return "Already reported as fixed."
@@ -2350,6 +2724,15 @@ async def _closed_action(
     return _ACTIONS[d.status].format(short=outcome.head[:7])
 
 
+def _closed_target(
+    snapshot: ReviewSnapshot, retired: dict[str, ReviewFinding], ref: str
+) -> tuple[dict | None, ReviewFinding | None]:
+    """The resolved thread a closed finding's ``ref`` names (if any), and the finding its summary row describes."""
+    thread = snapshot.threads.get(ref.removeprefix(_THREAD_REF_PREFIX)) if ref.startswith(_THREAD_REF_PREFIX) else None
+    finding = retired.get(ref) or (_thread_finding(thread, snapshot.sova_login) if thread else None)
+    return thread, finding
+
+
 async def _record_closed(
     outcome: FinishOutcome,
     snapshot: ReviewSnapshot,
@@ -2357,15 +2740,19 @@ async def _record_closed(
     *,
     github_user: str | None,
     reply_on_closed: bool = True,
+    declined: _DeclinedThreads | None = None,
 ) -> tuple[list[dict], set[str]]:
     """Record the dispositions of findings that are no longer open; return their summary rows and the replied refs.
 
     A thread resolved by an earlier run or a person, or a body claim an earlier round's summary verified. A
-    verified decision on a resolved thread whose last word is not a SOVA reply gets the one short reply (never
+    verified decision on a resolved thread whose last word is not a SOVA fix reply gets the one short reply (never
     a re-resolve), so the fix is stated on the thread and the thread counts as verified for dismissal; until that
-    reply lands, a thread someone else closed does not. A declined or needs-input decision is remaining work
-    wherever the finding stands. ``reply_on_closed=False`` (the pipeline) writes nothing to a resolved thread.
+    reply lands, a thread someone else closed does not. A declined decision on a thread SOVA closed as declined
+    (``declined``), or on a claim restating one, is handled as declined; any other declined or needs-input decision
+    is remaining work wherever the finding stands. ``reply_on_closed=False`` (the pipeline) writes nothing to a
+    resolved thread.
     """
+    declined = declined or _DeclinedThreads()
     open_refs = {f.ref for f in snapshot.findings}
     retired = {f.ref: f for f in snapshot.retired}
     rows: list[dict] = []
@@ -2373,10 +2760,10 @@ async def _record_closed(
     for d in dispositions:
         if d.ref in open_refs:
             continue
-        is_thread_ref = d.ref.startswith(_THREAD_REF_PREFIX)
-        thread = snapshot.threads.get(d.ref.removeprefix(_THREAD_REF_PREFIX)) if is_thread_ref else None
-        finding = retired.get(d.ref) or (_thread_finding(thread, snapshot.sova_login) if thread else None)
-        reply_thread = thread if thread is not None and not _is_sova_reply(thread, snapshot.sova_login) else None
+        thread, finding = _closed_target(snapshot, retired, d.ref)
+        # Only a SOVA fix reply stands for a fix: a thread SOVA closed as declined still gets a later fix's reply.
+        fix_replied = thread is not None and _is_sova_reply(thread, snapshot.sova_login, REPLY_MARKER)
+        reply_thread = None if fix_replied else thread
         action = await _closed_action(
             outcome,
             d,
@@ -2385,6 +2772,8 @@ async def _record_closed(
             github_user=github_user,
             replied=replied,
             reply_on_closed=reply_on_closed,
+            declined_closed=_has_declined_reason(d)
+            and (d.ref in declined.closed or declined.followers.get(d.ref, "") in declined.closed),
         )
         if finding is not None:
             rows.append(_row(finding, action))

@@ -25,6 +25,12 @@ Two markers exist:
   and names the review-body claims it recorded as verified (fixed or already
   fixed). A later round retires exactly those claims; a declined, uncertain or
   unprocessed claim stays listed.
+* ``<!-- sova-declined-closed: <thread id> ... -->`` names the review threads
+  SOVA answered as declined and resolved on the summary's head. A rerun on that
+  head finds SOVA's declined reply as the last word of an unresolved thread in
+  two cases GitHub's thread state cannot tell apart: the earlier resolve failed
+  (retry it) or a person reopened the thread since (leave it open). A thread
+  this marker names was resolved, so it is the second.
 """
 
 from __future__ import annotations
@@ -66,6 +72,10 @@ _HANDLED_REF_RE = re.compile(
     r"|comment:\d{1,20}(?:#\d{1,9})?@[0-9a-f]{8}|comment:\d{1,20}#[A-Za-z_][\w-]{0,63}"
     r"|handoff:[0-9a-f]{12}"
 )
+
+# Names the review threads (GraphQL node ids) SOVA answered as declined and resolved on the summary's head.
+SOVA_DECLINED_CLOSED_MARKER_RE = re.compile(r"<!--\s*sova-declined-closed:([^<>]*)-->", re.IGNORECASE)
+_THREAD_NODE_ID_RE = re.compile(r"[A-Za-z0-9_=-]{1,128}")
 
 # A git object id: 7 to 40 hex digits. Shared with sova.roles._review_format so
 # both markers accept exactly the same anchor.
@@ -138,6 +148,20 @@ def parse_cycle_id(body: str) -> str:
     return marker.group(1) if marker else ""
 
 
+def declined_closed_marker(thread_ids: Iterable[str]) -> str:
+    """The ``sova-declined-closed`` marker naming ``thread_ids`` (only well-formed node ids), or "" for none."""
+    valid = sorted({str(t) for t in thread_ids if _THREAD_NODE_ID_RE.fullmatch(str(t))})
+    return f"<!-- sova-declined-closed: {' '.join(valid)} -->" if valid else ""
+
+
+def parse_declined_closed(body: str) -> set[str]:
+    """The thread ids every ``sova-declined-closed`` marker in ``body`` names."""
+    ids: set[str] = set()
+    for marker in SOVA_DECLINED_CLOSED_MARKER_RE.finditer(body):
+        ids.update(t for t in marker.group(1).split() if _THREAD_NODE_ID_RE.fullmatch(t))
+    return ids
+
+
 def parse_handled_refs(body: str) -> set[str]:
     """The claim refs every ``sova-handled`` marker in ``body`` names."""
     refs: set[str] = set()
@@ -201,6 +225,7 @@ def format_address_summary(
     handled_refs: Iterable[str] = (),
     cycle_id: str = "",
     notice: str = "",
+    declined_closed: Iterable[str] = (),
 ) -> str:
     """Format the summary body an address cycle posts after pushing its fixes.
 
@@ -216,7 +241,9 @@ def format_address_summary(
     ``docs_only`` says the push carried deferred documentation only, which a caller states only when it knows.
     ``handled_refs`` are the review-body claims this summary verified, closed by a hidden ``sova-handled`` marker.
     ``cycle_id`` names the pipeline cycle the summary belongs to (:func:`cycle_marker`), and ``notice`` is a line
-    SOVA states above the rows, such as why a cycle's decisions could not be applied yet.
+    SOVA states above the rows, such as why a cycle's decisions could not be applied yet. ``declined_closed`` are
+    the review threads SOVA answered as declined and resolved on ``head_sha`` (a hidden ``sova-declined-closed``
+    marker).
     A row with no ``action`` of an unpushed cycle is open, never "Addressed": nothing reached the branch.
     """
     short = head_sha[:7] if head_sha else None
@@ -236,6 +263,9 @@ def format_address_summary(
             for i, f in enumerate(findings, start=1)
         )
     lines.extend(_summary_footer(ci_line, handled_refs, cycle_id))
+    closed = declined_closed_marker(declined_closed)
+    if closed:
+        lines.extend(["", closed])
     return "\n".join(lines)
 
 
