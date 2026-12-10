@@ -3047,7 +3047,12 @@ class TestSqliteForeignKeys:
         await _enable_sqlite_wal(engine)
 
         async with engine.begin() as conn:
-            await conn.execute(text("INSERT INTO workflow_definitions (id, name, graph_json) VALUES (1, 'wf', '{}')"))
+            await conn.execute(
+                text(
+                    "INSERT INTO workflow_definitions (id, name, graph_json, input_states, created_at, updated_at) "
+                    "VALUES (1, 'wf', '{}', '[]', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                )
+            )
             await conn.execute(text("INSERT INTO task_runs (id, workflow_definition_id) VALUES (1, 1)"))
 
         async with engine.begin() as conn:
@@ -4052,63 +4057,598 @@ async def test_migration_035_adds_lifecycle_columns_keeping_rows(tmp_path) -> No
         raw.close()
 
 
+def _sqlite_master(db_path: Path) -> list[tuple]:
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(str(db_path))) as raw:
+        return raw.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").fetchall()
+
+
+def _seed_049_nulls_and_orphans(db_path: Path) -> None:
+    """Rows a 049 database can hold and 050 must repair: NULLs in tightened columns, references to missing rows."""
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(str(db_path))) as raw, raw:
+        raw.execute(
+            "INSERT INTO issue_lifecycles (id, issue_number, created_at, updated_at) VALUES (1, '7', NULL, NULL)"
+        )
+        raw.execute("INSERT INTO task_runs (id, branch_name, lifecycle_id) VALUES (1, NULL, 1)")
+        raw.execute("INSERT INTO task_runs (id, branch_name, lifecycle_id) VALUES (2, 'b', 999)")
+        raw.execute(
+            "INSERT INTO step_executions (id, task_run_id, step_name, duration_ms) VALUES (1, 1, 'develop', NULL)"
+        )
+        raw.execute("INSERT INTO step_executions (id, task_run_id, step_name) VALUES (2, 77, 'develop')")
+        raw.execute(
+            "INSERT INTO failure_records (id, task_run_id, step_name, failure_type, message, context, resolved) "
+            "VALUES (1, 1, 'develop', 'exception', 'm', NULL, NULL)"
+        )
+        raw.execute(
+            "INSERT INTO failure_records (id, task_run_id, step_name, failure_type, message) "
+            "VALUES (2, 77, 'develop', 'exception', 'm')"
+        )
+        raw.execute("INSERT INTO cost_records (id, task_run_id, phase, model) VALUES (1, 77, 'develop', NULL)")
+        # Orphans under keys the chain already had (the real database held 50, all for one missing run).
+        raw.execute("INSERT INTO output_lines (id, task_run_id, line_number, text) VALUES (1, 1, 1, 'kept')")
+        raw.execute("INSERT INTO output_lines (id, task_run_id, line_number, text) VALUES (2, 77, 1, 'orphan')")
+        raw.execute(
+            "INSERT INTO resource_samples (id, task_run_id, sampled_at, memory_rss_bytes, memory_vms_bytes) "
+            "VALUES (1, 77, CURRENT_TIMESTAMP, 0, 0)"
+        )
+        raw.execute("INSERT INTO lifecycle_phases (id, lifecycle_id, phase, task_run_id) VALUES (1, 1, 'develop', 77)")
+        raw.execute("INSERT INTO lifecycle_phases (id, lifecycle_id, phase) VALUES (2, 999, 'develop')")
+        raw.execute(
+            "INSERT INTO task_assessments (id, issue_number, suitability, confidence, reasoning, missing_context) "
+            "VALUES (1, '7', 'ready', 0.9, NULL, NULL)"
+        )
+
+
+class TestMigration050:
+    """050 reconciles a chain-built database with the ORM (issue #1678); the schema itself is TestSchemaDriftGuard's."""
+
+    def test_revision_chain(self) -> None:
+        mod = _import_migration("050")
+
+        assert (mod.revision, mod.down_revision) == ("050", "049")
+
+    async def test_backfills_nulls_and_clears_orphans_keeping_other_rows(self, tmp_path) -> None:
+        import asyncio
+        import sqlite3
+        from contextlib import closing
+
+        from alembic import command
+
+        db_path = tmp_path / "at-049.db"
+        cfg = _alembic_config_for(db_path)
+        await asyncio.to_thread(command.upgrade, cfg, "049")
+        _seed_049_nulls_and_orphans(db_path)
+
+        await asyncio.to_thread(command.upgrade, cfg, "050")
+
+        with closing(sqlite3.connect(str(db_path))) as raw:
+            assert raw.execute("SELECT id, branch_name, lifecycle_id FROM task_runs ORDER BY id").fetchall() == [
+                (1, "", 1),
+                (2, "b", None),
+            ]
+            assert raw.execute("SELECT id, duration_ms FROM step_executions").fetchall() == [(1, 0)]
+            assert raw.execute("SELECT id, context, resolved FROM failure_records").fetchall() == [(1, "{}", 0)]
+            assert raw.execute("SELECT task_run_id, model FROM cost_records").fetchall() == [(None, "unknown")]
+            # A legacy line keeps its NULL write time: the renderer shows it by its log line's own clock.
+            assert raw.execute("SELECT id, created_at FROM output_lines").fetchall() == [(1, None)]
+            assert raw.execute("SELECT count(*) FROM resource_samples").fetchone() == (0,)
+            assert raw.execute("SELECT id, task_run_id FROM lifecycle_phases").fetchall() == [(1, None)]
+            assert raw.execute("SELECT reasoning, missing_context FROM task_assessments").fetchall() == [("", "[]")]
+            created, updated = raw.execute("SELECT created_at, updated_at FROM issue_lifecycles").fetchone()
+            # The fixed epoch, never the upgrade time, so the row still sorts as the oldest.
+            assert created.startswith("1970-01-01 00:00:00")
+            assert updated == created
+            assert raw.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    async def test_refuses_to_run_with_sqlite_foreign_keys_enforced(self, tmp_path) -> None:
+        """A rebuild's DROP TABLE task_runs would cascade into its children with enforcement on."""
+        import asyncio
+        import sqlite3
+        from contextlib import closing
+
+        from alembic import command
+        from sqlalchemy import create_engine, event
+
+        db_path = tmp_path / "enforced.db"
+        cfg = _alembic_config_for(db_path)
+        await asyncio.to_thread(command.upgrade, cfg, "049")
+        _seed_049_nulls_and_orphans(db_path)
+        before = _sqlite_master(db_path)
+
+        engine = create_engine(f"sqlite:///{db_path}")
+        event.listen(engine, "connect", lambda dbapi_conn, _record: dbapi_conn.execute("PRAGMA foreign_keys=ON"))
+        try:
+            with engine.connect() as conn:
+                enforced = _alembic_config_for(db_path, connection=conn)
+                with pytest.raises(RuntimeError, match="foreign_keys=ON"):
+                    command.upgrade(enforced, "050")
+        finally:
+            engine.dispose()
+
+        assert _sqlite_master(db_path) == before
+        with closing(sqlite3.connect(str(db_path))) as raw:
+            assert raw.execute("SELECT id FROM output_lines ORDER BY id").fetchall() == [(1,), (2,)]
+            assert raw.execute("SELECT count(*) FROM step_executions").fetchone() == (2,)
+            assert raw.execute("SELECT version_num FROM alembic_version").fetchone() == ("049",)
+
+    async def test_renames_the_create_all_task_assessment_indexes(self, tmp_path) -> None:
+        """A create_all build before 050 named them ix_assessments_*; 050 gives them the chain's names."""
+        import asyncio
+        import sqlite3
+        from contextlib import closing
+
+        from alembic import command
+
+        db_path = tmp_path / "old-create-all.db"
+        await _reflect_create_all(db_path, Base.metadata)
+        with closing(sqlite3.connect(str(db_path))) as raw, raw:
+            for old, new, column in (
+                ("ix_assessments_issue", "ix_task_assessments_issue", "issue_number"),
+                ("ix_assessments_suitability", "ix_task_assessments_suitability", "suitability"),
+            ):
+                raw.execute(f"DROP INDEX {new}")
+                raw.execute(f"CREATE INDEX {old} ON task_assessments ({column})")
+        cfg = _alembic_config_for(db_path)
+        await asyncio.to_thread(command.stamp, cfg, "049")
+
+        await asyncio.to_thread(command.upgrade, cfg, "050")
+
+        names = {index[0] for index in (await _reflect(db_path))["task_assessments"]["indexes"]}
+        assert names == {"ix_task_assessments_issue", "ix_task_assessments_suitability", "ix_assessments_project_slug"}
+
+    async def test_a_rerun_changes_nothing(self, tmp_path) -> None:
+        import asyncio
+
+        from alembic import command
+
+        db_path = tmp_path / "rerun.db"
+        cfg = _alembic_config_for(db_path)
+        await asyncio.to_thread(command.upgrade, cfg, "050")
+        before = _sqlite_master(db_path)
+
+        await asyncio.to_thread(command.stamp, cfg, "049")
+        await asyncio.to_thread(command.upgrade, cfg, "050")
+
+        assert _sqlite_master(db_path) == before
+
+    async def test_orphan_rules_cover_every_foreign_key_of_the_050_schema(self, tmp_path) -> None:
+        """Each key's rule deletes when the reference is NOT NULL or cascades, and sets NULL otherwise."""
+        import asyncio
+
+        from alembic import command
+
+        db_path = tmp_path / "at-050.db"
+        await asyncio.to_thread(command.upgrade, _alembic_config_for(db_path), "050")
+        schema = await _reflect(db_path)
+
+        expected = set()
+        for table, aspects in schema.items():
+            for (column,), referred, _, options in aspects["foreign_keys"]:
+                cascades = dict(options).get("ondelete") == "CASCADE"
+                not_null = not aspects["columns"][column]["nullable"]
+                expected.add((table, column, referred, "delete" if cascades or not_null else "set_null"))
+        assert set(_import_migration("050")._ORPHAN_RULES) == expected
+
+    async def test_downgrade_restores_049_and_upgrade_returns_to_head(self, tmp_path) -> None:
+        import asyncio
+        import shutil
+
+        from alembic import command
+
+        at_049 = tmp_path / "at-049.db"
+        await asyncio.to_thread(command.upgrade, _alembic_config_for(at_049), "049")
+        db_path = tmp_path / "round-trip.db"
+        shutil.copyfile(at_049, db_path)
+        cfg = _alembic_config_for(db_path)
+        await asyncio.to_thread(command.upgrade, cfg, "050")
+        at_head = await _reflect(db_path)
+
+        # Reflected rather than compared as DDL text: a rebuild may emit a table's FOREIGN KEY clauses in another order.
+        await asyncio.to_thread(command.downgrade, cfg, "049")
+        assert await _reflect(db_path) == await _reflect(at_049)
+
+        await asyncio.to_thread(command.upgrade, cfg, "050")
+        assert await _reflect(db_path) == at_head
+
+    async def test_a_create_all_database_is_left_alone_and_downgrades(self, tmp_path) -> None:
+        """create_all leaves its foreign keys unnamed; the upgrade must skip them and the downgrade drop them."""
+        import asyncio
+
+        from alembic import command
+
+        db_path = tmp_path / "create-all.db"
+        assert (await _reflect_create_all(db_path, Base.metadata))["step_executions"]["foreign_keys"]
+        cfg = _alembic_config_for(db_path)
+        await asyncio.to_thread(command.stamp, cfg, "049")
+        before = _sqlite_master(db_path)
+
+        await asyncio.to_thread(command.upgrade, cfg, "050")
+        assert _sqlite_master(db_path) == before
+
+        await asyncio.to_thread(command.downgrade, cfg, "049")
+        downgraded = await _reflect(db_path)
+        assert not {fk[0] for fk in downgraded["step_executions"]["foreign_keys"]}
+        assert downgraded["task_runs"]["columns"]["branch_name"]["nullable"] is True
+
+    async def test_a_create_all_database_from_before_050_is_widened_and_reindexed(self, tmp_path) -> None:
+        """A pre-050 create_all build had narrow columns and the old index names; 050 brings it to the current shape."""
+        import asyncio
+
+        from alembic import command
+        from sqlalchemy import Index, String
+
+        old = _copy_of_orm_metadata()
+        old.tables["failure_records"].c.failure_type.type = String(30)
+        old.tables["failure_records"].c.resolved_by.type = String(30)
+        old.tables["task_assessments"].c.estimated_complexity.type = String(20)
+        for table, names in (
+            ("task_runs", ("ix_task_runs_pr_number", "ix_task_runs_issue_role_status")),
+            ("task_assessments", ("ix_task_assessments_issue", "ix_task_assessments_suitability")),
+        ):
+            for index in [i for i in old.tables[table].indexes if i.name in names]:
+                old.tables[table].indexes.discard(index)
+        Index("ix_task_runs_issue", old.tables["task_runs"].c.issue_number)
+        Index("ix_task_runs_workflow", old.tables["task_runs"].c.workflow_definition_id)
+        Index("ix_task_runs_run_label", old.tables["task_runs"].c.run_label)
+        Index("ix_assessments_issue", old.tables["task_assessments"].c.issue_number)
+        Index("ix_assessments_suitability", old.tables["task_assessments"].c.suitability)
+
+        db_path = tmp_path / "pre-050-create-all.db"
+        before = await _reflect_create_all(db_path, old)
+        assert (
+            before["failure_records"]["columns"]["resolved_by"]["type"]
+            != (
+                (await _reflect_create_all(tmp_path / "current.db", Base.metadata))["failure_records"]["columns"][
+                    "resolved_by"
+                ]["type"]
+            )
+        )
+        cfg = _alembic_config_for(db_path)
+        await asyncio.to_thread(command.stamp, cfg, "049")
+        await asyncio.to_thread(command.upgrade, cfg, "050")
+
+        current = await _reflect_create_all(tmp_path / "current.db", Base.metadata)
+        assert await _reflect(db_path) == current
+
+    async def test_the_production_runner_upgrades_a_049_database_with_foreign_keys_off(self, tmp_path) -> None:
+        """init's runner must reach 050 without the enforced-foreign-keys refusal, and keep a row's children."""
+        import asyncio
+        import sqlite3
+        from contextlib import closing
+
+        from alembic import command
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        from sova.db.session import _run_migrations
+
+        db_path = tmp_path / "runner.db"
+        await asyncio.to_thread(command.upgrade, _alembic_config_for(db_path), "049")
+        _seed_049_nulls_and_orphans(db_path)
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", connect_args={"check_same_thread": False})
+        try:
+            await _run_migrations(engine)
+        finally:
+            await engine.dispose()
+
+        with closing(sqlite3.connect(str(db_path))) as raw:
+            assert raw.execute("SELECT version_num FROM alembic_version").fetchone() == ("050",)
+            assert raw.execute("SELECT id FROM output_lines ORDER BY id").fetchall() == [(1,)]
+            assert raw.execute("SELECT id FROM task_runs WHERE id = 1").fetchone() == (1,)
+
+
+# Server defaults the migration chain gives a column and the ORM does not (issue #1678). They only matter to a raw
+# INSERT that omits the column, since every ORM write sends the model's Python default. Listed exactly, so a new
+# default that only one side has fails the guard, and so does an entry here that no longer differs.
+_MIGRATION_ONLY_SERVER_DEFAULTS: dict[str, dict[str, str]] = {
+    "action_feedback": {"created_at": "CURRENT_TIMESTAMP", "llm_reasoning": "''", "project_slug": "''"},
+    "coderabbit_events": {"project_slug": "''"},
+    "command_contracts": {
+        "estimated_cost_usd": "'0'",
+        "estimated_duration_s": "'60'",
+        "idempotent": "0",
+        "max_retries": "'0'",
+    },
+    "cost_records": {
+        "cache_tokens": "'0'",
+        "cost_usd": "'0'",
+        "input_tokens": "'0'",
+        "output_tokens": "'0'",
+        "recorded_at": "CURRENT_TIMESTAMP",
+    },
+    "failure_records": {"created_at": "CURRENT_TIMESTAMP", "resolved": "'0'"},
+    "feed_events": {"category": "'system'", "severity": "'info'"},
+    "issue_lifecycles": {
+        "branch_name": "''",
+        "current_phase": "'development'",
+        "phase_status": "'pending'",
+        "project_slug": "''",
+        "total_cost_usd": "'0'",
+    },
+    "lifecycle_phases": {"attempt": "'1'", "cost_usd": "'0'", "status": "'pending'"},
+    "merge_queue_entries": {"branch_name": "''", "github_user": "''", "status": "'queued'"},
+    "oversight_findings": {
+        "confidence": "'0.5'",
+        "created_at": "CURRENT_TIMESTAMP",
+        "description": "''",
+        "dismissed": "0",
+        "project_slug": "''",
+        "recommendation": "''",
+        "scope": "'global'",
+        "severity": "'info'",
+    },
+    "oversight_runs": {"cycle_number": "'0'", "started_at": "CURRENT_TIMESTAMP", "status": "'running'"},
+    "pr_creation_queue": {
+        "enqueued_at": "CURRENT_TIMESTAMP",
+        "github_user": "''",
+        "project_slug": "''",
+        "repo": "''",
+        "status": "'pending'",
+    },
+    "pr_events": {"actor": "''", "created_at": "CURRENT_TIMESTAMP", "project_slug": "''"},
+    "resource_samples": {"num_children": "'0'", "num_threads": "'0'"},
+    # The CPU columns are NULL for a run with no CPU reading; the only writer always sets them, so the '0' never lands.
+    "resource_summaries": {
+        "avg_cpu_percent": "'0'",
+        "created_at": "CURRENT_TIMESTAMP",
+        "peak_cpu_percent": "'0'",
+        "peak_memory_rss_bytes": "'0'",
+        "peak_memory_vms_bytes": "'0'",
+        "peak_num_threads": "'0'",
+        "sample_count": "'0'",
+    },
+    "step_executions": {
+        "cost_usd": "'0'",
+        "duration_ms": "'0'",
+        "started_at": "CURRENT_TIMESTAMP",
+        "status": "'pending'",
+    },
+    "supervisor_decisions": {
+        "action": "''",
+        "created_at": "CURRENT_TIMESTAMP",
+        "detail": "''",
+        "project_slug": "''",
+    },
+    "task_assessments": {"assessed_at": "CURRENT_TIMESTAMP", "project_slug": "''"},
+    "task_runs": {
+        "branch_name": "''",
+        "project_slug": "''",
+        "role": "'developer'",
+        "run_label": "''",
+        "started_at": "CURRENT_TIMESTAMP",
+        "status": "'pending'",
+        "total_cost_usd": "'0'",
+        "worktree_path": "''",
+    },
+    "telemetry_events": {"cost_usd": "'0'", "duration_ms": "'0'", "received_at": "CURRENT_TIMESTAMP"},
+    "workflow_definitions": {"description": "''", "is_builtin": "0", "output_state": "''", "version": "'1'"},
+}
+
+_SCHEMA_ASPECTS = (
+    "columns",
+    "types",
+    "nullability",
+    "server_defaults",
+    "primary_keys",
+    "foreign_keys",
+    "uniques",
+    "indexes",
+)
+
+
+# The aspects compared as sets of items, with the singular each drift line names an item by.
+_SET_ASPECT_LABELS = {"foreign_keys": "foreign key", "uniques": "unique constraint", "indexes": "index"}
+
+
+def _reflect_schema(sync_conn) -> dict[str, dict]:
+    """Every aspect the drift guard compares, per table, as the database itself reports it.
+
+    Foreign keys and unique constraints are keyed by what they enforce, not by name: Base.metadata has no
+    naming_convention, so create_all leaves a foreign key unnamed where a migration names it. Index names are
+    compared, since both sides name every index.
+    """
+    inspector = inspect(sync_conn)
+    schema: dict[str, dict] = {}
+    for table in inspector.get_table_names():
+        if table == "alembic_version":
+            continue
+        schema[table] = {
+            "columns": {
+                c["name"]: {"type": str(c["type"]), "nullable": bool(c["nullable"]), "default": c.get("default")}
+                for c in inspector.get_columns(table)
+            },
+            "primary_key": tuple(inspector.get_pk_constraint(table)["constrained_columns"]),
+            "foreign_keys": {
+                (
+                    tuple(fk["constrained_columns"]),
+                    fk["referred_table"],
+                    tuple(fk["referred_columns"]),
+                    tuple(sorted((fk.get("options") or {}).items())),
+                )
+                for fk in inspector.get_foreign_keys(table)
+            },
+            "uniques": {tuple(u["column_names"]) for u in inspector.get_unique_constraints(table)},
+            "indexes": {(i["name"], tuple(i["column_names"]), bool(i["unique"])) for i in inspector.get_indexes(table)},
+        }
+    return schema
+
+
+def _schema_drift(
+    orm: dict[str, dict],
+    migrated: dict[str, dict],
+    aspect: str,
+    allowed_defaults: dict[str, dict[str, str]] | None = None,
+) -> list[str]:
+    """One line per difference in ``aspect`` between the ORM-built and the migration-built schema, both directions.
+
+    ``allowed_defaults`` lists server defaults only the migrated side has; a listed entry that is not such a
+    difference (gone, changed, or now on the ORM too) is reported as well, so the list cannot go stale.
+    """
+    drift: list[str] = []
+    allowed = {(t, c): d for t, cols in (allowed_defaults or {}).items() for c, d in cols.items()}
+    seen: set[tuple[str, str]] = set()
+    for table in sorted(set(orm) | set(migrated)):
+        if table not in migrated or table not in orm:
+            if aspect == "columns":
+                side = "ORM" if table in orm else "migration chain"
+                drift.append(f"{table}: table only in the {side}")
+            continue
+        o, m = orm[table], migrated[table]
+        if aspect == "primary_keys" and o["primary_key"] != m["primary_key"]:
+            drift.append(f"{table}: primary key orm {o['primary_key']} vs migrated {m['primary_key']}")
+        if aspect in _SET_ASPECT_LABELS:
+            label = _SET_ASPECT_LABELS[aspect]
+            for item in sorted(o[aspect] - m[aspect], key=repr):
+                drift.append(f"{table}: {label} only in the ORM {item}")
+            for item in sorted(m[aspect] - o[aspect], key=repr):
+                drift.append(f"{table}: {label} only in the migration chain {item}")
+        for column in sorted(set(o["columns"]) | set(m["columns"])):
+            oc, mc = o["columns"].get(column), m["columns"].get(column)
+            if oc is None or mc is None:
+                if aspect == "columns":
+                    side = "ORM" if mc is None else "migration chain"
+                    drift.append(f"{table}.{column}: column only in the {side}")
+                continue
+            if aspect == "types" and oc["type"] != mc["type"]:
+                drift.append(f"{table}.{column}: type orm {oc['type']} vs migrated {mc['type']}")
+            if aspect == "nullability" and oc["nullable"] != mc["nullable"]:
+                state = {True: "nullable", False: "NOT NULL"}
+                drift.append(f"{table}.{column}: orm {state[oc['nullable']]} vs migrated {state[mc['nullable']]}")
+            if aspect == "server_defaults" and oc["default"] != mc["default"]:
+                if oc["default"] is None and allowed.get((table, column)) == mc["default"]:
+                    seen.add((table, column))
+                    continue
+                drift.append(f"{table}.{column}: server default orm {oc['default']!r} vs migrated {mc['default']!r}")
+    if aspect == "server_defaults":
+        for table, column in sorted(set(allowed) - seen):
+            drift.append(
+                f"{table}.{column}: allowlisted server default {allowed[(table, column)]!r} is not a difference"
+            )
+    return drift
+
+
+async def _reflect(db_path) -> dict[str, dict]:
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    async with engine.connect() as conn:
+        schema = await conn.run_sync(_reflect_schema)
+    await engine.dispose()
+    return schema
+
+
+async def _reflect_create_all(db_path, metadata) -> dict[str, dict]:
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    async with engine.begin() as conn:
+        await conn.run_sync(metadata.create_all)
+    await engine.dispose()
+    return await _reflect(db_path)
+
+
+async def _reflect_built_schemas(tmp_path) -> tuple[dict[str, dict], dict[str, dict]]:
+    """Reflect a create_all build of the ORM and a migration-chain build, in that order."""
+    orm = await _reflect_create_all(tmp_path / "orm.db", Base.metadata)
+    await (await _migrated_engine(tmp_path / "migrated.db")).dispose()
+    return orm, await _reflect(tmp_path / "migrated.db")
+
+
+@pytest.fixture(scope="module")
+def built_schemas(tmp_path_factory) -> tuple[dict[str, dict], dict[str, dict]]:
+    """The create_all and migration-chain schemas, built and reflected once for every drift guard test."""
+    import asyncio
+
+    return asyncio.run(_reflect_built_schemas(tmp_path_factory.mktemp("built-schemas")))
+
+
+def _copy_of_orm_metadata():
+    from sqlalchemy import MetaData
+
+    copy = MetaData()
+    for table in Base.metadata.sorted_tables:
+        table.to_metadata(copy)
+    return copy
+
+
 class TestSchemaDriftGuard:
     """The migration chain must produce exactly the schema the ORM declares.
 
     Columns added to a model without a migration are invisible to Alembic: the DB
     stays stamped at head while every query naming that column fails. That is how
     the whole memory subsystem broke. Tests build their schema with create_all, so
-    only a migration-replayed database can catch it.
+    only a migration-replayed database can catch it. Every real install is built by
+    the chain, so a constraint that exists only in the ORM is exercised in CI and
+    never enforced in production (issue #1678): each aspect below is compared in
+    both directions.
     """
 
-    async def test_no_table_or_column_drift(self, tmp_path) -> None:
-        """Every ORM table and column must exist in the migration-built schema.
+    @pytest.mark.parametrize("aspect", [a for a in _SCHEMA_ASPECTS if a != "server_defaults"])
+    def test_migrated_schema_matches_the_orm(self, built_schemas, aspect: str) -> None:
+        orm, migrated = built_schemas
 
-        Reuses the same helper the server runs at startup, which is itself covered
-        by TestFindMissingColumns.
-        """
-        from sova.db.session import _find_missing_columns
+        drift = _schema_drift(orm, migrated, aspect)
 
-        engine = await _migrated_engine(tmp_path / "drift-guard.db")
-        async with engine.connect() as conn:
-            drift = await conn.run_sync(_find_missing_columns)
-        await engine.dispose()
-
-        assert not drift, (
-            f"ORM declares {len(drift)} table/column(s) no migration creates: {drift}. "
-            "Add a migration for them, or every existing database will fail on queries touching that table."
+        assert not drift, f"{len(drift)} {aspect} difference(s) between the ORM and the migration chain:\n" + "\n".join(
+            drift
         )
 
-    async def test_no_index_column_drift(self, tmp_path) -> None:
-        """Every ORM index must have a physical counterpart over the same columns.
+    def test_server_defaults_match_the_allowlist(self, built_schemas) -> None:
+        orm, migrated = built_schemas
 
-        Matched by column set rather than name: 001_initial_schema created some
-        indexes under names the models later diverged from, which is harmless.
-        """
-        from sova.db.models import Base
+        drift = _schema_drift(orm, migrated, "server_defaults", _MIGRATION_ONLY_SERVER_DEFAULTS)
 
-        engine = await _migrated_engine(tmp_path / "index-drift.db")
+        assert not drift, (
+            f"{len(drift)} server default difference(s) not in _MIGRATION_ONLY_SERVER_DEFAULTS:\n" + "\n".join(drift)
+        )
 
-        def _collect(sync_conn):
-            inspector = inspect(sync_conn)
-            return {
-                name: {tuple(i["column_names"]) for i in inspector.get_indexes(name)}
-                for name in inspector.get_table_names()
-            }
+    @pytest.mark.parametrize("orm_side_altered", [True, False], ids=["orm-side", "migrated-side"])
+    async def test_guard_reports_a_nullable_difference(self, tmp_path, orm_side_altered: bool) -> None:
+        altered = _copy_of_orm_metadata()
+        altered.tables["task_runs"].c.status.nullable = True
+        baseline = await _reflect_create_all(tmp_path / "baseline.db", Base.metadata)
+        changed = await _reflect_create_all(tmp_path / "changed.db", altered)
+        orm, migrated = (changed, baseline) if orm_side_altered else (baseline, changed)
 
-        async with engine.connect() as conn:
-            live_indexes = await conn.run_sync(_collect)
-        await engine.dispose()
+        drift = _schema_drift(orm, migrated, "nullability")
 
-        drift: list[str] = []
-        for name, table in Base.metadata.tables.items():
-            covered = live_indexes.get(name, set())
-            for index in table.indexes:
-                columns = tuple(c.name for c in index.columns)
-                if columns not in covered:
-                    drift.append(f"{name}{list(columns)}")
+        expected = "orm nullable vs migrated NOT NULL" if orm_side_altered else "orm NOT NULL vs migrated nullable"
+        assert drift == [f"task_runs.status: {expected}"]
 
-        assert not drift, f"ORM declares {len(drift)} index(es) no migration creates: {drift}"
+    @pytest.mark.parametrize("orm_side_altered", [True, False], ids=["orm-side", "migrated-side"])
+    async def test_guard_reports_a_foreign_key_difference(self, tmp_path, orm_side_altered: bool) -> None:
+        altered = _copy_of_orm_metadata()
+        table = altered.tables["output_lines"]
+        (fk,) = table.foreign_key_constraints
+        table.constraints.remove(fk)
+        table.c.task_run_id.foreign_keys.clear()
+        baseline = await _reflect_create_all(tmp_path / "baseline.db", Base.metadata)
+        changed = await _reflect_create_all(tmp_path / "changed.db", altered)
+        orm, migrated = (changed, baseline) if orm_side_altered else (baseline, changed)
+
+        drift = _schema_drift(orm, migrated, "foreign_keys")
+
+        side = "migration chain" if orm_side_altered else "ORM"
+        assert drift == [f"output_lines: foreign key only in the {side} (('task_run_id',), 'task_runs', ('id',), ())"]
+
+    def test_guard_reports_a_stale_or_changed_server_default_allowance(self, built_schemas) -> None:
+        orm, migrated = built_schemas
+        allowed = {t: dict(cols) for t, cols in _MIGRATION_ONLY_SERVER_DEFAULTS.items()}
+        allowed["task_runs"]["status"] = "'done'"
+        allowed["output_lines"] = {"text": "''"}
+
+        drift = _schema_drift(orm, migrated, "server_defaults", allowed)
+
+        assert drift == [
+            "task_runs.status: server default orm None vs migrated \"'pending'\"",
+            "output_lines.text: allowlisted server default \"''\" is not a difference",
+            "task_runs.status: allowlisted server default \"'done'\" is not a difference",
+        ]
 
 
 class TestFindMissingColumns:
