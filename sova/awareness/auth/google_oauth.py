@@ -22,7 +22,7 @@ except ImportError:
     Request = None  # type: ignore[assignment,misc]
     InstalledAppFlow = None  # type: ignore[assignment,misc]
 
-_log = get_logger(component="awareness.auth")
+log = get_logger(component="awareness.auth")
 
 AWARENESS_GOOGLE_SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
@@ -94,7 +94,7 @@ def _load_token(path: Path) -> object | None:
         with path.open("rb") as f:
             return pickle.load(f)  # noqa: S301
     except (pickle.UnpicklingError, EOFError, OSError):
-        _log.warning("token_load_failed", path=str(path))
+        log.warning("token_load_failed", path=str(path))
         return None
 
 
@@ -112,9 +112,9 @@ def _save_token(creds: object, path: Path) -> None:
             pickle.dump(creds, tmp)
         tmp_path.chmod(0o600)
         tmp_path.replace(path)
-        _log.info("token_saved", path=str(path))
+        log.info("token_saved", path=str(path))
     except OSError:
-        _log.error("token_save_failed", path=str(path), exc_info=True)
+        log.error("token_save_failed", path=str(path), exc_info=True)
         raise
 
 
@@ -161,10 +161,10 @@ def _try_refresh_expired_token(creds: object, token_path: Path) -> Credentials |
     try:
         creds.refresh(Request())
         _save_token(creds, token_path)
-        _log.info("token_refreshed", path=str(token_path))
+        log.info("token_refreshed", path=str(token_path))
         return _cache_and_return_creds(creds, token_path)
     except Exception:  # noqa: BLE001 (Google auth library surfaces arbitrary transport and token errors)
-        _log.warning("token_refresh_failed", path=str(token_path), exc_info=True)
+        log.warning("token_refresh_failed", path=str(token_path), exc_info=True)
         return None
 
 
@@ -172,20 +172,20 @@ def _run_oauth_flow(credentials_path: Path, token_path: Path) -> Credentials:
     """Run the OAuth consent flow via browser and save the resulting token."""
     if not credentials_path.exists():
         guide = _GCP_SETUP_GUIDE.format(credentials_path=credentials_path)
-        _log.error("credentials_missing", path=str(credentials_path))
+        log.error("credentials_missing", path=str(credentials_path))
         raise FileNotFoundError(f"google_credentials.json not found at {credentials_path}\n\n{guide}")
 
-    _log.info("starting_oauth_flow", credentials=str(credentials_path))
+    log.info("starting_oauth_flow", credentials=str(credentials_path))
     try:
         flow = InstalledAppFlow.from_client_secrets_file(str(credentials_path), AWARENESS_GOOGLE_SCOPES)
     except (ValueError, KeyError) as exc:
-        _log.error("credentials_malformed", path=str(credentials_path), exc_info=True)
+        log.error("credentials_malformed", path=str(credentials_path), exc_info=True)
         raise ValueError(f"Malformed credentials file at {credentials_path}: {exc}") from exc
 
     try:
         creds = flow.run_local_server(port=0)
     except OSError as exc:
-        _log.error("oauth_server_failed", exc_info=True)
+        log.error("oauth_server_failed", exc_info=True)
         raise OSError(f"OAuth local server failed (port conflict or network error): {exc}") from exc
 
     _save_token(creds, token_path)
@@ -223,12 +223,12 @@ def authenticate_google(
 
     cached = _get_cached_creds(resolved_token)
     if _is_valid_with_scopes(cached):
-        _log.info("token_reused_from_cache", path=str(resolved_token))
+        log.info("token_reused_from_cache", path=str(resolved_token))
         return _cache_and_return_creds(cached, resolved_token)
 
     creds = _load_token(resolved_token)
     if _is_valid_with_scopes(creds):
-        _log.info("token_reused", path=str(resolved_token))
+        log.info("token_reused", path=str(resolved_token))
         return _cache_and_return_creds(creds, resolved_token)
 
     if creds is not None and _has_required_scopes(creds):

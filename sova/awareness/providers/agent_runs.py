@@ -23,7 +23,7 @@ from sova.awareness.base import AwarenessItem, AwarenessProvider, ItemCategory
 from sova.config.registry import list_projects
 from sova.utils.logging import get_logger
 
-_log = get_logger(component="awareness.agent_runs")
+log = get_logger(component="awareness.agent_runs")
 
 _DB_FILENAME = "sova.db"
 _DEFAULT_LOOKBACK_HOURS = 24
@@ -92,7 +92,7 @@ def _partition_projects(registry: dict[str, str]) -> list[tuple[str, Path]]:
     for slug, path_str in registry.items():
         db_path = Path(path_str) / ".claude" / _DB_FILENAME
         if not db_path.exists():
-            _log.debug("agent_runs.db_missing", slug=slug, path=str(db_path))
+            log.debug("agent_runs.db_missing", slug=slug, path=str(db_path))
         else:
             queryable.append((slug, db_path))
     return queryable
@@ -112,10 +112,10 @@ async def _safe_query(
                 timeout=_QUERY_TIMEOUT_SECONDS,
             )
         except TimeoutError:
-            _log.warning("agent_runs.query_timeout", slug=slug)
+            log.warning("agent_runs.query_timeout", slug=slug)
             return []
         except Exception:  # noqa: BLE001 (one unreachable project must not abort the fleet query)
-            _log.warning("agent_runs.query_failed", slug=slug, exc_info=True)
+            log.warning("agent_runs.query_failed", slug=slug, exc_info=True)
             return []
 
 
@@ -132,7 +132,7 @@ async def _query_project(slug: str, db_path: Path, since: datetime) -> list[Awar
         # Schema guard: skip old installs without task_runs
         async with db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='task_runs'") as cur:
             if await cur.fetchone() is None:
-                _log.debug("agent_runs.no_task_runs_table", slug=slug)
+                log.debug("agent_runs.no_task_runs_table", slug=slug)
                 return []
 
         # SQLAlchemy stores started_at in SQLite without timezone suffix and with a space
@@ -152,7 +152,7 @@ async def _query_project(slug: str, db_path: Path, since: datetime) -> list[Awar
             rows = await cur.fetchall()
 
     if len(rows) == _ROW_LIMIT:
-        _log.warning("agent_runs.row_limit_reached", slug=slug, limit=_ROW_LIMIT)
+        log.warning("agent_runs.row_limit_reached", slug=slug, limit=_ROW_LIMIT)
 
     return _dismiss_superseded([_build_item(slug, row) for row in rows])
 

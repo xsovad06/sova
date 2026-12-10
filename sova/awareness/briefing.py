@@ -14,7 +14,7 @@ from sova.utils.logging import get_logger
 if TYPE_CHECKING:
     from sova.awareness.base import AwarenessItem
 
-_log = get_logger(component="awareness.briefing")
+log = get_logger(component="awareness.briefing")
 
 
 class BriefingService:
@@ -36,7 +36,7 @@ class BriefingService:
 
         for provider, result in zip(self.providers, results):
             if isinstance(result, Exception):
-                _log.warning(
+                log.warning(
                     "provider_fetch_failed",
                     provider=provider.name,
                     error=str(result),
@@ -94,7 +94,7 @@ class BriefingService:
         start = time.monotonic()
         items = await provider.fetch_items(since=since)
         elapsed_ms = int((time.monotonic() - start) * 1000)
-        _log.info(
+        log.info(
             "provider_fetched",
             provider=provider.name,
             items=len(items),

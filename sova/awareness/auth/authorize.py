@@ -15,7 +15,7 @@ from pathlib import Path
 from sova.config.loader import load_config
 from sova.utils.logging import get_logger
 
-_log = get_logger(component="awareness.auth")
+log = get_logger(component="awareness.auth")
 
 
 def main(argv: list[str]) -> int:
@@ -33,7 +33,7 @@ def main(argv: list[str]) -> int:
         config = load_config(project_dir)
         authenticate_google(config.awareness)
     except Exception:  # noqa: BLE001 (the parent only needs pass or fail; details stay in the log)
-        _log.warning("authorize_failed", exc_info=True)
+        log.warning("authorize_failed", exc_info=True)
         return 1
     return 0
 

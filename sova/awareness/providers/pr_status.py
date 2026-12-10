@@ -19,7 +19,7 @@ from sova.utils.gh import resolve_gh_env
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
 
-_log = get_logger(component="awareness.pr_status")
+log = get_logger(component="awareness.pr_status")
 
 _MAX_CONCURRENT = 5
 _STALE_DAYS = 7
@@ -82,7 +82,7 @@ def _resolve_targets(registry: dict[str, str]) -> list[tuple[str, str, str]]:
                 continue
             targets.append((slug, cfg.github_repo, cfg.github_user))
         except Exception:  # noqa: BLE001 (one unloadable project is skipped, not fatal)
-            _log.warning("pr_status.config_load_failed", slug=slug, exc_info=True)
+            log.warning("pr_status.config_load_failed", slug=slug, exc_info=True)
     return targets
 
 
@@ -107,10 +107,10 @@ async def _safe_fetch(
                 timeout=_FETCH_TIMEOUT,
             )
         except TimeoutError:
-            _log.warning("pr_status.fetch_timeout", slug=slug, repo=repo)
+            log.warning("pr_status.fetch_timeout", slug=slug, repo=repo)
             return []
         except Exception:  # noqa: BLE001 (one unreachable project must not abort the fleet query)
-            _log.warning("pr_status.fetch_failed", slug=slug, repo=repo, exc_info=True)
+            log.warning("pr_status.fetch_failed", slug=slug, repo=repo, exc_info=True)
             return []
 
 
@@ -170,12 +170,12 @@ async def _fetch_open_prs(repo: str, env: dict[str, str]) -> list[dict]:
         env=env,
     )
     if not result.success:
-        _log.warning("pr_status.list_open_failed", repo=repo, stderr=result.stderr[:200])
+        log.warning("pr_status.list_open_failed", repo=repo, stderr=result.stderr[:200])
         return []
     try:
         return json.loads(result.stdout)
     except json.JSONDecodeError:
-        _log.warning("pr_status.list_open_parse_failed", repo=repo)
+        log.warning("pr_status.list_open_parse_failed", repo=repo)
         return []
 
 
@@ -202,7 +202,7 @@ async def _fetch_review_requested(
         env=env,
     )
     if not result.success:
-        _log.debug("pr_status.review_requested_failed", repo=repo, stderr=result.stderr[:200])
+        log.debug("pr_status.review_requested_failed", repo=repo, stderr=result.stderr[:200])
         return set()
     try:
         data = json.loads(result.stdout)

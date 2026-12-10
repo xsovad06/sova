@@ -32,7 +32,7 @@ _engines: dict[str, tuple] = {}
 _DB_FILENAME = "sova.db"
 # A project's state directory, where its SQLite database lives.
 _PROJECT_STATE_DIR = ".claude"
-_log = get_logger(component="db.session")
+log = get_logger(component="db.session")
 _init_locks: dict[str, asyncio.Lock] = {}
 
 _LOCK_POLL_INTERVAL_S = 0.5
@@ -198,7 +198,7 @@ def _secure_db_file(db_path: Path) -> None:
         try:
             os.chmod(path, 0o600)
         except OSError:
-            _log.exception("db.chmod_failed", path=str(path))
+            log.exception("db.chmod_failed", path=str(path))
             raise
 
 
@@ -306,7 +306,7 @@ def _pre_migration_slot_at(db_path: Path, revision: str) -> Path | None:
             if inspect_backup(slot).revision == revision:
                 return slot
         except RestoreError:
-            _log.warning("db.pre_migration_backup_unreadable", path=str(slot), exc_info=True)
+            log.warning("db.pre_migration_backup_unreadable", path=str(slot), exc_info=True)
     return None
 
 
@@ -353,7 +353,7 @@ def _mark_migration_pending(db_path: Path, revision: str) -> None:
         _migration_pending_path(db_path).write_text(f"{revision}\n{identity}\n", encoding="utf-8")
     except OSError:
         # Non-fatal: without the record a retry takes a fresh backup instead of reusing this one.
-        _log.warning("db.migration_pending_unwritable", path=str(db_path), exc_info=True)
+        log.warning("db.migration_pending_unwritable", path=str(db_path), exc_info=True)
 
 
 def forget_migration_pending(db_path: Path) -> None:
@@ -361,7 +361,7 @@ def forget_migration_pending(db_path: Path) -> None:
     try:
         _migration_pending_path(db_path).unlink(missing_ok=True)
     except OSError:
-        _log.warning("db.migration_pending_unremovable", path=str(db_path), exc_info=True)
+        log.warning("db.migration_pending_unremovable", path=str(db_path), exc_info=True)
 
 
 def _clear_migration_pending(url: str) -> None:
@@ -397,11 +397,11 @@ async def _pre_migration_backup(url: str, revision: str | None) -> Path | None:
         # at *pending* is still the clean one, and the record stays at it until the database reaches head.
         kept = await asyncio.to_thread(_pre_migration_slot_at, db_path, pending)
         if kept is not None:
-            _log.info("db.pre_migration_backup_kept", path=str(kept), revision=revision, pending_revision=pending)
+            log.info("db.pre_migration_backup_kept", path=str(kept), revision=revision, pending_revision=pending)
             return kept
     backup = await _backup_db(url)
     if backup is not None:
-        _log.info("db.pre_migration_backup_written", path=str(backup), revision=revision)
+        log.info("db.pre_migration_backup_written", path=str(backup), revision=revision)
     if revision is not None:
         await asyncio.to_thread(_mark_migration_pending, db_path, revision)
     return backup
@@ -461,7 +461,7 @@ def _get_alembic_head(alembic_cfg) -> str | None:
             _ALEMBIC_HEAD_CACHE = result
         return result
     except Exception:  # noqa: BLE001 (alembic surfaces arbitrary errors; head detection is advisory)
-        _log.debug("alembic.head_cache_failed", exc_info=True)
+        log.debug("alembic.head_cache_failed", exc_info=True)
         return None
 
 
@@ -582,10 +582,10 @@ async def _report_schema_drift(engine, head: str) -> None:
         async with engine.connect() as conn:
             missing = await conn.run_sync(_find_missing_columns)
     except Exception:  # noqa: BLE001 (diagnostic check must fail open; schema drift is reported, not fatal)
-        _log.warning("db.schema_verify_failed", exc_info=True)
+        log.warning("db.schema_verify_failed", exc_info=True)
         return
     if missing:
-        _log.error(
+        log.error(
             "db.schema_drift",
             head=head,
             missing_count=len(missing),
@@ -621,7 +621,7 @@ async def _upgrade_or_create(engine, alembic_cfg, *, has_tables: bool, has_alemb
     except Exception:  # noqa: BLE001 (alembic surfaces arbitrary errors; re-raised below unless the DB was empty)
         if has_tables:
             raise
-        _log.warning("db.alembic_migration_failed_fallback_create_all", exc_info=True)
+        log.warning("db.alembic_migration_failed_fallback_create_all", exc_info=True)
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
         try:
@@ -629,7 +629,7 @@ async def _upgrade_or_create(engine, alembic_cfg, *, has_tables: bool, has_alemb
                 await conn.run_sync(lambda c: c.execute(text("DROP TABLE IF EXISTS alembic_version")))
                 await conn.run_sync(_do_stamp)
         except Exception:  # noqa: BLE001 (tables exist either way; stamping is advisory)
-            _log.warning("db.alembic_stamp_failed_tables_untracked", exc_info=True)
+            log.warning("db.alembic_stamp_failed_tables_untracked", exc_info=True)
 
 
 async def _run_migrations(engine, project_dir: Path | None = None) -> bool:
@@ -724,7 +724,7 @@ def _register_sqlite_pragmas(engine) -> None:
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
         except Exception:  # noqa: BLE001 (sqlite3 DB-API connection is opaque; pragma failure is advisory)
-            _log.warning("db.sqlite_pragmas_failed", exc_info=True)
+            log.warning("db.sqlite_pragmas_failed", exc_info=True)
 
 
 async def _enable_sqlite_wal(engine) -> None:
@@ -749,7 +749,7 @@ async def _enable_sqlite_wal(engine) -> None:
         async with engine.begin() as conn:
             await conn.execute(text("PRAGMA journal_mode=WAL"))
     except Exception:  # noqa: BLE001 (WAL mode is an optimization; non-SQLite backends and locked DBs both fail here)
-        _log.warning("db.sqlite_wal_mode_failed", exc_info=True)
+        log.warning("db.sqlite_wal_mode_failed", exc_info=True)
 
 
 def _acquire_migration_lock_sync(lock_path: Path) -> IO[str]:
@@ -777,7 +777,7 @@ def _acquire_migration_lock_sync(lock_path: Path) -> IO[str]:
                     "another process may be hung while holding it"
                 ) from None
             if not warned and waited >= _LOCK_WARN_AFTER_S:
-                _log.warning("db.migration_lock_wait", path=str(lock_path))
+                log.warning("db.migration_lock_wait", path=str(lock_path))
                 warned = True
             time.sleep(_LOCK_POLL_INTERVAL_S)
             waited += _LOCK_POLL_INTERVAL_S

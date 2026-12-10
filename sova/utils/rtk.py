@@ -9,7 +9,7 @@ from pathlib import Path
 
 from sova.utils.logging import get_logger
 
-logger = get_logger(component="utils.rtk")
+log = get_logger(component="utils.rtk")
 # No warning in this module passes ``exc_info=True``: settings.json can hold an ``env`` block with credentials, and
 # these frames hold its raw text (``json.loads``) or parsed content (``data``), which a renderer that shows frame
 # locals (rich's, outside the fallback configured in ``sova/utils/logging.py``) would print. A
@@ -66,21 +66,21 @@ def inject_rtk_hook(claude_dir: Path) -> bool:
         except FileNotFoundError:
             data = {}
         except (json.JSONDecodeError, UnicodeDecodeError):
-            logger.warning("rtk.settings_malformed", path=str(settings_path))
+            log.warning("rtk.settings_malformed", path=str(settings_path))
             return False
 
         if not isinstance(data, dict):
-            logger.warning("rtk.settings_malformed", path=str(settings_path))
+            log.warning("rtk.settings_malformed", path=str(settings_path))
             return False
 
         hooks = data.setdefault("hooks", {})
         if not isinstance(hooks, dict):
-            logger.warning("rtk.hooks_type_unexpected", path=str(settings_path))
+            log.warning("rtk.hooks_type_unexpected", path=str(settings_path))
             return False
 
         pre_tool_use = hooks.setdefault("PreToolUse", [])
         if not isinstance(pre_tool_use, list):
-            logger.warning("rtk.pre_tool_use_type_unexpected", path=str(settings_path))
+            log.warning("rtk.pre_tool_use_type_unexpected", path=str(settings_path))
             return False
 
         changed = _nest_flat_entries(pre_tool_use)
@@ -90,13 +90,13 @@ def inject_rtk_hook(claude_dir: Path) -> bool:
             changed = True
 
         if not changed:
-            logger.debug("rtk.hook_already_present", path=str(settings_path))
+            log.debug("rtk.hook_already_present", path=str(settings_path))
             return False
 
         settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         return True
     except OSError as exc:
-        logger.warning("rtk.inject_failed", path=str(settings_path), error=str(exc))
+        log.warning("rtk.inject_failed", path=str(settings_path), error=str(exc))
         return False
 
 
@@ -116,7 +116,7 @@ def remove_rtk_hook(claude_dir: Path) -> HookRemovalResult:
         except (FileNotFoundError, json.JSONDecodeError):
             return HookRemovalResult.NOT_FOUND
         except UnicodeDecodeError as exc:
-            logger.warning("rtk.remove_unreadable", path=str(settings_path), error=str(exc))
+            log.warning("rtk.remove_unreadable", path=str(settings_path), error=str(exc))
             return HookRemovalResult.ERROR
 
         if not isinstance(data, dict):
@@ -145,7 +145,7 @@ def remove_rtk_hook(claude_dir: Path) -> HookRemovalResult:
         settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         return HookRemovalResult.REMOVED
     except OSError as exc:
-        logger.warning("rtk.remove_failed", path=str(settings_path), error=str(exc))
+        log.warning("rtk.remove_failed", path=str(settings_path), error=str(exc))
         return HookRemovalResult.ERROR
 
 

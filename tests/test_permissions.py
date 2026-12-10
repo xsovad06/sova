@@ -404,7 +404,7 @@ def test_settings_warnings_carry_no_traceback(tmp_path: Path) -> None:
     (claude_dir / _ADDED_MARKER_FILENAME).write_text(json.dumps({"added": ["Bash(*)"]}), encoding="utf-8")
     (claude_dir / "settings.json").write_bytes(b'{"env": {"TOKEN": "secret-\xe9"}}')
 
-    with patch.object(permissions, "logger") as mock_logger:
+    with patch.object(permissions, "log") as mock_logger:
         assert remove_agent_permissions(claude_dir) is PermissionRemovalResult.ERROR
 
     mock_logger.warning.assert_called_once()
@@ -420,7 +420,7 @@ def test_write_failure_warnings_carry_no_traceback(tmp_path: Path) -> None:
     (claude_dir / "settings.json").write_text(json.dumps({"permissions": {"allow": ["Other(*)"]}}), encoding="utf-8")
 
     with (
-        patch.object(permissions, "logger") as mock_logger,
+        patch.object(permissions, "log") as mock_logger,
         patch.object(Path, "write_text", side_effect=OSError("read-only filesystem")),
     ):
         assert inject_agent_permissions(claude_dir) is False

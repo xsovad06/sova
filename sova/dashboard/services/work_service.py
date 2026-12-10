@@ -33,7 +33,7 @@ from sova.utils.logging import get_logger
 from sova.work.display import ROLE_ACTIONS, VARIANT_ACTIONS
 from sova.work.state import AUTO_ACTION_KEY, COMMAND_PREFIX, run_action
 
-logger = get_logger(component="dashboard.work_service")
+log = get_logger(component="dashboard.work_service")
 
 _TERMINAL = TASK_RUN_TERMINAL
 
@@ -659,7 +659,7 @@ def _run_to_dict(run: TaskRun) -> RunListEntry:
     # metrics stay distinguishable from a run that never recorded one.
     summary = None
     if "resource_summary" in sa_inspect(run).unloaded:
-        logger.warning("work.run_to_dict.resource_summary_not_loaded", run_id=run.id)
+        log.warning("work.run_to_dict.resource_summary_not_loaded", run_id=run.id)
     else:
         summary = run.resource_summary
     if summary is not None:

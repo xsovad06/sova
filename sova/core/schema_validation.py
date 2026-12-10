@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
     from sova.llm.models import LLMResult
 
-logger = get_logger()
+log = get_logger()
 
 
 class ValidationError(Exception):
@@ -112,10 +112,10 @@ async def validate_step_output(
         return result, retry_cost
 
     # Validation failed, retry with error context
-    logger.info(f"Initial validation failed: {error}. Starting retry loop (max {max_retries} attempts).")
+    log.info(f"Initial validation failed: {error}. Starting retry loop (max {max_retries} attempts).")
 
     for attempt in range(1, max_retries + 1):
-        logger.info(f"Retry attempt {attempt}/{max_retries}")
+        log.info(f"Retry attempt {attempt}/{max_retries}")
 
         retry_prompt = _build_retry_prompt(original_prompt, error, raw_text)
 
@@ -126,14 +126,14 @@ async def validate_step_output(
             # Try to validate the retry result
             result, error, _ = _try_parse_and_validate(llm_result.text, schema)
             if result is not None:
-                logger.info(f"Validation succeeded on retry attempt {attempt}")
+                log.info(f"Validation succeeded on retry attempt {attempt}")
                 return result, retry_cost
 
-            logger.warning(f"Retry {attempt} still invalid: {error}")
+            log.warning(f"Retry {attempt} still invalid: {error}")
             raw_text = llm_result.text  # Update for next retry preview
 
         except Exception as e:  # noqa: BLE001 (any retry failure is re-raised as ValidationError with retry cost)
-            logger.error(f"Retry {attempt} failed with exception: {e}", exc_info=True)
+            log.error(f"Retry {attempt} failed with exception: {e}", exc_info=True)
             # The exception was raised before we could access llm_result, so only count
             # cost if we got a result first
             raise ValidationError(

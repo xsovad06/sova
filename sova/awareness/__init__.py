@@ -13,7 +13,7 @@ from sova.utils.logging import get_logger
 if TYPE_CHECKING:
     from sova.config.models import AwarenessConfig
 
-_log = get_logger(component="awareness")
+log = get_logger(component="awareness")
 
 _PROVIDER_REGISTRY: dict[str, type[AwarenessProvider]] = {}
 
@@ -32,12 +32,12 @@ def create_providers(config: AwarenessConfig) -> list[AwarenessProvider]:
     for name in config.providers:
         cls = _PROVIDER_REGISTRY.get(name)
         if cls is None:
-            _log.warning("unknown_provider", provider=name, available=list(_PROVIDER_REGISTRY))
+            log.warning("unknown_provider", provider=name, available=list(_PROVIDER_REGISTRY))
             continue
         try:
             providers.append(cls(config))
         except Exception:  # noqa: BLE001 (one broken provider must not disable the rest)
-            _log.exception("provider_init_failed", provider=name)
+            log.exception("provider_init_failed", provider=name)
     return providers
 
 
@@ -64,9 +64,9 @@ def _auto_register() -> None:
         try:
             importlib.import_module(module_name)
         except ImportError:
-            _log.debug("provider_import_skipped", module=module_name, exc_info=True)
+            log.debug("provider_import_skipped", module=module_name, exc_info=True)
         except Exception:  # noqa: BLE001 (a broken provider module must not break registry import)
-            _log.exception("provider_import_failed", module=module_name)
+            log.exception("provider_import_failed", module=module_name)
 
 
 _auto_register()

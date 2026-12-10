@@ -388,7 +388,7 @@ def _assert_warned_without_traceback(mock_logger: MagicMock, event: str) -> None
 def test_chmod_failure_warns_without_a_traceback(tmp_path: Path) -> None:
     (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {"test-mcp": _SECRET_SERVER}}), encoding="utf-8")
     with (
-        patch("sova.utils.mcp_config.logger") as mock_logger,
+        patch("sova.utils.mcp_config.log") as mock_logger,
         patch.object(Path, "chmod", side_effect=OSError("permission denied")),
     ):
         result = inject_mcp_server(tmp_path, "test-mcp", _SECRET_SERVER, private=True)
@@ -397,7 +397,7 @@ def test_chmod_failure_warns_without_a_traceback(tmp_path: Path) -> None:
 
 
 def test_write_failure_warns_without_a_traceback(tmp_path: Path) -> None:
-    with patch("sova.utils.mcp_config.logger") as mock_logger, patch("os.replace", side_effect=OSError("disk full")):
+    with patch("sova.utils.mcp_config.log") as mock_logger, patch("os.replace", side_effect=OSError("disk full")):
         result = inject_mcp_server(tmp_path, "test-mcp", _SECRET_SERVER, private=True)
     assert result is MCPWriteResult.ERROR
     _assert_warned_without_traceback(mock_logger, "mcp_config.write_failed")
@@ -405,7 +405,7 @@ def test_write_failure_warns_without_a_traceback(tmp_path: Path) -> None:
 
 def test_malformed_file_warns_without_a_traceback(tmp_path: Path) -> None:
     (tmp_path / ".mcp.json").write_text(f'{{"mcpServers": {{"x": "{_SECRET}" oops', encoding="utf-8")
-    with patch("sova.utils.mcp_config.logger") as mock_logger:
+    with patch("sova.utils.mcp_config.log") as mock_logger:
         result = inject_mcp_server(tmp_path, "test-mcp", _SECRET_SERVER)
     assert result is MCPWriteResult.ERROR
     _assert_warned_without_traceback(mock_logger, "mcp_config.malformed")
@@ -413,7 +413,7 @@ def test_malformed_file_warns_without_a_traceback(tmp_path: Path) -> None:
 
 def test_non_utf8_file_warns_without_a_traceback(tmp_path: Path) -> None:
     (tmp_path / ".mcp.json").write_bytes(b'{"mcpServers": {"x": "\xff"}}')
-    with patch("sova.utils.mcp_config.logger") as mock_logger:
+    with patch("sova.utils.mcp_config.log") as mock_logger:
         result = inject_mcp_server(tmp_path, "test-mcp", _SECRET_SERVER)
     assert result is MCPWriteResult.ERROR
     _assert_warned_without_traceback(mock_logger, "mcp_config.malformed")
@@ -422,7 +422,7 @@ def test_non_utf8_file_warns_without_a_traceback(tmp_path: Path) -> None:
 def test_unreadable_file_warns_without_a_traceback(tmp_path: Path) -> None:
     (tmp_path / ".mcp.json").write_text("{}", encoding="utf-8")
     with (
-        patch("sova.utils.mcp_config.logger") as mock_logger,
+        patch("sova.utils.mcp_config.log") as mock_logger,
         patch.object(Path, "read_text", side_effect=OSError("io error")),
     ):
         result = inject_mcp_server(tmp_path, "test-mcp", _SECRET_SERVER)
@@ -433,7 +433,7 @@ def test_unreadable_file_warns_without_a_traceback(tmp_path: Path) -> None:
 def test_remove_failure_warns_without_a_traceback(tmp_path: Path) -> None:
     (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {"test-mcp": _SECRET_SERVER}}), encoding="utf-8")
     with (
-        patch("sova.utils.mcp_config.logger") as mock_logger,
+        patch("sova.utils.mcp_config.log") as mock_logger,
         patch.object(Path, "unlink", side_effect=OSError("busy")),
     ):
         result = remove_mcp_server(tmp_path, "test-mcp")

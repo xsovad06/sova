@@ -21,7 +21,7 @@ from sova.utils.logging import get_logger
 if TYPE_CHECKING:
     from sova.config.models import AtlassianMCPConfig
 
-logger = get_logger(component="utils.mcp_config")
+log = get_logger(component="utils.mcp_config")
 # No warning in this module passes ``exc_info=True``: these frames hold the config being written
 # (``server_config``/``data``, which can inline an Atlassian token) or the raw file text (``json.loads``), and a
 # renderer that shows frame locals (rich's, outside the fallback configured in ``sova/utils/logging.py``) would
@@ -59,14 +59,14 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
     except FileNotFoundError:
         return {}
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        logger.warning("mcp_config.malformed", path=str(path), error=str(exc))
+        log.warning("mcp_config.malformed", path=str(path), error=str(exc))
         return None
     except OSError as exc:
-        logger.warning("mcp_config.read_failed", path=str(path), error=str(exc))
+        log.warning("mcp_config.read_failed", path=str(path), error=str(exc))
         return None
 
     if not isinstance(data, dict):
-        logger.warning("mcp_config.unexpected_top_level_type", path=str(path))
+        log.warning("mcp_config.unexpected_top_level_type", path=str(path))
         return None
     return data
 
@@ -98,7 +98,7 @@ def _write_json_dict(path: Path, data: dict[str, Any], *, private: bool = False)
             path.write_text(content, encoding="utf-8")  # NOSONAR
         return True
     except OSError as exc:
-        logger.warning("mcp_config.write_failed", path=str(path), error=str(exc))
+        log.warning("mcp_config.write_failed", path=str(path), error=str(exc))
         return False
 
 
@@ -106,7 +106,7 @@ def _servers_map(data: dict[str, Any], path: Path) -> dict[str, Any] | None:
     """Return the ``mcpServers`` map, creating it when missing. None when malformed."""
     servers = data.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
-        logger.warning("mcp_config.unexpected_servers_type", path=str(path))
+        log.warning("mcp_config.unexpected_servers_type", path=str(path))
         return None
     return servers
 
@@ -144,12 +144,12 @@ def inject_mcp_server(
         return MCPWriteResult.ERROR
 
     if servers.get(server_name) == server_config:
-        logger.debug("mcp_config.server_already_current", server=server_name, path=str(path))
+        log.debug("mcp_config.server_already_current", server=server_name, path=str(path))
         if private:
             try:
                 path.chmod(0o600)
             except OSError as exc:
-                logger.warning("mcp_config.chmod_failed", path=str(path), error=str(exc))
+                log.warning("mcp_config.chmod_failed", path=str(path), error=str(exc))
                 return MCPWriteResult.ERROR
         return MCPWriteResult.UNCHANGED
 
@@ -204,7 +204,7 @@ def _remove_server_entry(path: Path, server_name: str, *, delete_when_empty: boo
                 path.unlink()
                 return True
             except OSError as exc:
-                logger.warning("mcp_config.remove_failed", path=str(path), error=str(exc))
+                log.warning("mcp_config.remove_failed", path=str(path), error=str(exc))
                 return False
 
     return _write_json_dict(path, data)
@@ -230,7 +230,7 @@ def set_project_mcp_approval(claude_dir: Path, server_name: str, *, approved: bo
 
     enabled = data.get("enabledMcpjsonServers", [])
     if not isinstance(enabled, list):
-        logger.warning("mcp_config.unexpected_enabled_servers_type", path=str(settings_path))
+        log.warning("mcp_config.unexpected_enabled_servers_type", path=str(settings_path))
         return MCPWriteResult.ERROR
 
     if approved == (server_name in enabled):

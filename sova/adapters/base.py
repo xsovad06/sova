@@ -12,7 +12,7 @@ from sova.config.loader import load_config
 from sova.llm.egress import EgressMode, filter_egress
 from sova.utils.logging import get_logger
 
-_log = get_logger(component="adapter.base")
+log = get_logger(component="adapter.base")
 
 _EGRESS_BLOCKED = "egress.blocked"
 
@@ -150,7 +150,7 @@ def _get_egress_mode() -> EgressMode:
     try:
         return load_config().egress.mode
     except Exception:  # noqa: BLE001 (egress filter defaults to warn mode when config is unavailable)
-        _log.warning("egress.config_load_failed", exc_info=True)
+        log.warning("egress.config_load_failed", exc_info=True)
         return "warn"
 
 
@@ -246,7 +246,7 @@ class TaskAdapter(ABC):
         """Post a comment on the task (egress-filtered)."""
         filtered = filter_egress(body, mode=_get_egress_mode(), destination="post_comment")
         if filtered is None:
-            _log.warning(_EGRESS_BLOCKED, method="post_comment", task_id=task_id)
+            log.warning(_EGRESS_BLOCKED, method="post_comment", task_id=task_id)
             return
         await self._do_post_comment(task_id, filtered)
 
@@ -258,7 +258,7 @@ class TaskAdapter(ABC):
         """Post a comment on a pull request (egress-filtered)."""
         filtered = filter_egress(body, mode=_get_egress_mode(), destination="post_pr_comment")
         if filtered is None:
-            _log.warning(_EGRESS_BLOCKED, method="post_pr_comment", pr=pr_number)
+            log.warning(_EGRESS_BLOCKED, method="post_pr_comment", pr=pr_number)
             return
         await self._do_post_pr_comment(pr_number, filtered)
 
@@ -286,14 +286,14 @@ class TaskAdapter(ABC):
         mode = _get_egress_mode()
         filtered_body = filter_egress(body, mode=mode, destination="post_pr_review.body")
         if filtered_body is None:
-            _log.warning(_EGRESS_BLOCKED, method="post_pr_review", pr=pr_number)
+            log.warning(_EGRESS_BLOCKED, method="post_pr_review", pr=pr_number)
             return False
 
         filtered_fallback_body = filtered_body
         if fallback_body is not None and fallback_body != body:
             filtered_fallback_body = filter_egress(fallback_body, mode=mode, destination="post_pr_review.fallback_body")
             if filtered_fallback_body is None:
-                _log.warning(_EGRESS_BLOCKED, method="post_pr_review.fallback_body", pr=pr_number)
+                log.warning(_EGRESS_BLOCKED, method="post_pr_review.fallback_body", pr=pr_number)
                 return False
 
         filtered_comments = []
@@ -301,7 +301,7 @@ class TaskAdapter(ABC):
             comment_body = comment.get("body", "")
             filtered_comment_body = filter_egress(comment_body, mode=mode, destination="post_pr_review.comment")
             if filtered_comment_body is None:
-                _log.warning(_EGRESS_BLOCKED, method="post_pr_review.comment", pr=pr_number)
+                log.warning(_EGRESS_BLOCKED, method="post_pr_review.comment", pr=pr_number)
                 return False
             filtered_comments.append({**comment, "body": filtered_comment_body})
 
@@ -325,7 +325,7 @@ class TaskAdapter(ABC):
         """Update the issue body/description on the tracker (egress-filtered)."""
         filtered = filter_egress(body, mode=_get_egress_mode(), destination="edit_body")
         if filtered is None:
-            _log.warning(_EGRESS_BLOCKED, method="edit_body", task_id=task_id)
+            log.warning(_EGRESS_BLOCKED, method="edit_body", task_id=task_id)
             return
         await self._do_edit_body(task_id, filtered)
 
