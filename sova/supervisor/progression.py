@@ -159,6 +159,14 @@ NON_ACTIONABLE_ACTIONS = frozenset(
 )
 
 
+def _is_startup_project(project_dir: Path) -> bool:
+    """True when *project_dir* is the single-project server's own project, which the default agent pool serves."""
+    from sova.runs.pool import get_default_project_dir
+
+    default = get_default_project_dir()
+    return default is not None and default.resolve() == project_dir.resolve()
+
+
 class TaskProgressionEngine:
     """Evaluate active tasks and produce deterministic progression decisions."""
 
@@ -629,9 +637,11 @@ class TaskProgressionEngine:
 
         if self._project_dir is not None:
             slug = find_slug_for_path(self._project_dir)
-            if slug is None:
+            if slug is not None:
+                kwargs["slug"] = slug
+            elif not _is_startup_project(self._project_dir):
                 return {"error": f"Project path is not registered: {self._project_dir}"}
-            kwargs["slug"] = slug
+            # else: a single-project server's own project, often never registered, runs in the default pool.
 
         if decision.action in _PR_SCOPED_ACTIONS:
             pr_info = await self._find_pr_for_issue(decision.issue_number) if not decision.pr_number else None
