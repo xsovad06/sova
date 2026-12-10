@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from sova.utils.formatting import branch_name, decimal_to_json, slugify, truncate
+from sova.utils.formatting import branch_name, decimal_to_float, decimal_to_json, slugify, truncate
 
 
 @pytest.mark.parametrize(
@@ -57,6 +58,23 @@ def test_truncate_long() -> None:
 )
 def test_decimal_to_json(value: Decimal | None, expected: str) -> None:
     assert decimal_to_json(value) == expected
+
+
+def test_decimal_to_float_converts_nested_values_and_leaves_the_rest() -> None:
+    value = {"total": Decimal("1.5"), "days": [Decimal("2"), 3, "x"], "none": None, "nested": {"d": Decimal("0.25")}}
+    assert decimal_to_float(value) == {"total": 1.5, "days": [2.0, 3, "x"], "none": None, "nested": {"d": 0.25}}
+    assert isinstance(decimal_to_float(Decimal("2")), float)
+
+
+def test_decimal_to_float_converts_inside_a_tuple() -> None:
+    assert decimal_to_float({"pair": (Decimal("1.5"), "x")}) == {"pair": [1.5, "x"]}
+
+
+@pytest.mark.parametrize("value", ["NaN", "sNaN", "Infinity", "-Infinity"])
+def test_decimal_to_float_maps_a_non_finite_decimal_to_none(value: str) -> None:
+    result = decimal_to_float({"v": Decimal(value)})
+    assert result == {"v": None}
+    json.dumps(result, allow_nan=False)
 
 
 # ---------------------------------------------------------------------------

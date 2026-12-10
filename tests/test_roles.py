@@ -7608,30 +7608,6 @@ class TestReviewerParsing:
 
         assert _safe_severity(None, default=3) == 3
 
-    def test_extract_json_with_findings(self) -> None:
-        from sova.roles.reviewer import _extract_json
-
-        text = '{"bad": true} and {"findings": [{"file": "a.py"}], "summary": "S"}'
-        result = _extract_json(text)
-        assert result is not None
-        assert "findings" in result
-
-    def test_extract_json_no_findings_fallback(self) -> None:
-        from sova.roles.reviewer import _extract_json
-
-        result = _extract_json('prefix {"data": 1} suffix')
-        assert result == {"data": 1}
-
-    def test_extract_json_no_braces(self) -> None:
-        from sova.roles.reviewer import _extract_json
-
-        assert _extract_json("no json here") is None
-
-    def test_extract_json_invalid_only(self) -> None:
-        from sova.roles.reviewer import _extract_json
-
-        assert _extract_json("{invalid json}") is None
-
     def test_chunk_diff_small(self) -> None:
         from sova.roles.reviewer import _chunk_diff
 

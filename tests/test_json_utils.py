@@ -135,3 +135,57 @@ class TestExtractJsonAgreesWithStripCodeFences:
 
     def test_a_fenced_block_that_is_not_json_is_returned_unchanged(self) -> None:
         assert extract_json("```\nnot json at all\n```") == "not json at all"
+
+
+class TestExtractJsonPreferKey:
+    """``prefer_key`` picks the first object holding that key, else the first object, else extracts as without it."""
+
+    def test_prefers_a_later_object_with_the_key(self) -> None:
+        text = '{"other": 1} some text {"findings": [{"file": "x.py"}]}'
+        assert json.loads(extract_json(text, prefer_key="findings")) == {"findings": [{"file": "x.py"}]}
+
+    def test_without_prefer_key_the_first_object_wins(self) -> None:
+        text = '{"other": 1} some text {"findings": [{"file": "x.py"}]}'
+        assert json.loads(extract_json(text)) == {"other": 1}
+
+    def test_prefers_the_object_over_a_fenced_example_before_it(self) -> None:
+        text = 'Example:\n```json\n{"example": true}\n```\nAnswer: {"findings": [], "summary": "clean"}'
+        assert json.loads(extract_json(text, prefer_key="findings")) == {"findings": [], "summary": "clean"}
+
+    def test_no_object_with_the_key_falls_back_to_the_first_value(self) -> None:
+        assert json.loads(extract_json('{"a": 1} {"b": 2}', prefer_key="findings")) == {"a": 1}
+
+    def test_skips_an_unparseable_brace_before_the_preferred_object(self) -> None:
+        assert json.loads(extract_json('{broken {"findings": []}', prefer_key="findings")) == {"findings": []}
+
+    def test_finds_the_preferred_object_inside_an_array(self) -> None:
+        assert json.loads(extract_json('[{"findings": []}]', prefer_key="findings")) == {"findings": []}
+
+    def test_an_object_in_an_earlier_array_beats_a_later_top_level_one(self) -> None:
+        # Known limitation, kept for parity: the deleted reviewer helper scanned only ``{`` positions too, so
+        # the first match wins even when it sits in an array that echoes an earlier review; an array is not
+        # decoded as a whole. Preferring the last match would change what the review parser accepts.
+        text = 'Previous: [{"findings": ["old"]}] Now: {"findings": [], "summary": "new"}'
+        assert json.loads(extract_json(text, prefer_key="findings")) == {"findings": ["old"]}
+
+    def test_a_nested_object_with_the_key_is_not_returned_alone(self) -> None:
+        text = '{"outer": {"findings": []}}'
+        assert json.loads(extract_json(text, prefer_key="findings")) == {"outer": {"findings": []}}
+
+    def test_no_json_returns_empty(self) -> None:
+        assert extract_json("no json here at all", prefer_key="findings") == ""
+
+    def test_no_object_with_the_key_skips_an_array_before_the_first_object(self) -> None:
+        text = 'Counts [1, 2] then {"summaries": {"bugs": "none"}}'
+        assert json.loads(extract_json(text, prefer_key="findings")) == {"summaries": {"bugs": "none"}}
+        assert json.loads(extract_json(text)) == [1, 2]
+
+    def test_no_object_with_the_key_skips_a_stray_brace_in_prose(self) -> None:
+        text = 'Use {braces} carefully: {"note": "x"}'
+        assert json.loads(extract_json(text, prefer_key="findings")) == {"note": "x"}
+
+    def test_invalid_braces_only_return_text_that_does_not_parse(self) -> None:
+        result = extract_json("{invalid json}", prefer_key="findings")
+        assert result == "{invalid json}"
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(result)

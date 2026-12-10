@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -12,6 +11,7 @@ from sova.adapters.base import AdapterError
 from sova.config.loader import load_config
 from sova.dashboard.project import OptionalActiveProject
 from sova.oversight.fleet import FleetService, build_issue_draft
+from sova.utils.formatting import decimal_to_float
 from sova.utils.logging import get_logger
 
 log = get_logger(component="dashboard.api.fleet_insights")
@@ -39,17 +39,6 @@ def _get_fleet_service() -> FleetService:
     return FleetService()
 
 
-def _decimal_to_float(obj: object) -> object:
-    """Convert Decimal values to float for JSON serialization."""
-    if isinstance(obj, Decimal):
-        return float(obj)
-    if isinstance(obj, dict):
-        return {k: _decimal_to_float(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_decimal_to_float(item) for item in obj]
-    return obj
-
-
 @router.get("/data", responses={503: {"description": "Fleet insights temporarily unavailable"}})
 async def get_fleet_insights(
     force: bool = False,
@@ -61,7 +50,7 @@ async def get_fleet_insights(
     except Exception as exc:  # noqa: BLE001 (the scan reads every registered project and telemetry: any failure is an upstream outage, a 503)
         log.error("fleet_insights.unavailable", exc_info=True)
         raise HTTPException(status_code=503, detail="Fleet insights temporarily unavailable") from exc
-    return _decimal_to_float(asdict(insights))
+    return decimal_to_float(asdict(insights))
 
 
 @router.get(

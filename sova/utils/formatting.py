@@ -79,6 +79,23 @@ def decimal_to_json(value: Decimal | None) -> str:
     return str(value)
 
 
+def decimal_to_float(obj: object) -> object:
+    """Convert every Decimal in *obj*, recursing through dicts, lists and tuples, to float for a JSON response.
+
+    For display values where float precision is acceptable (charts, projections); a monetary value
+    that must survive exactly goes through :func:`decimal_to_json` or :func:`format_cost_usd` instead.
+    A NaN or infinite Decimal becomes ``None``, since strict JSON (Starlette's ``JSONResponse``) has no
+    such number, and a tuple becomes a list, which is how JSON would carry it anyway.
+    """
+    if isinstance(obj, Decimal):
+        return float(obj) if obj.is_finite() else None
+    if isinstance(obj, dict):
+        return {k: decimal_to_float(v) for k, v in obj.items()}
+    if isinstance(obj, list | tuple):
+        return [decimal_to_float(item) for item in obj]
+    return obj
+
+
 _COST_USD_QUANTUM = Decimal("0.000001")
 
 
