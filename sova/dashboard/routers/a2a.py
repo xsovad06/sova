@@ -70,9 +70,13 @@ def _parse_run_id(task_id: str) -> int | None:
 # the router as a whole cannot, since cancel authenticates with its run-scoped bearer token instead.
 _READ_GUARD = [Depends(require_same_origin_csrf)]
 
+# ``response_model=None`` on the annotated reads: a return annotation would otherwise become the response
+# model, and pydantic's JSON mode would send a Decimal as a string and a UTC datetime as ``...Z``, where
+# ``jsonable_encoder`` (the path A2A clients have always seen) sends a number and ``+00:00``.
 
-@router.get("/tasks", dependencies=_READ_GUARD)
-async def list_a2a_tasks(request: Request, limit: int = 50, offset: int = 0):
+
+@router.get("/tasks", dependencies=_READ_GUARD, response_model=None)
+async def list_a2a_tasks(request: Request, limit: int = 50, offset: int = 0) -> dict[str, Any]:
     """List recent SOVA tasks in A2A format with pagination."""
     _require_a2a_enabled()
 
@@ -91,8 +95,8 @@ async def list_a2a_tasks(request: Request, limit: int = 50, offset: int = 0):
     return {"tasks": tasks, "total": total, "limit": capped_limit, "offset": capped_offset}
 
 
-@router.get("/tasks/{task_id}", dependencies=_READ_GUARD)
-async def get_a2a_task(request: Request, task_id: str):
+@router.get("/tasks/{task_id}", dependencies=_READ_GUARD, response_model=None)
+async def get_a2a_task(request: Request, task_id: str) -> dict[str, Any]:
     """Get a single SOVA task in A2A format."""
     _require_a2a_enabled()
 
@@ -177,8 +181,8 @@ async def cancel_a2a_task(
     return {"id": task_id, "status": {"state": "canceled", "message": "Task canceled"}}
 
 
-@router.get("/{role}/agent.json")
-async def role_agent_card(request: Request, role: str):
+@router.get("/{role}/agent.json", response_model=None)
+async def role_agent_card(request: Request, role: str) -> dict[str, Any]:
     """Return the A2A Agent Card for a specific SOVA role."""
     _require_a2a_enabled()
     card = generate_role_card(role, endpoint_base=_card_endpoint_base(request, _get_a2a_config()))

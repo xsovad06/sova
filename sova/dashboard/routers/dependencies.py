@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException
 from sqlalchemy.exc import SQLAlchemyError
@@ -22,6 +23,9 @@ from sova.db.session import get_session
 from sova.utils.logging import get_logger
 from sova.work.pr_state import ComputedPRState
 from sova.work.state import state_color, state_label
+
+if TYPE_CHECKING:
+    from sova.supervisor.dependency_graph import DependencyGraph
 
 log = get_logger(component="dashboard.api.dependencies")
 
@@ -64,7 +68,7 @@ _PR_STATE_ACTIONS: dict[str, list[dict]] = {
 }
 
 
-async def _build_graph(project_dir: Path, milestone: str = ""):
+async def _build_graph(project_dir: Path, milestone: str = "") -> DependencyGraph:
     """Build a dependency graph from the project's adapter."""
     return await load_dependency_graph(project_dir, milestone)
 
