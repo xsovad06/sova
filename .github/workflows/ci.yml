@@ -385,6 +385,11 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.changes.outputs.code != 'false'
+        with:
+          # setuptools-scm derives the version from the nearest tag; a shallow,
+          # tagless clone builds the 0.0.0.dev0 fallback the step below rejects.
+          fetch-depth: 0
+          fetch-tags: true
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: needs.changes.outputs.code != 'false'
@@ -414,6 +419,21 @@ jobs:
         run: |
           sova --version
           sova --help
+
+      - name: Verify the built version is a real one
+        if: needs.changes.outputs.code != 'false'
+        run: |
+          # From /tmp so the installed wheel answers, not the checkout. A
+          # 0.0.0* version is setuptools-scm's fallback: the build saw no tag,
+          # and every install reports the same meaningless version.
+          version=$(cd /tmp && python -c "import importlib.metadata as m; print(m.version('sova'))")
+          echo "Built version: $version"
+          case "$version" in
+            0.0.0*)
+              echo "The wheel was built as $version: no release tag reached the build (fetch tags, or push one on main)" >&2
+              exit 1
+              ;;
+          esac
 
       - name: Verify packaged resources ship in the wheel
         if: needs.changes.outputs.code != 'false'
