@@ -11,8 +11,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters.base import AdapterError, PriorityUnavailableError
 from sova.adapters.priority import Priority
-from sova.config.context import get_project_dir
 from sova.config.loader import load_config
+from sova.dashboard.project import ActiveProject
 from sova.utils.formatting import normalize_issue_key
 from sova.utils.logging import get_logger
 
@@ -28,27 +28,23 @@ class PriorityRequest(BaseModel):
     priority: Priority
 
 
-def _invalidate_ranking_caches(project_dir: pathlib.Path | None, adapter: TaskAdapter) -> pathlib.Path:
+def _invalidate_ranking_caches(project_dir: pathlib.Path, adapter: TaskAdapter) -> None:
     """Drop every cache the next board request would rank from, so it sees the new priority.
 
-    Returns the resolved project: the board snapshots are keyed by it (``get_board``), so the refresh here and the
-    writer's wait in ``set_priority`` must name the same project.
+    The board snapshots are keyed by the request's project (``get_board``), so the refresh here and the writer's wait
+    in ``set_priority`` name the same project.
     """
-    from sova.config.context import resolve_project_dir
     from sova.dashboard.services.queue_service import invalidate_queue_cache
     from sova.dashboard.services.work_board_service import refresh_board_snapshots
     from sova.dashboard.services.work_item_service import forget_graph
-    from sova.runs.pool import get_default_project_dir
     from sova.supervisor.dependency_graph import invalidate_graph_cache
 
-    resolved = resolve_project_dir(project_dir, default_project_dir=get_default_project_dir())
     invalidate_graph_cache(getattr(adapter, "repo", "") or getattr(adapter, "project_key", "") or "")
-    invalidate_queue_cache(resolved)
+    invalidate_queue_cache(project_dir)
     # forget_graph() resolves the project itself, so the board and every other caller share the one entry it drops.
     forget_graph(project_dir)
     # The boards keep answering from before the change until their rebuild (on a fresh graph) lands.
-    refresh_board_snapshots(resolved)
-    return resolved
+    refresh_board_snapshots(project_dir)
 
 
 @router.put(
@@ -59,7 +55,7 @@ def _invalidate_ranking_caches(project_dir: pathlib.Path | None, adapter: TaskAd
         503: {"description": "Project configuration unavailable"},
     },
 )
-async def set_priority(number: Annotated[int, Path(gt=0)], body: PriorityRequest) -> dict:
+async def set_priority(project_dir: ActiveProject, number: Annotated[int, Path(gt=0)], body: PriorityRequest) -> dict:
     """Set an issue's priority to one level of the ``priority:`` taxonomy, replacing its current one.
 
     GitHub ends with exactly one ``priority:`` label, the target added before the stale ones are removed. Jira
@@ -68,7 +64,6 @@ async def set_priority(number: Annotated[int, Path(gt=0)], body: PriorityRequest
     """
     from sova.adapters import close_adapter, create_adapter
 
-    project_dir = get_project_dir()
     try:
         adapter = create_adapter(load_config(project_dir))
     except (ValueError, KeyError, OSError, SQLAlchemyError):
@@ -88,11 +83,11 @@ async def set_priority(number: Annotated[int, Path(gt=0)], body: PriorityRequest
 
     # The tracker has the new priority, so a failed refresh or wait is logged, never answered as an error.
     try:
-        resolved = _invalidate_ranking_caches(project_dir, adapter)
+        _invalidate_ranking_caches(project_dir, adapter)
         from sova.dashboard.services.work_board_service import board_rebuilds_settled
 
         # This client reloads its board next: it waits (bounded) for the rebuild, every other tab keeps its board.
-        await board_rebuilds_settled(resolved)
+        await board_rebuilds_settled(project_dir)
     except Exception:  # noqa: BLE001 (the write succeeded; the board catches up on its rebuild cadence)
         log.warning("issues.priority_board_refresh_failed", issue=number, exc_info=True)
     return {"issue": number, "priority": body.priority.value}
@@ -105,14 +100,11 @@ async def set_priority(number: Annotated[int, Path(gt=0)], body: PriorityRequest
         404: {"description": "No run has that id"},
     },
 )
-async def explain_issue(issue: str | None = None, run_id: int | None = None) -> dict:
+async def explain_issue(project_dir: ActiveProject, issue: str | None = None, run_id: int | None = None) -> dict:
     """What SOVA knows about one issue (the read behind the ``sova_explain_issue`` MCP tool). Read-only."""
-    from sova.config.context import resolve_project_dir
     from sova.dashboard.services.mcp_service import ExplainRequestError, RunNotFoundError
     from sova.dashboard.services.mcp_service import explain_issue as explain
-    from sova.runs.pool import get_default_project_dir
 
-    project_dir = resolve_project_dir(get_project_dir(), default_project_dir=get_default_project_dir())
     try:
         cleaned = normalize_issue_key(issue) if issue is not None else None
     except ValueError as e:

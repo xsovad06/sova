@@ -335,8 +335,20 @@ class TestBatchAPI:
 
     async def test_active_batch_returns_running(self, client: AsyncClient) -> None:
         from sova.dashboard.services.batch_service import BatchJob, _active_batches
+        from sova.runs import pool as agent_pool
 
-        _active_batches["test_active"] = BatchJob(batch_id="test_active", action="triage", status="running", results=[])
+        # Another project's batch goes in first: an endpoint that ignored the project and returned the first
+        # running batch would answer with it.
+        _active_batches["other"] = BatchJob(
+            batch_id="other", action="triage", status="running", results=[], project_dir=Path("/elsewhere")
+        )
+        _active_batches["test_active"] = BatchJob(
+            batch_id="test_active",
+            action="triage",
+            status="running",
+            results=[],
+            project_dir=agent_pool.get_default_project_dir(),
+        )
         try:
             resp = await client.get("/api/queue/batch/active")
             assert resp.status_code == 200
@@ -345,6 +357,7 @@ class TestBatchAPI:
             assert data["batch"]["batch_id"] == "test_active"
         finally:
             _active_batches.pop("test_active", None)
+            _active_batches.pop("other", None)
 
     async def test_start_from_queue_rejects_non_numeric_issue(self, client: AsyncClient) -> None:
         resp = await client.post(

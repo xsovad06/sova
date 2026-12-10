@@ -5,22 +5,27 @@ from __future__ import annotations
 import asyncio
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from sova.adapters import starter_milestones
-from sova.config.context import get_project_dir, resolve_project_dir_or_none
+from sova.config.context import resolve_project_dir_or_none
 from sova.config.loader import load_config
-from sova.config.models import DashboardConfig
+from sova.config.models import DashboardConfig, ProjectConfig
 from sova.config.registry import register_project
 from sova.dashboard.config_errors import load_config_or_http
+from sova.dashboard.project import ActiveProject
 from sova.dashboard.services import setup_service
 from sova.db.session import get_session
 from sova.runs.pool import get_default_project_dir
 from sova.settings.model_profile import apply_model_profile, keep_stored_model_settings
 from sova.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from sova.commands.distribution import UpdateResult
 
 log = get_logger(component="dashboard.setup")
 
@@ -335,13 +340,49 @@ def _validate_sync_filenames(names: list[str] | None, *, field_name: str) -> Non
         raise HTTPException(status_code=400, detail=f"Invalid {field_name}: {invalid}")
 
 
+async def _sync_command_files(
+    project_dir: Path, canonical_dir: Path, cfg: ProjectConfig, cmd_filenames: list[str] | None
+) -> UpdateResult:
+    """Sync canonical commands into ``project_dir``'s commands directory: all of them, or only ``cmd_filenames``."""
+    from sova.agents.claude_code import ClaudeCodeAdapter
+    from sova.commands.distribution import update_commands
+
+    claude_adapter = ClaudeCodeAdapter()
+    commands_dir = claude_adapter.commands_dir(project_dir)
+    # A selective sync with an explicit empty `filenames` list is a no-op for
+    # commands (see _update_files: an empty allow-list returns immediately
+    # without touching target_dir). Skip creating the directory in that case
+    # so a pure no-op selective sync has no side effect on a project that
+    # never had a commands directory. A full sync (cmd_filenames is None) or
+    # a non-empty selection still ensures the directory exists up front.
+    if cmd_filenames is None or cmd_filenames:
+        commands_dir.mkdir(parents=True, exist_ok=True)
+
+    return await asyncio.to_thread(
+        update_commands,
+        canonical_dir,
+        commands_dir,
+        cfg,
+        force=cmd_filenames is not None,
+        filenames=cmd_filenames,
+        adapter=claude_adapter,
+        prune_stale=cmd_filenames is None,
+    )
+
+
 class SyncCommandsRequest(BaseModel):
     filenames: list[str] | None = None
     guideline_filenames: list[str] | None = None
 
 
-@project_router.post("/commands/sync", responses={400: {"description": "No active project"}})
-async def sync_commands(req: SyncCommandsRequest | None = None) -> dict[str, object]:
+@project_router.post(
+    "/commands/sync",
+    responses={
+        400: {"description": "The project directory was not found"},
+        503: {"description": "No project is configured for this dashboard"},
+    },
+)
+async def sync_commands(project_dir: ActiveProject, req: SyncCommandsRequest | None = None) -> dict[str, object]:
     """Sync canonical SOVA commands and guidelines into the active project.
 
     With no body (or an empty body), syncs everything, matching the original
@@ -352,17 +393,14 @@ async def sync_commands(req: SyncCommandsRequest | None = None) -> dict[str, obj
     changes", not "all guideline changes": a selective request must name
     what it wants.
     """
-    from sova.agents.claude_code import ClaudeCodeAdapter
     from sova.commands.catalog import get_canonical_dir, get_guidelines_dir
-    from sova.commands.distribution import UpdateResult, update_commands, update_guidelines
+    from sova.commands.distribution import UpdateResult, update_guidelines
     from sova.commands.manifest import read_manifest
     from sova.git.artifact_refresh import refresh_worktree_artifacts
 
-    project_dir = get_project_dir()
-    if not project_dir or not project_dir.is_dir():
-        raise HTTPException(status_code=400, detail="No active project")
+    if not project_dir.is_dir():
+        raise HTTPException(status_code=400, detail="Project directory not found")
 
-    canonical_dir = get_canonical_dir()
     cfg = load_config_or_http(lambda: load_config(project_dir), event="setup.sync_commands.config_load_failed")
 
     cmd_filenames = req.filenames if req is not None else None
@@ -377,30 +415,11 @@ async def sync_commands(req: SyncCommandsRequest | None = None) -> dict[str, obj
     no_selection = req is None or (cmd_filenames is None and guideline_filenames is None)
     should_sync_commands = no_selection or cmd_filenames is not None
 
-    claude_adapter = ClaudeCodeAdapter()
-    commands_dir = claude_adapter.commands_dir(project_dir)
-    if should_sync_commands:
-        # A selective sync with an explicit empty `filenames` list is a no-op for
-        # commands (see _update_files: an empty allow-list returns immediately
-        # without touching target_dir). Skip creating the directory in that case
-        # so a pure no-op selective sync has no side effect on a project that
-        # never had a commands directory. A full sync (cmd_filenames is None) or
-        # a non-empty selection still ensures the directory exists up front.
-        if cmd_filenames is None or cmd_filenames:
-            commands_dir.mkdir(parents=True, exist_ok=True)
-
-        cmd_result = await asyncio.to_thread(
-            update_commands,
-            canonical_dir,
-            commands_dir,
-            cfg,
-            force=cmd_filenames is not None,
-            filenames=cmd_filenames,
-            adapter=claude_adapter,
-            prune_stale=cmd_filenames is None,
-        )
-    else:
-        cmd_result = UpdateResult()
+    cmd_result = (
+        await _sync_command_files(project_dir, get_canonical_dir(), cfg, cmd_filenames)
+        if should_sync_commands
+        else UpdateResult()
+    )
 
     # Only sync guidelines if they were previously installed (manifest exists).
     # Without this guard, syncing installs SOVA-framework-specific templates

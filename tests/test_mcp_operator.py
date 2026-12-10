@@ -947,7 +947,7 @@ class TestAgainstDashboardApp:
             return [{"issue": d.issue_number} for d in decisions]
 
         monkeypatch.setattr(supervisor_service, "execute_plan_decisions", no_execution)
-        slug = resolve_project_slug(load_config(project).github_repo, None)  # the route passes no dir
+        slug = resolve_project_slug(load_config(project).github_repo, project)
         decisions = [ProgressionDecision(issue_number=n, action=ProgressionAction.SPAWN_DEVELOPER) for n in (7, 8, 9)]
         set_pending_plan(decisions, project_slug=slug)
         try:

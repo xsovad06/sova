@@ -53,6 +53,7 @@ from sova.config.settings_meta import SECTION_LABELS, SECTIONS, SUPERVISOR_SWITC
 from sova.config.settings_meta import get_meta as get_setting_meta
 from sova.dashboard.display import display_json
 from sova.dashboard.navigation import NavLink, nav_links
+from sova.dashboard.project import NO_PROJECT_DETAIL
 from sova.dashboard.rate_limit import API_RATE_LIMITER_STATE, ApiRateLimiter, rate_limit_dependency, rate_limit_key
 from sova.dashboard.routers import (
     agents,
@@ -777,15 +778,25 @@ def _import_error_handler(request: Request, exc: Exception) -> Response:
 
 
 def _project_not_resolved_handler(request: Request, exc: Exception) -> Response:
-    """A hub request for a ``/p/{slug}/`` no registered project answers is a 404 (the client named it), never a 500.
+    """An unresolved project answers with a fixed 404 or 503 only when that is what happened, else a 500.
 
-    Anywhere else (a single-project server, or a hub route outside ``/p/``) every request has a project by
-    construction, so an unresolved one is a server bug: it is logged with its traceback and answered like any
-    unhandled failure, rather than hidden behind an "Unknown project" the client did nothing to cause.
+    A hub request for a ``/p/{slug}/`` no registered project answers is a 404 (the client named it). A single-project
+    server started without a project has none to act on: a configuration state, answered 503
+    ``No project is configured for this dashboard`` and logged at warning, so a client can tell it from a server
+    fault. Anywhere else (a server with a startup project whose code forgot to pass ``project_dir`` to
+    ``get_session()``, or a hub route outside ``/p/``) it is a server bug: logged with its traceback and answered
+    with the catch-all's fixed 500.
+
+    ``app.state.multi_project`` is read directly, as ``sova.dashboard.project`` does, so an app without it fails
+    loudly rather than being taken for a single-project server.
     """
-    if getattr(request.app.state, "multi_project", False) and request.url.path.startswith("/p/"):
+    multi_project = request.app.state.multi_project
+    if multi_project and request.url.path.startswith("/p/"):
         log.info("dashboard.project_not_resolved", route=request.url.path)
         return JSONResponse({"detail": "Unknown project"}, status_code=404)
+    if not multi_project and agent_pool.get_default_project_dir() is None:
+        log.warning("dashboard.project_not_configured", method=request.method, route=request.url.path, error=str(exc))
+        return JSONResponse({"detail": NO_PROJECT_DETAIL}, status_code=503)
     log.error("dashboard.project_not_resolved_unexpected", method=request.method, route=request.url.path, exc_info=exc)
     return JSONResponse({"detail": "Internal error"}, status_code=500)
 
@@ -1841,9 +1852,9 @@ def _register_page_routes(app: FastAPI, templates: Jinja2Templates) -> None:
     @app.get("/supervisor")
     async def supervisor_page(request: Request) -> Response:
         try:
-            from sova.config.context import get_project_dir
+            from sova.dashboard.project import resolve_active_project
 
-            sup_cfg = load_config(get_project_dir())
+            sup_cfg = load_config(await resolve_active_project(request))
             github_repo = sup_cfg.github_repo or ""
         except Exception:  # noqa: BLE001 (page renders without the repo name if config is unavailable)
             log.debug("Failed to load github_repo for supervisor page", exc_info=True)

@@ -64,6 +64,16 @@ async def get_health_checks(project_dir: Path) -> dict:
         return {**result, "cached": False}
 
 
+def no_project_checks() -> dict:
+    """The checks result for a server with no project: one failed, required ``project`` row, never a 500.
+
+    A server started without a project is exactly the misconfiguration the panel exists to report, so the endpoint
+    answers with this row rather than refusing the request.
+    """
+    check = DiagnosticCheck("project", False, "project not resolved", True)
+    return {"checks": [asdict(check)], "checked_at": datetime.now(timezone.utc).isoformat(), "cached": False}
+
+
 def invalidate_health_checks_cache(project_dir: Path) -> None:
     """Drop the cached health result so the next read re-probes, e.g. right after a sign-in completes."""
     _health_checks_cache.pop(str(project_dir.resolve()), None)

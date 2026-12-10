@@ -556,7 +556,7 @@ class TestExecuteAction:
     def snapshot_invalidate(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
         from unittest.mock import AsyncMock
 
-        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
         monkeypatch.setattr(handoff_store, "get_synthesized_handoff", AsyncMock(return_value=None))
         handoff_store._handoff_caches.clear()
         snapshot = MagicMock()

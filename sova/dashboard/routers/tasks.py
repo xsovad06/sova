@@ -6,8 +6,8 @@ import time
 
 from fastapi import APIRouter, HTTPException
 
-from sova.config.context import get_project_dir
 from sova.config.loader import load_config
+from sova.dashboard.project import ActiveProject
 from sova.utils.logging import get_logger
 from sova.work.state import state_color, state_label
 
@@ -20,10 +20,9 @@ _CACHE_TTL = 60
 
 
 @router.get("/issues", responses={503: {"description": "Task source unavailable"}})
-async def list_issues() -> dict:
+async def list_issues(project_dir: ActiveProject) -> dict:
     """Get all open issues from the task source (cached 60s)."""
-    project_dir = get_project_dir()
-    cache_key = str(project_dir or "default")
+    cache_key = str(project_dir)
 
     cached = _issues_cache.get(cache_key)
     if cached and time.time() - cached[0] < _CACHE_TTL:

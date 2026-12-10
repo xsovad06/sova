@@ -355,10 +355,9 @@ class TestReloadDaemonConfigLifecycle:
                 patch("sova.dashboard.services.daemon_registry.load_config", return_value=cfg),
                 patch("sova.db.session.get_session_factory", side_effect=_slow_session_factory),
                 patch("sova.supervisor.daemon.SupervisorDaemon", side_effect=_make_daemon),
-                patch.object(sup_router, "_resolve_project_dir", return_value=tmp_path),
-                patch.object(sup_router, "_load_cfg", return_value=cfg),
+                patch.object(sup_router, "load_config", return_value=cfg),
             ):
-                await asyncio.gather(sup_router.start_supervisor(), sup_mod.reload_daemon_config(tmp_path))
+                await asyncio.gather(sup_router.start_supervisor(tmp_path), sup_mod.reload_daemon_config(tmp_path))
 
             assert len(built) == 1
             assert sup_mod._daemon_registry == {str(tmp_path.resolve()): built[0]}

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -680,14 +680,17 @@ class TestBuildDevelopArgs:
 
 class TestSpecRouterDrift:
     @pytest.fixture
-    def client_factory(self):
+    def client_factory(self, tmp_path: Path):
         from fastapi import FastAPI
         from httpx import ASGITransport, AsyncClient
 
+        from sova.dashboard.project import resolve_active_project
         from sova.dashboard.routers.spec import router as spec_router
 
         app = FastAPI()
         app.include_router(spec_router, prefix="/api")
+        # A bare app has no startup project: the routes act on this test's directory.
+        app.dependency_overrides[resolve_active_project] = lambda: tmp_path
         return lambda: AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
     async def test_get_spec_includes_drift(self, client_factory) -> None:
@@ -746,8 +749,10 @@ class TestSpecRouterDrift:
         start.assert_not_awaited()
         clear.assert_not_called()
 
-    async def test_revise_puts_back_the_prior_state_when_the_start_loses_a_race(self, client_factory) -> None:
-        from unittest.mock import AsyncMock, call
+    async def test_revise_puts_back_the_prior_state_when_the_start_loses_a_race(
+        self, client_factory, tmp_path: Path
+    ) -> None:
+        from unittest.mock import AsyncMock
 
         from sova.adapters.base import TaskState
         from sova.runs import approval as agent_approval
@@ -769,7 +774,10 @@ class TestSpecRouterDrift:
             async with client_factory() as client:
                 resp = await client.post("/api/spec/42/revise")
         assert resp.status_code == 409
-        assert transition.await_args_list == [call("42", TaskState.TRIAGED), call("42", TaskState.RESEARCHED)]
+        assert transition.await_args_list == [
+            call("42", TaskState.TRIAGED, project_dir=tmp_path),
+            call("42", TaskState.RESEARCHED, project_dir=tmp_path),
+        ]
         clear.assert_not_called()
 
     @pytest.mark.parametrize(

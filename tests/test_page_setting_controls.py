@@ -328,8 +328,8 @@ class TestSingleProjectResolution:
         )
         monkeypatch.setattr("sova.dashboard.routers.settings.apply_config_update", AsyncMock())
         monkeypatch.setattr("sova.dashboard.routers.settings.store", service)
-        monkeypatch.setattr("sova.dashboard.routers.settings.get_project_dir", lambda: None, raising=False)
-        monkeypatch.setattr("sova.dashboard.routers.settings.get_default_project_dir", lambda: startup_project)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: None)
+        monkeypatch.setattr("sova.runs.pool.get_default_project_dir", lambda: startup_project)
 
         resp = await (client.post(path, json=body) if method == "post" else client.get(path))
 

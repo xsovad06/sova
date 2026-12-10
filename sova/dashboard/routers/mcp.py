@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationError
 from starlette.requests import Request
 
-from sova.config.context import get_project_dir
+from sova.dashboard.project import resolve_active_project
 from sova.dashboard.services import mcp_service
 from sova.runs.mcp_token import get_or_generate_secret, validate_mcp_token
 from sova.utils.logging import get_logger
@@ -90,10 +90,15 @@ def _get_mcp_secret(project_dir: Path | None = None) -> str:
     return get_or_generate_secret(project_dir)
 
 
-def _validate_mcp_auth(
+async def _validate_mcp_auth(
+    request: Request,
     authorization: Annotated[str | None, Header()] = None,
 ) -> int:
     """FastAPI dependency: validate MCP token and return authenticated run_id.
+
+    The header is checked before the project is resolved, so a request with no token is a 401 whatever the server's
+    state. The secret is the request's project's (``resolve_active_project``), the same project
+    ``sova.runs.context._resolve_mcp_env`` mints the run's token with.
 
     Raises:
         HTTPException: 401 if token is missing or invalid
@@ -105,7 +110,7 @@ def _validate_mcp_auth(
         raise HTTPException(status_code=401, detail="Invalid Authorization header format")
 
     token = authorization[7:]  # Strip "Bearer "
-    secret = _get_mcp_secret(get_project_dir())
+    secret = _get_mcp_secret(await resolve_active_project(request))
 
     try:
         run_id = validate_mcp_token(token, secret)

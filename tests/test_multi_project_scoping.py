@@ -340,3 +340,62 @@ async def test_the_hub_does_not_start_a_cross_project_snapshot_writer(projects: 
             pass
 
     writer.assert_not_called()
+
+
+async def test_active_project_is_the_slug_project_on_a_hub(client: AsyncClient, projects: dict[str, Path]) -> None:
+    """``ActiveProject`` names the ``/p/{slug}/`` project: each slug's route reports its own directory."""
+    for slug, project in projects.items():
+        resp = await client.get(f"/p/{slug}/api/health/project")
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"project_dir": str(project)}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # Each of these once fell back to the server's working directory for an unknown slug.
+        pytest.param("/p/gamma/api/health/project", id="health-project"),
+        pytest.param("/p/gamma/api/tasks/issues", id="tasks"),
+        pytest.param("/p/gamma/api/queue/untriaged", id="queue-untriaged"),
+        pytest.param("/p/gamma/api/supervisor/plan", id="supervisor-plan"),
+    ],
+)
+async def test_active_project_answers_an_unknown_slug_with_404(
+    client: AsyncClient, projects: dict[str, Path], path: str
+) -> None:
+    resp = await client.get(path)
+
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Unknown project"})
+    assert _no_default_database(projects)
+
+
+async def test_a_hub_with_one_project_and_a_startup_project_still_answers_an_unknown_slug_with_404(
+    projects: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither the single-entry daemon registry step nor the startup project can stand in for an unknown slug."""
+    import sova.config.registry as reg_mod
+    from sova.dashboard.services.daemon_registry import set_daemon_registry
+    from sova.runs import pool as agent_pool
+
+    reg_mod.unregister_project("beta")
+    monkeypatch.setattr(agent_pool, "_default_project_dir", projects["alpha"])
+    set_daemon_registry({str(projects["alpha"]): object()})
+    try:
+        app = create_app(multi_project=True)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            resp = await ac.get("/p/gamma/api/health/project")
+    finally:
+        set_daemon_registry({})
+
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Unknown project"})
+
+
+@pytest.mark.parametrize("path", ["/api/auth/status", "/api/connections", "/api/health/checks", "/api/feed/briefing"])
+async def test_project_scoped_routers_are_not_served_at_the_hub_root(client: AsyncClient, path: str) -> None:
+    """A hub mounts ``auth``, ``connections``, ``health`` and ``feed`` only under ``/p/{slug}/api``, so the root
+    never reaches ``ActiveProject`` with no project: the route does not exist there."""
+    resp = await client.get(path)
+
+    assert resp.status_code == 404
+    assert resp.json() != {"detail": "Unknown project"}

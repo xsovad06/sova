@@ -3185,7 +3185,8 @@ class TestRebaseInTheBackground:
         ):
             resp = await client.post("/api/work/issue/5/rebase")
 
-        assert resp.status_code == 503
+        # ActiveProject refuses before the route runs: a single-project server without a project is a 503.
+        assert (resp.status_code, resp.json()) == (503, {"detail": "No project is configured for this dashboard"})
         rebase.assert_not_awaited()
         assert (await client.get("/api/work/actions")).json()["actions"] == []
 

@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from sova.adapters.base import AdapterError
 from sova.config.loader import load_config
+from sova.dashboard.project import ActiveProject
 from sova.dashboard.services import oversight_service
 from sova.dashboard.services.daemon_registry import get_oversight_agent
 from sova.db.session import get_session
@@ -30,11 +31,8 @@ async def cancel_run_now_tasks() -> None:
 
 
 @router.get("/status")
-async def get_status() -> dict:
+async def get_status(project_dir: ActiveProject) -> dict:
     """Return oversight agent status and summary stats."""
-    from sova.config.context import get_project_dir
-
-    project_dir = get_project_dir()
     try:
         cfg = load_config(project_dir)
     except Exception:  # noqa: BLE001 (config may fail for many reasons (missing file, bad TOML, import errors))
@@ -103,10 +101,9 @@ async def trigger_run_now() -> dict:
         502: {"description": "Failed to create the issue on the tracker"},
     },
 )
-async def create_issue_from_finding(finding_id: int) -> dict:
+async def create_issue_from_finding(finding_id: int, project_dir: ActiveProject) -> dict:
     """Create a GitHub Issue from a pending finding."""
     from sova.adapters import create_adapter
-    from sova.config.context import get_project_dir
     from sova.oversight.actions import _issue_body, _issue_labels
 
     async with await get_session() as session:
@@ -122,7 +119,6 @@ async def create_issue_from_finding(finding_id: int) -> dict:
                     detail=f"Finding already linked to issue #{finding.github_issue_number}",
                 )
 
-            project_dir = get_project_dir()
             cfg = load_config(project_dir)
             adapter = create_adapter(cfg)
 

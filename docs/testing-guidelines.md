@@ -240,12 +240,19 @@ Call `create_app()` yourself only when the test needs an app built differently: 
 
 ### File-backed service isolation
 
-Services with mtime caches (`handoff_service`) need monkeypatching:
+Services with mtime caches (`sova.runs.handoff_store`) need monkeypatching:
 
 ```python
-monkeypatch.setattr(handoff_service, "_resolve_project_dir", lambda: tmp_path)
-handoff_service._handoff_caches.clear()
+monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
+handoff_store._handoff_caches.clear()
 ```
+
+A dashboard route names its project through `ActiveProject`. On a single-project server it reads the request
+contextvar and then the agent pool's startup project; on a hub only the contextvar counts (the startup project never
+applies, so a test that patches `agent_pool._default_project_dir` on a hub-built app gets a 404). Point a route at a
+test project with `patch("sova.config.context.get_project_dir", return_value=tmp_path)` (the hub's per-request
+project) or `monkeypatch.setattr(agent_pool, "_default_project_dir", tmp_path)` (a single-project app's startup
+project), never by patching a name inside one router module.
 
 ## CLI Testing
 

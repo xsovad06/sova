@@ -7,7 +7,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query
 
-from sova.config.context import get_project_dir
+from sova.dashboard.project import ActiveProject
 from sova.dashboard.services import cost_service, overview_stats_service, run_service
 from sova.dashboard.services.overview_stats_service import MergedPRs
 from sova.db.session import get_session
@@ -31,12 +31,13 @@ async def overview() -> dict:
 
 @router.get("/stats", response_model=None, responses={500: {"description": "Internal error"}})
 async def overview_stats(
+    project_dir: ActiveProject,
     tz: Annotated[str, Query(max_length=200, description="IANA zone for 'today'; an invalid one reads as UTC")] = "UTC",
 ) -> dict:
     """Work header figures: spend, run success rate and merged PRs over rolling 7-day windows."""
     zone = cost_service.resolve_timezone(tz)
     # The gh call runs while the database is read; it owns no session and reports its own failure.
-    merged_task = asyncio.create_task(overview_stats_service.fetch_merged_prs(get_project_dir()))
+    merged_task = asyncio.create_task(overview_stats_service.fetch_merged_prs(project_dir))
     try:
         async with await get_session() as session:
             run_stats = await overview_stats_service.get_run_stats(session, zone=zone)

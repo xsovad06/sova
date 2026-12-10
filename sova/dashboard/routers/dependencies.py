@@ -9,8 +9,8 @@ from fastapi import APIRouter, HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters.base import TaskState
-from sova.config.context import get_project_dir
 from sova.config.loader import load_config
+from sova.dashboard.project import ActiveProject
 from sova.dashboard.services.work_item_service import GraphConfigError as _ConfigError
 from sova.dashboard.services.work_item_service import (
     load_dependency_graph,
@@ -64,18 +64,17 @@ _PR_STATE_ACTIONS: dict[str, list[dict]] = {
 }
 
 
-async def _build_graph(milestone: str = ""):
-    """Build a dependency graph from the current project's adapter."""
-    return await load_dependency_graph(get_project_dir(), milestone)
+async def _build_graph(project_dir: Path, milestone: str = ""):
+    """Build a dependency graph from the project's adapter."""
+    return await load_dependency_graph(project_dir, milestone)
 
 
-async def _fetch_pr_map() -> dict[int, dict]:
-    """Build {issue_number: pr_info} from open PRs.  Fail-open: returns {} on error."""
-    from sova.runs.pool import get_default_project_dir
+async def _fetch_pr_map(project_dir: Path) -> dict[int, dict]:
+    """Build {issue_number: pr_info} from *project_dir*'s open PRs.  Fail-open: returns {} on error."""
     from sova.work.pr_state import list_open_prs_with_state
 
     try:
-        prs = await list_open_prs_with_state(default_project_dir=get_default_project_dir())
+        prs = await list_open_prs_with_state(project_dir)
     except (RuntimeError, OSError):
         log.warning("dependency_graph.pr_fetch_failed", exc_info=True)
         return {}
@@ -114,7 +113,11 @@ def _parse_issue_int(raw: str | None) -> int | None:
 
 
 async def _fetch_agent_map() -> dict[int, dict]:
-    """Build {issue_number: agent_info} from running agents.  Fail-open."""
+    """Build {issue_number: agent_info} from running agents.  Fail-open.
+
+    Takes no project: the agent pool is keyed by slug, not directory, and ``get_unified_agents()`` reads the request's
+    slug (``/p/{slug}/`` on a hub, the default pool on a single-project server), as ``GET /agents/active`` does.
+    """
     from sova.runs.lifecycle import get_unified_agents
 
     try:
@@ -139,12 +142,12 @@ async def _fetch_agent_map() -> dict[int, dict]:
     return result
 
 
-def _fetch_handoff_map() -> dict[int, dict]:
-    """Build {issue_number: handoff_info} from pending handoffs.  Fail-open."""
+def _fetch_handoff_map(project_dir: Path) -> dict[int, dict]:
+    """Build {issue_number: handoff_info} from *project_dir*'s pending handoffs.  Fail-open."""
     from sova.runs.handoff_store import get_all_handoffs
 
     try:
-        handoffs = get_all_handoffs()
+        handoffs = get_all_handoffs(project_dir)
     except (OSError, ValueError):
         log.warning("dependency_graph.handoff_fetch_failed", exc_info=True)
         return {}
@@ -163,7 +166,7 @@ def _fetch_handoff_map() -> dict[int, dict]:
     return result
 
 
-async def _fetch_last_run_map() -> dict[int, dict]:
+async def _fetch_last_run_map(project_dir: Path) -> dict[int, dict]:
     """Build {issue_number: last_run_info} from most recent terminal TaskRuns.  Fail-open."""
     try:
         from sqlalchemy import func, select
@@ -171,7 +174,6 @@ async def _fetch_last_run_map() -> dict[int, dict]:
         from sova.core.state import TASK_RUN_TERMINAL
         from sova.db.models import TaskRun
 
-        project_dir = get_project_dir()
         async with await get_session(project_dir=project_dir) as session:
             async with session.begin():
                 subq = (
@@ -249,7 +251,7 @@ def _enrich_with_queue_position(graph_dict: dict, project_dir: str | Path) -> No
         503: {"description": "Project configuration unavailable"},
     },
 )
-async def get_graph(milestone: str = "") -> dict:
+async def get_graph(project_dir: ActiveProject, milestone: str = "") -> dict:
     """Build and return the full dependency graph.
 
     Optional ``milestone`` query param filters to issues in that milestone.
@@ -260,13 +262,12 @@ async def get_graph(milestone: str = "") -> dict:
     """
     try:
         graph, pr_map, agent_map, last_run_map = await asyncio.gather(
-            _build_graph(milestone),
-            _fetch_pr_map(),
+            _build_graph(project_dir, milestone),
+            _fetch_pr_map(project_dir),
             _fetch_agent_map(),
-            _fetch_last_run_map(),
+            _fetch_last_run_map(project_dir),
         )
-        handoff_map = _fetch_handoff_map()
-        project_dir = get_project_dir()
+        handoff_map = _fetch_handoff_map(project_dir)
         result = graph.to_dict(
             pr_map=pr_map,
             pr_state_actions=_PR_STATE_ACTIONS,
@@ -290,7 +291,7 @@ async def get_graph(milestone: str = "") -> dict:
         503: {"description": "Project configuration unavailable"},
     },
 )
-async def get_ready(milestone: str = "") -> dict:
+async def get_ready(project_dir: ActiveProject, milestone: str = "") -> dict:
     """Return the issues an agent should pick up next, best first.
 
     Only `autonomous` issues in `triaged` or `researched` state with no running agent
@@ -307,7 +308,6 @@ async def get_ready(milestone: str = "") -> dict:
     and open-PR exclusions come from `next_task_exclusions()`, the same source as `/agents/next-tasks`.
     """
     try:
-        project_dir = get_project_dir()
         graph = await load_ranking_graph(project_dir, milestone)
         running, open_prs = await next_task_exclusions(project_dir)
         return {"ready": rank_graph_entries(graph, running=running, open_prs=open_prs)}
@@ -324,10 +324,10 @@ async def get_ready(milestone: str = "") -> dict:
         503: {"description": "Project configuration unavailable"},
     },
 )
-async def get_chain(issue_number: int, milestone: str = "") -> dict:
+async def get_chain(issue_number: int, project_dir: ActiveProject, milestone: str = "") -> dict:
     """Return the transitive dependency chain for a specific issue."""
     try:
-        graph = await _build_graph(milestone)
+        graph = await _build_graph(project_dir, milestone)
     except _ConfigError:
         log.error("Project config/adapter error for chain #%d", issue_number, exc_info=True)
         raise HTTPException(status_code=503, detail="Project configuration unavailable")

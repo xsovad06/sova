@@ -2690,7 +2690,7 @@ class TestStatePayloads:
             {"number": 43, "url": "u", "computed_state": "approved", "linked_issues": [20]},
         ]
         with patch("sova.work.pr_state.list_open_prs_with_state", return_value=prs):
-            result = await _fetch_pr_map()
+            result = await _fetch_pr_map(Path("/project"))
 
         assert result[10]["pr_state"] == "awaiting_review"
         assert result[10]["pr_state_label"] == state_label("review_addressed") == "Review Addressed"
@@ -2713,7 +2713,7 @@ class TestStatePayloads:
             patch("sova.dashboard.routers.tasks.load_config"),
             patch("sova.adapters.create_adapter", return_value=adapter),
         ):
-            payload = await tasks_router.list_issues()
+            payload = await tasks_router.list_issues(Path("/project"))
 
         triaged, in_review = payload["issues"]
         assert (triaged["state"], triaged["state_label"], triaged["state_color"]) == ("triaged", "Triaged", "yellow")

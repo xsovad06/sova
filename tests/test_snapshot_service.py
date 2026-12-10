@@ -208,11 +208,11 @@ class TestWorkItemsEndpoint:
             patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch("sova.dashboard.services.work_item_service.build_work_items", build_work_items),
         ):
-            first = await agents_router.get_work_items()
+            first = await agents_router.get_work_items(tmp_path)
             began = time.monotonic()
             # Age the snapshot past its TTL, as five minutes of an idle tab would.
             snapshot_service._snapshots[snapshot_service._key("work_items", tmp_path)].built_at -= 600
-            second = await agents_router.get_work_items()
+            second = await agents_router.get_work_items(tmp_path)
             elapsed = time.monotonic() - began
             release.set()
             await snapshot_service.cancel_snapshot_builds()
@@ -231,7 +231,7 @@ class TestWorkItemsEndpoint:
             ),
             pytest.raises(RuntimeError, match="no tracker"),
         ):
-            await agents_router.get_work_items()
+            await agents_router.get_work_items(tmp_path)
 
     async def test_a_failed_rebuild_is_reported_in_the_snapshot_metadata(self, tmp_path: Path) -> None:
         builder = AsyncMock(side_effect=[{"items": [1]}, RuntimeError("tracker 502")])
@@ -239,9 +239,9 @@ class TestWorkItemsEndpoint:
             patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch("sova.dashboard.services.work_item_service.build_work_items", builder),
         ):
-            first = await agents_router.get_work_items()
+            first = await agents_router.get_work_items(tmp_path)
             await snapshot_service.refresh_snapshot("work_items", tmp_path, lambda: builder(tmp_path))
-            second = await agents_router.get_work_items()
+            second = await agents_router.get_work_items(tmp_path)
 
         assert first["snapshot"]["refresh_failed"] is False
         assert second["items"] == [1]

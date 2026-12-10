@@ -1492,7 +1492,7 @@ def _mock_fetch_context(pr_map=None):
     async def _agent_map():
         return {}
 
-    async def _last_run_map():
+    async def _last_run_map(_project_dir):
         return {}
 
     return (
@@ -1556,14 +1556,11 @@ class TestBuildGraphConfigError:
     async def test_config_load_failure_raises_config_error(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.dependencies import _build_graph, _ConfigError
 
-        with (
-            patch("sova.dashboard.routers.dependencies.get_project_dir", return_value=str(tmp_path / "fake")),
-            patch(
-                "sova.dashboard.services.work_item_service.load_config", side_effect=FileNotFoundError("no sova.toml")
-            ),
+        with patch(
+            "sova.dashboard.services.work_item_service.load_config", side_effect=FileNotFoundError("no sova.toml")
         ):
             with pytest.raises(_ConfigError, match="no sova.toml"):
-                await _build_graph()
+                await _build_graph(tmp_path / "fake")
 
     @pytest.mark.asyncio
     async def test_adapter_creation_failure_raises_config_error(self, tmp_path: Path) -> None:
@@ -1572,12 +1569,11 @@ class TestBuildGraphConfigError:
         from sova.dashboard.routers.dependencies import _build_graph, _ConfigError
 
         with (
-            patch("sova.dashboard.routers.dependencies.get_project_dir", return_value=str(tmp_path / "fake")),
             patch("sova.dashboard.services.work_item_service.load_config", return_value=MagicMock()),
             patch("sova.adapters.create_adapter", side_effect=ValueError("missing repo")),
         ):
             with pytest.raises(_ConfigError, match="missing repo"):
-                await _build_graph()
+                await _build_graph(tmp_path / "fake")
 
 
 class TestFetchPrMapUnknownState:
@@ -1589,8 +1585,8 @@ class TestFetchPrMapUnknownState:
             {"number": 1, "url": "", "computed_state": "totally_unknown", "state_label": "", "linked_issues": [10]},
         ]
         with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
-            result = await _fetch_pr_map()
-        listing.assert_awaited_once()
+            result = await _fetch_pr_map(Path("/project"))
+        listing.assert_awaited_once_with(Path("/project"))
 
         assert result[10]["pr_state"] == "awaiting_review"
 
@@ -1602,7 +1598,7 @@ class TestFetchPrMapUnknownState:
 
         mock_prs = [{"number": 1, "url": "", "linked_issues": [10]}]
         with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
-            result = await _fetch_pr_map()
+            result = await _fetch_pr_map(Path("/project"))
         listing.assert_awaited_once()
 
         assert result[10]["pr_state"] == "awaiting_review"
@@ -1617,7 +1613,7 @@ class TestFetchPrMapUnknownState:
             {"number": 1, "url": "", "computed_state": "draft", "state_label": "", "linked_issues": None},
         ]
         with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
-            result = await _fetch_pr_map()
+            result = await _fetch_pr_map(Path("/project"))
         listing.assert_awaited_once()
 
         assert result == {}
@@ -1645,7 +1641,7 @@ class TestFetchPrMap:
             },
         ]
         with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
-            result = await _fetch_pr_map()
+            result = await _fetch_pr_map(Path("/project"))
         listing.assert_awaited_once()
 
         assert 10 in result
@@ -1664,7 +1660,7 @@ class TestFetchPrMap:
             {"number": 7, "url": "", "computed_state": "conflicted", "state_label": "Conflicts", "linked_issues": [30]},
         ]
         with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
-            result = await _fetch_pr_map()
+            result = await _fetch_pr_map(Path("/project"))
         listing.assert_awaited_once()
 
         assert result[30]["pr_state"] == "conflicted"
@@ -1693,7 +1689,7 @@ class TestFetchPrMap:
             {"number": 20, "url": "", "computed_state": "approved_ci_green", "state_label": "", "linked_issues": [5]},
         ]
         with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
-            result = await _fetch_pr_map()
+            result = await _fetch_pr_map(Path("/project"))
         listing.assert_awaited_once()
 
         assert result[5]["pr_number"] == 20
@@ -1706,7 +1702,7 @@ class TestFetchPrMap:
             "sova.work.pr_state.list_open_prs_with_state",
             side_effect=RuntimeError("API error"),
         ):
-            result = await _fetch_pr_map()
+            result = await _fetch_pr_map(Path("/project"))
 
         assert result == {}
 
@@ -1716,7 +1712,7 @@ class TestFetchPrMap:
 
         mock_prs = [{"number": 42, "url": "", "computed_state": "draft", "state_label": "", "linked_issues": []}]
         with patch("sova.work.pr_state.list_open_prs_with_state", return_value=mock_prs) as listing:
-            result = await _fetch_pr_map()
+            result = await _fetch_pr_map(Path("/project"))
         listing.assert_awaited_once()
 
         assert result == {}
@@ -1824,7 +1820,7 @@ class TestFetchHandoffMap:
             },
         ]
         with patch("sova.runs.handoff_store.get_all_handoffs", return_value=mock_handoffs):
-            result = _fetch_handoff_map()
+            result = _fetch_handoff_map(Path("/project"))
         assert result[10]["next_action"] == "Address PR"
         assert result[20]["next_action"] == "Integrate PR"
 
@@ -1833,14 +1829,14 @@ class TestFetchHandoffMap:
 
         mock_handoffs = [{"issue": "10", "status": "awaiting_action", "next_actions": []}]
         with patch("sova.runs.handoff_store.get_all_handoffs", return_value=mock_handoffs):
-            result = _fetch_handoff_map()
+            result = _fetch_handoff_map(Path("/project"))
         assert result[10]["next_action"] == ""
 
     def test_handoff_fetch_failure_returns_empty(self) -> None:
         from sova.dashboard.routers.dependencies import _fetch_handoff_map
 
         with patch("sova.runs.handoff_store.get_all_handoffs", side_effect=OSError("fail")):
-            result = _fetch_handoff_map()
+            result = _fetch_handoff_map(Path("/project"))
         assert result == {}
 
     def test_skips_handoffs_without_issue(self) -> None:
@@ -1848,7 +1844,7 @@ class TestFetchHandoffMap:
 
         mock_handoffs = [{"issue": None, "status": "awaiting_action", "next_actions": [{"label": "test"}]}]
         with patch("sova.runs.handoff_store.get_all_handoffs", return_value=mock_handoffs):
-            result = _fetch_handoff_map()
+            result = _fetch_handoff_map(Path("/project"))
         assert result == {}
 
     def test_handles_hash_prefix(self) -> None:
@@ -1856,7 +1852,7 @@ class TestFetchHandoffMap:
 
         mock_handoffs = [{"issue": "#42", "status": "awaiting_action", "next_actions": [{"label": "Review"}]}]
         with patch("sova.runs.handoff_store.get_all_handoffs", return_value=mock_handoffs):
-            result = _fetch_handoff_map()
+            result = _fetch_handoff_map(Path("/project"))
         assert 42 in result
 
     def test_filters_out_non_awaiting_action_status(self) -> None:
@@ -1868,7 +1864,7 @@ class TestFetchHandoffMap:
             {"issue": "30", "status": "failed", "next_actions": [{"label": "Retry"}]},
         ]
         with patch("sova.runs.handoff_store.get_all_handoffs", return_value=mock_handoffs):
-            result = _fetch_handoff_map()
+            result = _fetch_handoff_map(Path("/project"))
         assert 10 in result
         assert 20 not in result
         assert 30 not in result
@@ -1876,11 +1872,11 @@ class TestFetchHandoffMap:
 
 class TestFetchLastRunMap:
     @pytest.mark.asyncio
-    async def test_last_run_fetch_failure_returns_empty(self) -> None:
+    async def test_last_run_fetch_failure_returns_empty(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.dependencies import _fetch_last_run_map
 
-        with patch("sova.config.context.get_project_dir", side_effect=RuntimeError("no project")):
-            result = await _fetch_last_run_map()
+        with patch("sova.dashboard.routers.dependencies.get_session", side_effect=RuntimeError("no project")):
+            result = await _fetch_last_run_map(tmp_path)
         assert result == {}
 
     @pytest.mark.asyncio
@@ -1898,8 +1894,7 @@ class TestFetchLastRunMap:
                 session.add(TaskRun(id=3, issue_number="42", status="running", role="developer"))
                 session.add(TaskRun(id=4, issue_number="99", status="interrupted", role="researcher"))
 
-        with patch("sova.config.context.get_project_dir", return_value=project_dir):
-            result = await _fetch_last_run_map()
+        result = await _fetch_last_run_map(project_dir)
 
         assert 42 in result
         assert result[42]["run_id"] == 2

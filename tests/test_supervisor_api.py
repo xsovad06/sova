@@ -301,7 +301,7 @@ class TestSupervisorRouter:
         set_daemon_registry({str(project_dir): mock_daemon})
 
         try:
-            with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir):
+            with patch("sova.config.context.get_project_dir", return_value=project_dir):
                 async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                     client.headers.update(_csrf_request_headers(client))
                     resp = await client.get("/api/supervisor/status")
@@ -323,7 +323,7 @@ class TestSupervisorRouter:
         set_daemon_registry({str(project_dir): mock_daemon})
 
         try:
-            with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir):
+            with patch("sova.config.context.get_project_dir", return_value=project_dir):
                 async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                     client.headers.update(_csrf_request_headers(client))
                     resp = await client.post("/api/supervisor/poll")
@@ -332,16 +332,27 @@ class TestSupervisorRouter:
         finally:
             set_daemon_registry({})
 
-    async def test_stop_supervisor_no_project_no_daemon_returns_404(self, app) -> None:
-        with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=None):
+    async def test_stop_supervisor_startup_project_without_a_daemon_returns_404(self, app) -> None:
+        """With no request context, ActiveProject names the startup project; it has no daemon to stop."""
+        with patch("sova.config.context.get_project_dir", return_value=None):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 client.headers.update(_csrf_request_headers(client))
                 resp = await client.post("/api/supervisor/stop")
         assert resp.status_code == 404
 
+    async def test_stop_supervisor_without_any_project_is_refused_with_503(self, app) -> None:
+        with (
+            patch("sova.config.context.get_project_dir", return_value=None),
+            patch("sova.runs.pool.get_default_project_dir", return_value=None),
+        ):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                client.headers.update(_csrf_request_headers(client))
+                resp = await client.post("/api/supervisor/stop")
+        assert (resp.status_code, resp.json()) == (503, {"detail": "No project is configured for this dashboard"})
+
     async def test_stop_supervisor_no_daemon_returns_404(self, app) -> None:
         project_dir = Path.cwd().resolve()
-        with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir):
+        with patch("sova.config.context.get_project_dir", return_value=project_dir):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 client.headers.update(_csrf_request_headers(client))
                 resp = await client.post("/api/supervisor/stop")
@@ -357,7 +368,7 @@ class TestSupervisorRouter:
         set_daemon_registry({str(project_dir): mock_daemon})
 
         try:
-            with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir):
+            with patch("sova.config.context.get_project_dir", return_value=project_dir):
                 async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                     client.headers.update(_csrf_request_headers(client))
                     resp = await client.post("/api/supervisor/stop")
@@ -426,7 +437,7 @@ class TestSupervisorRouter:
         mock_cfg.supervisor.enabled = False
         project_dir = Path.cwd().resolve()
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir),
+            patch("sova.config.context.get_project_dir", return_value=project_dir),
             patch("sova.dashboard.routers.supervisor.load_config", return_value=mock_cfg),
         ):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -451,7 +462,7 @@ class TestSupervisorRouter:
         set_daemon_registry({str(project_dir): mock_daemon})
 
         try:
-            with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir):
+            with patch("sova.config.context.get_project_dir", return_value=project_dir):
                 async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                     client.headers.update(_csrf_request_headers(client))
                     resp = await client.post("/api/supervisor/start")
@@ -482,7 +493,7 @@ class TestSupervisorRouter:
 
         try:
             with (
-                patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir),
+                patch("sova.config.context.get_project_dir", return_value=project_dir),
                 patch("sova.dashboard.routers.supervisor.load_config", return_value=mock_cfg),
                 patch("sova.db.session.get_session_factory", new_callable=AsyncMock, return_value=MagicMock()),
                 patch("sova.supervisor.daemon.SupervisorDaemon", return_value=mock_daemon),
@@ -498,8 +509,8 @@ class TestSupervisorRouter:
         finally:
             set_daemon_registry({})
 
-    async def test_start_supervisor_no_project_context_falls_back(self, app) -> None:
-        """POST /supervisor/start loads cwd config when context is unset."""
+    async def test_start_supervisor_no_project_context_uses_startup_project(self, app) -> None:
+        """POST /supervisor/start loads the single-project startup project's config when the context is unset."""
         from sova.dashboard.services.daemon_registry import set_daemon_registry
 
         mock_cfg = MagicMock()
@@ -507,7 +518,7 @@ class TestSupervisorRouter:
         set_daemon_registry({})
         try:
             with (
-                patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=None),
+                patch("sova.config.context.get_project_dir", return_value=None),
                 patch("sova.dashboard.routers.supervisor.load_config", return_value=mock_cfg) as mock_load,
             ):
                 async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -518,25 +529,30 @@ class TestSupervisorRouter:
         finally:
             set_daemon_registry({})
 
-    async def test_get_daemon_single_registry_entry_fallback(self, app) -> None:
-        """get_daemon returns sole daemon when project_dir is None and one daemon registered."""
+    async def test_status_and_poll_use_the_startup_projects_daemon_never_a_sole_other(self, app) -> None:
+        """Status and poll look up the request's project, like start and stop, never another project's sole daemon."""
         from sova.dashboard.services.daemon_registry import set_daemon_registry
 
-        mock_daemon = MagicMock()
-        mock_daemon.get_status.return_value = {"enabled": True, "running": True}
-        set_daemon_registry({"/some/project": mock_daemon})
+        other = MagicMock()
+        other.get_status.return_value = {"enabled": True, "running": True}
+        set_daemon_registry({"/some/other/project": other})
         try:
-            with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=None):
+            with patch("sova.config.context.get_project_dir", return_value=None):
                 async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                     client.headers.update(_csrf_request_headers(client))
-                    resp = await client.get("/api/supervisor/status")
-                    assert resp.status_code == 200
-                    assert resp.json()["running"] is True
+                    assert (await client.get("/api/supervisor/status")).json() == {"enabled": False, "running": False}
+                    assert (await client.post("/api/supervisor/poll")).status_code == 404
+
+                    own = MagicMock()
+                    own.get_status.return_value = {"enabled": True, "running": True}
+                    set_daemon_registry({"/some/other/project": other, str(Path.cwd().resolve()): own})
+                    assert (await client.get("/api/supervisor/status")).json()["running"] is True
+            other.get_status.assert_not_called()
         finally:
             set_daemon_registry({})
 
-    async def test_resolve_project_dir_single_registry_fallback(self, app) -> None:
-        """_resolve_project_dir returns sole registry key when context is unset."""
+    async def test_start_supervisor_prefers_startup_project_over_sole_daemon(self, app) -> None:
+        """A sole registered daemon never names the project: the startup project does, as on every other route."""
         from sova.dashboard.services.daemon_registry import set_daemon_registry
 
         mock_cfg = MagicMock()
@@ -546,28 +562,7 @@ class TestSupervisorRouter:
         set_daemon_registry({"/registered/project": stale_daemon})
         try:
             with (
-                patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=None),
-                patch("sova.dashboard.routers.supervisor.load_config", return_value=mock_cfg) as mock_load,
-            ):
-                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-                    client.headers.update(_csrf_request_headers(client))
-                    resp = await client.post("/api/supervisor/start")
-            assert resp.status_code == 409
-            mock_load.assert_called_once_with(Path("/registered/project"))
-        finally:
-            set_daemon_registry({})
-
-    async def test_resolve_project_dir_cwd_fallback(self, app) -> None:
-        """_resolve_project_dir falls back to cwd when registry is empty and agent_pool has no default."""
-        from sova.dashboard.services.daemon_registry import set_daemon_registry
-
-        mock_cfg = MagicMock()
-        mock_cfg.supervisor.enabled = False
-        set_daemon_registry({})
-        try:
-            with (
-                patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=None),
-                patch("sova.runs.pool.get_default_project_dir", return_value=None),
+                patch("sova.config.context.get_project_dir", return_value=None),
                 patch("sova.dashboard.routers.supervisor.load_config", return_value=mock_cfg) as mock_load,
             ):
                 async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -575,6 +570,25 @@ class TestSupervisorRouter:
                     resp = await client.post("/api/supervisor/start")
             assert resp.status_code == 409
             mock_load.assert_called_once_with(Path.cwd().resolve())
+        finally:
+            set_daemon_registry({})
+
+    async def test_start_supervisor_without_any_project_is_refused_with_503(self, app) -> None:
+        """No context and no startup project: the request is refused, never run against the working directory."""
+        from sova.dashboard.services.daemon_registry import set_daemon_registry
+
+        set_daemon_registry({})
+        try:
+            with (
+                patch("sova.config.context.get_project_dir", return_value=None),
+                patch("sova.runs.pool.get_default_project_dir", return_value=None),
+                patch("sova.dashboard.routers.supervisor.load_config") as mock_load,
+            ):
+                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                    client.headers.update(_csrf_request_headers(client))
+                    resp = await client.post("/api/supervisor/start")
+            assert (resp.status_code, resp.json()) == (503, {"detail": "No project is configured for this dashboard"})
+            mock_load.assert_not_called()
         finally:
             set_daemon_registry({})
 
@@ -1212,7 +1226,7 @@ class TestTaskQueueRouter:
                 return create_app(project_dir=project_dir)
 
     async def test_get_queue_empty(self, app, project_dir) -> None:
-        with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir):
+        with patch("sova.config.context.get_project_dir", return_value=project_dir):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 client.headers.update(_csrf_request_headers(client))
                 resp = await client.get("/api/supervisor/queue")
@@ -1333,7 +1347,7 @@ class TestTaskQueueRouter:
         from sova.config.db_loader import get_setting
         from sova.db.session import get_session
 
-        with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir):
+        with patch("sova.config.context.get_project_dir", return_value=project_dir):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 client.headers.update(_csrf_request_headers(client))
                 await client.post("/api/supervisor/queue", json={"issue_number": 42})
@@ -1347,7 +1361,7 @@ class TestTaskQueueRouter:
         from sova.config.db_loader import TaskQueueConflictError
 
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir),
+            patch("sova.config.context.get_project_dir", return_value=project_dir),
             patch(
                 "sova.config.db_loader.save_task_queue",
                 new_callable=AsyncMock,
@@ -1366,7 +1380,7 @@ class TestTaskQueueRouter:
         """Concurrent add requests must not produce duplicate entries."""
         import asyncio
 
-        with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir):
+        with patch("sova.config.context.get_project_dir", return_value=project_dir):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 client.headers.update(_csrf_request_headers(client))
                 results = await asyncio.gather(
@@ -1377,7 +1391,7 @@ class TestTaskQueueRouter:
         statuses = sorted(r.status_code for r in results)
         assert all(s in (201, 409) for s in statuses)
 
-        with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir):
+        with patch("sova.config.context.get_project_dir", return_value=project_dir):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 client.headers.update(_csrf_request_headers(client))
                 resp = await client.get("/api/supervisor/queue")
@@ -1424,7 +1438,7 @@ class TestTaskQueueDaemonNotify:
 
     async def test_add_to_queue_notifies_daemon_without_waking(self, app, project_dir) -> None:
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir),
+            patch("sova.config.context.get_project_dir", return_value=project_dir),
             self._registered_daemon(project_dir) as mock_daemon,
         ):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -1437,7 +1451,7 @@ class TestTaskQueueDaemonNotify:
 
     async def test_set_queue_notifies_daemon(self, app, project_dir) -> None:
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir),
+            patch("sova.config.context.get_project_dir", return_value=project_dir),
             self._registered_daemon(project_dir) as mock_daemon,
         ):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -1447,7 +1461,7 @@ class TestTaskQueueDaemonNotify:
         mock_daemon.reload_config.assert_called_once()
 
     async def test_remove_from_queue_notifies_daemon(self, app, project_dir) -> None:
-        with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir):
+        with patch("sova.config.context.get_project_dir", return_value=project_dir):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 client.headers.update(_csrf_request_headers(client))
                 await client.post("/api/supervisor/queue", json={"issue_number": 42})
@@ -1461,7 +1475,7 @@ class TestTaskQueueDaemonNotify:
 
     async def test_clear_queue_notifies_daemon(self, app, project_dir) -> None:
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir),
+            patch("sova.config.context.get_project_dir", return_value=project_dir),
             self._registered_daemon(project_dir) as mock_daemon,
         ):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -1472,7 +1486,7 @@ class TestTaskQueueDaemonNotify:
 
     async def test_no_registered_daemon_is_noop(self, app, project_dir) -> None:
         """No daemon registered (supervisor disabled): endpoint still returns 200/201."""
-        with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir):
+        with patch("sova.config.context.get_project_dir", return_value=project_dir):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 client.headers.update(_csrf_request_headers(client))
                 resp = await client.post("/api/supervisor/queue", json={"issue_number": 42})
@@ -1481,7 +1495,7 @@ class TestTaskQueueDaemonNotify:
     async def test_notify_failure_is_non_fatal(self, app, project_dir) -> None:
         """A broken daemon.reload_config() must not fail the queue write."""
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir),
+            patch("sova.config.context.get_project_dir", return_value=project_dir),
             self._registered_daemon(project_dir) as mock_daemon,
         ):
             mock_daemon.reload_config.side_effect = RuntimeError("boom")
@@ -1504,7 +1518,7 @@ class TestTaskQueueDaemonNotify:
             str(other_project_dir.resolve()): mock_daemon_b,
         }
         try:
-            with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir):
+            with patch("sova.config.context.get_project_dir", return_value=project_dir):
                 async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                     client.headers.update(_csrf_request_headers(client))
                     resp = await client.post("/api/supervisor/queue", json={"issue_number": 42})
@@ -1633,7 +1647,7 @@ class TestTaskQueueErrorPaths:
     async def test_set_queue_write_failure_returns_503(self, app, project_dir) -> None:
         """PUT /queue returns 503 when DB save fails."""
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir),
+            patch("sova.config.context.get_project_dir", return_value=project_dir),
             patch("sova.config.db_loader.save_task_queue", side_effect=OperationalError("DB error", None, None)),
         ):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -1644,7 +1658,7 @@ class TestTaskQueueErrorPaths:
     async def test_add_to_queue_write_failure_returns_503(self, app, project_dir) -> None:
         """POST /queue returns 503 when DB save fails."""
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir),
+            patch("sova.config.context.get_project_dir", return_value=project_dir),
             patch("sova.config.db_loader.save_task_queue", side_effect=OperationalError("DB error", None, None)),
         ):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -1654,13 +1668,13 @@ class TestTaskQueueErrorPaths:
 
     async def test_remove_from_queue_write_failure_returns_503(self, app, project_dir) -> None:
         """DELETE /queue/{issue_number} returns 503 when DB save fails."""
-        with patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir):
+        with patch("sova.config.context.get_project_dir", return_value=project_dir):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 client.headers.update(_csrf_request_headers(client))
                 await client.post("/api/supervisor/queue", json={"issue_number": 42})
 
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir),
+            patch("sova.config.context.get_project_dir", return_value=project_dir),
             patch("sova.config.db_loader.save_task_queue", side_effect=OperationalError("DB error", None, None)),
         ):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -1671,7 +1685,7 @@ class TestTaskQueueErrorPaths:
     async def test_clear_queue_write_failure_returns_503(self, app, project_dir) -> None:
         """DELETE /queue returns 503 when DB save fails."""
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=project_dir),
+            patch("sova.config.context.get_project_dir", return_value=project_dir),
             patch("sova.config.db_loader.save_task_queue", side_effect=OperationalError("DB error", None, None)),
         ):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

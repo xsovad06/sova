@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, Query
 from starlette.requests import Request
 from starlette.responses import StreamingResponse
 
-from sova.config.context import get_project_dir
+from sova.dashboard.project import ActiveProject, OptionalActiveProject
 from sova.dashboard.services import awareness_service, feed_activity_service
 from sova.utils.logging import get_logger
 from sova.work.feed import FeedService, get_feed_service
@@ -96,25 +96,27 @@ async def feed_history(
 
 
 @router.get("/activity")
-async def feed_activity(tz: Annotated[str | None, Query()] = None) -> dict[str, Any]:
+async def feed_activity(project_dir: ActiveProject, tz: Annotated[str | None, Query()] = None) -> dict[str, Any]:
     """The feed as narration: today, what needs the user, background counts and past periods.
 
     ``tz`` is the browser's IANA zone; a missing or unknown one is read as UTC. Scoped to the request's project.
     """
-    return await feed_activity_service.build_activity(get_project_dir(), tz)
+    return await feed_activity_service.build_activity(project_dir, tz)
 
 
 @router.get("/briefing")
-async def feed_briefing() -> dict[str, Any]:
+async def feed_briefing(project_dir: OptionalActiveProject) -> dict[str, Any]:
     """Generate a morning briefing by aggregating awareness providers.
 
-    Returns an empty briefing (never a 500) when awareness is disabled, no
-    providers are configured, or all providers fail, so the client can always
-    render the briefing card gracefully.
+    Returns an empty briefing (never a 500) when the server has no project,
+    awareness is disabled, no providers are configured, or all providers fail,
+    so the client can always render the briefing card gracefully.
     """
+    if project_dir is None:
+        return awareness_service.empty_briefing()
     try:
         start_of_day = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-        return await awareness_service.get_briefing(get_project_dir(), since=start_of_day)
+        return await awareness_service.get_briefing(project_dir, since=start_of_day)
     except Exception:  # noqa: BLE001 (briefing aggregates many providers; an empty briefing beats a 500)
         log.debug("feed.briefing_failed", exc_info=True)
         return awareness_service.empty_briefing()

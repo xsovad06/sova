@@ -2136,7 +2136,7 @@ class TestSpecRouter:
                 {"issue_number": "43", "status": "approved"},
             ],
         ):
-            result = await list_all()
+            result = await list_all(tmp_path)
 
         assert len(result["specs"]) == 2
         assert result["specs"][0]["status"] == "draft"
@@ -2146,10 +2146,12 @@ class TestSpecRouter:
         from fastapi import FastAPI
         from httpx import ASGITransport, AsyncClient
 
+        from sova.dashboard.project import resolve_active_project
         from sova.dashboard.routers.spec import router as spec_router
 
         app = FastAPI()
         app.include_router(spec_router, prefix="/api")
+        app.dependency_overrides[resolve_active_project] = lambda: tmp_path
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             with patch(
@@ -2192,7 +2194,7 @@ class TestSpecRouter:
                 side_effect=lambda **kw: call_order.append("clear_handoff"),
             ),
         ):
-            result = await approve_spec("42")
+            result = await approve_spec("42", project_dir=tmp_path)
 
         assert "agent" in result
         assert call_order == ["start_agent", "clear_handoff"]
@@ -2220,7 +2222,7 @@ class TestSpecRouter:
             patch.object(handoff_store, "clear_handoff") as mock_clear,
         ):
             with pytest.raises(RuntimeError, match="Budget exceeded"):
-                await approve_spec("42")
+                await approve_spec("42", project_dir=tmp_path)
 
         mock_clear.assert_not_called()
 
@@ -2242,9 +2244,9 @@ class TestSpecRouter:
             patch.object(handoff_store, "clear_handoff"),
         ):
             req = ApproveRequest(answers={"0": "Use X"}, question_count=2)
-            await approve_spec("42", req=req)
+            await approve_spec("42", project_dir=_spec_dir.parent.parent, req=req)
 
-        mock_write.assert_called_once_with("42", {"0": "Use X"}, question_count=2)
+        mock_write.assert_called_once_with("42", {"0": "Use X"}, _spec_dir.parent.parent, question_count=2)
 
     @pytest.mark.parametrize(
         ("spec_text", "question_count", "status_code"),
@@ -2267,12 +2269,13 @@ class TestSpecRouter:
         if spec_text is not None:
             spec.write_text(spec_text)
 
-        with (
-            patch("sova.core.spec_utils.get_project_dir", return_value=_spec_dir.parent.parent),
-            patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock) as start,
-        ):
+        with patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock) as start:
             with pytest.raises(HTTPException) as excinfo:
-                await approve_spec("42", req=ApproveRequest(answers={"0": "Use X"}, question_count=question_count))
+                await approve_spec(
+                    "42",
+                    project_dir=_spec_dir.parent.parent,
+                    req=ApproveRequest(answers={"0": "Use X"}, question_count=question_count),
+                )
 
         assert excinfo.value.status_code == status_code
         start.assert_not_called()
@@ -2300,19 +2303,22 @@ class TestSpecRouter:
         spec.write_text(original)
 
         with (
-            patch("sova.core.spec_utils.get_project_dir", return_value=_spec_dir.parent.parent),
             patch("sova.utils.files.os.replace", side_effect=OSError("disk full")),
             patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock) as start,
         ):
             with pytest.raises(HTTPException) as excinfo:
-                await approve_spec("42", req=ApproveRequest(answers={"0": "Use X"}, question_count=1))
+                await approve_spec(
+                    "42",
+                    project_dir=_spec_dir.parent.parent,
+                    req=ApproveRequest(answers={"0": "Use X"}, question_count=1),
+                )
 
         assert excinfo.value.status_code == 503
         assert excinfo.value.detail == "Failed to write the answers into the spec file"
         assert spec.read_text() == original
         start.assert_not_called()
 
-    async def test_revise_clears_handoff_after_spawn(self) -> None:
+    async def test_revise_clears_handoff_after_spawn(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import revise_spec
         from sova.runs import handoff_store
         from sova.runs import lifecycle as agent_lifecycle
@@ -2334,11 +2340,11 @@ class TestSpecRouter:
                 side_effect=lambda **kw: call_order.append("clear_handoff"),
             ),
         ):
-            await revise_spec("42")
+            await revise_spec("42", project_dir=tmp_path)
 
         assert call_order == ["start_agent", "clear_handoff"]
 
-    async def test_skip_preserves_handoff_on_failure(self) -> None:
+    async def test_skip_preserves_handoff_on_failure(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import skip_spec
         from sova.runs import handoff_store
         from sova.runs import lifecycle as agent_lifecycle
@@ -2354,11 +2360,11 @@ class TestSpecRouter:
             patch.object(handoff_store, "clear_handoff") as mock_clear,
         ):
             with pytest.raises(RuntimeError, match="Conflict"):
-                await skip_spec("42")
+                await skip_spec("42", project_dir=tmp_path)
 
         mock_clear.assert_not_called()
 
-    async def test_reject_spec_not_found(self) -> None:
+    async def test_reject_spec_not_found(self, tmp_path: Path) -> None:
         from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import reject_spec
@@ -2370,11 +2376,11 @@ class TestSpecRouter:
             patch.object(handoff_store, "clear_handoff") as mock_clear,
         ):
             with pytest.raises(HTTPException):
-                await reject_spec("99")
+                await reject_spec("99", tmp_path)
 
         mock_clear.assert_not_called()
 
-    async def test_list_pending_endpoint(self) -> None:
+    async def test_list_pending_endpoint(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import list_pending
         from sova.dashboard.services import spec_service
 
@@ -2383,32 +2389,35 @@ class TestSpecRouter:
             "list_pending_specs",
             return_value=[{"issue_number": "42", "status": "draft"}],
         ):
-            result = await list_pending()
+            result = await list_pending(tmp_path)
 
         assert len(result["specs"]) == 1
         assert result["specs"][0]["status"] == "draft"
 
-    async def test_get_spec_endpoint(self) -> None:
+    async def test_get_spec_endpoint(self, tmp_path: Path) -> None:
         from sova.core import spec_utils
         from sova.dashboard.routers.spec import get_spec
         from sova.dashboard.services import spec_service
 
+        project = tmp_path / "project"
         drift = {"status": "drifted", "files": ["src/app/models.py"]}
         with (
             patch.object(
                 spec_utils,
                 "read_spec",
                 return_value={"issue_number": "42", "status": "draft", "raw_content": "SPEC"},
-            ),
+            ) as mock_read,
             patch.object(spec_service, "spec_drift", new=AsyncMock(return_value=drift)) as mock_drift,
         ):
-            result = await get_spec("42")
+            result = await get_spec("42", project)
 
         assert result["issue_number"] == "42"
         assert result["drift"] == drift
-        mock_drift.assert_awaited_once_with("SPEC", "draft", issue_number="42")
+        # The route's project reaches both reads: the spec service never falls back to the request contextvar.
+        mock_read.assert_called_once_with("42", project)
+        mock_drift.assert_awaited_once_with("SPEC", "draft", project_dir=project, issue_number="42")
 
-    async def test_get_spec_not_found(self) -> None:
+    async def test_get_spec_not_found(self, tmp_path: Path) -> None:
         from fastapi import HTTPException
 
         from sova.core import spec_utils
@@ -2416,10 +2425,10 @@ class TestSpecRouter:
 
         with patch.object(spec_utils, "read_spec", return_value=None):
             with pytest.raises(HTTPException) as exc_info:
-                await get_spec("99")
+                await get_spec("99", tmp_path)
         assert exc_info.value.status_code == 404
 
-    async def test_approve_spec_not_found(self) -> None:
+    async def test_approve_spec_not_found(self, tmp_path: Path) -> None:
         from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import approve_spec
@@ -2427,10 +2436,10 @@ class TestSpecRouter:
 
         with patch.object(spec_service, "approve_spec", return_value={"error": "Not found"}):
             with pytest.raises(HTTPException) as exc_info:
-                await approve_spec("99")
+                await approve_spec("99", project_dir=tmp_path)
         assert exc_info.value.status_code == 404
 
-    async def test_revise_spec_spawn_failure(self) -> None:
+    async def test_revise_spec_spawn_failure(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import revise_spec
         from sova.runs import handoff_store
         from sova.runs import lifecycle as agent_lifecycle
@@ -2447,11 +2456,11 @@ class TestSpecRouter:
             patch.object(handoff_store, "clear_handoff") as mock_clear,
         ):
             with pytest.raises(RuntimeError, match="No slots"):
-                await revise_spec("42")
+                await revise_spec("42", project_dir=tmp_path)
 
         mock_clear.assert_not_called()
 
-    async def test_approve_transitions_issue_to_researched(self, _spec_dir: Path) -> None:
+    async def test_approve_transitions_issue_to_researched(self, tmp_path: Path, _spec_dir: Path) -> None:
         """approve_spec calls adapter.transition_state(RESEARCHED) before spawning developer."""
         spec = _spec_dir / "42-test.md"
         spec.write_text("# Spec\n\n**Status**: draft\n**Complexity**: simple\n")
@@ -2478,7 +2487,7 @@ class TestSpecRouter:
             patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock, side_effect=_track_start),
             patch.object(handoff_store, "clear_handoff"),
         ):
-            await approve_spec("42")
+            await approve_spec("42", project_dir=tmp_path)
 
         mock_adapter.transition_state.assert_awaited_once()
         call_args = mock_adapter.transition_state.call_args
@@ -2486,7 +2495,7 @@ class TestSpecRouter:
         assert call_args[0][1].value == "researched"
         assert call_order == ["transition", "start_agent"]
 
-    async def test_approve_blocks_agent_on_transition_failure(self, _spec_dir: Path) -> None:
+    async def test_approve_blocks_agent_on_transition_failure(self, tmp_path: Path, _spec_dir: Path) -> None:
         """approve_spec answers 502 (a failed tracker write) and does not spawn developer when transition fails."""
         from fastapi import HTTPException
 
@@ -2511,7 +2520,7 @@ class TestSpecRouter:
             patch.object(handoff_store, "clear_handoff"),
         ):
             with pytest.raises(HTTPException) as exc_info:
-                await approve_spec("42")
+                await approve_spec("42", project_dir=tmp_path)
             assert exc_info.value.status_code == 502
             assert "API error" not in str(exc_info.value.detail)
 
@@ -2538,7 +2547,7 @@ class TestSpecRouter:
             patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock, side_effect=_track_start),
             patch.object(handoff_store, "clear_handoff"),
         ):
-            await skip_spec("42")
+            await skip_spec("42", project_dir=tmp_path)
 
         mock_adapter.transition_state.assert_awaited_once()
         call_args = mock_adapter.transition_state.call_args
@@ -2565,13 +2574,13 @@ class TestSpecRouter:
             patch.object(handoff_store, "clear_handoff"),
         ):
             with pytest.raises(HTTPException) as exc_info:
-                await skip_spec("42")
+                await skip_spec("42", project_dir=tmp_path)
             assert exc_info.value.status_code == 502
             assert "API error" not in str(exc_info.value.detail)
 
         mock_start.assert_not_called()
 
-    async def test_skip_spec_success(self) -> None:
+    async def test_skip_spec_success(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import skip_spec
         from sova.runs import handoff_store
         from sova.runs import lifecycle as agent_lifecycle
@@ -2586,13 +2595,13 @@ class TestSpecRouter:
             ),
             patch.object(handoff_store, "clear_handoff") as mock_clear,
         ):
-            result = await skip_spec("42")
+            result = await skip_spec("42", project_dir=tmp_path)
 
         assert result["status"] == "skipped"
         assert result["agent"]["pid"] == 456
-        mock_clear.assert_called_once_with(issue="42")
+        mock_clear.assert_called_once_with(project_dir=tmp_path, issue="42")
 
-    async def test_reject_spec_success_clears_handoff(self) -> None:
+    async def test_reject_spec_success_clears_handoff(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import reject_spec
         from sova.dashboard.services import spec_service
         from sova.runs import handoff_store
@@ -2605,10 +2614,10 @@ class TestSpecRouter:
             ),
             patch.object(handoff_store, "clear_handoff") as mock_clear,
         ):
-            result = await reject_spec("42")
+            result = await reject_spec("42", tmp_path)
 
         assert result["status"] == "rejected"
-        mock_clear.assert_called_once_with(issue="42")
+        mock_clear.assert_called_once_with(project_dir=tmp_path, issue="42")
 
 
 class TestSpecsDirNoneGuard:
@@ -2822,7 +2831,7 @@ class TestSpecRouterTaskRunTransition:
             await session.flush()
             return run.id
 
-    async def test_approve_transitions_taskrun_to_done(self) -> None:
+    async def test_approve_transitions_taskrun_to_done(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import approve_spec
         from sova.dashboard.services import spec_service
         from sova.db.models import TaskRun
@@ -2839,13 +2848,13 @@ class TestSpecRouterTaskRunTransition:
             patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock, return_value={"pid": 123}),
             patch.object(handoff_store, "clear_handoff"),
         ):
-            await approve_spec("42")
+            await approve_spec("42", project_dir=tmp_path)
 
         async with await get_session() as session:
             run = await session.get(TaskRun, run_id)
             assert run.status == "done"
 
-    async def test_reject_transitions_taskrun_to_rejected(self) -> None:
+    async def test_reject_transitions_taskrun_to_rejected(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import reject_spec
         from sova.dashboard.services import spec_service
         from sova.db.models import TaskRun
@@ -2858,13 +2867,13 @@ class TestSpecRouterTaskRunTransition:
             patch.object(spec_service, "reject_spec", return_value={"status": "rejected", "issue_number": "42"}),
             patch.object(handoff_store, "clear_handoff"),
         ):
-            await reject_spec("42")
+            await reject_spec("42", tmp_path)
 
         async with await get_session() as session:
             run = await session.get(TaskRun, run_id)
             assert run.status == "rejected"
 
-    async def test_skip_transitions_taskrun_to_done(self) -> None:
+    async def test_skip_transitions_taskrun_to_done(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import skip_spec
         from sova.db.models import TaskRun
         from sova.db.session import get_session
@@ -2878,13 +2887,13 @@ class TestSpecRouterTaskRunTransition:
             patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock, return_value={"pid": 456}),
             patch.object(handoff_store, "clear_handoff"),
         ):
-            await skip_spec("42")
+            await skip_spec("42", project_dir=tmp_path)
 
         async with await get_session() as session:
             run = await session.get(TaskRun, run_id)
             assert run.status == "done"
 
-    async def test_revise_transitions_taskrun_to_rejected(self) -> None:
+    async def test_revise_transitions_taskrun_to_rejected(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import revise_spec
         from sova.db.models import TaskRun
         from sova.db.session import get_session
@@ -2899,13 +2908,13 @@ class TestSpecRouterTaskRunTransition:
             patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock, return_value={"pid": 789}),
             patch.object(handoff_store, "clear_handoff"),
         ):
-            await revise_spec("42")
+            await revise_spec("42", project_dir=tmp_path)
 
         async with await get_session() as session:
             run = await session.get(TaskRun, run_id)
             assert run.status == "rejected"
 
-    async def test_approve_succeeds_without_awaiting_run(self) -> None:
+    async def test_approve_succeeds_without_awaiting_run(self, tmp_path: Path) -> None:
         """Approve works even if no awaiting_approval TaskRun exists (non-fatal)."""
         from sova.dashboard.routers.spec import approve_spec
         from sova.dashboard.services import spec_service
@@ -2919,7 +2928,7 @@ class TestSpecRouterTaskRunTransition:
             patch.object(agent_lifecycle, "start_agent", new_callable=AsyncMock, return_value={"pid": 123}),
             patch.object(handoff_store, "clear_handoff"),
         ):
-            result = await approve_spec("42")
+            result = await approve_spec("42", project_dir=tmp_path)
 
         assert result["status"] == "approved"
 
@@ -2971,7 +2980,7 @@ class TestReviseReturnsIssueToTriaged:
         clear = stack.enter_context(patch.object(handoff_store, "clear_handoff"))
         return stack, clear
 
-    async def test_moves_a_researched_issue_to_triaged_before_starting_the_researcher(self) -> None:
+    async def test_moves_a_researched_issue_to_triaged_before_starting_the_researcher(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import revise_spec
 
         calls: list[str] = []
@@ -2979,15 +2988,15 @@ class TestReviseReturnsIssueToTriaged:
         start = AsyncMock(side_effect=lambda *a, **kw: calls.append("start_agent") or {"pid": 1})
         stack, clear = self._patches(tracker, start)
         with stack:
-            result = await revise_spec("42")
+            result = await revise_spec("42", project_dir=tmp_path)
 
         assert result["status"] == "revision_started"
         assert calls == ["get_state", "transition:triaged", "start_agent"]
         start.assert_awaited_once_with("42", role="researcher", autonomous=False)
-        clear.assert_called_once_with(issue="42")
+        clear.assert_called_once_with(project_dir=tmp_path, issue="42")
         assert tracker.state == TaskState.TRIAGED
 
-    async def test_a_failed_start_restores_the_prior_state_and_answers_409(self) -> None:
+    async def test_a_failed_start_restores_the_prior_state_and_answers_409(self, tmp_path: Path) -> None:
         from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import revise_spec
@@ -2997,7 +3006,7 @@ class TestReviseReturnsIssueToTriaged:
         start = AsyncMock(return_value={"error": "Issue #42 already has an active agent (run 9)"})
         stack, clear = self._patches(tracker, start)
         with stack, pytest.raises(HTTPException) as exc_info:
-            await revise_spec("42")
+            await revise_spec("42", project_dir=tmp_path)
 
         assert exc_info.value.status_code == 409
         assert "already has an active agent" in exc_info.value.detail
@@ -3007,7 +3016,7 @@ class TestReviseReturnsIssueToTriaged:
         # The run stays awaiting approval, matching the restored issue state.
         self.complete.assert_not_called()
 
-    async def test_a_failed_start_puts_back_a_state_past_researched_too(self) -> None:
+    async def test_a_failed_start_puts_back_a_state_past_researched_too(self, tmp_path: Path) -> None:
         """An approved spec's issue can be IN_PROGRESS; a refused start must not rewrite it to RESEARCHED."""
         from fastapi import HTTPException
 
@@ -3017,22 +3026,22 @@ class TestReviseReturnsIssueToTriaged:
         start = AsyncMock(return_value={"error": "conflict", "detail": "Issue #42 already has an active agent"})
         stack, _ = self._patches(tracker, start)
         with stack, pytest.raises(HTTPException):
-            await revise_spec("42")
+            await revise_spec("42", project_dir=tmp_path)
 
         assert tracker.state == TaskState.IN_PROGRESS
 
-    async def test_a_start_that_raises_restores_the_prior_state(self) -> None:
+    async def test_a_start_that_raises_restores_the_prior_state(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import revise_spec
 
         tracker = _Tracker(TaskState.RESEARCHED, [])
         stack, clear = self._patches(tracker, AsyncMock(side_effect=RuntimeError("No slots")))
         with stack, pytest.raises(RuntimeError, match="No slots"):
-            await revise_spec("42")
+            await revise_spec("42", project_dir=tmp_path)
 
         assert tracker.state == TaskState.RESEARCHED
         clear.assert_not_called()
 
-    async def test_a_running_agent_is_refused_before_any_state_is_written(self) -> None:
+    async def test_a_running_agent_is_refused_before_any_state_is_written(self, tmp_path: Path) -> None:
         from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import revise_spec
@@ -3042,7 +3051,7 @@ class TestReviseReturnsIssueToTriaged:
         start = AsyncMock()
         stack, clear = self._patches(tracker, start, conflict={"error": "Issue #42 already has an active agent"})
         with stack, pytest.raises(HTTPException) as exc_info:
-            await revise_spec("42")
+            await revise_spec("42", project_dir=tmp_path)
 
         assert exc_info.value.status_code == 409
         assert "already has an active agent" in exc_info.value.detail
@@ -3052,7 +3061,7 @@ class TestReviseReturnsIssueToTriaged:
         clear.assert_not_called()
         self.complete.assert_not_called()
 
-    async def test_a_restore_leaves_a_state_that_moved_on_meanwhile(self) -> None:
+    async def test_a_restore_leaves_a_state_that_moved_on_meanwhile(self, tmp_path: Path) -> None:
         """A running agent advanced the issue between the TRIAGED write and the restore: its state stays."""
         from fastapi import HTTPException
 
@@ -3067,13 +3076,13 @@ class TestReviseReturnsIssueToTriaged:
 
         stack, _ = self._patches(tracker, AsyncMock(side_effect=_refused))
         with stack, pytest.raises(HTTPException) as exc_info:
-            await revise_spec("42")
+            await revise_spec("42", project_dir=tmp_path)
 
         assert exc_info.value.status_code == 409
         assert tracker.state == TaskState.IN_REVIEW
         assert calls == ["get_state", "transition:triaged", "get_state"]
 
-    async def test_a_started_revision_rejects_the_awaiting_approval_run_after_the_start(self) -> None:
+    async def test_a_started_revision_rejects_the_awaiting_approval_run_after_the_start(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import revise_spec
 
         calls: list[str] = []
@@ -3081,12 +3090,12 @@ class TestReviseReturnsIssueToTriaged:
         stack, _ = self._patches(tracker, AsyncMock(side_effect=lambda *a, **kw: calls.append("start") or {"pid": 1}))
         self.complete.side_effect = lambda *a, **kw: calls.append("reject_run")
         with stack:
-            await revise_spec("42")
+            await revise_spec("42", project_dir=tmp_path)
         self.complete.assert_awaited_once_with("42", "rejected")
 
         assert calls == ["get_state", "transition:triaged", "start", "reject_run"]
 
-    async def test_an_overlapping_revise_does_not_restore_the_state_the_first_one_owns(self) -> None:
+    async def test_an_overlapping_revise_does_not_restore_the_state_the_first_one_owns(self, tmp_path: Path) -> None:
         """The request that loses the launch race must leave TRIAGED alone: the winner's researcher reads it."""
         import asyncio
 
@@ -3109,10 +3118,10 @@ class TestReviseReturnsIssueToTriaged:
 
         stack, _ = self._patches(tracker, AsyncMock(side_effect=start))
         with stack:
-            first = asyncio.create_task(revise_spec("42"))
+            first = asyncio.create_task(revise_spec("42", project_dir=tmp_path))
             await asyncio.sleep(0)
             await asyncio.sleep(0)
-            second = asyncio.create_task(revise_spec("42"))
+            second = asyncio.create_task(revise_spec("42", project_dir=tmp_path))
             await asyncio.sleep(0)
             gate.set()
             first_result = await first
@@ -3124,7 +3133,7 @@ class TestReviseReturnsIssueToTriaged:
         assert tracker.state == TaskState.TRIAGED
         assert "transition:researched" not in calls
 
-    async def test_a_failed_restore_is_logged_and_the_original_409_still_raised(self) -> None:
+    async def test_a_failed_restore_is_logged_and_the_original_409_still_raised(self, tmp_path: Path) -> None:
         from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import revise_spec
@@ -3137,7 +3146,7 @@ class TestReviseReturnsIssueToTriaged:
             patch("sova.dashboard.routers.spec.log") as log,
             pytest.raises(HTTPException) as exc_info,
         ):
-            await revise_spec("42")
+            await revise_spec("42", project_dir=tmp_path)
 
         assert exc_info.value.status_code == 409
         assert exc_info.value.detail == "No slots"
@@ -3145,7 +3154,7 @@ class TestReviseReturnsIssueToTriaged:
         assert len(restore_logs) == 1
         assert restore_logs[0].kwargs["exc_info"] is True
 
-    async def test_a_failed_triaged_transition_is_a_502_and_starts_no_agent(self) -> None:
+    async def test_a_failed_triaged_transition_is_a_502_and_starts_no_agent(self, tmp_path: Path) -> None:
         from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import revise_spec
@@ -3154,14 +3163,14 @@ class TestReviseReturnsIssueToTriaged:
         start = AsyncMock()
         stack, clear = self._patches(tracker, start)
         with stack, pytest.raises(HTTPException) as exc_info:
-            await revise_spec("42")
+            await revise_spec("42", project_dir=tmp_path)
 
         assert exc_info.value.status_code == 502
         assert exc_info.value.detail == "Failed to transition issue #42 to TRIAGED"
         start.assert_not_called()
         clear.assert_not_called()
 
-    async def test_an_unreadable_state_is_a_502_and_starts_no_agent(self) -> None:
+    async def test_an_unreadable_state_is_a_502_and_starts_no_agent(self, tmp_path: Path) -> None:
         from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import revise_spec
@@ -3171,13 +3180,13 @@ class TestReviseReturnsIssueToTriaged:
         start = AsyncMock()
         stack, _ = self._patches(tracker, start)
         with stack, pytest.raises(HTTPException) as exc_info:
-            await revise_spec("42")
+            await revise_spec("42", project_dir=tmp_path)
 
         assert exc_info.value.status_code == 502
         assert exc_info.value.detail == "Failed to read the state of issue #42"
         start.assert_not_called()
 
-    async def test_an_unreadable_state_leaves_the_awaiting_approval_run_untouched(self) -> None:
+    async def test_an_unreadable_state_leaves_the_awaiting_approval_run_untouched(self, tmp_path: Path) -> None:
         from fastapi import HTTPException
 
         from sova.dashboard.routers.spec import revise_spec
@@ -3187,17 +3196,17 @@ class TestReviseReturnsIssueToTriaged:
         stack, _ = self._patches(tracker, AsyncMock())
         with stack:
             with pytest.raises(HTTPException):
-                await revise_spec("42")
+                await revise_spec("42", project_dir=tmp_path)
             self.complete.assert_not_called()
 
-    async def test_an_already_triaged_issue_is_not_written(self) -> None:
+    async def test_an_already_triaged_issue_is_not_written(self, tmp_path: Path) -> None:
         from sova.dashboard.routers.spec import revise_spec
 
         calls: list[str] = []
         tracker = _Tracker(TaskState.TRIAGED, calls)
         stack, _ = self._patches(tracker, AsyncMock(return_value={"pid": 1}))
         with stack:
-            await revise_spec("42")
+            await revise_spec("42", project_dir=tmp_path)
 
         assert calls == ["get_state"]
 
@@ -3227,6 +3236,6 @@ class TestReviseReturnsIssueToTriaged:
 
         stack, _ = self._patches(tracker, AsyncMock(side_effect=_start))
         with stack:
-            result = await revise_spec("42")
+            result = await revise_spec("42", project_dir=tmp_path)
 
         assert result["status"] == "revision_started"

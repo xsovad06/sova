@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
 
-from sova.config.context import get_project_dir
 from sova.config.loader import load_config
 from sova.dashboard.config_errors import load_config_or_http
+from sova.dashboard.project import ActiveProject
 from sova.db.session import get_session
 from sova.supervisor.coderabbit_quota import (
     get_quota_status,
@@ -19,13 +19,12 @@ router = APIRouter(prefix="/quota")
 
 
 @router.get("/coderabbit", responses={500: {"description": "Internal error"}})
-async def coderabbit_quota() -> dict:
+async def coderabbit_quota(project_dir: ActiveProject) -> dict:
     """Answer from the stored count at once; a stale one starts a background sync instead of waiting for it.
 
     The sync starts only when CodeRabbit is a configured review tool (otherwise the tile is hidden and nobody
     reads the figures), and ``start_background_sync()`` holds it back after a failed attempt.
     """
-    project_dir = get_project_dir()
     cfg = load_config_or_http(lambda: load_config(project_dir), event="quota.coderabbit.config_load_failed")
     configured = "coderabbit" in cfg.external_reviews.tools
     if not cfg.coderabbit_quota.enabled:
@@ -74,8 +73,7 @@ async def coderabbit_quota() -> dict:
         503: {"description": "No github_repo configured"},
     },
 )
-async def sync_coderabbit_quota() -> dict:
-    project_dir = get_project_dir()
+async def sync_coderabbit_quota(project_dir: ActiveProject) -> dict:
     cfg = load_config_or_http(lambda: load_config(project_dir), event="quota.coderabbit_sync.config_load_failed")
     if not cfg.coderabbit_quota.enabled:
         return {"enabled": False, "synced": 0}
@@ -96,13 +94,13 @@ async def sync_coderabbit_quota() -> dict:
 
 
 @router.get("/pr-queue", responses={500: {"description": "Internal error"}})
-async def pr_queue_status() -> dict:
+async def pr_queue_status(project_dir: ActiveProject) -> dict:
     """Get the current PR creation queue status."""
     from sqlalchemy import func, select
 
     from sova.db.models import PRCreationQueue, PRQueueStatus
 
-    cfg = load_config(get_project_dir())
+    cfg = load_config(project_dir)
     if not cfg.coderabbit_quota.enabled:
         return {"enabled": False, "pending": 0, "entries": []}
 

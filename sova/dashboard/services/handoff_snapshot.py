@@ -9,13 +9,23 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from sova.config.context import get_project_dir
+from sova.config.context import resolve_project_dir_or_none
 from sova.dashboard.services.snapshot_service import get_snapshot, invalidate_snapshot, refresh_snapshot
+from sova.runs import pool as agent_pool
 from sova.runs.handoff_store import HandoffResponse, read_handoff
 
 
 def _snapshot_project_dir() -> Path | None:
-    return get_project_dir()
+    """The snapshot's key: the hub request's project, else the single-project startup project.
+
+    Inside a request it is the project ``ActiveProject`` names: a hub mounts ``GET /handoff`` only under
+    ``/p/{slug}/``, where the contextvar is set and wins, and a single-project server's request has no contextvar
+    and gets the startup project. So ``feed_activity_service``'s peek at the handoff snapshot finds the one
+    ``GET /handoff`` and the status socket build. The two differ only outside a request (run hooks, the socket
+    producer), where a hub with a startup project keys to it while ``ActiveProject`` never would; no request reads
+    that key, since every hub request carries its slug.
+    """
+    return resolve_project_dir_or_none(default_project_dir=agent_pool.get_default_project_dir())
 
 
 async def _build_project_handoff() -> HandoffResponse:

@@ -2080,7 +2080,7 @@ class TestHealthChecksAPI:
         # touching a real checkout's push record.
         project_dir = tmp_path / "served"
         (project_dir / ".claude").mkdir(parents=True)
-        monkeypatch.setattr("sova.dashboard.routers.health.get_default_project_dir", lambda: project_dir)
+        monkeypatch.setattr("sova.runs.pool.get_default_project_dir", lambda: project_dir)
         assert Path((await client.get("/api/health/project")).json()["project_dir"]) == project_dir.resolve()
         notifications.record_push_result(project_dir, False)
         notifications.record_push_result(project_dir, False)

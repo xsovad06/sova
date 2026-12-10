@@ -21,10 +21,22 @@ Where they are mounted depends on the server mode (`sova/dashboard/app.py`):
   in its body; `setup.project_router` is project-scoped, so a hub serves command sync only under `/p/{slug}/api`),
   `telemetry` (it picks the project from the payload's `project_slug` and answers 404 for a slug that names
   no registered project), and the `/api/projects` routes `app.py` declares itself.
-- A hub request whose `/p/{slug}/` names no registered project reaches `get_session()`'s `ProjectNotResolvedError`,
-  which `create_app()` turns into a 404 `{"detail": "Unknown project"}`, never the catch-all 500. Anywhere else the
-  same error is a server bug (every other request has a project by construction), so it is logged with its
-  traceback and answered 500.
+- Every project-scoped route names its project with one dependency, `project_dir: ActiveProject`
+  (`sova/dashboard/project.py`): the `/p/{slug}/` project on a hub (only the request's contextvar: never the startup
+  project or the single-entry daemon registry, even when set), else the single-project server's startup project. It
+  never falls back to the server's working directory. A route that must answer without a project (`GET
+  /health/checks`, one failed `project` row; `GET /feed/briefing`, the empty briefing) takes `OptionalActiveProject`
+  and handles `None`. A FastAPI auth dependency (`mcp._validate_mcp_auth`, the A2A cancel check) checks its header
+  first and only then resolves the project, so a missing token is a 401 whatever the server's state. No router
+  resolves a project itself (`get_project_dir`, `resolve_project_dir[_or_none]`, `get_default_project_dir`):
+  `tests/test_dashboard_project.py` AST-scans every router module, allowing only the status socket, the hub-root
+  A2A card, the canonical command catalog and the setup wizard's roots. Code outside a request (the status socket
+  producer, run hooks) resolves through `sova.config.context.resolve_project_dir_or_none()`.
+- A hub request whose `/p/{slug}/` names no registered project reaches `ProjectNotResolvedError` (from `ActiveProject`
+  or from `get_session()`), which `create_app()` turns into a 404 `{"detail": "Unknown project"}`. Anywhere else (a
+  single-project server started without a project) the same error is a 503 `{"detail": "No project is configured
+  for this dashboard"}`, logged at warning, never the catch-all 500. A hub serves no project-scoped router at its
+  root, so `/api/auth/status` or `/api/connections` there is a plain 404.
 - A role card (`/a2a/{role}/agent.json`) names its project's A2A base as `url`: `a2a.endpoint_base` when set, else
   the request's base, with `/p/{slug}` appended on a hub. A hub's root `/.well-known/agent.json` has no project and
   serves the generic card, whose `url` is the server root; an A2A client of a hub discovers a project through its

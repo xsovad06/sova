@@ -11,8 +11,8 @@ from fastapi import APIRouter, HTTPException, Path, Query
 from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 
-from sova.config.context import get_project_dir
 from sova.config.db_loader import set_issue_hidden
+from sova.dashboard.project import ActiveProject
 from sova.dashboard.services import (
     action_registry,
     rebase_outcome,
@@ -35,9 +35,8 @@ _IssueNumber = Annotated[int, Path(gt=0)]
 
 
 @router.get("/active")
-async def get_active() -> dict:
+async def get_active(project_dir: ActiveProject) -> dict:
     """Get non-terminal task runs with step progress."""
-    project_dir = get_project_dir()
     async with await get_session() as session:
         async with session.begin():
             items = await work_service.get_active_work(session, project_dir, limit=LIST_LIMIT_DEFAULT)
@@ -45,9 +44,8 @@ async def get_active() -> dict:
 
 
 @router.get("/active-grouped")
-async def get_active_grouped() -> dict:
+async def get_active_grouped(project_dir: ActiveProject) -> dict:
     """Get non-terminal runs grouped by issue (latest run per issue + previous)."""
-    project_dir = get_project_dir()
     async with await get_session() as session:
         async with session.begin():
             groups = await work_service.get_active_work_grouped(session, project_dir)
@@ -56,6 +54,7 @@ async def get_active_grouped() -> dict:
 
 @router.get("/history")
 async def get_history(
+    project_dir: ActiveProject,
     status: str | None = None,
     role: str | None = None,
     action: str | None = None,
@@ -76,7 +75,6 @@ async def get_history(
     inclusive, ``until`` exclusive), so the server needs no time zone.
     """
     if group == "issue":
-        project_dir = get_project_dir()
         async with await get_session() as session, session.begin():
             payload = await work_history_service.get_grouped_history(
                 session,
@@ -130,7 +128,7 @@ async def get_issue_runs(issue_number: str) -> dict:
         503: {"description": "Project configuration unavailable"},
     },
 )
-async def get_board(milestone: str = "", owner: Literal["all", "mine"] = "all") -> dict:
+async def get_board(project_dir: ActiveProject, milestone: str = "", owner: Literal["all", "mine"] = "all") -> dict:
     """Every issue in exactly one column: up next, queued, running, review, needs, yours, blocked, done today.
 
     Declared before ``/work/{run_id}`` so ``board`` is not parsed as a run id. ``milestone`` limits the
@@ -141,7 +139,7 @@ async def get_board(milestone: str = "", owner: Literal["all", "mine"] = "all") 
     background and a changed board reaches the sockets as ``work_items_changed``.
     """
     try:
-        snapshot = await work_board_service.get_board_snapshot(get_project_dir(), milestone, owner=owner)
+        snapshot = await work_board_service.get_board_snapshot(project_dir, milestone, owner=owner)
         return work_board_service.board_response(snapshot)
     except GraphConfigError:
         log.error("work.board_config_unavailable", exc_info=True)
@@ -155,32 +153,31 @@ async def get_board(milestone: str = "", owner: Literal["all", "mine"] = "all") 
         503: {"description": "Project configuration unavailable"},
     },
 )
-async def search_issues(q: Annotated[str, Query(max_length=200)] = "") -> dict:
+async def search_issues(project_dir: ActiveProject, q: Annotated[str, Query(max_length=200)] = "") -> dict:
     """Open issues matching ``q`` by Jira key, number or title, with exact identifiers ranked first.
 
     Declared before ``/work/{run_id}`` so ``search`` is not parsed as a run id.
     """
     try:
-        return await work_board_service.search_issues(get_project_dir(), q)
+        return await work_board_service.search_issues(project_dir, q)
     except GraphConfigError:
         log.error("work.search_config_unavailable", exc_info=True)
         raise HTTPException(status_code=503, detail="Project configuration unavailable")
 
 
 @router.post("/hidden/{number}", responses={503: {"description": "Failed to save hidden issues"}})
-async def hide_issue(number: _IssueNumber) -> dict:
+async def hide_issue(number: _IssueNumber, project_dir: ActiveProject) -> dict:
     """Leave an issue out of Up next. Idempotent; changes no label, tracker state, queue entry or decision."""
-    return await _set_hidden(number, hidden=True)
+    return await _set_hidden(project_dir, number, hidden=True)
 
 
 @router.delete("/hidden/{number}", responses={503: {"description": "Failed to save hidden issues"}})
-async def unhide_issue(number: _IssueNumber) -> dict:
+async def unhide_issue(number: _IssueNumber, project_dir: ActiveProject) -> dict:
     """Let a hidden issue back into Up next. Idempotent: an issue that is not hidden is a success."""
-    return await _set_hidden(number, hidden=False)
+    return await _set_hidden(project_dir, number, hidden=False)
 
 
-async def _set_hidden(number: int, *, hidden: bool) -> dict:
-    project_dir = get_project_dir()
+async def _set_hidden(project_dir: PathType, number: int, *, hidden: bool) -> dict:
     try:
         saved = await set_issue_hidden(project_dir, number, hidden=hidden)
     except (OSError, SQLAlchemyError) as exc:
@@ -197,26 +194,25 @@ async def _set_hidden(number: int, *, hidden: bool) -> dict:
 
 
 @router.get("/actions")
-async def get_actions() -> dict:
+async def get_actions(project_dir: ActiveProject) -> dict:
     """The dashboard actions still running and the recent results, for each card's status line.
 
     Declared before ``/work/{run_id}`` so ``actions`` is not parsed as a run id.
     """
-    return {"actions": action_registry.list_actions(get_project_dir())}
+    return {"actions": action_registry.list_actions(project_dir)}
 
 
 @router.delete("/actions/{action_id}", responses={404: {"description": "No finished action with this id"}})
-async def dismiss_action(action_id: str) -> dict:
+async def dismiss_action(action_id: str, project_dir: ActiveProject) -> dict:
     """Dismiss a finished action's result (an error stays on its card until this)."""
-    if not await action_registry.dismiss(get_project_dir(), action_id):
+    if not await action_registry.dismiss(project_dir, action_id):
         raise HTTPException(status_code=404, detail="No finished action with this id")
     return {"dismissed": action_id}
 
 
 @router.get("/{run_id}", responses={404: {"description": "Run not found"}})
-async def get_detail(run_id: int) -> dict:
+async def get_detail(run_id: int, project_dir: ActiveProject) -> dict:
     """Get a single run with step details and pipeline progress."""
-    project_dir = get_project_dir()
     async with await get_session() as session:
         async with session.begin():
             detail = await work_service.get_work_detail(session, run_id, project_dir)
@@ -229,17 +225,18 @@ async def get_detail(run_id: int) -> dict:
 _rebase_tasks: set[asyncio.Task[None]] = set()
 
 
-@router.post("/issue/{issue_number}/rebase", status_code=202)
-async def trigger_rebase(issue_number: _IssueNumber) -> dict:
+@router.post(
+    "/issue/{issue_number}/rebase",
+    status_code=202,
+    responses={503: {"description": "No project is configured for this dashboard"}},
+)
+async def trigger_rebase(issue_number: _IssueNumber, project_dir: ActiveProject) -> dict:
     """Start an auto-rebase of the PR linked to an issue, in the background, and answer at once.
 
     Conflict resolution can take minutes, so the request returns the action's id and the card follows the
     action through ``GET /work/actions``. A second click while one runs gets the running action back.
     """
-    # Resolve now: the background task must not fall back to the global database or the working directory.
-    project_dir = action_registry.resolve_project(get_project_dir())
-    if project_dir is None:
-        raise HTTPException(status_code=503, detail="No project is configured for this dashboard")
+    # The request's project goes to the background task: it must not fall back to the global database or the cwd.
     running = action_registry.running_action(project_dir, "rebase", issue_number)
     if running is not None:
         return {"status": "running", "action": running}

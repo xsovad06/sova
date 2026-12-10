@@ -6,6 +6,7 @@ import json
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -522,3 +523,39 @@ async def test_mcp_endpoint_tool_crash_returns_32603_without_detail(
     data = await _call_tool(client, mcp_headers, "get_budget", {"run_id": seed_runs[0].id})
 
     assert data["error"] == {"code": -32603, "message": "Internal error"}
+
+
+@pytest.mark.asyncio
+async def test_a_token_minted_for_the_startup_project_validates_on_a_single_project_server(
+    client: AsyncClient, seed_runs, tmp_path, monkeypatch
+):
+    """The route checks a token against the startup project's secret, the one ``_resolve_mcp_env`` mints with."""
+    from sova.runs import pool as agent_pool
+    from sova.runs.mcp_token import get_or_generate_secret
+
+    monkeypatch.setattr(agent_pool, "_default_project_dir", tmp_path)
+    # No configured secret, so the secret is the one persisted under the project's .claude/ directory.
+    no_secret = SimpleNamespace(mcp=SimpleNamespace(token_secret=""))
+    monkeypatch.setattr("sova.runs.mcp_token.load_config", lambda project_dir: no_secret)
+    token = generate_mcp_token(seed_runs[0].id, get_or_generate_secret(tmp_path))
+
+    response = await client.post(
+        "/api/mcp",
+        json={"jsonrpc": "2.0", "method": "tools/list", "id": 1},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert (tmp_path / ".claude" / "mcp_secret").is_file()
+
+
+@pytest.mark.asyncio
+async def test_a_missing_token_is_a_401_even_with_no_project(client: AsyncClient, monkeypatch):
+    """The header is checked before the project is resolved, so a server with no project still answers 401."""
+    from sova.runs import pool as agent_pool
+
+    monkeypatch.setattr(agent_pool, "_default_project_dir", None)
+
+    response = await client.post("/api/mcp", json={"jsonrpc": "2.0", "method": "tools/list", "id": 1})
+
+    assert response.status_code == 401

@@ -8,9 +8,9 @@ from typing import Annotated
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
-from sova.config.context import get_project_dir
 from sova.config.loader import load_config
 from sova.core.state import LifecyclePhase
+from sova.dashboard.project import ActiveProject
 from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX
 from sova.db.session import get_session
 from sova.runs import issue_lifecycle
@@ -45,12 +45,12 @@ async def list_active(
 
 
 @router.get("/issue/{issue_number}")
-async def get_by_issue(issue_number: str) -> dict:
+async def get_by_issue(issue_number: str, project_dir: ActiveProject) -> dict:
     """Get the lifecycle for an issue (real or reconstructed)."""
     github_repo = ""
     github_user = ""
     try:
-        cfg = load_config(get_project_dir())
+        cfg = load_config(project_dir)
         github_repo = cfg.github_repo or ""
         github_user = cfg.github_user or ""
     except (OSError, ValueError, AttributeError):
