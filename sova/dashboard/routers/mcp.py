@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from pathlib import Path
 from typing import Annotated, Any, Callable, Literal
@@ -110,7 +111,8 @@ async def _validate_mcp_auth(
         raise HTTPException(status_code=401, detail="Invalid Authorization header format")
 
     token = authorization[7:]  # Strip "Bearer "
-    secret = _get_mcp_secret(await resolve_active_project(request))
+    # The lookup may wait on the secret-repair file lock, so it runs off the event loop.
+    secret = await asyncio.to_thread(_get_mcp_secret, await resolve_active_project(request))
 
     try:
         run_id = validate_mcp_token(token, secret)
