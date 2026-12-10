@@ -2386,42 +2386,6 @@ class TestRunWorkflowLease:
         assert markers == [None, None, None]
         assert agent_leases.live_lease_pids() == set()
 
-    async def test_watch_holds_a_lease_for_each_task_it_dispatches(self, tmp_path: Path) -> None:
-        """`sova watch` runs pipelines in its own process, so it leases each one as `sova run` does."""
-        import os
-
-        from sova.adapters.base import TaskState
-        from sova.cli.commands.run import _watch
-        from sova.config.models import ProjectConfig
-        from sova.roles.base import RoleResult
-        from sova.utils import agent_leases
-
-        seen: dict[str, set[int]] = {}
-
-        async def dispatch(*args: object, **kwargs: object) -> tuple[MagicMock, RoleResult]:
-            seen["during"] = agent_leases.live_lease_pids()
-            return MagicMock(), RoleResult(success=True, summary="done")
-
-        config = ProjectConfig()
-        config.watch.interval_active = 0
-        adapter = MagicMock()
-        task = MagicMock(id="1", title="t", state=TaskState.BACKLOG)
-        # The second poll stops the loop the way Ctrl-C does.
-        adapter.list_tasks = AsyncMock(side_effect=[[task], KeyboardInterrupt()])
-        with (
-            patch("sova.cli.commands.run.load_config", return_value=config),
-            patch("sova.runs.validation.load_config", return_value=config),
-            patch("sova.adapters.create_adapter", return_value=adapter),
-            patch("sova.db.session.init_db", new=AsyncMock()),
-            patch("sova.roles.dispatcher.dispatch", new=dispatch),
-            patch("sova.cli.commands.run.console.print"),
-        ):
-            await _watch(project_dir=tmp_path, force=False)
-
-        assert seen["during"] == {os.getpid()}
-        assert agent_leases.live_lease_pids() == set()
-        assert agent_leases.LEASE_ENV_KEY not in os.environ
-
 
 # ---------------------------------------------------------------------------
 # _run_workflow: cost persistence for roles that bypass WorkflowEngine (issue #1368)

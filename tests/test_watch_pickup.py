@@ -7,12 +7,14 @@ awaiting approval, and an issue another path already moved to in progress (issue
 
 from __future__ import annotations
 
+import ast
 import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from structlog.testing import capture_logs
+from typer.testing import CliRunner
 
 from sova.adapters.base import OriginCheck, Task, TaskFilters, TaskState
 from sova.config.models import ProjectConfig, TaskSourceConfig, WatchConfig
@@ -328,12 +330,43 @@ class TestRunCycle:
 
 @pytest.mark.usefixtures("no_cli_provider_init")
 class TestOneStartPath:
-    def test_the_scheduler_never_dispatches_a_role_in_process(self) -> None:
+    def test_no_scheduler_or_cli_loop_dispatches_a_role_in_process(self) -> None:
         """``dispatch()`` runs a role with no start checks; nothing automatic may call it (issue #1673)."""
         root = Path(__file__).resolve().parent.parent / "sova"
         scheduler_sources = sorted((root / "scheduler").glob("*.py"))
         offenders = [str(p.relative_to(root)) for p in scheduler_sources if "dispatch(" in p.read_text("utf-8")]
+        run_tree = ast.parse((root / "cli" / "commands" / "run.py").read_text("utf-8"))
+        watch_fn = next(n for n in run_tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "_watch")
+        if "dispatch" in ast.unparse(watch_fn):
+            offenders.append("cli/commands/run.py:_watch")
         assert offenders == []
+
+    def test_sova_watch_runs_the_shared_loop_for_its_project(self, tmp_path: Path) -> None:
+        from sova.cli.app import app
+
+        (tmp_path / ".claude").mkdir()
+        built: dict[str, object] = {}
+
+        async def run(self: WatchLoop) -> None:
+            built["project_dir"] = self._project_dir
+
+        with (
+            patch.object(WatchLoop, "run", run),
+            patch("sova.adapters.create_adapter", return_value=_adapter([])),
+            patch("sova.runs.pool.set_project_dir") as set_dir,
+        ):
+            result = CliRunner().invoke(app, ["watch", "--project", str(tmp_path)])
+
+        assert result.exit_code == 0, result.output
+        assert built["project_dir"] == tmp_path.resolve()
+        set_dir.assert_called_once_with(tmp_path.resolve())
+
+    def test_sova_watch_has_no_force_flag(self, tmp_path: Path) -> None:
+        from sova.cli.app import app
+
+        result = CliRunner().invoke(app, ["watch", "--force", "--project", str(tmp_path)])
+
+        assert result.exit_code == 2
 
 
 class TestSettings:

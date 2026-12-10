@@ -563,20 +563,23 @@ class TestParallel:
 
 
 class TestWatch:
-    def test_processes_an_actionable_issue_and_stops_on_interrupt(
+    def test_holds_an_outside_authors_issue_and_stops_on_interrupt(
         self, run_project: Path, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("SOVA_WATCH_INTERVAL_ACTIVE", "1")
-        fake_gh.respond_json("issue", "list", payload=[_issue(42)])
-        # A second listing means the first cycle, including the dispatch, has finished.
+        """`sova watch` runs the shared, checked loop: an issue opened from outside the repository starts nothing."""
+        # A cycle that holds every candidate is idle, so the idle interval paces the second listing.
+        monkeypatch.setenv("SOVA_WATCH_INTERVAL_IDLE", "1")
+        fake_gh.respond_json("issue", "list", payload=[{**_issue(42), "author": {"login": "stranger"}}])
+        fake_gh.respond_json("api", "graphql", payload={"data": {"repository": {"i42": {"authorAssociation": "NONE"}}}})
+        # A second listing means the first cycle, including the hold, has finished.
         cancel = send_signal_when(signal.SIGINT, lambda: fake_gh.call_count("issue", "list") >= 2)
 
         result = runner.invoke(app, ["watch", "--project", str(run_project)])
         cancel.set()
 
         assert "Watch mode started" in result.stderr
-        assert "Processing #42: Issue 42" in result.stderr
-        assert "Done: Issue #42 assessed as ready" in result.stderr
+        assert fake_gh.called_with("api", "graphql", "authorAssociation")
+        assert not fake_gh.called_with("issue", "edit")
 
     def test_idles_when_nothing_is_actionable(
         self, run_project: Path, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch
@@ -588,4 +591,5 @@ class TestWatch:
         result = runner.invoke(app, ["watch", "--project", str(run_project)])
         cancel.set()
 
-        assert "No actionable issues." in result.stderr
+        assert "Watch mode started" in result.stderr
+        assert fake_gh.call_count("issue", "list") >= 2
