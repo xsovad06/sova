@@ -377,19 +377,19 @@ def test_get_or_generate_secret_falls_back_when_persisted_read_fails(tmp_path, m
     assert secret != "existing-secret"
 
 
-def test_get_or_generate_secret_swallows_write_failure(tmp_path):
-    """A failing persist write (parent path is not a directory) is logged; the secret is still returned."""
+def test_get_or_generate_secret_raises_on_write_failure(tmp_path):
+    """A failing persist write (parent path is not a directory) raises: a key nothing remembers would sign tokens
+    the next call rejects."""
     from unittest.mock import MagicMock, patch
+
+    import pytest
 
     from sova.runs.mcp_token import get_or_generate_secret
 
     cfg = MagicMock()
     cfg.mcp.token_secret = ""
-    # ".claude" is a file, not a directory, so mkdir(parents=True) inside the
-    # write path raises instead of the secret file's read path being taken.
+    # ".claude" is a file, not a directory, so mkdir(parents=True) inside the write path raises.
     (tmp_path / ".claude").write_text("not a directory")
 
-    with patch("sova.runs.mcp_token.load_config", return_value=cfg):
-        secret = get_or_generate_secret(tmp_path)
-
-    assert secret
+    with patch("sova.runs.mcp_token.load_config", return_value=cfg), pytest.raises(OSError):
+        get_or_generate_secret(tmp_path)

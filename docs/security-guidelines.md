@@ -22,7 +22,7 @@ Every `gh` CLI call in `sova/adapters/github.py` and `sova/git/pr.py` passes `en
 
 ### MCP Token Secret
 
-`mcp.token_secret` signs the run-scoped MCP and A2A bearer tokens (`sova/dashboard/services/mcp_service.py`), so it is declared `Field("", repr=False)` like the other credential fields.
+`mcp.token_secret` signs the run-scoped MCP and A2A bearer tokens (`sova/runs/mcp_token.py`), so it is declared `Field("", repr=False)` like the other credential fields. With none configured, `get_or_generate_secret()` persists a generated 64-character secret in `.claude/mcp_secret` (mode 0600). It writes through a private temp file and `os.link`/`os.replace`, so a crash or a full disk never leaves an empty key, and it treats a stored or configured value shorter than `MIN_SECRET_LENGTH` (32) as missing: a stored one is regenerated, a configured one is ignored with a warning. Replacing an invalid stored secret takes an exclusive `flock` on `.claude/` and re-reads under it, so concurrent callers share one key, and a failed write raises `OSError` rather than returning a key nothing stored. Signing and validation both refuse an empty secret.
 
 ### LLM API Key (Anthropic provider)
 
