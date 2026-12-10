@@ -48,7 +48,9 @@ _COMMAND_CAPS: dict[str, int] = {
     # retry spent on it, straight to the closing summary and the report).
     # Issue #1176 moved the round's writes into `sova finish-address`; its CI-fix loop (`--amend-round`) and the
     # rewritten-summary and no-checks rules take about 300 characters of that saving back.
-    "address-pr.md": 40_700,
+    # Issue #1669 raised this by 200: a declined thread with a reason is now answered and resolved, so the
+    # dispositions and phase 1 steps state that its `reply` is the reason and that it closes as declined, not fixed.
+    "address-pr.md": 40_900,
     "find-task.md": 15_500,
     # Raised from the #1363 target of 24,000 by 2,500 for folding open issues before filing: the fold search,
     # the fold comment posted only after confirmation, and the separate `folded=` and `deferred=` tracker
