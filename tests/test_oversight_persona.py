@@ -325,7 +325,7 @@ class TestPersonaEndpoints:
 
         app = create_app(project_dir=tmp_path)
 
-        with patch("sova.dashboard.routers.settings.get_project_dir", return_value=tmp_path):
+        with patch("sova.config.context.get_project_dir", return_value=tmp_path):
             with patch("sova.dashboard.routers.settings.settings_service"):
                 with patch(
                     "sova.dashboard.routers.settings.load_config",
@@ -359,7 +359,7 @@ class TestPersonaEndpoints:
         app = create_app(project_dir=tmp_path)
 
         with (
-            patch("sova.dashboard.routers.settings.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch(
                 "sova.dashboard.routers.settings.load_config",
                 return_value=type("C", (), {"oversight": type("O", (), {"persona_path": ""})()})(),
@@ -389,7 +389,7 @@ class TestPersonaEndpoints:
         mock_proc = AsyncMock()
 
         with (
-            patch("sova.dashboard.routers.settings.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch(
                 "sova.dashboard.routers.settings.load_config",
                 return_value=type("C", (), {"oversight": type("O", (), {"persona_path": ""})()})(),
@@ -419,7 +419,7 @@ class TestPersonaEndpoints:
         persona_file = tmp_path / "persona.md"
 
         with (
-            patch("sova.dashboard.routers.settings.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch(
                 "sova.dashboard.routers.settings.load_config",
                 return_value=type("C", (), {"oversight": type("O", (), {"persona_path": ""})()})(),
@@ -447,7 +447,7 @@ class TestPersonaEndpoints:
         persona_file = tmp_path / "persona.md"
 
         with (
-            patch("sova.dashboard.routers.settings.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch(
                 "sova.dashboard.routers.settings.load_config",
                 return_value=type("C", (), {"oversight": type("O", (), {"persona_path": ""})()})(),
@@ -473,7 +473,7 @@ class TestPersonaEndpoints:
         app = create_app(project_dir=tmp_path)
 
         with (
-            patch("sova.dashboard.routers.settings.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch("sova.dashboard.routers.settings.load_config", side_effect=OSError("bad config")),
         ):
             transport = ASGITransport(app=app)

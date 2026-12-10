@@ -83,6 +83,26 @@ class TestPageScript:
         assert response.status_code == 200
         assert 'id="supervisor-switches"' in response.text
 
+    @pytest.mark.partial_patch("load_config", "only the page's own repo lookup is stubbed; the shell loads its own")
+    async def test_the_page_names_the_startup_projects_repo_not_the_working_directorys(
+        self, client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from sova.runs import pool as agent_pool
+
+        monkeypatch.chdir(tmp_path)
+        startup = tmp_path / "startup"
+        monkeypatch.setattr(agent_pool, "_default_project_dir", startup)
+        repos = {startup: "owner/startup"}
+
+        with patch("sova.dashboard.app.load_config", side_effect=lambda p: SimpleNamespace(github_repo=repos[p])):
+            response = await client.get("/supervisor")
+
+        assert response.status_code == 200
+        assert '"githubRepo": "owner/startup"' in response.text
+
     def test_activity_stream_filters_reload_on_change(self) -> None:
         """The two filter selects lost their inline onchange: the decisions module binds a change listener to each."""
         decisions = (DASHBOARD_DIR / "static" / "js" / "pages" / "supervisor" / "decisions.js").read_text(

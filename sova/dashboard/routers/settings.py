@@ -12,17 +12,16 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 
-from sova.config.context import get_project_dir, resolve_project_dir, resolve_project_dir_or_none
 from sova.config.loader import load_config
 from sova.config.models import ProjectConfig
 from sova.config.settings_meta import get_meta
 from sova.dashboard.config_errors import load_config_or_http
+from sova.dashboard.project import ActiveProject
 from sova.dashboard.security import require_same_origin_csrf
 from sova.dashboard.services import github_labels_service, settings_service
 from sova.dashboard.services.settings_service import apply_config_update, reload_pinned
 from sova.db.session import get_session
 from sova.llm.errors import ComponentMisconfiguredError
-from sova.runs.pool import get_default_project_dir
 from sova.settings import model_profile, store
 from sova.settings.store import config_value_to_str, reload_key
 from sova.utils.logging import get_logger
@@ -60,31 +59,18 @@ class SecretKeyRequest(BaseModel):
     key: str
 
 
-def _settings_project_dir() -> Path | None:
-    """The project every route in this router acts on: the request's project in multi-project mode, else the startup
-    project in single-project mode. In single-project mode this is the startup project, never ``None``, which
-    ``load_config()`` reads as the server's working directory while a save goes to the startup project's database:
-    a control's read-back would show defaults. It is ``None`` only in multi-project mode with no project selected."""
-    return resolve_project_dir_or_none(get_project_dir(), default_project_dir=get_default_project_dir())
-
-
-def _load_cfg(project_dir: Path | None = None) -> ProjectConfig:
-    """The (cached) config of *project_dir*, else of the project this router acts on."""
-    return load_config(project_dir if project_dir is not None else _settings_project_dir())
-
-
 @router.get("/config")
-async def get_config() -> dict:
+async def get_config(project_dir: ActiveProject) -> dict:
     """Get the current project configuration (flat, for backward compat).
 
     A config that cannot be loaded is not an error here: ``sova.settings.store`` answers it with its ``_error``
     payload, so anything that still raises is a bug and reaches the catch-all handler as a 500.
     """
-    return {"config": store.get_config(_settings_project_dir())}
+    return {"config": store.get_config(project_dir)}
 
 
 @router.get("/config/grouped")
-async def get_config_grouped() -> dict:
+async def get_config_grouped(project_dir: ActiveProject) -> dict:
     """Get configuration organized into labeled groups with descriptions.
 
     Each setting also carries its default, whether a value is stored for this project and the ``SOVA_`` variable
@@ -92,7 +78,7 @@ async def get_config_grouped() -> dict:
     """
     from sova.llm import keyring_store
 
-    payload = store.get_grouped_settings(_settings_project_dir())
+    payload = store.get_grouped_settings(project_dir)
     payload["keyring_available"] = keyring_store.is_keyring_available()
     return payload
 
@@ -102,13 +88,12 @@ async def get_config_grouped() -> dict:
     responses={500: {"description": "Internal error"}},
     dependencies=[Depends(require_same_origin_csrf)],
 )
-async def migrate_secret_to_keyring(req: SecretKeyRequest) -> dict:
+async def migrate_secret_to_keyring(req: SecretKeyRequest, project_dir: ActiveProject) -> dict:
     """Move an already plaintext-stored secret into the OS keyring.
 
     Explicit action only, triggered by the settings page "Move to keychain"
     button; never run automatically.
     """
-    project_dir = _settings_project_dir()
     return await store.migrate_secret_to_keyring(project_dir, req.key)
 
 
@@ -119,6 +104,7 @@ class _AvailabilityCheckable(Protocol):
 
 
 async def _check_component_availability(
+    project_dir: Path,
     result_key: str,
     log_prefix: str,
     resolve_name: Callable[[ProjectConfig], str],
@@ -136,7 +122,7 @@ async def _check_component_availability(
     ``ComponentMisconfiguredError`` message (author-written, such as an unknown provider), or a 502 for any other
     build failure. A probe that fails is a 502 naming the component unreachable.
     """
-    cfg = load_config_or_http(_load_cfg, event=f"{log_prefix}.config_error")
+    cfg = load_config_or_http(lambda: load_config(project_dir), event=f"{log_prefix}.config_error")
 
     name = resolve_name(cfg)
     try:
@@ -166,7 +152,7 @@ async def _check_component_availability(
         503: {"description": "Project configuration could not be loaded"},
     },
 )
-async def test_llm_connection() -> dict:
+async def test_llm_connection(project_dir: ActiveProject) -> dict:
     """Validate the configured LLM provider credentials.
 
     Routes through the provider abstraction (``create_provider`` +
@@ -176,6 +162,7 @@ async def test_llm_connection() -> dict:
     from sova.llm.provider import create_provider
 
     return await _check_component_availability(
+        project_dir,
         "provider",
         "settings.llm.test",
         lambda cfg: cfg.llm.provider,
@@ -193,7 +180,7 @@ async def test_llm_connection() -> dict:
         503: {"description": "Project configuration could not be loaded"},
     },
 )
-async def test_agent_runtime_connection() -> dict:
+async def test_agent_runtime_connection(project_dir: ActiveProject) -> dict:
     """Validate the configured agent runtime CLI (claude-code, aider, or codex).
 
     Mirrors ``/settings/llm/test-connection``: routes through the runtime
@@ -203,6 +190,7 @@ async def test_agent_runtime_connection() -> dict:
     from sova.ipc.runtime import create_runtime
 
     return await _check_component_availability(
+        project_dir,
         "runtime",
         "settings.runtime.test",
         lambda cfg: cfg.agent.runtime,
@@ -225,14 +213,13 @@ def _decimal_to_float(obj: object) -> object:
 
 
 @router.get("/llm/cost-projection")
-async def llm_cost_projection() -> dict:
+async def llm_cost_projection(project_dir: ActiveProject) -> dict:
     """Return a lightweight monthly cost projection from recent usage.
 
     A database failure degrades to ``{"insufficient_data": true}`` (logged), so the widget always renders.
     """
     from sova.dashboard.services import cost_service
 
-    project_dir = _settings_project_dir()
     try:
         async with await get_session(project_dir=project_dir) as session:
             projection = await cost_service.get_monthly_projection(session)
@@ -263,9 +250,8 @@ async def llm_cost_projection() -> dict:
     },
     dependencies=[Depends(require_same_origin_csrf)],
 )
-async def update_config(req: ConfigUpdateRequest) -> dict:
+async def update_config(req: ConfigUpdateRequest, project_dir: ActiveProject) -> dict:
     """Update a single configuration key."""
-    project_dir = _settings_project_dir()
     value_str = config_value_to_str(req.value)
     result = await store.update_config(project_dir, key=req.key, value=value_str, provider=req.provider)
     if result.get("unreadable_database"):
@@ -292,9 +278,8 @@ class ConfigResetRequest(BaseModel):
     },
     dependencies=[Depends(require_same_origin_csrf)],
 )
-async def reset_config(req: ConfigResetRequest) -> dict:
+async def reset_config(req: ConfigResetRequest, project_dir: ActiveProject) -> dict:
     """Delete the value stored for one setting, so its default applies again (Settings, "Changed only")."""
-    project_dir = _settings_project_dir()
     result = await store.reset_config(project_dir, key=req.key)
     _raise_for_write_error(result)
     # One route (``llm.routing.<step>``) reloads what the whole table does, as the Models view's step clear does.
@@ -313,12 +298,14 @@ async def reset_config(req: ConfigResetRequest) -> dict:
         503: {"description": "Project configuration could not be loaded"},
     },
 )
-async def get_model_map() -> dict:
+async def get_model_map(project_dir: ActiveProject) -> dict:
     """Which model each role and step runs on and why, with fallbacks, and the settings stored as a short name
     (Settings, Models view). An invalid config is a 422 naming the fields, so the view shows what to fix."""
     # The service loads the (cached) config itself; loading it here first turns a failure into the shared answer.
-    await asyncio.to_thread(load_config_or_http, _load_cfg, event="settings.models_map.config_load_failed")
-    return await settings_service.get_model_map_payload(_settings_project_dir())
+    await asyncio.to_thread(
+        load_config_or_http, lambda: load_config(project_dir), event="settings.models_map.config_load_failed"
+    )
+    return await settings_service.get_model_map_payload(project_dir)
 
 
 class StepModelRequest(BaseModel):
@@ -338,9 +325,8 @@ class StepModelRequest(BaseModel):
     },
     dependencies=[Depends(require_same_origin_csrf)],
 )
-async def set_step_model(req: StepModelRequest) -> dict:
+async def set_step_model(req: StepModelRequest, project_dir: ActiveProject) -> dict:
     """Set the model one step runs on (writes ``llm.routing.<step>``), or with an empty model delete that row."""
-    project_dir = _settings_project_dir()
     result = await store.set_step_model(project_dir, step=req.step, model=req.model)
     _raise_for_write_error(result)
     await apply_config_update(project_dir, "llm.routing", result)
@@ -362,9 +348,8 @@ class PinRequest(BaseModel):
     },
     dependencies=[Depends(require_same_origin_csrf)],
 )
-async def pin_short_names(req: PinRequest) -> dict:
+async def pin_short_names(req: PinRequest, project_dir: ActiveProject) -> dict:
     """Replace settings stored as a short model name with the exact ID each runs as today (Pin, Pin all)."""
-    project_dir = _settings_project_dir()
     catalog = await settings_service.pin_catalog(project_dir)
     result = await store.pin_short_names(project_dir, keys=req.keys, catalog=catalog)
     try:
@@ -387,9 +372,9 @@ async def pin_short_names(req: PinRequest) -> dict:
     },
     dependencies=[Depends(require_same_origin_csrf)],
 )
-async def save_model_profile() -> dict:
+async def save_model_profile(project_dir: ActiveProject) -> dict:
     """Save this project's model settings as the default for new projects (``~/.config/sova/model-profile.json``)."""
-    result = await asyncio.to_thread(model_profile.save_model_profile, _settings_project_dir())
+    result = await asyncio.to_thread(model_profile.save_model_profile, project_dir)
     _raise_for_write_error(result)
     return result
 
@@ -415,15 +400,13 @@ def _raise_for_write_error(result: dict) -> None:
         503: {"description": "Project configuration could not be loaded"},
     },
 )
-async def installation_status() -> dict[str, object]:
+async def installation_status(project_dir: ActiveProject) -> dict[str, object]:
     """Check for available SOVA command and guideline updates."""
     from sova.agents.claude_code import ClaudeCodeAdapter
     from sova.commands.catalog import get_canonical_dir
     from sova.commands.distribution import diff_commands
 
-    project_dir = resolve_project_dir(default_project_dir=get_default_project_dir())
-
-    cfg = load_config_or_http(lambda: _load_cfg(project_dir), event="settings.installation.config_load_failed")
+    cfg = load_config_or_http(lambda: load_config(project_dir), event="settings.installation.config_load_failed")
 
     from sova.commands.distribution import DiffResult
     from sova.commands.manifest import read_manifest
@@ -465,19 +448,18 @@ async def installation_status() -> dict[str, object]:
 @router.get(
     "/installation/diff",
     responses={
-        400: {"description": "No active project, or the project config is missing or unparsable"},
+        400: {"description": "The project directory was not found, or the project config is missing or unparsable"},
         422: {"description": "The project configuration failed validation"},
         500: {"description": "Internal error"},
-        503: {"description": "Project configuration could not be loaded"},
+        503: {"description": "No project is configured, or the project configuration could not be loaded"},
     },
 )
-async def installation_diff() -> dict[str, object]:
+async def installation_diff(project_dir: ActiveProject) -> dict[str, object]:
     """Build a per-file diff (forward + reverse) for the review-changes modal."""
-    project_dir = _settings_project_dir()
-    if not project_dir or not project_dir.is_dir():
-        raise HTTPException(status_code=400, detail="No active project")
+    if not project_dir.is_dir():
+        raise HTTPException(status_code=400, detail="Project directory not found")
 
-    cfg = load_config_or_http(lambda: _load_cfg(project_dir), event="settings.installation_diff.config_load_failed")
+    cfg = load_config_or_http(lambda: load_config(project_dir), event="settings.installation_diff.config_load_failed")
 
     diff = await asyncio.to_thread(settings_service.build_installation_diff, project_dir, cfg)
 
@@ -488,25 +470,23 @@ async def installation_diff() -> dict[str, object]:
 
 
 @router.get("/invariants", responses={500: {"description": "Internal error"}})
-async def list_invariants() -> dict:
+async def list_invariants(project_dir: ActiveProject) -> dict:
     """List invariant scripts."""
-    project_dir = _settings_project_dir()
     return {"invariants": settings_service.list_invariants(project_dir)}
 
 
 @router.get("/detected-stack", responses={500: {"description": "Internal error"}})
-async def get_detected_stack() -> dict:
+async def get_detected_stack(project_dir: ActiveProject) -> dict:
     """Return the tech stack detected from the project's marker files."""
-    project_dir = _settings_project_dir()
     return {"detected": settings_service.get_detected_persona(project_dir)}
 
 
 @router.get("/persona", responses={500: {"description": "Internal error"}})
-async def get_operations_persona():
+async def get_operations_persona(project_dir: ActiveProject) -> dict[str, object]:
     """Get the operations persona content and metadata."""
     from sova.oversight.persona import get_persona_info
 
-    cfg = load_config_or_http(_load_cfg, event="settings.persona.config_load_failed")
+    cfg = load_config_or_http(lambda: load_config(project_dir), event="settings.persona.config_load_failed")
     return get_persona_info(cfg.oversight.persona_path)
 
 
@@ -514,7 +494,7 @@ async def get_operations_persona():
     "/persona/open",
     responses={400: {"description": "Cannot open editor"}, 500: {"description": "Internal error"}},
 )
-async def open_persona_in_editor():
+async def open_persona_in_editor(project_dir: ActiveProject) -> dict[str, str]:
     """Open the operations persona file in the OS default editor.
 
     Fire-and-forget: spawns the editor process without waiting for it to exit.
@@ -524,7 +504,7 @@ async def open_persona_in_editor():
     from sova.dashboard.services.editor_service import open_path_in_editor
     from sova.oversight.persona import ensure_persona_exists
 
-    cfg = load_config_or_http(_load_cfg, event="settings.persona_open.config_load_failed")
+    cfg = load_config_or_http(lambda: load_config(project_dir), event="settings.persona_open.config_load_failed")
     return await open_path_in_editor(ensure_persona_exists(cfg.oversight.persona_path))
 
 
@@ -537,12 +517,12 @@ async def open_persona_in_editor():
         503: {"description": "Project configuration could not be loaded"},
     },
 )
-async def audit_labels() -> dict:
+async def audit_labels(project_dir: ActiveProject) -> dict:
     """Audit repository labels against SOVA's required set.
 
     Returns the missing labels, or a 502 when the labels cannot be listed (GitHub CLI missing or failing).
     """
-    cfg = load_config_or_http(_load_cfg, event="settings.labels.config_load_failed")
+    cfg = load_config_or_http(lambda: load_config(project_dir), event="settings.labels.config_load_failed")
     _validate_github_config(cfg)
 
     result = await github_labels_service.compute_missing_labels(cfg)
@@ -560,7 +540,7 @@ async def audit_labels() -> dict:
         503: {"description": "Project configuration could not be loaded"},
     },
 )
-async def create_missing_labels() -> dict:
+async def create_missing_labels(project_dir: ActiveProject) -> dict:
     """Create all missing SOVA labels in the repository.
 
     Returns the count of labels created. When the labels cannot be listed, or any creation fails, the answer is a
@@ -568,7 +548,7 @@ async def create_missing_labels() -> dict:
     ``{message, created, errors, errors_truncated}`` (the labels that did get created stay created, so a client
     reloads its status; each error is one of the service's fixed per-label reasons, never ``gh`` output).
     """
-    cfg = load_config_or_http(_load_cfg, event="settings.labels.config_load_failed")
+    cfg = load_config_or_http(lambda: load_config(project_dir), event="settings.labels.config_load_failed")
     _validate_github_config(cfg)
 
     result = await github_labels_service.create_missing_labels(cfg)

@@ -45,7 +45,7 @@ class TestSettingsAPI:
         (inv_dir / "check-types.sh").write_text("#!/bin/bash\necho ok")
         (inv_dir / "check-types.sh").chmod(0o755)
 
-        monkeypatch.setattr("sova.dashboard.routers.settings.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
 
         resp = await client.get("/api/settings/invariants")
         assert resp.status_code == 200
@@ -63,7 +63,7 @@ class TestSettingsAPI:
         self, client: AsyncClient, tmp_path, monkeypatch
     ) -> None:
         (tmp_path / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
-        monkeypatch.setattr("sova.dashboard.routers.settings.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
 
         resp = await client.get("/api/settings/detected-stack")
 
@@ -224,7 +224,7 @@ class TestLLMSettingsAPI:
         assert Decimal(str(data["projected_monthly_usd"])) > 0
 
     async def test_installation_diff_source_unavailable(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
-        monkeypatch.setattr("sova.dashboard.routers.settings.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         monkeypatch.setattr("sova.commands.catalog.get_canonical_dir", lambda: tmp_path / "nonexistent")
 
         resp = await client.get("/api/settings/installation/diff")
@@ -242,7 +242,7 @@ class TestLLMSettingsAPI:
         project_dir = tmp_path / "project"
         (project_dir / ".claude" / "commands").mkdir(parents=True)
 
-        monkeypatch.setattr("sova.dashboard.routers.settings.get_project_dir", lambda: project_dir)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: project_dir)
         monkeypatch.setattr("sova.commands.catalog.get_canonical_dir", lambda: canonical_dir)
 
         resp = await client.get("/api/settings/installation/diff")
@@ -279,7 +279,7 @@ class TestLLMSettingsAPI:
         commands_dir = project_dir / ".claude" / "commands"
         commands_dir.mkdir(parents=True)
 
-        monkeypatch.setattr("sova.dashboard.routers.settings.get_project_dir", lambda: project_dir)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: project_dir)
         monkeypatch.setattr("sova.commands.catalog.get_canonical_dir", lambda: canonical_dir)
 
         install_commands(canonical_dir, commands_dir, ProjectConfig())
@@ -331,7 +331,7 @@ class TestLLMSettingsAPI:
         commands_dir = project_dir / ".claude" / "commands"
         commands_dir.mkdir(parents=True)
 
-        monkeypatch.setattr("sova.dashboard.routers.settings.get_project_dir", lambda: project_dir)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: project_dir)
         monkeypatch.setattr("sova.commands.catalog.get_canonical_dir", lambda: canonical_dir)
 
         install_commands(canonical_dir, commands_dir, ProjectConfig())
@@ -359,16 +359,23 @@ class TestLLMSettingsAPI:
         entry = next(f for f in data["files"] if f["filename"] == "new-cmd.md")
         assert entry["status"] == "new"
 
-    async def test_installation_diff_no_project(self, client: AsyncClient, monkeypatch) -> None:
-        monkeypatch.setattr("sova.dashboard.routers.settings._settings_project_dir", lambda: None)
+    async def test_installation_diff_missing_project_dir(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path / "missing")
         resp = await client.get("/api/settings/installation/diff")
-        assert resp.status_code == 400
-        assert "No active project" in resp.json()["detail"]
+        assert (resp.status_code, resp.json()) == (400, {"detail": "Project directory not found"})
+
+    async def test_installation_diff_without_any_project_is_refused_with_503(
+        self, client: AsyncClient, monkeypatch
+    ) -> None:
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: None)
+        monkeypatch.setattr("sova.runs.pool.get_default_project_dir", lambda: None)
+        resp = await client.get("/api/settings/installation/diff")
+        assert (resp.status_code, resp.json()) == (503, {"detail": "No project is configured for this dashboard"})
 
     async def test_installation_diff_bad_config(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
         from unittest.mock import patch
 
-        monkeypatch.setattr("sova.dashboard.routers.settings.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         with patch(
             "sova.dashboard.routers.settings.load_config",
             side_effect=FileNotFoundError("sova.toml not found"),
@@ -382,7 +389,7 @@ class TestLLMSettingsAPI:
     ) -> None:
         from unittest.mock import patch
 
-        monkeypatch.setattr("sova.dashboard.routers.settings.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         with patch(
             "sova.dashboard.services.settings_service.build_installation_diff",
             side_effect=RuntimeError("boom"),

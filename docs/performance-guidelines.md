@@ -80,9 +80,9 @@ Used by dashboard services that read project files. Check `stat().st_mtime` befo
 
 | Cache | File | Key Type | Invalidation |
 |-------|------|----------|--------------|
-| Handoff files | `handoff_service.py` | `{project_dir}:{issue}` | mtime comparison |
+| Handoff files | `sova/runs/handoff_store.py` | `{project_dir}:{issue}` | mtime comparison |
 
-Tests MUST monkeypatch `get_project_dir` to `tmp_path` and may need to clear `_handoff_caches` between test cases.
+Tests MUST monkeypatch `handoff_store.current_project_dir` to `tmp_path` and may need to clear `_handoff_caches` between test cases.
 
 ### TTL caches
 

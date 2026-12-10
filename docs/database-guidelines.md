@@ -41,12 +41,12 @@ Every dashboard service is one of two kinds, and a service never mixes them.
 - **Query service**: pure database reads and writes for one request (for example `resource_service`'s
   `get_resource_summary()`, `get_total_energy()` and `get_capacity_recommendation()`). It takes an injected
   `AsyncSession` as its first parameter and never opens its own; the router owns the session and its lifetime.
-  A route opens it with the project it acts on and passes it in:
+  A route opens it with the project it acts on (the `ActiveProject` dependency) and passes it in:
 
   ```python
-  project_dir = get_project_dir()
-  async with await get_session(project_dir=project_dir) as session:
-      return await resource_service.get_capacity_recommendation(session, project_dir)
+  async def capacity_recommendation(project_dir: ActiveProject) -> dict:
+      async with await get_session(project_dir=project_dir) as session:
+          return await resource_service.get_capacity_recommendation(session, project_dir)
   ```
 
   Always pass `project_dir`, so the session binds to the database of the project being reported on.

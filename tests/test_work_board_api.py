@@ -174,7 +174,7 @@ class TestHiddenRoutes:
 
     @pytest.mark.usefixtures("reset_db_rows")
     async def test_hiding_persists_through_the_real_setting(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
-        monkeypatch.setattr("sova.dashboard.routers.work.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         assert (await client.post("/api/work/hidden/12")).json() == {"hidden": [12]}
         # a fresh read of the stored value, as after a restart
         from sova.config.db_loader import get_setting

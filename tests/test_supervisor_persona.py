@@ -165,7 +165,7 @@ class TestSupervisorPersonaEndpoints:
         app = create_app(project_dir=tmp_path)
 
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch(
                 "sova.dashboard.routers.supervisor.load_config",
                 return_value=type("C", (), {"supervisor": type("S", (), {"persona_path": str(persona_path)})()})(),
@@ -199,7 +199,7 @@ class TestSupervisorPersonaEndpoints:
         app = create_app(project_dir=tmp_path)
 
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch(
                 "sova.dashboard.routers.supervisor.load_config",
                 return_value=type("C", (), {"supervisor": type("S", (), {"persona_path": ""})()})(),
@@ -230,7 +230,7 @@ class TestSupervisorPersonaEndpoints:
         mock_proc = AsyncMock()
 
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch(
                 "sova.dashboard.routers.supervisor.load_config",
                 return_value=type("C", (), {"supervisor": type("S", (), {"persona_path": ""})()})(),
@@ -263,7 +263,7 @@ class TestSupervisorPersonaEndpoints:
         persona_file = tmp_path / "persona.md"
 
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch(
                 "sova.dashboard.routers.supervisor.load_config",
                 return_value=type("C", (), {"supervisor": type("S", (), {"persona_path": ""})()})(),
@@ -292,7 +292,7 @@ class TestSupervisorPersonaEndpoints:
         app = create_app(project_dir=tmp_path)
 
         with (
-            patch("sova.dashboard.routers.supervisor.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch("sova.dashboard.routers.supervisor.load_config", side_effect=RuntimeError("bad config")),
         ):
             # The catch-all answers, then Starlette re-raises: only a test asserting the 500 turns that off.

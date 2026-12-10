@@ -4,21 +4,18 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
-from sova.config.context import get_project_dir, resolve_project_dir
 from sova.config.db_loader import task_queue_lock
 from sova.config.loader import load_config
+from sova.dashboard.project import ActiveProject, OptionalActiveProject
 from sova.dashboard.services import daemon_registry, supervisor_service
 from sova.runs.validation import check_write_ownership
 from sova.supervisor import decisions as supervisor_decisions
 from sova.utils.logging import get_logger
-
-if TYPE_CHECKING:
-    from sova.config.models import ProjectConfig
 
 log = get_logger(component="dashboard.api.supervisor")
 
@@ -51,48 +48,28 @@ _background_tasks: set[asyncio.Task] = set()
 _queue_lock = task_queue_lock
 
 
-def _load_cfg(project_dir: Path | None = None) -> ProjectConfig:
-    """The (cached) project config for *project_dir*, else for the request's project."""
-    return load_config(project_dir if project_dir is not None else get_project_dir())
-
-
-def _resolve_project_dir() -> Path:
-    """Return the active project directory or fall back to the sole registered daemon's path.
-
-    In single-project mode the context var is unset, so we infer from the
-    daemon registry (exactly one entry) or fall back to cwd.
-    """
-    from sova.runs.pool import get_default_project_dir
-
-    return resolve_project_dir(
-        daemon_registry=daemon_registry.get_registry(), default_project_dir=get_default_project_dir()
-    )
-
-
-def _project_dir_and_slug() -> tuple[Path, str | None]:
-    """Return the active project dir and its github_repo slug (None on any config load failure)."""
-    project_dir = get_project_dir()
+def _project_slug(project_dir: Path) -> str | None:
+    """The project's github_repo slug (None on any config load failure)."""
     try:
-        project_slug = _load_cfg(project_dir).github_repo or None
+        return load_config(project_dir).github_repo or None
     except Exception:  # noqa: BLE001 (config may fail for many reasons (missing file, bad TOML, import errors))
         log.warning("supervisor.config_load_failed", project_dir=str(project_dir), exc_info=True)
-        project_slug = None
-    return project_dir, project_slug
+        return None
 
 
 @router.get("/status")
-async def get_status() -> dict:
-    """Return supervisor daemon status."""
-    daemon = daemon_registry.get_daemon()
+async def get_status(project_dir: OptionalActiveProject) -> dict:
+    """Return supervisor daemon status (disabled and stopped when the server has no project)."""
+    daemon = daemon_registry.get_daemon(project_dir) if project_dir is not None else None
     if daemon is None:
         return {"enabled": False, "running": False}
     return daemon.get_status()
 
 
 @router.post("/poll", status_code=202, responses={404: {"description": "Supervisor daemon is not running"}})
-async def trigger_poll() -> dict:
+async def trigger_poll(project_dir: ActiveProject) -> dict:
     """Trigger a manual poll cycle (fire-and-forget)."""
-    daemon = daemon_registry.get_daemon()
+    daemon = daemon_registry.get_daemon(project_dir)
     if daemon is None:
         raise HTTPException(status_code=404, detail="Supervisor daemon is not running")
     task = asyncio.create_task(daemon.poll_once())
@@ -103,15 +80,15 @@ async def trigger_poll() -> dict:
 
 @router.get("/decisions")
 async def get_decisions(
+    project_dir: ActiveProject,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     component: str | None = None,
     event_type: str | None = None,
 ) -> dict:
     """Return recent supervisor decisions."""
-    project_dir, project_slug = _project_dir_and_slug()
     decisions = await supervisor_decisions.get_recent_decisions(
         project_dir,
-        project_slug=project_slug,
+        project_slug=_project_slug(project_dir),
         limit=limit,
         component=component,
         event_type=event_type,
@@ -120,7 +97,7 @@ async def get_decisions(
 
 
 @router.post("/start", responses={409: {"description": "supervisor.enabled is false in config"}})
-async def start_supervisor() -> dict[str, Any]:
+async def start_supervisor(project_dir: ActiveProject) -> dict[str, Any]:
     """Start the supervisor daemon for the current project.
 
     Safe to call after enabling supervisor.enabled in settings without a server restart.
@@ -129,14 +106,12 @@ async def start_supervisor() -> dict[str, Any]:
     from sova.db.session import get_session_factory
     from sova.supervisor.daemon import SupervisorDaemon
 
-    project_dir = _resolve_project_dir()
-
     async with daemon_registry.get_lifecycle_lock(project_dir):
         daemon = daemon_registry.get_daemon(project_dir)
         if daemon is not None and daemon.running:
             return {"started": False, "reason": "already running", **daemon.get_status()}
 
-        cfg = _load_cfg(project_dir)
+        cfg = load_config(project_dir)
         if not cfg.supervisor.enabled:
             raise HTTPException(status_code=409, detail="supervisor.enabled is false in config, enable it first")
 
@@ -149,14 +124,12 @@ async def start_supervisor() -> dict[str, Any]:
 
 
 @router.post("/stop", responses={404: {"description": "Supervisor daemon is not running"}})
-async def stop_supervisor() -> dict[str, Any]:
+async def stop_supervisor(project_dir: ActiveProject) -> dict[str, Any]:
     """Stop the supervisor daemon for the current project.
 
     Cancels the polling loop and removes the daemon from the registry.
     Config is not modified; re-enable via POST /supervisor/start.
     """
-    project_dir = _resolve_project_dir()
-
     async with daemon_registry.get_lifecycle_lock(project_dir):
         daemon = daemon_registry.get_daemon(project_dir)
         if daemon is None or not daemon.running:
@@ -168,25 +141,23 @@ async def stop_supervisor() -> dict[str, Any]:
 
 
 @router.get("/ci-budget")
-async def get_ci_budget() -> dict:
+async def get_ci_budget(project_dir: ActiveProject) -> dict:
     """Return current GitHub Actions CI minutes usage and threshold status."""
-    return await supervisor_service.get_ci_budget_payload(_load_cfg())
+    return await supervisor_service.get_ci_budget_payload(load_config(project_dir))
 
 
 @router.get("/counts")
-async def get_counts() -> dict:
+async def get_counts(project_dir: ActiveProject) -> dict:
     """Return per-component decision counts."""
-    project_dir, project_slug = _project_dir_and_slug()
-    counts = await supervisor_decisions.get_decision_counts(project_dir, project_slug=project_slug)
+    counts = await supervisor_decisions.get_decision_counts(project_dir, project_slug=_project_slug(project_dir))
     return {"counts": counts}
 
 
 @router.get("/planner-health")
-async def get_planner_health_endpoint() -> dict:
+async def get_planner_health_endpoint(project_dir: ActiveProject) -> dict:
     """Return planner success/failure counts and last-seen timestamps for the dashboard widget."""
-    project_dir = get_project_dir()
     try:
-        cfg = _load_cfg(project_dir)
+        cfg = load_config(project_dir)
         project_slug = supervisor_decisions.resolve_project_slug(cfg.github_repo, project_dir)
     except (FileNotFoundError, PermissionError, ValueError):
         log.exception("Config load failed for project dir %s", project_dir)
@@ -196,16 +167,15 @@ async def get_planner_health_endpoint() -> dict:
 
 
 @router.get("/plan")
-async def get_plan() -> dict:
+async def get_plan(project_dir: ActiveProject) -> dict:
     """Return the current pending approval plan.
 
     When ``supervisor.require_approval`` is True, the daemon stores actionable
     decisions here instead of executing them immediately.  The frontend polls
     this endpoint to render the "Pending Actions" panel.
     """
-    project_dir = get_project_dir()
     try:
-        cfg = _load_cfg(project_dir)
+        cfg = load_config(project_dir)
         project_slug = supervisor_decisions.resolve_project_slug(cfg.github_repo, project_dir)
     except (FileNotFoundError, PermissionError, ValueError):
         log.exception("Config load failed for project dir %s", project_dir)
@@ -234,15 +204,14 @@ async def get_plan() -> dict:
         503: {"description": "The decisions could not be prepared; nothing ran and the plan is unchanged"},
     },
 )
-async def approve_plan(body: ApproveRequest) -> dict:
+async def approve_plan(body: ApproveRequest, project_dir: ActiveProject) -> dict:
     """Execute approved decisions from the pending plan.
 
     When ``issue_numbers`` is provided, only those issues are approved and
     executed; the rest remain in the plan.  When omitted or empty, all pending
     decisions are approved and the plan is cleared.
     """
-    project_dir = get_project_dir()
-    project_slug = supervisor_decisions.resolve_project_slug(_load_cfg(project_dir).github_repo, project_dir)
+    project_slug = supervisor_decisions.resolve_project_slug(load_config(project_dir).github_repo, project_dir)
 
     plan = supervisor_decisions.get_pending_plan(project_slug)
     if not plan:
@@ -277,10 +246,9 @@ async def approve_plan(body: ApproveRequest) -> dict:
 
 
 @router.post("/plan/skip/{issue_number}", responses={404: {"description": "Issue not in pending plan"}})
-async def skip_plan_item(issue_number: int) -> dict:
+async def skip_plan_item(issue_number: int, project_dir: ActiveProject) -> dict:
     """Remove a single issue from the pending plan without executing it."""
-    project_dir = get_project_dir()
-    project_slug = supervisor_decisions.resolve_project_slug(_load_cfg(project_dir).github_repo, project_dir)
+    project_slug = supervisor_decisions.resolve_project_slug(load_config(project_dir).github_repo, project_dir)
 
     removed = supervisor_decisions.remove_plan_items({issue_number}, project_slug)
     if not removed:
@@ -291,7 +259,7 @@ async def skip_plan_item(issue_number: int) -> dict:
 # Task Queue CRUD
 
 
-async def _persist_queue(project_dir: Path | None, queue: list[int], *, based_on: list[int] | None = None) -> list[int]:
+async def _persist_queue(project_dir: Path, queue: list[int], *, based_on: list[int] | None = None) -> list[int]:
     """Save the queue, answering a concurrent write with a 409 and a persistence failure with a 503."""
     try:
         return await supervisor_service.persist_queue(project_dir, queue, based_on=based_on)
@@ -301,7 +269,7 @@ async def _persist_queue(project_dir: Path | None, queue: list[int], *, based_on
         raise HTTPException(status_code=503, detail="Failed to persist queue to database") from exc
 
 
-async def _board_shows_the_write(project_dir: Path | None) -> None:
+async def _board_shows_the_write(project_dir: Path) -> None:
     """Wait for the board rebuild a queue write requested, once the queue lock is released.
 
     The Work page reloads its board right after the write returns; every other tab keeps its board until the
@@ -317,9 +285,8 @@ async def _board_shows_the_write(project_dir: Path | None) -> None:
 
 
 @router.get("/queue")
-async def get_queue() -> dict:
+async def get_queue(project_dir: ActiveProject) -> dict:
     """Return the current task queue."""
-    project_dir = _resolve_project_dir()
     async with _queue_lock:
         await supervisor_service.maybe_migrate_queue_from_toml(project_dir)
     return {"queue": await supervisor_service.read_queue(project_dir)}
@@ -332,10 +299,9 @@ async def get_queue() -> dict:
         503: {"description": "Failed to save queue to database"},
     },
 )
-async def set_queue(body: QueueSetRequest) -> dict:
+async def set_queue(body: QueueSetRequest, project_dir: ActiveProject) -> dict:
     """Replace the entire task queue (supports reordering)."""
     async with _queue_lock:
-        project_dir = _resolve_project_dir()
         queue = supervisor_service.deduplicate(body.issue_numbers)
         based_on = supervisor_service.deduplicate(body.based_on) if body.based_on is not None else None
         saved = await _persist_queue(project_dir, queue, based_on=based_on)
@@ -352,13 +318,12 @@ async def set_queue(body: QueueSetRequest) -> dict:
         503: {"description": "Failed to save queue to database"},
     },
 )
-async def add_to_queue(body: QueueAddRequest) -> dict:
+async def add_to_queue(body: QueueAddRequest, project_dir: ActiveProject) -> dict:
     """Add a single issue to the end of the queue.
 
     The supervisor drains the queue as automatic work, which leaves an issue another login owns alone, so such an
     issue is refused here (409) rather than sitting in the queue with nothing saying why it never starts.
     """
-    project_dir = _resolve_project_dir()
     ownership = await check_write_ownership(str(body.issue_number), project_dir, autonomous=True)
     if ownership.refusal:
         raise HTTPException(status_code=409, detail=ownership.refusal["error"])
@@ -382,10 +347,9 @@ async def add_to_queue(body: QueueAddRequest) -> dict:
         503: {"description": "Failed to save queue to database"},
     },
 )
-async def remove_from_queue(issue_number: int) -> dict:
+async def remove_from_queue(issue_number: int, project_dir: ActiveProject) -> dict:
     """Remove a single issue from the queue."""
     async with _queue_lock:
-        project_dir = _resolve_project_dir()
         queue = await supervisor_service.read_queue(project_dir)
 
         if issue_number not in queue:
@@ -404,10 +368,9 @@ async def remove_from_queue(issue_number: int) -> dict:
         503: {"description": "Failed to save queue to database"},
     },
 )
-async def clear_queue() -> dict:
+async def clear_queue(project_dir: ActiveProject) -> dict:
     """Clear the entire task queue."""
     async with _queue_lock:
-        project_dir = _resolve_project_dir()
         await _persist_queue(project_dir, [])
         await supervisor_service.notify_daemon_queue_change(project_dir)
     await _board_shows_the_write(project_dir)
@@ -418,18 +381,18 @@ async def clear_queue() -> dict:
 
 
 @router.get("/persona", responses={500: {"description": "Internal error"}})
-async def get_supervisor_persona() -> dict:
+async def get_supervisor_persona(project_dir: ActiveProject) -> dict:
     """Get the supervisor persona content and metadata."""
     from sova.supervisor.persona import get_persona_info
 
-    return get_persona_info(_load_cfg().supervisor.persona_path)
+    return get_persona_info(load_config(project_dir).supervisor.persona_path)
 
 
 @router.post(
     "/persona/open",
     responses={400: {"description": "Cannot open editor"}, 500: {"description": "Internal error"}},
 )
-async def open_supervisor_persona_in_editor() -> dict:
+async def open_supervisor_persona_in_editor(project_dir: ActiveProject) -> dict:
     """Open the supervisor persona file in the OS default editor.
 
     Fire-and-forget: spawns the editor process without waiting for it to exit.
@@ -437,4 +400,4 @@ async def open_supervisor_persona_in_editor() -> dict:
     from sova.dashboard.services.editor_service import open_path_in_editor
     from sova.supervisor.persona import ensure_persona_exists
 
-    return await open_path_in_editor(ensure_persona_exists(_load_cfg().supervisor.persona_path))
+    return await open_path_in_editor(ensure_persona_exists(load_config(project_dir).supervisor.persona_path))

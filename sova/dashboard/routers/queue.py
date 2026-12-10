@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException, Path, Query
 from pydantic import BaseModel, Field, field_validator
 
-from sova.config.context import get_project_dir
+from sova.dashboard.project import ActiveProject
 from sova.dashboard.services import batch_service
 from sova.dashboard.services.queue_service import QueuePage, get_priority_queue, page_queue, untriaged_issues
 from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX
@@ -54,6 +54,7 @@ class BatchRequest(BaseModel):
 
 @router.get("")
 async def queue(
+    project_dir: ActiveProject,
     limit: Annotated[int, Query(ge=1, le=LIST_LIMIT_MAX)] = LIST_LIMIT_DEFAULT,
     since: datetime | None = None,
 ) -> QueuePage:
@@ -61,20 +62,19 @@ async def queue(
 
     ``truncated`` is true when the limit left some matching issues out.
     """
-    project_dir = get_project_dir()
     items = await get_priority_queue(project_dir)
     return page_queue(items, limit=limit, since=since)
 
 
 @router.get("/untriaged")
-async def queue_untriaged() -> dict:
+async def queue_untriaged(project_dir: ActiveProject) -> dict:
     """The queue's issues that still need triage, for the Work page's Triage all.
 
     `untriaged` lists the backlog issues (`{issue, title}`) in queue order, so the page never names a tracker state
     itself. It is null when the tracker could not be read, since an empty read then says nothing about the backlog.
     Reads only the cached tracker list, not the run history the full queue adds, so the page can refresh it often.
     """
-    return {"untriaged": await untriaged_issues(get_project_dir())}
+    return {"untriaged": await untriaged_issues(project_dir)}
 
 
 @router.post(
@@ -92,9 +92,8 @@ async def start_from_queue(req: StartFromQueueRequest, issue: str = Path(..., pa
 
 
 @router.post("/batch")
-async def start_batch(req: BatchRequest) -> dict:
+async def start_batch(req: BatchRequest, project_dir: ActiveProject) -> dict:
     """Start a batch action on selected issues."""
-    project_dir = get_project_dir()
 
     if req.action == "run":
         return await batch_service.start_batch_run(req.issues, project_dir)
@@ -109,9 +108,8 @@ async def start_batch(req: BatchRequest) -> dict:
 
 
 @router.get("/batch/active")
-async def active_batch() -> dict:
+async def active_batch(project_dir: ActiveProject) -> dict:
     """Return the currently running batch for the current project, if any."""
-    project_dir = get_project_dir()
     active = batch_service.get_active_batch(project_dir)
     if active is None:
         return {"active": False}

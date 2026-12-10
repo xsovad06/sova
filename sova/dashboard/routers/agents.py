@@ -20,6 +20,7 @@ from starlette.responses import StreamingResponse
 from sova.config.context import set_project_context
 from sova.config.models import RUNTIME_MODEL_PIN_ROLES
 from sova.core.state import TASK_RUN_TERMINAL
+from sova.dashboard.project import ActiveProject
 from sova.dashboard.security import validate_websocket_origin
 from sova.dashboard.services import llm_suggestion_service, planner_issue_service, work_service
 from sova.dashboard.services.action_registry import tracked_action
@@ -481,11 +482,13 @@ async def _build_handoff_message() -> dict:
 
 
 async def _refresh_work_items_snapshot(project_dir: Path | None) -> None:
-    """Rebuild the work-items snapshot; a changed payload reaches the sockets via the change listener."""
-    from sova.config.context import get_project_dir
+    """Rebuild the work-items snapshot; a changed payload reaches the sockets via the change listener.
+
+    Runs in the socket producer, outside any request, so the group's project is resolved like the GitHub probe's.
+    """
     from sova.dashboard.services.work_item_service import build_work_items, normalize_work_items_for_digest
 
-    target = project_dir if project_dir is not None else get_project_dir()
+    target = _resolve_group_project(project_dir)
     try:
         # The board snapshots share the work items' maximum age: a key asked for recently is rebuilt on this cadence.
         refresh_board_snapshots(target)
@@ -660,17 +663,15 @@ async def get_issue_complexity(issue_number: str, role: str | None = None) -> Is
 
 
 @router.get("/work-items")
-async def get_work_items() -> WorkItemsResponse:
+async def get_work_items(project_dir: ActiveProject) -> WorkItemsResponse:
     """Get unified work items with computed state and actions, from the last build.
 
     The payload answers at once from the snapshot; one older than its TTL is rebuilt in the background and a change
     reaches the sockets as ``work_items_changed``. ``snapshot`` reports the payload's age and whether its latest
     rebuild failed. Only the first request for a project waits for the build, and fails when it fails.
     """
-    from sova.config.context import get_project_dir
     from sova.dashboard.services.work_item_service import build_work_items, normalize_work_items_for_digest
 
-    project_dir = get_project_dir()
     snapshot = await get_snapshot(
         "work_items",
         project_dir,
@@ -688,6 +689,7 @@ async def get_work_items() -> WorkItemsResponse:
     },
 )
 async def get_next_tasks(
+    project_dir: ActiveProject,
     limit: Annotated[int, Query(ge=1, le=LIST_LIMIT_MAX)] = PANEL_LIMIT_DEFAULT,
 ) -> NextTasksResponse:
     """Get the ranked "Up next" list: the autonomous issues an agent should pick up next, best first.
@@ -695,12 +697,11 @@ async def get_next_tasks(
     Returns ``{tasks, unclassified_count}``. A failure to build the dependency graph is an
     error status, never an empty list: an empty list means there is nothing to do.
     """
-    from sova.config.context import get_project_dir
     from sova.dashboard.services.work_item_service import GraphConfigError
     from sova.dashboard.services.work_item_service import get_next_tasks as _get_next_tasks
 
     try:
-        return await _get_next_tasks(get_project_dir(), limit=limit)
+        return await _get_next_tasks(project_dir, limit=limit)
     except GraphConfigError:
         log.error("agents.next_tasks_config_failed", exc_info=True)
         raise HTTPException(status_code=503, detail="Project configuration unavailable")
@@ -845,7 +846,7 @@ async def _check_run_terminal(run_id: int) -> bool:
         503: {"description": "Model discovery unavailable to verify a model or internal LLM model override"},
     },
 )
-async def start_agent(req: StartAgentRequest) -> StartAgentResponse:
+async def start_agent(req: StartAgentRequest, project_dir: ActiveProject) -> StartAgentResponse:
     """Start a new agent process.
 
     Every request here is a user's click (internal continuations call ``agent_lifecycle.start_agent`` directly),
@@ -855,7 +856,7 @@ async def start_agent(req: StartAgentRequest) -> StartAgentResponse:
     await _validate_start_request(req)
     role = req.role or "developer"
     async with tracked_action(
-        _action_project_dir(),
+        project_dir,
         kind="start",
         label=f"Starting the {role} agent",
         issue=_issue_number(req.issue),
@@ -887,13 +888,6 @@ async def start_agent(req: StartAgentRequest) -> StartAgentResponse:
 
 # The HTTP status of a start refusal by its code; any other refusal is a 409 conflict with the current state.
 _START_REFUSAL_STATUS = {UNKNOWN_ROLE: 400, ROLES_UNAVAILABLE: 503}
-
-
-def _action_project_dir() -> Path | None:
-    """The project an action belongs to, as the board route resolves it."""
-    from sova.config.context import get_project_dir
-
-    return get_project_dir()
 
 
 def _issue_number(raw: object) -> int | None:
@@ -944,14 +938,14 @@ def _start_error_detail(result: dict) -> dict | str:
     "/{run_id}/stop",
     responses={409: {"description": "The run is not one this dashboard can stop (started elsewhere, or ended)"}},
 )
-async def stop_agent(run_id: int) -> dict:
+async def stop_agent(run_id: int, project_dir: ActiveProject) -> dict:
     """Stop a specific running agent.
 
     A run the dashboard did not start (``sova run`` in a terminal, another server) is not in its pool, so
     the stop cannot reach it: that answers 409 with the reason, never a silent success.
     """
     issue, pr = await _run_issue_and_pr(run_id)
-    async with tracked_action(_action_project_dir(), kind="stop", label="Stopping", issue=issue, pr=pr) as action:
+    async with tracked_action(project_dir, kind="stop", label="Stopping", issue=issue, pr=pr) as action:
         result = await agent_lifecycle.stop_agent(run_id=run_id)
         if result.get("status") == "not_found":
             raise HTTPException(status_code=409, detail=await _unstoppable_reason(run_id))
@@ -998,11 +992,11 @@ async def _unstoppable_reason(run_id: int) -> str:
         500: {"description": "Agent spawn or internal error"},
     },
 )
-async def resume_from_approval(run_id: int) -> dict:
+async def resume_from_approval(run_id: int, project_dir: ActiveProject) -> dict:
     """Resume a paused pipeline run after human approval."""
     issue, pr = await _run_issue_and_pr(run_id)
     async with tracked_action(
-        _action_project_dir(), kind="approve", label="Approving and starting", issue=issue, pr=pr
+        project_dir, kind="approve", label="Approving and starting", issue=issue, pr=pr
     ) as action:
         result = await agent_approval.resume_from_approval(run_id)
         if result.get("error") == "not_found":
@@ -1030,7 +1024,7 @@ async def get_issue_pr_status(issue_number: str) -> dict:
         409: {"description": "The command could not be started"},
     },
 )
-async def run_command(req: RunCommandRequest) -> dict:
+async def run_command(req: RunCommandRequest, project_dir: ActiveProject) -> dict:
     """Execute a Claude Code command (e.g. /integrate-pr, /address-pr).
 
     `req.command` names a file resolved relative to the project's own and SOVA's
@@ -1048,7 +1042,7 @@ async def run_command(req: RunCommandRequest) -> dict:
         raise HTTPException(status_code=400, detail=rejection["error"])
     pr = _issue_number(args.get("pr"))
     async with tracked_action(
-        _action_project_dir(),
+        project_dir,
         kind="command",
         label=f"Starting /{req.command}",
         issue=_issue_number(args.get("issue")),

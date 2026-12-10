@@ -94,7 +94,7 @@ class TestBoardSnapshot:
             return {"up_next": [{"number": 1}], "running": [{"number": 2, "elapsed_seconds": 10}], "stages": []}
 
         with (
-            patch("sova.dashboard.routers.work.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch.object(work_board_service, "build_board", side_effect=build),
         ):
             first = await client.get("/api/work/board")
@@ -122,7 +122,7 @@ class TestBoardSnapshot:
 
         builder = AsyncMock(side_effect=build)
         with (
-            patch("sova.dashboard.routers.work.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch.object(work_board_service, "build_board", builder),
         ):
             requests = [asyncio.create_task(client.get("/api/work/board")) for _ in range(3)]
@@ -181,7 +181,7 @@ class TestBoardSnapshot:
     ) -> None:
         builder = AsyncMock(side_effect=[{"hidden": []}, {"hidden": [{"number": 5}]}])
         with (
-            patch("sova.dashboard.routers.work.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch("sova.dashboard.routers.work.set_issue_hidden", AsyncMock(return_value=[5])),
             patch.object(work_board_service, "build_board", builder),
         ):
@@ -208,7 +208,7 @@ class TestBoardSnapshot:
         builder = AsyncMock(side_effect=build)
         broadcast = AsyncMock()
         with (
-            patch("sova.dashboard.routers.work.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch("sova.dashboard.routers.work.set_issue_hidden", AsyncMock(return_value=[5])),
             patch.object(work_board_service, "build_board", builder),
             patch("sova.dashboard.routers.agents._ws_manager.broadcast_event", broadcast),
@@ -1316,7 +1316,7 @@ class TestWriterWaitIsBounded:
             return {"up_next": [], "stages": []}
 
         with (
-            patch("sova.dashboard.routers.work.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch.object(work_board_service, "build_board", side_effect=build),
             patch.object(work_board_service, "WRITER_WAIT_SECONDS", 0.2),
             patch("sova.dashboard.routers.work.set_issue_hidden", AsyncMock(return_value=[5])),
@@ -1335,7 +1335,7 @@ class TestWriterWaitIsBounded:
 
     async def test_a_failed_board_refresh_does_not_fail_a_saved_hide(self, client: AsyncClient, tmp_path: Path) -> None:
         with (
-            patch("sova.dashboard.routers.work.get_project_dir", return_value=tmp_path),
+            patch("sova.config.context.get_project_dir", return_value=tmp_path),
             patch("sova.dashboard.routers.work.set_issue_hidden", AsyncMock(return_value=[5])),
             patch.object(work_board_service, "refresh_board_snapshots", side_effect=RuntimeError("no project")),
         ):

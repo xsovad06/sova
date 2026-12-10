@@ -165,7 +165,7 @@ class TestSetupAPI:
 
         from sova.commands.distribution import UpdateResult
 
-        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         fake_result = UpdateResult(updated=3, skipped=1, conflicts=["foo.md"])
         with patch("sova.dashboard.routers.setup.asyncio.to_thread", return_value=fake_result):
             resp = await client.post("/api/setup/commands/sync")
@@ -185,7 +185,7 @@ class TestSetupAPI:
         rules_dir.mkdir(parents=True)
         create_manifest(rules_dir, {})
 
-        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         monkeypatch.setattr(
             "sova.commands.distribution.update_commands",
             lambda *a, **kw: UpdateResult(updated=3, skipped=1, conflicts=["foo.md"]),
@@ -221,7 +221,7 @@ class TestSetupAPI:
         from sova.commands.distribution import UpdateResult
         from sova.git.artifact_refresh import WorktreeRefresh
 
-        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         monkeypatch.setattr("sova.commands.distribution.update_commands", lambda *a, **kw: UpdateResult(updated=1))
         refresh = AsyncMock(return_value=WorktreeRefresh(refreshed=["feat/a"], busy=["feat/b"], committed_copy=["a"]))
         monkeypatch.setattr("sova.git.artifact_refresh.refresh_worktree_artifacts", refresh)
@@ -242,7 +242,7 @@ class TestSetupAPI:
     async def test_guideline_only_sync_leaves_worktrees_alone(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
         from unittest.mock import AsyncMock
 
-        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         refresh = AsyncMock()
         monkeypatch.setattr("sova.git.artifact_refresh.refresh_worktree_artifacts", refresh)
 
@@ -252,16 +252,23 @@ class TestSetupAPI:
         assert resp.json()["worktrees"] is None
         refresh.assert_not_awaited()
 
-    async def test_sync_commands_no_project(self, client: AsyncClient, monkeypatch) -> None:
-        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: None)
+    async def test_sync_commands_missing_project_dir(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path / "missing")
         resp = await client.post("/api/setup/commands/sync")
-        assert resp.status_code == 400
-        assert "No active project" in resp.json()["detail"]
+        assert (resp.status_code, resp.json()) == (400, {"detail": "Project directory not found"})
+
+    async def test_sync_commands_without_any_project_is_refused_with_503(
+        self, client: AsyncClient, monkeypatch
+    ) -> None:
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: None)
+        monkeypatch.setattr("sova.runs.pool.get_default_project_dir", lambda: None)
+        resp = await client.post("/api/setup/commands/sync")
+        assert (resp.status_code, resp.json()) == (503, {"detail": "No project is configured for this dashboard"})
 
     async def test_sync_commands_bad_config(self, client: AsyncClient, tmp_path, monkeypatch) -> None:
         from unittest.mock import patch
 
-        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         with patch(
             "sova.dashboard.routers.setup.load_config",
             side_effect=FileNotFoundError("sova.toml not found"),
@@ -275,7 +282,7 @@ class TestSetupAPI:
     ) -> None:
         from sova.commands.distribution import UpdateResult
 
-        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
 
         captured: dict = {}
 
@@ -304,7 +311,7 @@ class TestSetupAPI:
         from sova.agents.claude_code import ClaudeCodeAdapter
         from sova.commands.distribution import UpdateResult
 
-        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
 
         captured: dict = {}
 
@@ -321,7 +328,7 @@ class TestSetupAPI:
     async def test_sync_commands_empty_filenames_updates_nothing(
         self, client: AsyncClient, tmp_path, monkeypatch
     ) -> None:
-        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
 
         captured: dict = {}
 
@@ -350,7 +357,7 @@ class TestSetupAPI:
     async def test_sync_commands_rejects_unsafe_filename(
         self, client: AsyncClient, tmp_path, monkeypatch, field: str, filename: str
     ) -> None:
-        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
 
         resp = await client.post("/api/setup/commands/sync", json={field: [filename]})
         assert resp.status_code == 400
@@ -367,7 +374,7 @@ class TestSetupAPI:
         rules_dir.mkdir(parents=True)
         create_manifest(rules_dir, {})
 
-        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         monkeypatch.setattr(
             "sova.commands.distribution.update_commands",
             lambda *a, **kw: UpdateResult(updated=1),
@@ -395,7 +402,7 @@ class TestSetupAPI:
         rules_dir.mkdir(parents=True)
         create_manifest(rules_dir, {})
 
-        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
 
         def fail_if_called(*_a, **_kw):
             raise AssertionError("update_commands must not be called")
@@ -428,7 +435,7 @@ class TestSetupAPI:
         independently reported rather than coupled to one shared flag."""
         from sova.commands.distribution import UpdateResult
 
-        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         monkeypatch.setattr(
             "sova.commands.distribution.update_commands",
             lambda *a, **kw: UpdateResult(updated=1),
@@ -463,7 +470,7 @@ class TestSetupAPI:
         rules_dir.mkdir(parents=True)
         create_manifest(rules_dir, {})
 
-        monkeypatch.setattr("sova.dashboard.routers.setup.get_project_dir", lambda: tmp_path)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
         monkeypatch.setattr(
             "sova.commands.distribution.update_commands",
             lambda *a, **kw: UpdateResult(updated=1),
@@ -1051,15 +1058,8 @@ class TestInstallationAPI:
         (rules_dir / "security.md").write_text("# Security\n")
         create_manifest(rules_dir, {"security.md": "def456"})
 
-        # Patch get_project_dir so the settings router resolves to our tmp project
-        monkeypatch.setattr(
-            "sova.dashboard.routers.settings.get_project_dir",
-            lambda: project_dir,
-        )
-        monkeypatch.setattr(
-            "sova.dashboard.routers.setup.get_project_dir",
-            lambda: project_dir,
-        )
+        # Set the request context so ActiveProject resolves to the tmp project, as a hub /p/{slug}/ request would.
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: project_dir)
 
         app = create_app(project_dir=project_dir)
         transport = ASGITransport(app=app)

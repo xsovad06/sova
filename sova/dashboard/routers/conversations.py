@@ -15,8 +15,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
-from sova.config.context import get_project_dir, resolve_project_dir
 from sova.config.loader import load_config
+from sova.dashboard.project import ActiveProject
 from sova.dashboard.services import conversation_proposals as proposals
 from sova.dashboard.services import conversation_service as svc
 from sova.dashboard.services.conversation_actions import ProposalRejected
@@ -92,12 +92,6 @@ _CONFIRM_DOCS: dict[int | str, dict] = {
 _DISMISS_DOCS: dict[int | str, dict] = {404: _PROPOSAL_404, 409: _PROPOSAL_409}
 
 
-def _project() -> Path:
-    from sova.runs.pool import get_default_project_dir
-
-    return resolve_project_dir(get_project_dir(), default_project_dir=get_default_project_dir())
-
-
 def _publisher(project_dir: Path) -> svc.Publish:
     """Send a turn's progress as a ``conversation`` message to the sockets of *project_dir* only."""
 
@@ -122,9 +116,9 @@ async def _start(project_dir: Path, conversation_id: int, text: str) -> dict:
 
 
 @router.get("")
-async def list_conversations() -> dict:
+async def list_conversations(project_dir: ActiveProject) -> dict:
     """Open conversations (the tabs) and past ones (closed), plus how many turns run now."""
-    return await svc.list_conversations(_project())
+    return await svc.list_conversations(project_dir)
 
 
 @router.post(
@@ -134,13 +128,12 @@ async def list_conversations() -> dict:
         409: {"description": "The first message was refused: too many turns run"},
     },
 )
-async def create_conversation(body: CreateRequest) -> dict:
+async def create_conversation(body: CreateRequest, project_dir: ActiveProject) -> dict:
     """Open a conversation, optionally bound to an issue, and start its first turn when a message is given.
 
     A first turn that fails to start, for any reason, leaves no conversation behind: the client got an error, so
     it keeps the text in its input, and no empty tab appears on the next list.
     """
-    project_dir = _project()
     if body.message is not None and not body.message.strip():
         raise HTTPException(status_code=400, detail="The message is empty")
     cfg = await asyncio.to_thread(load_config, project_dir)
@@ -160,10 +153,10 @@ async def create_conversation(body: CreateRequest) -> dict:
 
 
 @router.get("/{conversation_id}", responses=_NOT_FOUND)
-async def get_conversation(conversation_id: int) -> dict:
+async def get_conversation(conversation_id: int, project_dir: ActiveProject) -> dict:
     """The conversation and every stored message (the catch-up fetch)."""
     try:
-        return await svc.get_conversation(_project(), conversation_id)
+        return await svc.get_conversation(project_dir, conversation_id)
     except svc.ConversationNotFoundError as e:
         raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL) from e
 
@@ -176,32 +169,32 @@ async def get_conversation(conversation_id: int) -> dict:
         409: {"description": "Too many turns run, or this conversation already runs one or is closing"},
     },
 )
-async def post_message(conversation_id: int, body: MessageRequest) -> dict:
+async def post_message(conversation_id: int, body: MessageRequest, project_dir: ActiveProject) -> dict:
     """Store the operator's message and start the turn answering it."""
     try:
-        return await _start(_project(), conversation_id, body.text)
+        return await _start(project_dir, conversation_id, body.text)
     except svc.ConversationNotFoundError as e:
         raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL) from e
 
 
 @router.post("/{conversation_id}/stop")
-async def stop_turn(conversation_id: int) -> dict:
+async def stop_turn(conversation_id: int, project_dir: ActiveProject) -> dict:
     """Stop the running turn; its partial answer is stored as stopped."""
-    return {"stopped": await svc.stop_turn(_project(), conversation_id)}
+    return {"stopped": await svc.stop_turn(project_dir, conversation_id)}
 
 
 @router.post("/{conversation_id}/close", responses=_NOT_FOUND)
-async def close_conversation(conversation_id: int) -> dict:
+async def close_conversation(conversation_id: int, project_dir: ActiveProject) -> dict:
     try:
-        return await svc.close_conversation(_project(), conversation_id)
+        return await svc.close_conversation(project_dir, conversation_id)
     except svc.ConversationNotFoundError as e:
         raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL) from e
 
 
 @router.post("/{conversation_id}/reopen", responses=_NOT_FOUND)
-async def reopen_conversation(conversation_id: int) -> dict:
+async def reopen_conversation(conversation_id: int, project_dir: ActiveProject) -> dict:
     try:
-        return await svc.reopen_conversation(_project(), conversation_id)
+        return await svc.reopen_conversation(project_dir, conversation_id)
     except svc.ConversationNotFoundError as e:
         raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL) from e
 
@@ -210,11 +203,11 @@ async def reopen_conversation(conversation_id: int) -> dict:
     "/{conversation_id}",
     responses={409: {"description": "A confirmed action of this conversation still runs; delete after it ends"}},
 )
-async def delete_conversation(conversation_id: int) -> dict:
+async def delete_conversation(conversation_id: int, project_dir: ActiveProject) -> dict:
     """Delete the conversation, its messages and its proposals. Deleting one already gone answers
     ``deleted: false``; one whose confirmed action still runs is refused, so that action's outcome is kept."""
     try:
-        return {"deleted": await svc.delete_conversation(_project(), conversation_id)}
+        return {"deleted": await svc.delete_conversation(project_dir, conversation_id)}
     except svc.ConversationBusyError as e:
         raise HTTPException(status_code=409, detail=e.user_message) from e
 
@@ -227,13 +220,12 @@ async def delete_conversation(conversation_id: int) -> dict:
         422: {"description": "The registry refused the kind, a parameter or the target; nothing is stored"},
     },
 )
-async def propose(conversation_id: int, body: ProposeRequest) -> dict:
+async def propose(conversation_id: int, body: ProposeRequest, project_dir: ActiveProject) -> dict:
     """Store an action a running turn proposes (``sova_propose_action``), pending the user's decision.
 
     Executes nothing. Only a turn of this conversation that runs now may propose, so the proposal is tied to the
     answer it came from; the card appears through a ``proposal`` message on the status socket.
     """
-    project_dir = _project()
     cfg = await asyncio.to_thread(load_config, project_dir)
     try:
         proposal, superseded = await proposals.create_proposal(
@@ -268,7 +260,9 @@ async def _announce(project_dir: Path, conversation_id: int, proposal: dict) -> 
 
 
 @router.post("/{conversation_id}/proposals/{proposal_id}/confirm", responses=_CONFIRM_DOCS)
-async def confirm_proposal(conversation_id: int, proposal_id: int, body: ConfirmRequest) -> dict:
+async def confirm_proposal(
+    conversation_id: int, proposal_id: int, body: ConfirmRequest, project_dir: ActiveProject
+) -> dict:
     """Run a proposed action the user confirmed, once, and only if what it would do still matches the card.
 
     Answers ``{outcome, proposal}``: ``executed``, ``changed`` (the recomputed preview differs from the card's;
@@ -276,7 +270,6 @@ async def confirm_proposal(conversation_id: int, proposal_id: int, body: Confirm
     ``failed`` (``proposal.outcome`` is the server's reason). The outcome is stored on the proposal, so the card and
     the agent's next turn see it.
     """
-    project_dir = _project()
     cfg = await asyncio.to_thread(load_config, project_dir)
     try:
         outcome, proposal = await proposals.confirm_proposal(
@@ -293,9 +286,8 @@ async def confirm_proposal(conversation_id: int, proposal_id: int, body: Confirm
 
 
 @router.post("/{conversation_id}/proposals/{proposal_id}/dismiss", responses=_DISMISS_DOCS)
-async def dismiss_proposal(conversation_id: int, proposal_id: int) -> dict:
+async def dismiss_proposal(conversation_id: int, proposal_id: int, project_dir: ActiveProject) -> dict:
     """Record that the user refused a proposed action; nothing is executed. Answers ``{proposal}``."""
-    project_dir = _project()
     cfg = await asyncio.to_thread(load_config, project_dir)
     try:
         proposal = await proposals.dismiss_proposal(

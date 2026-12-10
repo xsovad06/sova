@@ -195,7 +195,7 @@ class TestPerIssueHandoffService:
         from sova.ipc.handoff import DashboardHandoff, write_handoff_file
         from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
         handoff_store._handoff_caches.clear()
 
         write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="113", summary="a"))
@@ -212,7 +212,7 @@ class TestPerIssueHandoffService:
         from sova.ipc.handoff import DashboardHandoff, write_handoff_file
         from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
         handoff_store._handoff_caches.clear()
 
         write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="113", summary="a"))
@@ -229,7 +229,7 @@ class TestPerIssueHandoffService:
         from sova.ipc.handoff import DashboardHandoff, write_handoff_file
         from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
         handoff_store._handoff_caches.clear()
 
         write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="113", summary="a"))
@@ -244,7 +244,7 @@ class TestPerIssueHandoffService:
         from sova.ipc.handoff import DashboardHandoff, write_handoff_file
         from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
         handoff_store._handoff_caches.clear()
 
         write_handoff_file(tmp_path, DashboardHandoff(source="dev", status="awaiting_action", issue="113", summary="a"))
@@ -265,7 +265,7 @@ class TestHandoffAPI:
     def _isolate_handoff(self, tmp_path, monkeypatch):
         from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
         handoff_store._handoff_caches.clear()
 
     async def test_get_handoff_none(self, client: AsyncClient) -> None:
@@ -833,7 +833,7 @@ class TestHandoffFallback:
     def _isolate(self, tmp_path, monkeypatch):
         from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
         handoff_store._handoff_caches.clear()
 
     async def test_get_handoff_falls_back_to_synthesized(self, client: AsyncClient, monkeypatch) -> None:
@@ -921,7 +921,7 @@ class TestExecuteHandoffAction:
     def _isolate(self, tmp_path, monkeypatch):
         from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
         handoff_store._handoff_caches.clear()
 
     async def test_execute_synthesized_handoff_action(self, client: AsyncClient, monkeypatch) -> None:
@@ -1006,7 +1006,7 @@ class TestExecuteSpecActions:
     def _isolate(self, tmp_path, monkeypatch):
         from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
         handoff_store._handoff_caches.clear()
 
     async def test_approve_spec_calls_resume_from_approval(self, client: AsyncClient, monkeypatch) -> None:
@@ -1182,7 +1182,7 @@ class TestExecuteHandoffActionBranches:
     def _isolate(self, tmp_path, monkeypatch):
         from sova.runs import handoff_store
 
-        monkeypatch.setattr(handoff_store, "_resolve_project_dir", lambda: tmp_path)
+        monkeypatch.setattr(handoff_store, "current_project_dir", lambda: tmp_path)
         handoff_store._handoff_caches.clear()
 
     async def test_execute_claude_command_action(self, client: AsyncClient, monkeypatch) -> None:

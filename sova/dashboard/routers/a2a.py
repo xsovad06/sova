@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -9,9 +10,10 @@ from sqlalchemy import func, select
 
 from sova.a2a.agent_card import generate_role_card
 from sova.a2a.task_mapping import sova_status_to_a2a, task_run_to_a2a_task
-from sova.config.context import resolve_project_dir, resolve_project_dir_or_none
+from sova.config.context import resolve_project_dir_or_none
 from sova.config.loader import load_config
 from sova.config.models import ProjectConfig
+from sova.dashboard.project import resolve_active_project
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.runs.mcp_token import get_or_generate_secret, validate_mcp_token
@@ -99,8 +101,9 @@ async def get_a2a_task(request: Request, task_id: str):
         return task_run_to_a2a_task(run)
 
 
-def _validate_a2a_cancel_auth(
+async def _validate_a2a_cancel_auth(
     task_id: str,
+    request: Request,
     authorization: Annotated[str | None, Header()] = None,
 ) -> int:
     """Gate the one mutating A2A route with the same run-scoped HMAC token MCP uses.
@@ -125,8 +128,9 @@ def _validate_a2a_cancel_auth(
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
 
-    project_dir = resolve_project_dir(default_project_dir=get_default_project_dir())
-    secret = get_or_generate_secret(project_dir)
+    # Resolved after the header check, so a request with no token is a 401 whatever the server's state.
+    # The secret lookup reads (and on first use writes) a file, so it runs off the event loop.
+    secret = await asyncio.to_thread(get_or_generate_secret, await resolve_active_project(request))
     token = authorization[7:]
 
     try:

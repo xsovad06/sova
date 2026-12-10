@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from sova.adapters.base import AdapterError
 from sova.config.loader import load_config
+from sova.dashboard.project import OptionalActiveProject
 from sova.oversight.fleet import FleetService, build_issue_draft
 from sova.utils.logging import get_logger
 
@@ -93,20 +94,17 @@ async def get_issue_draft(
 
 
 @router.post("/propose-issue", responses={502: {"description": "Failed to create the issue on the tracker"}})
-async def propose_issue(req: ProposeIssueRequest) -> dict[str, object]:
+async def propose_issue(req: ProposeIssueRequest, project_dir: OptionalActiveProject) -> dict[str, object]:
     """Create a GitHub issue on the SOVA repo from fleet failure data.
 
     A tracker failure is a 502 with a fixed detail; the exception is logged.
     """
     from sova.adapters.github import GitHubAdapter
-    from sova.config.context import get_project_dir
     from sova.config.models import FleetConfig
 
-    project_dir = get_project_dir()
     github_user = ""
     sova_repo = FleetConfig().sova_repo
-
-    if project_dir:
+    if project_dir is not None:
         try:
             cfg = load_config(project_dir)
             github_user = cfg.github_user

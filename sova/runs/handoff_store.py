@@ -53,32 +53,22 @@ def set_project_dir(path: Path) -> None:
     _default_project_dir = path
 
 
-def _resolve_project_dir() -> Path:
-    """Resolve the active project directory."""
+def current_project_dir() -> Path:
+    """The project directory the handoff store resolves for the current request: its project context, else the
+    single-project default set at startup, else the working directory."""
     return resolve_project_dir(default_project_dir=_default_project_dir)
 
 
-def current_project_dir() -> Path:
-    """The project directory the handoff store resolves for the current request (public form of the resolver)."""
-    return _resolve_project_dir()
+def _control_dir(project_dir: Path | None = None) -> Path:
+    return (project_dir or current_project_dir()) / ".claude" / "agent-control"
 
 
-def _control_dir(project_dir: Path | None = None) -> Path | None:
-    d = project_dir or _resolve_project_dir()
-    if d is None:
-        return None
-    return d / ".claude" / "agent-control"
-
-
-def _archive_dir(project_dir: Path | None = None) -> Path | None:
-    d = project_dir or _resolve_project_dir()
-    if d is None:
-        return None
-    return d / ".claude" / "agent-control" / "handoff-archive"
+def _archive_dir(project_dir: Path | None = None) -> Path:
+    return _control_dir(project_dir) / "handoff-archive"
 
 
 def _cache_key(project_dir: Path | None, issue: str | None) -> str:
-    d = project_dir or _resolve_project_dir()
+    d = project_dir or current_project_dir()
     return f"{d}:{issue or 'all'}"
 
 
@@ -91,9 +81,6 @@ def get_handoff(project_dir: Path | None = None, issue: str | None = None) -> di
     from sova.ipc.handoff import handoff_filename
 
     cdir = _control_dir(project_dir)
-    if cdir is None:
-        return None
-
     if issue:
         hf = cdir / handoff_filename(issue)
         return _read_cached(hf, project_dir, issue)
@@ -130,8 +117,6 @@ def get_all_handoffs(
     pipeline reader, which skips them, so the page must not present them as healthy.
     """
     cdir = _control_dir(project_dir)
-    if cdir is None:
-        return []
     if not cdir.exists():
         prune_unreadable_warnings(cdir, [])
         return []
@@ -251,11 +236,9 @@ def _archive_files(cdir: Path, files: list[Path], project_dir: Path | None) -> d
             last_data = data
         # An unreadable file (corrupt or non-UTF-8) is archived byte-for-byte too: the clear functions
         # delete every file they pass here, and that must leave a copy to repair it from.
-        if archive is not None:
-            _copy_to_archive(hf, data if data is not None else {"source": "unreadable"}, archive)
+        _copy_to_archive(hf, data if data is not None else {"source": "unreadable"}, archive)
 
-    if archive is not None:
-        _prune_archive(archive)
+    _prune_archive(archive)
 
     return last_data
 
@@ -270,16 +253,12 @@ def archive_handoff(project_dir: Path | None = None, issue: str | None = None) -
     if not key:
         return None
     cdir = _control_dir(project_dir)
-    if cdir is None:
-        return None
     return _archive_files(cdir, _issue_files(cdir, key), project_dir)
 
 
 def archive_all_handoffs(project_dir: Path | None = None) -> dict | None:
     """Copy every handoff file of the project to the archive directory. Returns the last archived data."""
     cdir = _control_dir(project_dir)
-    if cdir is None:
-        return None
     return _archive_files(cdir, _all_files(cdir), project_dir)
 
 
@@ -330,9 +309,6 @@ def clear_handoff(project_dir: Path | None = None, issue: str | None = None, *, 
         return False
 
     cdir = _control_dir(project_dir)
-    if cdir is None:
-        return False
-
     files = _holding(_issue_files(cdir, key), expected)
     _archive_files(cdir, files, project_dir)
     cleared = _remove_files(files)
@@ -348,9 +324,6 @@ def clear_issueless_handoff(project_dir: Path | None = None, *, expected: dict |
     is removed, and only while it still names no issue (and, with *expected*, still holds that handoff).
     """
     cdir = _control_dir(project_dir)
-    if cdir is None:
-        return False
-
     legacy = cdir / "handoff.json"
     files = _holding([legacy] if legacy.exists() and _legacy_matches(legacy, "") else [], expected)
     _archive_files(cdir, files, project_dir)
@@ -362,13 +335,10 @@ def clear_issueless_handoff(project_dir: Path | None = None, *, expected: dict |
 def clear_all_handoffs(project_dir: Path | None = None) -> bool:
     """Archive and remove every handoff file of the project. Only the explicit ``POST /handoff/clear`` calls this."""
     cdir = _control_dir(project_dir)
-    if cdir is None:
-        return False
-
     files = _all_files(cdir)
     _archive_files(cdir, files, project_dir)
     cleared = _remove_files(files)
-    prefix = str(project_dir or _resolve_project_dir()) + ":"
+    prefix = str(project_dir or current_project_dir()) + ":"
     for k in [k for k in _handoff_caches if k.startswith(prefix)]:
         _handoff_caches[k] = (0.0, "", None)
     _handoff_caches[_cache_key(project_dir, None)] = (0.0, "", None)
@@ -627,7 +597,7 @@ _in_flight: set[tuple[str, str]] = set()
 def _in_flight_key(handoff: dict) -> tuple[str, str]:
     """The project and identity of *handoff*: its issue, or ``pr:N`` for a PR-only one."""
     issue = _normalize_issue(handoff.get("issue"))
-    return str(_resolve_project_dir()), issue or f"pr:{handoff.get('pr_number') or ''}"
+    return str(current_project_dir()), issue or f"pr:{handoff.get('pr_number') or ''}"
 
 
 async def execute_action(action_id: str, issue: str | None = None) -> ActionResult:

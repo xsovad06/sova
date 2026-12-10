@@ -6,7 +6,8 @@ import asyncio
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from sova.config.context import get_project_dir, get_project_slug
+from sova.config.context import get_project_slug
+from sova.dashboard.project import ActiveProject, OptionalActiveProject
 from sova.dashboard.services import resource_service
 from sova.db.session import get_session
 from sova.monitoring import system_metrics as monitoring_metrics
@@ -53,9 +54,9 @@ async def system_info() -> dict:
 
 
 @router.get("/system/metrics", responses={500: {"description": "Internal error"}})
-async def system_metrics() -> SystemMetricsResponse:
+async def system_metrics(project_dir: OptionalActiveProject) -> SystemMetricsResponse:
     metrics = await asyncio.to_thread(monitoring_metrics.get_system_metrics)
-    return await resource_service.with_agent_variants(metrics, get_project_dir())
+    return await resource_service.with_agent_variants(metrics, project_dir)
 
 
 @router.get("/system/history", response_model=None, responses={500: {"description": "Internal error"}})
@@ -64,25 +65,20 @@ async def system_metrics_history() -> list[dict]:
 
 
 @router.get("/cross-project", responses={500: {"description": "Internal error"}})
-async def cross_project_metrics(request: Request) -> dict:
+async def cross_project_metrics(request: Request, project_dir: ActiveProject) -> dict:
     # Only a multi-project hub answers from its own projects: a slug on a single-project dashboard's context
     # (which has no hub to read) must not switch it away from the snapshot files.
     slug = get_project_slug() if getattr(request.app.state, "multi_project", False) else None
-    return await asyncio.to_thread(resource_service.get_cross_project_metrics, get_project_dir(), slug)
+    return await asyncio.to_thread(resource_service.get_cross_project_metrics, project_dir, slug)
 
 
 @router.get("/capacity", response_model=None, responses={500: {"description": "Internal error"}})
-async def capacity_recommendation() -> dict:
-    from sova.config.context import get_project_dir
-
-    project_dir = get_project_dir()
+async def capacity_recommendation(project_dir: ActiveProject) -> dict:
     async with await get_session(project_dir=project_dir) as session:
         return await resource_service.get_capacity_recommendation(session, project_dir)
 
 
 @router.get("/energy/total", response_model=None, responses={500: {"description": "Internal error"}})
-async def total_energy() -> dict:
-    from sova.config.context import get_project_dir
-
-    async with await get_session(project_dir=get_project_dir()) as session:
+async def total_energy(project_dir: ActiveProject) -> dict:
+    async with await get_session(project_dir=project_dir) as session:
         return await resource_service.get_total_energy(session)

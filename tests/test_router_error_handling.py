@@ -293,11 +293,15 @@ class TestSpecRouterErrors:
         [("no_questions", 200), ("count_changed", 409)],
     )
     async def test_an_approval_from_a_page_with_no_questions_is_checked_against_the_spec(
-        self, client: AsyncClient, written: str, expected: int
+        self, client: AsyncClient, written: str, expected: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A page that showed no questions sends no answers but its count: a question added since is a conflict."""
         from sova.dashboard.services.spec_service import AnswerWrite
         from sova.runs import approval, lifecycle
+        from sova.runs import pool as agent_pool
+
+        # The route's ActiveProject (the startup project here) is the directory the answers are written to.
+        monkeypatch.setattr(agent_pool, "_default_project_dir", tmp_path)
 
         with (
             patch("sova.dashboard.routers.spec.spec_service.write_answers", return_value=AnswerWrite(written)) as write,
@@ -309,7 +313,7 @@ class TestSpecRouterErrors:
             resp = await client.post("/api/spec/42/approve", json={"answers": {}, "question_count": 0})
 
         assert resp.status_code == expected
-        write.assert_called_once_with("42", {}, question_count=0)
+        write.assert_called_once_with("42", {}, tmp_path, question_count=0)
 
     async def test_an_approval_without_a_count_or_answers_writes_nothing(self, client: AsyncClient) -> None:
         from sova.runs import approval, lifecycle

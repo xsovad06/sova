@@ -335,19 +335,16 @@ class TestOpenPrsEndpoint:
             new=AsyncMock(side_effect=PRLookupError("down")),
         ):
             with pytest.raises(HTTPException) as exc_info:
-                await get_open_prs()
+                await get_open_prs(Path("/startup"))
         assert exc_info.value.status_code == 502
 
     async def test_success_asks_for_raised_failures(self) -> None:
         from sova.dashboard.routers.prs import get_open_prs
 
         listing = AsyncMock(return_value=[])
-        with (
-            patch("sova.dashboard.routers.prs.list_open_prs_with_state", new=listing),
-            patch("sova.dashboard.routers.prs.get_default_project_dir", return_value=Path("/startup")),
-        ):
-            assert await get_open_prs() == {"prs": []}
-        listing.assert_awaited_once_with(raise_on_error=True, default_project_dir=Path("/startup"))
+        with patch("sova.dashboard.routers.prs.list_open_prs_with_state", new=listing):
+            assert await get_open_prs(Path("/startup")) == {"prs": []}
+        listing.assert_awaited_once_with(Path("/startup"), raise_on_error=True)
 
 
 class TestOpenPrNumbers:
