@@ -6,6 +6,7 @@ import asyncio
 import importlib.metadata
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -21,6 +22,7 @@ from sova.utils.diagnostics import (
     _check_agent_runtime,
     _check_awareness_providers,
     _check_claude_cli,
+    _check_core_dependency_floors,
     _check_database_schema,
     _check_dependency_lock,
     _check_gh_cli,
@@ -1016,6 +1018,141 @@ def test_check_dependency_lock_compares_installed_versions(
     if not passed:
         assert f"packaging {_PACKAGING} (lock 0.0.1)" in check.detail
         assert "make sync" in check.detail
+
+
+def _write_pyproject(tmp_path: Path, dependencies: list[str], name: str = "sova") -> Path:
+    """A pyproject.toml declaring *dependencies* for the distribution *name*."""
+    pyproject = tmp_path / "pyproject.toml"
+    declared = ", ".join(json.dumps(spec) for spec in dependencies)
+    pyproject.write_text(f'[project]\nname = "{name}"\ndependencies = [{declared}]\n', encoding="utf-8")
+    return pyproject
+
+
+@pytest.mark.parametrize(
+    ("dependency", "unmet"),
+    [
+        pytest.param("packaging>=0.1,<999", None, id="meets-floor"),
+        pytest.param("packaging>=999.0", f"packaging {_PACKAGING} (requires >=999.0)", id="below-floor"),
+        pytest.param("packaging~=999.0", f"packaging {_PACKAGING} (requires ~=999.0)", id="below-compatible-release"),
+        pytest.param("packaging==999.0", f"packaging {_PACKAGING} (requires ==999.0)", id="below-pin"),
+        pytest.param("packaging==999.*", f"packaging {_PACKAGING} (requires ==999.*)", id="below-wildcard-pin"),
+        pytest.param("sova-not-an-installed-package>=1.0", "sova-not-an-installed-package not installed", id="missing"),
+        pytest.param("packaging>=999.0; extra == 'x'", None, id="extra-only"),
+    ],
+)
+def test_check_core_dependency_floors_fails_below_a_declared_floor(
+    tmp_path: Path, dependency: str, unmet: str | None
+) -> None:
+    [check] = _check_core_dependency_floors(_write_pyproject(tmp_path, [dependency]))
+
+    assert check.required is True
+    assert check.passed is (unmet is None)
+    if unmet is not None:
+        assert unmet in check.detail
+        assert "make sync" in check.detail
+
+
+@pytest.mark.parametrize(
+    ("installed", "dependency", "passed"),
+    [
+        pytest.param("1.2.0rc1", "pkg>=1.0", True, id="prerelease-meets-floor"),
+        pytest.param("1.0rc1", "pkg>=1.0", False, id="prerelease-below-floor"),
+        pytest.param("1.3.dev1", "pkg>=1.2", True, id="dev-meets-floor"),
+        pytest.param("2.0", "pkg>=1.0,<1.5", True, id="above-upper-cap"),
+        pytest.param("2.0", "pkg~=1.4", True, id="above-compatible-release"),
+        pytest.param("1.3", "pkg~=1.4", False, id="below-compatible-release"),
+        pytest.param("1.3", "pkg==1.2", True, id="above-pin"),
+        pytest.param("1.0", "pkg==1.2", False, id="below-pin"),
+        pytest.param("1.2.0rc1", "pkg==1.2.*", True, id="prerelease-in-wildcard"),
+        pytest.param("1.1.9", "pkg==1.2.*", False, id="below-wildcard"),
+        pytest.param("1.0", "pkg>1.0", False, id="at-exclusive-floor"),
+        pytest.param("1.0", "pkg===1.0", True, id="arbitrary-equality-match"),
+        pytest.param("0.9", "pkg===1.0", False, id="below-arbitrary-equality"),
+        pytest.param("custom-build", "pkg===custom-build", True, id="non-pep440-arbitrary-match"),
+        pytest.param("1.0", "pkg!=1.0,<2", True, id="no-lower-bound"),
+    ],
+)
+def test_check_core_dependency_floors_compares_only_lower_bounds(
+    tmp_path: Path, installed: str, dependency: str, passed: bool
+) -> None:
+    """Every lower-bounding operator sets a floor; an upper cap never fails the row, a pre-release above it passes."""
+    from sova.utils import diagnostics as mod
+
+    with patch.object(mod.importlib.metadata, "version", return_value=installed):
+        [check] = _check_core_dependency_floors(_write_pyproject(tmp_path, [dependency]))
+
+    assert check.passed is passed
+    if not passed:
+        assert f"pkg {installed} (requires" in check.detail
+
+
+def test_check_core_dependency_floors_fails_on_an_unparseable_requirement(tmp_path: Path) -> None:
+    """A sync cannot repair a malformed entry, so the advice is to fix it, and the row still fails."""
+    pyproject = _write_pyproject(tmp_path, ["packaging>=0.1", "packaging=>0.1"])
+
+    [check] = _check_core_dependency_floors(pyproject)
+
+    assert check.passed is False
+    assert check.required is True
+    assert "'packaging=>0.1' is not a valid requirement" in check.detail
+    assert f"fix that entry in {pyproject}" in check.detail
+    assert "make sync" not in check.detail
+
+
+@pytest.mark.parametrize(
+    ("metadata", "passed"),
+    [
+        pytest.param(["packaging>=0.1"], True, id="metadata-floor-met"),
+        pytest.param(["packaging>=999.0"], False, id="metadata-floor-unmet"),
+        pytest.param(None, False, id="metadata-without-requirements"),
+    ],
+)
+def test_check_core_dependency_floors_ignores_another_projects_pyproject(
+    tmp_path: Path, metadata: list[str] | None, passed: bool
+) -> None:
+    """In a wheel install the path is site-packages: a stray pyproject.toml there is not SOVA's and is not read."""
+    from sova.utils import diagnostics as mod
+
+    pyproject = _write_pyproject(tmp_path, ["packaging>=999.0"], name="Some_Other.Project")
+
+    with patch.object(mod.importlib.metadata, "requires", return_value=metadata) as requires:
+        [check] = _check_core_dependency_floors(pyproject)
+
+    requires.assert_called_once_with("sova")
+    assert check.passed is passed
+    # Not SOVA's checkout, so no Makefile to run.
+    assert "make sync" not in check.detail
+
+
+@pytest.mark.parametrize("source", ["checkout", "wheel"])
+@pytest.mark.parametrize("in_venv", [True, False], ids=["venv", "no-venv"])
+def test_check_core_dependency_floors_never_advises_breaking_system_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_venv: bool, source: str
+) -> None:
+    """Outside a virtualenv the fix is a new venv, in a checkout (make sync) and a wheel install (pip) alike."""
+    from sova.utils import diagnostics as mod
+
+    monkeypatch.setattr(sys, "base_prefix", "/other" if in_venv else sys.prefix)
+    if source == "checkout":
+        pyproject = _write_pyproject(tmp_path, ["packaging>=999.0"])
+    else:
+        pyproject = tmp_path / "pyproject.toml"
+        monkeypatch.setattr(mod.importlib.metadata, "requires", lambda _name: ["packaging>=999.0"])
+
+    [check] = _check_core_dependency_floors(pyproject)
+
+    assert check.passed is False
+    assert "break-system-packages" not in check.detail
+    assert ("python3 -m venv .venv" in check.detail) is not in_venv
+    if source == "checkout":
+        assert "make sync" in check.detail
+        return
+    assert "make sync" not in check.detail
+    if in_venv:
+        assert f"{shlex.quote(sys.executable)} -m pip install --upgrade 'packaging>=999.0'" in check.detail
+    else:
+        # The new venv has no SOVA yet, so the install names it beside the unmet requirement.
+        assert "python -m pip install --upgrade sova 'packaging>=999.0'" in check.detail
 
 
 @pytest.mark.parametrize("in_venv", [True, False], ids=["venv", "no-venv"])
