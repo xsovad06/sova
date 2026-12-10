@@ -2,12 +2,14 @@
 
 Supports two modes:
 1. Programmatic (from session.py): connection passed via config.attributes
-2. CLI (`alembic upgrade head`): creates its own async engine
+2. CLI (`alembic upgrade head`): creates its own async engine, on the database the caller named
+   (`-x db_url=...`, `SOVA_DATABASE_URL`, or a `sqlalchemy.url` set on the Config), never a guessed one
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 from logging.config import fileConfig
 
 from alembic import context
@@ -25,9 +27,22 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def _named_database_url() -> str:
+    """The database a CLI run acts on, which its caller must name: a migration is never pointed at a default."""
+    url = config.get_main_option("sqlalchemy.url") or context.get_x_argument(as_dictionary=True).get("db_url")
+    if url:
+        return url
+    if os.environ.get("SOVA_DATABASE_URL"):
+        return _get_database_url()
+    raise RuntimeError(
+        "Name the database to migrate: alembic -x db_url=sqlite+aiosqlite:////path/to/project/.claude/sova.db "
+        "<command>, or set SOVA_DATABASE_URL"
+    )
+
+
 def run_migrations_offline() -> None:
     """Generate SQL scripts without connecting to the database."""
-    url = config.get_main_option("sqlalchemy.url") or _get_database_url()
+    url = _named_database_url()
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -65,7 +80,7 @@ def run_migrations_online() -> None:
 
 
 async def _run_async_migrations() -> None:
-    url = config.get_main_option("sqlalchemy.url") or _get_database_url()
+    url = _named_database_url()
     connectable = create_async_engine(url, poolclass=pool.NullPool)
 
     async with connectable.connect() as connection:
