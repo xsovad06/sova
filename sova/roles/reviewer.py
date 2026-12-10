@@ -268,6 +268,8 @@ class ReviewerRole(AgentRole):
             log.info("reviewer.addressed_findings_loaded", count=len(addressed))
         # Panel review keeps its own thresholds: the re-review adjustment is the single-reviewer path's.
         rereview = not ctx.config.review.panel.enabled and await self._is_rereview(ctx, addressed)
+        # What earlier cycles declined rides with the addressed findings, so both review paths show it.
+        earlier = addressed + await self._load_declined_findings(ctx)
         if rereview:
             # Every threshold reader below (prompt, verdict, label, incomplete-review finding) takes
             # review.revise_severity from ctx.config, so raising it for this run keeps them in agreement.
@@ -292,7 +294,7 @@ class ReviewerRole(AgentRole):
                 task,
                 diff,
                 files,
-                addressed_findings=addressed,
+                addressed_findings=earlier,
                 repo_context=repo_context,
                 result=accumulator,
                 rereview=rereview,
@@ -608,14 +610,13 @@ class ReviewerRole(AgentRole):
             return True
         return await self._post_review_once(ctx, review, diff, sha=sha)
 
-    async def _review_history(self, ctx: ExecutionContext) -> dict | None:
-        """Return the PR's parsed SOVA review history (``parse_review_history()``), or None when unreadable.
+    async def _read_review_history(self, ctx: ExecutionContext) -> tuple[list[dict], str] | None:
+        """The PR's review history (``PRReviewData.review_history``) and the login SOVA posts as, or None.
 
         Raises the read's own errors (RuntimeError, OSError, ValueError, KeyError) for the caller to fail open on.
         """
         from sova.git.pr import get_pr_review_data
         from sova.utils.gh import get_active_gh_user
-        from sova.work.verdict import parse_review_history
 
         data = (await get_pr_review_data([ctx.pr_number], repo=ctx.repo, github_user=ctx.config.github_user)).get(
             ctx.pr_number
@@ -623,7 +624,55 @@ class ReviewerRole(AgentRole):
         trusted_login = ctx.config.github_user or await get_active_gh_user() or ""
         if data is None or not trusted_login:
             return None
-        return parse_review_history(data.review_history, trusted_login=trusted_login)
+        return data.review_history, trusted_login
+
+    async def _review_history(self, ctx: ExecutionContext) -> dict | None:
+        """Return the PR's parsed SOVA review history (``parse_review_history()``), or None when unreadable.
+
+        Raises the read's own errors (RuntimeError, OSError, ValueError, KeyError) for the caller to fail open on.
+        """
+        from sova.work.verdict import parse_review_history
+
+        read = await self._read_review_history(ctx)
+        return None if read is None else parse_review_history(read[0], trusted_login=read[1])
+
+    async def _load_declined_findings(self, ctx: ExecutionContext) -> list[dict]:
+        """The findings SOVA's earlier address cycles on this PR declined (``declined_findings()``), for the prompt.
+
+        Each entry is marked ``declined`` and carries ``closes_issue`` (:meth:`_pr_closes_issue`), which decides
+        whether a declined acceptance criterion may still be reported. [] for a PR with no number or an unreadable
+        history, so the review runs as it did before.
+        """
+        if not ctx.pr_number:
+            return []
+        from sova.work.verdict import declined_findings
+
+        try:
+            read = await self._read_review_history(ctx)
+        except (RuntimeError, OSError, ValueError, KeyError):
+            log.warning("reviewer.declined_findings_failed", pr=ctx.pr_number, exc_info=True)
+            return []
+        declined = declined_findings(read[0], trusted_login=read[1]) if read else []
+        if not declined:
+            return []
+        closes = await self._pr_closes_issue(ctx)
+        log.info("reviewer.declined_findings_loaded", pr=ctx.pr_number, count=len(declined), closes_issue=closes)
+        return [{**finding, "declined": True, "closes_issue": closes} for finding in declined]
+
+    async def _pr_closes_issue(self, ctx: ExecutionContext) -> bool:
+        """True unless the PR body was read and does not close the issue under review (a "Part of" PR).
+
+        Merging a PR that closes its issue closes it with any unmet criterion, so that criterion stays reportable
+        even when an address cycle declined it; an unreadable body counts as closing for the same reason.
+        """
+        if not ctx.has_issue:
+            return False
+        try:
+            _, body, _ = await get_pr_title_body_state(ctx.pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
+        except Exception:  # noqa: BLE001 (an unread body keeps an unmet criterion reportable, as before)
+            log.warning("reviewer.pr_body_fetch_failed", pr=ctx.pr_number, exc_info=True)
+            return True
+        return ctx.issue_number in parse_issue_links(body or "").closes
 
     async def _is_rereview(self, ctx: ExecutionContext, addressed: list[dict]) -> bool:
         """True when a fix cycle already ran on this PR, so this review is a later round.
@@ -990,7 +1039,10 @@ class ReviewerRole(AgentRole):
             result.summary = result.unavailable_summary(partial=failed_chunks < len(chunks))
 
         if runs_criteria_pass:
-            await self._run_criteria_pass(ctx, task, files, chunks, chunk_notes, model, share_budget, result)
+            declined = [f for f in addressed_findings or [] if f.get("declined")]
+            await self._run_criteria_pass(
+                ctx, task, files, chunks, chunk_notes, model, share_budget, result, declined=declined
+            )
 
         if failed_chunks:
             log.warning(
@@ -1011,8 +1063,12 @@ class ReviewerRole(AgentRole):
         model: str,
         budget: Decimal,
         result: ReviewResult,
+        declined: list[dict] | None = None,
     ) -> None:
         """Check the issue's acceptance criteria once for a diff split into several chunks.
+
+        *declined* is what earlier address cycles declined (:meth:`_load_declined_findings`), shown as in the
+        whole-diff prompt.
 
         Each chunk prompt omits the criteria check (it cannot see a criterion another chunk meets), and every
         PR closes its issue, so without this pass the largest PRs would merge unchecked. A failure of the pass
@@ -1027,7 +1083,13 @@ class ReviewerRole(AgentRole):
         revise_at = ctx.config.review.revise_severity
         block_at = ctx.config.review.block_severity
         prompt = _build_criteria_prompt(
-            task, files, chunk_notes, revise_at=revise_at, file_excerpts=excerpts, block_at=block_at
+            task,
+            files,
+            chunk_notes,
+            revise_at=revise_at,
+            file_excerpts=excerpts,
+            block_at=block_at,
+            declined_findings=declined,
         )
         notes = "\n\n".join(summary + "\n" + "\n".join(f.description for f in found) for summary, found in chunk_notes)
         try:

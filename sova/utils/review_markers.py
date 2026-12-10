@@ -162,6 +162,28 @@ def parse_declined_closed(body: str) -> set[str]:
     return ids
 
 
+# A row of the address summary table (``| N | finding | action |``), and the cell separator: a pipe a cell did not
+# escape (``_cell()`` writes a pipe inside a cell as ``\|``).
+_SUMMARY_ROW_RE = re.compile(r"^\|\s*\d+\s*\|(.*)\|\s*$")
+_CELL_SEPARATOR_RE = re.compile(r"(?<!\\)\|")
+
+
+def parse_summary_rows(body: str) -> list[tuple[str, str]]:
+    """The ``(finding, action)`` cells of every row of an address summary's table (:func:`format_address_summary`).
+
+    A cell escapes its pipes, so a finding's text cannot add a cell of its own and pass for SOVA's action; a line
+    that does not split into exactly the two cells is skipped. The caller decides whose summary ``body`` is.
+    """
+    rows: list[tuple[str, str]] = []
+    for line in body.splitlines():
+        row = _SUMMARY_ROW_RE.match(line.strip())
+        cells = _CELL_SEPARATOR_RE.split(row.group(1)) if row else []
+        if len(cells) == 2:
+            finding, action = (cell.strip().replace("\\|", "|") for cell in cells)
+            rows.append((finding, action))
+    return rows
+
+
 def parse_handled_refs(body: str) -> set[str]:
     """The claim refs every ``sova-handled`` marker in ``body`` names."""
     refs: set[str] = set()
