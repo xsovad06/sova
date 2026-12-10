@@ -939,6 +939,52 @@ class TestStampFoldResolveOnARealRepository:
         assert [c.args[0] for c in gh.resolve.await_args_list] == ["T1"]
 
 
+class TestALaterStepChangingOtherFilesOnARealRepository:
+    """PR #1685 round 2: the validate step's pre-push fix changed the tree after the decisions were checked, and
+    every finding was left open to re-assess. Only a decision whose file the step changed is set aside now."""
+
+    @pytest.mark.asyncio
+    async def test_a_decline_on_a_file_the_step_left_alone_is_still_answered(self, tmp_path: Path) -> None:
+        from sova.core.steps._commit_fold import note_address_tree_change
+        from sova.core.steps.address_review import _stamp_checked_state
+        from tests.process_fakes import add_origin, git, init_git_project
+
+        root = init_git_project(tmp_path / "project")
+        add_origin(root, tmp_path / "origin.git")
+        git(root, "checkout", "-q", "-b", "fix/x")
+        (root / "lint.py").write_text("x=1\n", encoding="utf-8")
+        git(root, "add", "lint.py")
+        git(root, "commit", "-q", "-m", "chore(core): add lint.py")
+        git(root, "push", "-q", "-u", "origin", "fix/x")
+        untouched = _thread("T1", path="README.md", body="Also split start_agent.")
+        touched = _thread("T2", path="lint.py", body="Rename x.")
+        reason = "Out of scope: part 2 of the issue."
+        ctx = _ctx(
+            root,
+            [
+                _decision(thread, "declined", checked_head="", checked_tree="", evidence="", reply=reason)
+                for thread in (untouched, touched)
+            ],
+        )
+        ctx.address_cycle_base_head = git(root, "rev-parse", "HEAD").strip()
+        await _stamp_checked_state(ctx)
+        # The pre-push fix reformats lint.py, which only the second finding is about.
+        (root / "lint.py").write_text("x = 1\n", encoding="utf-8")
+        git(root, "commit", "-q", "-am", "chore(core): format lint.py")
+        await note_address_tree_change(ctx, "validate")
+        git(root, "push", "-q", "origin", "fix/x")
+        pushed = git(root, "rev-parse", "HEAD").strip()
+        assert ctx.address_tree_changes
+
+        with _GitHub([untouched, touched], pr_head=pushed, real_git=True) as gh:
+            result = await ResolveReviewThreadsStep().execute(ctx)
+
+        assert result.success is True, result.summary
+        assert [c.args[0] for c in gh.reply.await_args_list] == ["T1"]
+        assert [c.args[0] for c in gh.resolve.await_args_list] == ["T1"]
+        assert "the validate step changed the code after the decision was checked" in _body(ctx)
+
+
 class TestTreeChangeNote:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

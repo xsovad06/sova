@@ -2812,3 +2812,125 @@ class TestDecisionEvidenceAndTreeChanges:
         assert pending == {
             "thread:T1": f"the validate step changed the code after the decision was checked at {_HEAD[:7]}: re-assess"
         }
+
+
+_CHECKED = "4" * 40
+
+
+def _after_later_step(
+    snapshot: ReviewSnapshot,
+    status: str,
+    later: set[str],
+    *,
+    fix: set[str] | None = frozenset(),
+    **decision: object,
+) -> tuple[list, dict[str, str]]:
+    """Verify a decision on the snapshot's one finding, checked at ``_CHECKED``, after a later step changed
+    ``later`` and left ``_TREE``."""
+    from sova.adapters.review_threads import TreeDrift
+
+    drift = TreeDrift(later=frozenset(later), fix=None if fix is None else frozenset(fix))
+    decided = _decision(snapshot.findings[0], status, checked_tree=_CHECKED, **decision)
+    return _verify([decided], snapshot, tree_changes={_TREE: "validate"}, tree_drift={_CHECKED: drift})
+
+
+_RE_ASSESS = f"the validate step changed the code after the decision was checked at {_HEAD[:7]}: re-assess"
+
+
+_SUMMARY_SNAPSHOT = _snapshot([], [_review(5, "human", "- Out of scope: split start_agent")])
+
+
+class TestDecisionsSurviveAnUnrelatedLaterChange:
+    """A later step's change (an autofix, a hook, a pre-push fix) sets aside only the decisions it can bear on.
+
+    PR #1685 round 2: the validate step changed the tree after the decisions were checked, and every finding of the
+    round, on any file, was left open to re-assess, so the round replied to nothing and resolved nothing.
+    """
+
+    def _one_thread(self, path: str = "a.py", body: str = "fix this") -> ReviewSnapshot:
+        return _snapshot([_thread("T1", path=path, body=body)], [])
+
+    def test_a_decline_on_a_file_the_step_left_alone_still_holds(self) -> None:
+        snapshot = self._one_thread()
+
+        valid, pending = _after_later_step(snapshot, "declined", {"b.py"}, evidence="", reply="Out of scope here")
+
+        assert pending == {}
+        assert [(d.ref, d.status) for d in valid] == [("thread:T1", "declined")]
+
+    def test_a_decision_on_a_file_the_step_changed_is_re_assessed(self) -> None:
+        snapshot = self._one_thread()
+
+        valid, pending = _after_later_step(snapshot, "declined", {"a.py"}, evidence="", reply="Out of scope here")
+
+        assert valid == []
+        assert pending == {"thread:T1": _RE_ASSESS}
+
+    @pytest.mark.parametrize(
+        ("body", "reply", "later"),
+        [
+            ("fix this, see sova/b.py", "Out of scope", {"sova/b.py"}),
+            ("fix this", "b.py already guards it", {"sova/b.py"}),
+            ("fix this", "Out of scope: sova/adapters/ owns it", {"sova/adapters/x.py"}),
+        ],
+    )
+    def test_a_changed_file_the_claim_or_reason_names_re_assesses_it(self, body: str, reply: str, later: set) -> None:
+        snapshot = self._one_thread(body=body)
+
+        valid, pending = _after_later_step(snapshot, "declined", later, evidence="", reply=reply)
+
+        assert valid == []
+        assert pending == {"thread:T1": _RE_ASSESS}
+
+    def test_a_parent_directory_inside_a_longer_path_is_not_a_mention(self) -> None:
+        snapshot = self._one_thread(body="see sova/runs/db.py")
+
+        valid, _pending = _after_later_step(snapshot, "declined", {"sova/other.py"}, evidence="", reply="No")
+
+        assert [d.ref for d in valid] == ["thread:T1"]
+
+    def test_a_fix_holds_unless_the_step_changed_a_file_the_fix_changed(self) -> None:
+        snapshot = self._one_thread()
+
+        kept, _ = _after_later_step(snapshot, "fixed", {"c.py"}, fix={"a.py", "b.py"})
+        undone, pending = _after_later_step(snapshot, "fixed", {"b.py"}, fix={"a.py", "b.py"})
+
+        assert [d.status for d in kept] == ["fixed"]
+        assert undone == []
+        assert pending == {"thread:T1": _RE_ASSESS}
+
+    def test_a_fix_whose_own_files_are_unknown_is_re_assessed(self) -> None:
+        valid, pending = _after_later_step(self._one_thread(), "fixed", {"c.py"}, fix=None)
+
+        assert valid == []
+        assert pending == {"thread:T1": _RE_ASSESS}
+
+    def test_a_verified_summary_claim_needs_a_file_to_rest_on(self) -> None:
+        snapshot = _SUMMARY_SNAPSHOT
+
+        by_commit, _ = _after_later_step(snapshot, "already_fixed", {"c.py"}, evidence="commit 892372e")
+        by_file, _ = _after_later_step(snapshot, "already_fixed", {"c.py"}, evidence="a.py:3 guards it")
+        declined, _ = _after_later_step(snapshot, "declined", {"c.py"}, evidence="", reply="Out of scope")
+
+        assert by_commit == []
+        assert [d.status for d in by_file] == ["already_fixed"]
+        assert [d.status for d in declined] == ["declined"]
+
+    def test_without_a_drift_entry_every_decision_on_another_tree_is_re_assessed(self) -> None:
+        snapshot = self._one_thread()
+        decided = _decision(snapshot.findings[0], "declined", checked_tree=_CHECKED, evidence="", reply="Out of scope")
+
+        valid, pending = _verify([decided], snapshot, tree_changes={_TREE: "validate"})
+
+        assert valid == []
+        assert pending == {"thread:T1": _RE_ASSESS}
+
+    def test_the_claim_checks_still_apply_to_a_decision_that_survives(self) -> None:
+        snapshot = self._one_thread()
+
+        valid, pending = _after_later_step(
+            snapshot, "declined", {"b.py"}, evidence="", reply="Out of scope", fingerprint="stale"
+        )
+
+        assert valid == []
+        assert "validate" not in pending["thread:T1"]
