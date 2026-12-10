@@ -54,9 +54,8 @@ class TaskSourceConfig(BaseSettings):
     """Task source configuration."""
 
     type: Literal["github", "jira"] = "github"
-    config: str = ""
 
-    # GitHub Issues filtering
+    # Scope of the watch loop's automatic pickup: a milestone, and comma-separated labels an issue must all carry
     milestone: str = ""
     labels: str = ""
 
@@ -477,6 +476,9 @@ class WatchConfig(BaseSettings):
     interval_active: int = Field(300, gt=0)
     interval_idle: int = Field(1800, gt=0)
     veto_seconds: int = Field(30, gt=0)
+    # The label a maintainer applies to accept an outsider's issue for automatic pickup (empty: none accepted).
+    # Not an ``agent:`` label: those are SOVA's own state labels.
+    accept_label: str = "sova:accepted"
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_WATCH_")
 
@@ -619,7 +621,8 @@ class ServerConfig(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8111
     pid_file: str = ""
-    scheduler_enabled: bool = True
+    # The single-project watch loop picks up tracker issues on its own, so it runs only when an operator turns it on.
+    scheduler_enabled: bool = False
     log_max_bytes: int = 10_485_760
     log_backup_count: int = 5
     # Daily SQLite backups (`<db>.db.daily`, `.db.daily.1`, ...) the server keeps; separate from the pre-migration

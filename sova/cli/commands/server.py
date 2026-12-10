@@ -83,7 +83,10 @@ def _start_server(project: Path | None, host: str, port: int, no_scheduler: bool
     if config.server.scheduler_enabled and not multi:
         console.print("[cyan]Scheduler: enabled[/cyan]")
     elif not multi:
-        console.print("[dim]Scheduler: disabled[/dim]")
+        console.print(
+            "[dim]Scheduler: disabled (to pick up issues automatically: "
+            "sova config set server.scheduler_enabled true)[/dim]"
+        )
 
     server = SOVAServer(
         config=config,

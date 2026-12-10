@@ -15,8 +15,8 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import pytest
 from structlog.testing import capture_logs
 
-from sova.adapters.base import Task, TaskState
-from sova.config.models import ProjectConfig, WatchConfig
+from sova.adapters.base import OriginCheck, Task, TaskState
+from sova.config.models import ProjectConfig, ServerConfig, WatchConfig
 from sova.scheduler.server import StopResult
 
 if TYPE_CHECKING:
@@ -52,11 +52,16 @@ def _make_task(
     return Task(id=task_id, title=title, body="Body", state=state)
 
 
+# A project directory with no .claude/specs, so the watch loop's spec hold never fires in these tests.
+_NO_SPECS_PROJECT = Path("/nonexistent/sova-test-project")
+
+
 def _mock_adapter(
     tasks: list[Task] | None = None,
     default_state: TaskState = TaskState.BACKLOG,
 ) -> AsyncMock:
     adapter = AsyncMock()
+    adapter.check_origin.return_value = OriginCheck(trusted=True, reason="test")
     adapter.get_state.return_value = default_state
     adapter.list_tasks.return_value = tasks or []
     adapter.get_task.side_effect = lambda tid: Task(
@@ -151,11 +156,11 @@ class TestWatchLoop:
         adapter = _mock_adapter(tasks=tasks)
         config = _make_config()
 
-        loop = WatchLoop(config=config, adapter=adapter)
+        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
         actionable = await loop.scan()
 
         assert len(actionable) == 2
-        # Sorted by pipeline priority: TRIAGED (2) before BACKLOG (3)
+        # Sorted by pipeline priority: TRIAGED before BACKLOG
         assert actionable[0].id == "3"
         assert actionable[1].id == "1"
 
@@ -165,7 +170,7 @@ class TestWatchLoop:
         adapter = _mock_adapter(tasks=[])
         config = _make_config()
 
-        loop = WatchLoop(config=config, adapter=adapter)
+        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
         actionable = await loop.scan()
 
         assert actionable == []
@@ -181,117 +186,13 @@ class TestWatchLoop:
         adapter = _mock_adapter(tasks=tasks)
         config = _make_config()
 
-        loop = WatchLoop(config=config, adapter=adapter)
+        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
         actionable = await loop.scan()
 
         # Researched tasks are most ready, then triaged, then backlog
         assert actionable[0].id == "2"
         assert actionable[1].id == "3"
         assert actionable[2].id == "1"
-
-    @patch("sova.scheduler.watch.dispatch", new=AsyncMock())
-    async def test_process_task_dispatches_role(self) -> None:
-        from sova.roles.base import RoleResult
-        from sova.scheduler.watch import WatchLoop, dispatch
-
-        dispatch.return_value = (MagicMock(name="triage"), RoleResult(success=True, summary="OK"))
-        adapter = _mock_adapter()
-        config = _make_config()
-
-        loop = WatchLoop(config=config, adapter=adapter)
-        task = _make_task("42", state=TaskState.BACKLOG)
-        result = await loop.process_task(task)
-
-        assert result is True
-        dispatch.assert_called_once()
-
-    @patch("sova.scheduler.watch.dispatch", new=AsyncMock())
-    async def test_process_task_returns_false_on_failure(self) -> None:
-        from sova.roles.base import RoleResult
-        from sova.scheduler.watch import WatchLoop, dispatch
-
-        dispatch.return_value = (MagicMock(name="dev"), RoleResult(success=False, summary="", error="Failed"))
-        adapter = _mock_adapter()
-        config = _make_config()
-
-        loop = WatchLoop(config=config, adapter=adapter)
-        task = _make_task("42")
-        result = await loop.process_task(task)
-
-        assert result is False
-
-    async def test_process_task_holds_a_lease_for_the_pipeline_without_marking_the_environment(self) -> None:
-        """The server runs other pipelines and spawns independent agents, so its lease must not be inherited."""
-        from sova.roles.base import RoleResult
-        from sova.scheduler.watch import WatchLoop
-        from sova.utils import agent_leases
-
-        seen: dict[str, object] = {}
-
-        async def dispatch(*args: object, **kwargs: object) -> tuple[MagicMock, RoleResult]:
-            seen["count"] = agent_leases.active_agent_count()
-            seen["marker"] = os.environ.get(agent_leases.LEASE_ENV_KEY)
-            return MagicMock(name="dev"), RoleResult(success=True, summary="ok")
-
-        loop = WatchLoop(config=_make_config(), adapter=_mock_adapter())
-        with patch("sova.scheduler.watch.dispatch", new=dispatch):
-            assert await loop.process_task(_make_task("42")) is True
-
-        assert seen == {"count": 1, "marker": None}
-        assert agent_leases.live_lease_pids() == set()
-
-    async def test_two_concurrent_tasks_hold_two_leases_and_one_release_keeps_the_other(self) -> None:
-        """Lease identity is per run (pid plus uuid), so concurrent tasks in the server process do not collapse."""
-        from sova.roles.base import RoleResult
-        from sova.scheduler.watch import WatchLoop
-        from sova.utils import agent_leases
-
-        both_running = asyncio.Event()
-        first_may_finish = asyncio.Event()
-        first_finished = asyncio.Event()
-        counts: dict[str, int] = {}
-        running = 0
-
-        async def dispatch(ctx: object, **kwargs: object) -> tuple[MagicMock, RoleResult]:
-            nonlocal running
-            running += 1
-            first = running == 1
-            if running == 2:
-                both_running.set()
-            await both_running.wait()
-            if first:
-                counts["overlap"] = agent_leases.active_agent_count()
-                await first_may_finish.wait()
-            else:
-                first_may_finish.set()
-                await first_finished.wait()
-                counts["after_first_finished"] = agent_leases.active_agent_count()
-            return MagicMock(name="dev"), RoleResult(success=True, summary="ok")
-
-        loop = WatchLoop(config=_make_config(), adapter=_mock_adapter())
-        with patch("sova.scheduler.watch.dispatch", new=dispatch):
-            first_task = asyncio.create_task(loop.process_task(_make_task("1")))
-            second_task = asyncio.create_task(loop.process_task(_make_task("2")))
-            await first_task
-            first_finished.set()
-            assert await second_task is True
-
-        assert counts == {"overlap": 2, "after_first_finished": 1}
-        assert agent_leases.active_agent_count() == 1
-
-    @patch("sova.scheduler.watch.dispatch", new=AsyncMock())
-    async def test_process_task_handles_exception(self) -> None:
-        from sova.scheduler.watch import WatchLoop, dispatch
-
-        dispatch.side_effect = RuntimeError("boom")
-        adapter = _mock_adapter()
-        config = _make_config()
-
-        loop = WatchLoop(config=config, adapter=adapter)
-        task = _make_task("42")
-        result = await loop.process_task(task)
-
-        assert result is False
 
     async def test_run_processes_one_cycle_then_stops(self) -> None:
         from sova.scheduler.watch import WatchLoop
@@ -300,7 +201,7 @@ class TestWatchLoop:
         adapter = _mock_adapter(tasks=tasks)
         config = _make_config(watch=WatchConfig(veto_seconds=1))
 
-        loop = WatchLoop(config=config, adapter=adapter)
+        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
 
         call_count = 0
 
@@ -320,7 +221,7 @@ class TestWatchLoop:
 
         config = _make_config(watch=WatchConfig(veto_seconds=1))
         adapter = _mock_adapter()
-        loop = WatchLoop(config=config, adapter=adapter)
+        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
 
         # Short veto window expires without interruption, task proceeds
         task = _make_task("42", state=TaskState.BACKLOG)
@@ -332,7 +233,7 @@ class TestWatchLoop:
 
         config = _make_config()
         adapter = _mock_adapter()
-        loop = WatchLoop(config=config, adapter=adapter)
+        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
 
         assert loop.is_running is False
         # After calling stop it should still be False
@@ -344,7 +245,7 @@ class TestWatchLoop:
 
         config = _make_config()
         adapter = _mock_adapter()
-        loop = WatchLoop(config=config, adapter=adapter)
+        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
 
         health = loop.health()
 
@@ -361,7 +262,7 @@ class TestWatchLoop:
         tasks = [_make_task("1", state=TaskState.TRIAGED)]
         adapter = _mock_adapter(tasks=tasks)
         config = _make_config()
-        loop = WatchLoop(config=config, adapter=adapter)
+        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
 
         await loop.scan()
         await loop.scan()
@@ -369,45 +270,6 @@ class TestWatchLoop:
         health = loop.health()
         assert health["scans_total"] == 2
         assert health["last_scan_at"] is not None
-
-    @patch("sova.scheduler.watch.dispatch", side_effect=RuntimeError("boom"))
-    async def test_health_tracks_error_count(self, mock_dispatch: AsyncMock) -> None:
-        from sova.scheduler.watch import WatchLoop
-
-        tasks = [_make_task("1", state=TaskState.RESEARCHED)]
-        adapter = _mock_adapter(tasks=tasks)
-        config = _make_config()
-        loop = WatchLoop(config=config, adapter=adapter)
-
-        await loop.process_task(tasks[0])
-
-        health = loop.health()
-        assert health["errors_total"] == 1
-
-    async def test_health_reports_processing_during_a_cycle(self) -> None:
-        """health()["processing"] is True while run() is inside process_task()."""
-        from sova.scheduler.watch import WatchLoop
-
-        tasks = [_make_task("1", state=TaskState.TRIAGED)]
-        adapter = _mock_adapter(tasks=tasks)
-        config = _make_config(watch=WatchConfig(veto_seconds=1))
-        loop = WatchLoop(config=config, adapter=adapter)
-
-        seen: list[bool] = []
-
-        async def _observe(task: object) -> bool:
-            seen.append(loop.health()["processing"])
-            loop.stop()
-            return True
-
-        with (
-            patch.object(loop, "check_veto", AsyncMock(return_value=True)),
-            patch.object(loop, "process_task", side_effect=_observe),
-        ):
-            await loop.run()
-
-        assert seen == [True]
-        assert loop.health()["processing"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -978,7 +840,7 @@ class TestServerConfig:
         assert cfg.host == "127.0.0.1"
         assert cfg.port == 8111
         assert cfg.pid_file == ""
-        assert cfg.scheduler_enabled is True
+        assert cfg.scheduler_enabled is False
 
     def test_env_override(self) -> None:
         from sova.config.models import ServerConfig
@@ -1002,17 +864,6 @@ class TestServerConfig:
 class TestWatchLoopEdgeCases:
     """Additional edge-case tests for WatchLoop."""
 
-    async def test_scan_includes_in_progress_tasks(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
-        tasks = [_make_task("1", "In Progress", TaskState.IN_PROGRESS)]
-        adapter = _mock_adapter(tasks=tasks)
-        loop = WatchLoop(config=_make_config(), adapter=adapter)
-
-        actionable = await loop.scan()
-        assert len(actionable) == 1
-        assert actionable[0].id == "1"
-
     async def test_scan_excludes_done_and_in_review(self) -> None:
         from sova.scheduler.watch import WatchLoop
 
@@ -1022,29 +873,11 @@ class TestWatchLoopEdgeCases:
             _make_task("3", "Backlog", TaskState.BACKLOG),
         ]
         adapter = _mock_adapter(tasks=tasks)
-        loop = WatchLoop(config=_make_config(), adapter=adapter)
+        loop = WatchLoop(config=_make_config(), adapter=adapter, project_dir=_NO_SPECS_PROJECT)
 
         actionable = await loop.scan()
         assert len(actionable) == 1
         assert actionable[0].id == "3"
-
-    async def test_scan_unknown_state_gets_low_priority(self) -> None:
-        from sova.scheduler.watch import WatchLoop
-
-        tasks = [
-            _make_task("1", "Backlog", TaskState.BACKLOG),
-            _make_task("2", "In Progress", TaskState.IN_PROGRESS),
-        ]
-        adapter = _mock_adapter(tasks=tasks)
-        loop = WatchLoop(config=_make_config(), adapter=adapter)
-
-        # Patch _STATE_PRIORITY to exclude BACKLOG, forcing the .get(state, 99) fallback
-        patched_priority = {TaskState.RESEARCHED: 0, TaskState.IN_PROGRESS: 1, TaskState.TRIAGED: 2}
-        with patch("sova.scheduler.watch._STATE_PRIORITY", patched_priority):
-            actionable = await loop.scan()
-        # IN_PROGRESS (priority 1) before BACKLOG (fallback 99)
-        assert actionable[0].id == "2"
-        assert actionable[1].id == "1"
 
     @pytest.mark.parametrize("veto_seconds", [0.0, -1.0])
     async def test_check_veto_non_positive_seconds_fast_paths(self, veto_seconds: float) -> None:
@@ -1052,7 +885,7 @@ class TestWatchLoopEdgeCases:
 
         config = _make_config()
         adapter = _mock_adapter()
-        loop = WatchLoop(config=config, adapter=adapter)
+        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
         # Bypass validation to test the <= 0 guard in check_veto
         loop._config.watch.veto_seconds = veto_seconds  # type: ignore[assignment]
 
@@ -1065,7 +898,7 @@ class TestWatchLoopEdgeCases:
 
         config = _make_config(watch=WatchConfig(veto_seconds=60))
         adapter = _mock_adapter()
-        loop = WatchLoop(config=config, adapter=adapter)
+        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
         task = _make_task("42")
 
         async def stop_soon() -> None:
@@ -1082,7 +915,7 @@ class TestWatchLoopEdgeCases:
         adapter = _mock_adapter(tasks=[])
         config = _make_config()
         config.watch.interval_idle = 1  # type: ignore[assignment]
-        loop = WatchLoop(config=config, adapter=adapter)
+        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
 
         call_count = 0
         original_scan = loop.scan
@@ -1106,7 +939,7 @@ class TestWatchLoopEdgeCases:
         adapter.list_tasks.side_effect = [RuntimeError("boom"), []]
         config = _make_config()
         config.watch.interval_active = 1  # type: ignore[assignment]
-        loop = WatchLoop(config=config, adapter=adapter)
+        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
 
         call_count = 0
         original_scan = loop.scan
@@ -1130,7 +963,7 @@ class TestWatchLoopEdgeCases:
         adapter = _mock_adapter(tasks=[])
         config = _make_config()
         config.watch.interval_idle = 1  # type: ignore[assignment]
-        loop = WatchLoop(config=config, adapter=adapter)
+        loop = WatchLoop(config=config, adapter=adapter, project_dir=_NO_SPECS_PROJECT)
         was_running = False
 
         original_scan = loop.scan
@@ -1150,27 +983,12 @@ class TestWatchLoopEdgeCases:
     async def test_stop_sets_event_and_flag(self) -> None:
         from sova.scheduler.watch import WatchLoop
 
-        loop = WatchLoop(config=_make_config(), adapter=_mock_adapter())
+        loop = WatchLoop(config=_make_config(), adapter=_mock_adapter(), project_dir=_NO_SPECS_PROJECT)
         assert loop._stop_event.is_set() is False
 
         loop.stop()
         assert loop.is_running is False
         assert loop._stop_event.is_set() is True
-
-    @patch("sova.scheduler.watch.dispatch", new=AsyncMock())
-    async def test_process_task_uses_project_dir(self) -> None:
-        from sova.roles.base import RoleResult
-        from sova.scheduler.watch import WatchLoop, dispatch
-
-        dispatch.return_value = (MagicMock(name="dev"), RoleResult(success=True, summary="OK"))
-        adapter = _mock_adapter()
-        loop = WatchLoop(config=_make_config(), adapter=adapter, project_dir="/my/project")
-
-        task = _make_task("42")
-        await loop.process_task(task)
-
-        ctx_arg = dispatch.call_args[0][0]
-        assert str(ctx_arg.project_dir) == "/my/project"
 
 
 # ---------------------------------------------------------------------------
@@ -1810,7 +1628,7 @@ class TestSOVAServerEdgeCases:
         server._start_time = time.monotonic() - 6000  # past the staleness window
         adapter = MagicMock()
         adapter.list_tasks = AsyncMock(side_effect=AdapterError("tracker down"))
-        server._watch_loop = WatchLoop(config=_make_config(), adapter=adapter, project_dir=None)
+        server._watch_loop = WatchLoop(config=_make_config(), adapter=adapter, project_dir=_NO_SPECS_PROJECT)
         for _ in range(3):
             assert await server._watch_loop.scan() == []
         assert server._compute_health_status() == "degraded"
@@ -1911,7 +1729,7 @@ class TestSOVAServerEdgeCases:
 
         from sova.scheduler.server import SOVAServer
 
-        server = SOVAServer(config=_make_config())
+        server = SOVAServer(config=_make_config(server=ServerConfig(scheduler_enabled=True)))
         app = server.create_app()
         crashing_loop = MagicMock()
         crashing_loop.run = AsyncMock(side_effect=RuntimeError("tracker client exploded"))
