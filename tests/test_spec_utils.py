@@ -80,8 +80,8 @@ class TestComputeIssueRevisionHash:
                 ),
                 id="original-description-writeback-preserves-hash",
             ),
-            # `remove_section` trims only when it removed a section, so a body ending in whitespace used to
-            # hash differently once SOVA appended a Triage Assessment: the drift the stripping exists to prevent.
+            # `_strip_appended_sections` trims the body whether or not it removed a section; trimming only on
+            # removal made a body ending in whitespace hash differently once SOVA appended a Triage Assessment.
             pytest.param(
                 ("Title", "Body text\n"),
                 ("Title", "Body text\n\n## Triage Assessment\n\nScore: 8/10\n"),
