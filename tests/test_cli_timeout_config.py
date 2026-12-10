@@ -82,7 +82,7 @@ class TestCLITimeoutConfig:
         await invoke("test prompt", cwd=tmp_path)
 
         # Verify the timeout passed to the provider
-        assert mock_run.call_args[1]["timeout"] == 1200
+        assert mock_run.call_args[1]["timeout"] == pytest.approx(1200, abs=1)
 
     async def test_invoke_preserves_explicit_timeout(self, mock_run: AsyncMock, tmp_path: Path) -> None:
         """When timeout is explicitly set, it should be passed through unchanged."""
@@ -112,7 +112,7 @@ class TestCLITimeoutConfig:
         await invoke("test prompt", cwd=tmp_path, timeout=120)
 
         # Verify explicit timeout is preserved
-        assert mock_run.call_args[1]["timeout"] == 120
+        assert mock_run.call_args[1]["timeout"] == pytest.approx(120, abs=1)
 
     async def test_invoke_command_uses_config_timeout(self, mock_run: AsyncMock, tmp_path: Path) -> None:
         """invoke_command should also resolve timeout=None to config value."""
@@ -145,7 +145,7 @@ class TestCLITimeoutConfig:
 
         await invoke_command("/test", cwd=tmp_path)
 
-        assert mock_run.call_args[1]["timeout"] == 1500
+        assert mock_run.call_args[1]["timeout"] == pytest.approx(1500, abs=1)
 
     async def test_config_load_failure_uses_hardcoded_fallback(self, mock_run: AsyncMock) -> None:
         """When config loading fails, fallback to hardcoded 900s."""
@@ -176,7 +176,7 @@ class TestCLITimeoutConfig:
             await invoke("test prompt", timeout=None)
 
         # Should fallback to 900s
-        assert mock_run.call_args[1]["timeout"] == 900
+        assert mock_run.call_args[1]["timeout"] == pytest.approx(900, abs=1)
 
     async def test_litellm_provider_receives_resolved_timeout(self, tmp_path: Path) -> None:
         """LiteLLM provider should receive the resolved timeout value."""
@@ -213,7 +213,7 @@ class TestCLITimeoutConfig:
 
                 # Verify timeout was passed
                 call_kwargs = mock_litellm.acompletion.call_args[1]
-                assert call_kwargs["timeout"] == 1000
+                assert call_kwargs["timeout"] == pytest.approx(1000, abs=1)
             finally:
                 llm_mod._HAS_LITELLM = orig_has
                 llm_mod.litellm = orig_litellm

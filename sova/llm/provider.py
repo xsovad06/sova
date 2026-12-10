@@ -132,16 +132,18 @@ class LLMProvider(ABC):
         timeout: float | None = None,
         system_prompt: str | None = None,
         max_tokens: int | None = None,
-        tools: bool = True,
+        tools: bool = False,
     ) -> LLMResult:
         """Run a prompt and return the parsed result.
 
-        ``tools=False`` asks a provider that spawns a workspace-aware
-        subprocess (``ClaudeCodeProvider``) to run this turn tool-free and
+        Tool-free unless the caller passes ``tools=True``. A tool-free turn on a provider that
+        spawns a workspace-aware subprocess (``ClaudeCodeProvider``) runs without tools and
         without project hook/MCP discovery, matching ``_probe_model()``'s
-        ``--safe-mode``/``--tools ""`` argv (an "isolated" turn): appropriate for an advisory,
-        tool-free call (a model probe, a review chunk) that has no
-        business touching the inherited cwd's hooks or executing commands.
+        ``--safe-mode``/``--tools ""`` argv (an "isolated" turn): the right mode for any call
+        whose prompt carries the answer's whole input, and the only safe one for a prompt that
+        quotes tracker or repository text, which nothing may turn into a command. Pass
+        ``tools=True`` only for a turn that must read or edit the checkout or run the project's
+        slash commands (the default ``invoke_command()``).
         Without a *system_prompt* of its own, an isolated Claude CLI turn also
         replaces the CLI's agent system prompt with ``ISOLATED_SYSTEM_PROMPT``
         (``sova/llm/cli_args.py``), which tells the model it has no tools.
@@ -188,8 +190,15 @@ class LLMProvider(ABC):
             await asyncio.to_thread(_assert_command_exists, command, Path(cwd))
         prompt = f"{command} {args}".strip() if args else command
         log.info("llm.invoke_command", command=command, args_len=len(args), model=model)
+        # A slash command runs in the checkout with the project's commands loaded, and most of them edit files.
         return await self.invoke(
-            prompt, model=model, fallback_model=fallback_model, cwd=cwd, max_budget_usd=max_budget_usd, timeout=timeout
+            prompt,
+            model=model,
+            fallback_model=fallback_model,
+            cwd=cwd,
+            max_budget_usd=max_budget_usd,
+            timeout=timeout,
+            tools=True,
         )
 
     async def invoke_batch(

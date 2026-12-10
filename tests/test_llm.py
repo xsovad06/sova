@@ -322,7 +322,7 @@ class TestInvoke:
             stderr="",
         )
 
-        await invoke("Hello", cwd=tmp_path)
+        await invoke("Hello", cwd=tmp_path, tools=True)
 
         assert mock_run.call_args[1].get("cwd") == tmp_path
 
@@ -2850,7 +2850,7 @@ class TestClaudeCodeProvider:
         monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "repo"))
 
         await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path, tools=False)
-        await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path)
+        await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path, tools=True)
 
         isolated_env, plain_env = (call.kwargs["env"] for call in mock_run.call_args_list)
         assert not GIT_LOCATION_VARS & isolated_env.keys()

@@ -408,7 +408,7 @@ class TestInvokeUntrustedSegments:
 
         with patch("sova.llm.guard.guard_prompt") as mock_guard:
             with pytest.raises(ValueError, match="tools=False"):
-                await invoke("prompt body", untrusted_segments=("body",))
+                await invoke("prompt body", tools=True, untrusted_segments=("body",))
         mock_guard.assert_not_called()
 
     @pytest.mark.asyncio
