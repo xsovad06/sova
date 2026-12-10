@@ -124,6 +124,12 @@ _gh_login_cache: dict[str, tuple[float, str]] = {}
 _ACTING_LOGIN_FAILED = "gh.acting_login_failed"
 
 
+# GitHub author associations that mean the account was let into the repository: OWNER and COLLABORATOR were granted
+# access, MEMBER is membership of the owning organization (no push access implied, kept so an organization's team
+# counts). Every other association (CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, FIRST_TIMER, MANNEQUIN, NONE) is an outsider.
+TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+
 def same_login(first: str, second: str) -> bool:
     """True when two GitHub logins name the same account (GitHub logins are case-insensitive)."""
     return first.casefold() == second.casefold()
