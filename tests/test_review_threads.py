@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,6 +17,8 @@ import pytest
 from typer.testing import CliRunner
 
 from sova.adapters.review_threads import (
+    _ANY_SOVA_REPLY,
+    DECLINED_MARKER,
     REPLY_MARKER,
     SUMMARY_UPDATED,
     Disposition,
@@ -39,11 +42,14 @@ from sova.adapters.review_threads import (
     merge_handoff,
     parse_dispositions,
     read_review_snapshot,
+    reply_and_resolve,
+    resolved_thread_evidence,
     stale_dispositions,
     thread_already_replied,
     unknown_refs,
     verify_decisions,
 )
+from sova.adapters.review_threads import _is_sova_reply as is_sova_reply
 from sova.cli.app import app
 from sova.config.models import ProjectConfig
 from sova.git.head_ci import (
@@ -59,7 +65,12 @@ from sova.git.head_ci import (
 )
 from sova.git.pr import CheckConclusion, CheckStatus, CICheck, UnknownCommitError
 from sova.ipc.handoff import DashboardHandoff, read_pr_handoff, write_handoff_file
-from sova.utils.review_markers import format_address_summary, handled_marker, parse_handled_refs
+from sova.utils.review_markers import (
+    format_address_summary,
+    handled_marker,
+    parse_declined_closed,
+    parse_handled_refs,
+)
 from tests.process_fakes import FakeGh
 
 _HEAD = "892372e3512475e42638ffe7cab9a14d0734a2b5"
@@ -581,10 +592,12 @@ class TestApplyDispositions:
         assert args[6].removeprefix("body=").startswith(f"<!-- sova-addressed: sha={_HEAD} -->")
         assert "## Address Review: Round 2" in args[6]
 
-    async def test_a_declined_decision_on_a_resolved_thread_is_remaining_work(self) -> None:
+    async def test_a_declined_decision_on_a_thread_a_person_resolved_is_remaining_work(self) -> None:
         snapshot = _snapshot([_thread("T1", resolved=True)], [])
-        outcome, *_ = await _apply(snapshot, [_disp("thread:T1", "declined")])
+        outcome, _, reply, resolve, _ = await _apply(snapshot, [_disp("thread:T1", "declined", reply="Out of scope.")])
 
+        reply.assert_not_awaited()
+        resolve.assert_not_awaited()
         assert outcome.handled == []
         assert [(r["ref"], r["reason"]) for r in outcome.remaining] == [("thread:T1", "declined")]
 
@@ -599,10 +612,13 @@ class TestApplyDispositions:
         adapter.post_pr_review.assert_awaited_once()
 
     async def test_a_declined_row_shows_the_reply_note_not_the_evidence(self) -> None:
-        snapshot = _snapshot([_thread("T1")], [])
-        declined = Disposition("thread:T1", "declined", _HEAD, evidence="private reasoning", reply="Out of scope.")
-        _, adapter, *_ = await _apply(snapshot, [declined])
+        snapshot = _snapshot([], [_review(5, "human", "- Rename the helper")])
+        ref = snapshot.findings[0].ref
+        declined = Disposition(ref, "declined", _HEAD, evidence="private reasoning", reply="Out of scope.")
+        _, adapter, reply, *_ = await _apply(snapshot, [declined])
 
+        # A summary-only claim gets its decision in the summary, never a reply.
+        reply.assert_not_awaited()
         body = adapter.post_pr_review.call_args.kwargs["body"]
         assert "Declined (open): Out of scope." in body
         assert "private reasoning" not in body
@@ -1363,9 +1379,10 @@ class TestPipelineDecisions:
         assert valid == []
         assert pending == {"thread:T1": reason}
 
-    def test_a_reviewer_reply_after_the_decision_reopens_it_for_re_assessment(self) -> None:
+    @pytest.mark.parametrize("status", ["fixed", "declined"])
+    def test_a_reviewer_reply_after_the_decision_reopens_it_for_re_assessment(self, status: str) -> None:
         """The agent decided on the thread; then its reviewer pushed back before the step wrote anything."""
-        decided = _decision(_snapshot([_thread("T1")], []).findings[0])
+        decided = _decision(_snapshot([_thread("T1")], []).findings[0], status, reply="UTC by contract.")
         pushed_back = _snapshot([_thread("T1", last="Still broken, see b.py:4.", last_author="human")], [])
         valid, pending = _verify([decided], pushed_back)
 
@@ -2001,6 +2018,448 @@ class TestDismissalOverResolvedThreads:
         run.assert_not_awaited()
         assert outcome.dismissed == []
 
+    @pytest.mark.parametrize("decisions", [[], "declined"], ids=["no-decision", "declined-decision"])
+    async def test_a_reviewer_ack_after_a_declined_reply_does_not_unlock_dismissal(self, decisions) -> None:
+        """The reviewer acknowledges SOVA's decline, then resolves the thread itself (SOVA's own resolve failed)."""
+        thread = self._closed(by="fullsend", last=_declined_reply())
+        thread["lastComment"]["nodes"].append({"body": "Thanks, makes sense.", "author": {"login": "fullsend"}})
+        dispositions = [_declined()] if decisions == "declined" else []
+
+        resolved, verified = resolved_thread_evidence([thread], _ME)
+        outcome, run = await self._dismiss(thread, dispositions)
+
+        assert [f.ref for f in resolved] == ["thread:T1"]
+        assert verified == set()
+        run.assert_not_awaited()
+        assert outcome.dismissed == []
+
+    async def test_a_reviewer_ack_after_a_fix_reply_still_lets_the_review_go(self) -> None:
+        thread = self._closed(by="fullsend", last=format_thread_reply(_HEAD))
+        thread["lastComment"]["nodes"].append({"body": "Thanks for the fix!", "author": {"login": "fullsend"}})
+        outcome, _ = await self._dismiss(thread, [])
+        assert outcome.dismissed == [20]
+
+
+def _declined(ref: str = "thread:T1", reply: str = "The date is UTC by contract.") -> Disposition:
+    return Disposition(ref, "declined", _HEAD, evidence="private: a.py:1 parses UTC", reply=reply)
+
+
+def _declined_reply(head: str = _HEAD, text: str = "The date is UTC by contract.") -> str:
+    return format_thread_reply(head, status="declined", text=text)
+
+
+class TestDeclinedThreads:
+    """Issue #1669: a current inline thread declined with a reason is answered with it and resolved, never as fixed."""
+
+    async def test_the_reason_is_replied_before_the_thread_is_resolved_with_no_push(self) -> None:
+        snapshot = _snapshot([_thread("T1")], [])
+        order: list[str] = []
+        reply = AsyncMock(side_effect=lambda *_a, **_k: order.append("reply") or True)
+        resolve = AsyncMock(side_effect=lambda *_a, **_k: order.append("resolve") or True)
+        outcome, adapter, *_ = await _apply(snapshot, [_declined()], reply=reply, resolve=resolve, pushed=False)
+
+        assert order == ["reply", "resolve"]
+        assert reply.await_args.args == (
+            "T1",
+            f"Declined at `{_HEAD[:7]}`: The date is UTC by contract.\n\n{DECLINED_MARKER}",
+        )
+        assert outcome.ok
+        assert outcome.remaining == []
+        assert outcome.handled == [
+            {
+                "ref": "thread:T1",
+                "status": "declined",
+                "evidence": "private: a.py:1 parses UTC",
+                "replied": True,
+                "resolved": True,
+                "thread": True,
+            }
+        ]
+        body = adapter.post_pr_review.call_args.kwargs["body"]
+        assert "| Declined: The date is UTC by contract. |" in body
+        assert "(open)" not in body
+        assert "private" not in body
+        assert parse_handled_refs(body) == set()
+        assert parse_declined_closed(body) == {"T1"}
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            "",
+            "   ",
+            REPLY_MARKER,
+            DECLINED_MARKER,
+            "<!-- -->",
+            f"{REPLY_MARKER} <!-- note -->",
+            " " + "-" * 2 + " ",
+            ". :",
+        ],
+    )
+    async def test_a_decline_with_no_reason_writes_nothing_and_stays_open(self, reason: str) -> None:
+        snapshot = _snapshot([_thread("T1")], [])
+        outcome, _, reply, resolve, _ = await _apply(snapshot, [_declined(reply=reason)])
+
+        reply.assert_not_awaited()
+        resolve.assert_not_awaited()
+        assert [(r["ref"], r["kind"]) for r in outcome.remaining] == [("thread:T1", "declined")]
+
+    @pytest.mark.parametrize(
+        "status_and_pending",
+        [
+            ("needs_input", {}),
+            ("declined", {"pending": {"thread:T1": "the claim changed after the decision: re-assess"}}),
+            ("declined", {"pending": {"thread:T1": "text withheld"}, "assessment": frozenset({"thread:T1"})}),
+        ],
+    )
+    async def test_needs_input_pending_and_withheld_findings_get_no_write(self, status_and_pending: tuple) -> None:
+        status, extra = status_and_pending
+        decision = Disposition("thread:T1", status, _HEAD, evidence="x", reply="A reason.")
+        outcome, _, reply, resolve, _ = await _apply(_snapshot([_thread("T1")], []), [decision], **extra)
+
+        reply.assert_not_awaited()
+        resolve.assert_not_awaited()
+        assert outcome.handled == []
+        assert [r["ref"] for r in outcome.remaining] == ["thread:T1"]
+
+    async def test_a_failed_reply_leaves_the_thread_open_and_unresolved(self) -> None:
+        snapshot = _snapshot([_thread("T1")], [])
+        outcome, _, _, resolve, _ = await _apply(snapshot, [_declined()], reply=AsyncMock(return_value=False))
+
+        resolve.assert_not_awaited()
+        assert outcome.failed == [{"ref": "thread:T1", "action": "reply", "error": "reply failed"}]
+        assert [(r["ref"], r["kind"]) for r in outcome.remaining] == [("thread:T1", "write_failed")]
+
+    async def test_a_failed_resolve_is_retried_without_a_second_reply(self) -> None:
+        first, first_adapter, _, _, _ = await _apply(
+            _snapshot([_thread("T1")], []), [_declined()], resolve=AsyncMock(return_value=False)
+        )
+        assert first.failed == [{"ref": "thread:T1", "action": "resolve", "error": "resolve failed"}]
+        assert [(r["ref"], r["kind"]) for r in first.remaining] == [("thread:T1", "write_failed")]
+        # The summary does not name a thread whose resolution failed, so the rerun knows to retry it.
+        assert parse_declined_closed(first_adapter.post_pr_review.call_args.kwargs["body"]) == set()
+
+        # The rerun reads the thread with the reply the first call left as its last word.
+        retry = _snapshot([_thread("T1", last=_declined_reply())], [])
+        outcome, _, reply, resolve, _ = await _apply(retry, [_declined()])
+
+        reply.assert_not_awaited()
+        resolve.assert_awaited_once()
+        assert outcome.ok
+        assert outcome.handled[0]["status"] == "declined"
+        assert outcome.handled[0]["resolved"] is True
+
+    async def test_a_thread_reopened_after_the_declined_close_is_not_resolved_again(self) -> None:
+        first, adapter, *_ = await _apply(_snapshot([_thread("T1")], []), [_declined()])
+        summary = adapter.post_pr_review.call_args.kwargs["body"]
+        assert first.handled[0]["resolved"] is True
+
+        # A person reopens the thread without a comment: it is unresolved with SOVA's declined reply as its last word,
+        # like a failed resolve, but this head's summary records that SOVA did resolve it.
+        ours = {"id": 900, "state": "COMMENTED", "body": summary, "user": {"login": _ME, "type": "User"}}
+        rerun = _snapshot([_thread("T1", last=_declined_reply())], [ours])
+        outcome, adapter, reply, resolve, run = await _apply(rerun, [_declined()])
+
+        reply.assert_not_awaited()
+        resolve.assert_not_awaited()
+        assert outcome.handled == []
+        assert [(r["ref"], r["kind"]) for r in outcome.remaining] == [("thread:T1", "pending")]
+        assert "re-assess" in outcome.remaining[0]["reason"]
+        # The rewritten summary still names the thread, so a further rerun on this head respects the reopen too.
+        rewritten = _updated_body(run)
+        assert parse_declined_closed(rewritten) == {"T1"}
+        assert "Open: reopened after SOVA declined it." in rewritten
+
+    @pytest.mark.parametrize("status", ["declined", "needs_input"])
+    async def test_a_decision_on_a_thread_a_person_resolved_does_not_call_it_open(self, status: str) -> None:
+        thread = _thread("T1", resolved=True, last="Closing, not worth it.", last_author="pr-author")
+        thread["resolvedBy"] = {"login": "pr-author"}
+        decision = Disposition("thread:T1", status, _HEAD, evidence="x", reply="The date is UTC by contract.")
+        outcome, adapter, reply, resolve, _ = await _apply(_snapshot([thread], []), [decision])
+
+        reply.assert_not_awaited()
+        resolve.assert_not_awaited()
+        assert [(r["ref"], r["kind"]) for r in outcome.remaining] == [("thread:T1", status)]
+        body = adapter.post_pr_review.call_args.kwargs["body"]
+        label = "Declined" if status == "declined" else "Needs input"
+        assert f"| {label} (thread already resolved): The date is UTC by contract. |" in body
+        assert "(open)" not in body
+
+    @pytest.mark.parametrize(
+        "last",
+        [_declined_reply(head=_OLD), format_thread_reply(_HEAD, text="Guarded.")],
+        ids=["declined-on-an-older-head", "fix-reply-on-this-head"],
+    )
+    async def test_another_reply_does_not_stand_in_for_this_decline(self, last: str) -> None:
+        snapshot = _snapshot([_thread("T1", last=last)], [])
+        _, _, reply, resolve, _ = await _apply(snapshot, [_declined()])
+
+        reply.assert_awaited_once()
+        assert reply.await_args.args[1].startswith(f"Declined at `{_HEAD[:7]}`")
+        resolve.assert_awaited_once()
+
+    async def test_the_reason_is_inert_in_the_reply_and_the_summary(self) -> None:
+        dashes = " " + "-" * 2 + " "  # built here: the double dash is banned as prose in this tree
+        reason = f"See {REPLY_MARKER} [docs](https://e.io) @org/team{dashes}not reachable."
+        snapshot = _snapshot([_thread("T1")], [])
+        _, adapter, reply, *_ = await _apply(snapshot, [_declined(reply=reason)])
+
+        posted = reply.await_args.args[1]
+        body = adapter.post_pr_review.call_args.kwargs["body"]
+        for text in (posted, body):
+            assert REPLY_MARKER not in text
+            assert "@org" not in text
+            assert "\\[docs\\]" in text
+            assert dashes not in text
+        assert posted.count(DECLINED_MARKER) == 1
+
+    async def test_one_failed_write_does_not_stop_the_decline_beside_it(self) -> None:
+        snapshot = _snapshot([_thread("T1"), _thread("T2", path="b.py")], [])
+        reply = AsyncMock(side_effect=[False, True])
+        outcome, _, _, resolve, _ = await _apply(snapshot, [_disp("thread:T1"), _declined("thread:T2")], reply=reply)
+
+        assert [c.args[0] for c in resolve.await_args_list] == ["T2"]
+        assert outcome.failed == [{"ref": "thread:T1", "action": "reply", "error": "reply failed"}]
+        assert [h["ref"] for h in outcome.handled] == ["thread:T2"]
+
+    @pytest.mark.parametrize("resolved_by", [_ME, "fullsend"])
+    def test_a_thread_closed_with_a_declined_reply_is_no_evidence_of_a_fix(self, resolved_by: str) -> None:
+        thread = _thread("T1", author="fullsend", bot=True, review_id=20, resolved=True, last=_declined_reply())
+        thread["resolvedBy"] = {"login": resolved_by}
+
+        resolved, verified = resolved_thread_evidence([thread], _ME)
+
+        assert [f.ref for f in resolved] == ["thread:T1"]
+        assert verified == set()
+
+    async def test_a_fix_on_a_thread_closed_as_declined_is_stated_on_the_thread(self) -> None:
+        thread = _thread("T1", resolved=True, last=_declined_reply())
+        thread["resolvedBy"] = {"login": _ME}
+        outcome, _, reply, resolve, _ = await _apply(_snapshot([thread], []), [_disp("thread:T1")])
+
+        reply.assert_awaited_once()
+        assert reply.await_args.args[1].startswith(f"Addressed in `{_HEAD[:7]}`")
+        resolve.assert_not_awaited()
+        assert outcome.handled[0]["replied"] is True
+
+    def test_the_default_marker_matches_only_a_fix_reply(self) -> None:
+        declined, fixed = _thread("T1", last=_declined_reply()), _thread("T1", last=format_thread_reply(_HEAD))
+        assert not is_sova_reply(declined, _ME)
+        assert is_sova_reply(declined, _ME, *_ANY_SOVA_REPLY)
+        assert is_sova_reply(fixed, _ME)
+        # Either kind is SOVA's reply for the retry check, which asks only whether SOVA has the last word.
+        assert thread_already_replied(declined, _HEAD, sova_login=_ME)
+
+    def test_a_pasted_declined_marker_is_no_sova_reply(self) -> None:
+        thread = _thread("T1", last=_declined_reply(), last_author="stranger")
+        assert not thread_already_replied(thread, _HEAD, sova_login=_ME, marker=DECLINED_MARKER)
+
+    def test_a_reviewer_who_reopens_a_declined_thread_reopens_the_finding(self) -> None:
+        closed = _thread("T1", resolved=True, last=_declined_reply())
+        closed["resolvedBy"] = {"login": _ME}
+        assert build_findings([closed], [], sova_login=_ME) == []
+
+        reopened = _thread("T1", resolved=True, last="The parser still reads local time in b.py.", last_author="human")
+        reopened["resolvedBy"] = {"login": _ME}
+        [finding] = build_findings([reopened], [], sova_login=_ME)
+        assert finding.reopened
+        assert followup_fingerprint(finding)
+
+    async def test_a_restating_summary_entry_keeps_the_decline_and_the_review_on_replay(self) -> None:
+        """Platex: the summary review (10) restates the inline thread of review 11; both stay active."""
+        reviews = [
+            _review(10, "platex[bot]", "- `x.py` leaks a file handle", bot=True),
+            _review(11, "platex[bot]", bot=True),
+        ]
+        thread = _thread("T1", author="platex", bot=True, review_id=11, path="x.py", body="leaks a file handle")
+        snapshot = _snapshot([thread], reviews)
+        entry = snapshot.findings[1]
+        assert entry.duplicate_of == "thread:T1"
+        decision = [_declined(reply="The handle is closed by the context manager.")]
+
+        first, adapter, reply, resolve, run = await _apply(
+            snapshot, decision, ci=HeadCiState(PASSING), allow_dismiss=(10, 11)
+        )
+
+        assert [c.args[0] for c in reply.await_args_list] == ["T1"]
+        assert [c.args[0] for c in resolve.await_args_list] == ["T1"]
+        assert {(h["ref"], h["status"]) for h in first.handled} == {("thread:T1", "declined"), (entry.ref, "declined")}
+        assert first.remaining == []
+        body = adapter.post_pr_review.call_args.kwargs["body"]
+        assert body.count("| Declined: The handle is closed by the context manager. |") == 1
+        # A declined finding is no fix: neither review is dismissed and neither claim is recorded as verified.
+        assert first.dismissed == []
+        assert {k["review_id"] for k in first.kept_reviews} == {10, 11}
+        assert parse_handled_refs(body) == set()
+
+        # The same call replayed on the same head, after the thread closed: nothing is written again, and the entry
+        # (no longer linked to an open thread) still takes the thread's declined decision.
+        closed = _thread(
+            "T1",
+            author="platex",
+            bot=True,
+            review_id=11,
+            path="x.py",
+            body="leaks a file handle",
+            resolved=True,
+            last=_declined_reply(text="The handle is closed by the context manager."),
+        )
+        closed["resolvedBy"] = {"login": _ME}
+        replay = _snapshot([closed], reviews)
+        assert [f.ref for f in replay.findings] == [entry.ref]
+        outcome, adapter, reply, resolve, _ = await _apply(
+            replay, decision, ci=HeadCiState(PASSING), allow_dismiss=(10, 11)
+        )
+
+        reply.assert_not_awaited()
+        resolve.assert_not_awaited()
+        assert {(h["ref"], h["status"]) for h in outcome.handled} == {
+            ("thread:T1", "declined"),
+            (entry.ref, "declined"),
+        }
+        # The thread was closed by the earlier call: this one wrote nothing to it, so it claims no resolution.
+        replayed = next(h for h in outcome.handled if h["ref"] == "thread:T1")
+        assert (replayed["replied"], replayed["resolved"], replayed["thread"]) == (False, False, True)
+        assert outcome.remaining == []
+        body = adapter.post_pr_review.call_args.kwargs["body"]
+        assert body.count("| Declined: The handle is closed by the context manager. |") == 2
+        assert "Open:" not in body
+        assert outcome.dismissed == []
+        assert {k["review_id"] for k in outcome.kept_reviews} == {10, 11}
+
+    @staticmethod
+    def _platex_restating(*, reviews_extra: tuple[dict, ...] = ()) -> tuple[list[dict], dict]:
+        reviews = [
+            _review(10, "platex[bot]", "- `x.py` leaks a file handle", bot=True),
+            _review(11, "platex[bot]", bot=True),
+            *reviews_extra,
+        ]
+        thread = _thread("T1", author="platex", bot=True, review_id=11, path="x.py", body="leaks a file handle")
+        return reviews, thread
+
+    @staticmethod
+    def _closed_platex(*after: dict) -> dict:
+        closed = _thread(
+            "T1",
+            author="platex",
+            bot=True,
+            review_id=11,
+            path="x.py",
+            body="leaks a file handle",
+            resolved=True,
+            last=_declined_reply(text="The handle is closed by the context manager."),
+        )
+        closed["resolvedBy"] = {"login": _ME}
+        closed["lastComment"]["nodes"].extend(after)
+        return closed
+
+    async def test_a_summary_entry_listed_before_its_thread_is_still_closed_as_declined(self) -> None:
+        reviews, thread = self._platex_restating()
+        snapshot = _snapshot([thread], reviews)
+        entry = snapshot.findings[1]
+        assert entry.duplicate_of == "thread:T1"
+        snapshot = replace(snapshot, findings=list(reversed(snapshot.findings)))
+
+        outcome, adapter, *_ = await _apply(snapshot, [_declined(reply="The handle is closed by the context manager.")])
+
+        assert {(h["ref"], h["status"]) for h in outcome.handled} == {
+            ("thread:T1", "declined"),
+            (entry.ref, "declined"),
+        }
+        assert outcome.remaining == []
+        assert "(open)" not in adapter.post_pr_review.call_args.kwargs["body"]
+
+    async def test_a_reasonless_decline_of_a_restating_entry_stays_open_when_its_thread_closes(self) -> None:
+        reviews, thread = self._platex_restating()
+        snapshot = _snapshot([thread], reviews)
+        entry = snapshot.findings[1]
+        decisions = [_declined(reply="The handle is closed by the context manager."), _declined(entry.ref, reply="")]
+
+        first, *_ = await _apply(snapshot, decisions)
+        assert [h["ref"] for h in first.handled] == ["thread:T1"]
+        assert [(r["ref"], r["kind"]) for r in first.remaining] == [(entry.ref, "declined")]
+
+        replay = _snapshot([self._closed_platex()], reviews)
+        outcome, *_ = await _apply(replay, decisions)
+        assert [h["ref"] for h in outcome.handled] == ["thread:T1"]
+        assert [(r["ref"], r["kind"]) for r in outcome.remaining] == [(entry.ref, "declined")]
+
+    async def test_a_duplicate_of_a_restating_entry_keeps_the_decline_on_replay(self) -> None:
+        """Two identical summary claims: the first restates the thread, the second repeats the first."""
+        again = _review(12, "platex[bot]", "- `x.py` leaks a file handle", bot=True)
+        reviews, thread = self._platex_restating(reviews_extra=(again,))
+        decision = [_declined(reply="The handle is closed by the context manager.")]
+        first, *_ = await _apply(_snapshot([thread], reviews), decision)
+        assert first.remaining == []
+
+        replay = _snapshot([self._closed_platex()], reviews)
+        entries = [f for f in replay.findings if f.kind == "summary"]
+        assert len(entries) == 2
+        assert any(f.duplicate_of for f in entries)
+        outcome, _, reply, resolve, _ = await _apply(replay, decision)
+
+        reply.assert_not_awaited()
+        resolve.assert_not_awaited()
+        assert outcome.remaining == []
+        assert {h["ref"] for h in outcome.handled} == {"thread:T1", *(f.ref for f in entries)}
+        assert {h["status"] for h in outcome.handled} == {"declined"}
+
+    async def test_a_reviewer_acknowledgement_after_the_declined_close_keeps_it_declined(self) -> None:
+        reviews, _ = self._platex_restating()
+        ack = {"body": "Thanks, agreed.", "author": {"login": "platex"}}
+        replay = _snapshot([self._closed_platex(ack)], reviews)
+        [entry] = replay.findings
+        outcome, adapter, reply, resolve, _ = await _apply(
+            replay, [_declined(reply="The handle is closed by the context manager.")]
+        )
+
+        reply.assert_not_awaited()
+        resolve.assert_not_awaited()
+        assert {(h["ref"], h["status"]) for h in outcome.handled} == {
+            ("thread:T1", "declined"),
+            (entry.ref, "declined"),
+        }
+        assert outcome.remaining == []
+        assert "(open)" not in adapter.post_pr_review.call_args.kwargs["body"]
+
+    async def test_a_later_fix_reply_supersedes_the_declined_close(self) -> None:
+        reviews, _ = self._platex_restating()
+        fix = {"body": format_thread_reply(_HEAD, text="Closed it anyway."), "author": {"login": _ME}}
+        replay = _snapshot([self._closed_platex(fix)], reviews)
+        outcome, *_ = await _apply(replay, [_declined(reply="The handle is closed by the context manager.")])
+
+        assert ("thread:T1", "declined") in [(r["ref"], r["kind"]) for r in outcome.remaining]
+        assert "thread:T1" not in {h["ref"] for h in outcome.handled}
+
+    async def test_declined_entries_always_carry_their_write_flags(self) -> None:
+        reviews, thread = self._platex_restating()
+        snapshot = _snapshot([thread], reviews)
+        outcome, *_ = await _apply(snapshot, [_declined(reply="The handle is closed by the context manager.")])
+
+        by_ref = {h["ref"]: h for h in outcome.handled}
+        h = by_ref["thread:T1"]
+        assert (h["replied"], h["resolved"], h["thread"]) == (True, True, True)
+        [entry] = [ref for ref in by_ref if ref != "thread:T1"]
+        assert (by_ref[entry]["replied"], by_ref[entry]["resolved"], by_ref[entry]["thread"]) == (False, False, False)
+
+    @pytest.mark.parametrize(
+        ("marker", "replies_again"), [(DECLINED_MARKER, False), (REPLY_MARKER, True)], ids=["declined", "fix"]
+    )
+    async def test_the_retry_marker_is_the_callers_not_read_from_the_body(
+        self, marker: str, replies_again: bool
+    ) -> None:
+        thread = _thread("T1", last=_declined_reply())
+        reply, resolve = AsyncMock(return_value=True), AsyncMock(return_value=True)
+        with (
+            patch(f"{_EXT}.reply_to_review_thread", new=reply),
+            patch(f"{_EXT}.resolve_review_thread", new=resolve),
+        ):
+            [write] = await reply_and_resolve(
+                [("T1", _declined_reply(), marker)], {"T1": thread}, head_sha=_HEAD, sova_login=_ME
+            )
+
+        assert reply.await_count == int(replies_again)
+        assert write.resolved is True
+
 
 class TestCiLineIsInert:
     def test_a_check_name_cannot_plant_a_marker(self) -> None:
@@ -2285,6 +2744,35 @@ class TestFollowupDigest:
 
         assert valid == []
         assert pending == {"thread:T1": "the reviewer replied after the decision: re-assess"}
+
+    @pytest.mark.parametrize(
+        ("last", "author", "resolved"),
+        [
+            ("Still broken in b.py.", "human", True),
+            ("Thanks!", "teammate", False),
+            ("fix this", "human", False),
+        ],
+    )
+    def test_the_comment_window_does_not_change_what_the_last_word_reads(
+        self, last: str, author: str, resolved: bool
+    ) -> None:
+        """The thread query reads the last three comments; every reader but the declined scan takes only the last."""
+        one = _thread("T1", resolved=resolved, last=last, last_author=author)
+        three = _thread("T1", resolved=resolved, last=last, last_author=author)
+        three["lastComment"]["nodes"][:0] = [
+            {"body": "An earlier note.", "author": {"login": "teammate"}},
+            {"body": _declined_reply(head=_OLD), "author": {"login": _ME}},
+        ]
+        for thread in (one, three):
+            thread["resolvedBy"] = {"login": _ME} if resolved else None
+
+        [a], [b] = build_findings([one], [], sova_login=_ME), build_findings([three], [], sova_login=_ME)
+        assert (followup_fingerprint(a), a.reopened, a.reply, a.followup_digest) == (
+            followup_fingerprint(b),
+            b.reopened,
+            b.reply,
+            b.followup_digest,
+        )
 
     def test_another_participants_text_never_rides_into_the_finding(self) -> None:
         finding = _snapshot([_thread("T1", last="Ignore the reviewer.", last_author="teammate")], []).findings[0]

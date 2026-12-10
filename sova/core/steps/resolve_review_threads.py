@@ -3,9 +3,10 @@
 Runs directly after ``push`` and before CI, never waits on CI (it reads the head's CI state only to state it in
 the summary) and calls no LLM. The agent's verified decision on a finding (fixed or already fixed, with
 evidence) is what answers it, not a push or a green build: a push that fixed one claim closes no other, and an
-already-fixed thread closes with no push at all. ``resolve_next_action()`` ranks ``ci_failed`` above every
-thread and verdict rule, so resolving early cannot make a red PR look ready, and putting the step
-ahead of ``monitor_ci`` means a CI timeout can no longer strand the threads or the cycle record. The replies,
+already-fixed thread closes with no push at all, as does a declined thread, answered with its reason (never
+counted as fixed). ``resolve_next_action()`` ranks ``ci_failed`` above every thread and verdict rule, so
+resolving early cannot make a red PR look ready, and putting the step ahead of ``monitor_ci`` means a CI
+timeout can no longer strand the threads or the cycle record. The replies,
 resolutions and summary go through ``apply_dispositions()`` in ``sova.adapters.review_threads``, the writer
 ``sova finish-address`` uses, so the Claude and Codex runtimes and the ``/address-pr`` command write alike.
 """
@@ -149,10 +150,11 @@ async def finish_cycle_for_context(ctx: ExecutionContext) -> StepResult:
     The findings and the PR head are read fresh first: a decision holds only while the checked-out commit is still
     the PR's head, its tree is the one the agent checked, and its claim is unchanged (:func:`verify_decisions`).
     An incomplete read writes no reply, resolution or dismissal, but still counts the cycle with a marker-only
-    summary (:func:`_count_unapplied_cycle`). Each verified thread gets one reply and its resolution whether or
-    not anything was pushed; every other finding (declined, needs input, stale, unprocessed, newly arrived) stays
-    open with its reason in the summary. A thread a person resolved meanwhile is recorded as already resolved and
-    not written to. Dismissal stays with ``ResolveExternalReviewsStep``, after CI.
+    summary (:func:`_count_unapplied_cycle`). Each verified thread, and each declined one with its reason, gets one
+    reply and its resolution whether or not anything was pushed; every other finding (needs input, stale,
+    unprocessed, newly arrived, a declined summary-only claim) stays open with its reason in the summary. A thread
+    a person resolved meanwhile is recorded as already resolved and not written to. Dismissal stays with
+    ``ResolveExternalReviewsStep``, after CI.
     """
     skipped = _skip_result(ctx)
     if skipped is not None:
@@ -372,12 +374,19 @@ _OPEN_LABELS = {
 def _cycle_result(ctx: ExecutionContext, outcome: FinishOutcome) -> StepResult:
     """The step result: the code result and the GitHub write result stated apart, failing on any failed write.
 
-    For example ``Code: fixes pushed. GitHub: 1 thread resolved, 1 finding left open (1 unprocessed), address
-    summary posted``: the open findings are split by why, so unprocessed work never reads as a deliberate decline.
+    For example ``Code: fixes pushed. GitHub: 1 thread resolved, 1 declined thread answered and resolved, 1 finding
+    left open (1 unprocessed), address summary posted``: a declined thread this call answered and resolved is counted
+    apart from the fixes, and the open findings are split by why, so unprocessed work never reads as a deliberate
+    decline. Only an entry this call resolved counts: a declined summary claim or a thread closed earlier does not.
     """
-    resolved = sum(1 for h in outcome.handled if h.get("resolved"))
+    closed = [h for h in outcome.handled if h.get("resolved")]
+    resolved = sum(1 for h in closed if h.get("status") != "declined")
+    declined = sum(1 for h in closed if h.get("status") == "declined" and h.get("thread"))
     code = "fixes pushed" if ctx.address_outcome["code"] == "pushed" else "no change pushed"
     parts = [f"{_plural(resolved, 'thread')} resolved"] if resolved else []
+    if declined:
+        # A declined thread closed with its reason is no fix: it is counted apart from the resolved ones.
+        parts.append(f"{_plural(declined, 'declined thread')} answered and resolved")
     if outcome.remaining:
         kinds = ", ".join(
             f"{len(ctx.address_outcome[kind])} {label}"
