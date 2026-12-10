@@ -2732,7 +2732,7 @@ class TestClaudeCodeProvider:
 
         mock_run.return_value = ShellResult(returncode=0, stdout=_make_cli_json(), stderr="")
 
-        await ClaudeCodeProvider().invoke("Review this diff", isolated=True)
+        await ClaudeCodeProvider().invoke("Review this diff", tools=False)
 
         call_args = mock_run.call_args[0]
         assert call_args[call_args.index("--system-prompt") + 1] == ISOLATED_SYSTEM_PROMPT
@@ -2749,8 +2749,8 @@ class TestClaudeCodeProvider:
         checkout = tmp_path / "checkout"
         checkout.mkdir()
 
-        await ClaudeCodeProvider().invoke("Review this diff", cwd=checkout, isolated=True)
-        await ClaudeCodeProvider().invoke("Review this diff", cwd=None, isolated=True)
+        await ClaudeCodeProvider().invoke("Review this diff", cwd=checkout, tools=False)
+        await ClaudeCodeProvider().invoke("Review this diff", cwd=None, tools=False)
 
         spawn_dirs = [Path(call.kwargs["cwd"]) for call in mock_run.call_args_list]
         assert spawn_dirs[0] == spawn_dirs[1]
@@ -2777,7 +2777,7 @@ class TestClaudeCodeProvider:
             patch.object(Path, "home", return_value=blocked_home),
             pytest.raises(ConfigurationError, match="Cannot create the isolated Claude CLI working directory"),
         ):
-            await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path, isolated=True)
+            await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path, tools=False)
 
         mock_run.assert_not_called()
 
@@ -2795,7 +2795,7 @@ class TestClaudeCodeProvider:
             patch.object(Path, "home", return_value=git_home),
             pytest.raises(ConfigurationError, match="inside the Git worktree.*XDG_CACHE_HOME"),
         ):
-            await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path, isolated=True)
+            await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path, tools=False)
 
         mock_run.assert_not_called()
 
@@ -2812,7 +2812,7 @@ class TestClaudeCodeProvider:
             patch.object(Path, "resolve", side_effect=PermissionError("denied")),
             pytest.raises(ConfigurationError, match="Cannot check whether"),
         ):
-            await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path, isolated=True)
+            await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path, tools=False)
 
         assert (tmp_path / "cache" / "sova" / "isolated-cwd").is_dir()
         mock_run.assert_not_called()
@@ -2827,9 +2827,9 @@ class TestClaudeCodeProvider:
         mock_run.return_value = ShellResult(returncode=0, stdout=_make_cli_json(), stderr="")
 
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg-cache"))
-        await ClaudeCodeProvider().invoke("Review this diff", isolated=True)
+        await ClaudeCodeProvider().invoke("Review this diff", tools=False)
         monkeypatch.setenv("XDG_CACHE_HOME", "relative/cache")
-        await ClaudeCodeProvider().invoke("Review this diff", isolated=True)
+        await ClaudeCodeProvider().invoke("Review this diff", tools=False)
 
         spawn_dirs = [Path(call.kwargs["cwd"]) for call in mock_run.call_args_list]
         assert spawn_dirs == [
@@ -2849,7 +2849,7 @@ class TestClaudeCodeProvider:
         monkeypatch.setenv("GIT_DIR", str(tmp_path / "repo" / ".git"))
         monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "repo"))
 
-        await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path, isolated=True)
+        await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path, tools=False)
         await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path)
 
         isolated_env, plain_env = (call.kwargs["env"] for call in mock_run.call_args_list)
@@ -2878,7 +2878,7 @@ class TestClaudeCodeProvider:
         client.reset_availability_cache()
         try:
             with patch.object(client, "_try_load_config", return_value=cfg) as mock_load:
-                await client.invoke("Review this diff", task_type="develop", cwd=project, isolated=True)
+                await client.invoke("Review this diff", task_type="develop", cwd=project, tools=False)
         finally:
             client.reset_availability_cache()
 

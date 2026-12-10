@@ -527,7 +527,7 @@ async def classify_findings(
             timeout=_CLASSIFY_TIMEOUT_S,
             max_budget_usd=_CLASSIFY_BUDGET_USD,
             system_prompt=SYSTEM_PROMPT,
-            isolated=True,
+            tools=False,
             untrusted_segments=(block,),
         )
     except Exception as exc:  # noqa: BLE001 (any provider failure is a failed classification, never "no repeats")

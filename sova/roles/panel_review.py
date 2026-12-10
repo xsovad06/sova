@@ -575,7 +575,7 @@ async def _review_call(
     on any hop of the model chain (``was_content_filtered()``), which has already offered the prompt to each
     model in ``agent.fallback_models`` (issue #1531).
 
-    The call is tool-free (``isolated=True``), which is what lets the guard score the embedded diff as
+    The call is tool-free (``tools=False``), which is what lets the guard score the embedded diff as
     data. Returns None when no attempt produced a parseable review, and the caller then reports the chunk
     unreviewed: an unparseable response is a review that did not happen, never a clean one. Before
     returning None it records why on ``state.last_call_failure``.
@@ -601,7 +601,7 @@ async def _review_call(
                 task_type=task_type,
                 cwd=request.cwd,
                 max_budget_usd=state.budget_remaining,
-                isolated=True,
+                tools=False,
                 untrusted_segments=(request.diff,),
             )
         except PromptInjectionError as exc:

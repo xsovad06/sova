@@ -404,7 +404,7 @@ class TestRecordPrRetro:
             ("F4", {"file": COMMON_MISTAKES_PATH, "label": "x or default"}),
         ]
         [segment] = invoke.call_args.kwargs["untrusted_segments"]
-        assert invoke.call_args.kwargs["isolated"] is True
+        assert invoke.call_args.kwargs["tools"] is False
         assert "first finding" in segment and segment in invoke.call_args.args[0]
 
     async def test_skips_a_recorded_pr_unless_forced(self) -> None:
