@@ -9,6 +9,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from sova.cli._project import resolve_cli_project
 from sova.utils.logging import get_logger
 
 logger = get_logger(component="cli.migrate")
@@ -41,7 +42,7 @@ def migrate_config(
     )
     from sova.config.loader import _deep_merge, _flatten_toml, _migrate_deprecated_keys
 
-    project_dir = Path(project).resolve() if project else Path.cwd().resolve()
+    project_dir = resolve_cli_project(Path(project) if project else None)
 
     toml_path = project_dir / "sova.toml"
     if not toml_path.exists():

@@ -20,6 +20,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from sova.cli._project import resolve_cli_project
 from sova.config.loader import load_config
 
 if TYPE_CHECKING:
@@ -118,7 +119,7 @@ def get_setting(
     # failure into "No configuration found": the actual validation error is what
     # tells the operator which key to repair.
     try:
-        cfg = load_config((project or Path.cwd()).resolve())
+        cfg = load_config(resolve_cli_project(project))
     except Exception as exc:  # noqa: BLE001 (a rejected config, unreadable TOML and a bad DB row all land here)
         _echo_config_error(exc)
         raise typer.Exit(code=1) from exc
@@ -177,7 +178,7 @@ def set_setting(
 
         value = sys.stdin.read().rstrip("\r\n")
 
-    project_dir = (project or Path.cwd()).resolve()
+    project_dir = resolve_cli_project(project)
     result = asyncio.run(update_config(project_dir, key=key, value=value))
 
     error = result.get("error")
