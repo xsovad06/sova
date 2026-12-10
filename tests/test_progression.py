@@ -1313,6 +1313,38 @@ class TestExecuteDecision:
         results = await engine.execute_decisions(decisions)
         assert results == []
 
+    @pytest.mark.asyncio
+    @patch("sova.config.registry.find_slug_for_path", return_value=None)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
+    async def test_unregistered_startup_project_starts_in_the_default_pool(
+        self, mock_start: AsyncMock, _slug: MagicMock
+    ) -> None:
+        """A single-project server's own project is often never registered: it starts with no slug, not an error."""
+        mock_start.return_value = {"run_id": 7}
+        engine = _make_engine()
+        decision = ProgressionDecision(issue_number=42, action=ProgressionAction.SPAWN_RESEARCHER, role="researcher")
+
+        with patch("sova.runs.pool.get_default_project_dir", return_value=engine._project_dir):
+            result = await engine.execute_decision(decision)
+
+        assert result == {"run_id": 7}
+        assert "slug" not in mock_start.await_args.kwargs
+
+    @pytest.mark.asyncio
+    @patch("sova.config.registry.find_slug_for_path", return_value=None)
+    @patch("sova.runs.lifecycle.start_agent", new_callable=AsyncMock)
+    async def test_unregistered_other_project_is_refused(
+        self, mock_start: AsyncMock, _slug: MagicMock, tmp_path: Path
+    ) -> None:
+        engine = _make_engine()
+        decision = ProgressionDecision(issue_number=42, action=ProgressionAction.SPAWN_RESEARCHER, role="researcher")
+
+        with patch("sova.runs.pool.get_default_project_dir", return_value=tmp_path / "other"):
+            result = await engine.execute_decision(decision)
+
+        assert result == {"error": f"Project path is not registered: {engine._project_dir}"}
+        mock_start.assert_not_awaited()
+
 
 # ---------------------------------------------------------------------------
 # SupervisorConfig
