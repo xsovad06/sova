@@ -17,6 +17,7 @@ jobs:
   gate:
     name: Fork PR Safety Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     # Only PRs from forks. A same-repo branch was pushed by someone (or a bot
     # such as Dependabot) with write access, and Dependabot's author_association
     # is NONE, so the association check alone would gate every dependency PR.

@@ -6,61 +6,45 @@ on:
   push:
     branches: [main]
 
+# A pull request's runs share one group per branch, and a newer push cancels the older run. A push to main is keyed
+# by its own commit instead (#1679): with one group for every push, a pending run was replaced as soon as another
+# push arrived, so some commits on main never got a run of their own and a break they carried went unreported.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.head_ref || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
+# Two jobs on a pull request, Static Checks and Python Tests (#1679). GitHub rounds every job up to a whole minute,
+# and these minutes are paid for: seven small jobs (path detection, static checks, Ruff, the wheel build, the
+# secrets scan, the invariants and a "Python Tests" aggregator) ran about 1.7 real minutes per run but counted as 7.
+# They now run as steps of one job, which also checks out and sets up Python once instead of five times.
+#
+# Both job names are REQUIRED status checks in the main-protection ruleset, which matches them by exact string, so
+# both must run and report on every event. Neither has a job-level condition that could skip it: a skipped
+# required check reads "Expected: waiting for status" forever and strands the pull request. A docs-only change still
+# runs both jobs; each skips its expensive steps and exits 0.
+#
+# Docs-only detection is DELTA-AWARE: besides asking whether the whole pull request is markdown (on a code-carrying
+# PR it never is), the detector compares the tree against the last successful run of this workflow on this branch,
+# so a markdown-only push on top of already-green code is free. See .github/scripts/detect-code-changes.sh for the
+# full contract. Every job that gates on it runs it itself (two short API calls), so neither has to wait for the
+# other and Python Tests starts as soon as the run does.
+#
+# The detector is fetched from the BASE branch via the contents API rather than read from a checkout: it only calls
+# `gh api`, so a checkout buys nothing. Under `pull_request` GitHub already resolves this whole workflow file from
+# the pull request's merge commit, so this is defense-in-depth against a fork quietly editing just the script, not
+# full immunity; no job here touches a secret beyond the read-only GITHUB_TOKEN. A fetch failure (the script's own
+# introducing PR, a rename) falls back to the full suite. Real work is skipped ONLY on an explicit 'false': a failed
+# detector leaves the output empty, so every gated step runs (fail-open).
 jobs:
-  # Decide whether this run needs the expensive suite. Expensive jobs
-  # (Python Lint, Python Tests, Integration Test) gate their real work on
-  # this so a documentation push does not burn CI minutes.
-  #
-  # Detection is DELTA-AWARE: it is not enough to ask whether the whole pull
-  # request is documentation (on a code-carrying PR it never is, so that
-  # question alone made every docs amend re-run the full suite). The detector
-  # also compares against the last successful run of this workflow on this
-  # branch, so a markdown-only push on top of already-green code is free.
-  # See .github/scripts/detect-code-changes.sh for the full contract.
-  #
-  # These jobs are REQUIRED status checks in the main-protection ruleset,
-  # so they must always run and report success. On a docs-only change the
-  # job still runs, skips its expensive steps, and exits 0 so the required
-  # check is satisfied without doing redundant work. A blanket
-  # paths-ignore would instead skip the job entirely, leaving the required
-  # check pending forever and blocking the merge.
-  changes:
-    name: Detect Changed Paths
+  checks:
+    name: Static Checks
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 20
     permissions:
       contents: read
       pull-requests: read
       actions: read
-    outputs:
-      # "true" when this run needs the expensive suite. "false" only on
-      # positive evidence that nothing but markdown is at stake, either
-      # across the whole pull request or since the last successful run of
-      # this workflow on this branch. Every failure path yields "true".
-      code: ${{ steps.decide.outputs.code }}
-      reason: ${{ steps.decide.outputs.reason }}
     steps:
-      # Fetch the detector script itself from the BASE branch via the
-      # contents API, rather than a full checkout at the base SHA: the script
-      # only ever calls `gh api` (see its own header comment), so a full
-      # working-tree checkout buys nothing. This trigger is `pull_request`,
-      # not `pull_request_target`, so the base-branch fetch is only
-      # defense-in-depth against a narrow tampering vector (a fork PR quietly
-      # editing just the script), not full
-      # immunity: under `pull_request`, GitHub already resolves this entire
-      # workflow file from the fork's own head ref, so a fork PR can edit any
-      # part of this job, including the `if:` gates below. That is the
-      # existing security model for every `pull_request`-triggered job in
-      # this file (none of them touch secrets or gain write access), not a
-      # gap introduced here.
-      #
-      # A fetch failure (this script's own introducing PR, before it exists
-      # on the base branch; a future PR that renames or deletes it) falls
-      # back to the full suite rather than failing the job outright.
       - name: Fetch the detector from the base branch
         id: fetch-detector
         env:
@@ -69,7 +53,8 @@ jobs:
         run: |
           set -euo pipefail
           dest="${RUNNER_TEMP}/detect-code-changes.sh"
-          if gh api               "repos/${{ github.repository }}/contents/.github/scripts/detect-code-changes.sh?ref=${BASE_SHA}"               --jq '.content' | base64 -d > "$dest"; then
+          if gh api "repos/${{ github.repository }}/contents/.github/scripts/detect-code-changes.sh?ref=${BASE_SHA}" \
+              --jq '.content' | base64 -d > "$dest"; then
             chmod +x "$dest"
             echo "path=$dest" >> "$GITHUB_OUTPUT"
           else
@@ -97,23 +82,48 @@ jobs:
           fi
           "$DETECTOR" detect >> "$GITHUB_OUTPUT"
 
-  lint-static:
-    name: Static Checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
+      # One checkout serves every step: full history for gitleaks and the diff-based invariants, tags for
+      # setuptools-scm (a tagless clone builds the 0.0.0.dev0 fallback the wheel step rejects). On a pull request it
+      # is the merge commit, as each of the separate jobs checked out before.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
+      # The diff-based invariants compare against origin/main and fail when it cannot be resolved (#1679), so a
+      # failed fetch fails here, by name, instead of eleven times further down.
+      - name: Fetch base branch
+        run: git fetch origin +main:refs/remotes/origin/main
+
+      # Every check below is independent of the others: `!cancelled()` lets each one run and report its own result
+      # after an earlier one failed, so one red step does not hide another. The job fails if any of them did. A step
+      # that needs an earlier setup step names that step's outcome instead.
+
+      # Pinned, not the runner image's copy or apt's (#1679): a new ShellCheck release could otherwise turn this
+      # required check red with no commit. ShellCheck publishes no checksum file; the hash was computed from the
+      # release asset when the version was pinned. Bump both together.
       - name: Install ShellCheck
-        run: sudo apt-get install -y shellcheck
-
-      - name: Run ShellCheck on bash scripts
+        id: shellcheck
+        env:
+          SHELLCHECK_VERSION: "0.11.0"
+          SHELLCHECK_SHA256: "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198"
         run: |
-          shellcheck --severity=warning \
-            invariants/*.sh \
-            .github/scripts/*.sh
+          set -euo pipefail
+          url="https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          curl -sSfL "$url" -o /tmp/shellcheck.tar.xz
+          echo "${SHELLCHECK_SHA256}  /tmp/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/shellcheck.tar.xz -C /tmp
+          sudo install -m 0755 "/tmp/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" /usr/local/bin/shellcheck
+          shellcheck --version
+
+      # `make test-bash` runs `make lint-bash` (ShellCheck on invariants/, .github/scripts/ and sova/git/scripts/,
+      # as `make lint` does locally), then fails if any script under invariants/ or .github/scripts/ fails --help.
+      - name: ShellCheck and --help on bash scripts
+        if: ${{ !cancelled() && steps.shellcheck.outcome == 'success' }}
+        run: make test-bash
 
       - name: Check executable permissions
+        if: ${{ !cancelled() }}
         run: |
           errors=0
           for f in invariants/*.sh .github/scripts/*.sh; do
@@ -129,16 +139,18 @@ jobs:
           echo "All scripts have correct permissions"
 
       - name: Syntax-check dashboard JavaScript
+        if: ${{ !cancelled() }}
         # Node ships on ubuntu-latest; the target fails if it is ever missing instead of passing silently.
         run: make lint-js
 
-      # The whole-tree scans left the pytest suite (issue #1191). "Static Checks" is a required
-      # status check on main and the "Invariants" job is not, so running them here as well keeps
-      # a whole-tree violation merge-blocking, as it was when they ran inside "Python Tests".
+      # The whole-tree scans left the pytest suite (issue #1191). The diff mode of the invariants below checks only
+      # lines a branch adds; these check every tracked file, so an occurrence no change touches cannot survive.
       - name: Run whole-tree invariant scans
+        if: ${{ !cancelled() }}
         run: make lint-tree
 
       - name: Check YAML frontmatter in all commands
+        if: ${{ !cancelled() }}
         run: |
           errors=0
           for f in sova/commands/data/commands/*.md; do
@@ -165,250 +177,98 @@ jobs:
           fi
           echo "All $(find sova/commands/data/commands -name '*.md' | wc -l | tr -d ' ') commands have valid frontmatter"
 
-  python-lint:
-    name: Python Lint
-    needs: changes
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Documentation-only change (skipping lint)
-        if: needs.changes.outputs.code == 'false'
-        run: echo "No Python touched (${{ needs.changes.outputs.reason }}). Reporting success without re-running Ruff."
+      # Secrets scanning runs on EVERY change, docs-only included: a leaked credential in a markdown file is still a
+      # leak. It scans git history via `gitleaks git`, matching the pre-push hook.
+      #
+      # The tarball's checksum is verified before it is extracted: TLS authenticates the connection to GitHub, not
+      # that the release asset is the one gitleaks published. Bump GITLEAKS_SHA256 with GITLEAKS_VERSION; read it
+      # from the release's `gitleaks_<version>_checksums.txt`.
+      - name: Install gitleaks
+        id: gitleaks
+        if: ${{ !cancelled() }}
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL "$url" -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.code != 'false'
+      - name: Run gitleaks
+        if: ${{ !cancelled() && steps.gitleaks.outcome == 'success' }}
+        run: gitleaks git . --log-opts="HEAD" --no-banner --redact --config .gitleaks.toml
+
+      - name: Run invariant checks
+        if: ${{ !cancelled() }}
+        run: |
+          errors=0
+          for script in invariants/*.sh; do
+            name=$(basename "$script" .sh)
+            echo "--- $name ---"
+            if bash "$script" . main; then
+              echo "  PASS"
+            else
+              echo "  FAIL"
+              errors=$((errors + 1))
+            fi
+          done
+          if [ "$errors" -gt 0 ]; then
+            echo "=== $errors invariant(s) failed ==="
+            exit 1
+          fi
+          echo "=== All invariants passed ==="
+
+      # From here on, only a change that is not documentation-only: Ruff, the import contract and the wheel.
+      - name: Documentation-only change (skipping lint and the wheel)
+        if: steps.decide.outputs.code == 'false'
+        run: echo "No code touched (${{ steps.decide.outputs.reason }}). Skipping Ruff, the import contract and the wheel."
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: needs.changes.outputs.code != 'false'
+        id: python
+        if: ${{ !cancelled() && steps.decide.outputs.code != 'false' }}
         with:
           python-version: "3.12"
-
-      # import-linter and its graph builder grimp are pinned to the versions locked in uv.lock: the contract
-      # relies on version-specific semantics (":" sibling layers, unmatched ignore alerting, function-level
-      # import edges). Bump both together with `uv lock`; tests/test_import_baseline.py checks they agree.
-      - name: Install Ruff and import-linter
-        if: needs.changes.outputs.code != 'false'
-        run: pip install ruff 'import-linter==2.17' 'grimp==3.20'
-
-      - name: Ruff check
-        if: needs.changes.outputs.code != 'false'
-        run: ruff check sova/ tests/
-
-      - name: Ruff format check
-        if: needs.changes.outputs.code != 'false'
-        run: ruff format --check sova/ tests/
-
-      # The layers contract lives in pyproject.toml ([tool.importlinter]); `make lint` runs the same command.
-      - name: Import layering contract
-        if: needs.changes.outputs.code != 'false'
-        run: lint-imports
-
-  # Real work is skipped ONLY on an explicit docs-only signal
-  # (needs.changes.outputs.code == 'false'). If the `changes` gate is skipped
-  # or fails, its output is empty (not 'false'), so the suite runs (fail-open).
-  # The job-level `if` uses always() so a failed `needs: changes` does not skip
-  # the whole job (a skipped required check would strand the PR forever).
-  #
-  # Runs on push to main too (not just pull_request), uploading its
-  # coverage-xml artifact: sonarcloud.yml's workflow_run trigger (#1187)
-  # consumes that artifact instead of re-running the suite itself, so a push
-  # to main needs this job's artifact just as much as a PR does.
-  #
-  # Matrixed over Python 3.12 and 3.14, but only on a push to main: a pull
-  # request keeps the single 3.12 leg. A pull request triggers CI several
-  # times (4.4 on average in December 2026), the 3.14 leg was 28% of all
-  # runner-minutes, and it failed on its own once in 289 pull request runs
-  # (#1695); local checks already run on 3.14. A 3.14-only break therefore
-  # shows up on the push to main, where main-red-alert reports it, instead of
-  # being paid for on every push to every PR. GitHub appends
-  # "(<matrix value>)" to a matrixed job's own check
-  # name, which would silently rename the "Python Tests" required status
-  # check the main-protection ruleset matches by exact string and strand
-  # every PR on "Expected: waiting for status". `python-test` below is a
-  # separate, unmatrixed aggregator that alone keeps the "Python Tests" name
-  # and required-check identity; this job does the real work under its own,
-  # deliberately different name.
-  #
-  # Each leg's `coverage` field names the one leg that measures coverage and
-  # uploads coverage.xml (3.12); the test step, the marker and the upload all
-  # read that field, so moving coverage to another leg is a one-field edit.
-  # The JSON carries no space after a colon, which would end the YAML plain scalar.
-  python-test-matrix:
-    name: Python Tests (py${{ matrix.python-version }})
-    needs: changes
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '[{"python-version":"3.12","coverage":true},{"python-version":"3.14","coverage":false}]' || '[{"python-version":"3.12","coverage":true}]') }}
-    steps:
-      - name: Documentation-only change (skipping tests)
-        if: needs.changes.outputs.code == 'false'
-        run: echo "Documentation-only change (${{ needs.changes.outputs.reason }}). Reporting success without re-running tests."
-
-      # Pinned to the PR HEAD, not the default `pull_request` checkout (the
-      # synthetic merge commit), because sonarcloud.yml analyzes
-      # workflow_run.head_sha, which is the PR head. Measuring coverage on the
-      # merge tree and reporting it against the head tree hands Sonar line
-      # numbers from a revision it never analyzed, so coverage lands on the
-      # wrong lines (or no lines) whenever main has moved under the PR. The
-      # merge-result signal this gives up is not recovered before merge: the
-      # `main-protection` ruleset deliberately keeps
-      # strict_required_status_checks_policy off (see detect-code-changes.sh's
-      # header comment), so a PR that is only behind main merges as it stands.
-      # It is recovered after merge instead, by this same job running on the
-      # push to main, where a semantic conflict between two individually
-      # green PRs shows up as a red main. python-lint and integration still
-      # check out the merge commit;
-      # only python-test-matrix needs the head tree, since it is the only job
-      # whose output (coverage.xml) sonarcloud.yml consumes against that exact
-      # SHA. On a push to main there is no pull_request payload and this
-      # resolves to github.sha, the default.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.code != 'false'
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          # Release tags, so test_changelog_release_is_not_behind_the_latest_tag has a tag to compare
-          # (a default checkout fetches none and the test would always skip).
-          fetch-tags: true
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: needs.changes.outputs.code != 'false'
-        with:
-          python-version: ${{ matrix.python-version }}
           cache: 'pip'
 
-      # Install exactly the versions pinned in uv.lock rather than whatever is
-      # newest inside pyproject.toml's ranges today, so a third-party release
-      # cannot change what CI tests without a commit. uv only turns the lock
-      # into a pip constraints file; pip still does the install. --locked fails
-      # this step when uv.lock is stale against pyproject.toml, so a dependency
-      # edit cannot land without regenerating the lock (`uv lock`).
-      - name: Install package
-        if: needs.changes.outputs.code != 'false'
+      # Ruff, import-linter and grimp come from the same uv.lock constraints the test job installs from, so a new
+      # Ruff release cannot turn this required check red with no commit (#1679). import-linter and grimp are named
+      # with their locked versions as well: the layers contract relies on version-specific semantics (":" sibling
+      # layers, unmatched ignore alerting, function-level import edges); tests/test_import_baseline.py checks they
+      # agree with uv.lock. `build` is not in the lock, so it carries its own pin.
+      - name: Install lint and build tools
+        id: tools
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
         run: |
           python -m pip install "uv==0.13.5"
           uv export --locked --extra dev --no-emit-project --no-hashes --format requirements.txt \
             -o "$RUNNER_TEMP/constraints.txt"
-          pip install -c "$RUNNER_TEMP/constraints.txt" -e ".[dev]"
+          pip install -c "$RUNNER_TEMP/constraints.txt" ruff 'import-linter==2.17' 'grimp==3.20' 'build==1.6.1'
 
-      # Shard across every runner core and use the sys.monitoring coverage core
-      # (Python 3.12+, valid because no branch coverage is configured): measured
-      # 11% overhead against 47% for the default tracer, at a line rate within
-      # half a point of it. The 60s per-test cap restates pyproject's global
-      # timeout. `make test-ci` is the single source of truth for this
-      # invocation (see AGENTS.md's "CI test invocation"), so both matrix legs
-      # run the same tests, markers and gates by construction. Only the leg
-      # with `coverage: true` measures coverage: its coverage.xml is the one
-      # uploaded below, and TEST_CI_COVERAGE= drops just the coverage flags on
-      # the other leg (the measurements behind that are in #1622's PR).
-      # SOVA_TEST_DURATION_BUDGET fails any test whose setup, call and (when the
-      # next test shares its module or class) teardown time exceeds it unless it
-      # is marked `slow`; a breach shows as a teardown ERROR (tests/duration_budget.py,
-      # docs/testing-guidelines.md "Duration Budget"). It is
-      # set here only: local timings swing with whatever else the machine runs.
-      # 8s sits well above the slowest unmarked test on a runner (about 3s).
-      - name: Run tests
-        if: needs.changes.outputs.code != 'false'
-        env:
-          SOVA_TEST_DURATION_BUDGET: "8"
-        run: make test-ci ${{ !matrix.coverage && 'TEST_CI_COVERAGE=' || '' }}
+      - name: Ruff check
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: ruff check sova/ tests/
 
-      # On a documentation-only change no tests ran, so there is no
-      # coverage.xml. The artifact is still published, carrying this marker
-      # instead: sonarcloud.yml's required check has to tell "CI deliberately
-      # produced no coverage" apart from "the coverage artifact could not be
-      # downloaded", and the absence of an artifact cannot distinguish them.
-      # Without the marker, an expired or failed download reported the quality
-      # gate as green without SonarCloud having run at all. Restricted to the
-      # coverage leg, like the upload below: the artifact is scoped to the whole
-      # workflow run, not to one job, so a second leg publishing the same
-      # `coverage-xml` name would collide with the first.
-      - name: Write the no-coverage marker (documentation-only change)
-        if: needs.changes.outputs.code == 'false' && matrix.coverage
-        env:
-          REASON: ${{ needs.changes.outputs.reason }}
-        run: echo "$REASON" > no-coverage.marker
+      - name: Ruff format check
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: ruff format --check sova/ tests/
 
-      # if-no-files-found: error, not ignore. Neither path existing means the
-      # test step ran and produced no coverage.xml, which is a real failure
-      # that must not reach the scan job as a silent "docs-only" success.
-      #
-      # Gated to the coverage leg only (see the marker step above), never on the
-      # detector: a failing "Run tests" on that leg still
-      # reaches this step with nothing to upload, and `if-no-files-found:
-      # error` is what turns that into the real failure, exactly as before
-      # the matrix. A failing python-test-matrix job reports job conclusion
-      # != success, which sonarcloud.yml's `CI_CONCLUSION != "success"` check
-      # catches before it ever looks at whether the artifact downloaded.
-      - name: Upload coverage report
-        if: matrix.coverage
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage-xml
-          path: |
-            coverage.xml
-            no-coverage.marker
-          if-no-files-found: error
-
-  # Unmatrixed aggregator that owns the "Python Tests" required-check
-  # identity (see python-test-matrix's own comment for why the matrixed job
-  # cannot hold that name itself). `if: always()` so it still runs and
-  # reports even when python-test-matrix is skipped or fails, the same
-  # fail-open contract every other required job follows; it reports the
-  # matrix job's own aggregate result rather than re-deriving pass/fail.
-  python-test:
-    name: Python Tests
-    needs: python-test-matrix
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Check matrix result
-        run: |
-          result="${{ needs.python-test-matrix.result }}"
-          if [ "$result" != "success" ]; then
-            echo "::error::python-test-matrix result was '$result'"
-            exit 1
-          fi
-          echo "python-test-matrix succeeded"
-
-  integration:
-    name: Integration Test
-    needs: changes
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Documentation-only change (skipping integration test)
-        if: needs.changes.outputs.code == 'false'
-        run: echo "Documentation-only change (${{ needs.changes.outputs.reason }}). Reporting success without re-running integration."
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.code != 'false'
-        with:
-          # setuptools-scm derives the version from the nearest tag; a shallow,
-          # tagless clone builds the 0.0.0.dev0 fallback the step below rejects.
-          fetch-depth: 0
-          fetch-tags: true
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: needs.changes.outputs.code != 'false'
-        with:
-          python-version: "3.12"
-          cache: 'pip'
+      # The layers contract lives in pyproject.toml ([tool.importlinter]); `make lint` runs the same command.
+      - name: Import layering contract
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: lint-imports
 
       - name: Build wheel
-        if: needs.changes.outputs.code != 'false'
-        run: |
-          python -m pip install --upgrade build
-          python -m build --wheel
+        id: wheel
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: python -m build --wheel
 
       - name: Install wheel into an isolated venv
-        if: needs.changes.outputs.code != 'false'
+        id: install-wheel
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
         run: |
           # A dedicated venv, not the runner's own Python, so this installs and
           # tests the actual built wheel rather than silently reusing an
@@ -419,13 +279,13 @@ jobs:
           echo "/tmp/sova-wheel-venv/bin" >> "$GITHUB_PATH"
 
       - name: Verify CLI entrypoint
-        if: needs.changes.outputs.code != 'false'
+        if: ${{ !cancelled() && steps.install-wheel.outcome == 'success' }}
         run: |
           sova --version
           sova --help
 
       - name: Verify the built version is a real one
-        if: needs.changes.outputs.code != 'false'
+        if: ${{ !cancelled() && steps.install-wheel.outcome == 'success' }}
         run: |
           # From /tmp so the installed wheel answers, not the checkout. A
           # 0.0.0* version is setuptools-scm's fallback: the build saw no tag,
@@ -440,7 +300,7 @@ jobs:
           esac
 
       - name: Verify packaged resources ship in the wheel
-        if: needs.changes.outputs.code != 'false'
+        if: ${{ !cancelled() && steps.install-wheel.outcome == 'success' }}
         run: |
           # Resolved from outside the checkout: `python -c` puts the current
           # directory on sys.path, so running this from the repo root would
@@ -486,7 +346,7 @@ jobs:
           exit "$status"
 
       - name: Install into a test repo
-        if: needs.changes.outputs.code != 'false'
+        if: ${{ !cancelled() && steps.install-wheel.outcome == 'success' }}
         run: |
           tmp=$(mktemp -d)
           git init "$tmp/test-project"
@@ -520,91 +380,221 @@ jobs:
 
           echo "Integration test passed"
 
-  # Secrets scanning runs on EVERY change (including docs-only PRs). A leaked
-  # credential in a markdown file is still a leak. Not gated on the `changes`
-  # job. Scans git history via `gitleaks git`, matching the pre-push hook.
-  secrets-scan:
-    name: Secrets Scan
+  # Runs on push to main too, uploading its coverage-xml artifact: sonarcloud.yml's workflow_run trigger (#1187)
+  # consumes that artifact instead of re-running the suite itself.
+  #
+  # Matrixed over Python 3.12 and 3.14, but only on a push to main: a pull request keeps the single 3.12 leg. A pull
+  # request triggers CI several times (4.4 on average in December 2026), the 3.14 leg was 28% of all runner-minutes,
+  # and it failed on its own once in 289 pull request runs (#1695); local checks already run on 3.14. A 3.14-only
+  # break therefore shows up on the push to main, where main-red-alert reports it.
+  #
+  # The job name references the matrix, so GitHub uses it as written instead of appending "(<matrix values>)": the
+  # 3.12 leg is named exactly "Python Tests", the required status check, on every event, and the 3.14 leg gets a name
+  # of its own (#1679). That replaces the unmatrixed aggregator job that used to hold the required name.
+  #
+  # Each leg's `coverage` field names the one leg that measures coverage and uploads coverage.xml (3.12); the test
+  # step, the marker and the upload all read that field, so moving coverage to another leg is a one-field edit.
+  # The JSON carries no space after a colon, which would end the YAML plain scalar.
+  python-test:
+    name: ${{ matrix.python-version == '3.12' && 'Python Tests' || format('Python Tests (py{0})', matrix.python-version) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '[{"python-version":"3.12","coverage":true},{"python-version":"3.14","coverage":false}]' || '[{"python-version":"3.12","coverage":true}]') }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0  # full history so gitleaks git can scan all commits
-
-      # Checksum verified (not just downloaded over TLS) before the tarball is
-      # ever extracted: TLS authenticates the connection to GitHub, not that
-      # the release asset itself is the one gitleaks actually published. A
-      # mismatch fails the job (`sha256sum -c -`'s own exit code), matching
-      # this repo's fail-closed convention elsewhere (see bash-patterns.md).
-      # The hash must be bumped alongside GITLEAKS_VERSION on every upgrade;
-      # read it from https://github.com/gitleaks/gitleaks/releases, asset
-      # `gitleaks_<version>_checksums.txt`.
-      - name: Install gitleaks
+      - name: Fetch the detector from the base branch
+        id: fetch-detector
         env:
-          GITLEAKS_VERSION: "8.30.1"
-          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
         run: |
           set -euo pipefail
-          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          curl -sSfL "$url" -o /tmp/gitleaks.tar.gz
-          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
-          sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
-          gitleaks version
-
-      - name: Run gitleaks
-        run: gitleaks git . --log-opts="HEAD" --no-banner --redact --config .gitleaks.toml
-
-  invariants:
-    name: Invariants
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Fetch base branch
-        run: git fetch origin main:refs/remotes/origin/main || true
-
-      - name: Run invariant checks
-        run: |
-          errors=0
-          for script in invariants/*.sh; do
-            name=$(basename "$script" .sh)
-            echo "--- $name ---"
-            if bash "$script" . main; then
-              echo "  PASS"
-            else
-              echo "  FAIL"
-              errors=$((errors + 1))
-            fi
-          done
-          if [ "$errors" -gt 0 ]; then
-            echo "=== $errors invariant(s) failed ==="
-            exit 1
+          dest="${RUNNER_TEMP}/detect-code-changes.sh"
+          if gh api "repos/${{ github.repository }}/contents/.github/scripts/detect-code-changes.sh?ref=${BASE_SHA}" \
+              --jq '.content' | base64 -d > "$dest"; then
+            chmod +x "$dest"
+            echo "path=$dest" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::detector unavailable, running the full suite"
+            echo "path=" >> "$GITHUB_OUTPUT"
           fi
-          echo "=== All invariants passed ==="
 
-      # The diff mode above checks only lines a branch adds; these check every
-      # tracked file, so an occurrence no change touches cannot survive either.
-      # `make lint-tree` runs the same scans, which is how `make lint` and
-      # `make check` cover them locally (issue #1191 moved them out of pytest).
-      - name: Run whole-tree invariant scans
-        run: make lint-tree
+      # On a docs-only verdict the detector also writes the markdown paths it judged to DOC_PATHS_FILE, and the
+      # step passes that file on as `doc_paths` when it is not empty: those paths select the tests that read them.
+      - name: Detect code changes
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_BRANCH: ${{ github.head_ref }}
+          WORKFLOW_FILE: ci.yml
+          DETECTOR: ${{ steps.fetch-detector.outputs.path }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DETECTOR" ] || [ ! -x "$DETECTOR" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "reason=detector-unavailable" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          export DOC_PATHS_FILE="${RUNNER_TEMP}/doc-paths.txt"
+          "$DETECTOR" detect >> "$GITHUB_OUTPUT"
+          if [ -s "$DOC_PATHS_FILE" ]; then
+            echo "doc_paths=$DOC_PATHS_FILE" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Documentation-only change (skipping the full suite)
+        if: steps.decide.outputs.code == 'false'
+        run: echo "Documentation-only change (${{ steps.decide.outputs.reason }}). Running only the tests that read the changed docs."
+
+      # Pinned to the PR HEAD, not the default `pull_request` checkout (the synthetic merge commit), because
+      # sonarcloud.yml analyzes workflow_run.head_sha, which is the PR head. Measuring coverage on the merge tree and
+      # reporting it against the head tree hands Sonar line numbers from a revision it never analyzed. The
+      # merge-result signal this gives up is not recovered before merge: the `main-protection` ruleset deliberately
+      # keeps strict_required_status_checks_policy off (see detect-code-changes.sh's header comment), so a PR that is
+      # only behind main merges as it stands. It is recovered after merge, by this job running on the push to main,
+      # where a semantic conflict between two individually green PRs shows up as a red main. On a push to main there
+      # is no pull_request payload and this resolves to github.sha, the default.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.decide.outputs.code != 'false' || steps.decide.outputs.doc_paths != ''
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Release tags, so test_changelog_release_is_not_behind_the_latest_tag has a tag to compare
+          # (a default checkout fetches none and the test would always skip).
+          fetch-tags: true
+
+      # A docs-only change skips the suite, but some tests read repository docs: tests/test_instruction_surface_budget.py
+      # caps AGENTS.md, CLAUDE.md and .claude/rules/*.md, and others check a doc's headings. The selector `make
+      # check-fast` uses maps each changed doc to the test files that name it (#1679); most docs select none.
+      # The runner's own python3 runs it (standard library only), so a doc no test names costs no Python setup.
+      - name: Select the tests that read the changed docs
+        id: doc-tests
+        if: steps.decide.outputs.code == 'false' && steps.decide.outputs.doc_paths != ''
+        env:
+          DOC_PATHS: ${{ steps.decide.outputs.doc_paths }}
+        run: |
+          set -euo pipefail
+          python3 scripts/affected_tests.py --files "$DOC_PATHS" > "$RUNNER_TEMP/doc-tests.txt"
+          if [ -s "$RUNNER_TEMP/doc-tests.txt" ]; then
+            echo "selected=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.decide.outputs.code != 'false' || steps.doc-tests.outputs.selected == 'true'
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: 'pip'
+
+      # Install exactly the versions pinned in uv.lock rather than whatever is
+      # newest inside pyproject.toml's ranges today, so a third-party release
+      # cannot change what CI tests without a commit. uv only turns the lock
+      # into a pip constraints file; pip still does the install. --locked fails
+      # this step when uv.lock is stale against pyproject.toml, so a dependency
+      # edit cannot land without regenerating the lock (`uv lock`).
+      - name: Install package
+        if: steps.decide.outputs.code != 'false' || steps.doc-tests.outputs.selected == 'true'
+        run: |
+          python -m pip install "uv==0.13.5"
+          uv export --locked --extra dev --no-emit-project --no-hashes --format requirements.txt \
+            -o "$RUNNER_TEMP/constraints.txt"
+          pip install -c "$RUNNER_TEMP/constraints.txt" -e ".[dev]"
+
+      # Shard across every runner core and use the sys.monitoring coverage core
+      # (Python 3.12+, valid because no branch coverage is configured): measured
+      # 11% overhead against 47% for the default tracer, at a line rate within
+      # half a point of it. The 60s per-test cap restates pyproject's global
+      # timeout. `make test-ci` is the single source of truth for this
+      # invocation (see AGENTS.md's "CI test invocation"), so both matrix legs
+      # run the same tests, markers and gates by construction, the coverage
+      # floor (--cov-fail-under) included. Only the leg
+      # with `coverage: true` measures coverage: its coverage.xml is the one
+      # uploaded below, and TEST_CI_COVERAGE= drops just the coverage flags on
+      # the other leg (the measurements behind that are in #1622's PR).
+      # SOVA_TEST_DURATION_BUDGET fails any test whose setup, call and (when the
+      # next test shares its module or class) teardown time exceeds it unless it
+      # is marked `slow`; a breach shows as a teardown ERROR (tests/duration_budget.py,
+      # docs/testing-guidelines.md "Duration Budget"). It is
+      # set here only: local timings swing with whatever else the machine runs.
+      # 8s sits well above the slowest unmarked test on a runner (about 3s).
+      - name: Run tests
+        if: steps.decide.outputs.code != 'false'
+        env:
+          SOVA_TEST_DURATION_BUDGET: "8"
+        run: make test-ci ${{ !matrix.coverage && 'TEST_CI_COVERAGE=' || '' }}
+
+      # No coverage here: a handful of test files measure nothing worth reporting, and the docs-only marker below
+      # tells sonarcloud.yml to reuse the baseline verdict. Exit status 5 means the selected files collect no tests.
+      - name: Run the tests that read the changed docs
+        if: steps.doc-tests.outputs.selected == 'true'
+        run: |
+          set -euo pipefail
+          mapfile -t targets < "$RUNNER_TEMP/doc-tests.txt"
+          status=0
+          python -m pytest "${targets[@]}" -n auto -q --timeout=60 || status=$?
+          if [ "$status" -eq 5 ]; then
+            echo "The selected test files collect no tests"
+            status=0
+          fi
+          exit "$status"
+
+      # On a documentation-only change the full suite did not run, so there is no
+      # coverage.xml. The artifact is still published, carrying this marker
+      # instead: sonarcloud.yml's required check has to tell "CI deliberately
+      # produced no coverage" apart from "the coverage artifact could not be
+      # downloaded", and the absence of an artifact cannot distinguish them.
+      # Without the marker, an expired or failed download reported the quality
+      # gate as green without SonarCloud having run at all. Restricted to the
+      # coverage leg, like the upload below: the artifact is scoped to the whole
+      # workflow run, not to one job, so a second leg publishing the same
+      # `coverage-xml` name would collide with the first.
+      - name: Write the no-coverage marker (documentation-only change)
+        if: steps.decide.outputs.code == 'false' && matrix.coverage
+        env:
+          REASON: ${{ steps.decide.outputs.reason }}
+        run: echo "$REASON" > no-coverage.marker
+
+      # if-no-files-found: error, not ignore. Neither path existing means the
+      # test step ran and produced no coverage.xml, which is a real failure
+      # that must not reach the scan job as a silent "docs-only" success.
+      #
+      # Gated to the coverage leg only (see the marker step above), never on the
+      # detector: a failing "Run tests" on that leg still
+      # reaches this step with nothing to upload, and `if-no-files-found:
+      # error` is what turns that into the real failure. A failing CI run
+      # reports conclusion != success, which sonarcloud.yml's
+      # `CI_CONCLUSION != "success"` check catches before it ever looks at
+      # whether the artifact downloaded.
+      - name: Upload coverage report
+        if: matrix.coverage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-xml
+          path: |
+            coverage.xml
+            no-coverage.marker
+          if-no-files-found: error
 
   # The main-protection ruleset is deliberately non-strict (#1188), so two PRs
   # that each pass CI can merge into a red main. This job turns that into a
-  # visible alert: on a push to main where any other job failed, it opens one
-  # tracking issue, or comments on the open one. It is the only job with
-  # `issues: write`, and a job-level `permissions` block replaces the workflow
-  # default for that job alone. `cancelled` and `skipped` are not failures;
-  # the required jobs report success on a docs-only push, so none fires then.
+  # visible alert: on a push to main where any other job failed or was
+  # cancelled (a job that exceeds its timeout-minutes reports `cancelled`), it
+  # opens one tracking issue, or comments on the open one. While that issue is
+  # open, `sova pr merge` holds automatic integration (#1679). It is the only
+  # job with `issues: write`, and a job-level `permissions` block replaces the
+  # workflow default for that job alone. `skipped` is not a failure; the
+  # required jobs report success on a docs-only push, so none fires then.
   main-red-alert:
     name: Main Red Alert
-    needs: [changes, lint-static, python-lint, python-test-matrix, python-test, integration, secrets-scan, invariants]
-    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(needs.*.result, 'failure')
+    needs: [checks, python-test]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # Serialise alerts so two red pushes in quick succession cannot both miss the open issue and both create one.
@@ -625,7 +615,7 @@ jobs:
       - name: Open or update the red-main issue
         run: |
           set -euo pipefail
-          failed=$(jq -r 'to_entries[] | select(.value.result == "failure") | "- " + .key' <<<"$NEEDS_JSON")
+          failed=$(jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | "- " + .key + " (" + .value.result + ")"' <<<"$NEEDS_JSON")
           body=$(printf 'CI failed on a push to main.\n\n- Commit: %s/%s/commit/%s\n- Run: %s\n\nFailed jobs:\n%s\n' \
             "$GITHUB_SERVER_URL" "$GH_REPO" "$COMMIT_SHA" "$RUN_URL" "$failed")
 

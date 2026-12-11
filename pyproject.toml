@@ -169,7 +169,7 @@ filterwarnings = [
 # below it and never one above. Siblings joined by " : " may import each other. Packages outside the
 # order (agents, knowledge, a2a, mcp, awareness, oversight, monitoring, commands) are not layers, but import
 # chains through them are still checked: a layer may import one only if nothing it pulls in sits above that layer.
-# `make lint` and CI's Python Lint job run `lint-imports`. See docs/architecture-deep-dive.md, "Target layout".
+# `make lint` and CI's Static Checks job run `lint-imports`. See docs/architecture-deep-dive.md, "Target layout".
 [tool.importlinter]
 root_package = "sova"
 

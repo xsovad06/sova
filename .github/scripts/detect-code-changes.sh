@@ -79,6 +79,9 @@ Environment (detect mode):
   HEAD_BRANCH     pull request head branch name (required for pull request events)
   WORKFLOW_FILE   workflow file name whose past runs form the baseline,
                   e.g. ci.yml (required for pull request events)
+  DOC_PATHS_FILE  optional; on docs-only-pr and docs-only-delta, the markdown
+                  paths the verdict covers are written here, one per line, so
+                  the caller can run the tests that read them
 
 Output (both modes print to stdout, one key per line):
   code=true|false
@@ -218,6 +221,15 @@ fetch_tree() {
   printf '%s' "$json" | jq -r '.tree[] | select(.type != "tree") | "\(.path)\t\(.mode)\t\(.sha)"' 2>/dev/null || return 1
 }
 
+# Record the markdown paths a docs-only verdict covers in DOC_PATHS_FILE, when
+# the caller asked for them. The paths go to a file of their own, never into the
+# key=value output, so a path name cannot forge an output key. A write failure
+# only loses the doc-test subset, so it is logged, not fatal.
+write_doc_paths() {
+  [ -n "${DOC_PATHS_FILE:-}" ] || return 0
+  printf '%s\n' "$1" >"$DOC_PATHS_FILE" || log "could not write ${DOC_PATHS_FILE}"
+}
+
 emit() {
   echo "code=$1"
   echo "reason=$2"
@@ -251,6 +263,7 @@ detect() {
   fi
 
   if [ "$(classify_paths "$pr_files")" = "false" ]; then
+    write_doc_paths "$pr_files"
     emit false docs-only-pr
     return 0
   fi
@@ -298,6 +311,7 @@ detect() {
   log "$delta"
 
   if [ "$(classify_paths "$delta")" = "false" ]; then
+    write_doc_paths "$delta"
     emit false docs-only-delta
     return 0
   fi

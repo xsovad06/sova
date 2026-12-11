@@ -38,13 +38,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # No job-level `if:` here. This job is intended to be a required status
-  # check, and a job skipped at the job level never reports its check, which
-  # would leave every maintainer PR pending forever. The trusted-author filter
-  # is a step-level early exit so the job still runs and exits 0.
+  # Maintainers and the autonomous SOVA pipeline (which opens PRs as OWNER) are
+  # never evaluated, so /integrate-pr is never blocked, and neither are bots.
+  # The filter is a job-level `if:` (#1679): this is not a required status
+  # check, so a skipped job strands nothing, and a skipped job costs no runner
+  # minute, where a job that starts and exits early is billed a whole one on
+  # every push and body edit of every maintainer pull request.
   quality-gate:
     name: PR Quality Gate
+    if: >-
+      !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+      && !endsWith(github.event.pull_request.user.login, '[bot]')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,28 +59,8 @@ jobs:
       - name: Decide whether to evaluate this pull request
         id: scope
         env:
-          AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
-          AUTHOR_LOGIN: ${{ github.event.pull_request.user.login }}
           PR_STATE: ${{ github.event.pull_request.state }}
         run: |
-          # Maintainers and the autonomous SOVA pipeline (which opens PRs as
-          # OWNER) are never evaluated, so /integrate-pr is never blocked.
-          case "$AUTHOR_ASSOCIATION" in
-            OWNER|MEMBER|COLLABORATOR)
-              echo "Author association is ${AUTHOR_ASSOCIATION}: trusted contributor, no evaluation needed."
-              echo "evaluate=false" >> "$GITHUB_OUTPUT"
-              exit 0
-              ;;
-          esac
-
-          case "$AUTHOR_LOGIN" in
-            *"[bot]")
-              echo "Author ${AUTHOR_LOGIN} is a bot: no evaluation needed."
-              echo "evaluate=false" >> "$GITHUB_OUTPUT"
-              exit 0
-              ;;
-          esac
-
           # A `synchronize` or `edited` event can arrive for an already closed
           # PR. Re-closing it would spam the timeline.
           if [ "$PR_STATE" != "open" ]; then

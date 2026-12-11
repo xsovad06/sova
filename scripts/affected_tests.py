@@ -34,6 +34,10 @@ changed one, so the whole suite still runs once per change: in the develop step'
 in CI. When the change cannot be read at all (no base ref, a git failure) the whole suite is selected: a
 failure never selects nothing.
 
+``--files`` reads the changed paths from a file, one per line, instead of asking git. CI's test job uses it on a
+documentation-only change (#1679): the docs-only detector hands it the markdown paths it judged, and the tests
+that read those docs run while the rest of the suite is skipped. An unreadable file selects the whole suite.
+
 ``--backtest`` replays the commits on the base branch since ``--since`` against the current tree: for each
 commit that changed both tests and other files, it asks whether the other files alone select the test files
 that changed with them, and how much of the suite they select (by time when ``--junit`` names a JUnit report
@@ -321,6 +325,15 @@ def changed_files(root: Path, base: str) -> list[str] | None:
     return sorted({path for path in (diff + untracked).split("\0") if path})
 
 
+def listed_files(path: Path) -> list[str] | None:
+    """The paths listed in *path*, one per line; None when the file cannot be read."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return sorted({line.strip() for line in text.splitlines() if line.strip()})
+
+
 def _test_file(classname: str, tests: Container[str]) -> str:
     """The test file a JUnit ``classname`` (``tests.sub.test_x.TestY``) belongs to: its longest dotted prefix
     that is a test file in *tests*, else the classname read as a path."""
@@ -416,6 +429,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backtest", action="store_true", help="replay recent commits instead of selecting")
     parser.add_argument("--since", default="30 days ago", help="how far back --backtest looks (default 30 days ago)")
     parser.add_argument("--junit", type=Path, help="JUnit report of a full run, to weigh --backtest by time")
+    parser.add_argument("--files", type=Path, help="read the changed paths from this file instead of from git")
     args = parser.parse_args(argv)
 
     index = Index(args.root)
@@ -431,9 +445,10 @@ def main(argv: list[str] | None = None) -> int:
         print(summary)
         return 0
 
-    changed = changed_files(args.root, args.base)
+    changed = changed_files(args.root, args.base) if args.files is None else listed_files(args.files)
     if changed is None:
-        selection = Selection(whole_suite=f"the change against {args.base} cannot be read")
+        source = args.base if args.files is None else str(args.files)
+        selection = Selection(whole_suite=f"the change against {source} cannot be read")
         changed = []
     else:
         selection = select(changed, index)

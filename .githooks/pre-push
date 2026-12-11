@@ -118,7 +118,7 @@ else
 fi
 
 # 5. Secrets scan (gitleaks). SKIP when not installed so contributors without
-# the binary can still push; CI enforces it as a required check.
+# the binary can still push; CI enforces it in the required Static Checks job.
 echo ""
 echo "[5/5] Secrets scan (gitleaks)..."
 if command -v gitleaks &>/dev/null; then
