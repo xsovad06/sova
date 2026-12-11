@@ -235,6 +235,86 @@ class TestCollectDbData:
         assert project.runs.total == 0
         assert project.runs.done == 0
 
+    @staticmethod
+    async def _cancel_inside(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, cancels: int) -> None:
+        """Cancel ``_collect_db_data`` *cancels* times while aiosqlite's worker is inside *stage*, then check cleanup.
+
+        The worker's raw ``sqlite3.connect`` (``open``) or raw ``close()`` (``close``) blocks on an event until the
+        cancellation has landed, so each case is pinned to its stage rather than to a count of loop turns.
+        """
+        import gc
+        import sqlite3
+        import threading
+        import warnings
+
+        def workers() -> set[threading.Thread]:
+            return {t for t in threading.enumerate() if "_connection_worker_thread" in t.name}
+
+        db_path = tmp_path / "project" / ".claude" / "sova.db"
+        await _create_project_db(db_path)
+        project = ProjectSnapshot(slug="test", path=str(tmp_path / "project"))
+        others = workers()  # another test's connection on this worker is not this one's to judge
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            gc.collect()  # nor is an earlier test's garbage
+
+        entered = threading.Event()
+        release = threading.Event()
+        real_connect = sqlite3.connect
+
+        class GatedConnection(sqlite3.Connection):
+            def close(self) -> None:
+                entered.set()
+                release.wait(timeout=5)
+                super().close()
+
+        def gated_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+            if stage == "open":
+                entered.set()
+                release.wait(timeout=5)
+                return real_connect(*args, **kwargs)
+            return real_connect(*args, factory=GatedConnection, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", gated_connect)
+
+        task = asyncio.ensure_future(_collect_db_data(project, db_path))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5), f"aiosqlite never reached its {stage}"
+            for _ in range(cancels):
+                task.cancel()
+                await asyncio.sleep(0)
+            await asyncio.sleep(0.05)
+            assert not task.done(), f"the cancellation reached the caller during the {stage}"
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):  # held through the cleanup, never swallowed
+            await task
+
+        for worker in workers() - others:
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            gc.collect()
+        assert [w for w in caught if issubclass(w.category, ResourceWarning)] == []
+
+    @pytest.mark.parametrize("stage", ["open", "close"])
+    async def test_cancellation_closes_the_connection_and_its_worker_thread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+    ) -> None:
+        """#1680: a timeout during the open or the close leaves no open raw connection and no worker thread behind.
+
+        Cancelled inside aiosqlite's connect, its worker opened a raw connection nobody closed; inside close,
+        the worker outlived the event loop and failed posting to it. The cancellation waits for the stage to end.
+        """
+        await self._cancel_inside(tmp_path, monkeypatch, stage, cancels=1)
+
+    async def test_a_second_cancellation_does_not_cut_the_close_short(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The per-project ``wait_for`` and the outer timeout can both fire; the close still runs to the end."""
+        await self._cancel_inside(tmp_path, monkeypatch, "close", cancels=2)
+
 
 # ---------------------------------------------------------------------------
 # GitHub collection tests
