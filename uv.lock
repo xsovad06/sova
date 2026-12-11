@@ -217,7 +217,7 @@ wheels = [
 
 [[package]]
 name = "anthropic"
-version = "2.15.0"
+version = "2.18.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -229,9 +229,9 @@ dependencies = [
     { name = "sniffio" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/cb/8f/8c846733586b5854c1370b19cf62e3420dde9622f2c1b7107a53100740bb/anthropic-2.15.0.tar.gz", hash = "sha256:fb9ae93fe9ff88ae495189ebbe5097837823d95444178ef31535527051f76fb4", size = 2095855, upload-time = "2026-11-30T19:31:02.042Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d5/28/8bb3a8f14c0eefe553f0eefe6a31021475bf7e0cb4335aaf4edef6807ccd/anthropic-2.18.0.tar.gz", hash = "sha256:5c7b1a48ad364b5f797787baf12996a92e3a4a48b47808f5320944349839722d", size = 2264424, upload-time = "2026-12-07T18:37:01.937Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7e/13/c624bec9ccdee23efd478dca244ece6392837cf421345e6ef024997847b2/anthropic-2.15.0-py3-none-any.whl", hash = "sha256:018e4d0d479c0b2669a1091a0e7d7247c0a1201a8747f773ad11d24db84acadb", size = 2732014, upload-time = "2026-11-30T19:30:59.869Z" },
+    { url = "https://files.pythonhosted.org/packages/39/fa/f38a0dd9787fb589606a942d35b9192bc4b857ec1b09ad523324251c330e/anthropic-2.18.0-py3-none-any.whl", hash = "sha256:9e6e8c2bffbaf16176c478156c9063788b60e7f2a6738c190348ea9cbeca3a16", size = 2918501, upload-time = "2026-12-07T18:37:03.654Z" },
 ]
 
 [[package]]
@@ -363,11 +363,11 @@ wheels = [
 
 [[package]]
 name = "cachetools"
-version = "8.0.4"
+version = "8.0.5"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/23/c0/8b8604ddbcc52916e4ee0753b921376d8f56eb7788ed08c0e204a1beda1a/cachetools-8.0.4.tar.gz", hash = "sha256:ce520d6f857f34d792847328f1a55f567650c34f86be6a99ba720330f14b9abd", size = 54309, upload-time = "2026-11-29T21:22:47.518Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/70/8f/a366660659cbbb76e9667021694495a74d4078074320cd6d757aeaa79fa2/cachetools-8.0.5.tar.gz", hash = "sha256:cc2dbc2ee6c37e275b479eb2d3600582ac084a2018c19d2365be32f039264300", size = 55050, upload-time = "2026-12-01T22:56:24.833Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d8/ba/8185433edc823452ffd60e89ebdcb74c7b9279a7c897e4efff5f60dbc7cd/cachetools-8.0.4-py3-none-any.whl", hash = "sha256:848260eb4bd6dd7da26989f087080d8f08a745b1d3a6e1a27f64f0efe11a9a26", size = 19664, upload-time = "2026-11-29T21:22:46.083Z" },
+    { url = "https://files.pythonhosted.org/packages/57/5b/ccd719f903d8b6afef153162b51d90fb39fd3fa839203f717b61b6bf1594/cachetools-8.0.5-py3-none-any.whl", hash = "sha256:bfde872a3964b249d4d8ff61a426010e44b2fa95c1984685831f84ceb678dca6", size = 19843, upload-time = "2026-12-01T22:56:23.294Z" },
 ]
 
 [[package]]
@@ -828,7 +828,7 @@ wheels = [
 
 [[package]]
 name = "fastapi"
-version = "0.165.0"
+version = "0.165.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
@@ -839,9 +839,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "typing-inspection" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/27/f9/e7820ef181026fea100bde02d811445bf8e883362d7092b6928767147056/fastapi-0.165.0.tar.gz", hash = "sha256:dd94d4128319c1e1d50535ab023ab698f850a4d2822f0e181747b46f4ff3c0ab", size = 557984, upload-time = "2026-11-18T19:15:37.076Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a4/c9/de721ad29209ed50c8a364d119462c02ff49e53c9116f31586f2b8443766/fastapi-0.165.2.tar.gz", hash = "sha256:ffafd88c235d7b710f37f4192ad1cb66ec893ca58dc4af7df7d40914ea703f16", size = 558982, upload-time = "2026-12-05T12:53:15.935Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c4/c1/3b74c030262a1b38b1fee180f80b4007bbc11c9ac12028cb18c7bcecaec9/fastapi-0.165.0-py3-none-any.whl", hash = "sha256:896f48462042bb4f162147eb8fac7e858753dc1f486765709baf105d70e4fc5b", size = 159475, upload-time = "2026-11-18T19:15:35.345Z" },
+    { url = "https://files.pythonhosted.org/packages/47/8b/384714796410f3b953ecd5487ba70d0df8ee5dd9021dd9165e598f962e16/fastapi-0.165.2-py3-none-any.whl", hash = "sha256:152bb705f68001b485d84082cd542b33629515ec6c17038e4bc868581de8a8c1", size = 160295, upload-time = "2026-12-05T12:53:14.663Z" },
 ]
 
 [[package]]
@@ -1011,7 +1011,7 @@ wheels = [
 
 [[package]]
 name = "google-api-python-client"
-version = "2.202.0"
+version = "2.203.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "google-api-core" },
@@ -1020,22 +1020,22 @@ dependencies = [
     { name = "httplib2" },
     { name = "uritemplate" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/22/59/70df770dd367e268f0382fc98c6976d1e210e47351f263cced5b95989ee0/google_api_python_client-2.202.0.tar.gz", hash = "sha256:ae126c8e91f43c331e23dbd83bc4a8075699dd48089cebc7295f6ab2f5850fc5", size = 16541462, upload-time = "2026-11-10T14:27:35.639Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/33/9d/afb51eb02d9fa9e1b04c49cee9311f674d516fbbae93b49c4f29b9746440/google_api_python_client-2.203.0.tar.gz", hash = "sha256:1ab7d533e189950ba7d1650949cf024363c259ff471d48f4d6c9420140977092", size = 16561154, upload-time = "2026-12-03T21:33:54.51Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8e/a3/023b1fe763bd91cfd43aa2c2960a0f1620f0a4c184bbbfc3e3f6fdc31b06/google_api_python_client-2.202.0-py3-none-any.whl", hash = "sha256:aaa90064c9bb642ff1d065b22ca8958a2cb6e345909cefe70d0e5452fc50e08b", size = 17148227, upload-time = "2026-11-10T14:27:32.918Z" },
+    { url = "https://files.pythonhosted.org/packages/64/ae/80dec30bc21e2ec4eac9345270d5e654b61eddb1b2aee6fa0b04d0d1a365/google_api_python_client-2.203.0-py3-none-any.whl", hash = "sha256:4f47a0b88437200964d934c63d1018f60a0e2a9ee12e7fdf955928cb9597897d", size = 17167746, upload-time = "2026-12-03T21:33:51.591Z" },
 ]
 
 [[package]]
 name = "google-auth"
-version = "2.63.1"
+version = "2.63.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
     { name = "pyasn1-modules" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/35/0e/e8125c650f126f8703feabca892277f258af7c761fd93f7d51a404e56d75/google_auth-2.63.1.tar.gz", hash = "sha256:f69f387dba9abe536fec87483a749485f2ef0c81bfa79f609d9873e57054a1a5", size = 409098, upload-time = "2026-11-21T20:36:15.511Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9d/70/964bb90b36c51c8f42f5a404c23ccf9644b963ad72412f7fa1750d899fb4/google_auth-2.63.3.tar.gz", hash = "sha256:88963208be0f9c55f54dd7901cbad9c99665be28ef8876a943a8fbaa4e540a4c", size = 421543, upload-time = "2026-12-04T01:57:46.896Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/10/21/868ddea6de119b3e47ee0ae8de70bffabb6c0fe8a6f395ea62bdfb2ec062/google_auth-2.63.1-py3-none-any.whl", hash = "sha256:3c977ca57114a302c2589f3a24be7ca1b6862d30da7619f4230a78809f58a0e9", size = 271264, upload-time = "2026-11-21T20:36:13.886Z" },
+    { url = "https://files.pythonhosted.org/packages/42/53/2ad8c8c238cd77808b34f49041d96d2ea7f29286eed98e8ddfb98fc9e61f/google_auth-2.63.3-py3-none-any.whl", hash = "sha256:20de3285321a509e1497a5bc7e75f35f0bce0fe47f751345b1d2a929d79ea6f0", size = 275480, upload-time = "2026-12-04T01:57:45.245Z" },
 ]
 
 [[package]]
@@ -2598,7 +2598,7 @@ wheels = [
 
 [[package]]
 name = "pydantic-settings"
-version = "2.16.3"
+version = "2.16.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
@@ -2606,9 +2606,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "typing-inspection" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/59/28/227c843eedd29bd78e132e5aafa420d83154b10465c312f9c21ff2eaf77d/pydantic_settings-2.16.3.tar.gz", hash = "sha256:10e36f616623ebb586c05ca3d3cd22927146869db413d4f14c20c514442a1337", size = 311716, upload-time = "2026-11-13T11:18:30.102Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5b/4f/bc9ffaa137ad0f0b0391632531e089cb0a6cfc879d7ef3185cfc00af60ab/pydantic_settings-2.16.4.tar.gz", hash = "sha256:673acf91cd87e608bdebb9fe45796ba643714357299f9484642d5601b145b508", size = 318325, upload-time = "2026-12-03T10:49:00.357Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4c/26/3e68379ca313b6aa58e11fbd8b28d5c6f1b9f4428d70222ba021a76797ec/pydantic_settings-2.16.3-py3-none-any.whl", hash = "sha256:d1db16a2d34006323a1b42c0640898da58adfbad7ec30baaa9e2b18aafc08999", size = 82679, upload-time = "2026-11-13T11:18:28.73Z" },
+    { url = "https://files.pythonhosted.org/packages/d3/35/b4540541f66c9bd9508e44e1147af2032a43bed1f279a696c22dfa4e0e4e/pydantic_settings-2.16.4-py3-none-any.whl", hash = "sha256:4847e7bee4579e8cc3c74beb22e462807270811e6aaadb4d07271a481e9daa75", size = 85055, upload-time = "2026-12-03T10:48:59.138Z" },
 ]
 
 [[package]]
@@ -3258,13 +3258,13 @@ vertex = [
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.20,<1.0" },
     { name = "alembic", specifier = ">=1.13,<2.0" },
-    { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=2.15.0" },
+    { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=2.18.0" },
     { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.30" },
-    { name = "cachetools", specifier = ">=8.0.4,<9.0" },
-    { name = "fastapi", specifier = ">=0.165.0,<1.0" },
-    { name = "google-api-python-client", marker = "extra == 'awareness'", specifier = ">=2.202.0" },
-    { name = "google-auth", marker = "extra == 'awareness'", specifier = ">=2.63.1" },
-    { name = "google-auth", marker = "extra == 'vertex'", specifier = ">=2.63.1" },
+    { name = "cachetools", specifier = ">=8.0.5,<9.0" },
+    { name = "fastapi", specifier = ">=0.165.2,<1.0" },
+    { name = "google-api-python-client", marker = "extra == 'awareness'", specifier = ">=2.203.0" },
+    { name = "google-auth", marker = "extra == 'awareness'", specifier = ">=2.63.3" },
+    { name = "google-auth", marker = "extra == 'vertex'", specifier = ">=2.63.3" },
     { name = "google-auth-httplib2", marker = "extra == 'awareness'", specifier = ">=0.2.0" },
     { name = "google-auth-oauthlib", marker = "extra == 'awareness'", specifier = ">=1.2.0" },
     { name = "headroom-ai", marker = "extra == 'compression'", specifier = ">=0.45.0" },
@@ -3280,7 +3280,7 @@ requires-dist = [
     { name = "psutil", specifier = ">=5.9,<8.0" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.3.9" },
     { name = "pydantic", specifier = ">=2.14.4,<3.0" },
-    { name = "pydantic-settings", specifier = ">=2.16.3,<3.0" },
+    { name = "pydantic-settings", specifier = ">=2.16.4,<3.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.2.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=1.5.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=6.0" },
