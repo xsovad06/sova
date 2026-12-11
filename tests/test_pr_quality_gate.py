@@ -24,6 +24,7 @@ from pathlib import Path
 from shlex import quote as shlex_quote
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).parent.parent
 
@@ -285,21 +286,19 @@ class TestGateWorkflowStructure:
         assert types_line is not None
         assert action in types_line.group(1)
 
-    def test_gate_job_has_no_job_level_if(self, gate_text: str) -> None:
-        """A skipped job never reports its check, stranding a required check."""
-        job = _job_block(gate_text, "quality-gate")
-        header = job.split("steps:")[0]
-        assert not re.search(r"^    if:", header, re.MULTILINE), "gate job must not be skippable at job level"
+    def test_trusted_and_bot_authors_skip_the_job(self, gate_text: str) -> None:
+        """Not a required check, so a job-level skip strands nothing and spends no runner minute (#1679).
 
-    def test_trusted_author_associations_are_filtered(self, gate_text: str) -> None:
-        for association in ("OWNER", "MEMBER", "COLLABORATOR"):
-            assert association in gate_text
-        assert "evaluate=false" in gate_text
-
-    def test_bot_authors_are_skipped(self, gate_text: str) -> None:
-        """`[bot]` also appears in the comment jq filter, so pin the actual case arm."""
-        assert "AUTHOR_LOGIN: ${{ github.event.pull_request.user.login }}" in gate_text
-        assert '*"[bot]")' in gate_text
+        A job that starts and exits early is billed a whole minute on every push and body edit of every
+        maintainer pull request; a skipped one is free.
+        """
+        job = yaml.safe_load(gate_text)["jobs"]["quality-gate"]
+        condition = " ".join(job["if"].split())
+        assert condition == (
+            '!contains(fromJSON(\'["OWNER","MEMBER","COLLABORATOR"]\'), '
+            "github.event.pull_request.author_association) "
+            "&& !endsWith(github.event.pull_request.user.login, '[bot]')"
+        )
 
     def test_closed_pull_requests_are_skipped(self, gate_text: str) -> None:
         assert "PR_STATE: ${{ github.event.pull_request.state }}" in gate_text

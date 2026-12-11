@@ -79,6 +79,9 @@ Environment (detect mode):
   HEAD_BRANCH     pull request head branch name (required for pull request events)
   WORKFLOW_FILE   workflow file name whose past runs form the baseline,
                   e.g. ci.yml (required for pull request events)
+  DOC_PATHS_FILE  optional; on docs-only-pr and docs-only-delta, the markdown
+                  paths the verdict covers are written here, one per line, so
+                  the caller can run the tests that read them
 
 Output (both modes print to stdout, one key per line):
   code=true|false
@@ -151,7 +154,9 @@ classify_paths() {
   echo "false"
 }
 
-# Fetch every file path in the pull request. Prints nothing on failure.
+# Fetch every file path in the pull request, both paths of a rename (a test
+# can still read the old one, and a rename from code to markdown is still a
+# code change). Prints nothing on failure.
 #
 # A page fetched before pagination fails is still valid stdout from `gh`, so
 # capturing output and status together and discarding the output on failure
@@ -160,7 +165,7 @@ classify_paths() {
 # code-carrying later page that the failed request never reached.
 fetch_pr_files() {
   local output
-  output="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[].filename' 2>/dev/null)" || return 0
+  output="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[] | .filename, (.previous_filename // empty)' 2>/dev/null)" || return 0
   printf '%s\n' "$output"
 }
 
@@ -218,6 +223,22 @@ fetch_tree() {
   printf '%s' "$json" | jq -r '.tree[] | select(.type != "tree") | "\(.path)\t\(.mode)\t\(.sha)"' 2>/dev/null || return 1
 }
 
+# Record the markdown paths a docs-only verdict covers in DOC_PATHS_FILE, when
+# the caller asked for them. The paths go to a file of their own, never into the
+# key=value output, so a path name cannot forge an output key. The list is
+# written to a temporary file and moved into place, so a failed write leaves no
+# list rather than a partial one, which the caller reads as "run the full
+# suite". It is logged, not fatal: the verdict itself is still correct.
+write_doc_paths() {
+  [ -n "${DOC_PATHS_FILE:-}" ] || return 0
+  local tmp="${DOC_PATHS_FILE}.tmp.$$"
+  if printf '%s\n' "$1" 2>/dev/null >"$tmp" && mv -f "$tmp" "$DOC_PATHS_FILE" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$tmp" "$DOC_PATHS_FILE" 2>/dev/null || true
+  log "could not write ${DOC_PATHS_FILE}"
+}
+
 emit() {
   echo "code=$1"
   echo "reason=$2"
@@ -251,6 +272,7 @@ detect() {
   fi
 
   if [ "$(classify_paths "$pr_files")" = "false" ]; then
+    write_doc_paths "$pr_files"
     emit false docs-only-pr
     return 0
   fi
@@ -298,6 +320,7 @@ detect() {
   log "$delta"
 
   if [ "$(classify_paths "$delta")" = "false" ]; then
+    write_doc_paths "$delta"
     emit false docs-only-delta
     return 0
   fi

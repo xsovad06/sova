@@ -44,10 +44,6 @@ def test_make_lint_includes_lint_tree() -> None:
     assert "lint-tree" in prereqs
 
 
-def test_ci_invariants_job_runs_lint_tree() -> None:
-    assert re.search(r"^\s+run: make lint-tree$", _ci_job("invariants"), re.M)
-
-
 def test_ci_static_checks_job_runs_lint_tree() -> None:
-    """Static Checks is a required status check on main and Invariants is not, so the scans stay merge-blocking."""
-    assert re.search(r"^\s+run: make lint-tree$", _ci_job("lint-static"), re.M)
+    """Static Checks is a required status check on main, so the scans block a merge (they run once since #1679)."""
+    assert len(re.findall(r"^\s+run: make lint-tree$", _ci_job("checks"), re.M)) == 1

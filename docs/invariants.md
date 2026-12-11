@@ -4,7 +4,7 @@ Moved from `.claude/rules/bash-patterns.md` (issue #1338), which keeps one rule 
 
 ## Unreadable Base Ref
 
-- **A diff-based check fails closed** (#1679): `commit-format`, `no-ai-coauthor`, `no-double-dash` (diff mode), `no-emojis`, `structured-logging` and `type-hints` exit 1, naming the ref, when `origin/<base>` cannot be resolved. They used to read it through `2>/dev/null || true`, so an unfetched base looked like "no changes" and passed. CI fetches `origin/main` before running them; the pre-push hook refreshes it and, offline, falls back to the existing ref. `tests/test_bash_scripts.py` covers each script.
+- **A diff-based check fails closed** (#1679): `commit-format`, `no-ai-coauthor`, `no-double-dash` (diff mode), `no-emojis`, `structured-logging` and `type-hints` exit 1, naming the ref, when `origin/<base>` cannot be resolved. They used to read it through `2>/dev/null || true`, so an unfetched base looked like "no changes" and passed. CI fetches `origin/main` without `|| true` before running them; the pre-push hook refreshes it and, offline, falls back to the existing ref. `tests/test_bash_scripts.py` covers each script.
 
 ## Commit Format
 

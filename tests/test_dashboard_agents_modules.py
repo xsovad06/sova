@@ -169,7 +169,7 @@ class TestDashboardScriptsParse:
     def test_ci_static_checks_job_runs_the_js_check(self) -> None:
         """Without this step a JS syntax error would pass CI whenever the pytest legs skip the node tests."""
         ci = (DASHBOARD_DIR.parents[1] / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        job = ci[ci.index("  lint-static:") : ci.index("\n  python-lint:")]
+        job = ci[ci.index("  checks:") : ci.index("\n  python-test:")]
         assert "run: make lint-js" in job
 
     @pytest.mark.parametrize(

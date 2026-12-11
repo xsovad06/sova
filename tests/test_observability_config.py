@@ -15,6 +15,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).parent.parent
 
@@ -87,12 +88,14 @@ def _test_ci_command(*overrides: str) -> list[str]:
 
 class TestCoverageReporting:
     def test_python_tests_run_with_coverage(self) -> None:
-        # ci.yml's python-test-matrix job and `make check` both delegate to
+        # ci.yml's python-test job and `make check` both delegate to
         # `make test-ci` rather than each keeping its own copy of the pytest
         # invocation (issues #1207, #1209), so the flags live in that target.
         command = _test_ci_command()
         assert "--cov=sova" in command
         assert "--cov-report=xml" in command
+        # The coverage floor (#1679): CI fails when line coverage drops under it.
+        assert "--cov-fail-under=94" in command
 
     def test_the_uncovered_leg_runs_the_same_tests_and_gates_without_coverage(self) -> None:
         # CI's py3.14 leg clears TEST_CI_COVERAGE (#1622): only the coverage flags may differ from the 3.12 leg.
@@ -104,9 +107,9 @@ class TestCoverageReporting:
         assert [arg for arg in covered if not arg.startswith("--cov")] == uncovered
 
     def test_python_test_matrix_calls_the_shared_make_target(self, ci_text: str) -> None:
-        job_block = _job_block(ci_text, "python-test-matrix")
+        job_block = _job_block(ci_text, "python-test")
         step = re.search(r"- name: Run tests\n(?:\s+(?!- )[^\n]*\n)*?\s+run: ([^\n]*)", job_block)
-        assert step is not None, "`Run tests` step not found in python-test-matrix job"
+        assert step is not None, "`Run tests` step not found in python-test job"
         # The leg with `coverage: true`, whose coverage.xml is uploaded, keeps test-ci's coverage flags; any other
         # leg drops them. The same matrix field gates the upload (tests/test_ci_docs_only.py).
         expected = "make test-ci ${{ !matrix.coverage && 'TEST_CI_COVERAGE=' || '' }}"
@@ -152,9 +155,9 @@ class TestCoverageReporting:
         # event-scoped `if:` added to the upload step would all pass a
         # substring-absence check while still breaking the artifact
         # workflow_run depends on.
-        job_block = _job_block(ci_text, "python-test-matrix")
-        assert re.search(r"^\s*if:\s*always\(\)\s*$", job_block, re.MULTILINE), (
-            "python-test-matrix must run with if: always() so a push event is never excluded"
+        job_block = _job_block(ci_text, "python-test")
+        assert not re.search(r"^    (if|needs):", job_block, re.MULTILINE), (
+            "python-test must have no job-level condition or dependency, so a push event is never excluded"
         )
         rest = job_block[job_block.index("- name: Upload coverage report") :]
         upload_step = rest[: rest.index("with:")]
@@ -171,21 +174,20 @@ class TestSecretsScan:
         text = GITLEAKS_CONFIG.read_text()
         assert "test_egress" in text
 
-    def test_ci_has_secrets_scan_job(self, ci_text: str) -> None:
-        assert "secrets-scan:" in ci_text
-        assert "gitleaks git" in ci_text
+    def test_ci_runs_the_secrets_scan_in_a_required_job(self, ci_text: str) -> None:
+        # Static Checks is a required status check, so a leak blocks the merge (#1679 moved the scan into it).
+        job = yaml.safe_load(ci_text)["jobs"]["checks"]
+        assert job["name"] == "Static Checks"
+        [scan] = [step for step in job["steps"] if step.get("name") == "Run gitleaks"]
+        assert scan["run"].startswith("gitleaks git ")
 
     def test_ci_secrets_scan_not_gated_on_docs_only(self, ci_text: str) -> None:
-        # The secrets-scan job must run on every change, so it must not declare
-        # `needs: changes` (which would let a docs-only PR skip it). Extract the
-        # job body by YAML structure (up to the next top-level, 2-space-indented
-        # job key) rather than the name of whichever job happens to follow it:
-        # otherwise renaming or removing that job would break this test before
-        # it ever checks the condition it's meant to guard.
-        match = re.search(r"^  secrets-scan:\n(.*?)(?=^  \S|\Z)", ci_text, re.DOTALL | re.MULTILINE)
-        assert match is not None, "secrets-scan job not found in ci.yml"
-        job_block = match.group(1)
-        assert "needs: changes" not in job_block
+        # The scan must run on every change: a leaked credential in a markdown file is still a leak, so neither
+        # its install nor its run may consult the docs-only detector.
+        steps = yaml.safe_load(ci_text)["jobs"]["checks"]["steps"]
+        for step in steps:
+            if step.get("name") in ("Install gitleaks", "Run gitleaks"):
+                assert "steps.decide" not in str(step.get("if", ""))
 
     def test_hook_runs_gitleaks_with_skip_fallback(self, hook_text: str) -> None:
         assert "gitleaks git" in hook_text

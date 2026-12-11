@@ -188,6 +188,19 @@ class TestOwnTestFile:
         assert index.tests_for("scripts/affected_tests.py")[0] == {"tests/test_affected_tests.py"}
 
 
+@pytest.mark.parametrize(
+    ("doc", "expected"),
+    [
+        pytest.param("docs/guide.md", {"tests/test_instruction_surface_budget.py"}, id="a-doc-under-docs"),
+        pytest.param("README.md", set(), id="a-doc-no-pointer-targets"),
+    ],
+)
+def test_a_doc_selects_the_tests_that_resolve_doc_pointers(tmp_path: Path, doc: str, expected: set[str]) -> None:
+    """The pointer test reads its doc paths at run time, so no doc file name appears in its text (#1679)."""
+    index = _index_with(tmp_path, {"tests/test_instruction_surface_budget.py": "", "README.md": ""})
+    assert index.tests_for(doc)[0] == expected
+
+
 class TestSelect:
     def test_each_test_is_attributed_to_the_first_file_that_selects_it(self, index) -> None:
         selection = affected.select(["sova/pkg/delta.py", "sova/pkg/beta.py", "docs/guide.md"], index)
@@ -324,6 +337,29 @@ class TestMain:
         assert affected.main(["--root", str(repo), "--base", "main"]) == 0
 
         assert capsys.readouterr().out == ""
+
+    def test_listed_files_replace_git(self, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+        """CI's docs-only path lists the changed docs itself (#1679): git's view of the branch is not consulted."""
+        _change_four_ways(repo)
+        listed = tmp_path / "doc-paths.txt"
+        listed.write_text("docs/named.md\n\ndocs/guide.md\ndocs/named.md\n", encoding="utf-8")
+
+        assert affected.main(["--root", str(repo), "--files", str(listed)]) == 0
+
+        out, err = capsys.readouterr()
+        assert out.splitlines() == ["tests/test_docs.py"]
+        assert "1 test file(s) for 2 changed file(s)" in err
+
+    def test_an_unreadable_file_list_selects_the_whole_suite(
+        self, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        missing = tmp_path / "missing.txt"
+
+        assert affected.main(["--root", str(repo), "--files", str(missing)]) == 0
+
+        out, err = capsys.readouterr()
+        assert out.splitlines() == ["tests/"]
+        assert f"{missing} cannot be read" in err
 
 
 class TestBacktest:

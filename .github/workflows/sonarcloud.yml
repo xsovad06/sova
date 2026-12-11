@@ -46,21 +46,22 @@ on:
     workflows: ["CI"]
     types: [completed]
 
-# Keyed on the triggering run's head REPOSITORY and branch, and (as before
-# this moved to workflow_run) a push is never cancelled: two merges landing on
-# main in quick succession can have their CI runs finish out of order, and
-# cancelling the newer commit's scan because the older one's arrived late would
-# leave main analyzed at the older tree and report `failure` for a commit never
-# scanned.
+# A push's scan is keyed by its own commit, so no scan of a push to main is
+# cancelled or replaced: two merges landing on main in quick succession can have
+# their CI runs finish out of order, and cancelling the newer commit's scan
+# because the older one's arrived late would leave main analyzed at the older
+# tree and report `failure` for a commit never scanned. cancel-in-progress alone
+# did not give that: with one group for every push to main, a pending scan was
+# still replaced when a third one queued behind it (#1679).
 #
-# The repository half matters because head_branch is a bare branch name with no
-# owner in it: a fork PR from `someone/sova:main` would otherwise share a group
-# with this repo's own `main` push, and since every non-push run sets
-# cancel-in-progress, that fork's scan would cancel the push's. A cancelled run
-# reports the required check as `cancelled` (or, if it is cancelled before the
-# first step creates it, leaves it uncreated), either of which blocks the PR.
+# A pull request's scan is keyed on its head REPOSITORY and branch, and a newer
+# one cancels it. The repository half matters because head_branch is a bare
+# branch name with no owner in it: a fork PR from `someone/sova:main` would
+# otherwise share a group with another fork's `main`. A cancelled run reports
+# the required check as `cancelled` (or, if it is cancelled before the first
+# step creates it, leaves it uncreated), either of which blocks the PR.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha || format('{0}-{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) }}
   cancel-in-progress: ${{ github.event.workflow_run.event != 'push' }}
 
 jobs:
