@@ -21,6 +21,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from sova.ipc.control import TerminationRecord
 from sova.ipc.runtime import AgentRuntime
 from sova.llm.models import LLMResult, StreamEvent
 from sova.llm.provider import LLMProvider
@@ -35,6 +36,13 @@ class FakeAgentProcess:
         self._exit_code = exit_code
         self._done = asyncio.Event()
         self.stop_calls: list[dict[str, str]] = []
+        # Set by stop(), as the real process wrapper does; the finalizer reads it to tell a stop from a crash.
+        self.termination_record: TerminationRecord | None = None
+
+    @property
+    def is_running(self) -> bool:
+        # As the real wrapper: the finalizer's cancellation handler reads it (#1680).
+        return self.returncode is None
 
     async def stdout_lines(self) -> AsyncIterator[str]:
         await self._done.wait()
@@ -50,12 +58,15 @@ class FakeAgentProcess:
         await self._done.wait()
         return self._exit_code
 
-    def finish(self) -> None:
+    def finish(self, exit_code: int | None = None) -> None:
+        if exit_code is not None:
+            self._exit_code = exit_code
         self.returncode = self._exit_code
         self._done.set()
 
     async def stop(self, timeout: float = 10.0, *, cause: str = "", requester: str = "") -> None:
         self.stop_calls.append({"cause": cause, "requester": requester})
+        self.termination_record = TerminationRecord(cause=cause, requester=requester, signal=int(signal.SIGTERM))
         self.finish()
 
 
