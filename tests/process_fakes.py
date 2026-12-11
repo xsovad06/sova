@@ -21,6 +21,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from sova.ipc.control import TerminationRecord
 from sova.ipc.runtime import AgentRuntime
 from sova.llm.models import LLMResult, StreamEvent
 from sova.llm.provider import LLMProvider
@@ -35,6 +36,24 @@ class FakeAgentProcess:
         self._exit_code = exit_code
         self._done = asyncio.Event()
         self.stop_calls: list[dict[str, str]] = []
+        # Set by stop(), as the real process wrapper does; the finalizer reads it to tell a stop from a crash.
+        self.termination_record: TerminationRecord | None = None
+
+    @property
+    def is_running(self) -> bool:
+        # As the real wrapper: the finalizer's cancellation handler reads it (#1680).
+        return self.returncode is None
+
+    @property
+    def _proc(self) -> FakeAgentProcess:
+        # The finalizer's cancellation handler terminates, waits on and kills the child through ``_proc``.
+        return self
+
+    def terminate(self) -> None:
+        self.finish()
+
+    def kill(self) -> None:
+        self.finish()
 
     async def stdout_lines(self) -> AsyncIterator[str]:
         await self._done.wait()
@@ -50,12 +69,15 @@ class FakeAgentProcess:
         await self._done.wait()
         return self._exit_code
 
-    def finish(self) -> None:
+    def finish(self, exit_code: int | None = None) -> None:
+        if exit_code is not None:
+            self._exit_code = exit_code
         self.returncode = self._exit_code
         self._done.set()
 
     async def stop(self, timeout: float = 10.0, *, cause: str = "", requester: str = "") -> None:
         self.stop_calls.append({"cause": cause, "requester": requester})
+        self.termination_record = TerminationRecord(cause=cause, requester=requester, signal=int(signal.SIGTERM))
         self.finish()
 
 
@@ -119,6 +141,10 @@ _GH_STUB = textwrap.dedent(
     args = sys.argv[1:]
     with (state / "calls.jsonl").open("a", encoding="utf-8") as log:
         log.write(json.dumps(args) + "\\n")
+    # Only a call that names stdin as its input reads it: a bare read would block on an inherited terminal.
+    if "--input" in args and args[args.index("--input") + 1 :][:1] == ["-"]:
+        with (state / "stdin.jsonl").open("a", encoding="utf-8") as log:
+            log.write(json.dumps({{"args": args, "stdin": sys.stdin.read()}}) + "\\n")
     joined = " ".join(args)
     for rule in json.loads((state / "rules.json").read_text(encoding="utf-8")):
         if all(part in joined for part in rule["match"]):
@@ -148,6 +174,7 @@ class FakeGh:
         script.write_text(_GH_STUB.format(python=sys.executable, state_dir=str(directory)), encoding="utf-8")
         script.chmod(0o755)
         (directory / "calls.jsonl").write_text("", encoding="utf-8")
+        (directory / "stdin.jsonl").write_text("", encoding="utf-8")
         self._flush()
 
     def _flush(self) -> None:
@@ -177,6 +204,12 @@ class FakeGh:
 
     def called_with(self, *parts: str) -> bool:
         return any(all(part in " ".join(call) for part in parts) for call in self.calls)
+
+    def inputs(self, *parts: str) -> list[str]:
+        """What each ``--input -`` call whose arguments contain every one of *parts* read from stdin, in order."""
+        text = (self.directory / "stdin.jsonl").read_text(encoding="utf-8")
+        entries = [json.loads(line) for line in text.splitlines() if line]
+        return [entry["stdin"] for entry in entries if all(part in " ".join(entry["args"]) for part in parts)]
 
 
 # Auto gc and `git maintenance run --auto` fork a detached process that can still be writing into a test repository

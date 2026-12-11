@@ -1043,13 +1043,20 @@ def stub_pr_head(monkeypatch: pytest.MonkeyPatch) -> str:
 
 
 @pytest.fixture
-def no_launch_gh(no_pr_head_gh: None, monkeypatch: pytest.MonkeyPatch) -> None:
+def no_launch_gh(no_pr_head_gh: None, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     """Answer an agent start's tracker reads (the launch issue and the PR head) as unreadable instead of running ``gh``.
 
-    A start tolerates both: the launch role stays unknown. A test that needs the issue patches
-    ``agent_validation._fetch_launch_task`` itself.
+    A start tolerates both: the launch role stays unknown. A test that needs the issue requests
+    ``launch_read_through_gh`` and scripts the read on ``fake_gh``.
     """
-    monkeypatch.setattr("sova.runs.validation._fetch_launch_task", AsyncMock(return_value=None))
+    if "launch_read_through_gh" not in request.fixturenames:
+        monkeypatch.setattr("sova.runs.validation._fetch_launch_task", AsyncMock(return_value=None))
+
+
+@pytest.fixture
+def launch_read_through_gh(fake_gh: Any) -> Any:
+    """Leave a start's launch issue read to ``gh``, which ``fake_gh`` answers, though the test uses ``no_launch_gh``."""
+    return fake_gh
 
 
 @pytest.fixture
