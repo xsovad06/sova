@@ -16,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import AsyncIterator, Awaitable
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -207,11 +209,53 @@ async def _collect_project(project: ProjectSnapshot, project_path: Path) -> None
 # ---------------------------------------------------------------------------
 
 
+async def _complete_despite_cancellation(awaitable: Awaitable[object]) -> None:
+    """Await *awaitable* to the end even when this task is cancelled meanwhile, then re-raise the cancellation.
+
+    Its own failure propagates as usual, except after a cancellation, which it never replaces. A second
+    cancellation (the per-project ``wait_for`` and the outer timeout both firing) does not cut the wait short:
+    ``asyncio.wait()`` never cancels what it waits on, where ``gather()`` would.
+    """
+    task = asyncio.ensure_future(awaitable)
+    cancelled: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
+    if cancelled is not None:
+        if not task.cancelled():
+            task.exception()  # retrieved, so a failure replaced by the cancellation is not logged as unretrieved
+        raise cancelled
+    await task
+
+
+@asynccontextmanager
+async def _read_only_db(uri: str) -> AsyncIterator[aiosqlite.Connection]:
+    """``aiosqlite.connect()`` that closes its raw connection and worker thread under cancellation too.
+
+    A per-project or outer timeout cancels collection at any await. Cancelled inside ``aiosqlite.connect()``,
+    the worker thread still opens a raw connection nobody closes; cancelled inside ``close()``, the thread
+    outlives the event loop and fails posting its result to it. Both the open and the close therefore run
+    to the end before the cancellation propagates. ``close()`` is a no-op once closed or never opened.
+    """
+    db = aiosqlite.connect(uri, uri=True, timeout=5)
+    try:
+        await _complete_despite_cancellation(db)
+        yield db
+    finally:
+        try:
+            await _complete_despite_cancellation(db.close())
+        except Exception:  # noqa: BLE001 (a failed close must not replace the error or cancellation in flight)
+            log.debug("oversight.observation.db_close_failed", exc_info=True)
+
+
 async def _collect_db_data(project: ProjectSnapshot, db_path: Path) -> None:
     """Query task_runs from a project's SQLite database."""
     uri = db_path.as_uri() + "?mode=ro"
     try:
-        async with aiosqlite.connect(uri, uri=True, timeout=5) as db:
+        async with _read_only_db(uri) as db:
             db.row_factory = aiosqlite.Row
             await db.execute("PRAGMA busy_timeout = 5000")
             await db.execute("PRAGMA query_only = ON")
