@@ -2,6 +2,20 @@
 
 Utility scripts for project maintenance, diagnostics, and analysis.
 
+## Testing
+
+### `affected_tests.py`
+
+Selects the test files a change touches, for `make check-fast` (#1695). Run it through the Makefile:
+
+```bash
+make check-fast                             # Linters, then only the selected test files
+python3 scripts/affected_tests.py           # The selection alone: pytest targets on stdout, reasons on stderr
+python3 scripts/affected_tests.py --backtest --since "30 days ago"   # How well the rules fit recent commits
+```
+
+It prints `tests/` when the whole suite must run and nothing when no test is involved. The selection rules, what they miss and the measured fit are in `docs/testing-guidelines.md`, "Fast Check".
+
 ## Failure Analysis
 
 ### `audit_sova_failures.py`

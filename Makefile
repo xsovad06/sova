@@ -1,4 +1,4 @@
-.PHONY: serve dev test lint lint-bash lint-py lint-js lint-imports format check install-deps sync setup help css css-watch marketplace commands-render skills-render test-ci next-version changelog
+.PHONY: serve dev test lint lint-bash lint-py lint-js lint-imports format check check-fast install-deps sync setup help css css-watch marketplace commands-render skills-render test-ci next-version changelog
 
 SHELL := /bin/bash
 
@@ -30,6 +30,27 @@ dev: ## Start the dashboard with auto-reload
 test: test-bash test-py ## Run all tests
 
 check: lint test-bash test-ci ## Run linter + tests (uses the same pytest invocation as CI; see docs/testing-guidelines.md)
+
+# The inner-loop check (issue #1695): the linters, then only the test files scripts/affected_tests.py selects
+# for the files this branch changed against its merge base with CHECK_FAST_BASE. The selector prints `tests/`
+# when the whole suite must run (a conftest, a dependency, a file it cannot map, an unreadable base) and nothing
+# for a change no test covers (documentation). The pytest flags are test-ci's without coverage, so a test times
+# out and shares workers the same way in both. It is not the gate: `make check` and CI still run everything.
+# A selector that fails runs the whole suite rather than nothing, and selected files that collect no test (a new,
+# still-empty test file: pytest's exit code 5) pass with a note. The selector runs under the system python3 like the Makefile's other
+# scripts (it needs only Python 3.9, MIN_PYTHON) and names the interpreter when it is older than that.
+CHECK_FAST_BASE ?= origin/main
+
+check-fast: lint ## Run linter + only the tests this branch's changes select (the whole suite stays in `make check` and CI)
+	@selected="$$(python3 scripts/affected_tests.py --base $(CHECK_FAST_BASE))" || { \
+		echo "check-fast: the test selector failed, running the whole suite" >&2; selected=tests/; }; \
+	if [ -z "$$selected" ]; then \
+		echo "check-fast: no tests to run"; \
+	else \
+		status=0; $(PYTEST) $$selected -n auto -q --timeout=60 || status=$$?; \
+		if [ "$$status" -eq 5 ]; then echo "check-fast: the selected test files collect no tests"; status=0; fi; \
+		exit "$$status"; \
+	fi
 
 # ── Testing ───────────────────────────────────────────────────
 

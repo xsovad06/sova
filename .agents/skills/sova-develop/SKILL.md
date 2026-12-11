@@ -79,16 +79,16 @@ Check CLAUDE.md, AGENTS.md or the Makefile for build steps like these, and run e
 
 Run the project's fast check, skipping only when an identical check already passed earlier in this autonomous pipeline cycle for this exact worktree state (a no-op outside the autonomous pipeline: `sova checks should-skip` only ever reports a skip there):
 ```bash
-if sova checks should-skip "make check"; then
+if sova checks should-skip "make check-fast"; then
   echo "Check already passed for this worktree state earlier in the pipeline cycle; skipping re-run."
 else
-  make check && { sova checks record "make check" --passed || true; }
+  make check-fast && { sova checks record "make check-fast" --passed || true; }
 fi
 ```
 
-If `make check` differs from `make check`, run only `make check`; the autonomous pipeline runs `make check` once in its own gate. If they match, run it and, when it is not the target CI runs, also run the CI steps it omits (read the CI workflow file).
+If `make check-fast` differs from `make check`, run only `make check-fast`; the autonomous pipeline runs `make check` once in its own gate. If they match, run it and, when it is not the target CI runs, also run the CI steps it omits (read the CI workflow file).
 
-If any check fails, fix and re-run the whole block above (up to 3 attempts). The chained `sova checks record` inside it is the only thing that records a pass, and it is harmless if the installed `sova` has no `checks` subcommand yet. Never run `sova checks record ... --passed` as a separate step: a fix loop usually re-runs only the failing tests or the linter, so recording outside the chain would claim a full-check pass for a worktree state the full check never verified, and a later call site would skip its own run on the strength of it.
+If any check fails, fix and re-run the whole block above (up to 3 attempts). The chained `sova checks record` inside it is the only thing that records a pass, and it is harmless if the installed `sova` has no `checks` subcommand yet. Never run `sova checks record ... --passed` as a separate step: a fix loop usually re-runs only the failing tests or the linter, so recording outside the chain would claim a fast-check pass for a worktree state the fast check never verified, and a later call site would skip its own run on the strength of it. A recorded pass is keyed to the merge base the change is taken against as well as to the content (the checks cache hashes both), so it never outlives a change of base (or the different test selection a new base can bring).
 
 ### Step 7: Self-Check
 
