@@ -121,7 +121,7 @@ class MonitorCIStep(BaseStep):
         if not result.success:
             return GateCheckResult(passed=False, reason=f"Could not compare HEAD with origin/{ctx.branch_name}")
         try:
-            unpushed = int(result.stdout.strip() or "0")
+            unpushed = int(result.stdout.strip())
         except ValueError:
             return GateCheckResult(passed=False, reason=f"Unexpected rev-list output: {result.stdout[:100]}")
         if unpushed:

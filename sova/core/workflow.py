@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.core.context import ADDRESS_CYCLE_KEY, COMPLEXITY_KEY, ExecutionContext, TokenUsage
 from sova.core.output import OutputWriter
-from sova.core.state import TaskStatus
+from sova.core.state import TASK_RUN_TERMINAL, TaskStatus
 from sova.core.steps.base import (
     BaseStep,
     GateCheckResult,
@@ -1096,14 +1096,7 @@ class WorkflowEngine:
         async with await get_session(self._ctx.project_dir) as session:
             from sqlalchemy import func
 
-            _TERMINAL = (
-                TaskStatus.DONE,
-                TaskStatus.FAILED,
-                TaskStatus.REJECTED,
-                TaskStatus.INTERRUPTED,
-                TaskStatus.PAUSED,
-                TaskStatus.STOPPED,
-            )
+            _TERMINAL = TASK_RUN_TERMINAL - {TaskStatus.AWAITING_APPROVAL}
             stmt = (
                 select(func.coalesce(func.sum(TaskRun.total_cost_usd), Decimal("0")))
                 .where(TaskRun.issue_number == self._ctx.issue_number)
