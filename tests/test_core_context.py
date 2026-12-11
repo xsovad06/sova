@@ -49,6 +49,8 @@ class TestTaskStatus:
             "PAUSED",
             "FAILED",
             "REJECTED",
+            "INTERRUPTED",
+            "STOPPED",
         }
         actual = {s.name for s in TaskStatus}
         assert expected == actual

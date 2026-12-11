@@ -397,10 +397,31 @@ class TestRefreshPrBodyStepNoSections:
 
 
 class TestRefreshPrBodyStepValidateOutput:
-    async def test_validate_output_always_passes(self, tmp_path: Path) -> None:
-        ctx = _make_ctx(tmp_path)
-        gate = await RefreshPrBodyStep().validate_output(ctx)
+    @patch("sova.core.steps.refresh_pr_body.get_pr_body", new_callable=AsyncMock)
+    async def test_skipped_refresh_passes_without_reading(self, mock_get_body: AsyncMock, tmp_path: Path) -> None:
+        gate = await RefreshPrBodyStep().validate_output(_make_ctx(tmp_path))
         assert gate.passed
+        mock_get_body.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("reads", "passed"),
+        [
+            (["## Summary\r\n- new\r\n"], True),
+            (["## Summary\n- old\n"], False),
+            ([RuntimeError("Failed to get body for PR #99"), "## Summary\n- new\n"], True),
+            ([RuntimeError("Failed to get body for PR #99")] * 2, False),
+        ],
+        ids=["same_body_crlf", "other_body", "read_failed_once", "read_failed_twice"],
+    )
+    async def test_written_body_is_read_back(self, reads: list[object], passed: bool, tmp_path: Path) -> None:
+        step = RefreshPrBodyStep()
+        step._written_body = "## Summary\n- new"
+        with patch(
+            "sova.core.steps.refresh_pr_body.get_pr_body", new_callable=AsyncMock, side_effect=reads
+        ) as mock_get_body:
+            gate = await step.validate_output(_make_ctx(tmp_path))
+        assert gate.passed is passed
+        assert mock_get_body.await_count == len(reads)
 
 
 class TestRefreshPrBodyStepGitRanges:

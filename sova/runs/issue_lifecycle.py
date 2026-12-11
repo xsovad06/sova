@@ -16,7 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from sova.core.state import PHASE_ORDER, PHASE_TRANSITIONS, LifecyclePhase, PhaseStatus
+from sova.core.state import PHASE_ORDER, PHASE_TRANSITIONS, LifecyclePhase, PhaseStatus, TaskStatus
 from sova.db.limits import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX
 from sova.db.models import IssueLifecycle, LifecyclePhaseRecord, TaskRun
 from sova.git.pr import get_pr_status
@@ -615,7 +615,7 @@ async def build_lifecycle_view(
 
     # If latest run is done and it's development, infer post_pr
     latest_run = runs[-1]
-    if latest_run.role == "developer" and latest_run.status == "done" and latest_run.pr_number:
+    if latest_run.role == "developer" and latest_run.status == TaskStatus.DONE and latest_run.pr_number:
         if "post_pr" not in seen_phases:
             phases.append(
                 {
@@ -725,7 +725,7 @@ async def finalize_phase_from_run(
             lifecycle.branch_name = run.branch_name
 
     try:
-        if run.status == "stopped" or exit_code == EXIT_OUTCOME_UNKNOWN:
+        if run.status == TaskStatus.STOPPED or exit_code == EXIT_OUTCOME_UNKNOWN:
             # Checked ahead of exit_code: a deliberate stop is not a
             # completion or an application failure, even though the process
             # itself may have exited with a nonzero (signal-shaped) code. An
@@ -780,12 +780,12 @@ def lifecycle_to_dict(lifecycle: IssueLifecycle) -> dict:
 
 def _infer_phase_status(run_status: str) -> str:
     """Map a TaskRun status to a PhaseStatus for reconstruction."""
-    if run_status == "done":
+    if run_status == TaskStatus.DONE:
         return PhaseStatus.COMPLETED
-    if run_status == "stopped":
+    if run_status == TaskStatus.STOPPED:
         # A deliberate stop, not an application failure: kept distinct so
         # the reconstructed lifecycle view does not misrepresent it.
         return PhaseStatus.STOPPED
-    if run_status in ("failed", "rejected", "interrupted"):
+    if run_status in (TaskStatus.FAILED, TaskStatus.REJECTED, TaskStatus.INTERRUPTED):
         return PhaseStatus.FAILED
     return PhaseStatus.ACTIVE

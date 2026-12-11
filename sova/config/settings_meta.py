@@ -839,7 +839,7 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "ci.max_fix_attempts",
         "Max fix attempts",
-        "Maximum LLM-driven CI fix attempts before giving up (0 = disabled)",
+        "Maximum LLM-driven CI fix attempts before giving up (0 = disabled, at most 3)",
         "ci",
         "number",
     ),
@@ -2002,7 +2002,7 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "supervisor.poll_interval_seconds",
         _LABEL_POLL_INTERVAL,
-        "Seconds between progression evaluation cycles",
+        "Seconds between progression evaluation cycles (at least 60)",
         "supervisor",
         "number",
     ),

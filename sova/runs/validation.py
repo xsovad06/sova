@@ -15,7 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters.base import Task
 from sova.config.loader import load_config
-from sova.core.state import TASK_RUN_TERMINAL
+from sova.core.state import TASK_RUN_TERMINAL, TaskStatus
 from sova.db.session import get_session
 from sova.runs.pool import ProjectAgents
 from sova.supervisor.suitability import Suitability, SuitabilityMode, assess_suitability
@@ -79,7 +79,7 @@ async def _check_issue_conflict(issue: str, pa: ProjectAgents, *, force: bool = 
                             continue
                         msg = f"Issue #{issue} already has an active agent (external run {run.id}, PID {run.pid})"
                         return {"error": msg, "code": ISSUE_CONFLICT, "existing_run_id": run.id}
-                    run.status = "interrupted"
+                    run.status = TaskStatus.INTERRUPTED
                     run.error_message = "Stale run: process no longer alive"
                     run.ended_at = datetime.now(timezone.utc)
                     log.warning("issue_conflict.auto_recovered", run_id=run.id, issue=issue, pid=run.pid)

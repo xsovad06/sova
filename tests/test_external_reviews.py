@@ -192,13 +192,27 @@ class TestGetCheckStatuses:
         assert len(statuses) == 1
         assert statuses[0].completed is False
 
-    async def test_failed_gh_returns_empty(self) -> None:
+    @pytest.mark.parametrize(
+        "shell",
+        [_shell_result(returncode=1, stderr="error"), _shell_result(stdout="not json")],
+        ids=["gh_failed", "unparseable"],
+    )
+    async def test_failed_poll_returns_none(self, shell: object) -> None:
         with (
             patch("sova.adapters.external_reviews.run", new_callable=AsyncMock) as mock_run,
             patch("sova.utils.gh.run", new_callable=AsyncMock, return_value=_shell_result()),
         ):
-            mock_run.return_value = _shell_result(returncode=1, stderr="error")
+            mock_run.return_value = shell
             statuses = await get_check_statuses(1, repo="o/r", tools=["sonarcloud"])
+        assert statuses is None
+
+    async def test_no_tools_returns_empty_list(self) -> None:
+        with (
+            patch("sova.adapters.external_reviews.run", new_callable=AsyncMock) as mock_run,
+            patch("sova.utils.gh.run", new_callable=AsyncMock, return_value=_shell_result()),
+        ):
+            mock_run.return_value = _shell_result(stdout='{"statusCheckRollup": []}')
+            statuses = await get_check_statuses(1, repo="o/r", tools=[])
         assert statuses == []
 
 
@@ -693,6 +707,51 @@ class TestWaitForExternalReviewsStep:
             result = await WaitForExternalReviewsStep().execute(ctx)
         assert result.success
         assert "timed out" in result.summary
+
+    @pytest.mark.parametrize(
+        ("polls", "expect_polls", "expect_summary"),
+        [
+            # A failed poll keeps the wait going; the next good, all-completed poll ends it.
+            ([None, "done"], 2, "completed"),
+            # A failed poll after a good pending one is never read as finished, and a wait that only ever
+            # failed to read says so instead of "checks still pending".
+            (["pending", None], 2, "could not read check status"),
+            ([None, None], 2, "could not read check status"),
+            (["pending", "pending"], 2, "still pending"),
+        ],
+        ids=["failed_then_done", "pending_then_failed", "always_failed", "always_pending"],
+    )
+    async def test_execute_failed_poll_keeps_waiting(
+        self, polls: list[str | None], expect_polls: int, expect_summary: str
+    ) -> None:
+        from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
+
+        ext = _ext_config(timeout=1, poll_interval=30)
+        ctx = _make_ctx(config=ProjectConfig(external_reviews=ext), pr_number=94)
+        lists = {
+            None: None,
+            "done": [ExternalCheckStatus("SonarCloud Code Analysis", completed=True, passed=True)],
+            "pending": [ExternalCheckStatus("SonarCloud Code Analysis", completed=False, passed=False)],
+        }
+        poll = AsyncMock(side_effect=[lists[p] for p in polls])
+        with (
+            patch("sova.core.steps.wait_for_external_reviews.get_check_statuses", poll),
+            patch("sova.core.steps.wait_for_external_reviews.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            result = await WaitForExternalReviewsStep().execute(ctx)
+        assert result.success
+        assert poll.await_count == expect_polls
+        assert expect_summary in result.summary
+
+    async def test_execute_without_tools_does_not_poll(self) -> None:
+        from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
+
+        ctx = _make_ctx(config=ProjectConfig(external_reviews=_ext_config(tools=[])), pr_number=94)
+        poll = AsyncMock(return_value=[])
+        with patch("sova.core.steps.wait_for_external_reviews.get_check_statuses", poll):
+            result = await WaitForExternalReviewsStep().execute(ctx)
+        assert result.success
+        poll.assert_not_awaited()
 
     async def test_execute_fails_without_pr(self) -> None:
         from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep

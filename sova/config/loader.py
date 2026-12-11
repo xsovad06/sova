@@ -288,6 +288,44 @@ def commit_convention_findings(project_dir: Path) -> list[tuple[str, str]]:
     return findings
 
 
+def out_of_range_findings(project_dir: Path) -> list[tuple[str, str]]:
+    """``(key, detail)`` for each stored value ``load_config()`` replaces with its default as out of range.
+
+    A stored value an environment variable overrides is not reported: ``load_config()`` uses the override, not
+    the default. Raises ``RuntimeError`` when the settings database could not be read, so an unread database
+    never reads as a clean scan.
+    """
+    from sova.config.db_loader import db_read_failed, reset_db_read_failure
+
+    reset_db_read_failure()
+    stored = _merged_layers(owning_config_dir(project_dir))
+    if db_read_failed():
+        raise RuntimeError("settings database could not be read; stored values not checked")
+    _apply_env_overrides(stored)
+    try:
+        ProjectConfig(**stored)
+    except ValidationError as exc:
+        errors = exc.errors()
+    else:
+        return []
+    paths = _droppable_paths(stored, errors)
+    if paths is None:
+        # The load fails rather than falling back to defaults, so no bound finding may say a default is used.
+        return []
+    recovered = dict(stored)
+    for path in paths:
+        recovered[path[0]] = _without(recovered[path[0]], path[1:])
+    try:
+        ProjectConfig(**recovered)
+    except ValidationError:
+        # Dropping these values leaves the defaults failing a cross-field check, so the load raises instead.
+        return []
+    return [
+        (".".join(path), f"stored {error['input']!r} is outside {_allowed_range(path)}; the default is used")
+        for path, error in zip(paths, errors, strict=True)
+    ]
+
+
 # Scopes that name a SOVA subsystem and nothing a generic project would call its own.
 _SOVA_ONLY_SCOPES = frozenset({"supervisor", "adapters", "scheduler", "ipc", "personas", "invariants", "oversight"})
 _SOVA_ONLY_SCOPES_NEEDED = 3
@@ -407,7 +445,82 @@ def _build_config(project_dir: Path) -> ProjectConfig:
     try:
         return ProjectConfig(**merged) if merged else ProjectConfig()
     except ValidationError as exc:
+        if not _drop_out_of_range(merged, exc):
+            raise RuntimeError(_format_config_error(exc)) from exc
+    try:
+        return ProjectConfig(**merged)
+    except ValidationError as exc:
         raise RuntimeError(_format_config_error(exc)) from exc
+
+
+_BOUND_ERRORS = frozenset({"greater_than", "greater_than_equal", "less_than", "less_than_equal"})
+_BOUND_SYMBOLS = (("ge", ">="), ("gt", ">"), ("le", "<="), ("lt", "<"))
+
+
+def _drop_out_of_range(merged: dict[str, Any], exc: ValidationError) -> bool:
+    """Drop each stored value *exc* rejects only for a numeric bound, so its default applies; True when it did.
+
+    A bound added after a value was stored (``ci.max_fix_attempts`` at most 3) would otherwise make every load
+    raise, while ``sova config set`` and the settings page reject the value at save. Each dropped value logs a
+    warning naming the key and its allowed range. Any other error, or a bound error on a value no stored layer
+    holds (an environment override, read by the section model itself), drops nothing, so the load still fails.
+    """
+    errors = exc.errors()
+    paths = _droppable_paths(merged, errors)
+    if paths is None:
+        return False
+    for path, error in zip(paths, errors, strict=True):
+        merged[path[0]] = _without(merged[path[0]], path[1:])
+        log.warning(
+            "loader.setting_out_of_range",
+            key=".".join(path),
+            value=error["input"],
+            allowed=_allowed_range(path),
+            using="default",
+        )
+    return True
+
+
+def _droppable_paths(merged: dict[str, Any], errors: list[Any]) -> list[tuple[str, ...]] | None:
+    """The key path of each error when ``_drop_out_of_range`` can drop every one of them, else None.
+
+    The one rule behind both the loader's fallback to defaults and the findings that report it: any error that
+    is not a numeric bound, or a bound error on a value no stored layer holds, means the load fails instead.
+    """
+    if any(error["type"] not in _BOUND_ERRORS for error in errors):
+        return None
+    paths = [tuple(str(part) for part in error["loc"]) for error in errors]
+    return paths if all(_holds(merged, path) for path in paths) else None
+
+
+def _holds(stored: Any, path: tuple[str, ...]) -> bool:
+    """Whether the nested dict *stored* has a value at *path* (two parts or more: a section field)."""
+    for part in path[:-1]:
+        stored = stored.get(part) if isinstance(stored, dict) else None
+    return len(path) > 1 and isinstance(stored, dict) and path[-1] in stored
+
+
+def _without(section: dict[str, Any], path: tuple[str, ...]) -> dict[str, Any]:
+    """A copy of *section* without the value at *path*; replaced, not edited, since the TOML layer may share it."""
+    if len(path) == 1:
+        return {key: value for key, value in section.items() if key != path[0]}
+    return {**section, path[0]: _without(section[path[0]], path[1:])}
+
+
+def _allowed_range(path: tuple[str, ...]) -> str:
+    """The numeric bounds of the config field at *path*, for example ``>= 0, <= 3``."""
+    model: Any = ProjectConfig
+    field = None
+    for part in path:
+        field = model.model_fields[part]
+        model = field.annotation
+    bounds = [
+        f"{symbol} {getattr(item, attr)}"
+        for item in (field.metadata if field else [])
+        for attr, symbol in _BOUND_SYMBOLS
+        if getattr(item, attr, None) is not None
+    ]
+    return ", ".join(bounds)
 
 
 def _format_config_error(exc: ValidationError) -> str:

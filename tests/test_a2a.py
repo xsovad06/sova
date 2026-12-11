@@ -123,6 +123,12 @@ class TestTaskMapping:
         assert sova_status_to_a2a(TaskStatus.FAILED) == "failed"
         assert sova_status_to_a2a(TaskStatus.REJECTED) == "failed"
 
+    def test_every_task_status_has_an_a2a_state(self):
+        from sova.a2a.task_mapping import _SOVA_TO_A2A
+        from sova.core.state import TaskStatus
+
+        assert set(_SOVA_TO_A2A) == set(TaskStatus)
+
     def test_sova_to_a2a_working_states(self):
         from sova.a2a.task_mapping import sova_status_to_a2a
         from sova.core.state import TaskStatus

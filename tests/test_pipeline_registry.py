@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 import pytest
 
+from sova.core.context import ExecutionContext
 from sova.core.steps import (
     STEP_REGISTRY,
     build_configured_pipeline,
@@ -14,7 +17,7 @@ from sova.core.steps import (
     get_researcher_step_names,
     validate_pipeline,
 )
-from sova.core.steps.base import BaseStep
+from sova.core.steps.base import BaseStep, StepResult
 
 
 def test_step_registry_contains_all_default_pipeline_steps() -> None:
@@ -32,6 +35,31 @@ def test_step_registry_contains_all_default_pipeline_steps() -> None:
 def test_step_registry_maps_to_base_step_subclasses() -> None:
     for step_cls in STEP_REGISTRY.values():
         assert issubclass(step_cls, BaseStep)
+
+
+def test_every_step_has_a_gate_or_declares_no_artifact() -> None:
+    """A step that neither overrides validate_output() nor sets no_artifact would fail its gate on every run."""
+    for name, step_cls in STEP_REGISTRY.items():
+        gated = step_cls.validate_output is not BaseStep.validate_output
+        assert gated != step_cls.no_artifact, f"{name}: needs exactly one of a real gate or no_artifact"
+
+
+class _UngatedStep(BaseStep):
+    name = "ungated"
+
+    async def execute(self, ctx: ExecutionContext) -> StepResult:
+        return StepResult(success=True, summary="ok")
+
+
+class _NoArtifactStep(_UngatedStep):
+    name = "no_artifact"
+    no_artifact = True
+
+
+@pytest.mark.parametrize(("step_cls", "passed"), [(_UngatedStep, False), (_NoArtifactStep, True)])
+async def test_base_gate_passes_only_a_declared_no_artifact_step(step_cls: type[BaseStep], passed: bool) -> None:
+    gate = await step_cls().validate_output(MagicMock())
+    assert gate.passed is passed
 
 
 def test_build_pipeline_instantiates_steps_in_order() -> None:

@@ -2022,3 +2022,72 @@ class TestMonitorCISonarCloud:
         prompt_arg = mock_invoke.call_args[0][0]
         assert "65.0%" in prompt_arg
         assert "test failure logs" in prompt_arg
+
+
+class TestMonitorCIGate:
+    """The gate fails while a commit on HEAD (a CI fix the loop made) is missing from the PR branch."""
+
+    @pytest.mark.parametrize(
+        ("success", "stdout", "passed"),
+        [(True, "0\n", True), (True, "1\n", False), (False, "", False), (True, "garbage", False)],
+        ids=["all_pushed", "unpushed_commit", "git_failed", "unreadable"],
+    )
+    async def test_gate_compares_head_with_the_remote_branch(
+        self, success: bool, stdout: str, passed: bool, tmp_path: Path
+    ) -> None:
+        from sova.core.steps.monitor_ci import MonitorCIStep
+
+        ctx = _make_ctx(tmp_path, pr_number=42, branch_name="feat/x")
+        fetched = MagicMock(success=True, stdout="")
+        result = MagicMock(success=success, stdout=stdout)
+        with patch("sova.utils.shell.run", new_callable=AsyncMock, side_effect=[fetched, result]) as mock_run:
+            gate = await MonitorCIStep().validate_output(ctx)
+        assert gate.passed is passed
+        assert "+refs/heads/feat/x:refs/remotes/origin/feat/x" in mock_run.call_args_list[0].args
+        assert "origin/feat/x..HEAD" in mock_run.call_args.args
+
+    async def test_gate_fetches_as_the_configured_github_user(self, tmp_path: Path) -> None:
+        from sova.core.steps.monitor_ci import MonitorCIStep
+
+        ctx = _make_ctx(tmp_path, pr_number=42, branch_name="feat/x")
+        ctx.config.github_user = "dsova06"
+        ok = MagicMock(success=True, stdout="0\n")
+        env = {"GH_TOKEN": "token-for-dsova06"}
+        with (
+            patch("sova.core.steps.monitor_ci.resolve_gh_env", new_callable=AsyncMock, return_value=env) as resolve,
+            patch("sova.utils.shell.run", new_callable=AsyncMock, side_effect=[ok, ok]) as mock_run,
+        ):
+            gate = await MonitorCIStep().validate_output(ctx)
+        assert gate.passed is True
+        resolve.assert_awaited_once_with("dsova06")
+        assert mock_run.call_args_list[0].kwargs["env"] == env
+
+    async def test_gate_fetches_with_the_ambient_env_when_gh_is_missing(self, tmp_path: Path) -> None:
+        from sova.core.steps.monitor_ci import MonitorCIStep
+
+        ctx = _make_ctx(tmp_path, pr_number=42, branch_name="feat/x")
+        ok = MagicMock(success=True, stdout="0\n")
+        with (
+            patch("sova.core.steps.monitor_ci.resolve_gh_env", new_callable=AsyncMock, side_effect=OSError("no gh")),
+            patch("sova.utils.shell.run", new_callable=AsyncMock, side_effect=[ok, ok]) as mock_run,
+        ):
+            gate = await MonitorCIStep().validate_output(ctx)
+        assert gate.passed is True
+        assert mock_run.call_args_list[0].kwargs["env"] is None
+
+    async def test_gate_fails_when_the_branch_cannot_be_fetched(self, tmp_path: Path) -> None:
+        from sova.core.steps.monitor_ci import MonitorCIStep
+
+        ctx = _make_ctx(tmp_path, pr_number=42, branch_name="feat/x")
+        fetched = MagicMock(success=False, stdout="")
+        with patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=fetched) as mock_run:
+            gate = await MonitorCIStep().validate_output(ctx)
+        assert gate.passed is False
+        assert "Could not fetch origin/feat/x" in gate.reason
+        mock_run.assert_awaited_once()
+
+    async def test_gate_fails_without_a_branch(self, tmp_path: Path) -> None:
+        from sova.core.steps.monitor_ci import MonitorCIStep
+
+        gate = await MonitorCIStep().validate_output(_make_ctx(tmp_path, pr_number=42, branch_name=""))
+        assert gate.passed is False

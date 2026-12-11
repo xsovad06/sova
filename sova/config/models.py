@@ -438,7 +438,8 @@ class CIConfig(BaseSettings):
     poll_interval: int = Field(60, gt=0)
     max_wait: int = Field(1500, gt=0)
     no_checks_grace_period: int = Field(120, ge=0)
-    max_fix_attempts: int = Field(2, ge=0)
+    # Capped at 3 to bound CI-fix spend.
+    max_fix_attempts: int = Field(2, ge=0, le=3)
     exclude_checks: list[str] = Field(default_factory=list)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_CI_")
@@ -1383,7 +1384,8 @@ class SupervisorConfig(BaseSettings):
     file_overlap_gate: bool = True
     file_overlap_threshold: float = Field(0.0, ge=0.0, le=1.0)
     max_spawns_per_cycle: int = Field(2, ge=1)
-    poll_interval_seconds: int = Field(120, gt=0)
+    # At least 60 s, so each cycle's GitHub and LLM calls stay within quota.
+    poll_interval_seconds: int = Field(120, ge=60)
     log_retention_days: int = Field(30, gt=0)
     max_researcher_failures: int = Field(3, ge=0)
     max_developer_failures: int = Field(3, ge=0)

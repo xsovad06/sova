@@ -37,6 +37,7 @@ from sova.llm.egress import scan_and_redact
 from sova.llm.errors import format_fix_llm_failure
 from sova.llm.payload import trim_payload
 from sova.utils.env import scrub_check_env
+from sova.utils.gh import resolve_gh_env
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import quote_block
 
@@ -45,7 +46,6 @@ _LLMInvoker = Callable[..., Any]
 
 log = get_logger(component="step.monitor_ci")
 
-_MAX_CI_FIX_ATTEMPTS = 3
 _CI_LOG_LIMIT = 12_000
 
 # Operator-facing wording for each _pr_confirms_no_checks() non-confirmation
@@ -101,13 +101,51 @@ class MonitorCIStep(BaseStep):
         if result.success or not failed:
             return result
 
-        max_attempts = min(ctx.config.ci.max_fix_attempts, _MAX_CI_FIX_ATTEMPTS)
+        max_attempts = ctx.config.ci.max_fix_attempts
         if max_attempts == 0:
             return result
 
         return await self._try_fix_ci(ctx, failed, max_attempts)
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
+        """Gate: no commit on the working tree is missing from the PR branch.
+
+        The CI this step judged is the CI of the pushed head, so a fix commit the loop made but never pushed would
+        leave a verdict about a commit other than the one the run hands on. A head another actor pushed on top is
+        fine: only commits the remote branch lacks count.
+
+        The branch is fetched into its remote-tracking ref first: a push does not create or update
+        ``origin/<branch>`` in a clone whose fetch refspec does not map it (a single-branch clone), and a
+        ref left from an earlier fetch can still hold HEAD after the remote branch was reset.
+        """
+        from sova.utils.shell import run
+
+        if not ctx.branch_name:
+            return GateCheckResult(passed=False, reason="No branch to compare with the remote")
+        branch = ctx.branch_name
+        try:
+            env = await resolve_gh_env(ctx.config.github_user)
+        except OSError:
+            # gh not installed: fetch with the ambient env, as push() does, rather than fail a gate on it.
+            log.debug("step.monitor_ci.gh_env_resolve_failed", exc_info=True)
+            env = None
+        fetched = await run(
+            "git", "fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+            cwd=ctx.working_dir, timeout=60, env=env,
+        )  # fmt: skip
+        if not fetched.success:
+            return GateCheckResult(passed=False, reason=f"Could not fetch origin/{branch}")
+        result = await run("git", "rev-list", "--count", f"origin/{ctx.branch_name}..HEAD", cwd=ctx.working_dir)
+        if not result.success:
+            return GateCheckResult(passed=False, reason=f"Could not compare HEAD with origin/{ctx.branch_name}")
+        try:
+            unpushed = int(result.stdout.strip())
+        except ValueError:
+            return GateCheckResult(passed=False, reason=f"Unexpected rev-list output: {result.stdout[:100]}")
+        if unpushed:
+            return GateCheckResult(
+                passed=False, reason=f"{unpushed} commit(s) on HEAD are not on origin/{ctx.branch_name}"
+            )
         return GateCheckResult(passed=True)
 
     # ------------------------------------------------------------------

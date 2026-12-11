@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from sova.core.context import ExecutionContext
-from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.core.steps.base import BaseStep, StepResult
 
 
 class ExtractMemoryStep(BaseStep):
     name = "extract_memory"
+    no_artifact = True
 
     async def can_skip(self, ctx: ExecutionContext) -> bool:
         """Always skipped: the engine records a `skipped` execution, so the step still shows in the run history."""
@@ -15,6 +16,3 @@ class ExtractMemoryStep(BaseStep):
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         return StepResult(success=True, summary="Memory extraction is removed; nothing to do")
-
-    async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
-        return GateCheckResult(passed=True)
