@@ -289,21 +289,41 @@ def commit_convention_findings(project_dir: Path) -> list[tuple[str, str]]:
 
 
 def out_of_range_findings(project_dir: Path) -> list[tuple[str, str]]:
-    """``(key, detail)`` for each stored value ``load_config()`` replaces with its default as out of range."""
+    """``(key, detail)`` for each stored value ``load_config()`` replaces with its default as out of range.
+
+    A stored value an environment variable overrides is not reported: ``load_config()`` uses the override, not
+    the default. Raises ``RuntimeError`` when the settings database could not be read, so an unread database
+    never reads as a clean scan.
+    """
+    from sova.config.db_loader import db_read_failed, reset_db_read_failure
+
+    reset_db_read_failure()
     stored = _merged_layers(owning_config_dir(project_dir))
+    if db_read_failed():
+        raise RuntimeError("settings database could not be read; stored values not checked")
+    _apply_env_overrides(stored)
     try:
         ProjectConfig(**stored)
     except ValidationError as exc:
         errors = exc.errors()
     else:
         return []
-    findings: list[tuple[str, str]] = []
-    for error in errors:
-        path = tuple(str(part) for part in error["loc"])
-        if error["type"] in _BOUND_ERRORS and _holds(stored, path):
-            detail = f"stored {error['input']!r} is outside {_allowed_range(path)}; the default is used"
-            findings.append((".".join(path), detail))
-    return findings
+    paths = _droppable_paths(stored, errors)
+    if paths is None:
+        # The load fails rather than falling back to defaults, so no bound finding may say a default is used.
+        return []
+    recovered = dict(stored)
+    for path in paths:
+        recovered[path[0]] = _without(recovered[path[0]], path[1:])
+    try:
+        ProjectConfig(**recovered)
+    except ValidationError:
+        # Dropping these values leaves the defaults failing a cross-field check, so the load raises instead.
+        return []
+    return [
+        (".".join(path), f"stored {error['input']!r} is outside {_allowed_range(path)}; the default is used")
+        for path, error in zip(paths, errors, strict=True)
+    ]
 
 
 # Scopes that name a SOVA subsystem and nothing a generic project would call its own.
@@ -446,10 +466,8 @@ def _drop_out_of_range(merged: dict[str, Any], exc: ValidationError) -> bool:
     holds (an environment override, read by the section model itself), drops nothing, so the load still fails.
     """
     errors = exc.errors()
-    if any(error["type"] not in _BOUND_ERRORS for error in errors):
-        return False
-    paths = [tuple(str(part) for part in error["loc"]) for error in errors]
-    if not all(_holds(merged, path) for path in paths):
+    paths = _droppable_paths(merged, errors)
+    if paths is None:
         return False
     for path, error in zip(paths, errors, strict=True):
         merged[path[0]] = _without(merged[path[0]], path[1:])
@@ -461,6 +479,18 @@ def _drop_out_of_range(merged: dict[str, Any], exc: ValidationError) -> bool:
             using="default",
         )
     return True
+
+
+def _droppable_paths(merged: dict[str, Any], errors: list[Any]) -> list[tuple[str, ...]] | None:
+    """The key path of each error when ``_drop_out_of_range`` can drop every one of them, else None.
+
+    The one rule behind both the loader's fallback to defaults and the findings that report it: any error that
+    is not a numeric bound, or a bound error on a value no stored layer holds, means the load fails instead.
+    """
+    if any(error["type"] not in _BOUND_ERRORS for error in errors):
+        return None
+    paths = [tuple(str(part) for part in error["loc"]) for error in errors]
+    return paths if all(_holds(merged, path) for path in paths) else None
 
 
 def _holds(stored: Any, path: tuple[str, ...]) -> bool:

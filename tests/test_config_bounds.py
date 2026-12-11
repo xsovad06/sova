@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
@@ -12,7 +15,9 @@ from sova.config.loader import load_config, out_of_range_findings
 from sova.config.models import CIConfig, SupervisorConfig
 from sova.utils.diagnostics import _check_out_of_range_settings
 
-_STALE_TOML = "[ci]\nmax_fix_attempts = 5\npoll_interval = 30\n[supervisor]\npoll_interval_seconds = 10\n"
+_STALE = {"ci": {"max_fix_attempts": 5, "poll_interval": 30}, "supervisor": {"poll_interval_seconds": 10}}
+
+Seed = Callable[..., None]
 
 
 @pytest.mark.parametrize(
@@ -28,8 +33,8 @@ def test_out_of_range_value_is_rejected(model: type, field: str, value: int) -> 
         model(**{field: value})
 
 
-def test_stale_stored_value_loads_the_default_with_a_warning(tmp_path: Path) -> None:
-    (tmp_path / "sova.toml").write_text(_STALE_TOML, encoding="utf-8")
+def test_stale_stored_value_loads_the_default_with_a_warning(tmp_path: Path, seed_config: Seed) -> None:
+    seed_config(tmp_path, _STALE)
 
     with capture_logs() as logs:
         cfg = load_config(tmp_path)
@@ -49,8 +54,8 @@ def test_out_of_range_env_override_still_fails_the_load(tmp_path: Path, monkeypa
         load_config(tmp_path)
 
 
-def test_doctor_names_each_stale_stored_value(tmp_path: Path) -> None:
-    (tmp_path / "sova.toml").write_text(_STALE_TOML, encoding="utf-8")
+def test_doctor_names_each_stale_stored_value(tmp_path: Path, seed_config: Seed) -> None:
+    seed_config(tmp_path, _STALE)
 
     checks = _check_out_of_range_settings(tmp_path)
 
@@ -61,7 +66,51 @@ def test_doctor_names_each_stale_stored_value(tmp_path: Path) -> None:
     assert "outside >= 0, <= 3" in checks[0].detail
 
 
-def test_no_findings_for_values_in_range(tmp_path: Path) -> None:
-    (tmp_path / "sova.toml").write_text("[ci]\nmax_fix_attempts = 3\n", encoding="utf-8")
+def test_no_findings_for_values_in_range(tmp_path: Path, seed_config: Seed) -> None:
+    seed_config(tmp_path, ci={"max_fix_attempts": 3})
 
+    assert out_of_range_findings(tmp_path) == []
+
+
+def test_no_default_is_claimed_when_another_error_fails_the_load(tmp_path: Path, seed_config: Seed) -> None:
+    seed_config(tmp_path, ci={"max_fix_attempts": 5, "poll_interval": "soon"})
+
+    with pytest.raises(RuntimeError):
+        load_config(tmp_path)
+    assert out_of_range_findings(tmp_path) == []
+
+
+def test_stale_stored_value_shadowed_by_an_env_override_is_not_reported(
+    tmp_path: Path, seed_config: Seed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_config(tmp_path, ci={"max_fix_attempts": 5})
+    monkeypatch.setenv("SOVA_CI_MAX_FIX_ATTEMPTS", "1")
+
+    assert out_of_range_findings(tmp_path) == []
+    assert load_config(tmp_path).ci.max_fix_attempts == 1
+
+
+def test_unreadable_settings_database_is_not_a_clean_scan(tmp_path: Path, seed_config: Seed) -> None:
+    from sova.config import db_loader
+
+    seed_config(tmp_path, ci={"max_fix_attempts": 3})
+
+    def failing_load(project_dir: Path) -> Any:
+        db_loader._read_state.failed = True
+        return None
+
+    with (
+        patch.object(db_loader, "_try_load_from_db", side_effect=failing_load),
+        pytest.raises(RuntimeError, match="settings database could not be read"),
+    ):
+        out_of_range_findings(tmp_path)
+
+
+def test_no_default_is_claimed_when_the_default_then_fails_a_cross_field_check(
+    tmp_path: Path, seed_config: Seed
+) -> None:
+    seed_config(tmp_path, review={"revise_severity": 11, "block_severity": 2})
+
+    with pytest.raises(RuntimeError):
+        load_config(tmp_path)
     assert out_of_range_findings(tmp_path) == []
