@@ -250,7 +250,9 @@ class TestRevertGateTitleScope:
     def test_a_title_that_does_not_cover_passing_commits_gets_a_scope_that_passes(self, gate: Fixture) -> None:
         self._open(gate, "refactor(db): trim models", "refactor(cli): trim models", "trim")
         result = gate.invoke("revert-gate", "7")
-        assert _last(result) == "GATE_TITLE_SCOPE: db; run: gh pr edit 7 --title 'refactor(db): trim models'"
+        assert _last(result) == "GATE_TITLE_SCOPE: db; run: gh pr edit 7 --title 'refactor(db): trim models'", (
+            result.output
+        )
         assert result.exit_code == pr_phases.VERDICTS["revert-gate"]["GATE_TITLE_SCOPE"]
 
         gate.monkeypatch.setenv("FAKE_TITLE", "refactor(db): trim models")
@@ -361,6 +363,13 @@ class TestRevertGateTitleScope:
         result = gate.invoke("revert-gate", "7")
         assert _last(result) == "GATE_FAIL", result.output
         assert "No configured scope covers" in result.output
+
+    def test_the_title_is_fitted_in_the_gates_own_shell(self) -> None:
+        """#1680: fit_title's locale change in a $(...) fork crashed Homebrew bash (SIGSEGV in libintl's setlocale)
+        about once in ten gate runs under load, and the gate then answered GATE_FAIL instead of GATE_TITLE_SCOPE."""
+        script = (SCRIPTS / "revert-gate.sh").read_text(encoding="utf-8")
+        assert "fit_title() {" in script
+        assert "$(fit_title" not in script
 
     def test_a_widened_title_stays_within_the_line_limit(self, gate: Fixture) -> None:
         """A 72-character title whose covering scope is longer is cut the way truncate_commit_line() cuts it."""

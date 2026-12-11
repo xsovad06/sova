@@ -141,16 +141,18 @@ print(load_config(Path('.')).integration.merge_method)" 2>/dev/null)
   fi
   TITLE_TYPE="${BASH_REMATCH[1]}"
   TITLE_SUBJECT="${BASH_REMATCH[4]}"
-  # "type(scope): subject" within the 72-character commit-format limit, the subject cut at a word boundary the way
-  # truncate_commit_line() (sova/core/steps/commit_convention.py) cuts it, so a wider scope never yields a title
-  # the format check then rejects.
+  # Character counts, as truncate_commit_line() measures: a C/POSIX locale would count bytes and cut mid-codepoint.
+  UTF8_LOCALE=$(locale -a 2>/dev/null | grep -i -m1 -E '^(C\.UTF-?8|en_US\.UTF-?8)$') || UTF8_LOCALE=C
+  # Sets FITTED to "type(scope): subject" within the 72-character commit-format limit, the subject cut at a word
+  # boundary the way truncate_commit_line() (sova/core/steps/commit_convention.py) cuts it, so a wider scope never
+  # yields a title the format check then rejects. Never call it through $(...): its locale change would then run in
+  # a forked subshell, where Homebrew's bash sets the locale through libintl and CoreFoundation, which macOS does not
+  # support after a fork without exec; under load the subshell crashed (SIGSEGV) and the gate fell to GATE_FAIL (#1680).
   fit_title() {
-    # Character counts, as truncate_commit_line() measures: a C/POSIX locale would count bytes and cut mid-codepoint.
-    local LC_ALL
-    LC_ALL=$(locale -a 2>/dev/null | grep -i -m1 -E '^(C\.UTF-?8|en_US\.UTF-?8)$') || LC_ALL=C
+    local LC_ALL="$UTF8_LOCALE"
     export LC_ALL
     local head="$1: " subject="$2" room clipped
-    if [ "$(( ${#head} + ${#subject} ))" -le 72 ]; then printf '%s' "$head$subject"; return 0; fi
+    if [ "$(( ${#head} + ${#subject} ))" -le 72 ]; then FITTED="$head$subject"; return 0; fi
     room=$(( 72 - ${#head} ))
     [ "$room" -ge 1 ] || return 1
     clipped="${subject:0:room}"
@@ -159,7 +161,7 @@ print(load_config(Path('.')).integration.merge_method)" 2>/dev/null)
       clipped="${clipped% *}"
       clipped="${clipped%"${clipped##*[![:space:]]}"}"
     fi
-    printf '%s' "$head${clipped:-${subject:0:room}}"
+    FITTED="$head${clipped:-${subject:0:room}}"
   }
   # The guard's own scope map, when it has one, rules out a scope before a full guard run is spent on it.
   eval "$(sed -n '/^scope_paths() {$/,/^}$/p' "$GUARD")"
@@ -180,7 +182,8 @@ print(load_config(Path('.')).integration.merge_method)" 2>/dev/null)
   # the map, so nothing may be suggested (a scope the project does not configure would fail TITLE_INVALID).
   for SCOPE in ${SOVA_TITLE_SCOPES-core}; do
     covers "$SCOPE" || continue
-    SUGGESTED=$(fit_title "$TITLE_TYPE($SCOPE)" "$TITLE_SUBJECT") || continue
+    fit_title "$TITLE_TYPE($SCOPE)" "$TITLE_SUBJECT" || continue
+    SUGGESTED=$FITTED
     [ "$SUGGESTED" != "$TITLE" ] || continue
     if ! SUGGESTED_COMMIT=$(trial_commit "$SUGGESTED"); then
       echo "GATE_ERROR: cannot build the suggested trial commit"
