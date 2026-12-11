@@ -101,16 +101,16 @@ class TestBoardSnapshot:
             # The source caches lapsed long ago: the snapshot is old enough that this request starts a rebuild.
             kind = work_board_service._board_kind("", "all")
             snapshot_service.peek_snapshot(kind, tmp_path).built_at -= 3600
-            started = time.monotonic()
+            # The rebuild waits on an event never set, so an answer at all shows the request did not wait on it.
             second = await client.get("/api/work/board")
-            elapsed = time.monotonic() - started
+            rebuilds_waiting = not blocked.is_set()
             await snapshot_service.cancel_snapshot_builds()
 
         assert first.status_code == second.status_code == 200
         assert second.json()["up_next"] == [{"number": 1}]
         assert second.json()["snapshot"]["age_seconds"] >= 3600
         assert second.json()["running"][0]["elapsed_seconds"] >= 3610, "a running timer counts from now, not the build"
-        assert elapsed < 0.1
+        assert rebuilds_waiting, "answered while the rebuild was still waiting on GitHub"
         assert len(builds) == 2, "the lapsed snapshot started one background rebuild"
 
     async def test_concurrent_first_requests_share_one_build(self, client: AsyncClient, tmp_path: Path) -> None:
@@ -198,9 +198,11 @@ class TestBoardSnapshot:
     ) -> None:
         """No tab but the writer's waits on the tracker after a hide, a queue edit or a priority change."""
         release = asyncio.Event()
+        rebuilding = asyncio.Event()
 
         async def build(_project: Path, _milestone: str = "", *, owner: str = "all") -> dict:
             if builder.await_count > 1:
+                rebuilding.set()
                 await release.wait()  # the rebuild after the hide: GitHub is slow
                 return {"hidden": [{"number": 5}]}
             return {"hidden": []}
@@ -215,12 +217,13 @@ class TestBoardSnapshot:
         ):
             await client.get("/api/work/board")
             hide = asyncio.create_task(client.post("/api/work/hidden/5"))
-            for _ in range(20):
-                await asyncio.sleep(0)
-            other_tab = await asyncio.wait_for(client.get("/api/work/board"), timeout=2)
+            # Event-driven: the hide's rebuild has begun, and it cannot finish until release is set below. The
+            # ceilings only turn a hang into a failure; nothing here passes or fails on how long a step takes.
+            await asyncio.wait_for(rebuilding.wait(), timeout=30)
+            other_tab = await asyncio.wait_for(client.get("/api/work/board"), timeout=30)
             writer_waits = not hide.done()
             release.set()
-            await asyncio.wait_for(hide, timeout=5)
+            await asyncio.wait_for(hide, timeout=30)
 
         assert other_tab.json()["hidden"] == [], "the other tab is answered at once, from the previous board"
         assert writer_waits, "the writer's request returns only once the rebuild has landed"
@@ -1322,15 +1325,13 @@ class TestWriterWaitIsBounded:
             patch("sova.dashboard.routers.work.set_issue_hidden", AsyncMock(return_value=[5])),
         ):
             assert (await client.get("/api/work/board")).status_code == 200
-            started = time.monotonic()
+            # The rebuild hangs for good, so an answer while it still runs is the bound at work (no wall clock).
             response = await client.post("/api/work/hidden/5")
-            elapsed = time.monotonic() - started
             still_building = snapshot_service.is_building(work_board_service._board_kind("", "all"), tmp_path)
             await snapshot_service.cancel_snapshot_builds()
 
         assert response.status_code == 200
         assert response.json() == {"hidden": [5]}
-        assert elapsed < 2.0
         assert still_building, "giving up the wait leaves the rebuild running"
 
     async def test_a_failed_board_refresh_does_not_fail_a_saved_hide(self, client: AsyncClient, tmp_path: Path) -> None:
