@@ -43,7 +43,10 @@ log = get_logger(component="commands.self_render")
 # which only substitutes placeholders it actually finds.
 SELF_VARIABLES: dict[str, str] = {
     "check_cmd": "make check",
-    "fast_check_cmd": "make check",
+    # The linters plus only the tests the branch's changes select (scripts/affected_tests.py, #1695). An agent
+    # runs this in /develop, /simplify and /review; the whole suite runs once in DevelopStep's own gate, in /pr
+    # and in CI, all through check_cmd.
+    "fast_check_cmd": "make check-fast",
     "test_cmd": "make test",
     "lint_cmd": "make lint",
     "format_cmd": "make format",

@@ -82,7 +82,7 @@ This project uses **GitHub Issues** with a project board.
 - **Type hints**: required on all function signatures
 - **f-strings**: preferred for string formatting
 - **No emojis**: not in code or documentation
-- **No double dashes**: never use `--` as a separator in prose, comments, descriptions, PR bodies, review comments, or any text output. Use a colon, period, comma or parentheses. Example: `Fixed: updated type hint` not `Fixed -- updated type hint`. This applies everywhere: code comments, commit messages, PR descriptions, review findings, issue bodies, command descriptions, and documentation. Enforced on the whole tree, not only on changed lines: `make lint` and CI run `invariants/no-double-dash.sh --all`, and the same script checks added lines in pre-push and CI.
+- **No double dashes**: never use `--` as a separator in any text: prose, code comments, commit messages, PR bodies, review comments, issue bodies, command descriptions, docs. Use a colon, period, comma or parentheses. Example: `Fixed: updated type hint` not `Fixed -- updated type hint`. Enforced on the whole tree, not only on changed lines: `make lint` and CI run `invariants/no-double-dash.sh --all`, and the same script checks added lines in pre-push and CI.
 - **Line length**: 120 max
 - **Formatter**: Ruff (lint + format) when available
 - **Never clamp an explicit config value against a broader default**: `min(develop.step_timeout, agent.step_timeout)` silently discards the operator's specific override. Let the more specific value win; if a hard ceiling is genuinely required, log when it fires.
@@ -106,13 +106,15 @@ This project uses **GitHub Issues** with a project board.
 - **After any `pyproject.toml` dependency edit, run `uv lock` and commit `uv.lock`**: CI installs the exact versions in that universal lock (`uv export --locked` fails on a stale lock); `make sync` installs it locally.
 
 ### Testing
-- **All checks**: `make check` (lint + `make test-bash` + `make test-ci`, the same pytest invocation CI runs)
-- **Bash scripts**: `make lint-bash` + `make test-bash`; every script under `invariants/` and `.github/scripts/` must handle `--help` gracefully and stay executable (CI enforces both)
-- **Dashboard JS**: `make lint-js` (classic, module and inline template scripts); `node` is a dev requirement
+- **All checks**: `make check` (lint + `make test-bash` + `make test-ci`, CI's pytest run)
+- **Inner loop**: `make check-fast`: lint plus the selected tests; the whole suite runs in `make check`, the develop gate, `/pr`, CI, and on a conftest, dependency, Makefile, workflow or unmapped file
+- **Bash scripts**: `make lint-bash` + `make test-bash`; every script under `invariants/` and `.github/scripts/` must handle `--help` and stay executable (CI enforces both)
+- **Dashboard JS**: `make lint-js` (classic, module and inline template scripts; needs `node`)
 - **Python (local iteration)**: `make test-py` (deselects `runtime`/`evaluation`; `PYTEST_WORKERS`, default 2)
-- **CI test invocation**: `make test-ci`, which does not deselect either marker, so a test carrying one gates itself with its own `skipif`; SOVA caps its `-n auto` per agent (`testing.check_workers`); CI fails a test over `SOVA_TEST_DURATION_BUDGET` unless `@pytest.mark.slow(reason=...)`
+- **CI test invocation**: `make test-ci` deselects neither marker (a marked test gates itself with its own `skipif`); SOVA caps its `-n auto` per agent (`testing.check_workers`); CI fails a test over `SOVA_TEST_DURATION_BUDGET` unless `@pytest.mark.slow(reason=...)`
+- **CI matrix**: 3.12 on a PR; 3.12 and 3.14 on a push to main (a 3.14 failure reaches `main-red-alert`)
 - **Commands**: validate markdown structure (frontmatter, sections)
-- Real-money targets, CI matrix, coverage artifact: full entry: docs/testing-guidelines.md, "CI Matrix and Opt-in Targets"
+- Real-money targets, coverage artifact: full entry: docs/testing-guidelines.md, "CI Matrix and Opt-in Targets"
 
 ### Documentation
 - **Every code change must leave docs accurate**: verify before committing
@@ -133,12 +135,10 @@ The `ci` type is scopeless (repo-wide infrastructure); all other types require a
 Examples:
 - `feat(adapters): add Linear task source adapter`
 - `fix(dashboard): correct cost tracking calculation`
-- `refactor(cli): simplify argument parsing`
 - `ci: add invariants job to CI pipeline`
-- `docs(readme): update installation instructions`
 
 ### Silent Reverts
-- A rebase, squash, or conflict resolution done from a stale tree can drop code another PR already merged, with no conflict and a green CI (the reverted PR's tests disappear with its code). `invariants/silent-revert-guard.sh` runs in pre-push and CI and fails a commit that removes most of what a recent `origin/main` commit added.
+- A rebase, squash, or conflict resolution done from a stale tree can drop code another PR already merged, with no conflict and a green CI (its tests go with it). `invariants/silent-revert-guard.sh` runs in pre-push and CI and fails a commit that removes most of what a recent `origin/main` commit added.
 - After any rebase or amend against a moved `main`, run `git diff origin/main...HEAD --stat` and confirm it lists only this PR's files. An unrelated file, or a deletion count far above the PR's scope, is a revert.
 - When the guard fires, restore the code. Add `silent-revert-ok: <reason>` to the commit body only for a deliberate removal, and give the reason: a bare acknowledgment does not exempt the commit.
 

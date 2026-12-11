@@ -31,6 +31,7 @@ make serve                          # Start web UI at http://localhost:8111
 
 # Development
 make check                          # Run all linters + tests (same pytest invocation as CI via make test-ci; see docs/testing-guidelines.md)
+make check-fast                     # Linters + the tests the change selects; the whole suite stays in make check, the develop gate, /pr and CI (3.12 on a PR, plus 3.14 on main)
 make test                           # Run bash + python tests
 make lint                           # ShellCheck + Ruff + dashboard JS syntax check (classic scripts, ES modules, inline template scripts) + import layering contract + whole-tree invariant scans
 make format                         # Auto-format Python code
