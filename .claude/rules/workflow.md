@@ -50,7 +50,7 @@ CodeRabbit does NOT auto-review this repository. Auto-review unlocks at 10+ GitH
 
 ## Merge Policy
 
-- **The ruleset is non-strict on purpose (#1188): a merged PR does not prove main is green.** Two individually green PRs can conflict semantically. A failed CI run on a push to main opens or updates one `main is red` issue (`main-red-alert` in `ci.yml`); close it by hand (full entry: docs/workflow-history.md, "Non-Strict Merge Policy").
+- **The ruleset is non-strict on purpose (#1188): a merged PR does not prove main is green.** Two individually green PRs can conflict semantically. A failed CI run on a push to main opens or updates one `main is red` issue (`main-red-alert`), which holds `sova pr merge` until closed by hand (full entry: docs/workflow-history.md, "Non-Strict Merge Policy").
 
 ## Issue State Management
 
