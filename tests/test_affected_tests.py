@@ -325,6 +325,29 @@ class TestMain:
 
         assert capsys.readouterr().out == ""
 
+    def test_listed_files_replace_git(self, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+        """CI's docs-only path lists the changed docs itself (#1679): git's view of the branch is not consulted."""
+        _change_four_ways(repo)
+        listed = tmp_path / "doc-paths.txt"
+        listed.write_text("docs/named.md\n\ndocs/guide.md\ndocs/named.md\n", encoding="utf-8")
+
+        assert affected.main(["--root", str(repo), "--files", str(listed)]) == 0
+
+        out, err = capsys.readouterr()
+        assert out.splitlines() == ["tests/test_docs.py"]
+        assert "1 test file(s) for 2 changed file(s)" in err
+
+    def test_an_unreadable_file_list_selects_the_whole_suite(
+        self, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        missing = tmp_path / "missing.txt"
+
+        assert affected.main(["--root", str(repo), "--files", str(missing)]) == 0
+
+        out, err = capsys.readouterr()
+        assert out.splitlines() == ["tests/"]
+        assert f"{missing} cannot be read" in err
+
 
 class TestBacktest:
     def test_it_scores_what_the_other_files_alone_select(self, repo: Path, tmp_path: Path) -> None:

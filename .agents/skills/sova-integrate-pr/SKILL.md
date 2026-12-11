@@ -226,12 +226,13 @@ echo "::sova-phase::merge"
 sova pr merge <PR_NUMBER> --match-head <GATED_SHA> --issue "<ISSUE_NUMBER or empty>"
 ```
 
-`<GATED_SHA>` is Phase 4's. It reads `[integration]`: the merge queue when `merge_queue_enabled` says so (writing `merge-queue-<PR_NUMBER>.json` in the primary checkout), else `merge_method` and `delete_branch` with `--match-head-commit`.
+`<GATED_SHA>` is Phase 4's.
 
 - **`MERGED`**: go to Phase 6.
 - **`ENQUEUED`**: the queue merges it. Report the PR as enqueued, run Phase 8 with `--not-merged`, and stop; re-running the `sova-integrate-pr` skill after the queue merges it cleans up.
 - **`HEAD_CHANGED`**: the head moved after the gate. Re-run the `sova-integrate-pr` skill <PR_NUMBER> from Phase 1 so the verdict gate checks the new head; never send the user to the UI.
 - **`POLICY_BLOCKED`**: a ruleset blocks CLI merges, and every method fails the same way. Do not retry another method. While `gh pr view <PR_NUMBER> --json headRefOid --jq .headRefOid` still prints `<GATED_SHA>`, ask the user to merge with the GitHub UI button, then re-run the `sova-integrate-pr` skill <PR_NUMBER>; Phase 1 sees `MERGED` and cleans up. A different head: re-run from Phase 1, never the UI.
+- **`MAIN_RED`**: main is red; stop and report the issue the verdict names. Add `--allow-red-main` only when the user says this PR fixes main or to merge anyway: never on your own, never unattended.
 - **`MERGE_FAILED <reason>`**: stop and report the reason. `title invalid`: the output names the failing part and the allowed values; never rewrite the title, the user runs `gh pr edit <PR_NUMBER> --title "..."` and re-runs. `the title could not be checked`: never suggest a title edit. Otherwise report what blocks the merge.
 
 ### Phase 6: Post-Merge Cleanup (incorporates the `sova-after-merge` skill)

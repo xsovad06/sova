@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from sova.adapters.review_threads import DismissOutcome, ReviewFinding, ReviewSnapshot
 from sova.config.models import IntegrationConfig
@@ -20,6 +21,7 @@ from sova.git.pr import CheckConclusion, CheckStatus, CICheck, UnknownCommitErro
 from sova.git.pr_phases import VERDICTS, PhaseError, Verdict
 
 REPO = "o/r"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 SHA = "abc123"
 SONAR = "SonarCloud Analysis"
 FIVE = ["lint", "test", "build", "docs", SONAR]
@@ -35,6 +37,11 @@ _CONCLUSIONS = {
 NO_REQUIRED = (False, "", "no required checks reported on the 'feat/x' branch\n")
 NO_RULESETS_PLAN = (False, '{"message":"Upgrade to GitHub Pro or make this repository public"}', "HTTP 403\n")
 GH_ERROR = (False, "", "HTTP 502: Bad Gateway\n")
+
+
+def _issues(*issues: tuple[int, str]) -> tuple[bool, str, str]:
+    """`gh issue list --json number,title` output."""
+    return True, json.dumps([{"number": n, "title": title} for n, title in issues]), ""
 
 
 def checks(*buckets: str, names: list[str] | None = None) -> list[CICheck]:
@@ -100,6 +107,8 @@ class FakeGitHub:
             return self._next("rules", (True, "[]", ""))  # type: ignore[return-value]
         if args[:2] == ("pr", "checks"):
             return self._next("required", NO_REQUIRED)  # type: ignore[return-value]
+        if args[:2] == ("issue", "list"):
+            return self._next("issues", (True, "[]", ""))  # type: ignore[return-value]
         if args[:2] == ("pr", "view"):
             default = {"headRefOid": SHA, "baseRefName": "main", "headRefName": "feat/x", "state": "OPEN"}
             return self._next("view", (True, json.dumps(default), ""))  # type: ignore[return-value]
@@ -408,7 +417,14 @@ class TestMergeability:
 
 class TestMerge:
     async def merge(
-        self, gh: FakeGitHub, tmp_path: Path, *, method: str = "squash", queue: bool = False, subject: str = ""
+        self,
+        gh: FakeGitHub,
+        tmp_path: Path,
+        *,
+        method: str = "squash",
+        queue: bool = False,
+        subject: str = "",
+        allow_red_main: bool = False,
     ) -> Verdict:
         cfg = IntegrationConfig(merge_method=method, delete_branch=True)
         return await pr_phases.merge(
@@ -421,7 +437,53 @@ class TestMerge:
             env=None,
             queue_marker_dir=tmp_path,
             issue_number="42",
+            allow_red_main=allow_red_main,
         )
+
+    async def test_an_open_red_main_issue_holds_the_merge(self, monkeypatch, tmp_path: Path) -> None:
+        """Merging more onto a broken main buries the break (#1679): the merge holds and says why."""
+        gh = FakeGitHub(monkeypatch, issues=[_issues((12, "unrelated"), (99, pr_phases.RED_MAIN_ISSUE_TITLE))])
+        verdict = await self.merge(gh, tmp_path)
+        assert verdict.token == "MAIN_RED"
+        assert "issue #99" in verdict.detail
+        assert "--allow-red-main" in verdict.detail
+        assert gh.merge_args == []
+
+    async def test_the_override_merges_without_looking(self, monkeypatch, tmp_path: Path) -> None:
+        gh = FakeGitHub(monkeypatch, issues=[_issues((99, pr_phases.RED_MAIN_ISSUE_TITLE))])
+        assert (await self.merge(gh, tmp_path, allow_red_main=True)).token == "MERGED"
+        assert gh.calls.get("issues", 0) == 0
+
+    async def test_another_base_is_not_held(self, monkeypatch, tmp_path: Path) -> None:
+        gh = FakeGitHub(
+            monkeypatch,
+            view=[_view(headRefOid=SHA, baseRefName="release")],
+            issues=[_issues((99, pr_phases.RED_MAIN_ISSUE_TITLE))],
+        )
+        assert (await self.merge(gh, tmp_path)).token == "MERGED"
+        assert gh.calls.get("issues", 0) == 0
+
+    async def test_only_the_exact_alert_title_holds(self, monkeypatch, tmp_path: Path) -> None:
+        gh = FakeGitHub(monkeypatch, issues=[_issues((99, pr_phases.RED_MAIN_ISSUE_TITLE + " (copy)"))])
+        assert (await self.merge(gh, tmp_path)).token == "MERGED"
+
+    @pytest.mark.parametrize("answer", [GH_ERROR, (True, "not json", ""), (True, "{}", "")], ids=["gh", "junk", "dict"])
+    async def test_an_unreadable_issue_list_is_an_error_never_a_merge(
+        self, monkeypatch, tmp_path: Path, answer: tuple[bool, str, str]
+    ) -> None:
+        gh = FakeGitHub(monkeypatch, issues=[answer])
+        with pytest.raises(PhaseError, match="main is red"):
+            await self.merge(gh, tmp_path)
+        assert gh.merge_args == []
+
+    def test_the_alert_title_and_label_match_ci(self) -> None:
+        """The hold looks for the issue ci.yml's main-red-alert job opens: the two must name it alike."""
+        alert = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+        job = alert["jobs"]["main-red-alert"]
+        assert job["env"]["ISSUE_TITLE"] == pr_phases.RED_MAIN_ISSUE_TITLE
+        script = job["steps"][0]["run"]
+        assert f'--label "{pr_phases.RED_MAIN_ISSUE_LABEL}"' in script
+        assert "refs/heads/" + pr_phases.RED_MAIN_BRANCH in job["if"]
 
     async def test_merges_only_at_the_gated_head(self, monkeypatch, tmp_path: Path) -> None:
         gh = FakeGitHub(monkeypatch)

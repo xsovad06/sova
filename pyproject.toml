@@ -48,7 +48,7 @@ Documentation = "https://github.com/xsovad06/sova/blob/main/README.md"
 
 [project.optional-dependencies]
 anthropic = ["anthropic>=2.18.0"]
-litellm = ["litellm>=1.113.0.dev2"]
+litellm = ["litellm>=1.113.1,<2"]
 vertex = ["google-auth>=2.63.3", "requests>=2.20"]
 batch = ["sova[vertex]"]
 compression = ["headroom-ai>=0.45.0"]
@@ -169,7 +169,7 @@ filterwarnings = [
 # below it and never one above. Siblings joined by " : " may import each other. Packages outside the
 # order (agents, knowledge, a2a, mcp, awareness, oversight, monitoring, commands) are not layers, but import
 # chains through them are still checked: a layer may import one only if nothing it pulls in sits above that layer.
-# `make lint` and CI's Python Lint job run `lint-imports`. See docs/architecture-deep-dive.md, "Target layout".
+# `make lint` and CI's Static Checks job run `lint-imports`. See docs/architecture-deep-dive.md, "Target layout".
 [tool.importlinter]
 root_package = "sova"
 

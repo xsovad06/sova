@@ -17,7 +17,11 @@ fi
 VALID_TYPES="feat|fix|refactor|test|docs|chore|ci"
 VALID_SCOPES="dashboard|commands|personas|invariants|knowledge|cli|docs|scheduler|ipc|adapters|roles|core|config|supervisor|mcp|monitoring|db|awareness|oversight|work|runs|deps"
 
-commits=$(git -C "$WORKTREE_DIR" log --format="%H %s" "origin/$BASE_BRANCH..HEAD" 2>/dev/null || true)
+if ! git -C "$WORKTREE_DIR" rev-parse --verify --quiet "origin/$BASE_BRANCH^{commit}" >/dev/null; then
+  echo "commit-format: origin/$BASE_BRANCH cannot be resolved in $WORKTREE_DIR (fetch it first): failing rather than passing unchecked" >&2
+  exit 1
+fi
+commits=$(git -C "$WORKTREE_DIR" log --format="%H %s" "origin/$BASE_BRANCH..HEAD")
 [[ -z "$commits" ]] && exit 0
 
 violations=""

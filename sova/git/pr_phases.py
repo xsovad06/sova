@@ -53,7 +53,7 @@ VERDICTS: dict[str, dict[str, int]] = {
         "AUDIT_FAIL": 40,
         "AUDIT_UNRESOLVED": 41,
     },
-    "merge": {"MERGED": 0, "ENQUEUED": 0, "HEAD_CHANGED": 50, "POLICY_BLOCKED": 51, "MERGE_FAILED": 52},
+    "merge": {"MERGED": 0, "ENQUEUED": 0, "HEAD_CHANGED": 50, "POLICY_BLOCKED": 51, "MERGE_FAILED": 52, "MAIN_RED": 53},
     "dropped-files": {"DROPPED_FILE_CHECK_PASS": 0, "DROPPED_FILE_CHECK_FAIL": 60, "DROPPED_FILE_CHECK_ERROR": 61},
     "change-requests": {
         "NO_CHANGE_REQUESTS": 0,
@@ -534,6 +534,32 @@ async def resolve_base(cwd: Path, *, env: dict[str, str] | None) -> str:
     raise PhaseError(f"Unable to resolve the base branch: {err.strip() or 'empty answer'}")
 
 
+# The branch ci.yml's main-red-alert job watches, and the exact title of the one issue it keeps open while that branch
+# is red (`ISSUE_TITLE` there; tests/test_sova_pr_phases.py checks the two agree). It lists open issues by this label,
+# never by --search, whose index lags behind a just-created issue.
+RED_MAIN_BRANCH = "main"
+RED_MAIN_ISSUE_TITLE = "main is red: CI failed on a push to main"
+RED_MAIN_ISSUE_LABEL = "priority: critical"
+
+
+async def red_main_issue(*, repo: str, env: dict[str, str] | None) -> int | None:
+    """The open `main is red` alert issue's number, None when there is none; an unreadable list is an error."""
+    ok, out, err = await _gh(
+        "issue", "list", "--repo", repo, "--state", "open", "--label", RED_MAIN_ISSUE_LABEL,
+        "--limit", "200", "--json", "number,title", env=env,
+    )  # fmt: skip
+    try:
+        issues = json.loads(out) if ok else None
+    except json.JSONDecodeError:
+        issues = None
+    if not isinstance(issues, list):
+        raise PhaseError(f"Unable to check whether {RED_MAIN_BRANCH} is red: {err.strip() or 'unreadable issue list'}")
+    for issue in issues:
+        if isinstance(issue, dict) and issue.get("title") == RED_MAIN_ISSUE_TITLE:
+            return int(issue["number"])
+    return None
+
+
 async def merge(
     pr: int,
     *,
@@ -545,12 +571,26 @@ async def merge(
     env: dict[str, str] | None,
     queue_marker_dir: Path,
     issue_number: str = "",
+    allow_red_main: bool = False,
 ) -> Verdict:
-    """Merge *pr* only at *match_head* with the configured method, or enqueue it (*use_queue*)."""
+    """Merge *pr* only at *match_head* with the configured method, or enqueue it (*use_queue*).
+
+    A PR into a red main is held (MAIN_RED) while the main-red-alert issue is open (#1679): the ruleset is
+    non-strict (#1188), so merging more onto a broken main only buries the break. *allow_red_main* is the person's
+    override, for the PR that fixes main; an automatic run never passes it.
+    """
     data = await pr_view(pr, "headRefOid,baseRefName,headRefName", repo=repo, env=env)
     if str(data.get("headRefOid", "")) != match_head:
         return Verdict("HEAD_CHANGED", f"the head is {data.get('headRefOid')}, not the gated {match_head}")
     base, branch = str(data.get("baseRefName", "")), str(data.get("headRefName", ""))
+    if base == RED_MAIN_BRANCH and not allow_red_main:
+        alert = await red_main_issue(repo=repo, env=env)
+        if alert is not None:
+            return Verdict(
+                "MAIN_RED",
+                f"{base} is red (issue #{alert}): integration holds until that issue is closed once {base} is green; "
+                "merge the fix itself with --allow-red-main",
+            )
     args = _build_merge_args(pr, repo=repo, cfg=cfg, use_queue=use_queue, subject=subject)
     if not use_queue and cfg.merge_method == "auto" and subject:
         args += ["--squash", "--subject", subject]
