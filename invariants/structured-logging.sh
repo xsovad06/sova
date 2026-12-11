@@ -27,7 +27,11 @@ BASE_BRANCH="${2:-main}"
 STDLIB_LOGGER='^\+[^#]*(logging\.getLogger[[:space:]]*\(|from[[:space:]]+logging[[:space:]]+import[^#]*getLogger([^[:alnum:]_]|$))'
 EXEMPTION='#[[:space:]]*stdlib-logging:[[:space:]]*[^[:space:]]'
 
-changed_files=$(git -C "$WORKTREE_DIR" diff --name-only "origin/$BASE_BRANCH" -- 'sova/*.py' 2> /dev/null || true)
+if ! git -C "$WORKTREE_DIR" rev-parse --verify --quiet "origin/$BASE_BRANCH^{commit}" >/dev/null; then
+  echo "structured-logging: origin/$BASE_BRANCH cannot be resolved in $WORKTREE_DIR (fetch it first): failing rather than passing unchecked" >&2
+  exit 1
+fi
+changed_files=$(git -C "$WORKTREE_DIR" diff --name-only "origin/$BASE_BRANCH" -- 'sova/*.py')
 [[ -z "$changed_files" ]] && exit 0
 
 violations=""

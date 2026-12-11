@@ -173,7 +173,11 @@ if [[ "$mode" == "all" ]]; then
     check_candidates "$f" < <(extract_marked_lines "$WORKTREE_DIR/$f")
   done < "$marked_list"
 else
-  changed_files=$(git -C "$WORKTREE_DIR" diff --name-only "origin/$BASE_BRANCH" -- "${PATHSPECS[@]}" 2>/dev/null || true)
+  if ! git -C "$WORKTREE_DIR" rev-parse --verify --quiet "origin/$BASE_BRANCH^{commit}" >/dev/null; then
+    echo "no-double-dash: origin/$BASE_BRANCH cannot be resolved in $WORKTREE_DIR (fetch it first): failing rather than passing unchecked" >&2
+    exit 1
+  fi
+  changed_files=$(git -C "$WORKTREE_DIR" diff --name-only "origin/$BASE_BRANCH" -- "${PATHSPECS[@]}")
   [[ -z "$changed_files" ]] && exit 0
 
   while IFS= read -r f; do
