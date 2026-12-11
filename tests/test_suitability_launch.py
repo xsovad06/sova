@@ -981,13 +981,16 @@ class TestComplexityEndpointSuitability:
         self, client: AsyncClient
     ) -> None:
         # Both the tier and the warning wait on the tracker for the display timeout only: the warning is dropped
-        # and the tier falls back to the stored assessment (no spec file here).
+        # and the tier falls back to the stored assessment (no spec file here). The tracker never answers, so the
+        # response arriving at all, after the stall began, shows nothing waited past that timeout (no wall clock).
+        stalled = asyncio.Event()
+
         async def _stall(*_args: object, **_kwargs: object) -> Task:
-            await asyncio.sleep(10)
+            stalled.set()
+            await asyncio.Event().wait()
             raise AssertionError("unreachable")
 
         p1, p2, p3, p4 = _tracker(["type: epic"], state=TaskState.TRIAGED)
-        loop = asyncio.get_running_loop()
         with (
             p1,
             p2,
@@ -1000,14 +1003,11 @@ class TestComplexityEndpointSuitability:
                 new=AsyncMock(side_effect=lambda *_a, **_k: _stored()),
             ),
         ):
-            started = loop.time()
             resp = await client.get("/api/agents/issue/7/complexity")
-            elapsed = loop.time() - started
+        assert stalled.is_set(), "the tracker was asked, and the response did not wait for its answer"
         assert resp.status_code == 200
         assert resp.json()["suitability"] is None
         assert resp.json()["complexity"] == "simple"
-        # The stall is 10s; 3s absorbs first-request setup on a slow runner yet still catches a real stall.
-        assert elapsed < 3
 
 
 @asynccontextmanager

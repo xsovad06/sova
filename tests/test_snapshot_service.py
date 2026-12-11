@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -60,13 +59,13 @@ class TestGetSnapshot:
             await blocked.wait()
             return {"items": [1, 2]}
 
-        began = time.monotonic()
         snapshot = await snapshot_service.get_snapshot("work_items", None, github_blocked, ttl=0)
-        elapsed = time.monotonic() - began
+        # The rebuild waits on an event not yet set, so an answer while it is still in flight is the "at once".
+        rebuild_waiting = snapshot_service.is_building("work_items", None)
 
         assert snapshot.payload == {"items": [1]}
-        assert elapsed < 0.1
-        await asyncio.wait_for(started.wait(), timeout=5)
+        assert rebuild_waiting, "answered while the rebuild was still waiting on GitHub"
+        await asyncio.wait_for(started.wait(), timeout=30)
         blocked.set()
         await snapshot_service.cancel_snapshot_builds()
 
@@ -209,15 +208,15 @@ class TestWorkItemsEndpoint:
             patch("sova.dashboard.services.work_item_service.build_work_items", build_work_items),
         ):
             first = await agents_router.get_work_items(tmp_path)
-            began = time.monotonic()
             # Age the snapshot past its TTL, as five minutes of an idle tab would.
             snapshot_service._snapshots[snapshot_service._key("work_items", tmp_path)].built_at -= 600
             second = await agents_router.get_work_items(tmp_path)
-            elapsed = time.monotonic() - began
+            # The rebuild waits on release, set only below, so it is still in flight when the answer arrives.
+            rebuild_waiting = snapshot_service.is_building("work_items", tmp_path)
             release.set()
             await snapshot_service.cancel_snapshot_builds()
 
-        assert elapsed < 0.1
+        assert rebuild_waiting, "answered while the rebuild was still blocked on the tracker"
         assert second["items"] == first["items"] == [{"issue_number": 1}]
         assert second["snapshot"]["age_seconds"] >= 600
         assert second["snapshot"]["refresh_failed"] is False
@@ -268,14 +267,14 @@ class TestHandoffEndpoint:
         ):
             first = await handoff_router.get_handoff(issue=None)
             snapshot_service._snapshots[snapshot_service._key("handoff", tmp_path)].built_at -= 600
-            began = time.monotonic()
             second = await handoff_router.get_handoff(issue=None)
-            elapsed = time.monotonic() - began
+            # The rebuild waits on release, set only below, so it is still in flight when the answer arrives.
+            rebuild_waiting = snapshot_service.is_building("handoff", tmp_path)
             release.set()
             await snapshot_service.cancel_snapshot_builds()
 
         assert second == first
-        assert elapsed < 0.1
+        assert rebuild_waiting, "answered while the rebuild was still waiting on GitHub"
 
     async def test_a_read_for_one_issue_is_built_on_the_spot(self, tmp_path: Path) -> None:
         read = AsyncMock(return_value={"has_handoff": False, "handoffs": []})
