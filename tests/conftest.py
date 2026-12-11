@@ -13,13 +13,16 @@ from __future__ import annotations
 import ast
 import asyncio
 import functools
+import gc
 import inspect
+import ipaddress
 import json
 import logging
 import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -41,11 +44,16 @@ from sqlalchemy.pool import StaticPool
 import sova.db.session as _dbs
 from sova.db.models import Base, CostRecord, StepExecution, TaskRun
 from sova.db.session import get_session, init_db
+from sova.utils.env import GIT_LOCATION_VARS
 
 # Enables the ``pytester`` fixture: ``tests/test_shared_db_fixture.py`` uses it to
 # drive a deterministic, isolated two-test pytest run in a subprocess.
 # ``tests.duration_budget`` fails a test over ``SOVA_TEST_DURATION_BUDGET`` (set in CI).
 pytest_plugins = ["pytester", "tests.duration_budget", "tests.patch_target_guard"]
+
+# LiteLLM's first import fetches its model cost map from GitHub, retrying for seconds: a network call the guard in
+# _no_real_side_effects refuses. Its bundled copy is what every test prices against anyway.
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 # ``SOVA_DATABASE_URL`` is set deliberately by several test modules (at import
 # time) to route ORM access to an in-memory SQLite DB, so it must survive the
@@ -134,6 +142,11 @@ def _session_problems() -> list[str]:
     if _STRAY_GH_ATTEMPTS:
         # Refused after the last test finished, so no test's teardown reported them (#1425).
         problems.append("A real gh process was started outside any test: " + "; ".join(_STRAY_GH_ATTEMPTS))
+    if _STRAY_REFUSALS:
+        problems.append(
+            "A real agent CLI, remote push or network connection was refused outside any test: "
+            + "; ".join(_STRAY_REFUSALS)
+        )
     return problems
 
 
@@ -256,6 +269,38 @@ def _trust_test_transport_hosts() -> Iterator[None]:
         yield
 
 
+# The first function-scoped autouse fixture: torn down after every other function fixture of the test.
+@pytest.fixture(autouse=True)
+def _collect_garbage_on_ci() -> Iterator[None]:
+    """On CI, collect garbage after a test's other fixtures are torn down, so a leak fails the test that made it.
+
+    An unclosed connection or file otherwise warns whenever the collector next runs, failing an unrelated test
+    later on the same worker (#1680). Limited to CI (``CI`` set) to keep local runs fast. ``gc.freeze()`` then moves
+    what survived out of the collector's view, so the next collection scans only the next test's objects: a full
+    collection of the whole heap after every test doubled the suite's wall time.
+    """
+    yield
+    if os.environ.get("CI"):
+        gc.collect()
+        gc.freeze()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _collect_frozen_garbage_on_ci() -> Iterator[None]:
+    """On CI, unfreeze and collect the whole heap once a module's own fixtures are torn down.
+
+    ``_collect_garbage_on_ci`` freezes what a test leaves alive, which includes the module's fixtures (an app, an
+    engine). Frozen objects are never collected, so once their module drops them, a reference cycle among them would
+    hold memory for the rest of the worker's run, and an unclosed connection in it would never warn. One full
+    collection per module frees them and blames a leak on the module's last test, at a fraction of the per-test cost.
+    """
+    yield
+    if os.environ.get("CI"):
+        gc.unfreeze()
+        gc.collect()
+        gc.freeze()
+
+
 @pytest.fixture(autouse=True)
 def _reset_project_scoped_backends() -> Iterator[None]:
     """Turn per-project provider and runtime resolution off, and forget the server's project, after each test.
@@ -276,6 +321,9 @@ def _reset_project_scoped_backends() -> Iterator[None]:
 # The real gh found on PATH when the session starts. A test may put a stub named gh first on a child's PATH;
 # only a gh that resolves here (or to nothing, as on a machine without gh) is the real one.
 _REAL_GH = shutil.which("gh")
+# The coding agents a test could start for real, found the same way. A start costs money and touches the developer's
+# own agent session, so it is refused unless the test carries the ``real_agent_spawn`` marker (#1680).
+_REAL_AGENT_CLIS = {name: shutil.which(name) for name in ("claude", "codex")}
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 # A shell's long options that take the next argument as their value; any other long option is a flag.
 _SHELL_LONG_WITH_VALUE = frozenset({"--rcfile", "--init-file"})
@@ -478,42 +526,108 @@ def _expand_env_split_string(words: list[str]) -> list[str]:
     return words
 
 
-def _command_names(words: list[str], depth: int = 0) -> Iterator[str]:
-    """The command *words* runs and, when that is a shell with ``-c``, every command its script runs."""
+def _assigned_path(words: list[str], path: str | None) -> str | None:
+    """The value of the last ``PATH=`` word in *words*, else *path*."""
+    for word in words:
+        if word.startswith("PATH="):
+            path = word.partition("=")[2]
+    return path
+
+
+def _command_runs(words: list[str], depth: int = 0, path: str | None = None) -> Iterator[tuple[list[str], str | None]]:
+    """Each command line *words* runs, with the PATH it looks its program up on (None: the caller's).
+
+    A ``PATH=`` before the program (``env PATH=R codex``, ``PATH=R codex``) is that command's PATH, and when the
+    command is a shell with ``-c``, every command line its script runs follows.
+    """
     words = _expand_env_split_string(words)
     start = _command_start(words)
     if start is None:
         return
-    yield words[start]
+    command_path = _assigned_path(words[:start], path)
+    yield words[start:], command_path
     script = _shell_script(words[start:])
     if script is not None and depth < _MAX_SHELL_DEPTH:
-        for command in _ShellWords().read(script):
-            yield from _command_names(command, depth + 1)
+        yield from _script_runs(script, depth + 1, command_path)
 
 
-def _is_real_gh(program: str, env: dict[str, str] | None) -> bool:
-    if os.path.basename(program) != "gh":
+def _script_runs(script: str, depth: int, path: str | None) -> Iterator[tuple[list[str], str | None]]:
+    """Each command line a shell *script* runs, with its PATH: a bare or exported ``PATH=`` lasts to the end."""
+    for command in _ShellWords().read(script):
+        yield from _command_runs(command, depth, path)
+        start = _command_start(command)
+        if start is None or os.path.basename(command[start]) == "export":
+            path = _assigned_path(command, path)
+
+
+def _command_argvs(words: list[str], depth: int = 0) -> Iterator[list[str]]:
+    """The command line *words* runs and, when that is a shell with ``-c``, every command line its script runs."""
+    for argv, _path in _command_runs(words, depth):
+        yield argv
+
+
+def _command_names(words: list[str], depth: int = 0) -> Iterator[str]:
+    """The command *words* runs and, when that is a shell with ``-c``, every command its script runs."""
+    for argv in _command_argvs(words, depth):
+        yield argv[0]
+
+
+def _is_real_program(program: str, env: dict[str, str] | None, name: str, real: str | None) -> bool:
+    """Whether *program* is the session's real *name* (found at *real*), not a stub a test put first on PATH."""
+    if os.path.basename(program) != name:
         return False
     path = (env if env is not None else os.environ).get("PATH")
     resolved = program if "/" in program else shutil.which(program, path=path)
     if resolved is None:
-        return True  # it would be the real gh on a machine that has one
-    # On a machine without gh, a gh that resolves can only be a test's stub.
-    return _REAL_GH is not None and os.path.realpath(resolved) == os.path.realpath(_REAL_GH)
+        return True  # it would be the real program on a machine that has one
+    # On a machine without the program, one that resolves can only be a test's stub.
+    return real is not None and os.path.realpath(resolved) == os.path.realpath(real)
+
+
+def _is_real_gh(program: str, env: dict[str, str] | None) -> bool:
+    return _is_real_program(program, env, "gh", _REAL_GH)
+
+
+def _is_real_agent_cli(program: str, env: dict[str, str] | None) -> bool:
+    return any(_is_real_program(program, env, name, real) for name, real in _REAL_AGENT_CLIS.items())
+
+
+def _popen_argv(args: object) -> list[str]:
+    return [os.fsdecode(args)] if isinstance(args, (str, bytes, os.PathLike)) else [os.fsdecode(a) for a in args]
+
+
+def _started_commands(argv: list[str], *, shell: bool) -> list[tuple[list[str], str | None]]:
+    """Every command line Popen(*argv*) starts, directly or through a shell, with the PATH it sets for itself."""
+    if not argv:
+        return []
+    if shell:  # argv[0] is the script; the rest are its $0 and arguments
+        return list(_script_runs(argv[0], 0, None))
+    return list(_command_runs(argv))
+
+
+def _started_argvs(argv: list[str], *, shell: bool) -> list[list[str]]:
+    """Every command line Popen(*argv*) starts, directly or through a shell."""
+    return [started for started, _path in _started_commands(argv, shell=shell)]
+
+
+def _env_with_path(env: dict[str, str] | None, path: str | None) -> dict[str, str] | None:
+    """*env* (None: this process's) with PATH set to *path*, or *env* itself when *path* is None."""
+    return env if path is None else {**(env if env is not None else os.environ), "PATH": path}
+
+
+def _real_program_command(
+    args: object, *, shell: bool, env: dict[str, str] | None, is_real: Callable[[str, dict[str, str] | None], bool]
+) -> str | None:
+    """The command line when Popen(*args*) would start a program *is_real* matches, directly or through a shell."""
+    argv = _popen_argv(args)
+    if any(is_real(started[0], env) for started in _started_argvs(argv, shell=shell)):
+        return " ".join(argv)
+    return None
 
 
 def _real_gh_command(args: object, *, shell: bool, env: dict[str, str] | None) -> str | None:
     """The command line when Popen(*args*) would start the real ``gh``, directly or through a shell; else None."""
-    argv = [os.fsdecode(args)] if isinstance(args, (str, bytes, os.PathLike)) else [os.fsdecode(a) for a in args]
-    if not argv:
-        return None
-    if shell:  # argv[0] is the script; the rest are its $0 and arguments
-        names = [name for command in _ShellWords().read(argv[0]) for name in _command_names(command)]
-    else:
-        names = list(_command_names(argv))
-    if any(_is_real_gh(name, env) for name in names):
-        return " ".join(argv)
-    return None
+    return _real_program_command(args, shell=shell, env=env, is_real=_is_real_gh)
 
 
 def _project_callers(limit: int = 4) -> str:
@@ -563,11 +677,20 @@ def _guarded_popen_init(self: subprocess.Popen, args: object, *a: Any, **kw: Any
     if executable is not None and _is_real_gh(os.fsdecode(executable), env):
         _refuse_real_gh(f"{os.fsdecode(executable)} (as {args!r})")
     _refuse_real_gh(_real_gh_command(args, shell=bool(call.get("shell")), env=env))
+    cwd = call.get("cwd")
+    _refuse_agent_spawn_or_remote_push(
+        args,
+        shell=bool(call.get("shell")),
+        env=env,
+        cwd=None if cwd is None else os.fsdecode(cwd),
+        executable=executable,
+    )
     _ORIGINAL_POPEN_INIT(self, args, *a, **kw)
 
 
 def _guarded_os_system(command: str | bytes) -> int:
     _refuse_real_gh(_real_gh_command(command, shell=True, env=None))
+    _refuse_agent_spawn_or_remote_push(command, shell=True, env=None)
     return _ORIGINAL_OS_SYSTEM(command)
 
 
@@ -579,9 +702,214 @@ def _guarded_posix_spawn(original: Callable[..., int]) -> Callable[..., int]:
         if _is_real_gh(os.fsdecode(path), env):
             _refuse_real_gh(" ".join(os.fsdecode(arg) for arg in argv) or os.fsdecode(path))
         _refuse_real_gh(_real_gh_command(argv, shell=False, env=env))
+        _refuse_agent_spawn_or_remote_push(argv, shell=False, env=env, executable=path)
         return original(path, argv, env, *a, **kw)
 
     return spawn
+
+
+class RealAgentSpawnError(RuntimeError):
+    """A test without the ``real_agent_spawn`` marker tried to start the real ``claude`` or ``codex`` CLI."""
+
+
+class RealGitPushError(RuntimeError):
+    """A test without the ``real_git_push`` marker tried to ``git push`` to a remote that is not a local path."""
+
+
+class RealNetworkError(ConnectionRefusedError):
+    """A test without the ``real_network`` marker tried to connect a socket to a non-loopback address."""
+
+
+# Refused agent starts, remote pushes and network connections: the running test's list, or _STRAY_REFUSALS between
+# tests, which the next test to finish reports (as _no_real_gh does for gh). The allowed flags follow the running
+# test's markers.
+_STRAY_REFUSALS: list[str] = []
+_refusals: list[str] = _STRAY_REFUSALS
+_agent_spawn_allowed = False
+_git_push_allowed = False
+_network_allowed = False
+_ORIGINAL_SOCKET_CONNECT = socket.socket.connect
+_ORIGINAL_SOCKET_CONNECT_EX = socket.socket.connect_ex
+# git's global options and push's options that take the next argument as their value.
+_GIT_OPTIONS_WITH_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
+_PUSH_OPTIONS_WITH_VALUE = frozenset({"-o", "--push-option", "--receive-pack", "--exec"})
+
+
+def _refuse(refusal: str, error: Exception) -> None:
+    _refusals.append(f"{refusal} (from {_project_callers()})")
+    raise error
+
+
+def _git_push(argv: list[str]) -> tuple[str | None, tuple[str, ...]] | None:
+    """``(repository, global options)`` when *argv* is a ``git push`` (repository None when not given); else None.
+
+    The global options are every word before ``push`` (``-C dir``, ``-c remote.origin.pushurl=...``), so the remote
+    lookup runs with them and reads the destination the push itself would use.
+    """
+    if os.path.basename(argv[0]) != "git":
+        return None
+    options: list[str] = []
+    words = iter(argv[1:])
+    for word in words:
+        if word in _GIT_OPTIONS_WITH_VALUE:
+            options.append(word)
+            value = next(words, None)
+            if value is not None:
+                options.append(value)
+        elif word.startswith("-"):
+            options.append(word)
+        else:
+            break
+    else:
+        return None
+    if word != "push":
+        return None
+    repository = None
+    for arg in words:
+        if arg in _PUSH_OPTIONS_WITH_VALUE:
+            next(words, None)
+        elif arg == "--repo":
+            repository = next(words, None)
+        elif arg.startswith("--repo="):
+            repository = arg.partition("=")[2]
+        elif not arg.startswith("-"):
+            return repository or arg, tuple(options)
+    return repository, tuple(options)
+
+
+def _is_remote_url(url: str) -> bool:
+    """Whether *url* leaves this machine: a ``scheme://`` URL other than ``file://``, or scp-like ``host:path``."""
+    if url.startswith("file://"):
+        return False
+    if "://" in url:
+        return True
+    host, separator, _ = url.partition(":")
+    return bool(separator) and "/" not in host
+
+
+def _remote_push_destinations(
+    repository: str | None, options: tuple[str, ...], cwd: str | None, env: dict[str, str] | None
+) -> list[str]:
+    """Where a ``git <options> push [<repository>]`` run in *cwd* would go off this machine; empty when it stays local.
+
+    With no repository, git's own choice: ``branch.<name>.pushRemote``, ``remote.pushDefault``,
+    ``branch.<name>.remote``, then ``origin``. A name that is neither a configured remote, a URL nor an existing
+    path (a shell that ran ``cd`` first, which this lookup cannot follow) fails closed: it counts as leaving the
+    machine.
+    """
+
+    def git_words(*args: str) -> list[str] | None:
+        try:
+            result = subprocess.run(
+                ["git", *options, *args], cwd=cwd, env=env, capture_output=True, text=True, check=False
+            )
+        except OSError:
+            return None
+        return result.stdout.split() if result.returncode == 0 else None
+
+    def git_value(*args: str) -> str | None:
+        words = git_words(*args)
+        return words[0] if words else None
+
+    def rewrite_for_push(url: str) -> str:
+        """*url* after git's push rewriting: the longest ``pushInsteadOf`` prefix, else the longest ``insteadOf``."""
+        try:
+            result = subprocess.run(
+                ["git", *options, "config", "-z", "--get-regexp", r"^url\..*\.(push)?insteadof$"],
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            return url
+        best: dict[str, tuple[str, str]] = {}
+        for entry in result.stdout.split("\0") if result.returncode == 0 else []:
+            key, _, prefix = entry.partition("\n")
+            base, _, kind = key[len("url.") :].rpartition(".")
+            if prefix and url.startswith(prefix) and len(prefix) > len(best.get(kind, ("", ""))[0]):
+                best[kind] = (prefix, base)
+        prefix, base = best.get("pushinsteadof") or best.get("insteadof") or ("", "")
+        return base + url[len(prefix) :] if base else url
+
+    if repository is None:
+        branch = git_value("symbolic-ref", "--short", "-q", "HEAD")
+        branch_setting = (
+            (lambda key: git_value("config", "--get", f"branch.{branch}.{key}")) if branch else (lambda key: None)
+        )
+        repository = (
+            branch_setting("pushRemote")
+            or git_value("config", "--get", "remote.pushDefault")
+            or branch_setting("remote")
+            or "origin"
+        )
+    urls = git_words("remote", "get-url", "--push", "--all", repository)
+    if urls is not None:
+        return [url for url in urls if _is_remote_url(url)]
+    rewritten = rewrite_for_push(repository)
+    if rewritten != repository:
+        return [rewritten] if _is_remote_url(rewritten) else []
+    if _is_remote_url(repository):
+        return [repository]
+    base = cwd or os.getcwd()
+    for flag, value in zip(options, options[1:]):
+        if flag == "-C":
+            base = os.path.join(base, value)
+    return [] if os.path.exists(os.path.join(base, repository)) else [f"unresolved remote {repository!r}"]
+
+
+def _refuse_agent_spawn_or_remote_push(
+    args: object,
+    *,
+    shell: bool,
+    env: dict[str, str] | None,
+    cwd: str | None = None,
+    executable: str | bytes | os.PathLike[str] | None = None,
+) -> None:
+    """Refuse a real ``claude``/``codex`` start or a ``git push`` off this machine, unless a marker allows it."""
+    argv = _popen_argv(args)
+    started = _started_commands(argv, shell=shell)
+    if not _agent_spawn_allowed:
+        real = executable is not None and _is_real_agent_cli(os.fsdecode(executable), env)
+        if real or any(_is_real_agent_cli(words[0], _env_with_path(env, path)) for words, path in started):
+            command = " ".join(argv)
+            _refuse(f"agent CLI {command}", RealAgentSpawnError(f"test started a real agent CLI: {command}"))
+    if _git_push_allowed:
+        return
+    for words, _path in started:
+        push = _git_push(words)
+        if push is None:
+            continue
+        repository, options = push
+        remote = _remote_push_destinations(repository, options, cwd, env)
+        if remote:
+            command = " ".join(words)
+            _refuse(f"git push {remote}", RealGitPushError(f"test pushed to {remote}: {command}"))
+
+
+def _is_loopback(address: object) -> bool:
+    """Whether an AF_INET/AF_INET6 *address* stays on this machine: loopback, unspecified or ``localhost``."""
+    host = address[0] if isinstance(address, tuple) else address
+    host = os.fsdecode(host) if isinstance(host, bytes) else str(host)
+    if host in ("", "localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False  # any other host name resolves off this machine
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return ip.is_loopback or ip.is_unspecified or (mapped is not None and mapped.is_loopback)
+
+
+def _guarded_connect(original: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(original)
+    def connect(self: socket.socket, address: Any) -> Any:
+        if not _network_allowed and self.family in (socket.AF_INET, socket.AF_INET6) and not _is_loopback(address):
+            _refuse(f"network connection to {address!r}", RealNetworkError(f"test connected to {address!r}"))
+        return original(self, address)
+
+    return connect
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -598,6 +926,10 @@ def pytest_configure(config: pytest.Config) -> None:
         os.posix_spawn = _guarded_posix_spawn(_ORIGINAL_POSIX_SPAWN)
     if _ORIGINAL_POSIX_SPAWNP is not None:
         os.posix_spawnp = _guarded_posix_spawn(_ORIGINAL_POSIX_SPAWNP)
+    # The same Popen, os.system and posix_spawn guards refuse a real claude or codex and a remote git push (#1680).
+    # Sockets: every TCP or UDP client (http clients, asyncio's sock_connect, ssl) ends in connect or connect_ex.
+    socket.socket.connect = _guarded_connect(_ORIGINAL_SOCKET_CONNECT)  # type: ignore[method-assign]
+    socket.socket.connect_ex = _guarded_connect(_ORIGINAL_SOCKET_CONNECT_EX)  # type: ignore[method-assign]
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
@@ -607,6 +939,8 @@ def pytest_unconfigure(config: pytest.Config) -> None:
         os.posix_spawn = _ORIGINAL_POSIX_SPAWN
     if _ORIGINAL_POSIX_SPAWNP is not None:
         os.posix_spawnp = _ORIGINAL_POSIX_SPAWNP
+    socket.socket.connect = _ORIGINAL_SOCKET_CONNECT  # type: ignore[method-assign]
+    socket.socket.connect_ex = _ORIGINAL_SOCKET_CONNECT_EX  # type: ignore[method-assign]
 
 
 @pytest.fixture(autouse=True)
@@ -635,6 +969,57 @@ def _no_real_gh() -> Iterator[list[str]]:
         )
     if failures:
         pytest.fail(" | ".join(failures), pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_side_effects(request: pytest.FixtureRequest) -> Iterator[list[str]]:
+    """Refuse a real ``claude``/``codex`` start, a remote ``git push`` and a non-loopback connection (#1680).
+
+    A test opts in with ``@pytest.mark.real_agent_spawn``, ``real_git_push`` or ``real_network``. A push to a
+    local path (the bare ``origin`` most git tests use), loopback, unspecified and ``localhost`` addresses, AF_UNIX
+    sockets and the in-process ASGI transport are always allowed. A refusal raises :class:`RealAgentSpawnError`,
+    :class:`RealGitPushError` or :class:`RealNetworkError`, and fails the test at teardown even when its code
+    swallowed the error, as :func:`_no_real_gh` does for ``gh``. Yields the refusals of this test.
+    """
+    global _refusals, _agent_spawn_allowed, _git_push_allowed, _network_allowed
+    refusals: list[str] = []
+    _refusals = refusals
+    _agent_spawn_allowed = request.node.get_closest_marker("real_agent_spawn") is not None
+    _git_push_allowed = request.node.get_closest_marker("real_git_push") is not None
+    _network_allowed = request.node.get_closest_marker("real_network") is not None
+    yield refusals
+    _refusals = _STRAY_REFUSALS
+    _agent_spawn_allowed = _git_push_allowed = _network_allowed = False
+    stray = list(_STRAY_REFUSALS)
+    _STRAY_REFUSALS.clear()
+    failures = []
+    if refusals:
+        failures.append(
+            "test reached a real agent CLI, remote or network (fake it, or mark it real_agent_spawn, real_git_push "
+            "or real_network): " + "; ".join(refusals)
+        )
+    if stray:
+        failures.append(
+            "refused outside any test before this one finished (a leaked task or thread): " + "; ".join(stray)
+        )
+    if failures:
+        pytest.fail(" | ".join(failures), pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_git_location_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Strip ``GIT_LOCATION_VARS`` so no test's git call reads the repository that launched pytest (#1680).
+
+    A git hook exports ``GIT_DIR`` (a ``rebase --exec`` or pre-push run of the suite inherits it), and every git
+    call a test makes would then read, or write, that repository instead of its own temporary one. The list is
+    production's own, so the two cannot drift. A test that needs one of them sets it in its body.
+    """
+    _strip_git_location_env(monkeypatch)
+
+
+def _strip_git_location_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in GIT_LOCATION_VARS:
+        monkeypatch.delenv(key, raising=False)
 
 
 @pytest.fixture
@@ -900,9 +1285,20 @@ async def _dispose_project_engines(tmp_path: Path) -> AsyncIterator[None]:
     yield
     from sova.db import session as db_session
 
+    disposed = []
     for url in [u for u in db_session._engines if str(tmp_path) in str(u)]:
         engine, _factory = db_session._engines.pop(url)
+        disposed.append(engine)
         await engine.dispose()
+    # init_db(project_dir) also makes its engine the default one. Left there, the next test's get_session() reopens
+    # it (a disposed engine rebuilds its pool on use), and that connection, never closed, was finalized during an
+    # unrelated later test (#1680: `sova watch` in tests/test_cli_run.py, then tests/test_git.py).
+    default = db_session._engine
+    if default is not None and (default in disposed or str(tmp_path) in str(default.url)):
+        if default not in disposed:
+            await default.dispose()
+        db_session._engine = None
+        db_session._session_factory = None
 
 
 @pytest.fixture
@@ -1772,6 +2168,23 @@ def fake_gh(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Monkey
 
 
 @pytest.fixture
+def stub_agent_clis(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Stub ``claude`` and ``codex`` at the front of PATH, each answering ``--version`` with ``1.0.0 (stub)``.
+
+    For a test that reaches an availability probe (``sova doctor``'s checks, the Connections catalog): the real CLIs
+    are refused by ``_no_real_side_effects``, and whether one is installed must not change the result. Returns the
+    stub directory.
+    """
+    directory = tmp_path_factory.mktemp("agent-clis")
+    for name in _REAL_AGENT_CLIS:
+        stub = directory / name
+        stub.write_text('#!/bin/sh\necho "1.0.0 (stub)"\n', encoding="utf-8")
+        stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ.get('PATH', '')}")
+    return directory
+
+
+@pytest.fixture
 def git_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A real git repository under ``tmp_path`` on ``main`` with one commit, set as the working directory."""
     from tests.process_fakes import init_git_project
@@ -1885,15 +2298,24 @@ class InvariantRepo:
         self._attach(root)
         self.git("init", "-q", "--bare", "--initial-branch=main", str(self.origin), cwd=root)
         self.git("clone", "-q", str(self.origin), str(self.dir), cwd=root)
+        # Also in each repository's own config, which copies carry, for a git call made without self.env.
+        for repo in (self.origin, self.dir):
+            self.git("config", "gc.auto", "0", cwd=repo)
+            self.git("config", "maintenance.auto", "false", cwd=repo)
         self.git("checkout", "-q", "-b", "main")
         self.write("README.md", "# project\n")
         self.land_on_main("chore(docs): init")
 
     def _attach(self, root: Path) -> None:
+        from tests.process_fakes import NO_BACKGROUND_MAINTENANCE
+
         self.origin = root / "origin.git"
         self.dir = root / "work"
+        # Built from os.environ, but this may run in a session or module fixture, before the function-scoped
+        # _isolate_git_location_env, so the git location variables are dropped here too.
         self.env = {
-            **os.environ,
+            **{key: value for key, value in os.environ.items() if key not in GIT_LOCATION_VARS},
+            **NO_BACKGROUND_MAINTENANCE,
             "GIT_AUTHOR_NAME": "Test",
             "GIT_AUTHOR_EMAIL": "test@example.com",
             "GIT_COMMITTER_NAME": "Test",
@@ -2032,3 +2454,10 @@ def stub_collision_cleanup() -> Iterator[None]:
         ),
     ):
         yield
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    # On CI, _collect_garbage_on_ci's first collection then scans only the first test's objects, not collection's.
+    if os.environ.get("CI"):
+        gc.collect()
+        gc.freeze()

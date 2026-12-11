@@ -1958,8 +1958,6 @@ class TestUnpushed:
         env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
         for key, value in env.items():
             monkeypatch.setenv(key, value)
-        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
-            monkeypatch.delenv(key, raising=False)
         monkeypatch.chdir(tmp_path)
         await run("git", "init", "-q", cwd=tmp_path)
         commit = ("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c")
@@ -2539,8 +2537,6 @@ class TestUnpushedAfterARebase:
 
         for key, value in {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}.items():
             monkeypatch.setenv(key, value)
-        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
-            monkeypatch.delenv(key, raising=False)
         monkeypatch.chdir(tmp_path)
         await run("git", "init", "-q", "-b", "feat/x", cwd=tmp_path)
         commit = ("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m")
