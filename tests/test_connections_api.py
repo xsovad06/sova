@@ -389,6 +389,7 @@ class _FakeProcess:
         self._event.set()
 
 
+@pytest.mark.usefixtures("stub_agent_clis")
 class TestConnectionsAPI:
     """Tests for GET/POST /api/connections* (the Connections page backend)."""
 
@@ -1715,6 +1716,7 @@ def _patch_runtime_env(runtime):
         yield
 
 
+@pytest.mark.usefixtures("stub_agent_clis")
 class TestReconnectAvailability:
     """reconnect_availability()/start_reconnect(): environment-aware reconnect gating (issue #1148).
 

@@ -397,6 +397,7 @@ class TestConfiguredModels:
         assert "llm.model" in _unchecked(first)
         assert second["model: llm.model"].passed
 
+    @pytest.mark.usefixtures("stub_agent_clis")
     async def test_guard_registration(self, tmp_path: Path) -> None:
         with (
             patch.object(diagnostics, "_check_gh_cli", new_callable=AsyncMock, return_value=[]),

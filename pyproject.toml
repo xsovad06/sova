@@ -122,6 +122,9 @@ markers = [
     "runtime: tests requiring real process lifecycle (deselect with -m 'not runtime')",
     "codex_smoke: opt-in smoke tests against a real Codex CLI (set SOVA_CODEX_SMOKE=1; deselect with -m 'not codex_smoke')",
     "evaluation: opt-in model-evaluation harness tests against live providers (set SOVA_EVAL_LIVE=1; deselect with -m 'not evaluation')",
+    "real_agent_spawn: may start the real claude or codex CLI, which tests/conftest.py refuses otherwise",
+    "real_git_push: may git push to a remote that is not a local path, which tests/conftest.py refuses otherwise",
+    "real_network: may connect a socket to a non-loopback address, which tests/conftest.py refuses otherwise",
     "slow(reason): slow by nature; exempt from SOVA_TEST_DURATION_BUDGET (tests/duration_budget.py), and the reason is required",
 ]
 # "error" promotes every warning not explicitly allowlisted below into a test
