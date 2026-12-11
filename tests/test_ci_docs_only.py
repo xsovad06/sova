@@ -726,14 +726,22 @@ class TestCIWorkflowGate:
         for name in REQUIRED_CI_JOB_NAMES:
             assert f"name: {name}" in ci_text
 
-    def test_python_test_matrix_covers_3_12_and_3_14_on_pull_request_only(self, ci_text: str) -> None:
-        """The matrix widens test coverage without doubling push-to-main cost."""
+    def test_python_test_matrix_adds_3_14_on_push_to_main_only(self, ci_text: str) -> None:
+        """A pull request pays for one interpreter; the second runs where a break still reaches main-red-alert.
+
+        Pull requests trigger CI several times each, and the 3.14 leg failed on its own once in 289
+        pull request runs (December 2026, #1695), so it runs on the push to main instead.
+        """
         block = _job_block(ci_text, "python-test-matrix")
-        pr_legs = '[{"python-version":"3.12","coverage":true},{"python-version":"3.14","coverage":false}]'
-        assert pr_legs in block
-        assert "github.event_name == 'pull_request'" in block
-        # A push to main keeps a single leg, not the full matrix, and that leg still measures coverage.
+        main_legs = '[{"python-version":"3.12","coverage":true},{"python-version":"3.14","coverage":false}]'
+        assert f"github.event_name == 'push' && github.ref == 'refs/heads/main' && '{main_legs}'" in block
+        # Every other event (a pull request) keeps a single leg, and that leg still measures coverage.
         assert '|| \'[{"python-version":"3.12","coverage":true}]\'' in block
+        # A failing leg on main has to reach the alert: the alert needs this job and fires on any needed failure.
+        alert = yaml.safe_load(ci_text)["jobs"]["main-red-alert"]
+        assert "python-test-matrix" in alert["needs"]
+        assert "contains(needs.*.result, 'failure')" in alert["if"]
+        assert "github.ref == 'refs/heads/main'" in alert["if"]
 
     def test_python_test_aggregator_owns_the_required_check_name(self, ci_text: str) -> None:
         """The matrixed job's own check name is suffixed by GitHub, so a thin,
