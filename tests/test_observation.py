@@ -235,6 +235,52 @@ class TestCollectDbData:
         assert project.runs.total == 0
         assert project.runs.done == 0
 
+    @pytest.mark.parametrize("cancels", [1, 2])
+    @pytest.mark.parametrize("loop_turns", range(12))
+    async def test_cancellation_closes_the_connection_and_its_worker_thread(
+        self, tmp_path: Path, loop_turns: int, cancels: int
+    ) -> None:
+        """#1680: a timeout landing at any await leaves no open raw connection and no worker thread behind.
+
+        Cancelled inside aiosqlite's connect, its worker opened a raw connection nobody closed; inside close,
+        the worker outlived the event loop and failed posting to it. Each case cancels after one more loop turn;
+        a second cancellation one turn later (the per-project and the outer timeout both firing) changes nothing.
+        """
+        import gc
+        import threading
+        import warnings
+
+        def workers() -> set[threading.Thread]:
+            return {t for t in threading.enumerate() if "_connection_worker_thread" in t.name}
+
+        db_path = tmp_path / "project" / ".claude" / "sova.db"
+        await _create_project_db(db_path)
+        project = ProjectSnapshot(slug="test", path=str(tmp_path / "project"))
+        others = workers()  # another test's connection on this worker is not this one's to judge
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            gc.collect()  # nor is an earlier test's garbage
+
+        task = asyncio.ensure_future(_collect_db_data(project, db_path))
+        for _ in range(loop_turns):
+            await asyncio.sleep(0)
+        task.cancel()
+        for _ in range(cancels - 1):
+            await asyncio.sleep(0)
+            task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            assert task.cancelled()
+
+        for worker in workers() - others:
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            gc.collect()
+        assert [w for w in caught if issubclass(w.category, ResourceWarning)] == []
+
 
 # ---------------------------------------------------------------------------
 # GitHub collection tests

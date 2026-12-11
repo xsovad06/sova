@@ -660,18 +660,26 @@ class TestQueue:
             patch("sova.adapters.close_adapter", AsyncMock()),
             patch("sova.dashboard.services.work_board_service.load_config", return_value=SimpleNamespace()),
         ):
-            result = await asyncio.wait_for(board.build_board(PROJECT), timeout=2.0)
+            result = await asyncio.wait_for(board.build_board(PROJECT), timeout=30)
 
         src.remove.assert_awaited_once_with(PROJECT, [7])
         assert _numbers(result["queued"]) == [8]
 
     async def test_stalled_queue_lookups_run_under_one_deadline_not_one_after_another(self) -> None:
         import asyncio
-        import time
+
+        # Ordering, not elapsed time: run one after another, 8's lookup is cut off before 9's starts.
+        stalled: set[str] = set()
+        stalled_at_once: list[set[str]] = []
 
         async def get_state(issue: str) -> TaskState:
             if issue in ("8", "9"):
-                await asyncio.Event().wait()  # the tracker never answers for 8 and 9
+                stalled.add(issue)
+                stalled_at_once.append(set(stalled))
+                try:
+                    await asyncio.Event().wait()  # the tracker never answers for 8 and 9
+                finally:
+                    stalled.discard(issue)
             return TaskState.DONE
 
         adapter = SimpleNamespace(get_state=AsyncMock(side_effect=get_state))
@@ -682,11 +690,9 @@ class TestQueue:
             patch("sova.adapters.close_adapter", AsyncMock()),
             patch("sova.dashboard.services.work_board_service.load_config", return_value=SimpleNamespace()),
         ):
-            started = time.monotonic()
-            result = await asyncio.wait_for(board.build_board(PROJECT), timeout=3.0)
-            elapsed = time.monotonic() - started
+            result = await asyncio.wait_for(board.build_board(PROJECT), timeout=30)
 
-        assert elapsed < 0.55, f"two stalled lookups took {elapsed:.2f}s: they ran one after another"
+        assert {"8", "9"} in stalled_at_once, f"the stalled lookups ran one after another: {stalled_at_once}"
         src.remove.assert_awaited_once_with(PROJECT, [7])
         assert _numbers(result["queued"]) == [8, 9]
 

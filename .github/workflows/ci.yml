@@ -310,11 +310,15 @@ jobs:
       # is marked `slow`; a breach shows as a teardown ERROR (tests/duration_budget.py,
       # docs/testing-guidelines.md "Duration Budget"). It is
       # set here only: local timings swing with whatever else the machine runs.
-      # 8s sits well above the slowest unmarked test on a runner (about 3s).
+      # Measured on six green main runs of 2026-12-10 and 11 (the --durations
+      # output below): the slowest unmarked test took 7.7s (test_settings_service.py),
+      # several others 6 to 7s, and a loaded runner once stretched one to 9.2s.
+      # 12s is about 1.5x the slowest; a test that needs more takes
+      # `slow(reason=...)` (#1680).
       - name: Run tests
         if: needs.changes.outputs.code != 'false'
         env:
-          SOVA_TEST_DURATION_BUDGET: "8"
+          SOVA_TEST_DURATION_BUDGET: "12"
         run: make test-ci ${{ !matrix.coverage && 'TEST_CI_COVERAGE=' || '' }}
 
       # On a documentation-only change no tests ran, so there is no

@@ -389,6 +389,7 @@ class _FakeProcess:
         self._event.set()
 
 
+@pytest.mark.usefixtures("stub_agent_clis")
 class TestConnectionsAPI:
     """Tests for GET/POST /api/connections* (the Connections page backend)."""
 
@@ -1036,21 +1037,21 @@ async def _wait_for_reconnect_watchers() -> None:
 async def test_watcher_ends_when_the_child_exits_even_if_a_grandchild_holds_the_pipe(tmp_path: Path) -> None:
     """A browser gh launched inherits its stdout: `Process.wait()` would block on it, `returncode` does not."""
     import signal
-    import time
 
     from sova.dashboard.services import setup_service
 
     flow = setup_service._FLOWS["claude"]
+    # The grandchild outlives the 30 s ceiling below, so the watcher ending at all, with the grandchild still
+    # holding the pipe, shows it did not wait for the pipe (no wall clock).
     process = await asyncio.create_subprocess_exec(
-        "sh", "-c", "sleep 30 & echo $!; exit 0", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        "sh", "-c", "sleep 300 & echo $!; exit 0", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
     )
     assert process.stdout is not None
-    grandchild = int((await asyncio.wait_for(process.stdout.readline(), timeout=3)).decode())
+    grandchild = int((await asyncio.wait_for(process.stdout.readline(), timeout=30)).decode())
     session = setup_service._ReconnectSession(process=process, code="ABCD-1234")
-    started = time.monotonic()
     try:
-        await asyncio.wait_for(setup_service._watch_reconnect(session, tmp_path, flow), timeout=3)
-        assert time.monotonic() - started < 3
+        await asyncio.wait_for(setup_service._watch_reconnect(session, tmp_path, flow), timeout=30)
+        os.kill(grandchild, 0)  # raises ProcessLookupError if the grandchild, and its hold on the pipe, had ended
         assert session.status == "completed"
         assert session.code == ""
     finally:
@@ -1715,6 +1716,7 @@ def _patch_runtime_env(runtime):
         yield
 
 
+@pytest.mark.usefixtures("stub_agent_clis")
 class TestReconnectAvailability:
     """reconnect_availability()/start_reconnect(): environment-aware reconnect gating (issue #1148).
 

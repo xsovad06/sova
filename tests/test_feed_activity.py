@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import time
 from collections.abc import AsyncIterator
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -1113,13 +1112,12 @@ class TestTitleFailures:
         self, session: AsyncSession, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         async def hang(*_a: object, **_k: object) -> None:
-            await asyncio.sleep(10)
+            await asyncio.Event().wait()
 
         monkeypatch.setattr(work_title_service, "_lookup_all", hang)
         await add_run(session, issue="1", pr=10)
-        started = time.monotonic()
-        payload = await build_activity(None, "UTC", now=NOW)
-        assert time.monotonic() - started < 3
+        # The lookup never answers, so a payload at all is the deadline at work; 30 s only turns a hang into a failure.
+        payload = await asyncio.wait_for(build_activity(None, "UTC", now=NOW), timeout=30)
         assert by_key(payload)["issue:1"]["title"] is None
 
 

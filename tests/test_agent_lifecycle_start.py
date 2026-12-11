@@ -6,12 +6,14 @@ Split from tests/test_dashboard.py; see docs/testing-guidelines.md, "Test File L
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from structlog.testing import capture_logs
 
 from sova.db.models import TaskRun
@@ -22,7 +24,7 @@ from sova.runs.pool import ProjectAgents
 from sova.runs.resource import cancel_background_tasks
 from sova.utils import agent_leases
 from sova.utils.env import PYTEST_WORKERS_ENV_KEY
-from tests.process_fakes import FakeAgentRuntime, FakeGh, add_issue_worktree
+from tests.process_fakes import FakeAgentProcess, FakeAgentRuntime, FakeGh, add_issue_worktree
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -38,21 +40,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows", "no_launch_gh")
 
 
 @pytest.fixture
-def researched_launch_issue(monkeypatch: pytest.MonkeyPatch) -> None:
-    from unittest.mock import AsyncMock
-
-    from sova.adapters.base import Task, TaskState
-    from sova.runs import lifecycle as agent_lifecycle
-
-    monkeypatch.setattr(
-        agent_lifecycle,
-        "fetch_launch_task",
-        AsyncMock(side_effect=lambda issue, _: Task(issue, "Issue", state=TaskState.RESEARCHED)),
-    )
-    monkeypatch.setattr(agent_lifecycle, "_transition_to_in_progress", AsyncMock())
-
-
-@pytest.fixture
 async def custom_role_defined(reset_db_rows: None) -> None:
     """Store a custom role named ``custom``: a start refuses a role that is neither built in nor stored."""
     from sova.db.models import WorkflowDefinition
@@ -61,1151 +48,501 @@ async def custom_role_defined(reset_db_rows: None) -> None:
         session.add(WorkflowDefinition(name="custom", graph_json={"nodes": [], "edges": []}))
 
 
-@pytest.mark.usefixtures("researched_launch_issue")
-class TestDuplicateAgentPrevention:
-    async def test_start_agent_rejects_duplicate_issue(self) -> None:
-        """Starting an agent for an issue that already has one running should fail."""
-        from unittest.mock import MagicMock, patch
+@pytest.fixture
+def direct_spawn(fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+    """``spawn_direct()``, the ``sova run`` child of a pipeline role, answered with ``fake_runtime``'s processes.
 
-        from sova.runs import lifecycle as agent_lifecycle
+    Returns the recorded calls. Each process stays alive until the test or ``fake_runtime``'s teardown finishes it.
+    """
+    from sova.runs import lifecycle as agent_lifecycle
+
+    calls: list[dict] = []
+
+    async def spawn(cmd_parts: list[str], cwd: str | Path, **kwargs: object) -> FakeAgentProcess:
+        calls.append({"cmd_parts": list(cmd_parts), "cwd": Path(cwd), **kwargs})
+        process = FakeAgentProcess(pid=fake_runtime.pid)
+        fake_runtime.processes.append(process)
+        return process
+
+    monkeypatch.setattr(agent_lifecycle, "spawn_direct", spawn)
+    return calls
+
+
+@pytest.fixture
+def researched_on_github(fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch) -> FakeGh:
+    """Every issue reads as researched, on GitHub ``owner/repo``, whose ``gh`` calls go to ``fake_gh``."""
+    from unittest.mock import AsyncMock
+
+    from sova.adapters.base import Task, TaskState
+    from sova.runs import lifecycle as agent_lifecycle
+
+    monkeypatch.setenv("SOVA_GITHUB_REPO", "owner/repo")
+    monkeypatch.setattr(
+        agent_lifecycle,
+        "fetch_launch_task",
+        AsyncMock(side_effect=lambda issue, _: Task(issue, "Issue", state=TaskState.RESEARCHED)),
+    )
+    return fake_gh
+
+
+async def _task_run(run_id: int) -> TaskRun:
+    async with await get_session() as session:
+        run = await session.get(TaskRun, run_id)
+    assert run is not None, f"no TaskRun row {run_id}"
+    return run
+
+
+async def _transitions_settled() -> None:
+    """Await the start's background move of the issue to in progress, leaving the agent's own tasks running."""
+    from sova.runs import lifecycle as agent_lifecycle
+
+    pending = [t for t in agent_lifecycle._background_tasks if "_transition_to_in_progress" in repr(t.get_coro())]
+    await asyncio.gather(*pending)
+
+
+@pytest.mark.usefixtures("researched_on_github")
+class TestStartAgentRecordsTheRun:
+    """``start_agent()`` against a real project, git repository and database, faking only the agent and ``gh``."""
+
+    async def test_a_start_records_a_running_run_with_its_pid_and_moves_the_issue(
+        self, project_agents: ProjectAgents, direct_spawn: list[dict], fake_gh: FakeGh
+    ) -> None:
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import AgentState, ProjectAgents
 
-        pa = ProjectAgents()
-        existing = AgentState(
-            run_id=1,
-            issue="73",
-            role="developer",
-            process=MagicMock(),
-        )
-        pa.agents[1] = existing
+        fake_gh.respond_json("issue", "view", "74", payload={"labels": [{"name": "agent:researched"}]})
+        fake_gh.respond("api", "repos/owner/repo/issues/74", "--method PATCH", stdout="{}")
 
-        with patch.object(agent_lifecycle, "get_project_agents", return_value=pa):
-            result = await start_agent("73")
-
-        assert "error" in result
-        assert "already has an active agent" in result["error"]
-        assert result["existing_run_id"] == 1
-
-    async def test_start_agent_allows_different_issue(self) -> None:
-        """Starting an agent for a different issue should succeed (mocked spawn)."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import AgentState, ProjectAgents
-
-        pa = ProjectAgents()
-        existing = AgentState(
-            run_id=1,
-            issue="73",
-            role="developer",
-            process=MagicMock(),
-        )
-        pa.agents[1] = existing
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=2),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("74")
+        result = await start_agent("74", role="developer")
+        await _transitions_settled()
 
         assert result["status"] == "started"
-        assert result["run_id"] == 2
+        run = await _task_run(result["run_id"])
+        assert (run.issue_number, run.role, run.status, run.pid) == ("74", "developer", "running", 9999)
+        cmd_parts = direct_spawn[-1]["cmd_parts"]
+        assert cmd_parts[cmd_parts.index("--run-id") + 1] == str(result["run_id"])
+        assert cmd_parts[cmd_parts.index("--role") + 1] == "developer"
+        assert project_agents.agents[result["run_id"]].issue == "74"
+        assert fake_gh.called_with("api", "repos/owner/repo/issues/74", "--method", "PATCH")
 
-    @pytest.mark.usefixtures("custom_role_defined")
-    async def test_start_agent_passes_pr_number_to_task_run(self, tmp_path: Path) -> None:
-        """pr_number should be forwarded to _create_task_run for immediate persistence."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
+    async def test_a_dispatched_start_runs_the_developer(
+        self, project_agents: ProjectAgents, direct_spawn: list[dict]
+    ) -> None:
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        pa = ProjectAgents()
+        result = await start_agent("99")
 
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(
-                agent_lifecycle,
-                "get_runtime",
-                return_value=MagicMock(spawn=AsyncMock(return_value=mock_process)),
-            ),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=3) as mock_create,
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_resolve_branch_name", new_callable=AsyncMock, return_value="feat/test"),
-            patch.object(
-                agent_lifecycle,
-                "_resolve_issue_worktree",
-                new_callable=AsyncMock,
-                return_value=tmp_path / "wt",
-            ),
-            patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("93", role="custom", pr_number=122)
-
-        assert result["status"] == "started"
-        mock_create.assert_awaited_once()
-        call_kwargs = mock_create.call_args
-        assert call_kwargs.kwargs["pr_number"] == 122
-
-    async def test_start_agent_skips_in_progress_for_reviewer(self, tmp_path: Path) -> None:
-        """Reviewer agents must not trigger _transition_to_in_progress (would overwrite in_review)."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
-
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=4),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_resolve_branch_name", new_callable=AsyncMock, return_value="feat/test"),
-            patch.object(
-                agent_lifecycle,
-                "_resolve_issue_worktree",
-                new_callable=AsyncMock,
-                return_value=tmp_path / "wt",
-            ),
-            patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock) as mock_transition,
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("75", role="reviewer", pr_number=78)
-
-        assert result["status"] == "started"
-        mock_transition.assert_not_called()
-
-    async def test_start_agent_skips_in_progress_for_address_review(self, tmp_path: Path) -> None:
-        """Developer spawned with pr_number (address-review) must not transition to in_progress."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
-
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=5),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_resolve_branch_name", new_callable=AsyncMock, return_value="feat/test"),
-            patch.object(
-                agent_lifecycle,
-                "_resolve_issue_worktree",
-                new_callable=AsyncMock,
-                return_value=tmp_path / "wt",
-            ),
-            patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock) as mock_transition,
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("80", role="developer", pr_number=88)
-
-        assert result["status"] == "started"
-        mock_transition.assert_not_called()
-
-    @pytest.mark.parametrize("role", ["developer", None], ids=["explicit", "dispatched"])
-    async def test_start_agent_includes_run_id_in_prompt(self, role: str | None) -> None:
-        """Developer role uses spawn_direct with --run-id in cmd_parts."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
-
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        mock_spawn_direct = AsyncMock(return_value=mock_process)
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("99", role=role)
-
-        assert result["status"] == "started"
-        assert mock_spawn_direct.call_args is not None, "spawn_direct() was never called"
-        cmd_parts = mock_spawn_direct.call_args[0][0]
-        assert "--run-id" in cmd_parts
-        assert "7" in cmd_parts
+        run = await _task_run(result["run_id"])
+        assert run.role == "developer"
+        cmd_parts = direct_spawn[-1]["cmd_parts"]
         assert cmd_parts[cmd_parts.index("--role") + 1] == "developer"
         assert "--canonical-role" in cmd_parts
 
-    async def test_a_cancellation_after_the_spawn_still_records_the_childs_pid(self) -> None:
-        """A cancelled start must not leave a running child with no pid, or an approval restores its button (#1663)."""
-        import asyncio
-        from unittest.mock import AsyncMock, MagicMock, patch
+    async def test_a_second_start_for_the_same_issue_is_refused(
+        self, project_agents: ProjectAgents, direct_spawn: list[dict]
+    ) -> None:
+        from sova.runs.lifecycle import start_agent
 
+        first = await start_agent("73", role="developer")
+        second = await start_agent("73", role="developer")
+        other = await start_agent("74", role="developer")
+
+        assert "already has an active agent" in second["error"]
+        assert second["existing_run_id"] == first["run_id"]
+        assert other["status"] == "started"
+        async with await get_session() as session:
+            rows = (await session.execute(select(TaskRun.issue_number).order_by(TaskRun.id))).scalars().all()
+        assert rows == ["73", "74"]
+        assert len(direct_spawn) == 2
+
+    @pytest.mark.parametrize("role", ["developer", "reviewer"])
+    async def test_a_pr_start_records_the_pr_and_leaves_the_issue_state_alone(
+        self, project_agents: ProjectAgents, direct_spawn: list[dict], fake_gh: FakeGh, git_project: Path, role: str
+    ) -> None:
+        """Address-review and review runs must not move the issue back to in progress (it is in review)."""
+        from sova.runs.lifecycle import start_agent
+
+        worktree = add_issue_worktree(git_project, "80", "feat/issue-80")
+        fake_gh.respond("pr", "view", "88", stdout='{"headRefName": "feat/issue-80"}\n')
+
+        result = await start_agent("80", role=role, pr_number=88)
+        await _transitions_settled()
+
+        assert result["status"] == "started", result
+        run = await _task_run(result["run_id"])
+        assert (run.issue_number, run.role, run.pr_number, run.status) == ("80", role, 88, "running")
+        assert direct_spawn[-1]["cwd"] == worktree
+        assert not fake_gh.called_with("api", "repos/owner/repo/issues/80", "--method", "PATCH")
+
+
+def _script_pr(fake_gh: FakeGh, pr: int, *, branch: str, closes: int | None = None) -> None:
+    """GitHub answers every ``gh pr view <pr>`` with the PR's head branch and, when given, the one issue it closes."""
+    fake_gh.respond_json(
+        "pr",
+        "view",
+        str(pr),
+        payload={
+            "headRefName": branch,
+            "title": "Change",
+            "body": f"Closes #{closes}" if closes else "",
+            "closingIssuesReferences": [{"number": closes}] if closes else [],
+        },
+    )
+
+
+async def _only_task_run() -> TaskRun:
+    async with await get_session() as session:
+        runs = (await session.execute(select(TaskRun))).scalars().all()
+    assert len(runs) == 1, f"expected one TaskRun row, found {len(runs)}"
+    return runs[0]
+
+
+async def _task_run_count() -> int:
+    from sqlalchemy import func
+
+    async with await get_session() as session:
+        return await session.scalar(select(func.count()).select_from(TaskRun))
+
+
+@pytest.mark.usefixtures("researched_on_github")
+class TestDuplicateAgentPrevention:
+    async def test_a_cancellation_after_the_spawn_still_records_the_childs_pid(
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A cancelled start must not leave a running child with no pid, or an approval restores its button (#1663).
+
+        The cancel arrives while the child is being spawned, so it is delivered at the start's next await: the pid
+        write.
+        """
         from sova.runs import lifecycle as agent_lifecycle
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        pa = ProjectAgents()
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-        in_write = asyncio.Event()
-        written: list[int] = []
-
-        async def slow_pid_write(run_id: int, pid: int, project_dir: object) -> None:
-            in_write.set()
-            await asyncio.sleep(0.05)
-            written.append(pid)
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_update_task_run_pid", side_effect=slow_pid_write),
-            patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            task = asyncio.ensure_future(start_agent("99", role="developer"))
-            await asyncio.wait_for(in_write.wait(), timeout=5)
+        async def spawn_then_cancel(cmd_parts: list[str], cwd: str | Path, **kwargs: object) -> FakeAgentProcess:
+            task = asyncio.current_task()
+            assert task is not None
             task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+            process = FakeAgentProcess(pid=12345)
+            fake_runtime.processes.append(process)
+            return process
 
-        assert written == [12345]
+        monkeypatch.setattr(agent_lifecycle, "spawn_direct", spawn_then_cancel)
+
+        start = asyncio.ensure_future(start_agent("99", role="developer"))
+        with pytest.raises(asyncio.CancelledError):
+            await start
+
+        run = await _only_task_run()
+        assert (run.issue_number, run.status, run.pid) == ("99", "running", 12345)
 
     @pytest.mark.usefixtures("custom_role_defined")
-    async def test_start_agent_uses_runtime_for_non_pipeline_roles(self) -> None:
+    async def test_start_agent_uses_runtime_for_non_pipeline_roles(
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict]
+    ) -> None:
         """The custom role goes through runtime.spawn(), never spawn_direct()."""
-        from unittest.mock import AsyncMock, MagicMock, patch
+        from pydantic import TypeAdapter
 
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
+        from sova.ipc.runtime import AiderRuntime, build_cli_command_prompt
+        from sova.runs.lifecycle import StartAgentResponse, start_agent
 
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        mock_spawn = AsyncMock(return_value=mock_process)
-        mock_rt = MagicMock(spawn=mock_spawn)
-        mock_spawn_direct = AsyncMock()
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
-            patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("99", role="custom")
+        result = await start_agent("99", role="custom")
 
         assert result["status"] == "started"
         # The real success path emits every key POST /agents/start's response model requires: a missing one would
         # turn a spawned agent into a 500 (and a retry into a double start).
-        from pydantic import TypeAdapter
-
-        from sova.runs.lifecycle import StartAgentResponse
-
         started = TypeAdapter(StartAgentResponse).validate_python(result)
-        assert (started["run_id"], started["pid"], started["role"]) == (7, 12345, "custom")
-        mock_spawn_direct.assert_not_awaited()
-        assert mock_spawn.call_args is not None, "runtime.spawn() was never called"
+        run_id = started["run_id"]
+        assert (started["pid"], started["role"]) == (fake_runtime.pid, "custom")
+        assert direct_spawn == []
+        assert len(fake_runtime.spawn_calls) == 1
         # Aider must still run this exact prompt directly (the shared builder keeps the two from drifting apart).
-        from sova.ipc.runtime import AiderRuntime, build_cli_command_prompt
-
-        expected_cmd = "sova run 99 --run-id 7 --role custom --canonical-role"
-        spawned_prompt = mock_spawn.call_args.args[0]
+        expected_cmd = f"sova run 99 --run-id {run_id} --role custom --canonical-role"
+        spawned_prompt = fake_runtime.last_spawn["prompt"]
         assert spawned_prompt == build_cli_command_prompt(expected_cmd)
         assert AiderRuntime().transform_prompt(spawned_prompt) == expected_cmd
+        run = await _task_run(run_id)
+        assert (run.role, run.status, run.pid) == ("custom", "running", fake_runtime.pid)
 
-    async def test_start_agent_uses_spawn_direct_for_reviewer(self) -> None:
+    async def test_start_agent_uses_spawn_direct_for_reviewer(
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict]
+    ) -> None:
         """The reviewer role never needed interactive coding-agent tool-use (it only makes
         a model call over a diff plus GitHub/DB writes), so it is spawned the same way
         pipeline roles are: as a plain trusted subprocess, never through an AgentRuntime."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        mock_spawn_direct = AsyncMock(return_value=mock_process)
-        mock_runtime_spawn = AsyncMock()
-        mock_rt = MagicMock(spawn=mock_runtime_spawn)
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
-            patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("99", role="reviewer")
+        result = await start_agent("99", role="reviewer")
 
         assert result["status"] == "started"
-        mock_runtime_spawn.assert_not_awaited()
-        assert mock_spawn_direct.call_args is not None, "spawn_direct() was never called"
+        assert fake_runtime.spawn_calls == []
+        assert len(direct_spawn) == 1
+        run = await _task_run(result["run_id"])
+        assert (run.role, run.status) == ("reviewer", "running")
 
-    async def test_start_agent_threads_codex_api_key_to_reviewer_spawn(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """CODEX_API_KEY is scrubbed from every spawned agent's environment by default
-        (SCRUBBED_VARS), so the reviewer's optional Codex repo-context sub-call can only
-        ever see it if it is re-admitted at the reviewer's own spawn boundary, and only
-        when that sub-call is actually enabled via review.repo_context_agent."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
-
-        monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
-
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        mock_spawn_direct = AsyncMock(return_value=mock_process)
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_resolve_repo_context_agent_enabled", return_value=True),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("99", role="reviewer")
-
-        assert result["status"] == "started"
-        assert mock_spawn_direct.call_args.kwargs["extra_env"] == {"CODEX_API_KEY": "codex-secret"}
-
-    async def test_start_agent_omits_codex_api_key_when_repo_context_agent_disabled(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("role", "repo_context_agent", "extra_env"),
+        [
+            # CODEX_API_KEY is scrubbed from every spawned agent's environment by default (SCRUBBED_VARS), so the
+            # reviewer's optional Codex repo-context sub-call can only ever see it if it is re-admitted at the
+            # reviewer's own spawn boundary, and only when that sub-call is enabled via review.repo_context_agent.
+            pytest.param("reviewer", True, {"CODEX_API_KEY": "codex-secret"}, id="reviewer-with-repo-context"),
+            # review.repo_context_agent defaults off, so the common configuration must not export CODEX_API_KEY into
+            # the reviewer's process (and everything it spawns) at all, even though the server's environment has it.
+            pytest.param("reviewer", False, None, id="reviewer-repo-context-off"),
+            # Even with the feature enabled, only the reviewer role's spawn gets the key: it is read solely by
+            # ReviewerRole._gather_repo_context().
+            pytest.param("developer", True, None, id="developer-never"),
+        ],
+    )
+    async def test_codex_api_key_reaches_only_a_repo_context_reviewer(
+        self,
+        project_agents: ProjectAgents,
+        direct_spawn: list[dict],
+        monkeypatch: pytest.MonkeyPatch,
+        role: str,
+        repo_context_agent: bool,
+        extra_env: dict | None,
     ) -> None:
-        """review.repo_context_agent defaults off, so the common configuration must not
-        export CODEX_API_KEY into the reviewer's process (and everything it spawns) at
-        all, even though the key is present in the server's own environment."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
         monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
+        monkeypatch.setenv("SOVA_REVIEW_REPO_CONTEXT_AGENT", "true" if repo_context_agent else "false")
 
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        mock_spawn_direct = AsyncMock(return_value=mock_process)
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_resolve_repo_context_agent_enabled", return_value=False),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("99", role="reviewer")
+        result = await start_agent("99", role=role)
+        await _transitions_settled()
 
         assert result["status"] == "started"
-        assert mock_spawn_direct.call_args.kwargs["extra_env"] is None
+        assert direct_spawn[-1]["extra_env"] == extra_env
 
-    async def test_start_agent_omits_codex_api_key_for_non_reviewer_direct_spawn_role(
-        self, monkeypatch: pytest.MonkeyPatch
+    async def test_start_agent_spawns_reviewer_via_spawn_direct_under_codex_runtime(
+        self,
+        project_agents: ProjectAgents,
+        fake_runtime: FakeAgentRuntime,
+        direct_spawn: list[dict],
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Even with the feature enabled, only the reviewer role's spawn gets the key:
-        it is read solely by ReviewerRole._gather_repo_context()."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
-
-        monkeypatch.setenv("CODEX_API_KEY", "codex-secret")
-
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        mock_spawn_direct = AsyncMock(return_value=mock_process)
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_resolve_repo_context_agent_enabled", return_value=True),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("99", role="developer")
-
-        assert result["status"] == "started"
-        assert mock_spawn_direct.call_args.kwargs["extra_env"] is None
-
-    async def test_start_agent_spawns_reviewer_via_spawn_direct_under_codex_runtime(self) -> None:
         """agent.runtime and llm.provider are orthogonal for the reviewer: since it never
         touches AgentRuntime at all, a project configured with agent.runtime = "codex"
         (for the developer/pipeline roles) must not block the reviewer from spawning."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        pa = ProjectAgents()
+        monkeypatch.setenv("SOVA_AGENT_RUNTIME", "codex")
 
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        mock_spawn_direct = AsyncMock(return_value=mock_process)
-        mock_rt = MagicMock(spawn=AsyncMock())
-        mock_rt.name = "codex"
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
-            patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("99", role="reviewer")
+        result = await start_agent("99", role="reviewer")
 
         assert result["status"] == "started"
         assert "error" not in result
-        mock_rt.spawn.assert_not_awaited()
-        mock_spawn_direct.assert_awaited_once()
+        assert fake_runtime.spawn_calls == []
+        assert len(direct_spawn) == 1
 
-    async def test_start_agent_warns_when_model_override_ignored_for_direct_spawn_role(self) -> None:
+    async def test_start_agent_warns_when_model_override_ignored_for_direct_spawn_role(
+        self, project_agents: ProjectAgents, direct_spawn: list[dict]
+    ) -> None:
         """A direct-spawn role (reviewer, developer, ...) never reaches runtime.spawn(),
         so an explicit model override silently has no effect; this must be logged and
         surfaced to the API caller (dashboard model picker) rather than only the server
         log, since a caller reading just {"status": "started"} has no way to know their
         choice was discarded."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        mock_spawn_direct = AsyncMock(return_value=mock_process)
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch.object(agent_lifecycle.log, "warning") as mock_warning,
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
+        with capture_logs() as logs:
             result = await start_agent("99", role="reviewer", model="opus")
 
         assert result["status"] == "started"
-        assert any(call.args and call.args[0] == "agent.model_override_ignored" for call in mock_warning.call_args_list)
+        assert [e["log_level"] for e in logs if e["event"] == "agent.model_override_ignored"] == ["warning"]
         assert result["warnings"] == ["model override 'opus' ignored: reviewer runs resolve their model from config"]
 
-    async def test_start_agent_omits_warnings_when_no_model_override(self) -> None:
+    async def test_start_agent_omits_warnings_when_no_model_override(
+        self, project_agents: ProjectAgents, direct_spawn: list[dict]
+    ) -> None:
         """The happy path (no override) must not carry a stale or empty warnings key."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        mock_spawn_direct = AsyncMock(return_value=mock_process)
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("99", role="reviewer")
+        result = await start_agent("99", role="reviewer")
 
         assert result["status"] == "started"
         assert "warnings" not in result
 
     @pytest.mark.usefixtures("custom_role_defined")
-    async def test_start_agent_sets_stream_parser_from_runtime(self) -> None:
+    async def test_start_agent_sets_stream_parser_from_runtime(
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A non-pipeline spawn stores the runtime's per-process parser on AgentState."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        mock_spawn = AsyncMock(return_value=mock_process)
         sentinel_parser = object()
-        mock_rt = MagicMock(
-            spawn=mock_spawn,
-            create_stream_parser=MagicMock(return_value=sentinel_parser),
-            stream_reader_drain_timeout=MagicMock(return_value=42.0),
-        )
+        monkeypatch.setattr(fake_runtime, "create_stream_parser", lambda: sentinel_parser)
+        monkeypatch.setattr(fake_runtime, "stream_reader_drain_timeout", lambda: 42.0)
 
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("99", role="custom")
+        result = await start_agent("99", role="custom")
 
         assert result["status"] == "started"
-        assert pa.agents[7].stream_parser is sentinel_parser
+        agent = project_agents.agents[result["run_id"]]
+        assert agent.stream_parser is sentinel_parser
         # Resolved once at spawn time from the runtime, not re-read from config at finalize.
-        assert pa.agents[7].stream_reader_drain_timeout == 42.0
+        assert agent.stream_reader_drain_timeout == 42.0
 
     @pytest.mark.usefixtures("custom_role_defined")
-    async def test_start_agent_create_stream_parser_failure_does_not_orphan_process(self) -> None:
+    async def test_start_agent_create_stream_parser_failure_does_not_orphan_process(
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A parser-construction failure after a successful spawn must not be treated as a spawn failure.
 
         The subprocess is already running by the time create_stream_parser() is called, so
         raising here must not finalize the run as orphaned (which would leave a live, untracked
         process with no liveness-sweep entry). The run should proceed with stream_parser=None.
         """
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        pa = ProjectAgents()
+        def broken_parser() -> None:
+            raise RuntimeError("bad codex jsonl schema")
 
-        mock_process = MagicMock()
-        mock_process.pid = 12345
+        monkeypatch.setattr(fake_runtime, "create_stream_parser", broken_parser)
 
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        mock_spawn = AsyncMock(return_value=mock_process)
-        mock_rt = MagicMock(
-            spawn=mock_spawn,
-            create_stream_parser=MagicMock(side_effect=RuntimeError("bad codex jsonl schema")),
-        )
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_finalize_orphaned_run", new_callable=AsyncMock) as mock_orphan,
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("99", role="custom")
+        result = await start_agent("99", role="custom")
 
         assert result["status"] == "started"
-        assert pa.agents[7].stream_parser is None
-        mock_orphan.assert_not_awaited()
+        assert project_agents.agents[result["run_id"]].stream_parser is None
+        run = await _task_run(result["run_id"])
+        assert (run.status, run.pid, run.error_message) == ("running", fake_runtime.pid, None)
 
     @pytest.mark.usefixtures("custom_role_defined")
-    async def test_start_agent_drain_timeout_failure_does_not_discard_parser(self) -> None:
+    async def test_start_agent_drain_timeout_failure_does_not_discard_parser(
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A stream_reader_drain_timeout() failure must not discard an already-built parser.
 
         create_stream_parser() and stream_reader_drain_timeout() are independent runtime
         calls; a failure in the second must fall back to the module default timeout, not
         wipe out the successfully constructed parser from the first.
         """
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        mock_spawn = AsyncMock(return_value=mock_process)
         sentinel_parser = object()
-        mock_rt = MagicMock(
-            spawn=mock_spawn,
-            create_stream_parser=MagicMock(return_value=sentinel_parser),
-            stream_reader_drain_timeout=MagicMock(side_effect=RuntimeError("bad codex config")),
-        )
 
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "get_runtime", return_value=mock_rt),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_finalize_orphaned_run", new_callable=AsyncMock) as mock_orphan,
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("99", role="custom")
+        def broken_timeout() -> float:
+            raise RuntimeError("bad codex config")
+
+        monkeypatch.setattr(fake_runtime, "create_stream_parser", lambda: sentinel_parser)
+        monkeypatch.setattr(fake_runtime, "stream_reader_drain_timeout", broken_timeout)
+
+        result = await start_agent("99", role="custom")
 
         assert result["status"] == "started"
-        assert pa.agents[7].stream_parser is sentinel_parser
-        assert pa.agents[7].stream_reader_drain_timeout is None
-        mock_orphan.assert_not_awaited()
+        agent = project_agents.agents[result["run_id"]]
+        assert agent.stream_parser is sentinel_parser
+        assert agent.stream_reader_drain_timeout is None
+        run = await _task_run(result["run_id"])
+        assert (run.status, run.error_message) == ("running", None)
 
-    async def test_start_agent_spawn_direct_leaves_stream_parser_none(self) -> None:
+    async def test_start_agent_spawn_direct_leaves_stream_parser_none(
+        self, project_agents: ProjectAgents, direct_spawn: list[dict]
+    ) -> None:
         """Pipeline roles bypass the runtime entirely (spawn_direct), so there is no parser to attach."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        mock_spawn_direct = AsyncMock(return_value=mock_process)
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", mock_spawn_direct),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=7),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("99", role="developer")
+        result = await start_agent("99", role="developer")
+        await _transitions_settled()
 
         assert result["status"] == "started"
-        assert pa.agents[7].stream_parser is None
+        assert project_agents.agents[result["run_id"]].stream_parser is None
 
-    async def test_start_agent_cleans_up_on_spawn_failure(self) -> None:
+    async def test_start_agent_cleans_up_on_spawn_failure(
+        self, project_agents: ProjectAgents, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """If process spawn fails, the pre-created TaskRun should be marked failed."""
-        from unittest.mock import AsyncMock, patch
-
         from sova.runs import lifecycle as agent_lifecycle
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        pa = ProjectAgents()
+        async def failing_spawn(cmd_parts: list[str], cwd: str | Path, **kwargs: object) -> FakeAgentProcess:
+            raise OSError("spawn failed")
 
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(
-                agent_lifecycle,
-                "spawn_direct",
-                new_callable=AsyncMock,
-                side_effect=OSError("spawn failed"),
-            ),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=8),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_finalize_orphaned_run", new_callable=AsyncMock) as mock_orphan,
-        ):
-            result = await start_agent("100")
+        monkeypatch.setattr(agent_lifecycle, "spawn_direct", failing_spawn)
 
-        assert "error" in result
-        mock_orphan.assert_awaited_once_with(8, pa.project_dir)
+        result = await start_agent("100")
 
-    async def test_start_agent_resolves_issue_from_pr(self) -> None:
-        """When issue is empty but pr_number is set, derive issue from PR body."""
-        from unittest.mock import AsyncMock, MagicMock, patch
+        assert result["code"] == "spawn_failed"
+        assert "spawn failed" in result["error"]
+        run = await _only_task_run()
+        assert (run.issue_number, run.status, run.error_message) == ("100", "failed", "Process spawn failed")
+        assert run.ended_at is not None
+        assert project_agents.agents == {}
 
-        from sova.runs import lifecycle as agent_lifecycle
+    async def test_start_agent_resolves_issue_and_worktree_from_pr(
+        self, project_agents: ProjectAgents, direct_spawn: list[dict], fake_gh: FakeGh, git_project: Path
+    ) -> None:
+        """With no issue but a PR, the issue comes from the PR and the run starts in the PR branch's worktree."""
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        pa = ProjectAgents()
+        worktree = add_issue_worktree(git_project, "55", "fix/issue-55")
+        _script_pr(fake_gh, 332, branch="fix/issue-55", closes=55)
 
-        mock_process = MagicMock()
-        mock_process.pid = 12345
+        result = await start_agent("", role="developer", pr_number=332)
 
-        async def _empty_async_iter():
-            return
-            yield
+        assert result["status"] == "started", result
+        run = await _task_run(result["run_id"])
+        assert (run.issue_number, run.pr_number) == ("55", 332)
+        assert direct_spawn[-1]["cwd"] == worktree
+        cmd_parts = direct_spawn[-1]["cmd_parts"]
+        assert cmd_parts[2] == "55"
+        assert cmd_parts[cmd_parts.index("--pr") + 1] == "332"
+        assert project_agents.agents[result["run_id"]].worktree_path == worktree
 
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=10) as mock_create,
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_link_run_to_lifecycle", new_callable=AsyncMock),
-            patch(
-                "sova.runs.lifecycle._resolve_issue_from_pr",
-                new_callable=AsyncMock,
-                return_value="55",
-            ) as mock_resolve,
-            patch(
-                "sova.runs.lifecycle._resolve_branch_name",
-                new_callable=AsyncMock,
-                return_value="fix/issue-55",
-            ),
-            patch(
-                "sova.runs.lifecycle._resolve_issue_worktree",
-                new_callable=AsyncMock,
-                return_value=pa.project_dir / ".claude" / "worktrees" / "55",
-            ),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("", role="developer", pr_number=332)
-
-        assert result["status"] == "started"
-        mock_resolve.assert_awaited_once_with(332, pa.project_dir)
-        call_args = mock_create.call_args
-        assert call_args[0][0] == "55"
-
-    async def test_start_agent_no_issue_resolve_when_issue_provided(self) -> None:
-        """When issue is already provided, do not call _resolve_issue_from_pr."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
+    async def test_start_agent_no_issue_resolve_when_issue_provided(
+        self, project_agents: ProjectAgents, direct_spawn: list[dict], fake_gh: FakeGh, git_project: Path
+    ) -> None:
+        """When the issue is given, the PR's own issue reference is never read: the run keeps the given issue."""
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        pa = ProjectAgents()
+        add_issue_worktree(git_project, "42", "fix/issue-42")
+        _script_pr(fake_gh, 332, branch="fix/issue-42", closes=99)
 
-        mock_process = MagicMock()
-        mock_process.pid = 12345
+        result = await start_agent("42", role="developer", pr_number=332)
 
-        async def _empty_async_iter():
-            return
-            yield
+        assert result["status"] == "started", result
+        run = await _task_run(result["run_id"])
+        assert (run.issue_number, run.pr_number) == ("42", 332)
+        assert not fake_gh.called_with("closingIssuesReferences")
 
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        worktree_path = pa.project_dir / ".claude" / "worktrees" / "42"
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=11),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch(
-                "sova.runs.lifecycle._resolve_issue_from_pr",
-                new_callable=AsyncMock,
-                return_value="99",
-            ) as mock_resolve,
-            patch(
-                "sova.runs.lifecycle._resolve_branch_name",
-                new_callable=AsyncMock,
-                return_value="fix/issue-42",
-            ),
-            patch(
-                "sova.runs.lifecycle._resolve_issue_worktree",
-                new_callable=AsyncMock,
-                return_value=worktree_path,
-            ),
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("42", role="developer", pr_number=332)
-
-        assert result["status"] == "started"
-        mock_resolve.assert_not_awaited()
-
-    async def test_start_agent_resolves_worktree_from_pr(self) -> None:
-        """start_agent with pr_number should resolve worktree via branch lookup."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
-
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        worktree_path = pa.project_dir / ".claude" / "worktrees" / "55"
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(
-                agent_lifecycle, "spawn_direct", new_callable=AsyncMock, return_value=mock_process
-            ) as mock_spawn_direct,
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=10),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_link_run_to_lifecycle", new_callable=AsyncMock),
-            patch(
-                "sova.runs.lifecycle._resolve_issue_from_pr",
-                new_callable=AsyncMock,
-                return_value="55",
-            ),
-            patch(
-                "sova.runs.lifecycle._resolve_branch_name",
-                new_callable=AsyncMock,
-                return_value="fix/issue-55",
-            ) as mock_branch,
-            patch(
-                "sova.runs.lifecycle._resolve_issue_worktree",
-                new_callable=AsyncMock,
-                return_value=worktree_path,
-            ) as mock_wt,
-            patch("sova.runs.lifecycle.OutputWriter"),
-        ):
-            result = await start_agent("", role="developer", pr_number=332)
-
-        assert result["status"] == "started"
-        mock_branch.assert_awaited_once_with(332, pa.project_dir)
-        mock_wt.assert_awaited_once_with("55", pa.project_dir, branch_name="fix/issue-55", pr_number=332, reasons=[])
-        actual_cwd = mock_spawn_direct.call_args[0][1]
-        assert actual_cwd == worktree_path
-
-    async def test_start_agent_recovers_pr_number_from_db_history(self, tmp_path: Path) -> None:
+    async def test_start_agent_recovers_pr_number_from_db_history(
+        self, project_agents: ProjectAgents, direct_spawn: list[dict], fake_gh: FakeGh, git_project: Path
+    ) -> None:
         """When start_agent is called for a developer run without pr_number but a prior
         terminal run for the same issue has one, start_agent must recover that pr_number
         so the agent gets --pr and routes to the address-review pipeline instead of
         failing at AssessStep with 'Open PR already exists'."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        # Seed a terminal developer run with a known pr_number in the test DB
-        async with await get_session() as session:
-            async with session.begin():
-                prior_run = TaskRun(
-                    issue_number="344",
-                    role="developer",
-                    status="interrupted",
-                    pr_number=372,
-                )
-                session.add(prior_run)
+        async with await get_session() as session, session.begin():
+            session.add(TaskRun(issue_number="344", role="developer", status="interrupted", pr_number=372))
+        worktree = add_issue_worktree(git_project, "344", "feat/issue-344")
+        _script_pr(fake_gh, 372, branch="feat/issue-344")
 
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 98765
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        spawned_cmd: list[list[str]] = []
-
-        async def _capture_spawn(cmd_parts, cwd, **kwargs):
-            spawned_cmd.append(cmd_parts)
-            return mock_process
-
-        original = get_session
-
-        async def _ignore_project_dir(**_kw):
-            return await original()
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", side_effect=_capture_spawn),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=99),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_update_task_run_output_path", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(
-                agent_lifecycle, "_resolve_branch_name", new_callable=AsyncMock, return_value="feat/issue-344"
-            ),
-            patch.object(
-                agent_lifecycle, "_resolve_issue_worktree", new_callable=AsyncMock, return_value=tmp_path / "wt"
-            ),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_link_run_to_lifecycle", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value=None),
-            patch("sova.runs.lifecycle.OutputWriter"),
-            patch("sova.runs.lifecycle.get_session", side_effect=_ignore_project_dir),
-            patch("sova.runs.validation.get_session", side_effect=_ignore_project_dir),
-        ):
-            result = await start_agent("344", role="developer")  # no pr_number passed
+        result = await start_agent("344", role="developer")  # no pr_number passed
 
         assert result.get("status") == "started", f"Expected started, got: {result}"
-        assert spawned_cmd, "spawn_direct was never called"
-        cmd = spawned_cmd[0]
-        assert "--pr" in cmd and "372" in cmd, f"Expected '--pr 372' in cmd, got: {cmd}"
+        cmd_parts = direct_spawn[-1]["cmd_parts"]
+        assert cmd_parts[cmd_parts.index("--pr") + 1] == "372", f"Expected '--pr 372' in cmd, got: {cmd_parts}"
+        assert direct_spawn[-1]["cwd"] == worktree
+        run = await _task_run(result["run_id"])
+        assert run.pr_number == 372
 
-    async def test_start_agent_does_not_recover_pr_number_for_reviewer(self, tmp_path: Path) -> None:
+    async def test_start_agent_does_not_recover_pr_number_for_reviewer(
+        self, project_agents: ProjectAgents, direct_spawn: list[dict]
+    ) -> None:
         """PR number recovery from DB history should only apply to 'developer' role.
         Other roles are not affected."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs import lifecycle as agent_lifecycle
         from sova.runs.lifecycle import start_agent
-        from sova.runs.pool import ProjectAgents
 
-        # Seed a terminal developer run with a pr_number
-        async with await get_session() as session:
-            async with session.begin():
-                session.add(TaskRun(issue_number="344", role="developer", status="done", pr_number=372))
+        # A run a developer start would recover its PR from.
+        async with await get_session() as session, session.begin():
+            session.add(TaskRun(issue_number="344", role="developer", status="interrupted", pr_number=372))
 
-        pa = ProjectAgents()
-
-        mock_process = MagicMock()
-        mock_process.pid = 11111
-
-        async def _empty_async_iter():
-            return
-            yield
-
-        mock_process.stdout_lines = _empty_async_iter
-        mock_process.stderr_lines = _empty_async_iter
-        mock_process.wait = AsyncMock(return_value=0)
-
-        spawned_cmd: list[list[str]] = []
-
-        async def _capture_spawn_direct(cmd_parts, cwd, **kwargs):
-            spawned_cmd.append(cmd_parts)
-            return mock_process
-
-        original = get_session
-
-        async def _ignore_project_dir(**_kw):
-            return await original()
-
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "spawn_direct", _capture_spawn_direct),
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock, return_value=88),
-            patch.object(agent_lifecycle, "_update_task_run_pid", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_update_task_run_output_path", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_resolve_project_gh_env", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "_resolve_branch_name", new_callable=AsyncMock, return_value=""),
-            patch.object(
-                agent_lifecycle, "_resolve_issue_worktree", new_callable=AsyncMock, return_value=tmp_path / "wt"
-            ),
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_link_run_to_lifecycle", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "check_issue_budget", new_callable=AsyncMock, return_value=None),
-            patch("sova.runs.lifecycle.OutputWriter"),
-            patch("sova.runs.lifecycle.get_session", side_effect=_ignore_project_dir),
-            patch("sova.runs.validation.get_session", side_effect=_ignore_project_dir),
-        ):
-            result = await start_agent("344", role="reviewer")  # reviewer role
+        result = await start_agent("344", role="reviewer")
 
         assert result.get("status") == "started"
-        assert spawned_cmd
         # reviewer should NOT have --pr recovered from history
-        assert "--pr" not in spawned_cmd[0], f"Reviewer should not get --pr: {spawned_cmd[0]}"
+        assert "--pr" not in direct_spawn[-1]["cmd_parts"], f"Reviewer should not get --pr: {direct_spawn[-1]}"
+        run = await _task_run(result["run_id"])
+        assert run.pr_number is None
 
     async def test_recover_pr_number_returns_none_on_db_error(self, tmp_path: Path) -> None:
         """_recover_last_pr_number must return None (not raise) when the DB query fails."""
@@ -1251,33 +588,22 @@ class TestDuplicateAgentPrevention:
 
         assert result == 373
 
-    async def test_start_command_rejects_duplicate_issue(self) -> None:
+    async def test_start_command_rejects_duplicate_issue(
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict]
+    ) -> None:
         """start_command() should reject if the same issue already has an active agent."""
-        from unittest.mock import MagicMock, patch
+        from sova.runs.lifecycle import start_agent
 
-        from sova.runs import lifecycle as agent_lifecycle
-        from sova.runs.lifecycle import start_command
-        from sova.runs.pool import AgentState, ProjectAgents
+        first = await start_agent("16", role="reviewer")
+        result = await start_command("integrate-pr", {"issue": "16"})
 
-        pa = ProjectAgents()
-        existing = AgentState(
-            run_id=1,
-            issue="16",
-            role="developer",
-            process=MagicMock(),
-        )
-        pa.agents[1] = existing
-
-        with patch.object(agent_lifecycle, "get_project_agents", return_value=pa):
-            result = await start_command("integrate-pr", {"issue": "16"})
-
-        assert "error" in result
         assert "already has an active agent" in result["error"]
+        assert fake_runtime.spawn_calls == []
+        assert list(project_agents.agents) == [first["run_id"]]
+        assert await _task_run_count() == 1
 
     async def test_check_issue_conflict_catches_db_duplicate(self) -> None:
         """_check_issue_conflict should detect DB TaskRuns with alive PIDs."""
-        from unittest.mock import patch
-
         from sova.db.models import TaskRun
         from sova.db.session import get_session as real_get_session
         from sova.runs.pool import ProjectAgents
@@ -1291,24 +617,12 @@ class TestDuplicateAgentPrevention:
                     issue_number="16",
                     role="developer",
                     status="running",
-                    pid=12345,
+                    pid=os.getpid(),  # a live process: this one
                     current_step="develop",
                 )
                 session.add(run)
 
-        original = real_get_session
-
-        async def _ignore_project_dir(**_kw):
-            return await original()
-
-        with (
-            patch("sova.runs.validation.get_session", side_effect=_ignore_project_dir),
-            patch(
-                "sova.runs.recovery._is_process_alive",
-                return_value=True,
-            ),
-        ):
-            result = await _check_issue_conflict("16", pa)
+        result = await _check_issue_conflict("16", pa)
 
         assert result is not None
         assert "already has an active agent" in result["error"]
@@ -1364,8 +678,6 @@ class TestDuplicateAgentPrevention:
 
     async def test_check_issue_conflict_force_skips_live_external(self) -> None:
         """_check_issue_conflict with force=True should skip live external agents."""
-        from unittest.mock import patch
-
         from sova.db.models import TaskRun
         from sova.db.session import get_session as real_get_session
         from sova.runs.pool import ProjectAgents
@@ -1375,24 +687,15 @@ class TestDuplicateAgentPrevention:
 
         async with await real_get_session() as session:
             async with session.begin():
-                run = TaskRun(issue_number="85", role="developer", status="running", pid=12345)
+                run = TaskRun(issue_number="85", role="developer", status="running", pid=os.getpid())
                 session.add(run)
 
-        original = real_get_session
+        result_no_force = await _check_issue_conflict("85", pa)
+        assert result_no_force is not None
+        assert "already has an active agent" in result_no_force["error"]
 
-        async def _ignore_project_dir(**_kw):
-            return await original()
-
-        with (
-            patch("sova.runs.validation.get_session", side_effect=_ignore_project_dir),
-            patch("sova.runs.recovery._is_process_alive", return_value=True),
-        ):
-            result_no_force = await _check_issue_conflict("85", pa)
-            assert result_no_force is not None
-            assert "already has an active agent" in result_no_force["error"]
-
-            result_force = await _check_issue_conflict("85", pa, force=True)
-            assert result_force is None
+        result_force = await _check_issue_conflict("85", pa, force=True)
+        assert result_force is None
 
 
 # ---------------------------------------------------------------------------
@@ -1432,6 +735,7 @@ class TestTriageLaunchCredentials:
             agent={"runtime": "codex"},
             task_source={"type": "jira", "jira_api_token": "jira-token"},
             github_user="configured",
+            monitoring={"enabled": False},
             roles={"nicknames": {"triage-alias": "triage", "triage": "developer"}}
             if role == "triage-alias" or saved_issue is not None
             else {},
@@ -1460,8 +764,6 @@ class TestTriageLaunchCredentials:
             patch.object(
                 agent_lifecycle, "fetch_launch_task", AsyncMock(return_value=Task("53014", "Backlog"))
             ) as fetch_task,
-            patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
-            patch.object(agent_lifecycle, "_start_resource_monitoring"),
             patch("sova.utils.gh.resolve_gh_env", resolve_gh),
         ):
             try:
@@ -1485,12 +787,15 @@ class TestTriageLaunchCredentials:
                     assert run.role == pa.agents[run_id].role == "triage"
                     assert pa.agents[run_id].output_writer is not None
             finally:
+                # The finalizer is cancelled before the agent exits, so it never finalizes the run.
+                await cancel_background_tasks()
                 process.finish()
                 for agent in pa.agents.values():
                     await asyncio.gather(agent.reader_task, agent.stderr_task)
-                await cancel_background_tasks()
 
-    async def test_resume_stops_when_saved_role_cannot_be_read(self, tmp_path: Path) -> None:
+    async def test_resume_stops_when_saved_role_cannot_be_read(
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict]
+    ) -> None:
         from unittest.mock import AsyncMock, patch
 
         from sqlalchemy.exc import OperationalError
@@ -1498,14 +803,9 @@ class TestTriageLaunchCredentials:
         from sova.runs import db as agent_db
         from sova.runs import lifecycle as agent_lifecycle
 
-        pa = ProjectAgents(project_dir=tmp_path)
         with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
             patch.object(agent_db, "get_session", AsyncMock(side_effect=OperationalError(None, None, OSError()))),
             patch.object(agent_lifecycle, "fetch_launch_task", new_callable=AsyncMock) as fetch_task,
-            patch.object(agent_lifecycle, "_create_task_run", new_callable=AsyncMock) as create_run,
-            patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock) as spawn,
-            patch.object(agent_lifecycle, "_project_runtime_async", new_callable=AsyncMock) as runtime,
         ):
             result = await agent_lifecycle.start_agent("53014", force=True, resume_run_id=27)
 
@@ -1513,13 +813,19 @@ class TestTriageLaunchCredentials:
         assert "run #27" in result["error"]
         assert "database" in result["error"]
         fetch_task.assert_not_awaited()
-        create_run.assert_not_awaited()
-        spawn.assert_not_awaited()
-        runtime.assert_not_awaited()
+        assert direct_spawn == []
+        assert fake_runtime.spawn_calls == []
+        assert project_agents.agents == {}
+        assert await _task_run_count() == 0
 
     @pytest.mark.parametrize("role", ["triage", None], ids=["explicit", "dispatched"])
     async def test_unreadable_jira_keychain_blocks_launch(
-        self, role: str | None, tmp_path: Path, seed_config: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+        self,
+        role: str | None,
+        tmp_path: Path,
+        seed_config: Callable[..., None],
+        monkeypatch: pytest.MonkeyPatch,
+        fake_runtime: FakeAgentRuntime,
     ) -> None:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock, Mock, patch
@@ -1543,9 +849,6 @@ class TestTriageLaunchCredentials:
             patch.object(
                 agent_lifecycle, "spawn_direct", AsyncMock(side_effect=AssertionError("unauthorized spawn"))
             ) as spawn,
-            patch.object(
-                agent_lifecycle, "_project_runtime_async", AsyncMock(side_effect=AssertionError("unauthorized spawn"))
-            ) as runtime,
         ):
             result = await agent_lifecycle.start_agent("53014", role=role, force=True)
 
@@ -1556,7 +859,7 @@ class TestTriageLaunchCredentials:
             keyring_store.scoped_secret_name(keyring_store.JIRA_TOKEN_KEY, tmp_path, keyring_store.JIRA_SCOPE),
         )
         spawn.assert_not_awaited()
-        runtime.assert_not_awaited()
+        assert fake_runtime.spawn_calls == []
         assert not pa.agents
         async with await get_session(project_dir=tmp_path) as session:
             history = await get_work_history(session, status="failed")
@@ -1608,24 +911,21 @@ class TestTriageLaunchCredentials:
             run = await session.get(TaskRun, result["run_id"])
             assert (run.role, run.status, run.error_message) == (role or "", "failed", result["error"])
 
-    async def test_roleless_launch_fails_before_spawn_when_tracker_read_fails(self, tmp_path: Path) -> None:
+    async def test_roleless_launch_fails_before_spawn_when_tracker_read_fails(
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict]
+    ) -> None:
         from unittest.mock import AsyncMock, patch
 
         from sova.runs import lifecycle as agent_lifecycle
 
-        pa = ProjectAgents(project_dir=tmp_path)
-        with (
-            patch.object(agent_lifecycle, "get_project_agents", return_value=pa),
-            patch.object(agent_lifecycle, "fetch_launch_task", new_callable=AsyncMock, return_value=None),
-            patch.object(agent_lifecycle, "spawn_direct", new_callable=AsyncMock) as spawn,
-            patch.object(agent_lifecycle, "_project_runtime_async", new_callable=AsyncMock) as runtime,
-        ):
+        with patch.object(agent_lifecycle, "fetch_launch_task", new_callable=AsyncMock, return_value=None):
             result = await agent_lifecycle.start_agent("53014", force=True)
 
         assert result["code"] == "role_unresolved"
         assert "pick an explicit role" in result["error"]
-        spawn.assert_not_awaited()
-        runtime.assert_not_awaited()
+        assert direct_spawn == []
+        assert fake_runtime.spawn_calls == []
+        assert await _task_run_count() == 0
 
 
 class TestStartCommandWorktreeResolution:
@@ -2370,95 +1670,56 @@ class TestBuildActionCommand:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("researched_on_github")
 class TestStartAgentMemoryGate:
-    async def test_start_agent_blocked_by_memory(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
+    @pytest.fixture
+    def memory_short(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Configure a memory guard no machine passes: every start that checks it is refused."""
+        monkeypatch.setenv("SOVA_MEMORY_GUARD_ENABLED", "true")
+        monkeypatch.setenv("SOVA_MEMORY_GUARD_WARN_THRESHOLD_GB", "1000001")
+        monkeypatch.setenv("SOVA_MEMORY_GUARD_BLOCK_THRESHOLD_GB", "1000000")
 
+    @pytest.mark.usefixtures("memory_short")
+    async def test_start_agent_blocked_by_memory(
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict]
+    ) -> None:
         from sova.runs.lifecycle import start_agent
 
-        block_error = {"error": "Insufficient memory: 0.5 GB available"}
+        result = await start_agent("42", role="developer")
 
-        with (
-            patch(
-                "sova.runs.lifecycle.check_memory_pressure",
-                return_value=(block_error, None),
-            ),
-            patch(
-                "sova.runs.lifecycle._check_issue_conflict",
-                new_callable=AsyncMock,
-                return_value=None,
-            ),
-            patch("sova.runs.lifecycle._evict_completed_for_issue", new_callable=MagicMock),
-        ):
-            result = await start_agent("42", role="developer")
+        assert result["code"] == "memory_pressure"
+        assert result["error"].startswith("Insufficient memory: ")
+        assert result["block_threshold_gb"] == 1000000.0
+        assert direct_spawn == []
+        assert project_agents.agents == {}
+        assert await _task_run_count() == 0
 
-        assert result == block_error
-
-    async def test_start_agent_bypasses_memory_with_force(self, tmp_path: Path, project_agents: ProjectAgents) -> None:
+    @pytest.mark.usefixtures("memory_short")
+    async def test_start_agent_bypasses_memory_with_force(
+        self, project_agents: ProjectAgents, direct_spawn: list[dict]
+    ) -> None:
         """When force=True, memory pressure check is skipped."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
         from sova.runs.lifecycle import start_agent
 
-        mock_check = MagicMock(return_value=({"error": "blocked"}, None))
+        result = await start_agent("42", role="developer", force=True)
+        await _transitions_settled()
 
-        with (
-            patch(
-                "sova.runs.validation.check_memory_pressure",
-                mock_check,
-            ),
-            patch(
-                "sova.runs.lifecycle._check_issue_conflict",
-                new_callable=AsyncMock,
-                return_value=None,
-            ),
-            patch("sova.runs.lifecycle._evict_completed_for_issue", new_callable=MagicMock),
-            patch(
-                "sova.runs.lifecycle._resolve_branch_name",
-                new_callable=AsyncMock,
-                return_value=None,
-            ),
-            patch(
-                "sova.runs.lifecycle._resolve_issue_worktree",
-                new_callable=AsyncMock,
-                return_value=tmp_path,
-            ),
-            patch("sova.runs.lifecycle._create_task_run", new_callable=AsyncMock, return_value=99),
-            patch("sova.runs.lifecycle._transition_to_in_progress", new_callable=AsyncMock),
-            patch("sova.runs.lifecycle.get_runtime") as mock_runtime,
-        ):
-            mock_process = MagicMock()
-            mock_process.pid = 12345
-            mock_runtime.return_value.spawn = AsyncMock(return_value=mock_process)
-            mock_runtime.return_value.get_model_name.return_value = "test"
+        assert result["status"] == "started", result
+        assert len(direct_spawn) == 1
+        run = await _task_run(result["run_id"])
+        assert (run.issue_number, run.status) == ("42", "running")
 
-            await start_agent("42", role="developer", force=True)
+    @pytest.mark.usefixtures("memory_short")
+    async def test_start_command_blocked_by_memory(
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime
+    ) -> None:
+        result = await start_command("review-pr", args={"issue": "42"})
 
-        # memory_pressure should NOT have been called when force=True
-        mock_check.assert_not_called()
-
-    async def test_start_command_blocked_by_memory(self) -> None:
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from sova.runs.lifecycle import start_command
-
-        block_error = {"error": "Insufficient memory: 0.5 GB available"}
-
-        with (
-            patch(
-                "sova.runs.lifecycle.check_memory_pressure",
-                return_value=(block_error, None),
-            ),
-            patch(
-                "sova.runs.lifecycle._check_issue_conflict",
-                new_callable=AsyncMock,
-                return_value=None,
-            ),
-            patch("sova.runs.lifecycle._evict_completed_for_issue", new_callable=MagicMock),
-        ):
-            result = await start_command("review-pr", args={"issue": "42"})
-
-        assert result == block_error
+        assert result["code"] == "memory_pressure"
+        assert result["error"].startswith("Insufficient memory: ")
+        assert fake_runtime.spawn_calls == []
+        assert project_agents.agents == {}
+        assert await _task_run_count() == 0
 
 
 @pytest.mark.usefixtures("stub_collision_cleanup")

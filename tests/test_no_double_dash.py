@@ -9,13 +9,23 @@ runs in ``make lint`` and CI's invariants job (``make lint-tree``), not here.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
 
+from tests.process_fakes import NO_BACKGROUND_MAINTENANCE
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "invariants" / "no-double-dash.sh"
+
+
+def _env() -> dict[str, str]:
+    """The test's environment, read per call (after conftest strips the git location variables), with
+    background maintenance off for every git call here and in the script (#1680)."""
+    return {**os.environ, **NO_BACKGROUND_MAINTENANCE}
+
 
 _DD = " -" + "- "
 _DD_EOL = _DD.rstrip()  # the same marker with no trailing space, for end-of-line cases
@@ -27,6 +37,7 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
         capture_output=True,
         text=True,
         check=check,
+        env=_env(),
     )
 
 
@@ -56,6 +67,7 @@ def _run_script(*args: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         check=False,
+        env=_env(),
     )
 
 

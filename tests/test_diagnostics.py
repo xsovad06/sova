@@ -1461,6 +1461,7 @@ async def test_run_all_checks_includes_the_schema_check(tmp_path: Path) -> None:
     assert DiagnosticCheck("database schema", True, "at head (050)", False) in checks
 
 
+@pytest.mark.usefixtures("stub_agent_clis")
 async def test_a_raising_check_is_one_failed_row_and_the_rest_still_run(tmp_path: Path) -> None:
     """A check with no internal guard must not abort the whole report.
 
@@ -1485,6 +1486,7 @@ async def test_a_raising_check_is_one_failed_row_and_the_rest_still_run(tmp_path
     assert any(c.name == "Python >= 3.12" and c.passed for c in checks)
 
 
+@pytest.mark.usefixtures("stub_agent_clis")
 async def test_a_raising_check_does_not_swallow_cancellation(tmp_path: Path) -> None:
     """CancelledError derives from BaseException and must keep propagating."""
     from sova.utils import diagnostics as mod

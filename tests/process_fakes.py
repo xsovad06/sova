@@ -21,6 +21,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from sova.ipc.control import TerminationRecord
 from sova.ipc.runtime import AgentRuntime
 from sova.llm.models import LLMResult, StreamEvent
 from sova.llm.provider import LLMProvider
@@ -35,6 +36,13 @@ class FakeAgentProcess:
         self._exit_code = exit_code
         self._done = asyncio.Event()
         self.stop_calls: list[dict[str, str]] = []
+        # Set by stop(), as the real process wrapper does; the finalizer reads it to tell a stop from a crash.
+        self.termination_record: TerminationRecord | None = None
+
+    @property
+    def is_running(self) -> bool:
+        # As the real wrapper: the finalizer's cancellation handler reads it (#1680).
+        return self.returncode is None
 
     async def stdout_lines(self) -> AsyncIterator[str]:
         await self._done.wait()
@@ -50,12 +58,15 @@ class FakeAgentProcess:
         await self._done.wait()
         return self._exit_code
 
-    def finish(self) -> None:
+    def finish(self, exit_code: int | None = None) -> None:
+        if exit_code is not None:
+            self._exit_code = exit_code
         self.returncode = self._exit_code
         self._done.set()
 
     async def stop(self, timeout: float = 10.0, *, cause: str = "", requester: str = "") -> None:
         self.stop_calls.append({"cause": cause, "requester": requester})
+        self.termination_record = TerminationRecord(cause=cause, requester=requester, signal=int(signal.SIGTERM))
         self.finish()
 
 
@@ -179,6 +190,25 @@ class FakeGh:
         return any(all(part in " ".join(call) for part in parts) for call in self.calls)
 
 
+# Auto gc and `git maintenance run --auto` fork a detached process that can still be writing into a test repository
+# while pytest removes it, or race the next git call for its lock (#1680). Every git call a fake helper or the
+# invariant tests make passes this; a helper that hands its repository to code under test also writes it into the
+# repository's own config (``disable_background_maintenance``), which that code's git calls read.
+NO_BACKGROUND_MAINTENANCE = {
+    "GIT_CONFIG_COUNT": "2",
+    "GIT_CONFIG_KEY_0": "gc.auto",
+    "GIT_CONFIG_VALUE_0": "0",
+    "GIT_CONFIG_KEY_1": "maintenance.auto",
+    "GIT_CONFIG_VALUE_1": "false",
+}
+
+
+def disable_background_maintenance(repo: Path) -> None:
+    """Write ``gc.auto=0`` and ``maintenance.auto=false`` into *repo*'s own config."""
+    git(repo, "config", "gc.auto", "0")
+    git(repo, "config", "maintenance.auto", "false")
+
+
 def add_origin(root: Path, bare: Path) -> Path:
     """Give *root* a real bare ``origin`` with ``main`` pushed, and return the bare repository's path."""
     git(root.parent, "init", "-q", "--bare", "-b", "main", str(bare))
@@ -228,6 +258,7 @@ def git(cwd: Path, *args: str) -> str:
             "GIT_COMMITTER_EMAIL": "test@example.com",
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_CONFIG_SYSTEM": "/dev/null",
+            **NO_BACKGROUND_MAINTENANCE,
         },
     )
     return result.stdout.strip()
@@ -241,6 +272,7 @@ def init_git_project(root: Path) -> Path:
     # have no global user.name/user.email, unlike a developer machine.
     git(root, "config", "user.name", "Test")
     git(root, "config", "user.email", "test@example.com")
+    disable_background_maintenance(root)
     (root / "README.md").write_text("# project\n", encoding="utf-8")
     git(root, "add", "README.md")
     git(root, "commit", "-q", "-m", "chore(docs): initial commit")
@@ -264,6 +296,7 @@ def init_pr_repo(tmp_path: Path) -> Path:
     git(project, "config", "user.name", "Test User")
     git(project, "config", "commit.gpgsign", "false")
     git(project, "config", "core.hooksPath", "/dev/null")
+    disable_background_maintenance(project)
     _commit_file(project, "base.txt")
     for branch in ("feat/old", "feat/new"):
         git(project, "checkout", "-q", "-b", branch, "main")

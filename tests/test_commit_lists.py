@@ -454,6 +454,7 @@ class TestDoctorWiring:
         _make_db(repo, {"commit.types": json_list(DEFAULT_COMMIT_TYPES), "commit.scopes": '["billing"]'})
         assert commit_convention_findings(repo) == []
 
+    @pytest.mark.usefixtures("stub_agent_clis")
     def test_run_all_checks_includes_the_commit_convention_rows(self, tmp_path: Path) -> None:
         import asyncio
 
