@@ -7,7 +7,6 @@ import asyncio
 import json
 import os
 import stat
-import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -669,10 +668,10 @@ class TestNtfyRetry:
         with state_file.open("wb") as holder:
             fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
             with patch.object(notifications_mod, "_STATE_LOCK_TIMEOUT_SECONDS", 0.1):
-                started = time.monotonic()
-                # The outcome falls back to this process's memory, so the caller still gets a count.
+                # The lock stays held until the call returns, so returning at all shows it gave up rather than
+                # blocked (no wall clock). The outcome falls back to this process's memory, so the caller still
+                # gets a count.
                 assert record_push_result(tmp_path, False) == 1
-                assert time.monotonic() - started < 2
 
     async def test_a_state_write_that_outlasts_its_budget_does_not_hold_the_delivery(self, tmp_path: Path) -> None:
         import threading
@@ -680,22 +679,29 @@ class TestNtfyRetry:
         from sova.ipc.notifications import _deliver_ntfy
 
         release = threading.Event()
+        written = threading.Event()
+
+        def blocked_write(*_args: object) -> int:
+            release.wait()  # the state file is held until the test releases it
+            written.set()
+            return 0
+
         config = _ntfy_config(desktop=True)
         try:
             with (
                 patch("sova.ipc.notifications.send_ntfy_notification", new=AsyncMock(return_value=SendOutcome.SENT)),
-                patch("sova.ipc.notifications.record_push_result", side_effect=lambda *_a: release.wait(5)),
+                patch("sova.ipc.notifications.record_push_result", side_effect=blocked_write),
                 patch.object(notifications_mod, "_STATE_FILE_BUDGET_SECONDS", 0.05),
             ):
-                started = time.monotonic()
                 delivered = await _deliver_ntfy(
                     config, "T", "Body", kind=NotificationKind.FAILED, click_url="", project_dir=tmp_path
                 )
+                write_still_blocked = not written.is_set()
         finally:
             release.set()
 
         assert delivered is True
-        assert time.monotonic() - started < 2
+        assert write_still_blocked, "the delivery returned only once the state write had finished"
 
     def test_a_damaged_state_file_starts_the_record_over(self, tmp_path: Path) -> None:
         from sova.ipc.notifications import PUSH_STATE_FILENAME, push_status, record_push_result

@@ -4,7 +4,6 @@ one-line outcome of every run, and the bounded title lookup."""
 from __future__ import annotations
 
 import asyncio
-import time
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -484,7 +483,7 @@ class TestEndpoint:
     ) -> None:
         import sova.adapters as adapters
 
-        adapter = _Adapter({}, delay=5.0 if fault == "hangs" else 0.0, fail=fault == "raises")
+        adapter = _Adapter({}, hang=fault == "hangs", fail=fault == "raises")
         # The autouse fixture stubs the title lookup out: this test wants the real service.
         monkeypatch.setattr(work_history_service, "resolve_titles", work_title_service.resolve_titles)
         work_title_service.reset_title_cache()
@@ -500,9 +499,10 @@ class TestEndpoint:
         monkeypatch.setattr(work_title_service, "LOOKUP_DEADLINE_SECONDS", 0.2)
         async with session.begin():
             await add_run(session, issue="1", pr=5)
-        started = time.monotonic()
-        body = (await client.get("/api/work/history", params={"group": "issue"})).json()
-        assert time.monotonic() - started < 2.0
+        # A hung tracker never answers, so a response at all is the deadline at work; 30 s only turns a hang
+        # into a failure.
+        response = await asyncio.wait_for(client.get("/api/work/history", params={"group": "issue"}), timeout=30)
+        body = response.json()
         group = body["groups"][0]
         assert (group["title"], group["issue_number"], group["pr_number"]) == (None, "1", 5)
 
@@ -511,12 +511,15 @@ class TestEndpoint:
 
 
 class _Adapter:
-    def __init__(self, titles: dict[str, str], delay: float = 0.0, fail: bool = False) -> None:
-        self.titles, self.delay, self.fail, self.calls = titles, delay, fail, []
+    """A fake tracker. ``hang`` never answers, so a lookup that returns at all was cut off by its deadline."""
+
+    def __init__(self, titles: dict[str, str], *, hang: bool = False, fail: bool = False) -> None:
+        self.titles, self.hang, self.fail, self.calls = titles, hang, fail, []
 
     async def get_task(self, task_id: str) -> SimpleNamespace:
         self.calls.append(task_id)
-        await asyncio.sleep(self.delay)
+        if self.hang:
+            await asyncio.Event().wait()
         if self.fail:
             raise RuntimeError("tracker down")
         return SimpleNamespace(title=self.titles[task_id])
@@ -596,12 +599,10 @@ class TestTitles:
         self, tracker: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(work_title_service, "LOOKUP_DEADLINE_SECONDS", 0.1)
-        tracker["adapter"] = _Adapter({"1": "Too late"}, delay=5.0)
+        tracker["adapter"] = _Adapter({"1": "Too late"}, hang=True)
         await work_title_service.resolve_titles(tmp_path, ["1"], [])
-        started = time.monotonic()
         assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({}, {})
-        assert time.monotonic() - started < 0.05
-        assert tracker["adapter"].calls == ["1"]
+        assert tracker["adapter"].calls == ["1"], "the remembered miss answered without asking the tracker again"
 
     async def test_a_failure_keeps_a_stale_title_showing_and_does_not_renew_it(
         self, tracker: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -619,12 +620,17 @@ class TestTitles:
         import threading
 
         release = threading.Event()
+        read_returned = threading.Event()
+
+        def hung_read(_dir: Path) -> None:
+            release.wait(30)  # a ceiling for the worker thread; the test sets release itself below
+            read_returned.set()
+
         monkeypatch.setattr(work_title_service, "LOOKUP_DEADLINE_SECONDS", 0.1)
-        monkeypatch.setattr(work_title_service, "load_config", lambda _dir: release.wait(5) or None)
-        started = time.monotonic()
+        monkeypatch.setattr(work_title_service, "load_config", hung_read)
         try:
             assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({}, {})
-            assert time.monotonic() - started < 2.0
+            assert not read_returned.is_set(), "answered while the config read was still hung"
         finally:
             release.set()
 
@@ -634,14 +640,15 @@ class TestTitles:
         import sova.adapters as adapters
 
         async def hang(_adapter: object) -> None:
-            await asyncio.sleep(5)
+            await asyncio.Event().wait()
 
         monkeypatch.setattr(adapters, "close_adapter", hang)
         monkeypatch.setattr(work_title_service, "LOOKUP_DEADLINE_SECONDS", 0.2)
-        started = time.monotonic()
         assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({"1": "First issue"}, {})
-        assert time.monotonic() - started < 1.0
-        for task in list(work_title_service._closing):
+        closing = list(work_title_service._closing)
+        assert closing, "the hung close was left running in the background"
+        assert not any(task.done() for task in closing), "answered while the close was still hung"
+        for task in closing:
             task.cancel()
 
     async def test_an_empty_answer_is_a_miss_remembered_for_the_miss_window(
@@ -659,10 +666,9 @@ class TestTitles:
         self, tracker: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(work_title_service, "LOOKUP_DEADLINE_SECONDS", 0.1)
-        tracker["adapter"] = _Adapter({"1": "Too late"}, delay=5.0)
-        started = time.monotonic()
-        assert await work_title_service.resolve_titles(tmp_path, ["1"], []) == ({}, {})
-        assert time.monotonic() - started < 2.0
+        tracker["adapter"] = _Adapter({"1": "Too late"}, hang=True)
+        # The tracker never answers, so a result at all is the deadline at work; 30 s only turns a hang into a failure.
+        assert await asyncio.wait_for(work_title_service.resolve_titles(tmp_path, ["1"], []), timeout=30) == ({}, {})
 
     async def test_an_adapter_that_cannot_be_built_leaves_bare_numbers(
         self, tracker: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
