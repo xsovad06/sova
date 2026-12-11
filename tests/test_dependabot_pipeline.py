@@ -11,11 +11,14 @@ keeps a week's bumps down to a few PRs.
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
+from packaging.requirements import Requirement
+from packaging.version import Version
 
 from tests.conftest import InvariantRepo
 
@@ -84,6 +87,22 @@ class TestDependabotConfig:
         # Dependabot joins a prefix ending in a letter or ")" with ": "
         invariant_repo.commit(f"{prefix}: bump example from 1.0 to 2.0")
         assert invariant_repo.run("commit-format.sh").returncode == 0
+
+
+class TestLitellmPin:
+    """The grouped update walked litellm's floor through dev releases (1.112.0.dev2 to 1.113.0.dev2, #1679)."""
+
+    def test_floor_is_a_stable_release_with_an_upper_bound(self) -> None:
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        [requirement] = [Requirement(r) for r in project["optional-dependencies"]["litellm"]]
+        operators = {spec.operator: Version(spec.version) for spec in requirement.specifier}
+        assert ">=" in operators, "litellm needs a floor"
+        assert not operators[">="].is_prerelease, "a pre-release floor lets Dependabot propose pre-releases"
+        assert "<" in operators, "litellm needs an upper bound"
+
+    def test_dependabot_holds_the_major_bound(self) -> None:
+        (uv,) = [u for u in _load(DEPENDABOT)["updates"] if u["package-ecosystem"] == "uv"]
+        assert {"dependency-name": "litellm", "update-types": ["version-update:semver-major"]} in uv["ignore"]
 
 
 class TestForkGate:
