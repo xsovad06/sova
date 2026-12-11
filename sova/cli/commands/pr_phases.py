@@ -266,16 +266,23 @@ def merge_cmd(
     pr: Annotated[int, _PR_ARG],
     match_head: Annotated[str, typer.Option("--match-head", help="The head SHA the revert gate passed.")],
     issue: Annotated[str, typer.Option("--issue", help="Linked issue, recorded in a merge-queue marker.")] = "",
+    allow_red_main: Annotated[
+        bool,
+        typer.Option(
+            "--allow-red-main",
+            help="Merge although the `main is red` alert issue is open: for the PR that fixes main, on a person's say.",
+        ),
+    ] = False,
     project: Annotated[Optional[Path], _PROJECT_OPT] = None,
 ) -> None:
     """Merge with integration.merge_method at exactly --match-head, or enqueue.
 
-    Ends with MERGED, ENQUEUED, HEAD_CHANGED, POLICY_BLOCKED or MERGE_FAILED <reason>.
+    Ends with MERGED, ENQUEUED, HEAD_CHANGED, POLICY_BLOCKED, MAIN_RED or MERGE_FAILED <reason>.
     """
-    _run(_merge(pr, match_head, issue, project))
+    _run(_merge(pr, match_head, issue, project, allow_red_main=allow_red_main))
 
 
-async def _merge(pr: int, match_head: str, issue: str, project: Path | None) -> None:
+async def _merge(pr: int, match_head: str, issue: str, project: Path | None, *, allow_red_main: bool = False) -> None:
     from sova.cli.commands.pr import MERGE_SUBJECT_INVALID_TITLE, _merge_subject
     from sova.git.merge import should_use_merge_queue
     from sova.git.pr_phases import Verdict, merge, pr_view
@@ -300,6 +307,7 @@ async def _merge(pr: int, match_head: str, issue: str, project: Path | None) -> 
         env=ctx.env,
         queue_marker_dir=ctx.root / ".claude" / "agent-control",
         issue_number=issue,
+        allow_red_main=allow_red_main,
     )
     _finish("merge", verdict)
 
