@@ -35,6 +35,17 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # litellm's floor is a stable release with a major bound (#1679). The
+      # stable floor is what keeps its pre-releases out: Dependabot's Python
+      # updater proposes a pre-release only while the current requirement names
+      # one, which is how the grouped update moved 1.112.0.dev2 to 1.113.0.dev2.
+      # A Python version range cannot name "every pre-release", so no ignore
+      # pattern can; never set the floor to a pre-release again. A major bump is
+      # ignored so the <2 bound holds until someone raises it by hand.
+      - dependency-name: "litellm"
+        update-types:
+          - "version-update:semver-major"
 
   - package-ecosystem: "github-actions"
     directory: "/"
