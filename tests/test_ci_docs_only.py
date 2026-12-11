@@ -17,7 +17,7 @@ The optimization has two layers, and the second is what makes it useful:
 
 sonarcloud.yml no longer runs this detector itself (issue #1187): it triggers
 on ci.yml's own `workflow_run` completion and reuses the `coverage-xml`
-artifact ci.yml's `python-test-matrix` job already produced, rather than
+artifact ci.yml's `python-test` job already produced, rather than
 re-running the suite a second time just to get `sonar.python.coverage.reportPaths`
 input. Its own tests below guard that wiring: PR resolution from the head
 commit (not the empty-for-forks `workflow_run.pull_requests`), the explicit
@@ -31,7 +31,7 @@ Invariants protected:
 
 * the detector classifies paths correctly and fails open on every bad input
 * ci.yml gates only its expensive steps on the detector, so required jobs
-  still run and report success, and python-test-matrix runs on push to main
+  still run and report success, and python-test runs on push to main
   too so sonarcloud.yml's workflow_run trigger always has an artifact to
   consume
 * sonarcloud.yml never re-executes CI code, only consumes its artifact and
@@ -74,26 +74,24 @@ INGEST_DIST = get_canonical_dir() / "ingest-review.md"
 
 _JOB_KEY_RE = re.compile(r"^ {2}[A-Za-z0-9_-]+:")
 
-# Jobs that are REQUIRED status checks in the main-protection ruleset. They
-# must always run (never be skipped wholesale) so the required check reports.
-REQUIRED_CI_JOB_NAMES = {
-    "Python Lint",
-    "Python Tests",
-    "Integration Test",
-    "Static Checks",
-}
+# The jobs that run the docs-only detector themselves, each gating its own expensive steps on the verdict.
+DETECTING_CI_JOBS = ("checks", "python-test")
 
-# Jobs whose expensive work is gated on the detector's verdict. python-test
-# itself is a thin unmatrixed aggregator (see ci.yml's own comment on it) that
-# only reports python-test-matrix's result, so the detector-gated real work
-# lives in python-test-matrix instead.
-GATED_CI_JOBS = ("python-lint", "python-test-matrix", "integration")
+# Steps that must run their real work on every change. Markdown can carry a leaked credential, a banned
+# double dash, an emoji or a broken command frontmatter, so these never consult the detector.
+UNGATED_CHECK_STEPS = (
+    "ShellCheck and --help on bash scripts",
+    "Check executable permissions",
+    "Syntax-check dashboard JavaScript",
+    "Run whole-tree invariant scans",
+    "Check YAML frontmatter in all commands",
+    "Install gitleaks",
+    "Run gitleaks",
+    "Run invariant checks",
+)
 
-# Jobs that must run their real work unconditionally. Markdown can carry a
-# leaked credential, a banned em-dash, or a broken command frontmatter, so
-# these stay ungated.
-UNGATED_CI_JOBS = ("lint-static", "secrets-scan", "invariants")
 
+_NEEDS_JQ = pytest.mark.skipif(not shutil.which("jq"), reason="jq not installed")
 
 WORKFLOW_FILES = sorted((REPO_ROOT / ".github" / "workflows").glob("*.y*ml"))
 _FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -484,6 +482,7 @@ class TestDetectorScript:
         out = _parse_output(_run_detector("detect", **env).stdout)
         assert out == {"code": "true", "reason": "no-files"}
 
+    @pytest.mark.skipif(not shutil.which("jq"), reason="jq not installed")
     def test_mode_only_change_is_not_identical(self, tmp_path: Path) -> None:
         """A permission-only change must not be masked by a matching blob sha.
 
@@ -523,6 +522,139 @@ class TestDetectorScript:
         }
         out = _parse_output(_run_detector("detect", **env).stdout)
         assert out == {"code": "true", "reason": "code-changed"}
+
+    @pytest.mark.parametrize(
+        ("pr_files", "head_tree_paths", "expected_reason", "expected_docs"),
+        [
+            # A name with a space stays one path: the selector reads one path per line.
+            pytest.param(
+                ["AGENTS.md", "docs/a b.md"], None, "docs-only-pr", ["AGENTS.md", "docs/a b.md"], id="docs-pr"
+            ),
+            # The tree comparison reads its payloads with jq; without it the detector reports baseline-unusable.
+            pytest.param(
+                ["sova/x.py", "AGENTS.md"],
+                ["AGENTS.md"],
+                "docs-only-delta",
+                ["AGENTS.md"],
+                id="docs-delta",
+                marks=_NEEDS_JQ,
+            ),
+            pytest.param(["sova/x.py"], ["sova/x.py"], "code-changed", None, id="code", marks=_NEEDS_JQ),
+        ],
+    )
+    def test_a_docs_only_verdict_records_the_doc_paths(
+        self,
+        tmp_path: Path,
+        pr_files: list[str],
+        head_tree_paths: list[str] | None,
+        expected_reason: str,
+        expected_docs: list[str] | None,
+    ) -> None:
+        """The test job runs the tests that read the docs a docs-only change touched (#1679).
+
+        The paths go to DOC_PATHS_FILE, never into the key=value output, and only on a docs-only verdict:
+        for a docs-only delta that is the delta, not the whole pull request's file list.
+        """
+
+        def tree(changed: list[str]) -> str:
+            entries = [{"path": p, "mode": "100644", "type": "blob", "sha": "same"} for p in ("sova/x.py", "AGENTS.md")]
+            for entry in entries:
+                if entry["path"] in changed:
+                    entry["sha"] = "changed"
+            return json.dumps({"truncated": False, "tree": entries})
+
+        files = "\\n".join(pr_files)
+        fake_gh = tmp_path / "gh"
+        fake_gh.write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            f"  *\"pulls/1/files\"*) printf '{files}\\n' ;;\n"
+            '  *"actions/workflows/ci.yml/runs"*) printf \'%s\\n\' "baselinesha" ;;\n'
+            f"  *\"git/trees/baselinesha?recursive=1\"*) printf '%s' '{tree([])}' ;;\n"
+            f"  *\"git/trees/deadbeef?recursive=1\"*) printf '%s' '{tree(head_tree_paths or [])}' ;;\n"
+            "  *) exit 1 ;;\n"
+            "esac\n"
+        )
+        fake_gh.chmod(0o755)
+        doc_paths = tmp_path / "doc-paths.txt"
+        env = {
+            "EVENT_NAME": "pull_request",
+            "REPO": "owner/name",
+            "PR_NUMBER": "1",
+            "HEAD_SHA": "deadbeef",
+            "HEAD_BRANCH": "feat/x",
+            "WORKFLOW_FILE": "ci.yml",
+            "DOC_PATHS_FILE": str(doc_paths),
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        }
+        result = _run_detector("detect", **env)
+        assert _parse_output(result.stdout)["reason"] == expected_reason, result.stderr
+        if expected_docs is None:
+            assert not doc_paths.exists()
+        else:
+            assert doc_paths.read_text(encoding="utf-8").splitlines() == expected_docs
+
+    @pytest.mark.skipif(not shutil.which("jq"), reason="jq not installed")
+    @pytest.mark.parametrize(
+        ("renamed_from", "renamed_to", "expected_reason", "expected_docs"),
+        [
+            pytest.param(
+                "docs/old.md",
+                "docs/new.md",
+                "docs-only-pr",
+                ["AGENTS.md", "docs/new.md", "docs/old.md"],
+                id="doc-to-doc",
+            ),
+            pytest.param("sova/x.py", "docs/x.md", "no-baseline", None, id="code-to-doc"),
+        ],
+    )
+    def test_a_rename_counts_both_of_its_paths(
+        self,
+        tmp_path: Path,
+        renamed_from: str,
+        renamed_to: str,
+        expected_reason: str,
+        expected_docs: list[str] | None,
+    ) -> None:
+        """A test can still read a renamed doc's old path, and a rename from code to markdown changes code (#1679)."""
+        files = tmp_path / "files.json"
+        files.write_text(
+            json.dumps([{"filename": renamed_to, "previous_filename": renamed_from}, {"filename": "AGENTS.md"}]),
+            encoding="utf-8",
+        )
+        # The stub applies the detector's own --jq filter to the files payload, as `gh api` would.
+        fake_gh = tmp_path / "gh"
+        fake_gh.write_text(
+            "#!/usr/bin/env bash\n"
+            'case "$*" in\n'
+            '  *"pulls/1/files"*)\n'
+            '    while [ "$#" -gt 0 ]; do\n'
+            f'      if [ "$1" = "--jq" ]; then jq -r "$2" "{files}"; exit; fi\n'
+            "      shift\n"
+            "    done\n"
+            "    exit 1 ;;\n"
+            "  *) exit 1 ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        fake_gh.chmod(0o755)
+        doc_paths = tmp_path / "doc-paths.txt"
+        env = {
+            "EVENT_NAME": "pull_request",
+            "REPO": "owner/name",
+            "PR_NUMBER": "1",
+            "HEAD_SHA": "deadbeef",
+            "HEAD_BRANCH": "feat/x",
+            "WORKFLOW_FILE": "ci.yml",
+            "DOC_PATHS_FILE": str(doc_paths),
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        }
+        result = _run_detector("detect", **env)
+        assert _parse_output(result.stdout)["reason"] == expected_reason, result.stderr
+        if expected_docs is None:
+            assert not doc_paths.exists()
+        else:
+            assert sorted(doc_paths.read_text(encoding="utf-8").splitlines()) == expected_docs
 
     @pytest.mark.parametrize("missing", ["REPO", "PR_NUMBER", "HEAD_SHA", "HEAD_BRANCH", "WORKFLOW_FILE"])
     def test_missing_configuration_fails_open(self, missing: str) -> None:
@@ -615,77 +747,130 @@ class TestDetectorScript:
 # ---------------------------------------------------------------------------
 
 
-class TestCIWorkflowGate:
-    def test_changes_job_uses_shared_detector(self, ci_text: str) -> None:
-        block = _job_block(ci_text, "changes")
-        assert '"$DETECTOR" detect >> "$GITHUB_OUTPUT"' in block
-        assert "WORKFLOW_FILE: ci.yml" in block
-        assert "code: ${{ steps.decide.outputs.code }}" in block
+def _steps(ci_text: str, job: str) -> list[dict]:
+    return yaml.safe_load(ci_text)["jobs"][job]["steps"]
 
-    def test_changes_job_fetches_detector_from_base_not_head(self, ci_text: str) -> None:
+
+def _step(ci_text: str, job: str, name: str) -> dict:
+    [step] = [step for step in _steps(ci_text, job) if step.get("name") == name]
+    return step
+
+
+class TestCIWorkflowGate:
+    def test_a_pull_request_runs_two_jobs(self, ci_text: str) -> None:
+        """GitHub rounds every job up to a whole minute, so the small checks share one job (#1679).
+
+        The only other job, main-red-alert, runs on a failed push to main alone.
+        """
+        jobs = yaml.safe_load(ci_text)["jobs"]
+        assert set(jobs) == {"checks", "python-test", "main-red-alert"}
+        assert "github.event_name == 'push'" in jobs["main-red-alert"]["if"]
+
+    def test_required_job_names_are_present(self, ci_text: str) -> None:
+        """The main-protection ruleset requires "Static Checks" and "Python Tests" by exact string (#1679)."""
+        jobs = yaml.safe_load(ci_text)["jobs"]
+        assert jobs["checks"]["name"] == "Static Checks"
+        # The name references the matrix, so GitHub appends no "(<matrix values>)" to it: the 3.12 leg is named
+        # exactly "Python Tests" on every event, and the push-only 3.14 leg gets a name of its own.
+        name = jobs["python-test"]["name"]
+        assert name.startswith("${{ ")
+        assert "matrix.python-version" in name
+        assert "matrix.python-version == '3.12' && 'Python Tests'" in name
+        assert "format('Python Tests (py{0})', matrix.python-version)" in name
+
+    def test_required_jobs_have_no_job_level_condition(self, ci_text: str) -> None:
+        """A required check skipped at the job level never reports, stranding every pull request."""
+        jobs = yaml.safe_load(ci_text)["jobs"]
+        for job in DETECTING_CI_JOBS:
+            assert "if" not in jobs[job], f"{job} must run on every event"
+            assert "needs" not in jobs[job], f"{job} must not wait on, or be skipped with, another job"
+
+    @pytest.mark.parametrize("job", DETECTING_CI_JOBS)
+    def test_job_uses_the_shared_detector(self, ci_text: str, job: str) -> None:
+        block = _job_block(ci_text, job)
+        assert '"$DETECTOR" detect' in block
+        assert "WORKFLOW_FILE: ci.yml" in block
+        # The baseline lookup needs actions:read.
+        assert "actions: read" in block
+
+    @pytest.mark.parametrize("job", DETECTING_CI_JOBS)
+    def test_detector_is_fetched_from_base_not_head(self, ci_text: str, job: str) -> None:
         """A fork must not be able to edit the script that gates its own tests.
 
-        The script is fetched from the base branch through the contents API
-        into RUNNER_TEMP, not read from a checkout of the PR itself, and not
-        from a full working-tree checkout either (the script only ever calls
-        gh api, so a checkout would buy nothing beyond the one file).
+        The script is fetched from the base branch through the contents API into RUNNER_TEMP before anything
+        is checked out (the script only ever calls gh api, so a checkout would buy nothing).
         """
-        block = _job_block(ci_text, "changes")
+        block = _job_block(ci_text, job)
         assert "contents/.github/scripts/detect-code-changes.sh?ref=${BASE_SHA}" in block
         assert "BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}" in block
         assert "${RUNNER_TEMP}/detect-code-changes.sh" in block
-        assert "actions/checkout" not in block
+        assert block.index("contents/.github/scripts/detect-code-changes.sh") < block.index("actions/checkout")
 
-    def test_changes_job_fetch_failure_falls_back_to_full_suite(self, ci_text: str) -> None:
-        """A fetch failure (e.g. this script's own introducing PR, before it
-        exists on the base branch) must degrade to running the suite, not
-        fail the job outright."""
-        block = _job_block(ci_text, "changes")
+    @pytest.mark.parametrize("job", DETECTING_CI_JOBS)
+    def test_detector_fetch_failure_falls_back_to_full_suite(self, ci_text: str, job: str) -> None:
+        """A fetch failure (e.g. this script's own introducing PR) must run the suite, not fail the job."""
+        block = _job_block(ci_text, job)
         assert "reason=detector-unavailable" in block
         assert 'echo "code=true" >> "$GITHUB_OUTPUT"' in block
 
-    def test_changes_job_can_read_workflow_runs(self, ci_text: str) -> None:
-        """The baseline lookup needs actions:read."""
-        block = _job_block(ci_text, "changes")
-        assert "actions: read" in block
+    @pytest.mark.parametrize("job", DETECTING_CI_JOBS)
+    def test_gating_fails_open(self, ci_text: str, job: str) -> None:
+        """Gating must never be expressed as `== 'true'`.
 
-    @pytest.mark.parametrize("job", GATED_CI_JOBS)
-    def test_gated_jobs_run_but_skip_their_work(self, ci_text: str, job: str) -> None:
-        """The job itself must always run so the required check reports.
-
-        A blanket job-level skip would leave the required check pending forever
-        and strand the PR, which is the exact trap a paths-ignore would set.
+        A failed detector step leaves the output empty, not 'false'. A `== 'true'` test would then skip the real
+        work; a `!= 'false'` test runs it.
         """
         block = _job_block(ci_text, job)
-        assert "needs: changes" in block
-        assert "if: always()" in block
-        # Real work is skipped only on an explicit 'false'.
-        assert "needs.changes.outputs.code != 'false'" in block
-        assert "needs.changes.outputs.code == 'false'" in block
+        assert "steps.decide.outputs.code != 'false'" in block
+        assert "outputs.code == 'true'" not in block
 
-    @pytest.mark.parametrize("job", GATED_CI_JOBS)
-    def test_gated_jobs_fail_open(self, ci_text: str, job: str) -> None:
-        """Gating must never be expressed as `== 'true'` across jobs.
+    @pytest.mark.parametrize("name", UNGATED_CHECK_STEPS)
+    def test_ungated_checks_never_consult_the_detector(self, ci_text: str, name: str) -> None:
+        assert "steps.decide" not in str(_step(ci_text, "checks", name).get("if", ""))
 
-        If the `changes` job is skipped or fails, its output is the empty
-        string, not 'false'. A `== 'true'` test would then skip the real work;
-        a `!= 'false'` test runs it.
-        """
-        block = _job_block(ci_text, job)
-        assert "needs.changes.outputs.code == 'true'" not in block
+    def test_each_check_reports_after_an_earlier_one_failed(self, ci_text: str) -> None:
+        """One job runs every check, so a red step must not hide the result of the next one."""
+        steps = _steps(ci_text, "checks")
+        first_check = next(i for i, step in enumerate(steps) if step.get("name") == "Install ShellCheck")
+        for step in steps[first_check:]:
+            if step.get("name", "").startswith("Documentation-only"):
+                continue
+            assert "!cancelled()" in str(step.get("if", "")), f"{step.get('name') or step.get('uses')}"
 
-    @pytest.mark.parametrize("job", UNGATED_CI_JOBS)
-    def test_ungated_jobs_never_consult_the_detector(self, ci_text: str, job: str) -> None:
-        block = _job_block(ci_text, job)
-        assert "needs.changes" not in block
+    def test_code_checks_skip_only_on_a_docs_only_verdict(self, ci_text: str) -> None:
+        """Python setup is the one gate: every Ruff, import-contract and wheel step needs a step after it."""
+        python = next(step for step in _steps(ci_text, "checks") if step.get("id") == "python")
+        assert python["if"] == "${{ !cancelled() && steps.decide.outputs.code != 'false' }}"
+        assert "steps.python.outcome == 'success'" in _step(ci_text, "checks", "Install lint and build tools")["if"]
 
-    def test_required_jobs_have_no_skipping_job_level_condition(self, ci_text: str) -> None:
-        """Every required check must report on every PR."""
-        for job in GATED_CI_JOBS:
-            block = _job_block(ci_text, job)
-            job_level_ifs = [line.strip() for line in block.splitlines() if line.startswith("    if:")]
-            for condition in job_level_ifs:
-                assert "always()" in condition, f"{job}: job-level condition may skip the check: {condition}"
+    def test_lint_and_build_tools_are_pinned(self, ci_text: str) -> None:
+        """A new Ruff, build or ShellCheck release must not turn a required check red with no commit (#1679)."""
+        script = _step(ci_text, "checks", "Install lint and build tools")["run"]
+        assert 'pip install -c "$RUNNER_TEMP/constraints.txt" ruff' in script
+        assert "uv export --locked --extra dev" in script
+        assert re.search(r"'build==\d+\.\d+(\.\d+)?'", script)
+        assert "apt-get install" not in ci_text
+        assert not re.search(r"pip install (--upgrade )?(ruff|build)\b", ci_text)
+        shellcheck = _step(ci_text, "checks", "Install ShellCheck")
+        assert re.fullmatch(r"[0-9a-f]{64}", shellcheck["env"]["SHELLCHECK_SHA256"])
+        assert "sha256sum -c -" in shellcheck["run"]
+        assert "set -euo pipefail" in shellcheck["run"]
+
+    def test_test_bash_runs_in_ci(self, ci_text: str) -> None:
+        """AGENTS.md says CI enforces --help on every script; `make test-bash` is what enforces it."""
+        assert _step(ci_text, "checks", "ShellCheck and --help on bash scripts")["run"] == "make test-bash"
+
+    def test_base_branch_fetch_is_not_swallowed(self, ci_text: str) -> None:
+        """The diff invariants fail on an unreadable origin/main (#1679), so the fetch must fail by name."""
+        script = _step(ci_text, "checks", "Fetch base branch")["run"]
+        assert "git fetch origin +main:refs/remotes/origin/main" in script
+        assert "|| true" not in script
+
+    def test_push_runs_are_keyed_by_commit(self, ci_text: str) -> None:
+        """Every commit on main gets its own run: a shared group replaced a pending push run (#1679)."""
+        concurrency = yaml.safe_load(ci_text)["concurrency"]
+        assert "github.event_name == 'push' && github.sha" in concurrency["group"]
+        assert concurrency["cancel-in-progress"] == "${{ github.event_name != 'push' }}"
 
     def test_python_test_checks_out_the_pr_head_not_the_merge_commit(self, ci_text: str) -> None:
         """Coverage must be measured on the revision SonarCloud analyzes.
@@ -695,7 +880,7 @@ class TestCIWorkflowGate:
         Measuring on the merge tree and reporting against the head tree hands
         Sonar line numbers from a revision it never analyzed.
         """
-        block = _job_block(ci_text, "python-test-matrix")
+        block = _job_block(ci_text, "python-test")
         assert "ref: ${{ github.event.pull_request.head.sha || github.sha }}" in block
 
     def test_coverage_artifact_is_published_on_every_run(self, ci_text: str) -> None:
@@ -707,24 +892,171 @@ class TestCIWorkflowGate:
         legs cannot race to publish the same artifact name), but that gate
         must be the matrix leg, never the detector's verdict.
         """
-        block = _job_block(ci_text, "python-test-matrix")
-        upload = block[block.index("- name: Upload coverage report") :]
-        upload_if = upload.splitlines()[1].strip()
-        assert upload_if.startswith("if:"), "the upload must still run, gated on the matrix leg"
-        assert "needs.changes" not in upload_if, "the upload must not be gated on the detector"
-        assert upload_if == "if: matrix.coverage", "only the leg that measured coverage uploads it"
-        assert "coverage.xml" in upload
-        assert "no-coverage.marker" in upload
+        upload = _step(ci_text, "python-test", "Upload coverage report")
+        assert upload["if"] == "matrix.coverage", "only the leg that measured coverage uploads it"
+        assert "coverage.xml" in upload["with"]["path"]
+        assert "no-coverage.marker" in upload["with"]["path"]
+        marker = _step(ci_text, "python-test", "Write the no-coverage marker (documentation-only change)")
+        # A selector failure ran the full suite (`full`), which measured coverage: no marker then.
+        expected = "steps.decide.outputs.code == 'false' && steps.doc-tests.outputs.full != 'true' && matrix.coverage"
+        assert marker["if"] == expected
 
     def test_missing_coverage_fails_the_upload_rather_than_passing_silently(self, ci_text: str) -> None:
         """Neither path existing means tests ran and produced nothing."""
-        block = _job_block(ci_text, "python-test-matrix")
+        block = _job_block(ci_text, "python-test")
         assert "if-no-files-found: error" in block
         assert "if-no-files-found: ignore" not in block
 
-    def test_required_job_names_are_present(self, ci_text: str) -> None:
-        for name in REQUIRED_CI_JOB_NAMES:
-            assert f"name: {name}" in ci_text
+    def test_a_docs_only_change_runs_the_tests_that_read_the_docs(self, ci_text: str) -> None:
+        """Tests cap and check repository docs, so a docs-only change still runs them (#1679)."""
+        decide = _step(ci_text, "python-test", "Detect code changes")["run"]
+        assert 'export DOC_PATHS_FILE="${RUNNER_TEMP}/doc-paths.txt"' in decide
+        assert 'echo "doc_paths=$DOC_PATHS_FILE" >> "$GITHUB_OUTPUT"' in decide
+        select = _step(ci_text, "python-test", "Select the tests that read the changed docs")
+        assert select["if"] == "steps.decide.outputs.code == 'false' && steps.decide.outputs.doc_paths != ''"
+        assert 'scripts/affected_tests.py --files "$DOC_PATHS"' in select["run"]
+        run = _step(ci_text, "python-test", "Run the tests that read the changed docs")
+        assert run["if"] == "steps.doc-tests.outputs.selected == 'true'"
+        assert "--cov" not in run["run"]
+        full_suite = "steps.decide.outputs.code != 'false' || steps.doc-tests.outputs.full == 'true'"
+        assert _step(ci_text, "python-test", "Run tests")["if"] == full_suite
+
+    @pytest.mark.parametrize(
+        ("verdict", "writes_list", "expected_code", "expected_reason"),
+        [
+            pytest.param("docs-only-pr", True, "false", "docs-only-pr", id="docs-only-with-a-list"),
+            pytest.param("docs-only-pr", False, "true", "doc-paths-unavailable", id="docs-only-without-a-list"),
+            pytest.param("docs-only-delta", False, "true", "doc-paths-unavailable", id="delta-without-a-list"),
+            pytest.param("identical", False, "false", "identical", id="identical-needs-no-list"),
+        ],
+    )
+    def test_a_docs_only_verdict_without_a_doc_list_runs_the_full_suite(
+        self,
+        ci_text: str,
+        tmp_path: Path,
+        verdict: str,
+        writes_list: bool,
+        expected_code: str,
+        expected_reason: str,
+    ) -> None:
+        """Skipping the suite needs the list that selects the tests the docs still owe (#1679)."""
+        detector = tmp_path / "detector"
+        write = 'printf "AGENTS.md\\n" > "$DOC_PATHS_FILE"\n' if writes_list else ""
+        script = f"#!/usr/bin/env bash\n{write}printf 'code=false\\nreason={verdict}\\n'\n"
+        detector.write_text(script, encoding="utf-8")
+        detector.chmod(0o755)
+        output = tmp_path / "output"
+        output.touch()
+        result = subprocess.run(
+            ["bash", "-c", _step(ci_text, "python-test", "Detect code changes")["run"]],
+            env={**os.environ, "DETECTOR": str(detector), "RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        out = _parse_output(output.read_text(encoding="utf-8"))
+        assert out["code"] == expected_code
+        assert out["reason"] == expected_reason
+
+    @pytest.mark.parametrize("job", DETECTING_CI_JOBS)
+    def test_a_crashing_detector_runs_everything(self, ci_text: str, tmp_path: Path, job: str) -> None:
+        """Every outcome the detector handles prints a verdict, so a non-zero exit is a crash: run, do not fail."""
+        detector = tmp_path / "detector"
+        detector.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+        detector.chmod(0o755)
+        output = tmp_path / "output"
+        output.touch()
+        result = subprocess.run(
+            ["bash", "-c", _step(ci_text, job, "Detect code changes")["run"]],
+            env={**os.environ, "DETECTOR": str(detector), "RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        out = _parse_output(output.read_text(encoding="utf-8"))
+        assert out["code"] == "true"
+        assert out["reason"] == "detector-failed"
+
+    def test_a_failing_selector_runs_the_full_suite(self, ci_text: str, tmp_path: Path) -> None:
+        """A PR head cut before the selector took --files has one that exits 2; that must not fail Python Tests."""
+        (tmp_path / "scripts").mkdir()
+        (tmp_path / "scripts" / "affected_tests.py").write_text("import sys\nsys.exit(2)\n", encoding="utf-8")
+        doc_paths = tmp_path / "doc-paths.txt"
+        doc_paths.write_text("AGENTS.md\n", encoding="utf-8")
+        output = tmp_path / "output"
+        output.touch()
+        result = subprocess.run(
+            ["bash", "-c", _step(ci_text, "python-test", "Select the tests that read the changed docs")["run"]],
+            cwd=tmp_path,
+            env={**os.environ, "DOC_PATHS": str(doc_paths), "RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        # `full` runs `make test-ci` with its duration budget and coverage floor, never a bare pytest of tests/.
+        assert _parse_output(output.read_text(encoding="utf-8")) == {"full": "true"}
+
+    def test_a_whole_suite_selection_runs_the_full_suite(self, ci_text: str, tmp_path: Path) -> None:
+        """`tests/` (a doc mapped to everything, or a list the selector could not read) is a code change's run."""
+        (tmp_path / "scripts").mkdir()
+        (tmp_path / "scripts" / "affected_tests.py").write_text("print('tests/')\n", encoding="utf-8")
+        doc_paths = tmp_path / "doc-paths.txt"
+        doc_paths.write_text(".github/workflows/README.md\n", encoding="utf-8")
+        output = tmp_path / "output"
+        output.touch()
+        result = subprocess.run(
+            ["bash", "-c", _step(ci_text, "python-test", "Select the tests that read the changed docs")["run"]],
+            cwd=tmp_path,
+            env={**os.environ, "DOC_PATHS": str(doc_paths), "RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert _parse_output(output.read_text(encoding="utf-8")) == {"full": "true"}
+
+    @pytest.mark.parametrize("job", DETECTING_CI_JOBS)
+    def test_a_detector_that_cannot_be_made_executable_runs_everything(
+        self, ci_text: str, tmp_path: Path, job: str
+    ) -> None:
+        """A failed chmod publishes an empty path, which runs the full suite, instead of ending the step."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for name, body in (("gh", "printf 'IyEvYmluL3NoCg=='\n"), ("chmod", "exit 1\n")):
+            (bin_dir / name).write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+            (bin_dir / name).chmod(0o755)
+        script = _step(ci_text, job, "Fetch the detector from the base branch")["run"]
+        output = tmp_path / "output"
+        output.touch()
+        result = subprocess.run(
+            ["bash", "-c", script.replace("${{ github.repository }}", "o/r")],
+            env={
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "BASE_SHA": "abc",
+                "RUNNER_TEMP": str(tmp_path),
+                "GITHUB_OUTPUT": str(output),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert _parse_output(output.read_text(encoding="utf-8")) == {"path": ""}
+
+    def test_secrets_are_scanned_before_any_pull_request_code_runs(self, ci_text: str) -> None:
+        """A script or Make target from the pull request could change the history or runner state gitleaks reads."""
+        names = [step.get("name") or step.get("uses", "") for step in _steps(ci_text, "checks")]
+        before = names[: names.index("Run gitleaks")]
+        assert [name for name in before if not name.startswith("actions/checkout@")] == [
+            "Fetch the detector from the base branch",
+            "Detect code changes",
+            "Fetch base branch",
+            "Install gitleaks",
+        ]
 
     def test_python_test_matrix_adds_3_14_on_push_to_main_only(self, ci_text: str) -> None:
         """A pull request pays for one interpreter; the second runs where a break still reaches main-red-alert.
@@ -732,52 +1064,21 @@ class TestCIWorkflowGate:
         Pull requests trigger CI several times each, and the 3.14 leg failed on its own once in 289
         pull request runs (December 2026, #1695), so it runs on the push to main instead.
         """
-        block = _job_block(ci_text, "python-test-matrix")
+        block = _job_block(ci_text, "python-test")
         main_legs = '[{"python-version":"3.12","coverage":true},{"python-version":"3.14","coverage":false}]'
         assert f"github.event_name == 'push' && github.ref == 'refs/heads/main' && '{main_legs}'" in block
         # Every other event (a pull request) keeps a single leg, and that leg still measures coverage.
         assert '|| \'[{"python-version":"3.12","coverage":true}]\'' in block
         # A failing leg on main has to reach the alert: the alert needs this job and fires on any needed failure.
         alert = yaml.safe_load(ci_text)["jobs"]["main-red-alert"]
-        assert "python-test-matrix" in alert["needs"]
+        assert "python-test" in alert["needs"]
         assert "contains(needs.*.result, 'failure')" in alert["if"]
         assert "github.ref == 'refs/heads/main'" in alert["if"]
-
-    def test_python_test_aggregator_owns_the_required_check_name(self, ci_text: str) -> None:
-        """The matrixed job's own check name is suffixed by GitHub, so a thin,
-        unmatrixed aggregator must be the one named exactly "Python Tests":
-        the main-protection ruleset matches that required check by exact
-        string and would strand every PR if the name moved onto a matrix leg.
-        """
-        block = _job_block(ci_text, "python-test")
-        assert "strategy:" not in block
-        assert "matrix:" not in block
-        assert "name: Python Tests\n" in block
-        assert "needs: python-test-matrix" in block
-        assert "if: always()" in block
-
-    def test_python_test_aggregator_fails_on_a_non_success_matrix_result(self, ci_text: str) -> None:
-        block = _job_block(ci_text, "python-test")
-        script = _step_script(ci_text, "Check matrix result")
-        assert "needs.python-test-matrix.result" in script
-        assert "exit 1" in block
 
 
 # ---------------------------------------------------------------------------
 # Supply-chain hardening: pinned actions, checksum-verified gitleaks, timeouts
 # ---------------------------------------------------------------------------
-
-# Every job id in ci.yml, for the blanket timeout check.
-ALL_CI_JOB_IDS = (
-    "changes",
-    "lint-static",
-    "python-lint",
-    "python-test-matrix",
-    "python-test",
-    "integration",
-    "secrets-scan",
-    "invariants",
-)
 
 
 class TestCIWorkflowHardening:
@@ -841,18 +1142,17 @@ class TestCIWorkflowHardening:
         [violation] = _action_pin_violations(workflow)
         assert "missing a version comment" in violation
 
-    @pytest.mark.parametrize("job", ALL_CI_JOB_IDS)
-    def test_every_job_declares_a_timeout(self, ci_text: str, job: str) -> None:
-        """An unbounded job can hang for the GitHub-wide default (6 hours),
-        burning runner minutes long after a real failure would have."""
-        block = _job_block(ci_text, job)
-        assert "timeout-minutes:" in block
+    @pytest.mark.parametrize("workflow", WORKFLOW_FILES, ids=lambda path: path.name)
+    def test_every_workflow_job_declares_a_timeout(self, workflow: Path) -> None:
+        """The gate workflows had none (#1679): a hung `pull_request_target` job runs for six hours."""
+        jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+        assert [name for name, job in jobs.items() if "timeout-minutes" not in job] == []
 
     def test_gitleaks_tarball_is_checksum_verified(self, ci_text: str) -> None:
         """TLS authenticates the connection to GitHub, not that the release
         asset is the one gitleaks actually published; the checksum check must
         fail the job on a mismatch, not just warn."""
-        block = _job_block(ci_text, "secrets-scan")
+        block = _job_block(ci_text, "checks")
         script = _step_script(block, "Install gitleaks")
         assert "GITLEAKS_SHA256" in block
         assert re.search(r"GITLEAKS_SHA256:\s*\"[0-9a-f]{64}\"", block)
@@ -967,6 +1267,11 @@ class TestSonarCloudWorkflowGate:
         github.event_name is always "workflow_run" here.
         """
         assert "cancel-in-progress: ${{ github.event.workflow_run.event != 'push' }}" in sonar_text
+        # cancel-in-progress alone still lets a newer pending run replace a pending one in the same group, so a
+        # push's group is its own commit (#1679).
+        group = re.search(r"^  group: (.+)$", sonar_text, re.MULTILINE)
+        assert group is not None
+        assert "github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha" in group.group(1)
 
     def test_concurrency_group_is_keyed_on_the_head_repository_too(self, sonar_text: str) -> None:
         """head_branch is a bare branch name with no owner in it.
@@ -1947,7 +2252,8 @@ class TestMainRedAlert:
         assert "github.event_name == 'push'" in condition
         assert "github.ref == 'refs/heads/main'" in condition
         assert "contains(needs.*.result, 'failure')" in condition
-        assert "cancelled" not in condition
+        # A job past its timeout-minutes reports `cancelled`, and with per-commit push groups nothing else cancels one.
+        assert "contains(needs.*.result, 'cancelled')" in condition
 
     def test_alerts_are_serialised_without_cancelling(self, jobs: dict) -> None:
         assert jobs["main-red-alert"]["concurrency"] == {"group": "main-red-alert", "cancel-in-progress": False}
@@ -1970,14 +2276,22 @@ class TestMainRedAlert:
 
     @pytest.mark.skipif(not shutil.which("jq"), reason="jq not installed")
     @pytest.mark.parametrize(
-        ("open_issues", "lookup_ok", "expected_call"),
+        ("open_issues", "lookup_ok", "expected_call", "issue_state"),
         [
-            ([{"number": 7, "title": ALERT_TITLE}, {"number": 9, "title": "other"}], True, "issue comment 7"),
-            ([{"number": 9, "title": ALERT_TITLE + " (copy)"}], True, "issue create"),
-            ([], True, "issue create"),
-            ([], False, None),
+            ([{"number": 7, "title": ALERT_TITLE}, {"number": 9, "title": "other"}], True, "issue comment 7", "OPEN"),
+            # A maintainer closed it after the lookup: the comment alone would hold nothing.
+            ([{"number": 7, "title": ALERT_TITLE}], True, "issue comment 7", "CLOSED"),
+            ([{"number": 9, "title": ALERT_TITLE + " (copy)"}], True, "issue create", "OPEN"),
+            ([], True, "issue create", "OPEN"),
+            ([], False, None, "OPEN"),
         ],
-        ids=["comments-on-open-issue", "ignores-near-title", "creates-when-none", "lookup-failure-is-loud"],
+        ids=[
+            "comments-on-open-issue",
+            "reopens-an-issue-closed-meanwhile",
+            "ignores-near-title",
+            "creates-when-none",
+            "lookup-failure-is-loud",
+        ],
     )
     def test_script_opens_or_updates_exactly_one_issue(
         self,
@@ -1986,6 +2300,7 @@ class TestMainRedAlert:
         open_issues: list[dict],
         lookup_ok: bool,
         expected_call: str | None,
+        issue_state: str,
     ) -> None:
         calls = tmp_path / "calls.log"
         bin_dir = tmp_path / "bin"
@@ -2000,13 +2315,19 @@ class TestMainRedAlert:
             f"  {'cat <<JSON' if lookup_ok else 'exit 1'}\n"
             + (f"{json.dumps(open_issues)}\nJSON\n" if lookup_ok else "")
             + "fi\n"
-            # The real call filters with --jq; the stub returns that filter's output (the last alerted commit).
-            + 'if [ "$1 $2" = "issue view" ]; then echo "${PREV_SHA:-}"; fi\n'
+            # The real calls filter with --jq; the stub returns each output (the state, the last alerted commit).
+            + 'if [ "$1 $2" = "issue view" ]; then\n'
+            + '  case "$*" in *"--json state"*) echo "$ISSUE_STATE" ;; *) echo "${PREV_SHA:-}" ;; esac\n'
+            + "fi\n"
         )
         gh.chmod(0o755)
         script = tmp_path / "alert.sh"
         script.write_text(_step_script(ci_text, "Open or update the red-main issue"))
-        needs = {"python-lint": {"result": "failure"}, "invariants": {"result": "success"}}
+        needs = {
+            "checks": {"result": "failure"},
+            "python-test": {"result": "cancelled"},
+            "unrelated": {"result": "success"},
+        }
         env = {
             **os.environ,
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
@@ -2015,6 +2336,7 @@ class TestMainRedAlert:
             "RUN_URL": "https://example.test/run/1/attempts/2",
             "COMMIT_SHA": "abc123",
             "PREV_SHA": "def456",
+            "ISSUE_STATE": issue_state,
             "GH_REPO": "o/r",
             "GITHUB_SERVER_URL": "https://example.test",
         }
@@ -2029,6 +2351,9 @@ class TestMainRedAlert:
         assert len(lookups) == 1
         assert "--label priority: critical" in lookups[0]
         writes = [line for line in logged if not line.startswith(("issue list", "issue view"))]
+        reopens = [line for line in writes if line.startswith("issue reopen")]
+        assert reopens == (["issue reopen 7 "] if issue_state == "CLOSED" else [])
+        writes = [line for line in writes if line not in reopens]
         assert len(writes) == 1
         assert writes[0].startswith(expected_call)
         assert "https://example.test/o/r/commit/abc123" in writes[0]
@@ -2036,7 +2361,8 @@ class TestMainRedAlert:
         compare = "Changes since the last alert: https://example.test/o/r/compare/def456...abc123"
         # Only a comment reports the range: a new issue has no earlier alert to compare against.
         assert (compare in writes[0]) == (expected_call == "issue comment 7")
-        assert "- python-lint" in writes[0]
-        assert "invariants" not in writes[0]
+        assert "- checks (failure)" in writes[0]
+        assert "- python-test (cancelled)" in writes[0]
+        assert "unrelated" not in writes[0]
         if expected_call == "issue create":
             assert "--label type: bug --label priority: critical" in writes[0]
