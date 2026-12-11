@@ -100,7 +100,7 @@ async def get_check_statuses(
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError:
-        log.warning("external_reviews.check_status_unparseable", stdout=result.stdout[:200])
+        log.warning("external_reviews.check_status_unparseable", stdout=result.stdout[:200], exc_info=True)
         return None
 
     checks = data.get("statusCheckRollup", [])
