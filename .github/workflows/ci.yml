@@ -215,10 +215,14 @@ jobs:
   # consumes that artifact instead of re-running the suite itself, so a push
   # to main needs this job's artifact just as much as a PR does.
   #
-  # Matrixed over Python 3.12 and 3.14, but only on pull_request runs: a push
-  # to main keeps the single 3.12 leg, so a routine merge does not pay for a
-  # second interpreter whose only purpose is catching a regression before a
-  # PR lands. GitHub appends "(<matrix value>)" to a matrixed job's own check
+  # Matrixed over Python 3.12 and 3.14, but only on a push to main: a pull
+  # request keeps the single 3.12 leg. A pull request triggers CI several
+  # times (4.4 on average in December 2026), the 3.14 leg was 28% of all
+  # runner-minutes, and it failed on its own once in 289 pull request runs
+  # (#1695); local checks already run on 3.14. A 3.14-only break therefore
+  # shows up on the push to main, where main-red-alert reports it, instead of
+  # being paid for on every push to every PR. GitHub appends
+  # "(<matrix value>)" to a matrixed job's own check
   # name, which would silently rename the "Python Tests" required status
   # check the main-protection ruleset matches by exact string and strand
   # every PR on "Expected: waiting for status". `python-test` below is a
@@ -239,7 +243,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"python-version":"3.12","coverage":true},{"python-version":"3.14","coverage":false}]' || '[{"python-version":"3.12","coverage":true}]') }}
+        include: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '[{"python-version":"3.12","coverage":true},{"python-version":"3.14","coverage":false}]' || '[{"python-version":"3.12","coverage":true}]') }}
     steps:
       - name: Documentation-only change (skipping tests)
         if: needs.changes.outputs.code == 'false'
