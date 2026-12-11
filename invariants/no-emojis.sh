@@ -2,10 +2,20 @@
 # Invariant: No emojis in code or documentation
 set -euo pipefail
 
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  echo "Usage: $0 <worktree-dir> [base-branch]"
+  echo "Checks that lines added against origin/<base-branch> carry no emoji."
+  exit 0
+fi
+
 WORKTREE_DIR="$1"
 BASE_BRANCH="${2:-main}"
 
-changed_files=$(git -C "$WORKTREE_DIR" diff --name-only "origin/$BASE_BRANCH" -- '*.py' '*.md' '*.html' '*.txt' 2>/dev/null || true)
+if ! git -C "$WORKTREE_DIR" rev-parse --verify --quiet "origin/$BASE_BRANCH^{commit}" >/dev/null; then
+  echo "no-emojis: origin/$BASE_BRANCH cannot be resolved in $WORKTREE_DIR (fetch it first): failing rather than passing unchecked" >&2
+  exit 1
+fi
+changed_files=$(git -C "$WORKTREE_DIR" diff --name-only "origin/$BASE_BRANCH" -- '*.py' '*.md' '*.html' '*.txt')
 [[ -z "$changed_files" ]] && exit 0
 
 # Check only added lines for emoji characters (common Unicode emoji ranges)

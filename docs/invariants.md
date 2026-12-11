@@ -2,6 +2,10 @@
 
 Moved from `.claude/rules/bash-patterns.md` (issue #1338), which keeps one rule line per check. Each script lives in `invariants/`, runs in the pre-push hook and CI, and has its tests under `tests/`.
 
+## Unreadable Base Ref
+
+- **A diff-based check fails closed** (#1679): `commit-format`, `no-ai-coauthor`, `no-double-dash` (diff mode), `no-emojis`, `structured-logging` and `type-hints` exit 1, naming the ref, when `origin/<base>` cannot be resolved. They used to read it through `2>/dev/null || true`, so an unfetched base looked like "no changes" and passed. CI fetches `origin/main` before running them; the pre-push hook refreshes it and, offline, falls back to the existing ref. `tests/test_bash_scripts.py` covers each script.
+
 ## Commit Format
 
 - **Commit format**: only `feat, fix, refactor, test, docs, chore, ci` are valid types; only the scopes in `invariants/commit-format.sh:VALID_SCOPES` (kept in sync with AGENTS.md's Scopes list) are valid. `ci` is the only type allowed without a scope. There is no dedicated `llm` scope: use `core` for `sova/llm/` changes; use `core`/`dashboard` for `sova/git/` changes depending on which directory the diff actually touches, not a semantically related area (mismatches pass the invariant but mislead `git log --grep` and code archaeology). Applies to programmatically generated commits too (`_ensure_committed`, LLM fix prompts). Run `bash invariants/commit-format.sh . main` locally before pushing. Adding a new top-level `sova/` directory (e.g. `supervisor`, `mcp`) requires adding its scope to `VALID_SCOPES`, AGENTS.md, `sova/config/models.py:DEFAULT_COMMIT_SCOPES` and `silent-revert-guard.sh:scope_paths()`, or pushes for that scope fail even with an obviously correct name.

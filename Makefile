@@ -54,13 +54,15 @@ check-fast: lint ## Run linter + only the tests this branch's changes select (th
 
 # ── Testing ───────────────────────────────────────────────────
 
-test-bash: lint-bash ## Validate bash scripts (shellcheck + --help)
+test-bash: lint-bash ## Validate bash scripts (shellcheck + --help); fails when any script fails --help
 	@echo ""
 	@echo "-- bash scripts --help --"
-	@for f in invariants/*.sh .github/scripts/*.sh; do \
+	@failed=0; \
+	for f in invariants/*.sh .github/scripts/*.sh; do \
 		printf "  %-38s" "$$f"; \
-		bash "$$f" --help >/dev/null 2>&1 && echo "ok" || echo "FAIL"; \
-	done
+		if bash "$$f" --help >/dev/null 2>&1; then echo "ok"; else echo "FAIL"; failed=$$((failed + 1)); fi; \
+	done; \
+	if [ "$$failed" -gt 0 ]; then echo "test-bash: $$failed script(s) failed --help" >&2; exit 1; fi
 
 test-py: ## Run pytest suite (excludes runtime/evaluation)
 	$(PYTEST) tests/ -v -m "not runtime and not evaluation" -n $(PYTEST_WORKERS)
