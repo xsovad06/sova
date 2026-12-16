@@ -63,7 +63,8 @@ _THREAD_REF_PREFIX = "thread:"
 VERIFIED_STATUSES = frozenset({"fixed", "already_fixed"})
 DISPOSITION_STATUSES = VERIFIED_STATUSES | {"declined", "needs_input"}
 
-# Reviewers whose review body is a walkthrough, not findings: their findings are their inline threads.
+# Reviewers whose review body is a walkthrough, not findings: their findings are their inline threads, plus the
+# architecture rows their body alone carries (:func:`_coderabbit_architecture_items`).
 _THREAD_ONLY_AUTHORS = DEFAULT_CODERABBIT_AUTHORS
 # Review states whose body can carry claims. An approval can still list a concrete finding (SOVA's APPROVE lists
 # its advisory entries), so its body is read too; approval-only prose is no claim (:func:`_is_non_claim`). A
@@ -114,6 +115,25 @@ _PLATEX_MARKER_RE = re.compile(r"<!--\s*dev-review-bot:")
 _PLATEX_FINDINGS_RE = re.compile(r"^#{2,4}\s*Findings\b.*$", re.MULTILINE)
 _PLATEX_CLOSED_STATUSES = ("rejected", "addressed")
 _HTML_TAG_RE = re.compile(r"<[^<>]{0,200}>")
+# A real HTML tag, by name: a CodeRabbit row keeps ``Map<String, Integer>``, ``Optional<int>`` and ``a<b && c>d``,
+# which a tag-shaped pattern would take for markup, and drops only a tag a review body is built from.
+_HTML_TAG_NAMES = (
+    "a|abbr|b|blockquote|br|code|dd|del|details|div|dl|dt|em|h[1-6]|hr|i|img|ins|kbd|li|mark|ol|p|picture|pre|s"
+    "|source|span|strong|sub|summary|sup|svg|table|tbody|td|th|thead|tr|u|ul"
+)
+# A tag's attributes are ``name`` or ``name=value`` words, so ``<b && c>`` (a comparison) is not a ``<b>`` tag.
+_HTML_ATTRS = r"""(?:\s+[\w:-]{1,40}(?:\s*=\s*(?:"[^"<>]{0,200}"|'[^'<>]{0,200}'|[^\s<>"']{1,200}))?){0,20}"""
+_KNOWN_TAG_RE = re.compile(rf"</?(?:{_HTML_TAG_NAMES}){_HTML_ATTRS}\s*/?>", re.IGNORECASE)
+# CodeRabbit's machine-readable boundary of one "Architecture Findings" row, a finding with no inline thread.
+_CODERABBIT_ROW_START_RE = re.compile(r"<!--\s*actionable-architecture-row:start\s*-->")
+_CODERABBIT_ROW_END_RE = re.compile(r"<!--\s*actionable-architecture-row:end\s*-->")
+_CODERABBIT_SEVERITY_RE = re.compile(r"<!--\s*severity:([\w-]{1,32})\s*-->")
+# The "Prompt to fix all issues" block that closes the body repeats findings already listed above it. Only its
+# opening is matched here: ``_drop_prompt_blocks`` finds its closing tag, since the block may nest a ``<details>``.
+_CODERABBIT_PROMPT_OPEN_RE = re.compile(
+    r"<details[^>]*>\s*<summary[^>]*>[^<]*?\bPrompt\b[^<]*</summary>", re.IGNORECASE
+)
+_DETAILS_TAG_RE = re.compile(r"<(/?)details\b[^>]*>", re.IGNORECASE)
 _INVISIBLE_RE = re.compile("[\u200b-\u200d\u2060\ufeff]")
 _FINDING_ID_RE = re.compile(r"[\w-]{1,64}")
 # A comment that only asks a bot to act (``/fs-review``, ``@coderabbitai review``, ``Review bot: yes RA-1``). A
@@ -601,12 +621,77 @@ def _platex_row_item(cells: list[str]) -> tuple[str, str] | None:
     return text, cells[0] if _FINDING_ID_RE.fullmatch(cells[0]) else ""
 
 
+def _strip_markup(text: str) -> str:
+    """``text`` without HTML comments, tags and zero-width characters, whitespace collapsed."""
+    flat = _INVISIBLE_RE.sub("", _HTML_TAG_RE.sub(" ", _HTML_COMMENT_RE.sub("", text)))
+    return " ".join(flat.split())
+
+
+def _strip_known_markup(text: str) -> str:
+    """``text`` without a hidden marker or a real HTML tag, keeping a literal ``<`` or ``>`` and a generic type."""
+    flat = _INVISIBLE_RE.sub("", _KNOWN_TAG_RE.sub(" ", _HTML_COMMENT_RE.sub("", text)))
+    return " ".join(flat.split())
+
+
+def _drop_prompt_blocks(body: str) -> str:
+    """``body`` without each "Prompt to fix all issues" block, to its matching closing tag or the end of the body.
+
+    The close is found by counting ``<details>`` nesting, so a collapse inside the block does not end it early and
+    leave the rows after it to be read as extra claims.
+    """
+    parts: list[str] = []
+    pos = 0
+    while (opening := _CODERABBIT_PROMPT_OPEN_RE.search(body, pos)) is not None:
+        parts.append(body[pos : opening.start()])
+        depth = 1
+        end = len(body)
+        for tag in _DETAILS_TAG_RE.finditer(body, opening.start() + 1):
+            depth += -1 if tag.group(1) else 1
+            if depth == 0:
+                end = tag.end()
+                break
+        if _CODERABBIT_ROW_START_RE.search(body, opening.end(), end):
+            log.debug("review_threads.coderabbit_rows_in_prompt_block")
+        pos = end
+    parts.append(body[pos:])
+    return "".join(parts)
+
+
+def _coderabbit_architecture_items(body: str) -> list[tuple[str, str]]:
+    """CodeRabbit's architecture rows as (claim, ""), each led by its ``[severity]`` when the row names one.
+
+    The rest of the body (walkthrough, summaries, the collapsed nitpicks its inline threads mirror) is no claim.
+    Read from the raw body, since the rows sit inside ``<details>`` blocks the generic reader drops. A row whose
+    end marker is missing (a truncated body) is skipped, so it never takes in the content after it. The "Prompt
+    to fix all issues" block (a ``<details>`` whose summary names a prompt) repeats the rows above it, so a copy
+    is not another finding: it is removed first, to its closing tag or the end of a truncated body. Only that
+    block goes, never the rest of the body, so a row after it is still read. The claim is stripped of markup again
+    after unescaping, since an escaped comment or tag in a row would otherwise come back as a literal hidden marker;
+    both passes remove only a comment or a known HTML tag, so an escaped comparison or a generic type stays readable.
+    """
+    body = _drop_prompt_blocks(body)
+    items: list[tuple[str, str]] = []
+    for chunk in _CODERABBIT_ROW_START_RE.split(body)[1:]:
+        end = _CODERABBIT_ROW_END_RE.search(chunk)
+        if end is None:
+            log.debug("review_threads.coderabbit_architecture_row_unterminated")
+            continue
+        row = chunk[: end.start()]
+        severity = _CODERABBIT_SEVERITY_RE.search(row)
+        text = _strip_known_markup(html.unescape(_strip_known_markup(row)))
+        if text:
+            items.append((f"[{severity.group(1).lower()}] {text}" if severity else text, ""))
+    return items
+
+
 def _summary_items(review: dict, sova_login: str = "", *, links_comment: bool = False) -> list[tuple[str, str]]:
     """The (claim, provider finding id) pairs of a review body."""
     login = str((review.get("user") or {}).get("login") or "").lower()
     body = str(review.get("body") or "")
-    if login in _THREAD_ONLY_AUTHORS or _is_sova_summary(review, sova_login):
+    if _is_sova_summary(review, sova_login):
         return []
+    if login in _THREAD_ONLY_AUTHORS:
+        return _coderabbit_architecture_items(body)
     if not sova_login and SOVA_ADDRESSED_MARKER_RE.search(body):
         # With SOVA's login unknown, its own summary cannot be told from a pasted marker: read neither as claims.
         return []

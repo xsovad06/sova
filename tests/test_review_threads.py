@@ -904,6 +904,191 @@ class TestSummaryClaims:
         assert [f.duplicate_of for f in build_findings(threads, [])] == ["", ""]
 
 
+_CODERABBIT_FIXTURE = Path(__file__).parent / "fixtures" / "review_findings" / "coderabbit_architecture_review.md"
+_CODERABBIT = "coderabbitai[bot]"
+
+
+def _row(text: str, severity: str | None = "major") -> str:
+    marker = f"<!-- severity:{severity} -->\n\n" if severity else ""
+    return (
+        f"<!-- actionable-architecture-row:start -->\n\n{marker}<div>{text}</div>\n\n"
+        "<!-- actionable-architecture-row:end -->\n"
+    )
+
+
+class TestCodeRabbitArchitectureRows:
+    """CodeRabbit's architecture rows are claims; the rest of its body (walkthrough, nitpicks) stays out."""
+
+    def test_captured_body_yields_one_clean_claim_per_row(self) -> None:
+        body = _CODERABBIT_FIXTURE.read_text(encoding="utf-8")
+        findings = build_findings([], [_review(9, _CODERABBIT, body, state="COMMENTED", bot=True)])
+
+        assert [_bare(f.ref) for f in findings] == ["review:9#1", "review:9#2", "review:9#3"]
+        assert [f.body.split(" ", 1)[0] for f in findings] == ["[minor]", "[minor]", "[trivial]"]
+        assert findings[0].body.startswith("[minor] Oversight now makes fleet observation and dashboard shutdown")
+        assert "project's SQLite" in findings[0].body
+        for finding in findings:
+            assert not any(mark in finding.body for mark in ("<", ">", "&apos;", "severity:", "Inline Comments"))
+
+    @pytest.mark.parametrize(
+        ("body", "claims"),
+        [
+            ("", []),
+            ("**Actionable comments posted: 1**\n- walkthrough line", []),
+            (_row("No severity here.", None), ["No severity here."]),
+            (_row("Odd severity.", "Critical"), ["[critical] Odd severity."]),
+            (_row("Same text.") + _row("Same text."), ["[major] Same text.", "[major] Same text."]),
+            (_row("Empty marker follows.") + _row("   "), ["[major] Empty marker follows."]),
+            (
+                _row("Listed once.")
+                + "<details>\n<summary>Prompt to fix all issues</summary>\n\n"
+                + _row("Listed once.")
+                + "</details>\n",
+                ["[major] Listed once."],
+            ),
+            (
+                "<!-- actionable-architecture-row:start -->\n<div>Truncated row</div>\n## Walkthrough\nA summary.\n"
+                + _row("Kept row."),
+                ["[major] Kept row."],
+            ),
+            ("<!-- actionable-architecture-row:start -->\n<div>Cut off", []),
+            (
+                "<details open>\n<summary>\U0001f916 Prompt for all review comments with AI agents</summary>\n\n"
+                + _row("Listed once.")
+                + "</details>\n"
+                + _row("Listed once.")
+                + _row("Row after the prompt block."),
+                ["[major] Listed once.", "[major] Row after the prompt block."],
+            ),
+            (
+                _row("Before the block.")
+                + "<details>\n<summary>Prompt to fix all issues</summary>\n"
+                + _row("Cut off prompt copy.").replace("<!-- actionable-architecture-row:end -->\n", ""),
+                ["[major] Before the block."],
+            ),
+            (_row("Escaped &lt;!-- sova-reply --&gt; marker."), ["[major] Escaped marker."]),
+            (_row("Escaped &lt;img src=x&gt; tag."), ["[major] Escaped tag."]),
+            (
+                _row("Reject `value &lt; 0 || value &gt; 10`."),
+                ["[major] Reject `value < 0 || value > 10`."],
+            ),
+            (
+                _row("Reject `Map&lt;String, Integer&gt;` and `Optional&lt;int&gt;`."),
+                ["[major] Reject `Map<String, Integer>` and `Optional<int>`."],
+            ),
+            (_row("Keep `a&lt;b && c&gt;d` intact."), ["[major] Keep `a<b && c>d` intact."]),
+            (
+                _row("Raw <b>bold</b> and Map<String, Integer>."),
+                ["[major] Raw bold and Map<String, Integer>."],
+            ),
+            (
+                _row("Listed once.")
+                + "<details>\n<summary>Prompt to fix all issues</summary>\n"
+                + "<details><summary>Per file</summary>\n"
+                + _row("Listed once.")
+                + "</details>\n"
+                + _row("Listed once.")
+                + "</details>\n"
+                + _row("After the nested block."),
+                ["[major] Listed once.", "[major] After the nested block."],
+            ),
+        ],
+    )
+    def test_rows(self, body: str, claims: list[str]) -> None:
+        assert _claims(body, _CODERABBIT) == claims
+
+    def test_a_none_body_is_no_claim_and_the_login_case_is_ignored(self) -> None:
+        assert build_findings([], [{**_review(1, _CODERABBIT, state="COMMENTED"), "body": None}]) == []
+        assert _claims(_row("Bare login."), "CodeRabbitAI") == ["[major] Bare login."]
+
+    def test_duplicate_rows_and_rows_of_two_reviews_get_distinct_refs(self) -> None:
+        reviews = [_review(rid, _CODERABBIT, _row("Same text.") * 2, state="COMMENTED", bot=True) for rid in (1, 2)]
+        refs = [f.ref for f in build_findings([], reviews)]
+
+        assert [_bare(r) for r in refs] == ["review:1#1", "review:1#2", "review:2#1", "review:2#2"]
+        assert len(set(refs)) == 4
+
+    async def test_a_disposition_on_a_row_is_recorded_in_the_summary(self) -> None:
+        snapshot = _snapshot([], [_review(9, _CODERABBIT, _row("The cache outlives its lock."), bot=True)])
+        (finding,) = snapshot.findings
+        outcome, adapter, reply, _, _ = await _apply(snapshot, [_disp(finding.ref)])
+
+        reply.assert_not_awaited()
+        assert [h["ref"] for h in outcome.handled] == [finding.ref]
+        body = adapter.post_pr_review.call_args.kwargs["body"]
+        assert "The cache outlives its lock." in body
+        assert r"\[major\] The cache outlives its lock." in body
+        assert finding.ref in parse_handled_refs(body)
+
+    def test_a_ref_is_stable_across_reads_and_changes_with_the_row_text(self) -> None:
+        def refs(text: str) -> list[str]:
+            return [f.ref for f in build_findings([], [_review(9, _CODERABBIT, _row(text), state="COMMENTED")])]
+
+        first = refs("The cache outlives its lock.")
+
+        assert first == refs("The cache outlives its lock.")
+        assert _bare(first[0]) == _bare(refs("The cache is read twice.")[0])
+        assert first != refs("The cache is read twice.")
+
+
+class TestCodeRabbitDismissalGate:
+    """A CodeRabbit CHANGES_REQUESTED review with only resolved threads still waits on each architecture row."""
+
+    def _snapshot(self) -> ReviewSnapshot:
+        thread = _thread(
+            "T1", author="coderabbitai", bot=True, review_id=20, resolved=True, last=format_thread_reply(_HEAD)
+        )
+        thread["resolvedBy"] = {"login": _ME}
+        return _snapshot([thread], [_review(20, _CODERABBIT, _row("The cache outlives its lock."), bot=True)])
+
+    async def test_the_review_is_kept_while_its_row_is_unverified(self) -> None:
+        snapshot = self._snapshot()
+        (row,) = snapshot.findings
+        outcome, _, _, _, run = await _apply(snapshot, [], ci=HeadCiState(PASSING), allow_dismiss=(20,))
+
+        run.assert_not_awaited()
+        assert outcome.dismissed == []
+        assert outcome.kept_reviews == [{"review_id": 20, "reason": "unverified findings", "refs": [row.ref]}]
+
+    async def test_the_review_is_dismissed_once_the_row_is_verified(self) -> None:
+        snapshot = self._snapshot()
+        (row,) = snapshot.findings
+        outcome, _, _, _, run = await _apply(snapshot, [_disp(row.ref)], ci=HeadCiState(PASSING), allow_dismiss=(20,))
+
+        assert outcome.dismissed == [20]
+        assert "repos/o/r/pulls/7/reviews/20/dismissals" in run.await_args.args
+
+    async def test_a_row_the_head_summary_recorded_as_handled_lets_a_later_run_dismiss(self) -> None:
+        snapshot = self._snapshot()
+        (row,) = snapshot.findings
+        summary = {
+            **_review(21, _ME, f"<!-- sova-addressed: sha={_HEAD} -->\n{handled_marker([row.ref])}", state="COMMENTED"),
+            "submitted_at": "2026-12-01T10:00:00Z",
+        }
+
+        handled = head_summary_handled_refs([*snapshot.reviews, summary], _HEAD, _ME)
+        assert handled == {row.ref}
+
+        from sova.adapters.review_threads import verified_for_dismissal
+
+        with (
+            patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value=None)),
+            patch("sova.adapters.review_threads.run", new=AsyncMock(return_value=MagicMock(success=True))) as run,
+        ):
+            outcome = await dismiss_bot_reviews(
+                "o/r",
+                7,
+                reviews=snapshot.reviews,
+                findings=snapshot.findings,
+                verified_refs=verified_for_dismissal(snapshot.findings, [], handled),
+                ci_passing=True,
+                authorized=lambda review_id: review_id == 20,
+            )
+
+        assert outcome.dismissed == [20]
+        assert "repos/o/r/pulls/7/reviews/20/dismissals" in run.await_args.args
+
+
 class TestRepliesAcrossHeads:
     def test_a_reply_for_another_head_does_not_count(self) -> None:
         thread = _thread("T1", last=format_thread_reply(_OLD))
@@ -1846,6 +2031,21 @@ class TestFinishAddressThroughGh:
         assert [(r["ref"], r["kind"]) for r in remaining] == [("thread:T1", "pending")]
         assert "--list" in remaining[0]["reason"]
         assert not fake_gh.called_with("resolveReviewThread")
+
+    def test_list_prints_coderabbit_architecture_rows(self, gh_project: Path, fake_gh: FakeGh) -> None:
+        body = _CODERABBIT_FIXTURE.read_text(encoding="utf-8")
+        review = {**_review(30, _CODERABBIT, body, state="COMMENTED", bot=True), "commit_id": _HEAD}
+        _script_pr(fake_gh, threads=[], reviews=[review])
+
+        result = runner.invoke(app, ["finish-address", "7", "--list", "--project", str(gh_project)])
+
+        assert result.exit_code == 0, result.output
+        findings = json.loads(result.stdout)["findings"]
+        assert [(_bare(f["ref"]), f["body"].split(" ", 1)[0]) for f in findings] == [
+            ("review:30#1", "[minor]"),
+            ("review:30#2", "[minor]"),
+            ("review:30#3", "[trivial]"),
+        ]
 
     def test_list_prints_the_open_findings(self, gh_project: Path, fake_gh: FakeGh) -> None:
         review = _review(20, "fullsend[bot]", "- Add a test for the retry path", bot=True)
