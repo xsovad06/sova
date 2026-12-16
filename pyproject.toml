@@ -20,7 +20,7 @@ classifiers = [
 ]
 dependencies = [
     "typer>=0.29.3,<1.0",
-    "fastapi>=0.165.2,<1.0",
+    "fastapi>=0.168.0,<1.0",
     "starlette>=1.10.0,<2.0",
     "uvicorn[standard]>=0.56.0,<1.0",
     "sqlalchemy[asyncio]>=2.1.10,<3.0",
@@ -47,14 +47,14 @@ Issues = "https://github.com/xsovad06/sova/issues"
 Documentation = "https://github.com/xsovad06/sova/blob/main/README.md"
 
 [project.optional-dependencies]
-anthropic = ["anthropic>=2.18.0"]
-litellm = ["litellm>=1.113.1,<2"]
-vertex = ["google-auth>=2.63.3", "requests>=2.20"]
+anthropic = ["anthropic>=2.20.0"]
+litellm = ["litellm>=1.113.4,<2"]
+vertex = ["google-auth>=2.63.5", "requests>=2.20"]
 batch = ["sova[vertex]"]
-compression = ["headroom-ai>=0.45.0"]
+compression = ["headroom-ai>=0.46.0"]
 awareness = [
-    "google-api-python-client>=2.203.0",
-    "google-auth>=2.63.3",
+    "google-api-python-client>=2.204.1",
+    "google-auth>=2.63.5",
     "google-auth-oauthlib>=1.2.0",
     "google-auth-httplib2>=0.2.0",
 ]
@@ -66,8 +66,8 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=6.0",
     "pytest-timeout>=2.3",
-    "pytest-xdist>=3.0",
-    "ruff>=0.17.6",
+    "pytest-xdist>=3.9.0",
+    "ruff>=0.17.7",
     "import-linter>=2.17,<3",
     "respx>=0.22",
 ]
