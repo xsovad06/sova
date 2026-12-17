@@ -27,6 +27,7 @@ from sova.git.merge import (
     mark_pr_issues_in_review,
     merge_pr,
     poll_merge_queue,
+    resolve_merge_method,
     should_use_merge_queue,
     squash_is_sole_merge_method,
 )
@@ -141,6 +142,11 @@ class TestSquashIsSoleMergeMethod:
             ),
             pytest.param("not json", None, id="unparseable"),
             pytest.param("{}", None, id="missing-fields"),
+            pytest.param(
+                json.dumps({"rebaseMergeAllowed": False, "squashMergeAllowed": False, "mergeCommitAllowed": False}),
+                None,
+                id="no-method-is-unknown",
+            ),
         ],
     )
     async def test_reads_allowed_methods(self, stdout: str, expected: bool | None) -> None:
@@ -156,6 +162,58 @@ class TestSquashIsSoleMergeMethod:
             patch("sova.git.merge.resolve_gh_env", return_value={}),
         ):
             assert await squash_is_sole_merge_method(repo="o/r") is None
+
+
+def _allowed(merge: object, rebase: object, squash: object) -> str:
+    return json.dumps({"mergeCommitAllowed": merge, "rebaseMergeAllowed": rebase, "squashMergeAllowed": squash})
+
+
+class TestResolveMergeMethod:
+    @pytest.mark.parametrize(
+        ("stdout", "method", "allowed"),
+        [
+            pytest.param(_allowed(False, False, True), "squash", None, id="sole-squash"),
+            pytest.param(_allowed(False, True, False), "rebase", None, id="sole-rebase"),
+            pytest.param(_allowed(True, False, False), "merge", None, id="sole-merge"),
+            pytest.param(_allowed(True, True, True), "", ("merge", "rebase", "squash"), id="several-stable-order"),
+            pytest.param(_allowed(False, True, True), "", ("rebase", "squash"), id="two"),
+        ],
+    )
+    async def test_auto_takes_the_one_allowed_method(
+        self, stdout: str, method: str, allowed: tuple[str, ...] | None
+    ) -> None:
+        with patch("sova.git.merge.run", new_callable=AsyncMock, return_value=_shell_ok(stdout=stdout)):
+            choice = await resolve_merge_method(IntegrationConfig(merge_method="auto"), repo="o/r", env=None)
+        assert (choice.method, choice.allowed, choice.unreadable) == (method, allowed, False)
+
+    async def test_several_methods_name_them_and_the_setting(self) -> None:
+        with patch("sova.git.merge.run", new_callable=AsyncMock, return_value=_shell_ok(_allowed(True, True, False))):
+            choice = await resolve_merge_method(IntegrationConfig(merge_method="auto"), repo="o/r", env=None)
+        assert "(merge, rebase)" in choice.refusal("o/r")
+        assert "integration.merge_method" in choice.refusal("o/r")
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            pytest.param(_shell_fail(), id="gh-error"),
+            pytest.param(_shell_ok("not json"), id="junk"),
+            pytest.param(_shell_ok("{}"), id="missing-fields"),
+            pytest.param(_shell_ok(_allowed("true", False, False)), id="not-a-bool"),
+            pytest.param(_shell_ok(_allowed(False, False, False)), id="none-allowed"),
+        ],
+    )
+    async def test_unreadable_allowed_methods_are_never_a_guess(self, answer: ShellResult) -> None:
+        with patch("sova.git.merge.run", new_callable=AsyncMock, return_value=answer):
+            choice = await resolve_merge_method(IntegrationConfig(merge_method="auto"), repo="o/r", env=None)
+        assert choice.unreadable
+        assert choice.method == ""
+
+    @pytest.mark.parametrize("method", ["squash", "rebase", "merge"])
+    async def test_an_explicit_method_is_kept_without_a_lookup(self, method: str) -> None:
+        with patch("sova.git.merge.run", new_callable=AsyncMock) as gh:
+            choice = await resolve_merge_method(IntegrationConfig(merge_method=method), repo="o/r", env=None)
+        assert choice.method == method
+        gh.assert_not_called()
 
 
 class TestDetectMergeQueue:

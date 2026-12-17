@@ -15,7 +15,7 @@ from collections.abc import Awaitable
 from dataclasses import dataclass
 from importlib.resources import as_file, files
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Optional, TypeVar
+from typing import TYPE_CHECKING, Annotated, NoReturn, Optional, TypeVar
 
 import typer
 from rich.console import Console
@@ -70,7 +70,7 @@ def _run(coro: Awaitable[_T]) -> _T:
         raise typer.Exit(code=ERROR_EXIT) from None
 
 
-def _finish(command: str, verdict: Verdict) -> None:
+def _finish(command: str, verdict: Verdict) -> NoReturn:
     from sova.git.pr_phases import exit_code
 
     typer.echo(verdict.line)
@@ -206,14 +206,48 @@ async def _gated_script(command: str, script: str, pr: int, project: Path | None
     from sova.core.steps.commit_convention import rank_scopes
 
     ctx = await _context(project)
-    # The merge method the CLI loaded: the gate must judge what Phase 5 will land, not a default of its own. The
-    # configured scopes, narrowest first, are the ones the gate may suggest for a title (GATE_TITLE_SCOPE).
-    scope = {
-        **_gh_scope(ctx),
-        "SOVA_MERGE_METHOD": str(ctx.config.integration.merge_method),
-        "SOVA_TITLE_SCOPES": " ".join(rank_scopes(ctx.config.commit.scopes)),
-    }
+    # The configured scopes, narrowest first, are the ones the gate may suggest for a title (GATE_TITLE_SCOPE).
+    scope = {**_gh_scope(ctx), "SOVA_TITLE_SCOPES": " ".join(rank_scopes(ctx.config.commit.scopes))}
+    if command == "revert-gate":
+        # SOVA_MERGE_METHOD and SOVA_MERGE_METHOD_ERROR are read by revert-gate.sh only; no other script uses them.
+        method, refusal = await _gate_merge_method(ctx, pr)
+        # An unresolved method is the script's to report, after its guard check, so a base without the guard still
+        # ends GATE_SKIPPED rather than on a method it never needs.
+        # Both keys are always set, so a value inherited from the parent environment never reaches the script.
+        scope["SOVA_MERGE_METHOD"] = method
+        scope["SOVA_MERGE_METHOD_ERROR"] = refusal
     await _run_script(command, script, [str(pr)], ctx.root, scope)
+
+
+async def _gate_merge_method(ctx: _Context, pr: int) -> tuple[str, str]:
+    """The method Phase 5 will merge with, decided in the order `sova pr merge` decides it, so the gate judges what
+    lands.
+
+    A PR the merge would enqueue is ``queue`` whatever the configured method (the queue's own method decides), so it
+    is judged as one merged result; otherwise ``auto`` is resolved to the repository's one allowed method. Returns
+    ``(method, "")``, or ``("", refusal)`` where the merge would refuse or could not be judged (the base branch or
+    queue cannot be read, ``auto`` on a repository allowing several methods, or allowed methods that cannot be read):
+    the gate then ends GATE_ERROR once it knows the guard applies, rather than pick a replay of its own.
+    """
+    from sova.git.merge import resolve_merge_method, should_use_merge_queue
+    from sova.git.pr_phases import PhaseError, pr_view
+
+    cfg = ctx.config.integration
+    try:
+        base = str((await pr_view(pr, "baseRefName", repo=ctx.repo, env=ctx.env)).get("baseRefName", ""))
+        use_queue = await should_use_merge_queue(
+            cfg, repo=ctx.repo, base_branch=base, github_user=ctx.config.github_user
+        )
+    except (PhaseError, OSError, ValueError) as exc:
+        # One line: the script prints the refusal after `GATE_ERROR: `, and gh stderr can span several lines, which
+        # would leave the last line of the output something other than the verdict.
+        return "", f"cannot tell whether the merge enqueues PR #{pr}: {' '.join(str(exc).split())}"
+    if use_queue:
+        return "queue", ""
+    choice = await resolve_merge_method(cfg, repo=ctx.repo, env=ctx.env)
+    if choice.method:
+        return choice.method, ""
+    return "", choice.refusal(ctx.repo)
 
 
 @app.command("revert-gate")
@@ -285,14 +319,35 @@ def merge_cmd(
 async def _merge(pr: int, match_head: str, issue: str, project: Path | None, *, allow_red_main: bool = False) -> None:
     from sova.cli.commands.pr import MERGE_SUBJECT_INVALID_TITLE, _merge_subject
     from sova.git.merge import should_use_merge_queue
-    from sova.git.pr_phases import Verdict, merge, pr_view
+    from sova.git.pr_phases import PhaseError, Verdict, direct_merge_config, merge, pr_view
 
     ctx = await _context(project)
     cfg = ctx.config.integration
     base = str((await pr_view(pr, "baseRefName", repo=ctx.repo, env=ctx.env)).get("baseRefName", ""))
     use_queue = await should_use_merge_queue(cfg, repo=ctx.repo, base_branch=base, github_user=ctx.config.github_user)
+    unresolved = False
+    if not use_queue:
+        # Resolve auto before the title check, so unreadable allowed methods end as a lookup error and several as
+        # MERGE_FAILED naming them, never as a title verdict; the subject check and the merge share the answer.
+        # An unresolved method skips the title check and goes on to `merge()`, which holds a PR into a red main
+        # (MAIN_RED, #1704) before it resolves the method again and reports the same refusal.
+        try:
+            resolved = await direct_merge_config(pr, cfg, repo=ctx.repo, env=ctx.env)
+        except PhaseError:
+            unresolved = True
+        else:
+            if isinstance(resolved, Verdict):
+                unresolved = True
+            else:
+                cfg = resolved
     try:
-        subject = await _merge_subject(pr=pr, project_dir=ctx.root, validate_only=use_queue)
+        subject = (
+            ""
+            if unresolved
+            else await _merge_subject(
+                pr=pr, project_dir=ctx.root, validate_only=use_queue, method="" if use_queue else cfg.merge_method
+            )
+        )
     except typer.Exit as exc:
         if exc.exit_code == MERGE_SUBJECT_INVALID_TITLE:
             _finish("merge", Verdict("MERGE_FAILED", "title invalid (see above): edit the PR title, then re-run"))
@@ -308,6 +363,7 @@ async def _merge(pr: int, match_head: str, issue: str, project: Path | None, *, 
         queue_marker_dir=ctx.root / ".claude" / "agent-control",
         issue_number=issue,
         allow_red_main=allow_red_main,
+        title_checked=not unresolved,
     )
     _finish("merge", verdict)
 

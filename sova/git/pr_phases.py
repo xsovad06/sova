@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sova.config.models import IntegrationConfig
-from sova.git.merge import _build_merge_args
+from sova.git.merge import _build_merge_args, resolve_merge_method
 from sova.git.pr import CheckConclusion, CICheck, UnknownCommitError, get_ci_checks_for_sha, sha_has_workflow_runs
 from sova.utils.gh import TRUSTED_AUTHOR_ASSOCIATIONS, parse_issue_links
 from sova.utils.shell import run
@@ -560,6 +560,24 @@ async def red_main_issue(*, repo: str, env: dict[str, str] | None) -> int | None
     return None
 
 
+async def direct_merge_config(
+    pr: int, cfg: IntegrationConfig, *, repo: str, env: dict[str, str] | None
+) -> IntegrationConfig | Verdict:
+    """*cfg* with ``auto`` resolved to the repository's one allowed method, for a direct (not queued) merge.
+
+    A direct merge always names its method: `gh pr merge` prompts for one otherwise, which fails headless (#1709).
+    Several allowed methods are MERGE_FAILED; unreadable ones a :class:`PhaseError`, never a guessed method.
+    """
+    if cfg.merge_method != "auto":
+        return cfg
+    choice = await resolve_merge_method(cfg, repo=repo, env=env)
+    if choice.unreadable:
+        raise PhaseError(f"Unable to merge PR #{pr}: {choice.refusal(repo)}")
+    if not choice.method:
+        return Verdict("MERGE_FAILED", choice.refusal(repo))
+    return cfg.model_copy(update={"merge_method": choice.method})
+
+
 async def merge(
     pr: int,
     *,
@@ -572,12 +590,20 @@ async def merge(
     queue_marker_dir: Path,
     issue_number: str = "",
     allow_red_main: bool = False,
+    title_checked: bool = True,
 ) -> Verdict:
     """Merge *pr* only at *match_head* with the configured method, or enqueue it (*use_queue*).
+
+    Under ``auto`` a direct merge takes the repository's one allowed method; several allowed methods are
+    MERGE_FAILED without a merge, and unreadable ones a :class:`PhaseError`, never a guessed method.
 
     A PR into a red main is held (MAIN_RED) while the main-red-alert issue is open (#1679): the ruleset is
     non-strict (#1188), so merging more onto a broken main only buries the break. *allow_red_main* is the person's
     override, for the PR that fixes main; an automatic run never passes it.
+
+    *title_checked* is False when the caller skipped the squash title check because it could not resolve ``auto``.
+    A squash that resolves here then is MERGE_FAILED rather than a merge with no checked subject: a lookup that
+    failed once may succeed now, and the title was never judged.
     """
     data = await pr_view(pr, "headRefOid,baseRefName,headRefName", repo=repo, env=env)
     if str(data.get("headRefOid", "")) != match_head:
@@ -591,9 +617,18 @@ async def merge(
                 f"{base} is red (issue #{alert}): integration holds until that issue is closed once {base} is green; "
                 "merge the fix itself with --allow-red-main",
             )
+    if not use_queue:
+        resolved = await direct_merge_config(pr, cfg, repo=repo, env=env)
+        if isinstance(resolved, Verdict):
+            return resolved
+        cfg = resolved
+        if not title_checked and cfg.merge_method == "squash":
+            return Verdict(
+                "MERGE_FAILED",
+                f"the squash title of PR #{pr} was not checked (the merge method could not be resolved earlier): "
+                "re-run the merge",
+            )
     args = _build_merge_args(pr, repo=repo, cfg=cfg, use_queue=use_queue, subject=subject)
-    if not use_queue and cfg.merge_method == "auto" and subject:
-        args += ["--squash", "--subject", subject]
     # The queue request is bound to the gated head too: it fails when the head moved since the gate ran.
     args += ["--match-head-commit", match_head]
     result = await run(*args, env=env)

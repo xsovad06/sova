@@ -16,6 +16,7 @@ import yaml
 
 from sova.adapters.review_threads import DismissOutcome, ReviewFinding, ReviewSnapshot
 from sova.config.models import IntegrationConfig
+from sova.git import merge as merge_module
 from sova.git import pr_phases
 from sova.git.pr import CheckConclusion, CheckStatus, CICheck, UnknownCommitError
 from sova.git.pr_phases import VERDICTS, PhaseError, Verdict
@@ -80,6 +81,12 @@ def required(*names: str) -> tuple[bool, str, str]:
     return True, json.dumps([{"name": n} for n in names]), ""
 
 
+def _allowed(*methods: str) -> str:
+    """`gh repo view`'s allowed-merge-method fields for a repository allowing *methods*."""
+    fields = {"merge": "mergeCommitAllowed", "rebase": "rebaseMergeAllowed", "squash": "squashMergeAllowed"}
+    return json.dumps({key: method in methods for method, key in fields.items()})
+
+
 class FakeGitHub:
     """Serves each lookup its next scripted answer; the last answer repeats."""
 
@@ -92,6 +99,7 @@ class FakeGitHub:
         monkeypatch.setattr(pr_phases, "get_ci_checks_for_sha", self._checks)
         monkeypatch.setattr(pr_phases, "sha_has_workflow_runs", self._runs)
         monkeypatch.setattr(pr_phases, "run", self._run)
+        monkeypatch.setattr(merge_module, "run", self._repo_view)
 
     def _next(self, key: str, default: object) -> object:
         answers = self.scenario.get(key, [default])
@@ -122,6 +130,11 @@ class FakeGitHub:
 
     async def _runs(self, sha: str, *, repo: str, github_user: str = "") -> bool | None:
         return self._next("runs", True)  # type: ignore[return-value]
+
+    async def _repo_view(self, *args: str, **_kwargs: object) -> object:
+        assert args[:3] == ("gh", "repo", "view"), args
+        ok, out, err = self._next("allowed", (True, _allowed("squash"), ""))  # type: ignore[misc]
+        return type("R", (), {"success": ok, "stdout": out, "stderr": err})()
 
     async def _run(self, *args: str, **_kwargs: object) -> object:
         self.merge_args = list(args)
@@ -425,6 +438,7 @@ class TestMerge:
         queue: bool = False,
         subject: str = "",
         allow_red_main: bool = False,
+        title_checked: bool = True,
     ) -> Verdict:
         cfg = IntegrationConfig(merge_method=method, delete_branch=True)
         return await pr_phases.merge(
@@ -438,6 +452,7 @@ class TestMerge:
             queue_marker_dir=tmp_path,
             issue_number="42",
             allow_red_main=allow_red_main,
+            title_checked=title_checked,
         )
 
     async def test_an_open_red_main_issue_holds_the_merge(self, monkeypatch, tmp_path: Path) -> None:
@@ -492,11 +507,62 @@ class TestMerge:
         assert gh.merge_args[6:9] == ["--squash", "--subject", "feat(x): y (#7)"]
         assert "--delete-branch" in gh.merge_args
 
-    async def test_auto_with_a_subject_squashes(self, monkeypatch, tmp_path: Path) -> None:
-        gh = FakeGitHub(monkeypatch)
-        await self.merge(gh, tmp_path, method="auto", subject="feat(x): y (#7)")
-        assert "--squash" in gh.merge_args
-        assert "--subject" in gh.merge_args
+    @pytest.mark.parametrize(
+        ("allowed", "subject", "flags"),
+        [
+            pytest.param(("squash",), "feat(x): y (#7)", ["--squash", "--subject", "feat(x): y (#7)"], id="squash"),
+            pytest.param(("squash",), "", ["--squash", "--delete-branch"], id="squash-without-subject"),
+            pytest.param(("rebase",), "feat(x): y (#7)", ["--rebase", "--delete-branch"], id="rebase-ignores-subject"),
+            pytest.param(("merge",), "", ["--merge", "--delete-branch"], id="merge-commit"),
+        ],
+    )
+    async def test_auto_passes_the_one_allowed_method(
+        self, monkeypatch, tmp_path: Path, allowed: tuple[str, ...], subject: str, flags: list[str]
+    ) -> None:
+        """`gh pr merge` with no method flag prompts, which fails headless (#1709): auto always names one."""
+        gh = FakeGitHub(monkeypatch, allowed=[(True, _allowed(*allowed), "")])
+        assert (await self.merge(gh, tmp_path, method="auto", subject=subject)).token == "MERGED"
+        assert gh.merge_args[6 : 6 + len(flags)] == flags
+        assert ("--subject" in gh.merge_args) == ("--subject" in flags)
+
+    async def test_a_squash_resolved_after_a_skipped_check_never_merges(self, monkeypatch, tmp_path: Path) -> None:
+        """The caller skipped the title check on a failed lookup; a later lookup resolving to squash must not merge."""
+        gh = FakeGitHub(monkeypatch, allowed=[(True, _allowed("squash"), "")])
+        verdict = await self.merge(gh, tmp_path, method="auto", title_checked=False)
+        assert verdict.token == "MERGE_FAILED"
+        assert "title" in verdict.detail
+        assert gh.merge_args == []
+
+    async def test_a_rebase_resolved_after_a_skipped_title_check_merges(self, monkeypatch, tmp_path: Path) -> None:
+        """A rebase lands no PR-title subject, so the skipped check costs it nothing."""
+        gh = FakeGitHub(monkeypatch, allowed=[(True, _allowed("rebase"), "")])
+        assert (await self.merge(gh, tmp_path, method="auto", title_checked=False)).token == "MERGED"
+
+    @pytest.mark.parametrize("subject", ["", "feat(x): y (#7)"])
+    async def test_auto_with_several_allowed_methods_never_merges(self, monkeypatch, tmp_path: Path, subject) -> None:
+        gh = FakeGitHub(monkeypatch, allowed=[(True, _allowed("squash", "rebase"), "")])
+        verdict = await self.merge(gh, tmp_path, method="auto", subject=subject)
+        assert verdict.token == "MERGE_FAILED"
+        assert "(rebase, squash)" in verdict.detail
+        assert "integration.merge_method" in verdict.detail
+        assert gh.merge_args == []
+
+    @pytest.mark.parametrize(
+        "answer", [GH_ERROR, (True, "not json", ""), (True, _allowed(), "")], ids=["gh", "junk", "none-allowed"]
+    )
+    async def test_auto_with_unreadable_allowed_methods_is_a_lookup_error(
+        self, monkeypatch, tmp_path: Path, answer: tuple[bool, str, str]
+    ) -> None:
+        gh = FakeGitHub(monkeypatch, allowed=[answer])
+        with pytest.raises(PhaseError, match="integration.merge_method"):
+            await self.merge(gh, tmp_path, method="auto")
+        assert gh.merge_args == []
+
+    async def test_an_explicit_method_and_the_queue_skip_the_lookup(self, monkeypatch, tmp_path: Path) -> None:
+        gh = FakeGitHub(monkeypatch, allowed=[GH_ERROR])
+        assert (await self.merge(gh, tmp_path, method="rebase")).token == "MERGED"
+        assert (await self.merge(gh, tmp_path, method="auto", queue=True)).token == "ENQUEUED"
+        assert gh.calls.get("allowed", 0) == 0
 
     async def test_a_moved_head_is_never_merged(self, monkeypatch, tmp_path: Path) -> None:
         gh = FakeGitHub(monkeypatch, view=[_view(headRefOid="other")])

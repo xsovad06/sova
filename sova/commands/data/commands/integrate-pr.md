@@ -157,7 +157,7 @@ Handles both a real conflict (`CONFLICTING`) and a clean-but-stale branch (`UPDA
 
 ### Phase 2b: Silent-Revert Trial Merge Gate (hard-blocking)
 
-A textually clean merge can still drop work: a branch forked before a later base commit can carry a stale file that overwrites the newer content without a conflict. This gate runs the guard locally, at zero CI cost, on what Phase 5 will land on the current base tip. Only a certain rebase merge (`merge_method` rebase, or `auto` where nothing else is allowed) of a PR without merge commits is replayed commit by commit; everything else is judged as one merged result titled with the PR title plus the PR's `silent-revert-ok:` lines (git 2.38 or later, else the rebase replay with a note). There the title's one scope (a comma-separated list fails the commit-format check) must cover every file the PR deletes from.
+A clean merge can still drop work: a branch forked before a later base commit can carry a stale file over newer content. This gate runs the guard locally, on what Phase 5 lands on the current base tip. Only a certain direct (unqueued) rebase merge (`merge_method` rebase, or `auto` where nothing else is allowed) of a PR without merge commits is replayed commit by commit; an unresolvable `auto` ends GATE_ERROR (set `integration.merge_method`); everything else is judged as one merged result titled with the PR title plus the PR's `silent-revert-ok:` lines (git 2.38 or later, else the rebase replay with a note). There the title's one scope must cover every file the PR deletes from.
 
 **Hard-blocking, with no override flag**: these reverts are invisible, so a bypass would defeat it.
 
@@ -320,7 +320,7 @@ When the pipeline stops at any phase, run Phase 8 first (`--not-merged`, the sto
 - Stop between phases only on a hard failure; run `sova pr` in the foreground
 - **Never push unless GitHub refuses to merge the PR as it stands.** The only justification is `mergeable: CONFLICTING` (or `BEHIND` under a strict status-check policy). Documentation and doc-count drift are never a reason to push from this command: queue them for the next branch instead.
 - **Never skip Phase 2b or the Phase 6 audit when the project has a guard.** Both are hard-blocking with no override flag, even under `--with-docs`. A guard that passes the negative control is not live: stop.
-- Use the merge method from `[integration]` config (default: auto, uses GitHub repo default)
+- Merge with `integration.merge_method` (`auto`: the repository's sole method; several is `MERGE_FAILED`, unreadable `ERROR`)
 - Handle merge queue when detected or configured
 - Use `--force-with-lease` for pushes, never `--force`
 - Never swallow a failed branch or worktree deletion with `|| true`: report what was kept and why
