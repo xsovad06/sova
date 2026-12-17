@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 import typer
@@ -187,30 +187,135 @@ class TestRunScript:
         assert env["GH_TOKEN"] == "resolved-token"
         assert env["GH_REPO"] == "o/r"
 
-    async def test_the_gate_gets_the_merge_method_the_cli_loaded(self, tmp_path: Path) -> None:
+    async def _gate_env(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        method: str = "rebase",
+        queue: AsyncMock | None = None,
+        view: AsyncMock | None = None,
+        allowed: tuple[str, ...] | None = ("rebase",),
+    ) -> dict[str, str]:
         ctx = _ctx(tmp_path)
-        ctx.config.integration.merge_method = "rebase"
+        ctx.config.integration.merge_method = method
         done = ShellResult(0, "GATE_PASS abc\n", "")
+        monkeypatch.setenv("SOVA_MERGE_METHOD_ERROR", "inherited from the parent shell")
         with (
             patch.object(cli, "_context", AsyncMock(return_value=ctx)),
+            patch.object(pr_phases, "pr_view", view or AsyncMock(return_value={"baseRefName": "main"})),
+            patch("sova.git.merge.should_use_merge_queue", queue or AsyncMock(return_value=False)),
+            patch("sova.git.merge.read_allowed_merge_methods", AsyncMock(return_value=allowed)),
             patch("sova.utils.shell.run", AsyncMock(return_value=done)) as shell,
             pytest.raises(typer.Exit),
         ):
             await cli._gated_script("revert-gate", "revert-gate.sh", 7, tmp_path)
-        assert shell.await_args.kwargs["env"]["SOVA_MERGE_METHOD"] == "rebase"
+        return shell.await_args.kwargs["env"]
+
+    async def test_the_gate_gets_the_merge_method_the_cli_loaded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = await self._gate_env(tmp_path, monkeypatch, method="rebase")
+        assert env["SOVA_MERGE_METHOD"] == "rebase"
+        # An inherited error must not reach the script and end the gate on a method that did resolve.
+        assert env["SOVA_MERGE_METHOD_ERROR"] == ""
+
+    async def test_a_pr_the_merge_enqueues_is_judged_as_queue_whatever_the_method(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Queue first, as `sova pr merge` decides: a sole-rebase repository still gets no rebase replay."""
+        env = await self._gate_env(tmp_path, monkeypatch, method="auto", queue=AsyncMock(return_value=True))
+        assert env["SOVA_MERGE_METHOD"] == "queue"
+        assert env["SOVA_MERGE_METHOD_ERROR"] == ""
+
+    async def test_an_unreadable_base_is_left_for_the_script_to_report(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failed lookup must not raise before the script's guard check, so a base without the guard still skips."""
+        view = AsyncMock(side_effect=PhaseError("gh pr view failed"))
+        env = await self._gate_env(tmp_path, monkeypatch, method="auto", view=view)
+        assert env["SOVA_MERGE_METHOD"] == ""
+        assert "gh pr view failed" in env["SOVA_MERGE_METHOD_ERROR"]
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param(PhaseError("gh failed:\nline two\n  line three"), id="multi-line"),
+            pytest.param(OSError("gh not found"), id="os-error"),
+            pytest.param(ValueError("not enough values to unpack"), id="value-error"),
+        ],
+    )
+    async def test_a_failed_queue_lookup_is_one_line_for_the_script_to_report(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+    ) -> None:
+        """Any lookup failure is left to the script, as one line, so the gate's last line stays its verdict."""
+        env = await self._gate_env(tmp_path, monkeypatch, method="auto", queue=AsyncMock(side_effect=failure))
+        assert env["SOVA_MERGE_METHOD"] == ""
+        assert env["SOVA_MERGE_METHOD_ERROR"].startswith("cannot tell whether the merge enqueues PR #7: ")
+        assert "\n" not in env["SOVA_MERGE_METHOD_ERROR"]
+
+    async def test_an_unresolved_auto_is_left_for_the_script_to_report(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env = await self._gate_env(tmp_path, monkeypatch, method="auto", allowed=("merge", "squash"))
+        assert env["SOVA_MERGE_METHOD"] == ""
+        assert "several merge methods (merge, squash)" in env["SOVA_MERGE_METHOD_ERROR"]
 
 
 @pytest.mark.usefixtures("no_cli_provider_init")
 class TestMergeCommand:
-    def run(self, tmp_path: Path, subject: AsyncMock, merge: AsyncMock | None = None) -> object:
+    def run(
+        self,
+        tmp_path: Path,
+        subject: AsyncMock,
+        merge: AsyncMock | None = None,
+        resolved: AsyncMock | None = None,
+        *,
+        use_queue: bool = False,
+    ) -> object:
         merge = merge or AsyncMock(return_value=Verdict("MERGED", "PR #7 merged at abc"))
+        resolved = resolved or AsyncMock(side_effect=lambda _pr, cfg, **_: cfg)
         with (
             patch.object(pr_phases, "pr_view", AsyncMock(return_value={"baseRefName": "main"})),
-            patch("sova.git.merge.should_use_merge_queue", AsyncMock(return_value=False)),
+            patch("sova.git.merge.should_use_merge_queue", AsyncMock(return_value=use_queue)),
             patch("sova.cli.commands.pr._merge_subject", subject),
             patch.object(pr_phases, "merge", merge),
+            patch.object(pr_phases, "direct_merge_config", resolved),
         ):
             return _invoke(tmp_path, "merge", "7", "--match-head", "abc", "--issue", "42")
+
+    @pytest.mark.parametrize(
+        ("resolved", "line", "code"),
+        [
+            pytest.param(PhaseError("cannot read the merge methods"), "ERROR: cannot read", 1, id="unreadable"),
+            pytest.param(Verdict("MERGE_FAILED", "several"), "MERGE_FAILED: several", 52, id="several"),
+        ],
+    )
+    def test_an_unresolved_auto_skips_the_title_check_and_ends_in_the_merge(
+        self, tmp_path: Path, resolved, line, code
+    ) -> None:
+        """Under auto the method is resolved first (#1709): a lookup failure must not end as a title verdict, and
+        `merge()` (which holds a PR into a red main first, #1704) reports the refusal."""
+        subject = AsyncMock(return_value="")
+        refusal = Verdict("MERGE_FAILED", "several") if isinstance(resolved, Verdict) else None
+        merge = AsyncMock(return_value=refusal) if refusal else AsyncMock(side_effect=resolved)
+        answer = AsyncMock(side_effect=[resolved])
+        result = self.run(tmp_path, subject, merge, answer)
+        assert result.stdout.strip().startswith(line), result.stdout
+        assert result.exit_code == code
+        subject.assert_not_awaited()
+        merge.assert_awaited_once()
+        assert merge.await_args.kwargs["title_checked"] is False
+
+    def test_a_red_main_hold_outranks_an_unresolved_auto(self, tmp_path: Path) -> None:
+        """The hold runs inside merge(), so an unresolved method must reach it rather than stop before it."""
+        subject = AsyncMock(return_value="")
+        held = AsyncMock(return_value=Verdict("MAIN_RED", "main is red (issue #9)"))
+        answer = AsyncMock(side_effect=[Verdict("MERGE_FAILED", "several")])
+        result = self.run(tmp_path, subject, held, answer)
+        assert result.stdout.strip().startswith("MAIN_RED:"), result.stdout
+        assert result.exit_code == 53
+        subject.assert_not_awaited()
 
     def test_merges_with_the_checked_subject(self, tmp_path: Path) -> None:
         merge = AsyncMock(return_value=Verdict("MERGED", "PR #7 merged at abc"))
@@ -221,6 +326,29 @@ class TestMergeCommand:
         assert kwargs["subject"] == "feat(x): y (#7)"
         assert kwargs["issue_number"] == "42"
         assert kwargs["use_queue"] is False
+        assert kwargs["title_checked"] is True
+
+    def test_the_subject_check_and_the_merge_share_the_resolved_method(self, tmp_path: Path) -> None:
+        """One lookup decides both (#1709): the subject check must not fall back to a lookup of its own."""
+        from sova.config.models import IntegrationConfig
+
+        subject = AsyncMock(return_value="")
+        merge = AsyncMock(return_value=Verdict("MERGED", "PR #7 merged at abc"))
+        resolved = AsyncMock(return_value=IntegrationConfig(merge_method="rebase"))
+        result = self.run(tmp_path, subject, merge, resolved)
+        assert result.exit_code == 0, result.stdout
+        subject.assert_awaited_once_with(pr=7, project_dir=ANY, validate_only=False, method="rebase")
+        assert merge.await_args.kwargs["cfg"].merge_method == "rebase"
+
+    def test_a_queued_merge_validates_the_title_without_a_method(self, tmp_path: Path) -> None:
+        subject = AsyncMock(return_value="")
+        merge = AsyncMock(return_value=Verdict("ENQUEUED", "PR #7 enqueued"))
+        resolved = AsyncMock()
+        result = self.run(tmp_path, subject, merge, resolved, use_queue=True)
+        assert result.exit_code == 0, result.stdout
+        subject.assert_awaited_once_with(pr=7, project_dir=ANY, validate_only=True, method="")
+        resolved.assert_not_awaited()
+        assert merge.await_args.kwargs["use_queue"] is True
 
     def test_an_invalid_title_fails_the_merge(self, tmp_path: Path) -> None:
         from sova.cli.commands.pr import MERGE_SUBJECT_INVALID_TITLE

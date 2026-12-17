@@ -58,15 +58,21 @@ if git -C "$1" diff --name-only --diff-filter=D "${r%%..*}" "${r##*..}" | grep -
   exit 1
 fi
 """
+SQUASH_ONLY = '{"mergeCommitAllowed": false, "rebaseMergeAllowed": false, "squashMergeAllowed": true}'
+REBASE_ONLY = '{"mergeCommitAllowed": false, "rebaseMergeAllowed": true, "squashMergeAllowed": false}'
+SEVERAL = '{"mergeCommitAllowed": true, "rebaseMergeAllowed": true, "squashMergeAllowed": true}'
 DEAD_GUARD = "#!/usr/bin/env bash\n# Mentions SILENT_REVERT_RANGE but passes anything.\nexit 0\n"
 FAKE_GH = """#!/usr/bin/env bash
 [ -z "${FAKE_GH_FAIL:-}" ] || { echo "HTTP 502" >&2; exit 1; }
 echo "$1 $2 as ${GH_TOKEN:-nobody}" >> "${FAKE_GH_LOG:-/dev/null}"
 case "$1 $2" in
 "auth token") echo "token-for-$4" ;;
-"repo view") echo "$FAKE_ALLOWED" ;;
+"repo view")
+  [ -z "${FAKE_FAIL_ALLOWED:-}" ] || { echo "HTTP 502" >&2; exit 1; }
+  echo "$FAKE_ALLOWED" ;;
 "pr view")
   case "$*" in
+  *--repo*baseRefName*) printf '{"baseRefName": "%s"}\\n' "$FAKE_BASE" ;;
   *baseRefName*) echo "$FAKE_BASE" ;;
   *headRefOid*) echo "$FAKE_HEAD" ;;
   *title*) echo "${FAKE_TITLE:-feat(x): add things}" ;;
@@ -98,7 +104,7 @@ class Fixture:
             "GIT_COMMITTER_NAME": "Test",
             "GIT_COMMITTER_EMAIL": "test@example.com",
             "FAKE_BASE": "main",
-            "FAKE_ALLOWED": "true true true",
+            "FAKE_ALLOWED": SQUASH_ONLY,
         }.items():
             monkeypatch.setenv(key, value)
         monkeypatch.setenv("SOVA_GITHUB_REPO", "o/r")
@@ -108,7 +114,7 @@ class Fixture:
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
         _executable(bin_dir / "gh", FAKE_GH)
-        # The CLI hands the gate its loaded merge_method ("auto" here), so FAKE_ALLOWED decides the replay.
+        # The CLI resolves the loaded merge_method ("auto" here) to FAKE_ALLOWED's one method, which decides the replay.
         _executable(bin_dir / "python3", "#!/usr/bin/env bash\nexit 1\n")
         monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(tmp_path / "origin.git")], check=True)
@@ -189,8 +195,10 @@ class TestRevertGate:
             ({"change": "add", "SILENT_REVERT_GUARD": "invariants/absent.sh"}, "GATE_SKIPPED"),
             ({"change": "add", "SILENT_REVERT_GUARD": "invariants/dead.sh"}, "GUARD_NOT_LIVE"),
             ({"change": "edit", "moved_base": True}, "GATE_CONFLICT"),
-            ({"change": "edit", "moved_base": True, "FAKE_ALLOWED": "true false false"}, "GATE_REPLAY_CONFLICT"),
+            ({"change": "edit", "moved_base": True, "FAKE_ALLOWED": REBASE_ONLY}, "GATE_REPLAY_CONFLICT"),
             ({"change": "add", "FAKE_BASE": ""}, "GATE_ERROR"),
+            # Where `sova pr merge` would refuse (#1709), the gate picks no replay of its own.
+            ({"change": "add", "FAKE_ALLOWED": SEVERAL}, "GATE_ERROR"),
         ],
     )
     def test_each_verdict(self, repo: Fixture, monkeypatch: pytest.MonkeyPatch, setup: dict, token: str) -> None:
@@ -205,6 +213,44 @@ class TestRevertGate:
         result = repo.invoke("revert-gate", "7")
         assert _last(result).split(":")[0] == token, result.output
         assert result.exit_code == pr_phases.VERDICTS["revert-gate"][token]
+
+    def test_auto_with_several_methods_names_them_and_the_setting(self, repo: Fixture, monkeypatch) -> None:
+        repo.open_pr("add")
+        monkeypatch.setenv("FAKE_ALLOWED", SEVERAL)
+        result = repo.invoke("revert-gate", "7")
+        assert "(merge, rebase, squash)" in _last(result)
+        assert "integration.merge_method" in _last(result)
+
+    @pytest.mark.parametrize("allowed", [{"FAKE_ALLOWED": SEVERAL}, {"FAKE_FAIL_ALLOWED": "1"}])
+    def test_a_queued_merge_needs_no_resolved_method(self, repo: Fixture, monkeypatch, allowed: dict) -> None:
+        """`sova pr merge` enqueues without a method, so the gate judges the queue's merge as one merged result."""
+        repo.open_pr("add")
+        monkeypatch.setenv("SOVA_INTEGRATION_MERGE_QUEUE_ENABLED", "true")
+        for key, value in allowed.items():
+            monkeypatch.setenv(key, value)
+        result = repo.invoke("revert-gate", "7")
+        assert _last(result).startswith("GATE_PASS"), result.output
+        assert "Merge method: queue; replay: merged" in result.output
+
+    def test_unreadable_allowed_methods_end_the_gate_as_an_error(self, repo: Fixture, monkeypatch) -> None:
+        repo.open_pr("add")
+        monkeypatch.setenv("FAKE_FAIL_ALLOWED", "1")
+        result = repo.invoke("revert-gate", "7")
+        assert _last(result).startswith("GATE_ERROR: cannot read the merge methods"), result.output
+        assert result.exit_code == pr_phases.VERDICTS["revert-gate"]["GATE_ERROR"]
+
+    @pytest.mark.parametrize("allowed", [{"FAKE_ALLOWED": SEVERAL}, {"FAKE_FAIL_ALLOWED": "1"}])
+    def test_a_base_without_the_guard_skips_before_the_method_matters(
+        self, repo: Fixture, monkeypatch, allowed: dict
+    ) -> None:
+        """An unresolved `auto` must not stop a gate the base has no guard for: it still ends GATE_SKIPPED."""
+        repo.open_pr("add")
+        monkeypatch.setenv("SILENT_REVERT_GUARD", "invariants/absent.sh")
+        for key, value in allowed.items():
+            monkeypatch.setenv(key, value)
+        result = repo.invoke("revert-gate", "7")
+        assert _last(result).startswith("GATE_SKIPPED"), result.output
+        assert result.exit_code == pr_phases.VERDICTS["revert-gate"]["GATE_SKIPPED"]
 
 
 def _lines(n: int, prefix: str = "line") -> str:

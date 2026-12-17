@@ -163,31 +163,88 @@ def _build_merge_args(
     return args
 
 
-async def squash_is_sole_merge_method(*, repo: str, github_user: str = "") -> bool | None:
-    """True when the repository allows squash merging and nothing else, False otherwise.
+# The repository setting behind each `gh pr merge` method flag, in the stable order a message lists them.
+_ALLOWED_FIELDS = {"merge": "mergeCommitAllowed", "rebase": "rebaseMergeAllowed", "squash": "squashMergeAllowed"}
 
-    None when the allowed methods cannot be read, so "could not tell" never reads as "several methods".
-    Under ``merge_method = "auto"`` the repository default decides, and only this case is certainly squash.
+
+async def read_allowed_merge_methods(*, repo: str, env: dict[str, str] | None) -> tuple[str, ...] | None:
+    """The merge methods *repo* allows, in a stable order (merge, rebase, squash).
+
+    None when they cannot be read, and when none is allowed: a repository allowing nothing is no answer to act on,
+    so an empty tuple never stands for "unreadable".
     """
-    env = await resolve_gh_env(github_user)
-    result = await run(
-        "gh",
-        "repo",
-        "view",
-        repo,
-        "--json",
-        "rebaseMergeAllowed,squashMergeAllowed,mergeCommitAllowed",
-        env=env,
-    )
+    result = await run("gh", "repo", "view", repo, "--json", ",".join(_ALLOWED_FIELDS.values()), env=env)
     if not result.success:
         log.warning("git.merge.allowed_methods_failed", repo=repo, stderr=result.stderr[:200])
         return None
     try:
         data = json.loads(result.stdout)
-        return bool(data["squashMergeAllowed"]) and not data["rebaseMergeAllowed"] and not data["mergeCommitAllowed"]
+        flags = {method: data[key] for method, key in _ALLOWED_FIELDS.items()}
     except (json.JSONDecodeError, KeyError, TypeError):
         log.warning("git.merge.allowed_methods_unparseable", repo=repo)
         return None
+    if not all(isinstance(flag, bool) for flag in flags.values()):
+        log.warning("git.merge.allowed_methods_unparseable", repo=repo)
+        return None
+    allowed = tuple(method for method, flag in flags.items() if flag)
+    if not allowed:
+        log.warning("git.merge.no_allowed_methods", repo=repo)
+        return None
+    return allowed
+
+
+async def squash_is_sole_merge_method(*, repo: str, github_user: str = "") -> bool | None:
+    """True when the repository allows squash merging and nothing else, False otherwise.
+
+    None when the allowed methods cannot be read, so "could not tell" never reads as "several methods".
+    Under ``merge_method = "auto"`` the merge squashes only in this case (:func:`resolve_merge_method`).
+    """
+    allowed = await read_allowed_merge_methods(repo=repo, env=await resolve_gh_env(github_user))
+    return None if allowed is None else allowed == ("squash",)
+
+
+@dataclass(frozen=True)
+class MergeMethodChoice:
+    """The method a direct merge passes to `gh pr merge`, or why there is none.
+
+    *method* is set when the method is configured, or is ``auto`` and the repository allows exactly one.
+    Otherwise *allowed* lists the several methods the repository allows, or is None when they could not be read.
+    """
+
+    method: str = ""
+    allowed: tuple[str, ...] | None = None
+
+    @property
+    def unreadable(self) -> bool:
+        return not self.method and self.allowed is None
+
+    def refusal(self, repo: str) -> str:
+        """Why there is no method, naming the setting that fixes it."""
+        if self.allowed is None:
+            return (
+                f"cannot read the merge methods {repo} allows, so integration.merge_method auto cannot be resolved: "
+                "retry, or set integration.merge_method explicitly"
+            )
+        return (
+            f"integration.merge_method is auto and {repo} allows several merge methods ({', '.join(self.allowed)}): "
+            "set integration.merge_method to the one to use"
+        )
+
+
+async def resolve_merge_method(cfg: IntegrationConfig, *, repo: str, env: dict[str, str] | None) -> MergeMethodChoice:
+    """Resolve ``auto`` to the repository's one allowed method; an explicit method is returned without a lookup.
+
+    `gh pr merge` without a method flag prompts for one, which fails headless, so the `sova pr merge` path
+    (:func:`sova.git.pr_phases.merge`, through ``direct_merge_config``) and its revert gate resolve ``auto`` here
+    before building the command. :func:`merge_pr` does not: it passes ``auto`` on as no flag, for a caller that
+    resolves the method first.
+    """
+    if cfg.merge_method != "auto":
+        return MergeMethodChoice(method=cfg.merge_method)
+    allowed = await read_allowed_merge_methods(repo=repo, env=env)
+    if allowed is not None and len(allowed) == 1:
+        return MergeMethodChoice(method=allowed[0])
+    return MergeMethodChoice(allowed=allowed)
 
 
 async def _get_pr_base_branch(

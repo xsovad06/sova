@@ -39,7 +39,15 @@
 
   # Reproduce what Phase 5 will land. Only a certain rebase merge of a linear PR
   # is replayed commit by commit; everything else is judged as one merged result.
-  # `sova pr revert-gate` passes the method it loaded; a failed lookup stops the gate rather than becoming `auto`.
+  # `sova pr revert-gate` passes the method `sova pr merge` will use, with `auto` already resolved (`queue` when the
+  # merge enqueues); a failed lookup stops the gate rather than becoming `auto`, and an unresolved `auto` is never
+  # guessed here.
+  # SOVA_MERGE_METHOD_ERROR is why `sova pr revert-gate` could not resolve the method; it ends the gate only here,
+  # after the guard check, so a base without the guard still skips.
+  if [ -n "${SOVA_MERGE_METHOD_ERROR:-}" ]; then
+    echo "GATE_ERROR: $SOVA_MERGE_METHOD_ERROR"
+    exit 1
+  fi
   METHOD="${SOVA_MERGE_METHOD:-}"
   if [ -z "$METHOD" ]; then
     METHOD=$(python3 -c "from pathlib import Path; from sova.config.loader import load_config; \
@@ -47,9 +55,8 @@ print(load_config(Path('.')).integration.merge_method)" 2>/dev/null)
   fi
   [ -n "$METHOD" ] || { echo "GATE_ERROR: cannot resolve integration.merge_method"; exit 1; }
   if [ "$METHOD" = auto ]; then
-    ALLOWED=$(gh repo view --json rebaseMergeAllowed,squashMergeAllowed,mergeCommitAllowed \
-      --jq '"\(.rebaseMergeAllowed) \(.squashMergeAllowed) \(.mergeCommitAllowed)"' 2>/dev/null)
-    [ "$ALLOWED" = "true false false" ] && METHOD=rebase
+    echo "GATE_ERROR: integration.merge_method is auto, which only \`sova pr revert-gate\` resolves; run the gate through it"
+    exit 1
   fi
   REPLAY=merged
   if [ "$METHOD" = rebase ] && [ -z "$(git rev-list --merges "$BASE_OID..$TRIAL_REF")" ]; then

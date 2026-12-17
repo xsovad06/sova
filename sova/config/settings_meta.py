@@ -1764,7 +1764,7 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "integration.merge_method",
         "Merge method",
-        "PR merge strategy: auto (repo default), squash, rebase, or merge",
+        "PR merge strategy: auto (the one method the repository allows), squash, rebase, or merge",
         "integration",
     ),
     SettingMeta(

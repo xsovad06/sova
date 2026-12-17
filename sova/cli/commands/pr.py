@@ -320,20 +320,33 @@ def merge_subject(
         typer.echo(subject)
 
 
-async def _merge_subject(*, pr: int, project_dir: Path | None, validate_only: bool = False) -> str:
+async def _merge_subject(*, pr: int, project_dir: Path | None, validate_only: bool = False, method: str = "") -> str:
     """The validated squash subject for *pr*, or "" when the merge method takes no subject.
 
     An invalid title exits 4; any other failure to reach a verdict exits 3. The title is checked only when a
     squash lands it. With *validate_only* (merge queue, method unknown) the method resolution is skipped, the
     title is always checked and "" is returned once it is valid.
-    """
-    from sova.config.db_loader import db_read_failed
-    from sova.git.merge import squash_is_sole_merge_method
-    from sova.git.worktree import get_primary_worktree_root
-    from sova.utils.gh import resolve_gh_env
-    from sova.utils.shell import run
 
-    root = project_dir or await get_primary_worktree_root()
+    *method* is the caller's already resolved merge method (`sova pr merge` resolves ``auto`` once and passes it
+    on); empty means the configured one, with ``auto`` looked up here. A non-empty *method* skips that lookup.
+    """
+    from sova.git.worktree import get_primary_worktree_root
+
+    config = _merge_subject_config(project_dir or await get_primary_worktree_root())
+    title = await _open_pr_title(config, pr)
+    # *method* is the caller's already resolved merge method (`sova pr merge`); empty means the configured one.
+    # A rebase or merge-commit merge lands no PR-title subject, so its title is not judged. The merge-queue path
+    # (--validate-only) cannot tell which method the queue uses, so it always validates.
+    if not validate_only and not await _merge_lands_squash(config, method or config.integration.merge_method):
+        return ""
+    subject = _validated_subject(config, title, pr)
+    return "" if validate_only else subject
+
+
+def _merge_subject_config(root: Path) -> ProjectConfig:
+    """The config whose commit convention judges the title, or exit 3 when it cannot be trusted."""
+    from sova.config.db_loader import db_read_failed
+
     try:
         config = load_config(root)
     except Exception as exc:  # noqa: BLE001 (any load failure means no verdict, which must not read as a bad title)
@@ -347,6 +360,14 @@ async def _merge_subject(*, pr: int, project_dir: Path | None, validate_only: bo
     if not config.github_repo:
         console.print("[red]No github_repo configured: cannot read the PR title.[/red]")
         raise typer.Exit(code=MERGE_SUBJECT_CHECK_FAILED)
+    return config
+
+
+async def _open_pr_title(config: ProjectConfig, pr: int) -> str:
+    """The title of open PR *pr*, or exit 3 when it cannot be read or the PR is not open."""
+    from sova.utils.gh import resolve_gh_env
+    from sova.utils.shell import run
+
     env = await resolve_gh_env(config.github_user)
     view = await run("gh", "pr", "view", str(pr), "--repo", config.github_repo, "--json", "title,state", env=env)
     if not view.success:
@@ -361,35 +382,34 @@ async def _merge_subject(*, pr: int, project_dir: Path | None, validate_only: bo
     if state != "OPEN":
         console.print(f"[red]PR #{pr} is not open ({state}): nothing to merge.[/red]")
         raise typer.Exit(code=MERGE_SUBJECT_CHECK_FAILED)
+    return title
 
-    method = config.integration.merge_method
-    # A rebase or merge-commit merge lands no PR-title subject, so its title is not judged. The merge-queue path
-    # (--validate-only) cannot tell which method the queue uses, so it always validates.
-    lands_squash = True
-    if not validate_only:
-        if method == "auto":
-            sole_squash = await squash_is_sole_merge_method(repo=config.github_repo, github_user=config.github_user)
-            if sole_squash is None:
-                # Not knowing the allowed methods must not read as "several methods": the merge would then take the
-                # repository default's title at merge time, which is the edit window --subject exists to close.
-                console.print(
-                    f"[red]Could not read the allowed merge methods of {escape(config.github_repo)}: "
-                    "merge_method is auto, so it is unknown whether the merge is a squash.[/red]"
-                )
-                raise typer.Exit(code=MERGE_SUBJECT_CHECK_FAILED)
-            lands_squash = sole_squash
-            if not lands_squash:
-                console.print(
-                    "merge_method is auto and the repository allows more than one method: the title is not "
-                    "checked and there is no --subject, the repository default decides the landed subject."
-                )
-                return ""
-        elif method != "squash":
-            console.print(f"merge_method is {method}, which lands no PR-title subject: the title is not checked.")
-            return ""
 
-    subject = _validated_subject(config, title, pr)
-    return "" if validate_only or not lands_squash else subject
+async def _merge_lands_squash(config: ProjectConfig, method: str) -> bool:
+    """Whether a merge by *method* lands the PR title as its subject, or exit 3 when "auto" cannot tell."""
+    from sova.git.merge import squash_is_sole_merge_method
+
+    if method == "auto":
+        sole_squash = await squash_is_sole_merge_method(repo=config.github_repo, github_user=config.github_user)
+        if sole_squash is None:
+            # Not knowing the allowed methods must not read as "several methods": the title would then go
+            # unchecked although the merge may yet squash it.
+            console.print(
+                f"[red]Could not read the allowed merge methods of {escape(config.github_repo)}: "
+                "merge_method is auto, so it is unknown whether the merge is a squash.[/red]"
+            )
+            raise typer.Exit(code=MERGE_SUBJECT_CHECK_FAILED)
+        if not sole_squash:
+            console.print(
+                "merge_method is auto and the repository does not allow squash alone: the title is not "
+                "checked (a rebase or merge commit lands no PR-title subject, and several allowed methods "
+                "stop `sova pr merge`)."
+            )
+        return sole_squash
+    if method != "squash":
+        console.print(f"merge_method is {method}, which lands no PR-title subject: the title is not checked.")
+        return False
+    return True
 
 
 def _validated_subject(config: ProjectConfig, title: str, pr: int) -> str:
