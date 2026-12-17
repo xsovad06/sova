@@ -26,7 +26,7 @@ from sova.git.pr import (
 from sova.utils.shell import ShellResult
 from sova.work.state import WorkItemState
 
-pytestmark = pytest.mark.usefixtures("no_launch_gh")
+pytestmark = pytest.mark.usefixtures("no_launch_gh", "migrated_db_from_template")
 
 
 def _status(state: str) -> PRStatus:

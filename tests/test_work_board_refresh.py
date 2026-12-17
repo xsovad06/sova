@@ -1596,3 +1596,6 @@ class TestSeveralResponseHeads:
         assert head.startswith("HTTP/2.0 200")
         assert 'Etag: "z"' in head
         assert body == "[]"
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

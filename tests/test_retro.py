@@ -810,3 +810,6 @@ class TestRetroNoRuleInForceCli:
         # Only PR 11, reviewed after the rule was committed, reaches the classifier (whose reply is unparseable).
         assert len(self.provider.calls) == 1 and "#11" in result.stderr
         assert self._rows() == []
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

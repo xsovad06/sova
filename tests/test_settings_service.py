@@ -12,6 +12,8 @@ import pytest
 from sova.settings.store import _cast_value, _is_masked_secret, _validate_value_type
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
+
 
 class TestIsMaskedSecret:
     def test_bullets_only_is_masked(self) -> None:

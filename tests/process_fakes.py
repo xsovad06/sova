@@ -10,16 +10,19 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import textwrap
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from sova.ipc.control import TerminationRecord
 from sova.ipc.runtime import AgentRuntime
@@ -225,10 +228,10 @@ NO_BACKGROUND_MAINTENANCE = {
 }
 
 
-def disable_background_maintenance(repo: Path) -> None:
+def disable_background_maintenance(repo: Path, env: Mapping[str, str] | None = None) -> None:
     """Write ``gc.auto=0`` and ``maintenance.auto=false`` into *repo*'s own config."""
-    git(repo, "config", "gc.auto", "0")
-    git(repo, "config", "maintenance.auto", "false")
+    git(repo, "config", "gc.auto", "0", env=env)
+    git(repo, "config", "maintenance.auto", "false", env=env)
 
 
 def add_origin(root: Path, bare: Path) -> Path:
@@ -237,6 +240,127 @@ def add_origin(root: Path, bare: Path) -> Path:
     git(root, "remote", "add", "origin", str(bare))
     git(root, "push", "-q", "-u", "origin", "main")
     return bare
+
+
+# A template build: ``build(root, env)`` makes its repositories under *root*, passing *env* to every subprocess.
+GitBuild = Callable[[Path, Mapping[str, str]], object]
+# Bound at import, before any test can patch ``subprocess.run``: ``assert_sane()`` must see real git output.
+_real_subprocess_run = subprocess.run
+
+
+def tree_snapshot(root: Path) -> list[tuple[str, int, int]]:
+    """Every file under *root* as ``(relative path, size, mtime_ns)``: equal snapshots mean nothing was written."""
+    return sorted(
+        (str(path.relative_to(root)), stat.st_size, stat.st_mtime_ns)
+        for path in root.rglob("*")
+        if not path.is_symlink() and path.is_file() and (stat := path.stat())
+    )
+
+
+class GitTemplates:
+    """Git trees built once per xdist worker and copied per test, so a test pays one copy instead of the git calls.
+
+    ``tests/conftest.py`` hands over the worker's ``tmp_path_factory`` and the fixed build environment
+    (``TEMPLATE_BUILD_ENV``) at session start, so every template lives in that worker's own temporary directory,
+    never in the repository's working tree, and no two workers share one. A build gets that environment as an
+    explicit mapping, which every subprocess it starts must take as ``env=``: ``os.environ`` is never touched, so
+    the requesting test's environment cannot reach the build. A build still runs in-process, so a patch the test
+    holds (a mocked ``subprocess.run``, say) could reach it; ``assert_sane()`` then fails the build loudly instead
+    of handing an empty template to every later test. At session end ``assert_unchanged()`` fails if any test
+    wrote into a template.
+    """
+
+    factory: pytest.TempPathFactory | None = None
+    environ: Mapping[str, str] | None = None
+    # Keyed by the build function and the extra environment it ran under: (template root, its snapshot).
+    built: dict[tuple[GitBuild, tuple[tuple[str, str], ...]], tuple[Path, list]] = {}
+
+    @classmethod
+    def path_for(cls, build: GitBuild, env: Mapping[str, str] | None = None) -> Path:
+        """The tree ``build(root, build_env)`` made in an empty directory, built the first time this worker asks.
+
+        ``build_env`` is the session's build environment with background git maintenance off
+        (``NO_BACKGROUND_MAINTENANCE``) and *env* on top, whatever the calling test has set; each distinct *env*
+        gets its own template.
+        """
+        extra = tuple(sorted((env or {}).items()))
+        key = (build, extra)
+        if key not in cls.built:
+            assert cls.factory is not None and cls.environ is not None, "tests/conftest.py sets these at session start"
+            root = cls.factory.mktemp(f"git-template-{build.__name__.strip('_')}")
+            build_env = {**cls.environ, **NO_BACKGROUND_MAINTENANCE, **dict(extra)}
+            build(root, build_env)
+            assert_sane(root, build_env)
+            cls.built[key] = (root, tree_snapshot(root))
+        return cls.built[key][0]
+
+    @classmethod
+    def assert_unchanged(cls) -> None:
+        changed = [str(root) for root, snapshot in cls.built.values() if tree_snapshot(root) != snapshot]
+        assert changed == [], f"a test wrote into the shared git template(s) {changed}; copy it instead"
+
+
+def _git_dirs(root: Path) -> list[Path]:
+    """Every git directory under *root*: a work tree's ``.git`` or a bare repository."""
+    return [
+        head.parent
+        for head in root.rglob("HEAD")
+        if (head.parent / "objects").is_dir() and (head.parent / "config").is_file()
+    ]
+
+
+def assert_sane(root: Path, env: Mapping[str, str]) -> None:
+    """Fail unless *root* holds git repositories with real history: a work tree's HEAD resolves, a bare repository
+    holds a ref. Runs git through the ``subprocess.run`` bound at import, so a test's mock of it cannot vouch for
+    a template its mock built."""
+    git_dirs = _git_dirs(root)
+    assert git_dirs, f"git template {root} holds no repository; was its build mocked?"
+    for git_dir in git_dirs:
+        probe = ["rev-parse", "--verify", "HEAD"] if git_dir.name == ".git" else ["for-each-ref", "--count=1"]
+        result = _real_subprocess_run(
+            ["git", f"--git-dir={git_dir}", *probe], env=dict(env), capture_output=True, text=True, check=False
+        )
+        assert result.returncode == 0 and result.stdout.strip(), (
+            f"git template repository {git_dir} has no history (exit {result.returncode}): {result.stderr}"
+        )
+
+
+def copy_git_tree(template: Path, dest: Path) -> Path:
+    """Copy the git repositories under *template* to *dest* and make the copy stand on its own.
+
+    Each repository's ``config`` gets every absolute path into the template (a remote URL, say) rewritten to the
+    copy, so no git call in a test can reach the template; each work tree's index is refreshed, since the copied
+    files have new inodes and ctimes and plumbing would otherwise report them stat-dirty. A template must hold no
+    linked worktree: its ``.git/worktrees`` metadata points back at the template's path.
+    """
+    shutil.copytree(template, dest, symlinks=True, dirs_exist_ok=True)
+    for git_dir in _git_dirs(dest):
+        assert not (git_dir / "worktrees").exists(), f"git template {template} holds a linked worktree"
+        config = git_dir / "config"
+        config.write_text(config.read_text(encoding="utf-8").replace(str(template), str(dest)), encoding="utf-8")
+        if git_dir.name == ".git":
+            refresh = subprocess.run(
+                ["git", "update-index", "-q", "--refresh"],
+                cwd=git_dir.parent,
+                env={**os.environ, **NO_BACKGROUND_MAINTENANCE},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            # -q: a file that really differs is not an error, so a non-zero exit means the index itself failed.
+            assert refresh.returncode == 0, f"refreshing the copied index in {git_dir.parent} failed: {refresh.stderr}"
+    return dest
+
+
+def copy_git_template(build: GitBuild, dest: Path, env: Mapping[str, str] | None = None) -> Path:
+    """Give *dest* its own copy of the tree ``build(root, build_env)`` makes, built once per worker (``GitTemplates``).
+
+    Use it for a repository many tests start from unchanged. ``build`` runs the git commands the per-test setup
+    ran, each with ``env=build_env`` (the session's fixed build environment plus *env*, an identity the build
+    needs, say), never the calling test's environment, so which test asks first cannot change the commits;
+    anything a test changes it changes in its own copy.
+    """
+    return copy_git_tree(GitTemplates.path_for(build, env), dest)
 
 
 def send_signal_when(sig: signal.Signals, condition: Callable[[], bool], *, timeout: float = 20.0) -> threading.Event:
@@ -263,8 +387,11 @@ def send_signal_when(sig: signal.Signals, condition: Callable[[], bool], *, time
     return cancelled
 
 
-def git(cwd: Path, *args: str) -> str:
-    """Run a real git command in *cwd*, failing the test on a non-zero exit."""
+def git(cwd: Path, *args: str, env: Mapping[str, str] | None = None) -> str:
+    """Run a real git command in *cwd*, failing the test on a non-zero exit.
+
+    Isolated from the developer's git config with a fixed identity; only ``PATH`` comes from outside, from *env*
+    when given (a template build's environment) and ``os.environ`` otherwise."""
     result = subprocess.run(
         ["git", *args],
         cwd=cwd,
@@ -272,7 +399,7 @@ def git(cwd: Path, *args: str) -> str:
         text=True,
         check=True,
         env={
-            "PATH": os.environ["PATH"],
+            "PATH": (env if env is not None else os.environ)["PATH"],
             "HOME": str(cwd),
             "GIT_AUTHOR_NAME": "Test",
             "GIT_AUTHOR_EMAIL": "test@example.com",
@@ -287,47 +414,57 @@ def git(cwd: Path, *args: str) -> str:
 
 
 def init_git_project(root: Path) -> Path:
-    """Create a real git repository with one commit on ``main`` and return its root."""
+    """Create a real git repository with one commit on ``main`` and return its root (a copy of a template)."""
     root.mkdir(parents=True, exist_ok=True)
-    git(root, "init", "-q", "-b", "main")
+    return copy_git_template(_build_git_project, root)
+
+
+def _build_git_project(root: Path, env: Mapping[str, str]) -> Path:
+    git(root, "init", "-q", "-b", "main", env=env)
     # Repo-local identity: commands under test run git in-process (a rebase needs a committer) and CI runners
     # have no global user.name/user.email, unlike a developer machine.
-    git(root, "config", "user.name", "Test")
-    git(root, "config", "user.email", "test@example.com")
-    disable_background_maintenance(root)
+    git(root, "config", "user.name", "Test", env=env)
+    git(root, "config", "user.email", "test@example.com", env=env)
+    disable_background_maintenance(root, env)
     (root / "README.md").write_text("# project\n", encoding="utf-8")
-    git(root, "add", "README.md")
-    git(root, "commit", "-q", "-m", "chore(docs): initial commit")
+    git(root, "add", "README.md", env=env)
+    git(root, "commit", "-q", "-m", "chore(docs): initial commit", env=env)
     return root
 
 
-def _commit_file(cwd: Path, name: str) -> None:
+def _commit_file(cwd: Path, name: str, env: Mapping[str, str] | None = None) -> None:
     (cwd / name).write_text(f"{name}\n", encoding="utf-8")
-    git(cwd, "add", name)
-    git(cwd, "commit", "-q", "-m", f"chore(core): {name}")
+    git(cwd, "add", name, env=env)
+    git(cwd, "commit", "-q", "-m", f"chore(core): {name}", env=env)
 
 
 def init_pr_repo(tmp_path: Path) -> Path:
     """A project on ``main`` pushed to a bare ``origin``, with PR branches ``feat/old`` and ``feat/new`` (one commit
-    each) and ``feat/empty`` (none of its own), for the PR checkout checks of issue #1666. Returns the project."""
+    each) and ``feat/empty`` (none of its own), for the PR checkout checks of issue #1666. Returns the project.
+
+    Built once per xdist worker and copied (``copy_git_template``); ``add_worktree`` stays per test."""
+    return copy_git_template(_build_pr_repo, tmp_path) / "project"
+
+
+def _build_pr_repo(tmp_path: Path, env: Mapping[str, str]) -> Path:
     project = tmp_path / "project"
     project.mkdir()
-    git(project, "init", "-q", "-b", "main")
+    git(project, "init", "-q", "-b", "main", env=env)
     # Repo-local config: SOVA runs git in-process with the real environment.
-    git(project, "config", "user.email", "test@example.com")
-    git(project, "config", "user.name", "Test User")
-    git(project, "config", "commit.gpgsign", "false")
-    git(project, "config", "core.hooksPath", "/dev/null")
-    disable_background_maintenance(project)
-    _commit_file(project, "base.txt")
+    git(project, "config", "user.email", "test@example.com", env=env)
+    git(project, "config", "user.name", "Test User", env=env)
+    git(project, "config", "commit.gpgsign", "false", env=env)
+    git(project, "config", "core.hooksPath", "/dev/null", env=env)
+    disable_background_maintenance(project, env)
+    _commit_file(project, "base.txt", env)
     for branch in ("feat/old", "feat/new"):
-        git(project, "checkout", "-q", "-b", branch, "main")
-        _commit_file(project, f"{branch.split('/')[1]}.txt")
-    git(project, "branch", "feat/empty", "main")
-    git(project, "checkout", "-q", "main")
-    git(tmp_path, "init", "-q", "--bare", "origin.git")
-    git(project, "remote", "add", "origin", str(tmp_path / "origin.git"))
-    git(project, "push", "-q", "origin", "main", "feat/old", "feat/new", "feat/empty")
+        git(project, "checkout", "-q", "-b", branch, "main", env=env)
+        _commit_file(project, f"{branch.split('/')[1]}.txt", env)
+    git(project, "branch", "feat/empty", "main", env=env)
+    git(project, "checkout", "-q", "main", env=env)
+    git(tmp_path, "init", "-q", "--bare", "origin.git", env=env)
+    git(project, "remote", "add", "origin", str(tmp_path / "origin.git"), env=env)
+    git(project, "push", "-q", "origin", "main", "feat/old", "feat/new", "feat/empty", env=env)
     return project
 
 

@@ -34,7 +34,7 @@ from tests.core_helpers import DummyStep, _make_ctx, _sova_commit_config
 
 # Every test in this module runs against the shared per-worker in-memory DB
 # (see ``tests/conftest.py:reset_db_rows``).
-pytestmark = pytest.mark.usefixtures("reset_db_rows")
+pytestmark = pytest.mark.usefixtures("reset_db_rows", "migrated_db_from_template")
 
 
 # ---------------------------------------------------------------------------
