@@ -16,6 +16,8 @@ from httpx import ASGITransport, AsyncClient
 
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
+
 
 @pytest.fixture
 async def startup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[AsyncClient, Path]]:

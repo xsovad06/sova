@@ -14,7 +14,7 @@ from unittest.mock import patch
 import pytest
 from typer.testing import CliRunner
 
-pytestmark = pytest.mark.usefixtures("_dispose_project_engines")
+pytestmark = pytest.mark.usefixtures("_dispose_project_engines", "migrated_db_from_template")
 
 runner = CliRunner()
 

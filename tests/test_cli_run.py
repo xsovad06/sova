@@ -28,7 +28,7 @@ from sova.db.models import StepExecution, TaskRun
 from sova.db.session import get_session, init_db
 from tests.process_fakes import FakeGh, send_signal_when
 
-pytestmark = pytest.mark.usefixtures("no_cli_provider_init", "quiet_logs")
+pytestmark = pytest.mark.usefixtures("no_cli_provider_init", "quiet_logs", "migrated_db_from_template")
 
 runner = CliRunner()
 

@@ -11,6 +11,7 @@ import os
 import stat
 import subprocess
 import tomllib
+from collections.abc import Mapping
 from fnmatch import fnmatch
 from importlib.resources import files
 from pathlib import Path
@@ -23,6 +24,7 @@ from sova.cli.app import app
 from sova.config.models import DEFAULT_COMMIT_SCOPES
 from sova.git import pr_phases
 from sova.git.worktree import GCResult
+from tests.process_fakes import copy_git_template
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO_ROOT / "sova" / "git" / "scripts"
@@ -91,21 +93,52 @@ def _executable(path: Path, text: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
+def _git(cwd: Path, *args: str, env: Mapping[str, str] | None = None) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True, env=dict(env) if env is not None else None
+    ).stdout.strip()
+
+
+def _commit(cwd: Path, message: str, env: Mapping[str, str] | None = None) -> str:
+    _git(cwd, "add", "-A", env=env)
+    _git(cwd, "commit", "-q", "-m", message, env=env)
+    return _git(cwd, "rev-parse", "HEAD", env=env)
+
+
+# Isolated from the developer's git config, with a fixed identity: every test runs under it, and so does the
+# template build, which therefore makes the same commits whichever test asks for it first.
+_GIT_ENV = {
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_SYSTEM": os.devnull,
+    "GIT_AUTHOR_NAME": "Test",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "Test",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+}
+
+
+def _build_origin_and_primary(root: Path, env: Mapping[str, str]) -> None:
+    """A bare `origin.git` and its clone `primary`, whose main carries a live and a dead guard, pushed."""
+    _git(root, "init", "-q", "--bare", "-b", "main", str(root / "origin.git"), env=env)
+    primary = root / "primary"
+    _git(root, "clone", "-q", str(root / "origin.git"), str(primary), env=env)
+    _git(primary, "checkout", "-q", "-b", "main", env=env)
+    _git(primary, "config", "user.email", "test@example.com", env=env)
+    (primary / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    (primary / "keep.txt").write_text("keep\n", encoding="utf-8")
+    (primary / "invariants").mkdir()
+    _executable(primary / "invariants" / "silent-revert-guard.sh", LIVE_GUARD)
+    _executable(primary / "invariants" / "dead.sh", DEAD_GUARD)
+    _commit(primary, "chore(core): base", env)
+    _git(primary, "push", "-q", "origin", "main", env=env)
+
+
 class Fixture:
     """A primary clone of a bare origin whose main carries a live and a dead guard; `gh` and `python3` are fakes."""
 
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.monkeypatch = monkeypatch
-        for key, value in {
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_SYSTEM": os.devnull,
-            "GIT_AUTHOR_NAME": "Test",
-            "GIT_AUTHOR_EMAIL": "test@example.com",
-            "GIT_COMMITTER_NAME": "Test",
-            "GIT_COMMITTER_EMAIL": "test@example.com",
-            "FAKE_BASE": "main",
-            "FAKE_ALLOWED": SQUASH_ONLY,
-        }.items():
+        for key, value in {**_GIT_ENV, "FAKE_BASE": "main", "FAKE_ALLOWED": SQUASH_ONLY}.items():
             monkeypatch.setenv(key, value)
         monkeypatch.setenv("SOVA_GITHUB_REPO", "o/r")
         monkeypatch.setenv("SOVA_GITHUB_USER", GH_USER)
@@ -117,31 +150,17 @@ class Fixture:
         # The CLI resolves the loaded merge_method ("auto" here) to FAKE_ALLOWED's one method, which decides the replay.
         _executable(bin_dir / "python3", "#!/usr/bin/env bash\nexit 1\n")
         monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(tmp_path / "origin.git")], check=True)
-        self.dir = tmp_path / "primary"
-        subprocess.run(
-            ["git", "clone", "-q", str(tmp_path / "origin.git"), str(self.dir)], check=True, capture_output=True
-        )
-        self.git("checkout", "-q", "-b", "main")
-        self.git("config", "user.email", "test@example.com")
-        self.write("a.txt", "one\ntwo\n")
-        self.write("keep.txt", "keep\n")
-        (self.dir / "invariants").mkdir()
-        _executable(self.dir / "invariants" / "silent-revert-guard.sh", LIVE_GUARD)
-        _executable(self.dir / "invariants" / "dead.sh", DEAD_GUARD)
-        self.commit("chore(core): base")
-        self.git("push", "-q", "origin", "main")
+        # The git state below is built once per xdist worker, under the same git environment, and copied here.
+        self.dir = copy_git_template(_build_origin_and_primary, tmp_path, env=_GIT_ENV) / "primary"
 
     def git(self, *args: str) -> str:
-        return subprocess.run(["git", *args], cwd=self.dir, check=True, capture_output=True, text=True).stdout.strip()
+        return _git(self.dir, *args)
 
     def write(self, name: str, text: str) -> None:
         (self.dir / name).write_text(text, encoding="utf-8")
 
     def commit(self, message: str) -> str:
-        self.git("add", "-A")
-        self.git("commit", "-q", "-m", message)
-        return self.git("rev-parse", "HEAD")
+        return _commit(self.dir, message)
 
     def open_pr(self, change: str) -> str:
         """Commit *change* on a PR branch off main, publish it as refs/pull/7/head and return its head."""

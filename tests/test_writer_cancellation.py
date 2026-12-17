@@ -24,6 +24,8 @@ from sova.db.session import get_session, init_db_for_project
 from sova.monitoring.models import ResourceSample, ResourceSummary
 from sova.monitoring.writer import ResourceWriter
 
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
+
 # Cancel points spanning the INSERT/COMMIT window. The pre-fix code stranded
 # the write lock on most of these; any single stranded lock is a hard failure.
 _CANCEL_DELAYS = (0.001, 0.002, 0.004, 0.006, 0.010)

@@ -36,7 +36,7 @@ from sova.runs.validation import (
 from sova.supervisor.dependency_graph import DependencyGraph
 from tests.conftest import csrf_request_headers as _csrf_request_headers
 
-pytestmark = pytest.mark.usefixtures("no_pr_head_gh")
+pytestmark = pytest.mark.usefixtures("no_pr_head_gh", "migrated_db_from_template")
 
 _BLOCKED = {
     "code": "suitability_blocked",

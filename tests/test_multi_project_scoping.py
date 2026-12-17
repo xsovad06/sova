@@ -24,7 +24,7 @@ from sova.db.session import get_session
 from sova.runs import mcp_token
 from tests.conftest import csrf_request_headers
 
-pytestmark = pytest.mark.usefixtures("_dispose_project_engines")
+pytestmark = pytest.mark.usefixtures("_dispose_project_engines", "migrated_db_from_template")
 
 _TOKEN = "hub-telemetry-token"
 _TOML = '[project]\ngithub_repo = "test/repo"\ngithub_user = "testuser"\n\n[a2a]\nenabled = true\n'
