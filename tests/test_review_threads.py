@@ -3130,3 +3130,6 @@ class TestDecisionsSurviveAnUnrelatedLaterChange:
 
         assert valid == []
         assert "validate" not in pending["thread:T1"]
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

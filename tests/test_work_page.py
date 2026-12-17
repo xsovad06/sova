@@ -3435,3 +3435,6 @@ class TestPhoneBoard:
         next_stage = board[board.index("if (stage === 'next') {") : board.index("} else if (stage === 'queued')")]
         assert "_startBtn(entry" in next_stage
         assert "'work-queue'" in next_stage
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

@@ -2727,3 +2727,6 @@ class TestGetReadyTasksPrecomputedSuitabilities:
         graph = DependencyGraph([task1, task2])
         ready = graph.get_ready_tasks({1: Suitability(mode=SuitabilityMode.AUTONOMOUS)})
         assert ready == [1]
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

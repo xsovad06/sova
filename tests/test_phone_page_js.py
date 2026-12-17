@@ -1395,3 +1395,6 @@ class TestPush:
         line = next(row for row in template.splitlines() if 'id="phone-push"' in row)
         assert "role=" not in line
         assert "aria-live" not in line
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

@@ -29,7 +29,7 @@ from tests.process_fakes import FakeAgentProcess, FakeAgentRuntime, FakeGh, add_
 # background task touching the DB when its event loop closes (the real
 # ``start_agent()`` calls in ``TestDuplicateAgentPrevention``) can invalidate the
 # shared connection; the next test's sweep recreates the schema.
-pytestmark = pytest.mark.usefixtures("reset_db_rows", "no_pr_head_gh")
+pytestmark = pytest.mark.usefixtures("reset_db_rows", "no_pr_head_gh", "migrated_db_from_template")
 
 
 # ---------------------------------------------------------------------------

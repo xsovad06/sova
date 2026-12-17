@@ -7250,3 +7250,6 @@ class TestClaudeCodeListAvailableModels:
             assert args[tools_idx + 1] == ""
             assert "--system-prompt" in args
             assert kwargs["cwd"] == Path.home() / ".cache" / "sova" / "isolated-cwd"
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

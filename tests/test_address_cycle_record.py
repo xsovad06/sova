@@ -45,7 +45,7 @@ from sova.utils.shell import ShellResult
 from tests.core_helpers import empty_review_snapshot
 
 # The address-review step reads the PR head before it collects the findings.
-pytestmark = pytest.mark.usefixtures("stub_pr_head")
+pytestmark = pytest.mark.usefixtures("stub_pr_head", "migrated_db_from_template")
 
 _PENDING_CI = HeadCiState(PENDING)
 

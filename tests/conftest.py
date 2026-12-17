@@ -55,6 +55,34 @@ pytest_plugins = ["pytester", "tests.duration_budget", "tests.patch_target_guard
 # _no_real_side_effects refuses. Its bundled copy is what every test prices against anyway.
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
+# The environment every per-worker template (a git tree, the migrated database) is built under: taken at import,
+# before any fixture or test changes os.environ, so whichever test first needs a template cannot shape it. Stripped
+# of what the autouse isolation fixtures strip from every test (the launching repository's git location, SOVA_*).
+TEMPLATE_BUILD_ENV = {
+    key: value for key, value in os.environ.items() if key not in GIT_LOCATION_VARS and not key.startswith("SOVA_")
+}
+
+
+def private_home_env(base: dict[str, str], home: Path) -> dict[str, str]:
+    """*base* with HOME and every XDG base directory under *home*, so a template build never reads or writes the
+    developer's real ``~/.config/sova``, caches or logs (it runs outside every autouse isolation fixture).
+
+    ``PYTHONUSERBASE`` stays the real one, so an interpreter whose packages (sova itself, alembic) are a ``--user``
+    install still imports them; nothing is written there.
+    """
+    import site
+
+    return {
+        **base,
+        "PYTHONUSERBASE": base.get("PYTHONUSERBASE", site.getuserbase()),
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+    }
+
+
 # ``SOVA_DATABASE_URL`` is set deliberately by several test modules (at import
 # time) to route ORM access to an in-memory SQLite DB, so it must survive the
 # env-isolation fixture below. ``SOVA_TEST_POSTGRES_URL`` is no config key: it opts the
@@ -1308,6 +1336,145 @@ async def _dispose_project_engines(tmp_path: Path) -> AsyncIterator[None]:
         db_session._session_factory = None
 
 
+# Run by _migrated_db_template in a fresh interpreter, so no patch, mocked logger or env change a test holds can
+# reach the build. Records each alembic ``command.upgrade`` that returned, so the parent can tell a real migration
+# run from the create_all fallback; the result is the last stdout line (a log line may precede it).
+_MIGRATED_TEMPLATE_SCRIPT = """
+import asyncio, json, sys
+from pathlib import Path
+from alembic import command
+from sqlalchemy.ext.asyncio import create_async_engine
+import sova.db.session as dbs
+
+project = Path(sys.argv[1])
+upgrades = []
+real_upgrade = command.upgrade
+
+def upgrade(config, revision, *args, **kwargs):
+    real_upgrade(config, revision, *args, **kwargs)
+    upgrades.append(revision)
+
+async def build():
+    engine = create_async_engine(f"sqlite+aiosqlite:///{project / 'sova.db'}")
+    command.upgrade = upgrade
+    try:
+        await dbs._run_migrations(engine, project)
+    finally:
+        command.upgrade = real_upgrade
+        await engine.dispose()
+
+asyncio.run(build())
+print(json.dumps({"upgrades": upgrades, "session_module": dbs.__file__}))
+"""
+
+
+@pytest.fixture(scope="session")
+def _migrated_db_template(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """The SQLite file the real ``_run_migrations()`` brought to head, built once per xdist worker.
+
+    Built in the fixture body, in a subprocess under ``TEMPLATE_BUILD_ENV``, so the test that first requests it
+    (and whatever it patched) cannot change how it is built; only a worker that uses it pays for the migrations.
+    The build must have gone through alembic's ``command.upgrade`` and stamped the script head, never the
+    create_all fallback. Only ``migrated_db_from_template`` reads it, and only to copy it: no engine opens the
+    template after it is built, so no test can change it, which the session-end snapshot comparison checks.
+    """
+    import sqlite3
+    from contextlib import closing
+
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    from tests.process_fakes import tree_snapshot
+
+    project = tmp_path_factory.mktemp("migrated-db-template")
+    template = project / "sova.db"
+    home = tmp_path_factory.mktemp("migrated-db-template-home")
+    result = subprocess.run(
+        [sys.executable, "-c", _MIGRATED_TEMPLATE_SCRIPT, str(project)],
+        # The repository root first on sys.path, so a worktree's run migrates with its own sova, not the install's.
+        cwd=Path(__file__).resolve().parent.parent,
+        env=private_home_env(TEMPLATE_BUILD_ENV, home),
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert result.returncode == 0, f"building the migrated database template failed: {result.stderr}"
+    built = json.loads(result.stdout.strip().splitlines()[-1])
+    assert built["upgrades"] == ["head"], f"the template was not built by alembic command.upgrade: {built}"
+    assert Path(built["session_module"]).resolve() == Path(_dbs.__file__).resolve(), built
+    # A closed database: a -wal, -shm or -journal sibling left behind would mean the copy misses committed pages.
+    leftovers = sorted(p.name for p in project.iterdir() if p.name not in {"sova.db", "sova.db.migrate.lock"})
+    assert leftovers == [], f"migrated database template left {leftovers} beside it"
+    written = sorted(str(p.relative_to(home)) for p in home.rglob("*") if not p.is_dir())
+    assert written == [], f"building the migrated database template wrote {written} outside its project"
+    head = ScriptDirectory.from_config(Config(str(Path(_dbs.__file__).parent / "alembic.ini"))).get_current_head()
+    # immutable=1: the read takes no lock and creates no -shm or -journal file beside the template.
+    with closing(sqlite3.connect(f"file:{template}?mode=ro&immutable=1", uri=True)) as conn:
+        versions = [row[0] for row in conn.execute("SELECT version_num FROM alembic_version")]
+    assert versions == [head], f"migrated database template is at {versions}, the scripts' head is {head}"
+    snapshot = tree_snapshot(project)
+    yield template
+    assert tree_snapshot(project) == snapshot, "a test wrote into the migrated database template"
+
+
+@pytest.fixture
+def migrated_db_from_template(_migrated_db_template: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every new SQLite database this test opens from a copy of the migrated template.
+
+    Running all migrations on a fresh file takes seconds; the same ``_run_migrations()`` call on a copy of a
+    database already at head takes its fast path. The copy is made where the real code would build the schema: an
+    empty or missing file about to be migrated. So a test still sees no database file until the code under test
+    opens one, a database that already holds tables is migrated for real, and every test gets its own copy. Never
+    use it in a test about the migrations themselves (``tests/test_db.py``).
+    """
+    real_run_migrations = _dbs._run_migrations
+
+    async def run_migrations(engine: Any, project_dir: Path | None = None) -> bool:
+        db_path = _dbs._get_db_path_from_url(str(engine.url))
+        if db_path is None or not _is_new_database(db_path):
+            return await real_run_migrations(engine, project_dir)
+        # No connection may outlive the file's bytes changing under it; the pool reconnects on next use. Disposed
+        # before the check-and-copy below, which has no await in it, so no other coroutine can interleave.
+        await engine.dispose()
+        if not _copy_migrated_template(_migrated_db_template, db_path):
+            return await real_run_migrations(engine, project_dir)
+        await real_run_migrations(engine, project_dir)
+        # What a fresh build returns: the schema was created for this file (callers ignore it, but stay honest).
+        return True
+
+    monkeypatch.setattr(_dbs, "_run_migrations", run_migrations)
+
+
+def _is_new_database(db_path: Path) -> bool:
+    """A missing or empty file: the case where ``_run_migrations()`` would build the whole schema."""
+    try:
+        return db_path.stat().st_size == 0
+    except FileNotFoundError:
+        return True
+
+
+def _copy_migrated_template(template: Path, db_path: Path) -> bool:
+    """Write *template*'s bytes into *db_path* if it is still new, owner-only; True when the copy was made.
+
+    Synchronous on purpose (no await between the check and the copy). A missing parent directory is left for the
+    real code to handle, and a file another thread or process created meanwhile is copied into only while it is
+    still empty.
+    """
+    if not db_path.parent.is_dir():
+        return False
+    try:
+        # Owner-only, as the real code secures a database file before opening it.
+        os.close(os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except FileExistsError:
+        pass
+    if db_path.stat().st_size != 0:
+        return False
+    # copyfile writes into the existing file, keeping its mode.
+    shutil.copyfile(template, db_path)
+    return True
+
+
 @pytest.fixture
 async def reset_db_rows(_shared_test_db_engine: tuple, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
     """Delete every row from every table so each test starts with an empty, migrated schema.
@@ -2389,6 +2556,22 @@ class InvariantRepo:
             capture_output=True,
             text=True,
         )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _git_templates_dir(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Point ``process_fakes.GitTemplates`` at this worker's temporary directory and the fixed build environment.
+
+    Building waits for first use, and runs under ``TEMPLATE_BUILD_ENV``, not the requesting test's environment. At
+    session end every template this worker built must be byte for byte as built: a test that wrote into one
+    would have handed its changes to every later test that copied it.
+    """
+    from tests.process_fakes import GitTemplates
+
+    GitTemplates.factory = tmp_path_factory
+    GitTemplates.environ = TEMPLATE_BUILD_ENV
+    yield
+    GitTemplates.assert_unchanged()
 
 
 @pytest.fixture(scope="session")

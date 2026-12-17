@@ -23,7 +23,7 @@ from sova.db.models import ConversationProposal
 from sova.db.session import get_session
 from tests.conversation_helpers import FakeProcess, FakeRuntime, drop_live_turns
 
-pytestmark = pytest.mark.usefixtures("reset_db_rows")
+pytestmark = pytest.mark.usefixtures("reset_db_rows", "migrated_db_from_template")
 
 _START = {"kind": "start_run", "params": {"issue": 42}, "reason": "The issue waits with nothing running"}
 

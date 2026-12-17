@@ -473,3 +473,6 @@ class TestRebaseVerificationIntegration:
         assert result.conflicts_resolved == 1
         assert cost == Decimal("0.01")
         assert mock_llm.await_count == 1
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

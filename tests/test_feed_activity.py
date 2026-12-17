@@ -27,7 +27,7 @@ from sova.db.models import FeedEventRecord, StepExecution, TaskRun
 from sova.db.session import get_session
 from sova.work.state import HistoryState, history_state_color
 
-pytestmark = pytest.mark.usefixtures("reset_db_rows")
+pytestmark = pytest.mark.usefixtures("reset_db_rows", "migrated_db_from_template")
 
 NOW = datetime(2026, 11, 23, 12, 0, tzinfo=timezone.utc)
 MERGED = {"merged": True}

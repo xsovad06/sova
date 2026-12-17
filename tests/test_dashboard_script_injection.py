@@ -850,3 +850,6 @@ class TestInnerHtmlRatchet:
     def test_setup_breadcrumb_only_offers_reachable_ancestors(self) -> None:
         source = page_source("setup")
         assert "data.root" in source
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

@@ -32,6 +32,8 @@ from sova.config.models import (
     WorktreeConfig,
 )
 
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
+
 
 def test_default_config() -> None:
     """Default config has sensible values."""

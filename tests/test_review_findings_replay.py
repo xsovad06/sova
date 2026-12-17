@@ -1100,3 +1100,6 @@ class TestUnfamiliarReviewerDecisions:
         assert "| Declined: The date is correct: the schema was cached on 2026-12-04. |" in summary
         assert ctx.address_summary_posted
         assert result.success
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

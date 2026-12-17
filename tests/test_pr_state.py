@@ -2385,3 +2385,6 @@ class TestExtractLinkedIssuePrecedence:
 
     def test_handles_missing_fields(self) -> None:
         assert _extract_linked_issue({}, jira_keys=True) is None
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

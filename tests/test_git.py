@@ -4103,3 +4103,6 @@ class TestFindPRCachedMiss:
             result = await pr.find_pr_for_issue_checked("42", repo="acme/widgets", trust_cached_miss=False)
         assert result == found
         impl.assert_not_awaited()
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

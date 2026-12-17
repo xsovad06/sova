@@ -15,6 +15,8 @@ from tests.conftest import configure_test_logging
 
 runner = CliRunner()
 
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
+
 
 @pytest.fixture(autouse=True)
 def _log_to_stderr() -> Iterator[None]:

@@ -506,3 +506,6 @@ return {
         # The stepper loaded 70 from config, so minus sends 65; the read-back still answers 70 and is shown.
         assert out["sent"] == [{"key": "agent.max_issue_budget", "value": 65}]
         assert res["stText"] == "$70"
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

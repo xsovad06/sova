@@ -599,3 +599,6 @@ class TestQueueBindings:
         bar = template.index('id="filter-bar"')
         for dropdown in ("filter-state-dropdown", "filter-milestone-dropdown", "filter-label-dropdown"):
             assert template.index(f'id="{dropdown}"') > bar, dropdown
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

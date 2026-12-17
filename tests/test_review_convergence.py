@@ -458,3 +458,6 @@ class TestVerifyEvidence:
         details = handoff.call_args.args[1].details
         assert details["next_action"] != "address_review"
         assert details["pending_findings"][0]["severity"] == 2
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

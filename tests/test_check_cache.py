@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -22,21 +24,30 @@ from sova.core.check_cache import (
     snapshot_untracked,
 )
 from sova.utils.shell import ShellResult, run
+from tests.process_fakes import copy_git_template
 
 CHECK_CMD = "make check"
 
 
+def _build_repo(root: Path, env: Mapping[str, str]) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(("git", *args), cwd=root, check=True, capture_output=True, env=dict(env))
+
+    git("init")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test User")
+    git("config", "commit.gpgsign", "false")
+    (root / "file.txt").write_text("initial")
+    git("add", "file.txt")
+    git("commit", "-m", "initial")
+
+
 async def _init_repo(tmp_path: Path) -> None:
-    for argv in (
-        ("git", "init"),
-        ("git", "config", "user.email", "test@example.com"),
-        ("git", "config", "user.name", "Test User"),
-        ("git", "config", "commit.gpgsign", "false"),
-    ):
-        assert (await run(*argv, cwd=tmp_path)).success, argv
-    (tmp_path / "file.txt").write_text("initial")
-    assert (await run("git", "add", "file.txt", cwd=tmp_path)).success
-    assert (await run("git", "commit", "-m", "initial", cwd=tmp_path)).success
+    """Give ``tmp_path`` its own copy of a repository with ``file.txt`` committed under a local identity.
+
+    The repository is built once per xdist worker (six git calls) and copied per test (one).
+    """
+    copy_git_template(_build_repo, tmp_path)
 
 
 async def _set_origin_main(tmp_path: Path) -> None:

@@ -101,3 +101,6 @@ def test_uncommitted_changes_are_checked_too(invariant_repo: InvariantRepo) -> N
     invariant_repo.write(MODULE, "logger = logging.getLogger(__name__)\n")
     invariant_repo.git("add", "-N", MODULE)
     assert invariant_repo.run(SCRIPT).returncode == 1
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

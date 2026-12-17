@@ -770,3 +770,6 @@ class TestObservationMigration:
         mig = importlib.import_module("sova.db.migrations.versions.025_add_oversight_snapshot_json")
         assert mig.revision == "025"
         assert mig.down_revision == "024"
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

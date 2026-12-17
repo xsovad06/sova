@@ -31,7 +31,7 @@ from sova.ipc.runtime import AgentRuntime
 from sova.llm.models import CostSource, StreamEvent
 from tests.core_helpers import DummyStep, _make_ctx
 
-pytestmark = pytest.mark.usefixtures("reset_db_rows")
+pytestmark = pytest.mark.usefixtures("reset_db_rows", "migrated_db_from_template")
 
 SID = "01a2325b-f464-75c0-8c03-d0bc6773a6b4"
 SID_2 = "01a2325b-f464-75c0-8c03-d0bc6773a6b5"

@@ -479,3 +479,6 @@ class TestAutoMigration:
 
         cfg = load_config(tmp_path)
         assert cfg.github_repo == "user/repo"
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

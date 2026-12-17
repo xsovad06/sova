@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
 
-from tests.process_fakes import NO_BACKGROUND_MAINTENANCE
+from tests.process_fakes import NO_BACKGROUND_MAINTENANCE, copy_git_template
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "invariants" / "no-double-dash.sh"
@@ -31,33 +32,40 @@ _DD = " -" + "- "
 _DD_EOL = _DD.rstrip()  # the same marker with no trailing space, for end-of-line cases
 
 
-def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _git(
+    repo: Path, *args: str, check: bool = True, env: Mapping[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         capture_output=True,
         text=True,
         check=check,
-        env=_env(),
+        env=dict(env) if env is not None else _env(),
     )
 
 
 def _init_repo(tmp_path: Path) -> Path:
-    """Create a git repo with a bare origin and an initial commit on 'main'."""
+    """Give ``tmp_path`` its own git repo with a bare origin and an initial commit on 'main', copied from a
+    template built once per xdist worker."""
+    return copy_git_template(_build_repo, tmp_path) / "repo"
+
+
+def _build_repo(tmp_path: Path, env: Mapping[str, str]) -> Path:
     bare = tmp_path / "origin.git"
     bare.mkdir()
-    _git(bare, "init", "--bare", "-b", "main")
+    _git(bare, "init", "--bare", "-b", "main", env=env)
 
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-b", "main")
-    _git(repo, "config", "user.email", "test@test.com")
-    _git(repo, "config", "user.name", "Test")
-    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "init", "-b", "main", env=env)
+    _git(repo, "config", "user.email", "test@test.com", env=env)
+    _git(repo, "config", "user.name", "Test", env=env)
+    _git(repo, "remote", "add", "origin", str(bare), env=env)
     readme = repo / "README.md"
     readme.write_text("# Hello\n")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "init")
-    _git(repo, "push", "-u", "origin", "main")
+    _git(repo, "add", ".", env=env)
+    _git(repo, "commit", "-m", "init", env=env)
+    _git(repo, "push", "-u", "origin", "main", env=env)
     return repo
 
 

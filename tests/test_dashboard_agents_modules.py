@@ -5685,3 +5685,6 @@ class TestAgentsPageResponseSchemas:
         payload = await source(tmp_path) if callable(source) else source
         adapter = TypeAdapter(self._response_model(typed_routes_app, method, path))
         assert adapter.dump_python(adapter.validate_python(payload), mode="json") == jsonable_encoder(payload)
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

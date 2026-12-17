@@ -662,3 +662,6 @@ def test_a_retired_map_is_gone(name: str) -> None:
         str(p.relative_to(DASHBOARD_DIR)) for p in _client_sources() if pattern.search(p.read_text(encoding="utf-8"))
     ]
     assert not hits, f"{name} is back in {hits}: read the value's label and colour from window.SOVA_DISPLAY instead"
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

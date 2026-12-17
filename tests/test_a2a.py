@@ -29,7 +29,7 @@ def _cancel_auth_headers(project_dir, run_id: int) -> dict[str, str]:
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
-pytestmark = pytest.mark.usefixtures("reset_db_rows")
+pytestmark = pytest.mark.usefixtures("reset_db_rows", "migrated_db_from_template")
 
 
 @pytest.fixture

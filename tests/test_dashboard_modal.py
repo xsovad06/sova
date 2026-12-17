@@ -669,3 +669,6 @@ class TestTemplateModals:
         )
         assert _component_modal_ids(text, "sovaModalOpen") == {"a"}
         assert _component_modal_ids(text, "sovaModalClose") == {"b"}
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
