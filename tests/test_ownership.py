@@ -995,3 +995,6 @@ class TestBoardOwnershipFallbacks:
 )
 def test_is_bot_author(author: dict | str | None, expected: bool) -> None:
     assert is_bot_author(author) is expected
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

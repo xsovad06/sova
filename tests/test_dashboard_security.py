@@ -1096,3 +1096,6 @@ class TestStartupLogs:
         assert [e["event"] for e in logs if e["event"].startswith("dashboard.proxy_")] == [
             "dashboard.proxy_logins_ignored"
         ]
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

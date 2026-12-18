@@ -27,7 +27,7 @@ from sova.work.state import run_action
 from tests.conftest import AGENTS_PAGE_JS_DIR, DASHBOARD_DIR
 from tests.core_js import core_js, core_js_source
 
-pytestmark = pytest.mark.usefixtures("reset_db_rows")
+pytestmark = pytest.mark.usefixtures("reset_db_rows", "migrated_db_from_template")
 
 T0 = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
 

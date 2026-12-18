@@ -685,3 +685,6 @@ class TestNoEngineBuiltInAsyncDef:
             "An engine built inside an async def blocks the event loop on every call; "
             "read config through load_config() (cached) or build the engine in a sync helper:\n" + "\n".join(offenders)
         )
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

@@ -213,3 +213,6 @@ class TestShellProcessKillTimeout:
             assert [c.args for c in mock_killpg.call_args_list] == [(12345, signal.SIGTERM), (12345, signal.SIGKILL)]
             assert mock_proc.wait.await_count == 2
             assert result.returncode == -1
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

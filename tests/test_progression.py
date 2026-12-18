@@ -30,6 +30,8 @@ from sova.supervisor.progression import (
     TaskProgressionEngine,
 )
 
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

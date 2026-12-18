@@ -1233,3 +1233,6 @@ class TestRequestProject:
         stop.assert_not_awaited()
         emit.assert_called_once()
         assert emit.call_args.kwargs["metadata"]["outcome"] == "failed"
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

@@ -31,7 +31,7 @@ from sova.ipc.runtime import (
 from sova.llm.models import resolve_model_alias
 from tests.conversation_helpers import FakeProcess, FakeRuntime, drop_live_turns
 
-pytestmark = pytest.mark.usefixtures("reset_db_rows")
+pytestmark = pytest.mark.usefixtures("reset_db_rows", "migrated_db_from_template")
 
 
 @pytest.fixture

@@ -3097,3 +3097,6 @@ class TestCommandShellSnippets:
         """`--arg` following a jq expression (not immediately after `--jq`) is still invalid."""
         text = "gh run list --json databaseId --jq '.[].databaseId' --arg sha \"$HEAD_SHA\"\n"
         assert self._jq_arg_offender_lines(text) == [1]
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

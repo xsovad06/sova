@@ -23,7 +23,7 @@ from sova.db.session import get_session
 from sova.work.display import RUN_ACTIONS
 from sova.work.state import run_action
 
-pytestmark = pytest.mark.usefixtures("reset_db_rows")
+pytestmark = pytest.mark.usefixtures("reset_db_rows", "migrated_db_from_template")
 
 T0 = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
 

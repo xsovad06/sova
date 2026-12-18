@@ -28,7 +28,7 @@ _DEAD_PID = 2**31 - 2
 # background task touching the DB when its event loop closes (the real
 # ``start_agent()`` calls in ``TestDuplicateAgentPrevention``) can invalidate the
 # shared connection; the next test's sweep recreates the schema.
-pytestmark = pytest.mark.usefixtures("reset_db_rows")
+pytestmark = pytest.mark.usefixtures("reset_db_rows", "migrated_db_from_template")
 
 
 async def _run_dead_run_sweeps(*, liveness: bool = True, recovery: bool = True) -> None:

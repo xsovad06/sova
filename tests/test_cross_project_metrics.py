@@ -710,3 +710,6 @@ class TestCrossProjectRouter:
             resp = await client.get("/api/resources/cross-project")
         assert resp.status_code == 500
         assert resp.json() == {"detail": "Internal error"}
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

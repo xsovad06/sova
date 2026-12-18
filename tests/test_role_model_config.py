@@ -35,6 +35,8 @@ from sova.roles.panel_review import _estimate_call_cost, _group_dimensions_by_mo
 from sova.roles.reviewer import ReviewerRole
 from sova.supervisor.planner import _DEFAULT_MODEL, SupervisorPlanner
 
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
+
 
 def _task() -> Task:
     return Task(id="42", title="Test issue", body="Some description", state=TaskState.IN_REVIEW)

@@ -2169,3 +2169,6 @@ class TestPromptGuardedExternalFindings:
         assert "1 withheld by the prompt guard" in result.summary
         d.assert_not_awaited()
         mock_resolve.assert_not_awaited()
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

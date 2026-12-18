@@ -1159,3 +1159,6 @@ class TestEnsureClaudeArtifactsNeverOverwritesTracked:
         ensure_claude_artifacts(project, worktree)
 
         assert (worktree / ".claude" / "commands" / "develop.md").read_text() == "PRIMARY COMMAND"
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

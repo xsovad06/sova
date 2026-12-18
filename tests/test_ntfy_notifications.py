@@ -25,6 +25,8 @@ from sova.ipc.notifications import (
 )
 from sova.llm import keyring_store
 
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
+
 SOVA_ROOT = Path(__file__).resolve().parent.parent / "sova"
 TOKEN = "tk_secret_value"
 

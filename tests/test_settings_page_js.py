@@ -712,3 +712,6 @@ class TestLayoutView:
             """
         )
         assert out["result"] == {"searching": ["results", "results"], "changed": "results"}
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")

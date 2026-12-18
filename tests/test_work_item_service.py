@@ -5291,3 +5291,6 @@ class TestGetNextTasks:
         _no_real_dependency_graph.assert_awaited_once_with(tmp_path)
         mock_prs.assert_awaited_once_with(tmp_path)
         mock_agents.assert_awaited_once_with(tmp_path.name)
+
+
+pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
