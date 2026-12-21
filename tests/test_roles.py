@@ -1789,6 +1789,24 @@ class TestDeveloperRole:
         assert result.success
         adapter.transition_state.assert_called_once_with("42", TaskState.IN_PROGRESS)
 
+    async def test_execute_reports_awaiting_approval_as_paused(self, tmp_path: Path) -> None:
+        """A run a step stopped in a handoff (a timed-out self-review's partial work) is paused, not failed."""
+        from unittest.mock import patch
+
+        from sova.core.workflow import WorkflowResult
+        from sova.roles.developer import DeveloperRole
+
+        adapter = _mock_adapter(TaskState.RESEARCHED)
+        ctx = _make_ctx(tmp_path, role="developer", state=TaskState.RESEARCHED, adapter=adapter)
+
+        mock_result = WorkflowResult(success=False, final_status=TaskStatus.AWAITING_APPROVAL, task_run_id=1)
+        with patch.object(WorkflowEngine, "run", new=AsyncMock(return_value=mock_result)):
+            result = await DeveloperRole().execute(ctx)
+
+        assert not result.success
+        assert result.awaiting_approval
+        assert result.error is None
+
     async def test_execute_routes_to_address_review_when_pr_number_set(self, tmp_path: Path) -> None:
         """pr_number alone should route to address-review pipeline, regardless of issue state."""
         from unittest.mock import patch

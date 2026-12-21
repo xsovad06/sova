@@ -11,7 +11,7 @@ import os
 import time
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -504,7 +504,7 @@ class TestSelfReviewStep:
 
     @pytest.mark.parametrize("body", [None, "", "## Summary\nNo criteria here.\n"])
     async def test_execute_without_criteria_reviews_whole_branch(self, tmp_path: Path, body: str | None) -> None:
-        """No task, an empty body or a body without criteria sends no arguments, which reviews the whole branch."""
+        """No task, an empty body or one without criteria sends only the run limits: the whole branch is reviewed."""
         from sova.adapters.base import Task
         from sova.core.steps.self_review import SelfReviewStep
         from sova.llm.models import LLMResult
@@ -515,7 +515,7 @@ class TestSelfReviewStep:
             mock_invoke.return_value = LLMResult(text="ok", model="m", cost_usd=Decimal("0"))
             await SelfReviewStep().execute(ctx)
 
-        assert mock_invoke.call_args.kwargs["args"] == ""
+        assert mock_invoke.call_args.kwargs["args"].startswith("## Autonomous Run Limits")
 
     async def test_execute_handles_runtime_error(self, tmp_path: Path) -> None:
         from sova.core.steps.self_review import SelfReviewStep
@@ -536,7 +536,7 @@ class TestSelfReviewStep:
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = SelfReviewStep()
 
-        with patch("sova.utils.shell.run") as mock_run:
+        with patch("sova.core.steps.self_review.run") as mock_run:
             mock_run.side_effect = [
                 MagicMock(success=True, stdout=""),  # log
                 MagicMock(success=True, stdout=""),  # unstaged
@@ -553,7 +553,7 @@ class TestSelfReviewStep:
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
         step = SelfReviewStep()
 
-        with patch("sova.utils.shell.run") as mock_run:
+        with patch("sova.core.steps.self_review.run") as mock_run:
             mock_run.side_effect = [
                 MagicMock(success=True, stdout=""),  # log
                 MagicMock(success=True, stdout=""),  # unstaged
@@ -598,6 +598,424 @@ class TestSelfReviewStep:
         ctx.add_cost(Decimal("5.00"))  # 50% remaining, above 40% threshold
         step = SelfReviewStep()
         assert not await step.can_skip(ctx)
+
+
+class TestSelfReviewTimeout:
+    """Issue #1716: the review's own timeout follows the per-tier step deadline, and a timeout hands off its fix."""
+
+    @pytest.mark.parametrize(
+        ("complexity", "tier_timeout"),
+        [("simple", 1200), ("complex", 3000)],
+    )
+    async def test_dispatch_timeout_follows_engine_step_timeout(
+        self, tmp_path: Path, complexity: str, tier_timeout: int
+    ) -> None:
+        """The per-tier base wins over the legacy flat agent.step_timeout, unclamped, less the reserve."""
+        from sova.core.steps.self_review import SelfReviewStep
+        from sova.core.workflow import WorkflowEngine
+        from sova.llm.complexity import ComplexityTier
+        from sova.llm.models import LLMResult
+
+        config = ProjectConfig(agent={"step_timeout": 1800, "step_timeout_normal": 1200, "step_timeout_complex": 3000})
+        ctx = _make_ctx(tmp_path, config=config, worktree_dir=tmp_path, complexity=ComplexityTier(complexity))
+        step = SelfReviewStep()
+        engine = WorkflowEngine(steps=[step], ctx=ctx)
+
+        # A fixed observation of the deadline: the wall clock never enters the reserve arithmetic under test.
+        with (
+            patch.object(type(ctx), "step_time_remaining", new_callable=PropertyMock, return_value=float(tier_timeout)),
+            patch("sova.core.steps.self_review.dispatch_command", new_callable=AsyncMock) as mock_invoke,
+        ):
+            mock_invoke.return_value = LLMResult(text="ok", model="m", cost_usd=Decimal("0"))
+            result = await engine._run_step_with_timeout(step)
+
+        assert result.success
+        assert engine._step_timeout("self_review") == tier_timeout
+        timeout = mock_invoke.call_args.kwargs["timeout"]
+        assert timeout == tier_timeout - 90
+        args = mock_invoke.call_args.kwargs["args"]
+        assert f"About {timeout}s remain in this step" in args
+        from sova.commands.templates import build_variables
+
+        assert f"plus the fast check, `{build_variables(config)['fast_check_cmd']}`" in args
+
+    @pytest.mark.parametrize(
+        ("remaining", "runaway", "time_left", "timeout"),
+        [
+            # Less deadline than reserve: the stated time floors at zero and the call still gets a real timeout.
+            (60, False, 0, 1),
+            # A runaway-capped deadline: the call outlives it so the engine's PAUSED path fires first.
+            (600, True, 510, 690),
+            # A runaway deadline already spent: the call is still given a positive timeout.
+            (-200, True, 0, 1),
+        ],
+    )
+    def test_time_budget_edges(
+        self, tmp_path: Path, remaining: int, runaway: bool, time_left: int, timeout: int
+    ) -> None:
+        from sova.core.steps.self_review import _review_time_budget
+
+        ctx = _make_ctx(tmp_path)
+        ctx.step_deadline_is_runaway = runaway
+
+        # A fixed observation of the time left, so the assertion is exact on a loaded runner.
+        with patch.object(type(ctx), "step_time_remaining", new_callable=PropertyMock, return_value=float(remaining)):
+            assert _review_time_budget(ctx) == (time_left, timeout)
+
+    async def test_timeout_after_green_develop_hands_off_partial_work(self, tmp_path: Path) -> None:
+        """Modified and new files are committed, and the run stops in a handoff instead of failing."""
+        from sova.core.state import TaskStatus
+        from sova.core.steps.self_review import SelfReviewStep
+        from sova.core.workflow import WorkflowEngine
+        from sova.ipc.handoff import read_handoff_file
+        from sova.llm.errors import LLMTimeoutError
+        from sova.utils.shell import run
+
+        repo = await _feature_repo(tmp_path)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo, branch_name="feat")
+        ctx.develop_checks_passed = True
+
+        async def _review(*_args: object, **_kwargs: object) -> None:
+            (repo / "base.txt").write_text("one\ntwo\nfixed\n", encoding="utf-8")
+            (repo / "test_new.py").write_text("def test_new() -> None:\n    pass\n", encoding="utf-8")
+            raise LLMTimeoutError("Agent runtime 'claude-code' timed out after 1710s")
+
+        with patch("sova.core.steps.self_review.dispatch_command", side_effect=_review):
+            result = await WorkflowEngine(steps=[SelfReviewStep()], ctx=ctx).run()
+
+        assert result.final_status == TaskStatus.AWAITING_APPROVAL
+        assert (await run("git", "status", "--porcelain", cwd=repo)).stdout.strip() == ""
+        assert ctx.self_review_handoff_head == (await run("git", "rev-parse", "HEAD", cwd=repo)).stdout.strip()
+        last = await run("git", "show", "--name-only", "--format=%s", "HEAD", cwd=repo)
+        subject, *files = last.stdout.strip().splitlines()
+        assert "self_review (timeout)" in subject
+        assert {"base.txt", "test_new.py"} <= set(files)
+        handoff = read_handoff_file(tmp_path, "42")
+        assert handoff is not None
+        assert "uncommitted fix" in handoff.summary
+        assert "not been validated" in handoff.summary
+
+    @pytest.mark.parametrize(
+        ("checks_passed", "edit", "commit_lands"),
+        [
+            pytest.param(False, True, True, id="develop_not_green"),
+            pytest.param(True, False, True, id="clean_worktree"),
+            pytest.param(True, True, False, id="commit_fails"),
+        ],
+    )
+    async def test_timeout_without_handoff_conditions_fails(
+        self, tmp_path: Path, checks_passed: bool, edit: bool, commit_lands: bool
+    ) -> None:
+        from sova.core.steps.self_review import SelfReviewStep
+        from sova.ipc.handoff import read_handoff_file
+        from sova.llm.errors import LLMTimeoutError
+        from sova.utils.shell import run
+
+        repo = await _feature_repo(tmp_path)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo, branch_name="feat")
+        ctx.develop_checks_passed = checks_passed
+        head_before = (await run("git", "rev-parse", "HEAD", cwd=repo)).stdout.strip()
+
+        async def _review(*_args: object, **_kwargs: object) -> None:
+            if edit:
+                (repo / "base.txt").write_text("one\ntwo\nfixed\n", encoding="utf-8")
+            raise LLMTimeoutError("timed out")
+
+        with patch("sova.core.steps.self_review.dispatch_command", side_effect=_review):
+            if commit_lands:
+                result = await SelfReviewStep().execute(ctx)
+            else:
+                with patch("sova.core.steps.self_review.preserve_step_partial_work", AsyncMock(return_value=False)):
+                    result = await SelfReviewStep().execute(ctx)
+
+        assert not result.success
+        assert not result.awaiting_approval
+        assert result.error.startswith("self_review_llm_timeout (budget ")
+        assert (await run("git", "rev-parse", "HEAD", cwd=repo)).stdout.strip() == head_before
+        assert read_handoff_file(tmp_path, "42") is None
+
+    async def test_inner_timeout_handoff_is_marked_partial_work(self, tmp_path: Path) -> None:
+        """The step's own timeout path reports the preserved work the same way the engine's hard timeout does."""
+        from sova.core.steps.self_review import SelfReviewStep
+        from sova.llm.errors import LLMTimeoutError
+
+        repo = await _feature_repo(tmp_path)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo, branch_name="feat")
+        ctx.develop_checks_passed = True
+
+        async def _review(*_args: object, **_kwargs: object) -> None:
+            (repo / "base.txt").write_text("one\ntwo\nfixed\n", encoding="utf-8")
+            raise LLMTimeoutError("timed out")
+
+        with patch("sova.core.steps.self_review.dispatch_command", side_effect=_review):
+            result = await SelfReviewStep().execute(ctx)
+
+        assert result.awaiting_approval
+        assert result.partial_work
+
+    @pytest.mark.parametrize("fallback_blocked", [True, False], ids=["tree_changed", "tree_unchanged"])
+    async def test_real_dispatch_timeout_still_reaches_the_handoff(
+        self, tmp_path: Path, fallback_blocked: bool
+    ) -> None:
+        """A primary-model timeout surfaces as LLMTimeoutError through the real dispatch and fallback walk.
+
+        The reviewer edited the tree before the timeout, so the dispatch layer refuses the fallback hop and
+        re-raises the timeout itself, which the step hands off instead of failing on a plain RuntimeError.
+        """
+        from sova.core import agent_dispatch
+        from sova.core.steps.self_review import SelfReviewStep
+        from sova.llm import client
+        from sova.llm.errors import LLMTimeoutError
+
+        repo = await _feature_repo(tmp_path)
+        config = ProjectConfig(agent={"fallback_models": ["claude-sonnet-5-5"]})
+        ctx = _make_ctx(tmp_path, config=config, worktree_dir=repo, branch_name="feat")
+        ctx.develop_checks_passed = True
+        runtime = MagicMock()
+        runtime.name = "claude-code"
+        runtime.honours_model_override = True
+        calls: list[str | None] = []
+
+        async def _spawn(_runtime: object, _prompt: str, *, model: str | None, **_kwargs: object) -> None:
+            calls.append(model)
+            if fallback_blocked:
+                (repo / "base.txt").write_text("one\ntwo\nfixed\n", encoding="utf-8")
+            raise LLMTimeoutError("Agent runtime 'claude-code' timed out after 1710s")
+
+        prepared = (config, "claude-opus-5-5", 1710.0)
+        with (
+            patch("sova.core.agent_dispatch._require_runtime", AsyncMock(return_value=runtime)),
+            patch("sova.core.agent_dispatch._resolve_command_body", return_value="Review"),
+            patch.object(client, "prepare_invocation", AsyncMock(return_value=prepared)),
+            patch("sova.core.agent_dispatch._run_agent_process", side_effect=_spawn),
+            patch.object(agent_dispatch, "_raise_if_budget_cap_unsupported"),
+        ):
+            result = await SelfReviewStep().execute(ctx)
+
+        assert result.error is None or result.error.startswith("self_review_llm_timeout")
+        if fallback_blocked:
+            assert len(calls) == 1
+            assert result.awaiting_approval
+            assert result.partial_work
+        else:
+            # A clean tree lets the chain advance to the fallback hop; its timeout then fails the step as before.
+            # The hop reuses the first hop's args (stated time and call timeout), so only the engine deadline bounds it.
+            assert len(calls) == 2
+            assert result.error.startswith("self_review_llm_timeout")
+
+    async def test_engine_hard_timeout_commits_and_hands_off(self, tmp_path: Path) -> None:
+        """The engine's outer deadline cancels a hung /review, commits outside it and still reaches the handoff."""
+        from sova.core.steps.self_review import SelfReviewStep
+        from sova.core.workflow import WorkflowEngine
+        from sova.utils.shell import run
+
+        repo = await _feature_repo(tmp_path)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo, branch_name="feat")
+        ctx.develop_checks_passed = True
+
+        async def _hung_review(*_args: object, **_kwargs: object) -> None:
+            (repo / "base.txt").write_text("one\ntwo\nfixed\n", encoding="utf-8")
+            await asyncio.sleep(30)
+
+        step = SelfReviewStep()
+        engine = WorkflowEngine(steps=[step], ctx=ctx)
+        with (
+            patch.object(WorkflowEngine, "_step_timeout", return_value=1),
+            patch("sova.core.steps.self_review.dispatch_command", side_effect=_hung_review),
+        ):
+            result = await engine._run_step_with_timeout(step)
+
+        assert result.awaiting_approval
+        assert result.partial_work
+        assert (await run("git", "status", "--porcelain", cwd=repo)).stdout.strip() == ""
+        assert ctx.self_review_handoff_head
+
+    async def test_engine_hard_timeout_without_green_develop_stays_step_hard_timeout(self, tmp_path: Path) -> None:
+        from sova.core.steps.self_review import SelfReviewStep
+        from sova.core.workflow import WorkflowEngine
+
+        repo = await _feature_repo(tmp_path)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo, branch_name="feat")
+        ctx.develop_checks_passed = False
+
+        async def _hung_review(*_args: object, **_kwargs: object) -> None:
+            (repo / "base.txt").write_text("one\ntwo\nfixed\n", encoding="utf-8")
+            await asyncio.sleep(30)
+
+        step = SelfReviewStep()
+        engine = WorkflowEngine(steps=[step], ctx=ctx)
+        with (
+            patch.object(WorkflowEngine, "_step_timeout", return_value=1),
+            patch("sova.core.steps.self_review.dispatch_command", side_effect=_hung_review),
+        ):
+            result = await engine._run_step_with_timeout(step)
+
+        assert not result.success
+        assert not result.awaiting_approval
+        assert result.error == "step_hard_timeout"
+
+    async def test_merged_assessment_records_and_drops_the_handoff_head(self, tmp_path: Path) -> None:
+        from sova.core.context import SELF_REVIEW_HANDOFF_KEY
+        from sova.core.steps.self_review import SelfReviewStep
+        from sova.core.workflow import WorkflowEngine
+
+        ctx = _make_ctx(tmp_path)
+        engine = WorkflowEngine(steps=[SelfReviewStep()], ctx=ctx)
+        ctx.self_review_handoff_head = "abc123"
+
+        stored = engine._merged_assessment({})
+        assert stored[SELF_REVIEW_HANDOFF_KEY] == {"head": "abc123"}
+
+        # A review that completed after the resume consumed the handoff: the stored key goes away.
+        ctx.self_review_handoff_head = ""
+        assert SELF_REVIEW_HANDOFF_KEY not in engine._merged_assessment(stored)
+
+    async def test_successful_review_clears_the_handoff_head(self, tmp_path: Path) -> None:
+        from sova.core.steps.self_review import SelfReviewStep
+        from sova.llm.models import LLMResult
+
+        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path)
+        ctx.develop_checks_passed = True
+        ctx.self_review_handoff_head = "abc123"
+
+        with patch("sova.core.steps.self_review.dispatch_command", new_callable=AsyncMock) as mock_invoke:
+            mock_invoke.return_value = LLMResult(text="ok", model="m", cost_usd=Decimal("0"))
+            result = await SelfReviewStep().execute(ctx)
+
+        assert result.success
+        assert ctx.self_review_handoff_head == ""
+
+    async def test_handoff_head_is_not_set_when_the_handoff_write_is_cancelled(self, tmp_path: Path) -> None:
+        """A step cancelled mid-write leaves no handoff naming the commit, so no HEAD is recorded for the resume."""
+        from sova.core.steps.self_review import SelfReviewStep
+
+        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path)
+
+        with (
+            patch("sova.core.steps.self_review._head_sha", new_callable=AsyncMock, return_value="abc123"),
+            patch(
+                "sova.core.steps.self_review.persist_step_handoff",
+                new_callable=AsyncMock,
+                side_effect=asyncio.CancelledError,
+            ),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await SelfReviewStep()._partial_work_handoff(ctx, budget_seconds=60)
+
+        assert ctx.self_review_handoff_head == ""
+
+    async def test_handoff_head_is_not_set_when_no_handoff_record_landed(self, tmp_path: Path) -> None:
+        """Both handoff writes are swallowed on failure: the pause stands, but no HEAD is trusted on resume."""
+        from sova.core.steps.self_review import SelfReviewStep
+
+        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path)
+
+        with (
+            patch("sova.core.steps.self_review._head_sha", new_callable=AsyncMock, return_value="abc123"),
+            patch("sova.core.steps._handoff_helpers.write_handoff_file", side_effect=OSError("disk full")),
+        ):
+            result = await SelfReviewStep()._partial_work_handoff(ctx, budget_seconds=60)
+
+        assert result.awaiting_approval
+        assert ctx.self_review_handoff_head == ""
+
+    async def test_handoff_head_is_set_when_the_handoff_file_landed(self, tmp_path: Path) -> None:
+        from sova.core.steps.self_review import SelfReviewStep
+
+        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path)
+
+        with patch("sova.core.steps.self_review._head_sha", new_callable=AsyncMock, return_value="abc123"):
+            await SelfReviewStep()._partial_work_handoff(ctx, budget_seconds=60)
+
+        assert ctx.self_review_handoff_head == "abc123"
+
+    async def test_engine_hard_timeout_after_the_inner_commit_still_hands_off(self, tmp_path: Path) -> None:
+        """The step's own commit landed before the deadline cancelled it: the engine has nothing left to commit."""
+        from sova.core.steps.self_review import SelfReviewStep
+        from sova.core.workflow import WorkflowEngine
+        from sova.llm.errors import LLMTimeoutError
+
+        repo = await _feature_repo(tmp_path)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo, branch_name="feat")
+        ctx.develop_checks_passed = True
+
+        async def _review(*_args: object, **_kwargs: object) -> None:
+            (repo / "base.txt").write_text("one\ntwo\nfixed\n", encoding="utf-8")
+            raise LLMTimeoutError("timed out")
+
+        original = SelfReviewStep._partial_work_handoff
+        calls = 0
+
+        async def _slow_first_handoff(self: SelfReviewStep, ctx_: object, *, budget_seconds: int) -> object:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await asyncio.sleep(30)  # the inner handoff write outlives the deadline, after the commit landed
+            return await original(self, ctx_, budget_seconds=budget_seconds)
+
+        step = SelfReviewStep()
+        engine = WorkflowEngine(steps=[step], ctx=ctx)
+        with (
+            patch.object(WorkflowEngine, "_step_timeout", return_value=1),
+            patch("sova.core.steps.self_review.dispatch_command", side_effect=_review),
+            patch.object(SelfReviewStep, "_partial_work_handoff", _slow_first_handoff),
+        ):
+            result = await engine._run_step_with_timeout(step)
+
+        assert calls == 2
+        assert result.awaiting_approval
+        assert result.partial_work
+        assert ctx.self_review_handoff_head
+
+    async def test_criteria_failure_keeps_the_attributable_failed_result(self, tmp_path: Path) -> None:
+        """A RuntimeError building the prompt inputs is the step's own failure, not an unhandled engine error."""
+        from sova.core.steps.self_review import SelfReviewStep
+
+        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path)
+
+        with patch("sova.core.steps.self_review.issue_criteria_for_prompt", side_effect=RuntimeError("no criteria")):
+            result = await SelfReviewStep().execute(ctx)
+
+        assert not result.success
+        assert result.summary == "Self-review failed"
+        assert "no criteria" in (result.error or "")
+
+    @pytest.mark.parametrize(
+        ("move", "trusted"),
+        [
+            pytest.param("none", True, id="head_unchanged"),
+            pytest.param("commit", False, id="branch_moved"),
+            pytest.param("dirty", False, id="uncommitted_edit"),
+        ],
+    )
+    async def test_resume_takes_the_green_check_back_only_on_the_handoff_state(
+        self, tmp_path: Path, move: str, trusted: bool
+    ) -> None:
+        from sova.core.steps.self_review import _restore_handoff_checks
+        from sova.utils.shell import run
+
+        repo = await _feature_repo(tmp_path)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo, branch_name="feat")
+        ctx.self_review_handoff_head = (await run("git", "rev-parse", "HEAD", cwd=repo)).stdout.strip()
+        if move == "commit":
+            (repo / "base.txt").write_text("changed\n", encoding="utf-8")
+            await _git(repo, "commit", "-am", "moved")
+        elif move == "dirty":
+            (repo / "base.txt").write_text("changed\n", encoding="utf-8")
+
+        await _restore_handoff_checks(ctx)
+
+        assert ctx.develop_checks_passed is trusted
+
+    async def test_resume_without_a_handoff_leaves_the_check_untouched(self, tmp_path: Path) -> None:
+        from sova.core.steps.self_review import _restore_handoff_checks
+
+        repo = await _feature_repo(tmp_path)
+        ctx = _make_ctx(tmp_path, worktree_dir=repo)
+
+        await _restore_handoff_checks(ctx)
+
+        assert ctx.develop_checks_passed is False
 
 
 # ---------------------------------------------------------------------------
@@ -1371,6 +1789,7 @@ class TestDevelopStepInnerCheckLoop:
 
         assert passed is True
         assert summary == "checks passed"
+        assert ctx.develop_checks_passed is True
 
     async def test_check_run_does_not_inherit_orchestrator_database_url(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1445,6 +1864,7 @@ class TestDevelopStepInnerCheckLoop:
 
         assert passed is True
         assert summary == "checks passed after 1 fix cycle(s)"
+        assert ctx.develop_checks_passed is True
         assert ctx.cost_usd == Decimal("0.50")
 
     async def test_initial_check_timeout_ends_the_loop_without_a_fix_cycle(self, tmp_path: Path) -> None:
@@ -1807,6 +2227,8 @@ class TestDevelopStepInnerCheckLoop:
 
         assert passed is True
         assert "stopping retries" in summary
+        # Reported as success, but nothing passed: a timed-out self-review must not hand this work off as green.
+        assert ctx.develop_checks_passed is False
 
     async def test_llm_failure_returns_error_summary(self, tmp_path: Path) -> None:
         from sova.core.steps.develop import DevelopStep

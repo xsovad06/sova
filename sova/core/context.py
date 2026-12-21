@@ -161,6 +161,9 @@ _PERSISTED_FINDING_KEYS = ("ref", "thread_id", "action", "needs_assessment", "as
 # Key in TaskRun.assessment_json holding the run's tier and its source ({"tier": ..., "source": ...}), for analysis;
 # a resume never reads it back, because AssessStep re-runs whenever the routing state is missing.
 COMPLEXITY_KEY = "complexity"
+# Key in TaskRun.assessment_json holding the HEAD a timed-out self-review's partial-work handoff left
+# ({"head": <sha>}), so a resume of that handoff knows the work it reviews again was green before the review.
+SELF_REVIEW_HANDOFF_KEY = "self_review_handoff"
 
 
 @dataclass
@@ -251,6 +254,16 @@ class ExecutionContext:
     # Set by CommitStep when working tree is clean but commits exist ahead of base.
     # MonitorCIStep uses this to check existing CI status instead of polling.
     no_new_commits: bool = False
+
+    # Set by DevelopStep when its check loop saw the project's check command pass (first try, after a fix
+    # cycle, or the agent's own recorded pass for the same worktree state). SelfReviewStep reads it to tell a
+    # timed-out review of green work, whose edits it hands off as partial work, from one with nothing validated.
+    develop_checks_passed: bool = False
+
+    # Set by SelfReviewStep when a timed-out review handed its edits off as partial work: the HEAD that commit
+    # left. Persisted under SELF_REVIEW_HANDOFF_KEY, so the resumed run (which skips develop) takes the green
+    # check back only while the worktree is still at that HEAD, the state the operator checked and resumed.
+    self_review_handoff_head: str = ""
 
     # Set by a step cancelled by the engine's hard timeout that could not put the branch back where it found
     # it (RearrangeCommitsStep): the reason, which _preserve_partial_work_on_timeout() must not commit over.

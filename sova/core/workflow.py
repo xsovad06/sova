@@ -25,7 +25,13 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sova.core.context import ADDRESS_CYCLE_KEY, COMPLEXITY_KEY, ExecutionContext, TokenUsage
+from sova.core.context import (
+    ADDRESS_CYCLE_KEY,
+    COMPLEXITY_KEY,
+    SELF_REVIEW_HANDOFF_KEY,
+    ExecutionContext,
+    TokenUsage,
+)
 from sova.core.output import OutputWriter
 from sova.core.state import TASK_RUN_TERMINAL, TaskStatus
 from sova.core.steps.base import (
@@ -804,14 +810,16 @@ class WorkflowEngine:
                     runaway_triggered=True,
                 )
             else:
-                result = StepResult(
-                    success=False,
-                    summary=self._with_partial_work_block(
-                        f"Step '{step.name}' exceeded hard timeout ({timeout_seconds}s)"
-                    ),
-                    error="step_hard_timeout",
-                    partial_work=partial_work,
-                )
+                result = await self._step_hard_timeout_result(step, partial_work)
+                if result is None:
+                    result = StepResult(
+                        success=False,
+                        summary=self._with_partial_work_block(
+                            f"Step '{step.name}' exceeded hard timeout ({timeout_seconds}s)"
+                        ),
+                        error="step_hard_timeout",
+                        partial_work=partial_work,
+                    )
         except Exception as exc:  # noqa: BLE001 (documented boundary: any step failure becomes StepResult(success=False))
             log.exception("workflow.step.unhandled_exception", step=step.name, error=str(exc))
             result = StepResult(
@@ -832,6 +840,23 @@ class WorkflowEngine:
         step_cost = self._ctx.cost_usd - cost_before - (self._ctx.recovered_cost_usd - recovered_before)
         if step_cost > result.cost_usd:
             result.cost_usd = step_cost
+        return result
+
+    async def _step_hard_timeout_result(self, step: BaseStep, partial_work: bool) -> StepResult | None:
+        """The step's own outcome for a hard timeout of its own deadline, or None.
+
+        Runs after the expired deadline, so a step whose own preservation the timeout cancelled (a slow commit
+        hook) still reaches its outcome, and so does one whose commit landed before the cancellation, which leaves
+        the engine's preservation nothing to commit (*partial_work* False). A failing hook keeps
+        ``step_hard_timeout``.
+        """
+        try:
+            result = await step.hard_timeout_result(self._ctx, partial_work=partial_work)
+        except Exception as exc:  # noqa: BLE001 (the step's outcome hook must not replace the attributable timeout)
+            log.error("workflow.step.hard_timeout_result_failed", step=step.name, error=str(exc), exc_info=True)
+            return None
+        if result is not None:
+            result.partial_work = result.partial_work or partial_work
         return result
 
     def _with_partial_work_block(self, summary: str) -> str:
@@ -1232,6 +1257,11 @@ class WorkflowEngine:
         address_cycle = self._ctx.address_cycle_state()
         if address_cycle is not None:
             assessment[ADDRESS_CYCLE_KEY] = address_cycle
+        if self._ctx.self_review_handoff_head:
+            assessment[SELF_REVIEW_HANDOFF_KEY] = {"head": self._ctx.self_review_handoff_head}
+        else:
+            # A consumed handoff (the resumed review succeeded) must not stay in the stored assessment.
+            assessment.pop(SELF_REVIEW_HANDOFF_KEY, None)
         return assessment
 
     async def _finalize_task_run(self) -> None:

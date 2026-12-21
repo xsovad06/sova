@@ -108,6 +108,19 @@ class BaseStep(ABC):
         """
         return GateCheckResult(passed=True)
 
+    async def hard_timeout_result(  # noqa: RUF029  # NOSONAR(S7503)
+        self, ctx: ExecutionContext, *, partial_work: bool
+    ) -> StepResult | None:
+        """The outcome of an engine hard timeout after the engine preserved the worktree, or None.
+
+        None (the default) keeps the engine's ``step_hard_timeout`` failure. The engine calls it only for a
+        timeout of the step's own deadline (never a runaway-guard one, which pauses the run), outside the expired
+        deadline. *partial_work* is True when the engine committed the worktree; it is False when nothing was
+        left to commit, which a step that committed for itself before the cancellation must tell apart. Stays a
+        coroutine for the same polymorphic-await reason as verify_output() above.
+        """
+        return None
+
     async def can_skip(self, ctx: ExecutionContext) -> bool:  # noqa: RUF029  # NOSONAR(S7503)
         """Whether this step can be skipped for the given context.
 
