@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sova.core.state import FAILURE_STATUSES, TASK_RUN_TERMINAL, RunOutcome, classify_run_outcome
 from sova.db.models import CostRecord, StepExecution, TaskRun
 from sova.llm.errors import (
+    CHECK_TIMEOUT_PREFIX,
     BillingError,
     ConfigurationError,
     ContentFilteredError,
@@ -173,6 +174,8 @@ def classify_failure_cause(error_message: str | None) -> str:
         return "fix_llm_failed"
     if lower.startswith(_DEVELOP_LLM_TIMEOUT_PREFIX):
         return "develop_llm_timeout"
+    if lower.startswith(CHECK_TIMEOUT_PREFIX):
+        return "check_timeout"
     if _PROCESS_EXIT_RE.match(lower):
         return "process_exit"
     if any(marker in lower for marker in _GATE_CHECK_MARKERS):

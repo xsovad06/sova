@@ -35,7 +35,13 @@ from sova.core.steps.research import split_research_section
 from sova.git.artifact_exclusions import RUNTIME_ARTIFACT_PREFIXES
 from sova.llm.client import invoke
 from sova.llm.complexity import score_diff, tier_gap
-from sova.llm.errors import LLMTimeoutError, format_develop_llm_timeout, format_fix_llm_failure
+from sova.llm.errors import (
+    CHECK_TIMEOUT_PREFIX,
+    LLMTimeoutError,
+    format_check_timeout,
+    format_develop_llm_timeout,
+    format_fix_llm_failure,
+)
 from sova.llm.payload import TRUNCATION_MARKER, trim_payload
 from sova.utils.env import scrub_check_env
 from sova.utils.issue_criteria import DEVELOP_PURPOSE
@@ -436,6 +442,32 @@ _CHECK_OUTPUT_TAIL_CHARS = 500
 _CHECK_OUTPUT_PROMPT_CHARS = 3000
 
 
+def _is_check_timeout_summary(summary: str) -> bool:
+    """True when *summary* is a loop result _report_check_timeout() built, i.e. the check timed out."""
+    return summary.startswith(CHECK_TIMEOUT_PREFIX)
+
+
+def _report_check_timeout(effective_timeout: float, configured_timeout: int, cycles_done: int) -> str:
+    """Log a check killed by its own timeout and return its attributable loop result.
+
+    A timed-out check's output is only the shell's "Command timed out" line, so there is nothing for a fix
+    cycle to work on: the loop ends here instead. The ``check_timeout`` prefix is the machine-readable code
+    (as ``hook_timeout`` is in ValidateStep), distinct from ``fix_llm_timeout``. The limit named is the one
+    that fired: ``develop.check_timeout``, or the step's remaining deadline when
+    _check_timeout_for_remaining() capped the check below it, so the operator raises the right setting.
+    Naming the cap rather than the configured value in that case is deliberate (issue #1712 review): raising
+    develop.check_timeout would not help a check the step deadline cut short. The text comes from the shared
+    format_check_timeout(), which the dashboard classifier matches by prefix.
+    """
+    log.warning(
+        "step.develop.check_timeout",
+        timeout=int(effective_timeout),
+        configured_timeout=configured_timeout,
+        cycles_done=cycles_done,
+    )
+    return format_check_timeout(effective_timeout, configured_timeout, cycles_done)
+
+
 def _with_check_output_tail(summary: str, check_output: str) -> str:
     """Append the tail of *check_output* to a failure *summary*.
 
@@ -508,9 +540,8 @@ def _check_timeout_for_remaining(ctx: ExecutionContext, configured_timeout: int)
     without this bound that re-run check would still be launched with the
     full configured ``check_timeout``, overrunning the step's own deadline
     and getting killed by the outer WorkflowEngine timeout as an
-    uninformative ``step_hard_timeout`` instead of ending as a normal
-    timed-out check result this loop can report and size the next budget
-    check from.
+    uninformative ``step_hard_timeout`` instead of ending as a timed-out
+    check result the loop reports through _report_check_timeout().
     """
     if ctx.step_time_remaining is None or ctx.step_deadline_is_runaway:
         return configured_timeout
@@ -886,6 +917,9 @@ class DevelopStep(BaseStep):
                 summary=summary,
                 cost_usd=ctx.cost_usd - cost_before_develop,
                 error=check_summary if not checks_passed else None,
+                # A timed-out check: a whole-step retry would re-run /develop and the same check against the
+                # same deadline, and its different error would replace the check_timeout attribution.
+                non_retryable=not checks_passed and _is_check_timeout_summary(check_summary),
             )
         except RuntimeError as exc:
             return StepResult(success=False, summary=_DEVELOPMENT_FAILED, error=str(exc))
@@ -924,6 +958,8 @@ class DevelopStep(BaseStep):
 
         Returns a (passed, summary) tuple where passed is True when checks
         succeed (or are skipped) and summary is a short description string.
+        A loop that ended on a timed-out check returns a ``check_timeout (`` summary
+        (_is_report_check_timeout()).
         """
         import time
 
@@ -949,16 +985,19 @@ class DevelopStep(BaseStep):
         # Initial check run
         pre_untracked = await self._snapshot_untracked(ctx)
         check_start = time.monotonic()
+        check_timeout = _check_timeout_for_remaining(ctx, develop_cfg.check_timeout)
         check_result = await run(
             "sh",
             "-c",
             check_cmd,
             cwd=ctx.working_dir,
-            timeout=_check_timeout_for_remaining(ctx, develop_cfg.check_timeout),
+            timeout=check_timeout,
             env=scrub_check_env(config=ctx.config),
         )
         last_check_duration = time.monotonic() - check_start
         max_check_duration = last_check_duration
+        if check_result.timed_out:
+            return False, _report_check_timeout(check_timeout, develop_cfg.check_timeout, cycles_done=0)
         if check_result.success:
             log.info("step.develop.checks_passed_first_try")
             await self._record_full_pass(ctx, check_cmd, pre_untracked)
@@ -998,16 +1037,19 @@ class DevelopStep(BaseStep):
             # Re-run checks
             pre_untracked = await self._snapshot_untracked(ctx)
             check_start = time.monotonic()
+            check_timeout = _check_timeout_for_remaining(ctx, develop_cfg.check_timeout)
             check_result = await run(
                 "sh",
                 "-c",
                 check_cmd,
                 cwd=ctx.working_dir,
-                timeout=_check_timeout_for_remaining(ctx, develop_cfg.check_timeout),
+                timeout=check_timeout,
                 env=scrub_check_env(config=ctx.config),
             )
             last_check_duration = time.monotonic() - check_start
             max_check_duration = max(max_check_duration, last_check_duration)
+            if check_result.timed_out:
+                return False, _report_check_timeout(check_timeout, develop_cfg.check_timeout, cycles_done=cycle)
             if check_result.success:
                 log.info("step.develop.checks_passed_after_fix", cycles=cycle)
                 await self._record_full_pass(ctx, check_cmd, pre_untracked)
