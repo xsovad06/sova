@@ -186,9 +186,10 @@ class AgentConfig(BaseSettings):
     max_issue_budget: Decimal = Field(Decimal("50.00"), gt=0)
     # Legacy flat timeout. No longer read by WorkflowEngine._step_timeout (see
     # step_timeout_normal/_complex below); still read directly by steps that
-    # invoke the LLM outside the engine's hard timeout (research, self_review,
-    # spec, simplify, rearrange_commits, confidence_score, address_review) and
-    # by sova/mcp/tools.py.
+    # invoke the LLM outside the engine's hard timeout (research, spec,
+    # simplify, rearrange_commits, confidence_score, address_review) and by
+    # sova/mcp/tools.py. self_review sizes its /review call from the per-tier
+    # step deadline instead (issue #1716).
     step_timeout: int = Field(1800, gt=0)
     # Per-tier bases read by WorkflowEngine._step_timeout() for every step
     # except develop (see DevelopConfig.step_timeout_normal/_complex) and

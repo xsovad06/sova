@@ -94,7 +94,7 @@ async def _run_workflow(
     role_is_canonical: bool = False,
 ) -> None:
     from sova.adapters import create_adapter
-    from sova.core.context import ADDRESS_CYCLE_KEY, ExecutionContext
+    from sova.core.context import ADDRESS_CYCLE_KEY, SELF_REVIEW_HANDOFF_KEY, ExecutionContext
     from sova.db.session import init_db
     from sova.git.worktree import get_primary_worktree_root
     from sova.roles.dispatcher import dispatch, resolve_role_nickname
@@ -179,6 +179,9 @@ async def _run_workflow(
     )
 
     ctx.restore_address_cycle(checkpoint.get(ADDRESS_CYCLE_KEY))
+    handoff = checkpoint.get(SELF_REVIEW_HANDOFF_KEY)
+    if isinstance(handoff, dict) and isinstance(handoff.get("head"), str):
+        ctx.self_review_handoff_head = handoff["head"]
 
     if resume_run_id:
         console.print(f"[bold]Resuming workflow for {ctx.display_label} from run #{resume_run_id}[/bold]")
@@ -530,7 +533,7 @@ async def _load_checkpoint(run_id: int, issue: str) -> dict:
     """Load checkpoint data from a previous TaskRun for resume."""
     from sqlalchemy import select
 
-    from sova.core.context import ADDRESS_CYCLE_KEY
+    from sova.core.context import ADDRESS_CYCLE_KEY, SELF_REVIEW_HANDOFF_KEY
     from sova.core.output import COMPLETED_STEP_STATUSES, PRUNED_COMPLETED_STEPS_KEY
     from sova.db.models import StepExecution, TaskRun
 
@@ -578,6 +581,7 @@ async def _load_checkpoint(run_id: int, issue: str) -> dict:
                 "confidence_score": assessment.get("confidence_score"),
                 "confidence_details": assessment.get("confidence_details"),
                 ADDRESS_CYCLE_KEY: assessment.get(ADDRESS_CYCLE_KEY),
+                SELF_REVIEW_HANDOFF_KEY: assessment.get(SELF_REVIEW_HANDOFF_KEY),
             }
 
 
@@ -678,7 +682,7 @@ async def _parallel(*, issues: list[str], project_dir: Path | None, force: bool)
 
     semaphore = asyncio.Semaphore(max_concurrent)
 
-    async def process_issue(issue: str) -> tuple[str, bool, str]:
+    async def process_issue(issue: str) -> tuple[str, str, str]:
         async with semaphore:
             ctx = ExecutionContext(
                 project_dir=resolved_dir,
@@ -693,13 +697,18 @@ async def _parallel(*, issues: list[str], project_dir: Path | None, force: bool)
                 # that marked the environment would make the independent agents it spawns skip their own.
                 with pipeline_lease(inherit=False):
                     _, result = await dispatch(ctx, config=config.roles)
-                return issue, result.success, result.summary
+                # A paused run (a step's handoff) is resumable work, not a failure: the row keeps them apart.
+                outcome = "ok"
+                if not result.success:
+                    outcome = "paused" if result.awaiting_approval else "fail"
+                return issue, outcome, result.summary
             except Exception as exc:  # noqa: BLE001 (one issue must not abort the batch; the error lands in the result row)
-                return issue, False, str(exc)
+                return issue, "fail", str(exc)
 
     results = await asyncio.gather(*[process_issue(i) for i in issues])
 
     console.print("\n[bold]Results:[/bold]")
-    for issue, success, summary in results:
-        status = "[green]OK[/green]" if success else "[red]FAIL[/red]"
+    badges = {"ok": "[green]OK[/green]", "paused": "[yellow]PAUSED[/yellow]", "fail": "[red]FAIL[/red]"}
+    for issue, outcome, summary in results:
+        status = badges[outcome]
         console.print(f"  #{issue}: {status}: {summary}")

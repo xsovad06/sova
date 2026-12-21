@@ -78,10 +78,13 @@ class TestFirstCheckReusesTheAgentsPass:
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = MagicMock(timed_out=False, success=True, stdout="", stderr="")  # command -v probe
-            passed, summary = await DevelopStep()._run_inner_check_loop(_ctx(invariant_repo.dir))
+            ctx = _ctx(invariant_repo.dir)
+            passed, summary = await DevelopStep()._run_inner_check_loop(ctx)
 
         assert passed is True
         assert summary == "checks passed (reused the recorded run)"
+        # A reused pass is a pass: a timed-out self-review after it hands its fix off as partial work (#1716).
+        assert ctx.develop_checks_passed is True
         assert _check_runs(mock_run) == 0
 
     async def test_an_unset_check_cmd_matches_the_command_the_agent_was_rendered(

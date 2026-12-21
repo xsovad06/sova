@@ -2386,6 +2386,38 @@ class TestRunWorkflowLease:
         assert markers == [None, None, None]
         assert agent_leases.live_lease_pids() == set()
 
+    async def test_parallel_reports_a_paused_run_apart_from_a_failure(self, tmp_path: Path) -> None:
+        """A step's handoff leaves resumable work: the batch summary says PAUSED, not FAIL."""
+        from sova.cli.commands.run import _parallel
+        from sova.config.models import ProjectConfig
+        from sova.roles.base import RoleResult
+
+        outcomes = {
+            "1": RoleResult(success=True, summary="done"),
+            "2": RoleResult(success=False, summary="awaiting the operator", awaiting_approval=True),
+            "3": RoleResult(success=False, summary="broke", error="boom"),
+        }
+
+        async def dispatch(ctx: MagicMock, **_kwargs: object) -> tuple[MagicMock, RoleResult]:
+            return MagicMock(), outcomes[ctx.issue_number]
+
+        printed: list[str] = []
+        config = ProjectConfig(max_parallel_agents=3)
+        with (
+            patch("sova.cli.commands.run.load_config", return_value=config),
+            patch("sova.runs.validation.load_config", return_value=config),
+            patch("sova.adapters.create_adapter", return_value=MagicMock()),
+            patch("sova.db.session.init_db", new=AsyncMock()),
+            patch("sova.roles.dispatcher.dispatch", new=dispatch),
+            patch("sova.cli.commands.run.console.print", side_effect=lambda msg: printed.append(str(msg))),
+        ):
+            await _parallel(issues=["1", "2", "3"], project_dir=tmp_path, force=False)
+
+        rows = {line.split(":")[0].strip(): line for line in printed if line.strip().startswith("#")}
+        assert "OK" in rows["#1"]
+        assert "PAUSED" in rows["#2"]
+        assert "FAIL" in rows["#3"]
+
 
 # ---------------------------------------------------------------------------
 # _run_workflow: cost persistence for roles that bypass WorkflowEngine (issue #1368)

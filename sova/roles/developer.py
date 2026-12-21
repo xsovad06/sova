@@ -14,6 +14,7 @@ from pathlib import Path
 
 from sova.adapters.base import Task, TaskState
 from sova.core.context import ExecutionContext
+from sova.core.state import TaskStatus
 from sova.core.steps import (
     build_configured_pipeline,
     get_address_review_step_names,
@@ -149,6 +150,15 @@ class DeveloperRole(AgentRole):
                 success=True,
                 summary=f"{ctx.display_label} developed, PR created, handed off to Reviewer",
                 output_state=TaskState.IN_REVIEW,
+            )
+
+        if workflow_result.final_status == TaskStatus.AWAITING_APPROVAL:
+            # A step stopped the run in a handoff (a timed-out self-review's partial work): paused, not failed.
+            log.info("developer.awaiting_approval", label=ctx.display_label)
+            return RoleResult(
+                success=False,
+                summary=f"{ctx.display_label} awaiting the operator after a handoff",
+                awaiting_approval=True,
             )
 
         log.error("developer.failed", label=ctx.display_label, error=workflow_result.error)

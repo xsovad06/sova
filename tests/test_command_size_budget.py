@@ -70,7 +70,9 @@ _COMMAND_CAPS: dict[str, int] = {
     # agent tell from the rendered text whether to run the fast check alone.
     # The review-convergence change raised this by 150 for the scope bullet that checks a passed
     # Issue Acceptance Criteria block, which the self-review step now sends so it grades like the reviewer.
-    "review.md": 12_650,
+    # Issue #1716 raised this by 150 for the scope bullet on the Autonomous Run Limits block the self-review
+    # step sends, which keeps a timed review from running a full browser suite.
+    "review.md": 12_800,
     # Issue #1361 raised this by 500 for the review-summary clause on the most-repeated-rules pass and the
     # double-dash check that runs before the review is posted.
     # Issue #1418 raised this by 1,200 for the per-criterion acceptance check that replaced the PR body's

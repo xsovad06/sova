@@ -47,6 +47,16 @@ class HandoffSpec:
 
 async def write_step_handoff(ctx: ExecutionContext, spec: HandoffSpec) -> StepResult:
     """Write both DB and file handoffs, send notification, return StepResult."""
+    result, _ = await persist_step_handoff(ctx, spec)
+    return result
+
+
+async def persist_step_handoff(ctx: ExecutionContext, spec: HandoffSpec) -> tuple[StepResult, bool]:
+    """``write_step_handoff()`` that also reports whether a handoff record landed (DB row or handoff file).
+
+    Both writes are non-fatal, so the result alone cannot say a handoff exists. A caller that records state
+    naming the handoff (a HEAD the operator was told to check) sets it only when the second value is True.
+    """
     # An open row that only asks for the operator's assessment was not addressed.
     addressed_review = [f for f in ctx.addressed_review_findings if not f.get("needs_assessment")]
     addressed_findings = [*ctx.addressed_external_findings, *addressed_review]
@@ -62,9 +72,11 @@ async def write_step_handoff(ctx: ExecutionContext, spec: HandoffSpec) -> StepRe
         addressed_findings=addressed_findings,
     )
 
+    persisted = False
     if ctx.task_run_id:
         try:
             await write_handoff(ctx.task_run_id, agent_handoff)
+            persisted = True
         except (OSError, RuntimeError, SQLAlchemyError):
             log.warning("step.handoff.db_failed", exc_info=True)
 
@@ -86,6 +98,7 @@ async def write_step_handoff(ctx: ExecutionContext, spec: HandoffSpec) -> StepRe
 
     try:
         write_handoff_file(ctx.project_dir, dashboard_handoff)
+        persisted = True
     except (OSError, ValueError):
         log.warning("step.handoff.file_failed", exc_info=True)
 
@@ -103,10 +116,11 @@ async def write_step_handoff(ctx: ExecutionContext, spec: HandoffSpec) -> StepRe
             **ctx.notification_item,
         )
 
-    return StepResult(
+    result = StepResult(
         success=True,
         summary=spec.result_summary,
         cost_usd=spec.cost_usd,
         awaiting_approval=spec.awaiting_approval,
         notification_message=spec.notification_message if spec.awaiting_approval else None,
     )
+    return result, persisted
