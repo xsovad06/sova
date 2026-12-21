@@ -9,6 +9,7 @@ import os
 import shlex
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1406,6 +1407,357 @@ def test_the_repo_gitignore_keeps_every_database_copy_out_of_git(tmp_path: Path)
     assert result.stdout.split() == paths
 
 
+def _git(cwd: Path, *args: str) -> None:
+    import subprocess
+
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+class TestSecretFilesIgnored:
+    """``sova doctor`` warns about each secret-bearing ``.claude/`` file git does not ignore or does track (#1722)."""
+
+    @pytest.fixture(autouse=True)
+    def _no_global_git_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A developer's global excludes file (``*.db``, ``.claude/``) would otherwise make the probes pass."""
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        monkeypatch.setenv("XDG_CONFIG_HOME", os.devnull)
+
+    @staticmethod
+    def _remove(checkout: Path) -> str:
+        """The index fix: it names the checkout and matches the path literally."""
+        return f"git -C {shlex.quote(str(checkout))} --literal-pathspecs rm --cached"
+
+    @staticmethod
+    async def _rows(project: Path) -> list[tuple[str, str]]:
+        from sova.utils.diagnostics import _check_secret_files_ignored
+
+        rows = await _check_secret_files_ignored(project)
+        assert all(not r.passed and not r.required for r in rows)
+        return [(r.name, r.detail) for r in rows]
+
+    async def test_warns_about_an_unignored_daily_backup_that_does_not_exist_yet(self, tmp_path: Path) -> None:
+        from tests.process_fakes import init_git_project
+
+        project = init_git_project(tmp_path / "project")
+
+        rows = dict(await self._rows(project))
+
+        assert not (project / ".claude").exists()
+        assert "sova install --update" in rows["git ignore: .claude/sova.db.daily"]
+        assert "git ignore: .claude/mcp_secret" in rows
+
+    @pytest.mark.parametrize("nested", [False, True], ids=["repo-root", "subdirectory-of-the-repo"])
+    async def test_install_update_clears_every_warning(self, tmp_path: Path, nested: bool) -> None:
+        from sova.cli.commands.project import _exclude_runtime_files
+        from tests.process_fakes import init_git_project
+
+        root = init_git_project(tmp_path / "project")
+        project = root / "sub" if nested else root
+        (project / ".claude").mkdir(parents=True)
+        (project / ".claude" / "sova.db.copy-by-hand").write_text("x", encoding="utf-8")
+        assert "git ignore: .claude/sova.db.copy-by-hand" in dict(await self._rows(project))
+
+        await _exclude_runtime_files(project)
+
+        assert await self._rows(project) == []
+
+    @pytest.mark.parametrize("ignore_file", [".gitignore", ".git/info/exclude"])
+    async def test_an_ignore_rule_for_the_whole_claude_dir_passes(self, tmp_path: Path, ignore_file: str) -> None:
+        from tests.process_fakes import init_git_project
+
+        project = init_git_project(tmp_path / "project")
+        (project / ".claude").mkdir()
+        (project / ".claude" / "sova.db").write_text("x", encoding="utf-8")
+        (project / ignore_file).write_text(".claude/\n", encoding="utf-8")
+
+        assert await self._rows(project) == []
+
+    @pytest.mark.parametrize(
+        ("ignore_claude", "expected"),
+        [
+            (False, ["git tracked: .claude/sova.db"]),
+            (True, ["git tracked: .claude/sova.db"]),
+        ],
+        ids=["tracked-and-not-ignored-one-row", "tracked-and-ignored"],
+    )
+    async def test_a_tracked_database_names_git_rm_cached(
+        self, tmp_path: Path, ignore_claude: bool, expected: list[str]
+    ) -> None:
+        from tests.process_fakes import init_git_project
+
+        project = init_git_project(tmp_path / "project")
+        (project / ".claude").mkdir()
+        (project / ".claude" / "sova.db").write_text("x", encoding="utf-8")
+        _git(project, "add", "-f", ".claude/sova.db")
+        if ignore_claude:
+            (project / ".gitignore").write_text(".claude/\n", encoding="utf-8")
+
+        rows = dict(await self._rows(project))
+
+        detail = rows["git tracked: .claude/sova.db"]
+        assert [name for name in rows if name.endswith(".claude/sova.db")] == expected
+        assert f"{self._remove(project)} .claude/sova.db" in detail
+        assert ("sova install --update" in detail) is (not ignore_claude)
+
+    async def test_a_path_with_a_space_is_reported_intact_and_quoted(self, tmp_path: Path) -> None:
+        from tests.process_fakes import init_git_project
+
+        project = init_git_project(tmp_path / "project")
+        (project / ".claude").mkdir()
+        (project / ".claude" / "sova.db copy").write_text("x", encoding="utf-8")
+        _git(project, "add", ".claude/sova.db copy")
+
+        rows = dict(await self._rows(project))
+
+        assert "git ignore: .claude/sova.db copy" not in rows
+        assert f"{self._remove(project)} '.claude/sova.db copy'" in rows["git tracked: .claude/sova.db copy"]
+
+    async def test_never_reports_the_lock_pending_record_or_settings_stamp(self, tmp_path: Path) -> None:
+        from tests.process_fakes import init_git_project
+
+        project = init_git_project(tmp_path / "project")
+        (project / ".claude").mkdir()
+        names = [
+            "sova.db.migrate.lock",
+            "sova.db.migrate.pending",
+            "sova.db.settings-stamp",
+            "sova.db.settings-stamp.1.2.tmp",
+        ]
+        for name in names:
+            (project / ".claude" / name).write_text("x", encoding="utf-8")
+        _git(project, "add", *(f".claude/{name}" for name in names))
+
+        reported = {name.split(": ", 1)[1] for name, _ in await self._rows(project)}
+
+        assert reported.isdisjoint(f".claude/{name}" for name in names)
+        assert ".claude/sova.db" in reported
+
+    async def test_a_project_outside_git_gets_no_row(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+        project = tmp_path / "project"
+        (project / ".claude").mkdir(parents=True)
+        (project / ".claude" / "sova.db").write_text("x", encoding="utf-8")
+
+        assert await self._rows(project) == []
+
+    async def test_a_linked_worktree_probes_the_owning_checkout(self, tmp_path: Path) -> None:
+        """The primary's untracked ``.gitignore`` ignores ``.claude/``; the worktree has none, so only a probe run
+        in the primary checkout comes back clean, and only the primary has the hand-made copy."""
+        from tests.process_fakes import init_git_project
+
+        primary = init_git_project(tmp_path / "primary")
+        (primary / ".claude").mkdir()
+        (primary / ".claude" / "sova.db.copy-by-hand").write_text("x", encoding="utf-8")
+        _git(primary, "worktree", "add", "-q", "-b", "wt", str(tmp_path / "wt"))
+        worktree = tmp_path / "wt"
+        assert [n for n, _ in await self._rows(worktree)] == [n for n, _ in await self._rows(primary)]
+        assert "git ignore: .claude/sova.db.copy-by-hand" in dict(await self._rows(worktree))
+
+        (primary / ".gitignore").write_text(".claude/\n", encoding="utf-8")
+
+        assert await self._rows(worktree) == []
+
+    async def test_a_tracked_file_in_the_owning_checkout_gets_a_fix_that_names_it(self, tmp_path: Path) -> None:
+        """Run from a worktree, a bare ``git rm --cached`` would act on the worktree's own index."""
+        from tests.process_fakes import init_git_project
+
+        primary = init_git_project(tmp_path / "primary")
+        (primary / ".claude").mkdir()
+        (primary / ".claude" / "sova.db").write_text("x", encoding="utf-8")
+        _git(primary, "add", "-f", ".claude/sova.db")
+        _git(primary, "commit", "-q", "-m", "track the database")
+        _git(primary, "worktree", "add", "-q", "-b", "wt", str(tmp_path / "wt"))
+        # The worktree checked the tracked file out too, which would make it its own config owner.
+        _git(tmp_path / "wt", "rm", "-q", "--cached", ".claude/sova.db")
+        (tmp_path / "wt" / ".claude" / "sova.db").unlink()
+
+        from_worktree = dict(await self._rows(tmp_path / "wt"))
+        from_primary = dict(await self._rows(primary))
+
+        from sova.config.loader import owning_config_dir
+
+        detail = from_worktree["git tracked: .claude/sova.db"]
+        assert f"{self._remove(owning_config_dir(tmp_path / 'wt'))} .claude/sova.db" in detail
+        assert f"{self._remove(primary)} .claude/sova.db" in from_primary["git tracked: .claude/sova.db"]
+
+    async def test_a_tracked_copy_deleted_from_disk_is_still_reported(self, tmp_path: Path) -> None:
+        """Git owns the tracking state: the index entry stays after the file is removed without staging it."""
+        from tests.process_fakes import init_git_project
+
+        project = init_git_project(tmp_path / "project")
+        (project / ".claude").mkdir()
+        copy = project / ".claude" / "sova.db.copy-by-hand"
+        copy.write_text("x", encoding="utf-8")
+        _git(project, "add", "-f", ".claude/sova.db.copy-by-hand")
+        copy.unlink()
+
+        assert "git tracked: .claude/sova.db.copy-by-hand" in dict(await self._rows(project))
+
+    async def test_the_index_fix_matches_a_wildcard_name_literally(self, tmp_path: Path) -> None:
+        from tests.process_fakes import init_git_project
+
+        project = init_git_project(tmp_path / "project")
+        (project / ".claude").mkdir()
+        (project / ".claude" / "sova.db.[a]").write_text("x", encoding="utf-8")
+        _git(project, "add", "-f", ".claude/sova.db.[a]")
+
+        detail = dict(await self._rows(project))["git tracked: .claude/sova.db.[a]"]
+
+        assert f"{self._remove(project)} '.claude/sova.db.[a]'" in detail
+
+    @pytest.mark.parametrize("variable", ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"])
+    async def test_an_inherited_git_location_variable_does_not_redirect_the_probe(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str
+    ) -> None:
+        from tests.process_fakes import init_git_project
+
+        project = init_git_project(tmp_path / "project")
+        (project / ".claude").mkdir()
+        (project / ".claude" / "sova.db").write_text("x", encoding="utf-8")
+        _git(project, "add", "-f", ".claude/sova.db")
+        other = init_git_project(tmp_path / "other")
+        monkeypatch.setenv(variable, str(other / ".git" / "index") if variable == "GIT_INDEX_FILE" else str(other))
+
+        assert "git tracked: .claude/sova.db" in dict(await self._rows(project))
+
+    async def test_an_unlistable_claude_dir_is_one_warning_row(self, tmp_path: Path) -> None:
+        from sova.utils.diagnostics import _check_secret_files_ignored
+        from tests.process_fakes import init_git_project
+
+        project = init_git_project(tmp_path / "project")
+        (project / ".claude").write_text("not a directory", encoding="utf-8")
+
+        rows = await _check_secret_files_ignored(project)
+
+        assert [(r.name, r.passed) for r in rows] == [("secret files ignored by git", False)]
+        assert "cannot list the database directory" in rows[0].detail
+
+    async def test_a_non_english_locale_does_not_make_a_non_repository_a_warning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Git translates 'not a git repository'; the probe pins the C locale so the message stays matchable."""
+        from sova.utils import diagnostics as mod
+
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+        monkeypatch.setenv("LANGUAGE", "de")
+        monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+        project = tmp_path / "project"
+        project.mkdir()
+        real_run = mod.run
+        seen: list[dict[str, str] | None] = []
+
+        async def spy_run(*args: str, **kwargs: Any) -> ShellResult:
+            seen.append(kwargs.get("env"))
+            return await real_run(*args, **kwargs)
+
+        with patch.object(mod, "run", side_effect=spy_run):
+            assert await mod._check_secret_files_ignored(project) == []
+
+        assert seen
+        assert all(env is not None and env["LC_ALL"] == "C" and env["LANGUAGE"] == "C" for env in seen)
+
+    @pytest.mark.parametrize("failing", ["rev-parse", "check-ignore", "ls-files"])
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            ShellResult(returncode=129, stdout="", stderr="fatal: boom"),
+            ShellResult(returncode=-1, stdout="", stderr="Command timed out after 15s", timed_out=True),
+            FileNotFoundError(2, "No such file or directory"),
+        ],
+        ids=["unexpected-exit", "timeout", "git-missing"],
+    )
+    async def test_a_failing_git_call_is_one_warning_row(
+        self, tmp_path: Path, failing: str, failure: ShellResult | OSError
+    ) -> None:
+        from sova.utils import diagnostics as mod
+        from tests.process_fakes import init_git_project
+
+        project = init_git_project(tmp_path / "project")
+        real_run = mod.run
+
+        async def fake_run(*args: str, **kwargs: Any) -> ShellResult:
+            if failing in args:
+                if isinstance(failure, OSError):
+                    raise failure
+                return failure
+            return await real_run(*args, **kwargs)
+
+        with patch.object(mod, "run", side_effect=fake_run):
+            rows = await mod._check_secret_files_ignored(project)
+
+        assert [(r.name, r.passed) for r in rows] == [("secret files ignored by git", False)]
+        assert rows[0].detail.startswith("cannot check: ")
+
+    async def test_a_work_tree_check_that_says_false_is_no_row(self, tmp_path: Path) -> None:
+        """A bare repository or a project inside a ``.git`` directory has no index to probe."""
+        from sova.utils import diagnostics as mod
+        from tests.process_fakes import init_git_project
+
+        project = init_git_project(tmp_path / "project")
+        real_run = mod.run
+
+        async def fake_run(*args: str, **kwargs: Any) -> ShellResult:
+            if "rev-parse" in args:
+                return ShellResult(returncode=0, stdout="false\n", stderr="")
+            return await real_run(*args, **kwargs)
+
+        with patch.object(mod, "run", side_effect=fake_run):
+            assert await mod._check_secret_files_ignored(project) == []
+
+    async def test_a_dangling_gitfile_is_a_warning_not_a_clean_result(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Git says 'not a git repository: <path>' for a gitfile whose primary is gone: a failure, not no repository."""
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / ".git").write_text(f"gitdir: {tmp_path}/gone/.git/worktrees/wt\n", encoding="utf-8")
+
+        rows = await self._rows(project)
+
+        assert [name for name, _ in rows] == ["secret files ignored by git"]
+        assert rows[0][1].startswith("cannot check: ")
+
+    async def test_a_symlinked_claude_dir_has_nothing_git_can_commit(self, tmp_path: Path) -> None:
+        """``git check-ignore`` refuses a path beyond a symlink, and git cannot stage one, so no row either way."""
+        from tests.process_fakes import init_git_project
+
+        project = init_git_project(tmp_path / "project")
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (project / ".claude").symlink_to(elsewhere, target_is_directory=True)
+
+        assert await self._rows(project) == []
+
+    @pytest.mark.parametrize(
+        "suffix",
+        [
+            pytest.param("DAILY_BACKUP_SUFFIX", id="daily"),
+            pytest.param("PRE_RESTORE_SUFFIX", id="pre-restore"),
+            pytest.param("PRE_MIGRATION_BACKUP_SUFFIX", id="pre-migration"),
+            pytest.param("MANUAL_BACKUP_SUFFIX", id="manual"),
+        ],
+    )
+    def test_every_backup_suffix_has_a_probe(self, suffix: str) -> None:
+        """The probe list is a literal (no upward import from sova/db/), so this pins it to the constants."""
+        from sova.db import backup, session
+        from sova.utils.diagnostics import _SECRET_FILE_PROBES
+
+        value = getattr(backup, suffix, None) or getattr(session, suffix)
+
+        assert f"sova{value}" in _SECRET_FILE_PROBES or f"sova.db{value}" in _SECRET_FILE_PROBES
+
+    @pytest.mark.parametrize("sidecar", ["-wal", "-shm"])
+    def test_the_pre_restore_copy_has_a_probe_for_each_sidecar(self, sidecar: str) -> None:
+        """A restore keeps the live database's sidecars as ``sova.db.pre-restore-wal`` and ``-shm``."""
+        from sova.db import backup, session
+        from sova.utils.diagnostics import _SECRET_FILE_PROBES
+
+        assert sidecar in session._SQLITE_SIDECAR_SUFFIXES
+        assert f"sova{backup.PRE_RESTORE_SUFFIX}{sidecar}" in _SECRET_FILE_PROBES
+
+
 # ---------------------------------------------------------------------------
 # run_all_checks ordering
 # ---------------------------------------------------------------------------
@@ -1424,6 +1776,7 @@ async def test_run_all_checks_includes_the_schema_check(tmp_path: Path) -> None:
             "_check_gh_cli",
             "_check_claude_cli",
             "_check_git_identity",
+            "_check_secret_files_ignored",
             "_check_llm_provider",
             "_check_ollama",
             "_check_agent_runtime",
