@@ -251,10 +251,24 @@ class TestHostCommitFold:
         git("commit", "-m", "feat(core): add code")
         git("switch", "-c", "feat/test")
         (tmp_path / "code.py").write_text("value = 2\n", encoding="utf-8")
-        git("add", "code.py")
+        (tmp_path / ".gitignore").write_text(".claude/specs/\n*.pyc\n", encoding="utf-8")
+        (tmp_path / ".claude" / "specs").mkdir(parents=True)
+        (tmp_path / ".claude" / "specs" / "1-spec.md").write_text("spec\n", encoding="utf-8")
+        (tmp_path / ".claude" / "specs" / "2-gone.md").write_text("gone\n", encoding="utf-8")
+        git("add", "code.py", ".gitignore")
+        git("add", "-f", ".claude/specs/1-spec.md", ".claude/specs/2-gone.md")
         git("commit", "-m", "fix(core): correct code")
         original = git("rev-parse", "HEAD")
         (tmp_path / "code.py").write_text("value = 3\n", encoding="utf-8")
+        # Issue #1721: a tracked spec under an ignored folder is folded (an edit and a deletion), an untracked
+        # file beside it is not, and an ignored file in a new folder stays out of the forced add.
+        specs = tmp_path / ".claude" / "specs"
+        (specs / "1-spec.md").write_text("spec fixed\n", encoding="utf-8")
+        (specs / "2-gone.md").unlink()
+        (specs / "3-untracked.md").write_text("never staged\n", encoding="utf-8")
+        (tmp_path / "newpkg").mkdir()
+        (tmp_path / "newpkg" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (tmp_path / "newpkg" / "a.pyc").write_text("ignored\n", encoding="utf-8")
         artifact = tmp_path / ".agents" / "skills" / "generated"
         artifact.mkdir(parents=True)
         (artifact / "SKILL.md").write_text("generated\n", encoding="utf-8")
@@ -271,4 +285,8 @@ class TestHostCommitFold:
         assert git("rev-parse", "HEAD") != original
         assert git("rev-list", "--count", "main..HEAD") == "1"
         assert git("show", "HEAD:code.py") == "value = 3"
+        assert git("show", "HEAD:.claude/specs/1-spec.md") == "spec fixed"
+        assert git("ls-files", ".claude/specs") == ".claude/specs/1-spec.md"
+        assert git("ls-tree", "-r", "--name-only", "HEAD", "--", ".claude/specs") == ".claude/specs/1-spec.md"
+        assert git("ls-tree", "-r", "--name-only", "HEAD", "--", "newpkg") == "newpkg/a.py"
         assert not git("ls-files", ".agents")

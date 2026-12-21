@@ -21,7 +21,13 @@ from pathlib import Path
 
 from sova.core.agent_dispatch import dispatch_command
 from sova.core.context import ExecutionContext
-from sova.core.steps._commit_fold import _changed_paths, _head_sha, _resolve_base_ref, note_address_tree_change
+from sova.core.steps._commit_fold import (
+    _head_sha,
+    _resolve_base_ref,
+    _status_or_none,
+    force_add_paths,
+    note_address_tree_change,
+)
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.core.steps.commit import is_agent_artifact
 from sova.git.artifact_exclusions import EXCLUDED_PATHSPECS as _EXCLUDED_PATHSPECS
@@ -459,11 +465,11 @@ class RearrangeCommitsStep(BaseStep):
     async def _amend_from_host(ctx: ExecutionContext) -> StepResult:
         """Fold Codex's file edits into the PR tip without giving it Git metadata access."""
         cwd = ctx.working_dir
-        status = await run("git", "status", "--porcelain=v1", "-z", "--untracked-files=all", cwd=cwd)
-        if not status.success:
-            return StepResult(success=False, summary="Could not inspect worktree", error=status.stderr)
+        status = await _status_or_none(cwd)
+        if status is None:
+            return StepResult(success=False, summary="Could not inspect worktree", error="git status failed")
 
-        changed = [path for path in await _changed_paths(cwd) if not is_agent_artifact(path)]
+        changed = [path for path in status.changed if not is_agent_artifact(path)]
         if not changed:
             return StepResult(success=True, summary="No file changes to fold into the PR")
 
@@ -478,7 +484,9 @@ class RearrangeCommitsStep(BaseStep):
         if not staged.success or any(is_agent_artifact(path) for path in staged.stdout.split("\0") if path):
             return StepResult(success=False, summary="Unexpected staged files", error=staged.stderr)
 
-        added = await run("git", "add", "--", *changed, cwd=cwd)
+        # Forced, literal and bounded to what each path names: see `force_add_paths()`.
+        # A staged deletion is already in the index: adding its path would stage a kept ignored file back.
+        added = await force_add_paths(cwd, [path for path in status.adds if not is_agent_artifact(path)])
         if not added.success:
             return StepResult(success=False, summary="Could not stage review fixes", error=added.stderr)
         scan = await unstage_suspicious_files(cwd)

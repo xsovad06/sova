@@ -18,7 +18,7 @@ from sova.core.agent_dispatch import dispatch_prompt
 from sova.core.context import ExecutionContext
 from sova.core.ownership import operator_started
 from sova.core.state import TaskStatus
-from sova.core.steps._commit_fold import _changed_paths
+from sova.core.steps._commit_fold import _status_or_none, force_add_paths
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.core.steps.commit import is_agent_artifact
 from sova.db.session import get_session
@@ -810,9 +810,17 @@ async def _checked_tree(cwd: Path) -> str:
             if not read.success:
                 log.warning(_CHECKED_TREE_FAILED_EVENT, stderr=read.stderr[:200])
                 return ""
-            changed = [path for path in await _changed_paths(cwd) if not is_agent_artifact(path)]
-            if changed:
-                added = await run("git", "add", "-A", "--", *changed, cwd=cwd, env=env)
+            status = await _status_or_none(cwd)
+            if status is None:
+                log.warning(_CHECKED_TREE_FAILED_EVENT, stderr="git status failed")
+                return ""
+            adds = [path for path in status.adds if not is_agent_artifact(path)]
+            removed = [path for path in status.removed if not is_agent_artifact(path)]
+            if adds or removed:
+                # Forced, literal and bounded to what each path names: see `force_add_paths()`. A rename's old
+                # path and a staged deletion are removed, never added back, since this index starts from HEAD and
+                # still holds them.
+                added = await force_add_paths(cwd, adds, env=env, update_all=True, remove_paths=removed)
                 if not added.success:
                     log.warning(_CHECKED_TREE_FAILED_EVENT, stderr=added.stderr[:200])
                     return ""
