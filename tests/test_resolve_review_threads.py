@@ -930,21 +930,30 @@ class TestStampFoldResolveOnARealRepository:
     over that tree, and the verified decision still closes its thread."""
 
     @pytest.mark.asyncio
-    async def test_a_verified_fix_closes_its_thread_after_the_fold(self, tmp_path: Path) -> None:
+    # Issue #1721: a force-added spec under an ignored folder once left the checked tree empty and the thread open.
+    @pytest.mark.parametrize("fixed", ["README.md", ".claude/specs/1-spec.md"])
+    async def test_a_verified_fix_closes_its_thread_after_the_fold(self, tmp_path: Path, fixed: str) -> None:
         from sova.core.steps.address_review import _stamp_checked_state
         from tests.process_fakes import add_origin, git, init_git_project
 
         root = init_git_project(tmp_path / "project")
         add_origin(root, tmp_path / "origin.git")
         git(root, "checkout", "-q", "-b", "fix/x")
+        (root / ".gitignore").write_text(".claude/specs/\n", encoding="utf-8")
+        (root / ".claude" / "specs").mkdir(parents=True)
+        (root / ".claude" / "specs" / "1-spec.md").write_text("spec\n", encoding="utf-8")
+        git(root, "add", ".gitignore")
+        git(root, "add", "-f", ".claude/specs/1-spec.md")
+        git(root, "commit", "-q", "-m", "docs(core): add spec")
         git(root, "push", "-q", "-u", "origin", "fix/x")
         base = git(root, "rev-parse", "HEAD").strip()
-        thread = _thread("T1", path="README.md")
+        thread = _thread("T1", path=fixed)
         ctx = _ctx(root, [_decision(thread, checked_head="", checked_tree="")])
         ctx.address_cycle_base_head = base
         # The agent leaves its fix unstaged; the step stamps what it checked.
-        (root / "README.md").write_text("# project\n\nfixed\n", encoding="utf-8")
+        (root / fixed).write_text("fixed\n", encoding="utf-8")
         await _stamp_checked_state(ctx)
+        assert ctx.address_decisions[0]["checked_tree"]
         # The fold commits it, and the push publishes the new head.
         git(root, "commit", "-q", "-am", "fix(core): the fix")
         git(root, "push", "-q", "origin", "fix/x")

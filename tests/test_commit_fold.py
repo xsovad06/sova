@@ -9,7 +9,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from sova.core.steps._commit_fold import fold_fix_into_branch, resolve_fixup_target
+from sova.core.steps import _commit_fold
+from sova.core.steps._commit_fold import fold_fix_into_branch, force_add_paths, resolve_fixup_target
 from sova.utils.shell import run
 
 BASE = "main"
@@ -58,6 +59,19 @@ async def _commit_file(cwd: Path, name: str, content: str, message: str) -> str:
     await _git("add", name, cwd=cwd)
     await _git("commit", "-m", message, cwd=cwd)
     return (await run("git", "rev-parse", "HEAD", cwd=cwd)).stdout.strip()
+
+
+async def _commit_ignored_spec(cwd: Path) -> Path:
+    """Commit a spec force-added under the gitignored `.claude/specs/`, as SOVA commits every spec."""
+    specs = cwd / ".claude" / "specs"
+    specs.mkdir(parents=True)
+    (cwd / ".gitignore").write_text(".claude/specs/\n", encoding="utf-8")
+    (specs / "1-spec.md").write_text("spec\n", encoding="utf-8")
+    (specs / "2-gone.md").write_text("gone\n", encoding="utf-8")
+    await _git("add", ".gitignore", cwd=cwd)
+    await _git("add", "-f", ".claude/specs/1-spec.md", ".claude/specs/2-gone.md", cwd=cwd)
+    await _git("commit", "-m", "docs(core): add spec", cwd=cwd)
+    return specs
 
 
 class TestFoldFixIntoBranch:
@@ -338,7 +352,191 @@ class TestFoldFixIntoBranch:
         status = await run("git", "status", "--porcelain", cwd=tmp_path)
         assert status.stdout.strip() == ""
 
+    @pytest.mark.usefixtures("base_repo")
+    async def test_tracked_file_in_an_ignored_folder_folds_into_its_commit(self, tmp_path: Path) -> None:
+        """Issue #1721: `git add` refuses a tracked path under an ignored folder unless forced, which logged
+        `add_failed` and folded nothing. An untracked file beside it must still never be staged."""
+        specs = await _commit_ignored_spec(tmp_path)
+        await _commit_file(tmp_path, "a.py", "a\n", "feat(core): add a")
+        (specs / "1-spec.md").write_text("spec\nfixed\n", encoding="utf-8")
+        (specs / "2-gone.md").unlink()
+        (tmp_path / "a.py").write_text("a\nfixed\n", encoding="utf-8")
+        (specs / "3-untracked.md").write_text("never staged\n", encoding="utf-8")
+
+        assert await fold_fix_into_branch(tmp_path, BASE) is True
+
+        assert _git_sync("log", "--format=%s", f"origin/{BASE}..HEAD", cwd=tmp_path).splitlines() == [
+            "feat(core): add a",
+            "docs(core): add spec",
+        ]
+        assert _git_sync("show", "HEAD:.claude/specs/1-spec.md", cwd=tmp_path) == "spec\nfixed"
+        assert _git_sync("show", "HEAD:a.py", cwd=tmp_path) == "a\nfixed"
+        assert _git_sync("ls-tree", "-r", "--name-only", "HEAD", "--", ".claude/specs", cwd=tmp_path) == (
+            ".claude/specs/1-spec.md"
+        )
+
+    @pytest.mark.usefixtures("base_repo")
+    async def test_aborted_fold_restages_a_tracked_file_in_an_ignored_folder(self, tmp_path: Path) -> None:
+        specs = await _commit_ignored_spec(tmp_path)
+        (specs / "1-spec.md").write_text("spec\nstaged\n", encoding="utf-8")
+        await _git("add", "-f", ".claude/specs/1-spec.md", cwd=tmp_path)
+        (tmp_path / ".env").write_text("TOKEN=secret\n", encoding="utf-8")
+
+        assert await fold_fix_into_branch(tmp_path, BASE) is False
+
+        assert _git_sync("diff", "--cached", "--name-only", cwd=tmp_path) == ".claude/specs/1-spec.md"
+
+    @pytest.mark.usefixtures("base_repo")
+    async def test_an_ignored_file_in_a_new_folder_is_never_folded(self, tmp_path: Path) -> None:
+        """The forced add is safe only while each untracked file is listed on its own: a new folder listed as one
+        `newpkg/` entry would be staged whole, its ignored files included."""
+        (tmp_path / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+        await _git("add", ".gitignore", cwd=tmp_path)
+        await _git("commit", "-m", "feat(core): ignore bytecode", cwd=tmp_path)
+        (tmp_path / "newpkg").mkdir()
+        (tmp_path / "newpkg" / "a.py").write_text("a\n", encoding="utf-8")
+        (tmp_path / "newpkg" / "a.pyc").write_text("ignored\n", encoding="utf-8")
+
+        assert await fold_fix_into_branch(tmp_path, BASE) is True
+
+        assert _git_sync("ls-tree", "-r", "--name-only", "HEAD", "--", "newpkg", cwd=tmp_path) == "newpkg/a.py"
+        assert _git_sync("ls-files", "newpkg", cwd=tmp_path) == "newpkg/a.py"
+
+    @pytest.mark.usefixtures("base_repo")
+    async def test_a_glob_named_file_resolves_to_its_own_commit(self, tmp_path: Path) -> None:
+        """The history lookup reads a path literally: `ignored/*.md` is not a glob that selects another commit."""
+        (tmp_path / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+        await _git("add", ".gitignore", cwd=tmp_path)
+        await _git("commit", "-m", "feat(core): ignore", cwd=tmp_path)
+        (tmp_path / "ignored").mkdir()
+        (tmp_path / "ignored" / "*.md").write_text("a\n", encoding="utf-8")
+        await _git("--literal-pathspecs", "add", "-f", "ignored/*.md", cwd=tmp_path)
+        await _git("commit", "-m", "docs(core): add glob", cwd=tmp_path)
+        glob_sha = _git_sync("rev-parse", "HEAD", cwd=tmp_path)
+        (tmp_path / "ignored" / "other.md").write_text("b\n", encoding="utf-8")
+        await _git("add", "-f", "ignored/other.md", cwd=tmp_path)
+        await _git("commit", "-m", "docs(core): add other", cwd=tmp_path)
+        await _commit_file(tmp_path, "tip.py", "t\n", "feat(core): add tip")
+
+        assert await resolve_fixup_target(tmp_path, BASE, ["ignored/*.md"]) == glob_sha
+
+    @pytest.mark.usefixtures("base_repo")
+    async def test_aborted_fold_restores_the_exact_staged_content(self, tmp_path: Path) -> None:
+        """A partially staged file comes back with only its staged content, not the unstaged hunk merged in."""
+        await _commit_file(tmp_path, "a.py", "one\n", "feat(core): add a")
+        (tmp_path / "a.py").write_text("one\ntwo\n", encoding="utf-8")
+        await _git("add", "a.py", cwd=tmp_path)
+        (tmp_path / "a.py").write_text("one\ntwo\nthree\n", encoding="utf-8")
+        (tmp_path / ".env").write_text("TOKEN=secret\n", encoding="utf-8")
+
+        assert await fold_fix_into_branch(tmp_path, BASE) is False
+
+        assert _git_sync("show", ":a.py", cwd=tmp_path) == "one\ntwo"
+        assert (tmp_path / "a.py").read_text(encoding="utf-8") == "one\ntwo\nthree\n"
+
+    @pytest.mark.usefixtures("base_repo")
+    async def test_aborted_fold_keeps_a_staged_rename_staged(self, tmp_path: Path) -> None:
+        """`git diff --cached --name-only` lists a rename by its new path only; restoring just that path would
+        bring the old one back into the index and leave the rename as an unstaged deletion."""
+        await _commit_file(tmp_path, "old.py", "x\n", "feat(core): add old")
+        await _git("mv", "old.py", "new.py", cwd=tmp_path)
+        (tmp_path / ".env").write_text("TOKEN=secret\n", encoding="utf-8")
+
+        assert await fold_fix_into_branch(tmp_path, BASE) is False
+
+        assert _git_sync("diff", "--cached", "--name-status", "--no-renames", cwd=tmp_path).splitlines() == [
+            "A\tnew.py",
+            "D\told.py",
+        ]
+        assert _git_sync("ls-files", "old.py", cwd=tmp_path) == ""
+
     async def test_unavailable_repo_fails_open(self, tmp_path: Path) -> None:
         """A nonexistent cwd must not raise; the caller treats it as nothing folded."""
         missing = tmp_path / "does-not-exist"
         assert await fold_fix_into_branch(missing, BASE) is False
+
+
+class TestForceAddPaths:
+    """The shared staging call: bounded to what each path names, and never half-applied."""
+
+    @pytest.mark.usefixtures("base_repo")
+    async def test_a_symlink_retargeted_to_a_directory_is_staged_as_the_link(self, tmp_path: Path) -> None:
+        (tmp_path / "target").mkdir()
+        (tmp_path / "link").symlink_to("base.txt")
+        await _git("add", "link", cwd=tmp_path)
+        await _git("commit", "-m", "feat(core): add link", cwd=tmp_path)
+        (tmp_path / "link").unlink()
+        (tmp_path / "link").symlink_to("target")
+
+        result = await force_add_paths(tmp_path, ["link"])
+
+        assert result.success
+        assert _git_sync("diff", "--cached", "--name-only", cwd=tmp_path) == "link"
+        assert _git_sync("ls-files", "--stage", "link", cwd=tmp_path).startswith("120000")
+
+    @pytest.mark.usefixtures("base_repo")
+    async def test_a_failed_index_lookup_fails_the_call_instead_of_skipping_the_path(self, tmp_path: Path) -> None:
+        await _commit_file(tmp_path, "pkg", "a file\n", "feat(core): add pkg")
+        (tmp_path / "pkg").unlink()
+        (tmp_path / "pkg").mkdir()
+
+        with patch.object(_commit_fold, "_index_entry_modes", AsyncMock(return_value=None)) as lookup:
+            result = await force_add_paths(tmp_path, ["pkg"])
+
+        lookup.assert_awaited_once()
+        assert not result.success
+        assert "index lookup failed" in result.stderr
+        assert _git_sync("diff", "--cached", "--name-only", cwd=tmp_path) == ""
+
+    @pytest.mark.usefixtures("base_repo")
+    async def test_a_name_with_replaced_bytes_is_refused_before_anything_is_staged(self, tmp_path: Path) -> None:
+        (tmp_path / "ok.py").write_text("ok\n", encoding="utf-8")
+
+        result = await force_add_paths(tmp_path, ["ok.py", "bad\ufffd.py"])
+
+        assert not result.success
+        assert "not valid UTF-8" in result.stderr
+        assert _git_sync("diff", "--cached", "--name-only", cwd=tmp_path) == ""
+
+    @pytest.mark.usefixtures("base_repo")
+    async def test_a_failed_add_puts_back_the_deletion_it_had_staged(self, tmp_path: Path) -> None:
+        """A tracked file turned into a directory is unstaged first; a failing add must not leave that alone."""
+        await _commit_file(tmp_path, "slot", "a file\n", "feat(core): add slot")
+        (tmp_path / "slot").unlink()
+        (tmp_path / "slot").mkdir()
+        (tmp_path / "slot" / "ok.py").write_text("ok\n", encoding="utf-8")
+        (tmp_path / "other.py").write_text("other\n", encoding="utf-8")
+        real_run = _commit_fold.run
+
+        async def failing_add(*args: str, **kwargs: object) -> object:
+            if "add" in args:
+                return await real_run("git", "--bogus-flag", **kwargs)
+            return await real_run(*args, **kwargs)
+
+        with patch.object(_commit_fold, "run", failing_add):
+            result = await force_add_paths(tmp_path, ["slot", "other.py"])
+
+        assert not result.success
+        assert _git_sync("diff", "--cached", "--name-only", cwd=tmp_path) == ""
+        assert _git_sync("ls-files", "slot", cwd=tmp_path) == "slot"
+
+
+class TestStagedDeletionOfAnIgnoredName:
+    @pytest.mark.usefixtures("base_repo")
+    async def test_a_kept_ignored_file_is_not_staged_back_over_a_staged_deletion(self, tmp_path: Path) -> None:
+        specs = await _commit_ignored_spec(tmp_path)
+        await _git("rm", "--cached", "-q", ".claude/specs/2-gone.md", cwd=tmp_path)
+        (specs / "1-spec.md").write_text("spec\nfixed\n", encoding="utf-8")
+        assert (specs / "2-gone.md").exists()
+
+        status = await _commit_fold._status_or_none(tmp_path)
+
+        assert status is not None
+        assert sorted(status.changed) == [".claude/specs/1-spec.md", ".claude/specs/2-gone.md"]
+        assert status.adds == [".claude/specs/1-spec.md"]
+        assert status.removed == [".claude/specs/2-gone.md"]
+        assert (await force_add_paths(tmp_path, status.adds)).success
+        assert _git_sync("diff", "--cached", "--name-status", cwd=tmp_path).splitlines() == [
+            "M\t.claude/specs/1-spec.md",
+            "D\t.claude/specs/2-gone.md",
+        ]

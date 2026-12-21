@@ -27,6 +27,7 @@ since the last fetch, not against this agent rewriting its own history.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -34,7 +35,7 @@ from sova.core.pr_diff_guard import get_merge_base
 from sova.core.steps.commit import is_agent_artifact
 from sova.git.safety import unstage_suspicious_files
 from sova.utils.logging import get_logger
-from sova.utils.shell import run
+from sova.utils.shell import ShellResult, run
 
 if TYPE_CHECKING:
     from sova.core.context import ExecutionContext
@@ -60,6 +61,9 @@ def _noninteractive_rebase_env() -> dict[str, str]:
 async def _changed_paths(cwd: Path | str | None) -> list[str]:
     """Return every staged, unstaged, and untracked path, relative to the repo root.
 
+    ``[]`` means "nothing changed" and also "``git status`` failed": a caller that must tell them apart uses
+    :func:`_changed_paths_or_none`.
+
     Uses NUL-separated ``-z`` output with ``core.quotePath=false`` pinned for
     this call, rather than plain newline-separated ``--porcelain`` text: with
     the default ``core.quotePath=true``, git renders any non-ASCII or
@@ -69,15 +73,47 @@ async def _changed_paths(cwd: Path | str | None) -> list[str]:
     folding the fix into ``HEAD`` instead of the commit that actually owns
     it. For a rename/copy, ``-z`` emits the new path followed by a second
     NUL-separated field holding the old path; only the new path is kept,
-    since that is what branch history is matched against.
+    since that is what branch history is matched against; a caller that stages
+    into an index which still holds the old path (``_checked_tree()`` starts
+    from ``HEAD``) reads :func:`_status_or_none` instead.
+
+    ``--untracked-files=all`` is load-bearing: every caller feeds these paths
+    to a forced ``git add -f`` (so a tracked file under a gitignored folder is
+    staged), which is safe only while each untracked file is listed on its own
+    and an ignored one never is. The default mode would list a new folder as
+    one ``newpkg/`` entry, and a forced add of it stages its ignored files too.
     """
+    paths = await _changed_paths_or_none(cwd)
+    return paths if paths is not None else []
+
+
+@dataclass(frozen=True)
+class _Status:
+    """One ``git status`` read: what changed, and which index deletions must never be staged back as files.
+
+    ``changed`` is every listed path (a rename by its new path), the list that targeting and "is there anything
+    to fold" read. ``adds`` is the part of it that may be force-added. ``removed`` holds the paths the index
+    deletes: a staged deletion (``D `` in status) and a rename's old path. A forced add of one would stage an
+    ignored file that a person kept at that name, and git's status does not list such a file, so neither list
+    may carry a deletion that the add would reverse.
+    """
+
+    changed: list[str]
+    adds: list[str]
+    removed: list[str]
+
+
+async def _status_or_none(cwd: Path | str | None) -> _Status | None:
+    """Read ``git status`` once, or ``None`` when it failed (see :func:`_changed_paths`)."""
     result = await run(
         "git", "-c", "core.quotePath=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", cwd=cwd
     )
     if not result.success:
-        return []
+        return None
     fields = result.stdout.split("\0")
-    paths = []
+    changed: list[str] = []
+    adds: list[str] = []
+    removed: list[str] = []
     i = 0
     while i < len(fields):
         field = fields[i]
@@ -86,14 +122,26 @@ async def _changed_paths(cwd: Path | str | None) -> list[str]:
             continue
         status, path = field[:2], field[3:]
         if path:
-            paths.append(path)
+            changed.append(path)
+            if status == "D ":
+                removed.append(path)
+            else:
+                adds.append(path)
         if "R" in status or "C" in status:
             # The next NUL-separated field is the rename/copy's old path,
             # which is not itself a changed path to match against. A copy
             # ("C", with status.renames=copies configured) carries this
-            # second field exactly like a rename does.
+            # second field exactly like a rename does, but its source stays.
+            if "R" in status and i < len(fields) and fields[i]:
+                removed.append(fields[i])
             i += 1
-    return paths
+    return _Status(changed=changed, adds=adds, removed=removed)
+
+
+async def _changed_paths_or_none(cwd: Path | str | None) -> list[str] | None:
+    """:func:`_changed_paths`, or ``None`` when ``git status`` itself failed."""
+    status = await _status_or_none(cwd)
+    return status.changed if status is not None else None
 
 
 async def _head_sha(cwd: Path | str | None) -> str | None:
@@ -200,7 +248,9 @@ async def resolve_fixup_target(
 
     commits: set[str] = set()
     for path in changed:
-        log_result = await run("git", "log", "--format=%H", f"{base_ref}..HEAD", "--", path, cwd=cwd)
+        log_result = await run(
+            "git", "--literal-pathspecs", "log", "--format=%H", f"{base_ref}..HEAD", "--", path, cwd=cwd
+        )
         lines = [ln for ln in log_result.stdout.splitlines() if ln.strip()] if log_result.success else []
         if not lines:
             return head
@@ -224,22 +274,102 @@ async def resolve_fixup_target(
     return target
 
 
-async def _staged_paths(cwd: Path | str | None) -> list[str]:
-    result = await run("git", "diff", "--cached", "--name-only", cwd=cwd)
-    return [p for p in result.stdout.splitlines() if p.strip()] if result.success else []
+async def force_add_paths(
+    cwd: Path | str | None,
+    paths: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    update_all: bool = False,
+    remove_paths: list[str] | None = None,
+) -> ShellResult:
+    """Stage exactly *paths*, forced, literally, and never more than they name.
 
-
-async def _restore_staged_paths(cwd: Path | str | None, paths: list[str]) -> None:
-    """Unstage everything, then re-stage exactly *paths* (the pre-``add`` index state).
-
-    Called on every abort path after ``git add -A`` has already run: without
-    this, the abort leaves the whole worktree (including the legitimate fix)
-    staged, and the operator sees ``validate_output()``'s generic "staged
-    but uncommitted changes" summary instead of the real cause.
+    The one staging call of the fold, ``_checked_tree()`` and the Codex host amend. ``-f`` because git refuses a
+    tracked file under a gitignored folder (a force-added spec) without it; ``--literal-pathspecs`` because a path
+    like ``*.md`` is not a glob. Forcing is safe only while every path names one file: ``_status_or_none()`` lists
+    each untracked file on its own (``--untracked-files=all``), so a new folder is never one entry, and this drops
+    any entry ending in ``/``. A tracked file replaced by a directory is the other way a path names more than
+    itself: a forced add of it would stage the directory's ignored files too, so only its deletion is staged
+    (``git rm --cached``) and the directory's own untracked files arrive through their own entries. A symlink is
+    one file even when it points at a directory, and a submodule is added as usual. *remove_paths* are index
+    deletions staged without adding anything back (a rename's old path, or a staged deletion, for an index that
+    still holds them). A failed index lookup, or a path whose name was not valid UTF-8 (the shell layer replaced
+    its bytes, so it may now name another file), fails the call before anything is staged. When a later git call
+    fails after an earlier one changed the index, the index is put back, so a failure never leaves a deletion
+    staged without its replacement. Returns the first failing git call, else the last one.
     """
-    await run("git", "reset", cwd=cwd)
-    if paths:
-        await run("git", "add", "--", *paths, cwd=cwd)
+    to_add: list[str] = []
+    to_unstage: list[str] = list(remove_paths or [])
+    for path in paths:
+        if path.endswith("/"):
+            continue
+        if "\ufffd" in path:
+            return ShellResult(returncode=1, stdout="", stderr=f"path is not valid UTF-8, not staged: {path}")
+        full = Path(cwd or ".") / path
+        if full.is_symlink() or not full.is_dir():
+            to_add.append(path)
+            continue
+        modes = await _index_entry_modes(cwd, path, env)
+        if modes is None:
+            return ShellResult(returncode=1, stdout="", stderr=f"index lookup failed for {path}")
+        if "160000" in modes:
+            to_add.append(path)
+        elif modes:
+            to_unstage.append(path)
+    flags = ["-A", "-f"] if update_all else ["-f"]
+    result = ShellResult(returncode=0, stdout="", stderr="")
+    saved = None
+    if to_unstage and to_add:
+        saved = await _snapshot_index(cwd, env)
+        if saved is None:
+            return ShellResult(returncode=1, stdout="", stderr="index snapshot unavailable, nothing staged")
+    if to_unstage:
+        rm = ["git", "--literal-pathspecs", "rm", "--cached", "-q", "--ignore-unmatch", "--", *to_unstage]
+        result = await run(*rm, cwd=cwd, env=env)
+        if not result.success:
+            return result
+    if to_add:
+        result = await run("git", "--literal-pathspecs", "add", *flags, "--", *to_add, cwd=cwd, env=env)
+        if not result.success and saved is not None:
+            await _restore_index(cwd, saved, env)
+    return result
+
+
+async def _index_entry_modes(cwd: Path | str | None, path: str, env: dict[str, str] | None) -> list[str] | None:
+    """Modes of the index entries named exactly *path* (``[]`` when it names none, ``None`` when the lookup failed)."""
+    result = await run("git", "--literal-pathspecs", "ls-files", "--stage", "-z", "--", path, cwd=cwd, env=env)
+    if not result.success:
+        return None
+    modes = []
+    for entry in result.stdout.split("\0"):
+        meta, _, name = entry.partition("\t")
+        if name == path and meta:
+            modes.append(meta.split(" ", 1)[0])
+    return modes
+
+
+async def _snapshot_index(cwd: Path | str | None, env: dict[str, str] | None = None) -> str | None:
+    """Write the index out as a tree object (the exact staged state, partial hunks included), or ``None``."""
+    result = await run("git", "write-tree", cwd=cwd, env=env)
+    return result.stdout.strip() if result.success and result.stdout.strip() else None
+
+
+async def _restore_index(cwd: Path | str | None, snapshot: str | None, env: dict[str, str] | None = None) -> None:
+    """Put the index back to *snapshot* (taken before the fold's ``git add``), leaving the worktree alone.
+
+    Called on every abort path after the add has run: without this, the abort leaves the whole worktree
+    (including the legitimate fix) staged, and the operator sees ``validate_output()``'s generic "staged but
+    uncommitted changes" summary instead of the real cause. With no snapshot, or when ``git read-tree`` fails,
+    the index is emptied (``git reset``) rather than left holding the fold's add, and the failure is logged.
+    """
+    if snapshot is not None:
+        restored = await run("git", "read-tree", snapshot, cwd=cwd, env=env)
+        if restored.success:
+            return
+        log.error("step._commit_fold.restore_failed", snapshot=snapshot, stderr=restored.stderr[:200])
+    else:
+        log.error("step._commit_fold.restore_failed", snapshot=None, stderr="index snapshot unavailable")
+    await run("git", "reset", cwd=cwd, env=env)
 
 
 async def _fold_uncommitted_changes(cwd: Path | str | None, base_branch: str) -> str | None:
@@ -249,8 +379,9 @@ async def _fold_uncommitted_changes(cwd: Path | str | None, base_branch: str) ->
     so a failed autosquash can be unwound back to exactly this state, or
     ``None`` when nothing was committed.
     """
-    changed = [p for p in await _changed_paths(cwd) if not is_agent_artifact(p)]
-    if not changed:
+    status = await _status_or_none(cwd)
+    changed = [p for p in status.changed if not is_agent_artifact(p)] if status is not None else []
+    if status is None or not changed:
         return None  # Clean tree, or only agent/tool artifacts: nothing to fold.
 
     target = await resolve_fixup_target(cwd, base_branch, changed)
@@ -261,7 +392,7 @@ async def _fold_uncommitted_changes(cwd: Path | str | None, base_branch: str) ->
     if pre_fixup_head is None:
         return None
 
-    pre_add_staged = await _staged_paths(cwd)
+    pre_add_index = await _snapshot_index(cwd)
 
     # Staged explicitly by path, not `git add -A`: the latter sweeps in
     # whatever agent/tool artifact (`.claude/`, `.agents/`, ...) sits
@@ -269,9 +400,12 @@ async def _fold_uncommitted_changes(cwd: Path | str | None, base_branch: str) ->
     # pushing it with the PR. `CommitStep` and `ValidateStep`'s own gates
     # already exclude these paths from "the agent's own work"; this is the
     # one place in the fold pipeline that previously disagreed with them.
-    add_result = await run("git", "add", "--", *changed, cwd=cwd)
+    # Forced, literal and bounded to what each path names: see `force_add_paths()`.
+    # A staged deletion is already in the index; adding its path would stage a kept ignored file back.
+    add_result = await force_add_paths(cwd, [p for p in status.adds if not is_agent_artifact(p)])
     if not add_result.success:
         log.warning("step._commit_fold.add_failed", stderr=add_result.stderr[:200])
+        await _restore_index(cwd, pre_add_index)
         return None
 
     # Same guard git_ops.commit() applies, for the same reason: `git add -A`
@@ -286,7 +420,7 @@ async def _fold_uncommitted_changes(cwd: Path | str | None, base_branch: str) ->
             checked=scan.checked,
             paths=list(bad[:10]),
         )
-        await _restore_staged_paths(cwd, pre_add_staged)
+        await _restore_index(cwd, pre_add_index)
         return None
 
     # Autosquash removes this transient marker before the pre-push hook runs;
@@ -294,7 +428,7 @@ async def _fold_uncommitted_changes(cwd: Path | str | None, base_branch: str) ->
     fixup_result = await run("git", "commit", "--no-verify", "--fixup", target, cwd=cwd)
     if not fixup_result.success:
         log.warning("step._commit_fold.fixup_commit_failed", stderr=fixup_result.stderr[:200])
-        await _restore_staged_paths(cwd, pre_add_staged)
+        await _restore_index(cwd, pre_add_index)
         return None
     return pre_fixup_head
 

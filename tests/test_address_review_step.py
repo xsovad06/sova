@@ -26,6 +26,7 @@ from sova.adapters.base import TaskState
 from sova.adapters.review_threads import ReviewFinding, handoff_ref
 from sova.config.models import RolesConfig, SecurityConfig
 from sova.core.context import ExecutionContext
+from sova.core.steps._commit_fold import _Status
 from sova.core.steps.address_review import (
     _FINDING_TEXT_LIMIT,
     AddressReviewStep,
@@ -976,6 +977,7 @@ class TestAgentDecisions:
             patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock(return_value=result)),
             patch("sova.core.steps.address_review._decisions_nonce", return_value=_NONCE),
+            patch("sova.core.steps.address_review._status_or_none", new=AsyncMock(return_value=_Status([], [], []))),
         ):
             step_result = await AddressReviewStep().execute(execution_context)
 
@@ -1078,6 +1080,177 @@ class TestCheckedTreeOnARealRepository:
         git(root, "add", "-A", "--", ".", ":(exclude).sova-notes.md")
         git(root, "commit", "-q", "-m", "fix(core): fold")
         assert tree == git(root, "rev-parse", "HEAD^{tree}")
+
+    @pytest.mark.asyncio
+    async def test_a_tracked_file_in_an_ignored_folder_is_checked(self, tmp_path: Path) -> None:
+        """Issue #1721: a force-added spec under the ignored `.claude/specs/` is part of the checked tree, and an
+        untracked file beside it never is."""
+        from sova.core.steps.address_review import _checked_tree
+        from tests.process_fakes import git, init_git_project
+
+        root = init_git_project(tmp_path / "project")
+        specs = root / ".claude" / "specs"
+        specs.mkdir(parents=True)
+        (root / ".gitignore").write_text(".claude/specs/\n", encoding="utf-8")
+        (specs / "1-spec.md").write_text("spec\n", encoding="utf-8")
+        (specs / "2-gone.md").write_text("gone\n", encoding="utf-8")
+        (root / "code.py").write_text("code\n", encoding="utf-8")
+        git(root, "add", ".gitignore", "code.py")
+        git(root, "add", "-f", ".claude/specs/1-spec.md", ".claude/specs/2-gone.md")
+        git(root, "commit", "-q", "-m", "chore(core): spec")
+        (specs / "1-spec.md").write_text("spec fixed\n", encoding="utf-8")
+        (specs / "2-gone.md").unlink()
+        (specs / "3-untracked.md").write_text("never staged\n", encoding="utf-8")
+        (root / "code.py").write_text("code fixed\n", encoding="utf-8")
+        status_before = git(root, "status", "--porcelain")
+
+        tree = await _checked_tree(root)
+
+        assert tree
+        assert git(root, "status", "--porcelain") == status_before
+        assert git(root, "ls-tree", "-r", "--name-only", tree, "--", ".claude/specs").split() == [
+            ".claude/specs/1-spec.md"
+        ]
+        assert git(root, "cat-file", "-p", f"{tree}:.claude/specs/1-spec.md") == "spec fixed"
+        assert git(root, "cat-file", "-p", f"{tree}:code.py") == "code fixed"
+
+    @pytest.mark.asyncio
+    async def test_a_glob_named_tracked_file_does_not_admit_an_ignored_neighbour(self, tmp_path: Path) -> None:
+        """A forced add reads each path literally: a tracked `*.md` is not a glob over the ignored folder."""
+        from sova.core.steps.address_review import _checked_tree
+        from tests.process_fakes import git, init_git_project
+
+        root = init_git_project(tmp_path / "project")
+        specs = root / ".claude" / "specs"
+        specs.mkdir(parents=True)
+        (root / ".gitignore").write_text(".claude/specs/\n", encoding="utf-8")
+        (specs / "*.md").write_text("spec\n", encoding="utf-8")
+        git(root, "add", ".gitignore")
+        git(root, "--literal-pathspecs", "add", "-f", ".claude/specs/*.md")
+        git(root, "commit", "-q", "-m", "chore(core): spec")
+        (specs / "*.md").write_text("spec fixed\n", encoding="utf-8")
+        (specs / "untracked.md").write_text("never staged\n", encoding="utf-8")
+
+        tree = await _checked_tree(root)
+
+        assert tree
+        assert git(root, "ls-tree", "-r", "--name-only", tree, "--", ".claude/specs").split() == [".claude/specs/*.md"]
+        assert git(root, "cat-file", "-p", f"{tree}:.claude/specs/*.md") == "spec fixed"
+
+    @pytest.mark.asyncio
+    async def test_an_ignored_file_in_a_new_folder_is_not_checked(self, tmp_path: Path) -> None:
+        """The forced add is safe only while each untracked file is listed on its own: a new folder listed as one
+        `newpkg/` entry would be staged whole, its ignored files included."""
+        from sova.core.steps.address_review import _checked_tree
+        from tests.process_fakes import git, init_git_project
+
+        root = init_git_project(tmp_path / "project")
+        (root / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+        git(root, "add", ".gitignore")
+        git(root, "commit", "-q", "-m", "chore(core): ignore")
+        (root / "newpkg").mkdir()
+        (root / "newpkg" / "a.py").write_text("a\n", encoding="utf-8")
+        (root / "newpkg" / "a.pyc").write_text("ignored\n", encoding="utf-8")
+
+        tree = await _checked_tree(root)
+
+        assert tree
+        assert git(root, "ls-tree", "-r", "--name-only", tree, "--", "newpkg").split() == ["newpkg/a.py"]
+
+    @pytest.mark.asyncio
+    async def test_a_rename_inside_an_ignored_folder_drops_the_old_path(self, tmp_path: Path) -> None:
+        """The checked index starts from HEAD, so a rename needs its source staged as a deletion too."""
+        from sova.core.steps.address_review import _checked_tree
+        from tests.process_fakes import git, init_git_project
+
+        root = init_git_project(tmp_path / "project")
+        specs = root / "ignored"
+        specs.mkdir()
+        (root / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+        (specs / "old.py").write_text("x\n", encoding="utf-8")
+        git(root, "add", ".gitignore")
+        git(root, "add", "-f", "ignored/old.py")
+        git(root, "commit", "-q", "-m", "chore(core): spec")
+        git(root, "mv", "ignored/old.py", "ignored/new.py")
+
+        tree = await _checked_tree(root)
+
+        assert tree
+        assert git(root, "ls-tree", "-r", "--name-only", tree, "--", "ignored").split() == ["ignored/new.py"]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_status_leaves_the_tree_unknown(self, tmp_path: Path) -> None:
+        """An unreadable `git status` is not an empty change list: it would bind decisions to bare HEAD."""
+        from sova.core.steps import address_review
+        from tests.process_fakes import init_git_project
+
+        root = init_git_project(tmp_path / "project")
+        with patch.object(address_review, "_status_or_none", AsyncMock(return_value=None)) as mock_status:
+            assert await address_review._checked_tree(root) == ""
+        mock_status.assert_awaited_once_with(root)
+
+    @pytest.mark.asyncio
+    async def test_a_directory_over_a_tracked_file_stages_only_the_deletion(self, tmp_path: Path) -> None:
+        """A forced add of the replaced file's path would stage the directory's ignored files too."""
+        from sova.core.steps.address_review import _checked_tree
+        from tests.process_fakes import git, init_git_project
+
+        root = init_git_project(tmp_path / "project")
+        (root / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+        (root / "pkg").write_text("a file\n", encoding="utf-8")
+        git(root, "add", ".gitignore", "pkg")
+        git(root, "commit", "-q", "-m", "chore(core): file")
+        (root / "pkg").unlink()
+        (root / "pkg").mkdir()
+        (root / "pkg" / "a.py").write_text("a\n", encoding="utf-8")
+        (root / "pkg" / "a.pyc").write_text("ignored\n", encoding="utf-8")
+
+        tree = await _checked_tree(root)
+
+        assert tree
+        assert git(root, "ls-tree", "-r", "--name-only", tree, "--", "pkg").split() == ["pkg/a.py"]
+
+    @pytest.mark.asyncio
+    async def test_a_renamed_path_recreated_as_an_ignored_file_stays_deleted(self, tmp_path: Path) -> None:
+        """Status omits the ignored recreation, so the rename's old path is removed and never added back."""
+        from sova.core.steps.address_review import _checked_tree
+        from tests.process_fakes import git, init_git_project
+
+        root = init_git_project(tmp_path / "project")
+        specs = root / "ignored"
+        specs.mkdir()
+        (root / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+        (specs / "old.py").write_text("x\n", encoding="utf-8")
+        git(root, "add", ".gitignore")
+        git(root, "add", "-f", "ignored/old.py")
+        git(root, "commit", "-q", "-m", "chore(core): spec")
+        git(root, "mv", "ignored/old.py", "ignored/new.py")
+        (specs / "old.py").write_text("recreated\n", encoding="utf-8")
+
+        tree = await _checked_tree(root)
+
+        assert tree
+        assert git(root, "ls-tree", "-r", "--name-only", tree, "--", "ignored").split() == ["ignored/new.py"]
+
+    @pytest.mark.asyncio
+    async def test_a_staged_deletion_is_not_reversed_by_a_kept_ignored_file(self, tmp_path: Path) -> None:
+        from sova.core.steps.address_review import _checked_tree
+        from tests.process_fakes import git, init_git_project
+
+        root = init_git_project(tmp_path / "project")
+        specs = root / "ignored"
+        specs.mkdir()
+        (root / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+        (specs / "gone.py").write_text("x\n", encoding="utf-8")
+        git(root, "add", ".gitignore")
+        git(root, "add", "-f", "ignored/gone.py")
+        git(root, "commit", "-q", "-m", "chore(core): spec")
+        git(root, "rm", "--cached", "-q", "ignored/gone.py")
+
+        tree = await _checked_tree(root)
+
+        assert tree
+        assert git(root, "ls-tree", "-r", "--name-only", tree, "--", "ignored").split() == []
 
     @pytest.mark.asyncio
     async def test_an_unexpected_error_leaves_the_tree_unknown(self, tmp_path: Path) -> None:
