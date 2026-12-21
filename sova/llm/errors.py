@@ -376,6 +376,31 @@ def format_develop_llm_timeout(exc: BaseException, timeout: int) -> str:
     return f"develop_llm_timeout (budget {timeout}s): {exc}"
 
 
+# Machine-readable prefix of a develop check loop result for a check killed by its own timeout (issue #1712).
+# Shared so the producer (DevelopStep) and the dashboard classifier (reliability_service) cannot drift apart.
+CHECK_TIMEOUT_PREFIX = "check_timeout ("
+
+
+def format_check_timeout(effective_timeout: float, configured_timeout: int, cycles_done: int) -> str:
+    """Format a develop check killed by its own timeout with a stable "check_timeout" marker.
+
+    The limit named is the one that fired, in whole seconds (never below 1): ``develop.check_timeout``, or the
+    step's remaining deadline when it capped the check below the configured value, in which case the text names
+    both so the operator raises the right setting. Pure: callers log the timeout themselves.
+    """
+    effective = max(1, int(effective_timeout))
+    if effective < configured_timeout:
+        summary = (
+            f"{CHECK_TIMEOUT_PREFIX}{effective}s): the check command exceeded the step's remaining time "
+            f"(develop.check_timeout is {configured_timeout}s)"
+        )
+    else:
+        summary = f"{CHECK_TIMEOUT_PREFIX}{configured_timeout}s): the check command exceeded develop.check_timeout"
+    if cycles_done:
+        summary += f" after {cycles_done} fix cycle(s)"
+    return summary
+
+
 def is_billing_failure(detail: str | BaseException | None) -> bool:
     """Return True if the failure indicates a billing, rate-limit, or availability failure.
 
