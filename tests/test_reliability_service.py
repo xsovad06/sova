@@ -12,6 +12,7 @@ import pytest
 from sova.dashboard.services import reliability_service
 from sova.db.models import CostRecord, StepExecution, TaskRun
 from sova.db.session import get_session
+from sova.llm.errors import LLMTimeoutError, format_check_timeout, format_fix_llm_failure
 from sova.supervisor.watchdog import AnomalySignal
 
 NOW = datetime.now(timezone.utc)
@@ -63,6 +64,16 @@ class TestClassifyFailureCause:
                 "develop_llm_timeout (budget 1135s): Command timed out after 1135s",
                 "develop_llm_timeout",
                 id="develop-llm-timeout",
+            ),
+            pytest.param(format_check_timeout(600, 600, 0), "check_timeout", id="check-timeout-initial-run"),
+            pytest.param(format_check_timeout(600, 600, 1), "check_timeout", id="check-timeout-after-fix-cycle"),
+            pytest.param(
+                format_check_timeout(120, 900, 0), "check_timeout", id="check-timeout-capped-by-step-deadline"
+            ),
+            pytest.param(
+                format_fix_llm_failure(LLMTimeoutError("exceeded develop.check_timeout"), 2),
+                "fix_llm_timeout",
+                id="fix-llm-timeout-naming-check-timeout-is-not-check-timeout",
             ),
             pytest.param(
                 "Process exited with code 1 (step=develop); last output: boom", "process_exit", id="process-exit-shape"
