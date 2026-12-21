@@ -15,6 +15,7 @@ import importlib.metadata
 import importlib.util
 import inspect
 import json
+import os
 import platform
 import re
 import shlex
@@ -32,6 +33,7 @@ from packaging.specifiers import Specifier
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
+from sova.utils.env import GIT_LOCATION_VARS
 from sova.utils.files import read_text_or_none
 from sova.utils.logging import get_logger
 from sova.utils.shell import ShellResult, check_git_identity, run
@@ -48,6 +50,7 @@ log = get_logger(component="diagnostics")
 
 _EMPTY = "(empty)"
 _CLAUDE_DIR = ".claude"
+_DB_FILENAME = "sova.db"
 
 # Check-row labels that a check function and run_all_checks()'s _guarded()
 # call both have to name: the label _guarded() reports a crashed check under
@@ -66,6 +69,7 @@ _LABEL_GH_LOGIN = "gh login matches github_user"
 _LABEL_DEPENDENCY_LOCK = "dependency lock"
 _LABEL_CORE_DEPENDENCIES = "core dependency floors"
 _LABEL_DATABASE_FILE_MODES = "database file modes"
+_LABEL_SECRET_FILES_IGNORED = "secret files ignored by git"
 
 # uv.lock of the SOVA checkout this code runs from. A wheel install ships no lock, so the drift check has
 # nothing to compare against there and reports no row at all.
@@ -664,10 +668,10 @@ def _check_database_file_modes(project_dir: Path) -> list[DiagnosticCheck]:
         return []
     from sova.config.loader import owning_config_dir
 
-    claude_dir = owning_config_dir(project_dir) / ".claude"
+    claude_dir = owning_config_dir(project_dir) / _CLAUDE_DIR
     # ``Path.glob()`` swallows a listing error, which would read as a clean scan: list the directory ourselves.
     try:
-        paths = sorted(path for path in claude_dir.iterdir() if path.name.startswith("sova.db"))
+        paths = sorted(path for path in claude_dir.iterdir() if path.name.startswith(_DB_FILENAME))
     except FileNotFoundError:
         return []
     except OSError as exc:
@@ -692,6 +696,169 @@ def _check_database_file_modes(project_dir: Path) -> list[DiagnosticCheck]:
             fix = f"chmod 600 {shlex.quote(str(path))}"
             detail = f"mode {mode:04o}, not the 0600 a file of plaintext secrets needs; fix: {fix}"
             checks.append(DiagnosticCheck(name, False, detail, False))
+    return checks
+
+
+# Secret-bearing files SOVA writes under ``.claude/``, probed by name so a missing ignore rule is reported before the
+# file first exists: the database and its sidecars, the pre-migration and manual backups (sova/db/session.py), the
+# daily and pre-restore backups (sova/db/backup.py) and the MCP token secret (sova/runs/mcp_token.py). Literal names
+# rather than the suffix constants, which would be an upward import; tests/test_diagnostics.py pins them to those.
+_SECRET_FILE_PROBES = (
+    _DB_FILENAME,
+    "sova.db-wal",
+    "sova.db-shm",
+    "sova.db-journal",
+    "sova.db.bak",
+    "sova.db.bak.1",
+    "sova.db.manual",
+    "sova.db.daily",
+    "sova.db.daily.1",
+    "sova.db.pre-restore",
+    "sova.db.pre-restore-wal",
+    "sova.db.pre-restore-shm",
+    "mcp_secret",
+)
+_GIT_PROBE_TIMEOUT = 15
+# Git's plain message for a directory in no repository. A broken one (a gitfile pointing at a deleted primary, a corrupt
+# ``.git``) says "not a git repository: <path>" with no parent-directories clause, and is a failure, not a clean result.
+_NOT_A_GIT_REPO_RE = re.compile(r"not a git repository \(or any of the parent", re.IGNORECASE)
+
+
+def _git_probe_env() -> dict[str, str]:
+    """The environment for a probe: git's messages are translated, and ``_outside_work_tree`` reads the English one.
+
+    An inherited ``GIT_DIR``, ``GIT_WORK_TREE`` or ``GIT_INDEX_FILE`` (a git hook exports them) would point git at
+    another repository or index than the checkout probed, so the location variables are dropped.
+    """
+    env = {key: value for key, value in os.environ.items() if key not in GIT_LOCATION_VARS}
+    return {**env, "LC_ALL": "C", "LANGUAGE": "C"}
+
+
+def _secret_file_candidates(claude_dir: Path) -> set[str]:
+    """The probe names plus every existing ``sova.db*`` file under *claude_dir* that can hold secrets.
+
+    A missing directory has nothing beyond the probes; any other listing failure is raised for the caller to report.
+    """
+    names = set(_SECRET_FILE_PROBES)
+    try:
+        names.update(path.name for path in claude_dir.iterdir() if path.name.startswith(_DB_FILENAME))
+    except FileNotFoundError:
+        pass
+    return {f"{_CLAUDE_DIR}/{name}" for name in names if not _is_non_secret_db_file(name)}
+
+
+def _tracked_secret_files(ls_files_output: str) -> set[str]:
+    """The tracked secret-bearing paths directly under ``.claude/`` in a ``git ls-files -z`` listing.
+
+    Taken from the index, not the disk, so a copy deleted from the work tree without staging the removal is
+    still reported.
+    """
+    prefix = f"{_CLAUDE_DIR}/"
+    found: set[str] = set()
+    for entry in ls_files_output.split("\0"):
+        name = entry[len(prefix) :] if entry.startswith(prefix) else ""
+        if name and "/" not in name and (name.startswith(_DB_FILENAME) or name in _SECRET_FILE_PROBES):
+            if not _is_non_secret_db_file(name):
+                found.add(entry)
+    return found
+
+
+async def _git_probe(cwd: Path, *args: str, stdin: str | None = None) -> ShellResult | str:
+    """Run one git call for the secret-file check: its result, or a reason it could not run."""
+    try:
+        result = await run("git", *args, cwd=str(cwd), timeout=_GIT_PROBE_TIMEOUT, stdin=stdin, env=_git_probe_env())
+    except OSError as exc:
+        return f"cannot run git: {exc.strerror or exc}"
+    if result.timed_out:
+        return f"git {args[0]} timed out after {_GIT_PROBE_TIMEOUT}s"
+    return result
+
+
+def _git_failure(subcommand: str, result: ShellResult | str) -> list[DiagnosticCheck]:
+    """The single warning row a failed git call yields, so the check never reads as clean."""
+    if isinstance(result, ShellResult):
+        stderr = result.stderr.strip().splitlines()
+        result = f"git {subcommand} exited {result.returncode}" + (f": {stderr[0][:120]}" if stderr else "")
+    return [DiagnosticCheck(_LABEL_SECRET_FILES_IGNORED, False, f"cannot check: {result}", False)]
+
+
+async def _check_secret_files_ignored(project_dir: Path) -> list[DiagnosticCheck]:
+    """Warn about each secret-bearing ``.claude/`` file git does not ignore, and each one git tracks.
+
+    The candidates are the fixed probe names (``git check-ignore`` matches a path that does not exist yet, so a
+    missing rule is caught before the first daily backup) plus every existing ``sova.db*`` file, less the
+    secret-free lock, pending-migration record and settings stamp. ``--no-index`` judges a tracked file by the
+    ignore rules alone, so a tracked file an ignore rule covers gets only the tracked row. A linked worktree uses
+    the owning checkout's database (``owning_config_dir``), so that checkout is probed. Advisory: doctor never
+    edits ignore files or the index. No row outside a git work tree; one warning row when any git call fails.
+    """
+    from sova.config.loader import owning_config_dir
+
+    root = owning_config_dir(project_dir)
+    gate = await _git_probe(root, "rev-parse", "--is-inside-work-tree")
+    if _outside_work_tree(gate):
+        return []
+    if not isinstance(gate, ShellResult) or not gate.success or gate.stdout.strip() != "true":
+        return _git_failure("rev-parse", gate)
+
+    try:
+        candidates = _secret_file_candidates(root / _CLAUDE_DIR)
+    except OSError as exc:
+        return _git_failure("ls-files", f"cannot list the database directory: {exc.strerror or exc}")
+    if (root / _CLAUDE_DIR).is_symlink():
+        # Git cannot stage a file beyond a symlinked directory, and check-ignore refuses such a path outright.
+        return []
+    tracked_result = await _git_probe(root, "--literal-pathspecs", "ls-files", "-z", "--", f"{_CLAUDE_DIR}/")
+    if not isinstance(tracked_result, ShellResult) or not tracked_result.success:
+        return _git_failure("ls-files", tracked_result)
+    tracked = _tracked_secret_files(tracked_result.stdout)
+    candidates |= tracked
+
+    stdin = "".join(f"{path}\0" for path in sorted(candidates))
+    ignore = await _git_probe(root, "check-ignore", "--no-index", "--stdin", "-z", stdin=stdin)
+    # Exit 0: some paths are ignored; 1: none are.
+    if not isinstance(ignore, ShellResult) or ignore.returncode not in (0, 1):
+        return _git_failure("check-ignore", ignore)
+    ignored = {entry for entry in ignore.stdout.split("\0") if entry}
+    return _secret_file_rows(candidates, ignored, tracked, root)
+
+
+def _outside_work_tree(gate: ShellResult | str) -> bool:
+    """Whether the ``rev-parse --is-inside-work-tree`` result says the directory is not in a git work tree."""
+    if not isinstance(gate, ShellResult):
+        return False
+    if gate.returncode == 128 and _NOT_A_GIT_REPO_RE.search(gate.stderr):
+        return True
+    return gate.success and gate.stdout.strip() == "false"
+
+
+def _secret_file_rows(candidates: set[str], ignored: set[str], tracked: set[str], root: Path) -> list[DiagnosticCheck]:
+    """One warning row per candidate git does not ignore or git tracks, both fixes in one row when both hold.
+
+    *root* is the checkout whose index was read (the primary checkout for a linked worktree), so the index fix names
+    it with ``git -C`` and works from whichever checkout the shell is in; ``--literal-pathspecs`` makes git match
+    the path the probe matched, wildcard characters included.
+    """
+    remove = f"git -C {shlex.quote(str(root))} --literal-pathspecs rm --cached"
+    # The installer writes only the local exclude file: a project rule that re-includes the path outranks it.
+    install = (
+        "sova install --update (if it still warns, a project ignore rule re-includes the path: git check-ignore -v)"
+    )
+    checks: list[DiagnosticCheck] = []
+    for path in sorted(candidates):
+        is_tracked = path in tracked
+        unignored = path not in ignored
+        if not (is_tracked or unignored):
+            continue
+        quoted = shlex.quote(path)
+        if is_tracked and unignored:
+            detail = f"tracked by git and not ignored by it; fix: {remove} {quoted}, then {install}"
+        elif is_tracked:
+            detail = f"tracked by git, so its plaintext secrets are in the repository; fix: {remove} {quoted}"
+        else:
+            detail = f"not ignored by git, so a commit can add its plaintext secrets; fix: {install}"
+        label = "git tracked" if is_tracked else "git ignore"
+        checks.append(DiagnosticCheck(f"{label}: {path}", False, detail, False))
     return checks
 
 
@@ -1145,7 +1312,7 @@ def _check_install_completeness(project_dir: Path) -> list[DiagnosticCheck]:
         )
     )
 
-    db_path = claude_dir / "sova.db"
+    db_path = claude_dir / _DB_FILENAME
     checks.append(
         DiagnosticCheck("database", db_path.is_file(), str(db_path) if db_path.is_file() else "missing", True)
     )
@@ -1400,6 +1567,7 @@ async def run_all_checks(project_dir: Path) -> list[DiagnosticCheck]:
     checks.extend(await _guarded("install completeness", _check_install_completeness, project_dir))
     checks.extend(await _guarded(_LABEL_DATABASE_SCHEMA, _check_database_schema, project_dir))
     checks.extend(await _guarded(_LABEL_DATABASE_FILE_MODES, _check_database_file_modes, project_dir))
+    checks.extend(await _guarded(_LABEL_SECRET_FILES_IGNORED, _check_secret_files_ignored, project_dir))
     checks.extend(await _guarded(_LABEL_LLM_PROVIDER, _check_llm_provider, project_dir))
     checks.extend(await _guarded(_LABEL_OPENAI_MODELS, _check_openai_models, project_dir))
     checks.extend(await _guarded(_LABEL_CONFIGURED_MODELS, _check_configured_models, project_dir))
