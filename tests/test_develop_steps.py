@@ -653,7 +653,11 @@ class TestConfidenceScoreStep:
         )
 
         result, mock_invoke, _ = await self._execute(
-            ctx, git_results=[MagicMock(success=True, stdout=""), MagicMock(success=True, stdout="")]
+            ctx,
+            git_results=[
+                MagicMock(success=True, stdout=""),
+                MagicMock(success=True, stdout=""),
+            ],
         )
 
         assert result.success
@@ -1345,7 +1349,7 @@ class TestDevelopStepInnerCheckLoop:
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
             # command -v probe fails
-            mock_run.return_value = MagicMock(success=False, stdout="", stderr="not found")
+            mock_run.return_value = MagicMock(timed_out=False, success=False, stdout="", stderr="not found")
             passed, summary = await step._run_inner_check_loop(ctx)
 
         assert passed is True
@@ -1360,8 +1364,8 @@ class TestDevelopStepInnerCheckLoop:
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
             mock_run.side_effect = [
-                MagicMock(success=True, stdout="", stderr=""),  # command -v probe
-                MagicMock(success=True, stdout="All tests passed", stderr=""),  # check run
+                MagicMock(timed_out=False, success=True, stdout="", stderr=""),  # command -v probe
+                MagicMock(timed_out=False, success=True, stdout="All tests passed", stderr=""),  # check run
             ]
             passed, summary = await step._run_inner_check_loop(ctx)
 
@@ -1380,8 +1384,8 @@ class TestDevelopStepInnerCheckLoop:
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
             mock_run.side_effect = [
-                MagicMock(success=True, stdout="", stderr=""),  # command -v probe
-                MagicMock(success=True, stdout="All tests passed", stderr=""),  # check run
+                MagicMock(timed_out=False, success=True, stdout="", stderr=""),  # command -v probe
+                MagicMock(timed_out=False, success=True, stdout="All tests passed", stderr=""),  # check run
             ]
             await DevelopStep()._run_inner_check_loop(ctx)
 
@@ -1399,8 +1403,8 @@ class TestDevelopStepInnerCheckLoop:
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
             mock_run.side_effect = [
-                MagicMock(success=True, stdout="", stderr=""),  # command -v probe
-                MagicMock(success=True, stdout="All tests passed", stderr=""),  # check run
+                MagicMock(timed_out=False, success=True, stdout="", stderr=""),  # command -v probe
+                MagicMock(timed_out=False, success=True, stdout="All tests passed", stderr=""),  # check run
             ]
             await DevelopStep()._run_inner_check_loop(ctx)
 
@@ -1419,16 +1423,16 @@ class TestDevelopStepInnerCheckLoop:
             patch("sova.core.steps.develop.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
         ):
             mock_run.side_effect = [
-                MagicMock(success=True),  # command -v probe
-                MagicMock(success=False, stdout="FAILED test_foo", stderr=""),  # initial check
-                MagicMock(success=True, stdout=""),  # _get_dirty_test_files pre
-                MagicMock(success=True, stdout="abc123\n"),  # git rev-parse HEAD (pre)
-                MagicMock(success=True, stdout=" src/foo.py | 2 +-\n"),  # git diff (has changes)
-                MagicMock(success=True, stdout=""),  # git diff --cached
-                MagicMock(success=True, stdout="abc123\n"),  # git rev-parse HEAD (post)
-                MagicMock(success=True, stdout=""),  # git status --porcelain (no untracked)
-                MagicMock(success=True, stdout=""),  # _get_dirty_test_files post
-                MagicMock(success=True, stdout="All tests passed", stderr=""),  # re-check passes
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout="FAILED test_foo", stderr=""),  # initial check
+                MagicMock(timed_out=False, success=True, stdout=""),  # _get_dirty_test_files pre
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (pre)
+                MagicMock(timed_out=False, success=True, stdout=" src/foo.py | 2 +-\n"),  # git diff (has changes)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (post)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
+                MagicMock(timed_out=False, success=True, stdout=""),  # _get_dirty_test_files post
+                MagicMock(timed_out=False, success=True, stdout="All tests passed", stderr=""),  # re-check passes
             ]
             mock_invoke.return_value = LLMResult(
                 text="Fixed",
@@ -1442,6 +1446,222 @@ class TestDevelopStepInnerCheckLoop:
         assert passed is True
         assert summary == "checks passed after 1 fix cycle(s)"
         assert ctx.cost_usd == Decimal("0.50")
+
+    async def test_initial_check_timeout_ends_the_loop_without_a_fix_cycle(self, tmp_path: Path) -> None:
+        """Issue #1712: a timed-out check carries nothing to fix, so the loop names the setting and stops."""
+        from sova.config.models import DevelopConfig
+        from sova.core.steps.develop import DevelopStep
+        from sova.utils.shell import ShellResult
+
+        cfg = ProjectConfig(check_cmd="make check", develop=DevelopConfig(check_timeout=900))
+        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
+
+        with (
+            patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run,
+            patch("sova.core.steps.develop.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
+        ):
+            mock_run.side_effect = [
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                ShellResult(returncode=-1, stdout="", stderr="Command timed out after 900s", timed_out=True),
+            ]
+            passed, summary = await DevelopStep()._run_inner_check_loop(ctx)
+
+        assert passed is False
+        assert summary == "check_timeout (900s): the check command exceeded develop.check_timeout"
+        mock_invoke.assert_not_awaited()
+
+    async def test_check_timeout_capped_by_the_step_deadline_names_the_step_deadline(self, tmp_path: Path) -> None:
+        """Raising develop.check_timeout would not help a check the step deadline cut short, so say which fired."""
+        from sova.config.models import DevelopConfig
+        from sova.core.steps.develop import DevelopStep
+        from sova.utils.shell import ShellResult
+
+        cfg = ProjectConfig(check_cmd="make check", develop=DevelopConfig(check_timeout=900))
+        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
+
+        with (
+            patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run,
+            patch("sova.core.steps.develop.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
+            patch("sova.core.steps.develop._check_timeout_for_remaining", return_value=120),
+        ):
+            mock_run.side_effect = [
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                ShellResult(returncode=-1, stdout="", stderr="Command timed out after 120s", timed_out=True),
+            ]
+            passed, summary = await DevelopStep()._run_inner_check_loop(ctx)
+
+        assert passed is False
+        assert summary == (
+            "check_timeout (120s): the check command exceeded the step's remaining time (develop.check_timeout is 900s)"
+        )
+        mock_invoke.assert_not_awaited()
+
+    def test_a_fractional_capped_timeout_is_reported_in_whole_seconds(self) -> None:
+        """The cap comes from a float wall-clock remainder, so the summary floors it to whole seconds."""
+        from sova.llm.errors import format_check_timeout
+
+        assert format_check_timeout(119.7, 900, cycles_done=0) == (
+            "check_timeout (119s): the check command exceeded the step's remaining time (develop.check_timeout is 900s)"
+        )
+
+    def test_a_sub_second_cap_is_never_reported_as_zero_seconds(self) -> None:
+        from sova.llm.errors import format_check_timeout
+
+        assert format_check_timeout(0.4, 900, cycles_done=0).startswith("check_timeout (1s):")
+
+    async def test_a_fractional_cap_reaches_the_loop_summary_in_whole_seconds(self, tmp_path: Path) -> None:
+        from sova.config.models import DevelopConfig
+        from sova.core.steps.develop import DevelopStep
+        from sova.utils.shell import ShellResult
+
+        cfg = ProjectConfig(check_cmd="make check", develop=DevelopConfig(check_timeout=900))
+        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
+
+        with (
+            patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run,
+            patch("sova.core.steps.develop.dispatch_prompt", new_callable=AsyncMock),
+            patch("sova.core.steps.develop._check_timeout_for_remaining", return_value=119.7),
+        ):
+            mock_run.side_effect = [
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                ShellResult(returncode=-1, stdout="", stderr="Command timed out after 119.7s", timed_out=True),
+            ]
+            passed, summary = await DevelopStep()._run_inner_check_loop(ctx)
+
+        assert passed is False
+        assert summary.startswith("check_timeout (119s): ")
+
+    async def test_check_timeout_after_a_fix_cycle_stops_before_the_next_cycle(self, tmp_path: Path) -> None:
+        from sova.config.models import DevelopConfig
+        from sova.core.steps.develop import DevelopStep
+        from sova.llm.models import LLMResult
+        from sova.utils.shell import ShellResult
+
+        cfg = ProjectConfig(check_cmd="make check", develop=DevelopConfig(max_fix_cycles=3, check_timeout=600))
+        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
+
+        with (
+            patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run,
+            patch("sova.core.steps.develop.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
+        ):
+            mock_run.side_effect = [
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout="FAILED test_foo", stderr=""),  # initial check
+                MagicMock(timed_out=False, success=True, stdout=""),  # _get_dirty_test_files pre
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (pre)
+                MagicMock(timed_out=False, success=True, stdout=" src/foo.py | 2 +-\n"),  # git diff (has changes)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (post)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
+                MagicMock(timed_out=False, success=True, stdout=""),  # _get_dirty_test_files post
+                ShellResult(returncode=-1, stdout="", stderr="Command timed out after 600s", timed_out=True),
+            ]
+            mock_invoke.return_value = LLMResult(
+                text="Fixed", model="opus", cost_usd=Decimal("0.50"), input_tokens=100, output_tokens=50
+            )
+            passed, summary = await DevelopStep()._run_inner_check_loop(ctx)
+
+        assert passed is False
+        assert summary == "check_timeout (600s): the check command exceeded develop.check_timeout after 1 fix cycle(s)"
+        assert mock_invoke.await_count == 1
+
+    @pytest.mark.parametrize(
+        ("check_results", "expected_error"),
+        [
+            pytest.param(
+                [(True, "")],
+                "check_timeout (900s): the check command exceeded develop.check_timeout",
+                id="initial-check",
+            ),
+            pytest.param(
+                [(False, "FAILED test_foo"), (True, "")],
+                "check_timeout (900s): the check command exceeded develop.check_timeout after 1 fix cycle(s)",
+                id="post-fix-check",
+            ),
+        ],
+    )
+    async def test_check_timeout_is_not_retried_by_the_engine(
+        self, check_results: list[tuple[bool, str]], expected_error: str, tmp_path: Path
+    ) -> None:
+        """A retry would re-run /develop and the same check, and its error would replace the timeout's."""
+        from sova.config.models import DevelopConfig
+        from sova.core.steps.develop import DevelopStep
+        from sova.core.workflow import WorkflowEngine
+        from sova.llm.models import LLMResult
+        from sova.utils.shell import ShellResult
+
+        cfg = ProjectConfig(check_cmd="make check", develop=DevelopConfig(max_fix_cycles=3, check_timeout=900))
+        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
+        ctx.worktree_dir.mkdir()
+        step = DevelopStep()
+        assert step.max_retries > 0
+        shell_results = [
+            ShellResult(returncode=-1, stdout="", stderr="Command timed out after 900s", timed_out=True)
+            if timed_out
+            else ShellResult(returncode=1, stdout=output, stderr="")
+            for timed_out, output in check_results
+        ]
+
+        with (
+            patch("sova.core.steps.develop.dispatch_command", new_callable=AsyncMock) as mock_invoke,
+            patch("sova.core.steps.develop.run", new_callable=AsyncMock, side_effect=shell_results),
+            patch("sova.core.steps.develop._append_implementation_notes", new_callable=AsyncMock),
+            patch("sova.core.steps.develop._safe_diff_size_warning", new_callable=AsyncMock, return_value=None),
+            patch.object(step, "_resolve_and_verify_check_cmd", new_callable=AsyncMock, return_value="make check"),
+            patch.object(step, "_agent_recorded_pass", new_callable=AsyncMock, return_value=False),
+            patch.object(step, "_snapshot_untracked", new_callable=AsyncMock, return_value=set()),
+            patch.object(step, "_try_fix_cycle", new_callable=AsyncMock, return_value=None),
+            patch.object(step, "_check_loop_budget", return_value=None),
+        ):
+            mock_invoke.return_value = LLMResult(text="Developed", model="m", cost_usd=Decimal("1.50"))
+            result = await WorkflowEngine(steps=[step], ctx=ctx).run()
+
+        assert not result.success
+        mock_invoke.assert_awaited_once()
+        [record] = result.step_records
+        assert record.retries == 0
+        assert record.result is not None
+        assert record.result.non_retryable is True
+        assert record.result.error == expected_error
+
+    async def test_an_ordinary_check_failure_is_still_retried_by_the_engine(self, tmp_path: Path) -> None:
+        """Issue #1712 only exempts a timed-out check: a failure that exhausts its fix cycles retries as before."""
+        from sova.config.models import DevelopConfig
+        from sova.core.steps.develop import DevelopStep
+        from sova.core.workflow import WorkflowEngine
+        from sova.llm.models import LLMResult
+        from sova.utils.shell import ShellResult
+
+        cfg = ProjectConfig(check_cmd="make check", develop=DevelopConfig(max_fix_cycles=2, check_timeout=900))
+        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
+        ctx.worktree_dir.mkdir()
+        step = DevelopStep()
+        assert step.max_retries > 0
+        outputs = iter(f"FAILED test_{n}" for n in range(1000))
+
+        async def failing_check(*_args: object, **_kwargs: object) -> ShellResult:
+            return ShellResult(returncode=1, stdout=next(outputs), stderr="")
+
+        with (
+            patch("sova.core.steps.develop.dispatch_command", new_callable=AsyncMock) as mock_invoke,
+            patch("sova.core.steps.develop.run", new_callable=AsyncMock, side_effect=failing_check),
+            patch("sova.core.steps.develop._append_implementation_notes", new_callable=AsyncMock),
+            patch("sova.core.steps.develop._safe_diff_size_warning", new_callable=AsyncMock, return_value=None),
+            patch.object(step, "_resolve_and_verify_check_cmd", new_callable=AsyncMock, return_value="make check"),
+            patch.object(step, "_agent_recorded_pass", new_callable=AsyncMock, return_value=False),
+            patch.object(step, "_snapshot_untracked", new_callable=AsyncMock, return_value=set()),
+            patch.object(step, "_try_fix_cycle", new_callable=AsyncMock, return_value=None),
+            patch.object(step, "_check_loop_budget", return_value=None),
+        ):
+            mock_invoke.return_value = LLMResult(text="Developed", model="m", cost_usd=Decimal("0.01"))
+            result = await WorkflowEngine(steps=[step], ctx=ctx).run()
+
+        assert not result.success
+        [record] = result.step_records
+        assert record.result is not None
+        assert record.result.non_retryable is False
+        assert not record.result.error.startswith("check_timeout")
+        assert mock_invoke.await_count == step.max_retries + 1
 
     async def test_fix_cycle_no_changes_exhausts_attempts(self, tmp_path: Path) -> None:
         from sova.config.models import DevelopConfig
@@ -1460,20 +1680,20 @@ class TestDevelopStepInnerCheckLoop:
             patch("sova.core.steps.develop.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
         ):
             mock_run.side_effect = [
-                MagicMock(success=True),  # command -v probe
-                MagicMock(success=False, stdout="FAIL", stderr=""),  # initial check
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout="FAIL", stderr=""),  # initial check
                 # Cycle 1: no changes
-                MagicMock(success=True, stdout="abc123\n"),  # git rev-parse HEAD (pre)
-                MagicMock(success=True, stdout=""),  # git diff
-                MagicMock(success=True, stdout=""),  # git diff --cached
-                MagicMock(success=True, stdout="abc123\n"),  # git rev-parse HEAD (post, same)
-                MagicMock(success=True, stdout=""),  # git status --porcelain (no untracked)
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (pre)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (post, same)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
                 # Cycle 2: no changes
-                MagicMock(success=True, stdout="abc123\n"),  # git rev-parse HEAD (pre)
-                MagicMock(success=True, stdout=""),  # git diff
-                MagicMock(success=True, stdout=""),  # git diff --cached
-                MagicMock(success=True, stdout="abc123\n"),  # git rev-parse HEAD (post, same)
-                MagicMock(success=True, stdout=""),  # git status --porcelain (no untracked)
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (pre)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (post, same)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
             ]
             mock_invoke.return_value = LLMResult(
                 text="",
@@ -1513,13 +1733,13 @@ class TestDevelopStepInnerCheckLoop:
         async def mock_run_func(*args, **kwargs):
             nonlocal check_call_count
             if len(args) >= 3 and args[0] == "sh" and args[1] == "-c" and "command -v" in args[2]:
-                return MagicMock(success=True)
+                return MagicMock(timed_out=False, success=True)
             if len(args) >= 3 and args[0] == "sh" and args[1] == "-c" and "make check" in args[2]:
                 check_call_count += 1
-                return MagicMock(success=False, stdout=f"FAIL {check_call_count}", stderr="")
+                return MagicMock(timed_out=False, success=False, stdout=f"FAIL {check_call_count}", stderr="")
             if args[:2] == ("git", "diff") and "--stat" in args and "HEAD" in args and "--cached" not in args:
-                return MagicMock(success=True, stdout="file.py | 1 +\n")
-            return MagicMock(success=True, stdout="")
+                return MagicMock(timed_out=False, success=True, stdout="file.py | 1 +\n")
+            return MagicMock(timed_out=False, success=True, stdout="")
 
         # loop_start, then (check_start, duration) per real check run: initial
         # (5s), cycle-1 re-run (50s, the slow one), cycle-2 re-run (1s, fast
@@ -1556,8 +1776,8 @@ class TestDevelopStepInnerCheckLoop:
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
             mock_run.side_effect = [
-                MagicMock(success=True),  # command -v probe
-                MagicMock(success=False, stdout="FAIL", stderr=""),  # initial check
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout="FAIL", stderr=""),  # initial check
             ]
             passed, summary = await step._run_inner_check_loop(ctx)
 
@@ -1580,8 +1800,8 @@ class TestDevelopStepInnerCheckLoop:
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
             mock_run.side_effect = [
-                MagicMock(success=True),  # command -v probe
-                MagicMock(success=False, stdout="FAIL", stderr=""),  # initial check
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout="FAIL", stderr=""),  # initial check
             ]
             passed, summary = await step._run_inner_check_loop(ctx)
 
@@ -1600,10 +1820,10 @@ class TestDevelopStepInnerCheckLoop:
             patch("sova.core.steps.develop.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
         ):
             mock_run.side_effect = [
-                MagicMock(success=True),  # command -v probe
-                MagicMock(success=False, stdout="FAIL", stderr=""),  # initial check
-                MagicMock(success=True, stdout=""),  # _get_dirty_test_files pre
-                MagicMock(success=True, stdout="abc123\n"),  # git rev-parse HEAD (pre)
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout="FAIL", stderr=""),  # initial check
+                MagicMock(timed_out=False, success=True, stdout=""),  # _get_dirty_test_files pre
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (pre)
             ]
             mock_invoke.side_effect = RuntimeError("LLM timeout")
             passed, summary = await step._run_inner_check_loop(ctx)
@@ -1629,14 +1849,14 @@ class TestDevelopStepInnerCheckLoop:
             patch("sova.core.steps.develop._get_dirty_test_files", new_callable=AsyncMock) as mock_dirty,
         ):
             mock_run.side_effect = [
-                MagicMock(success=True),  # command -v probe
-                MagicMock(success=False, stdout="FAIL", stderr=""),  # initial check
-                MagicMock(success=True, stdout="abc123\n"),  # git rev-parse HEAD (pre)
-                MagicMock(success=True, stdout=" src/foo.py | 2 +-\n"),  # git diff (has changes)
-                MagicMock(success=True, stdout=""),  # git diff --cached
-                MagicMock(success=True, stdout="abc123\n"),  # git rev-parse HEAD (post, same)
-                MagicMock(success=True, stdout=""),  # git status --porcelain (no untracked)
-                MagicMock(success=True),  # git checkout to restore tests
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout="FAIL", stderr=""),  # initial check
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (pre)
+                MagicMock(timed_out=False, success=True, stdout=" src/foo.py | 2 +-\n"),  # git diff (has changes)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (post, same)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
+                MagicMock(timed_out=False, success=True),  # git checkout to restore tests
             ]
             mock_invoke.return_value = LLMResult(
                 text="Fixed",
@@ -1674,16 +1894,18 @@ class TestDevelopStepInnerCheckLoop:
             patch("sova.core.steps.develop._get_dirty_test_files", new_callable=AsyncMock) as mock_dirty,
         ):
             mock_run.side_effect = [
-                MagicMock(success=True),  # command -v probe
-                MagicMock(success=False, stdout="FAIL", stderr=""),  # initial check
-                MagicMock(success=True, stdout="abc123\n"),  # git rev-parse HEAD (pre)
-                MagicMock(success=True, stdout=""),  # git diff --stat HEAD (no unstaged)
-                MagicMock(success=True, stdout=""),  # git diff --cached --stat (no staged)
-                MagicMock(success=True, stdout="def456\n"),  # git rev-parse HEAD (post, DIFFERENT)
-                MagicMock(success=True, stdout=""),  # git status --porcelain (no untracked)
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout="FAIL", stderr=""),  # initial check
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # git rev-parse HEAD (pre)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --stat HEAD (no unstaged)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached --stat (no staged)
+                MagicMock(timed_out=False, success=True, stdout="def456\n"),  # git rev-parse HEAD (post, DIFFERENT)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
                 # _check_test_weakening: committed diff check
-                MagicMock(success=True, stdout="tests/test_foo.py\n"),  # git diff --name-only abc123 HEAD
-                MagicMock(success=True),  # git reset --hard abc123
+                MagicMock(
+                    timed_out=False, success=True, stdout="tests/test_foo.py\n"
+                ),  # git diff --name-only abc123 HEAD
+                MagicMock(timed_out=False, success=True),  # git reset --hard abc123
             ]
             mock_invoke.return_value = LLMResult(
                 text="Fixed",
@@ -1767,22 +1989,22 @@ class TestDevelopStepInnerCheckLoop:
             patch("sova.core.steps.develop.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
         ):
             mock_run.side_effect = [
-                MagicMock(success=True),  # command -v probe
-                MagicMock(success=False, stdout="FAIL", stderr="err1"),  # initial check
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout="FAIL", stderr="err1"),  # initial check
                 # Cycle 1: has changes, re-check fails
-                MagicMock(success=True, stdout="abc123\n"),  # rev-parse HEAD (pre)
-                MagicMock(success=True, stdout=" src/foo.py | 2 +-\n"),  # git diff (unstaged)
-                MagicMock(success=True, stdout=""),  # git diff --cached
-                MagicMock(success=True, stdout="abc123\n"),  # rev-parse HEAD (post, same)
-                MagicMock(success=True, stdout=""),  # git status --porcelain (no untracked)
-                MagicMock(success=False, stdout="FAIL again", stderr="err2"),  # re-check fails
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # rev-parse HEAD (pre)
+                MagicMock(timed_out=False, success=True, stdout=" src/foo.py | 2 +-\n"),  # git diff (unstaged)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # rev-parse HEAD (post, same)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
+                MagicMock(timed_out=False, success=False, stdout="FAIL again", stderr="err2"),  # re-check fails
                 # Cycle 2: has changes, re-check fails
-                MagicMock(success=True, stdout="abc123\n"),  # rev-parse HEAD (pre)
-                MagicMock(success=True, stdout=" src/foo.py | 2 +-\n"),  # git diff (unstaged)
-                MagicMock(success=True, stdout=""),  # git diff --cached
-                MagicMock(success=True, stdout="abc123\n"),  # rev-parse HEAD (post, same)
-                MagicMock(success=True, stdout=""),  # git status --porcelain (no untracked)
-                MagicMock(success=False, stdout="FAIL still", stderr="err3"),  # re-check fails
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # rev-parse HEAD (pre)
+                MagicMock(timed_out=False, success=True, stdout=" src/foo.py | 2 +-\n"),  # git diff (unstaged)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # rev-parse HEAD (post, same)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
+                MagicMock(timed_out=False, success=False, stdout="FAIL still", stderr="err3"),  # re-check fails
             ]
             mock_invoke.return_value = LLMResult(
                 text="Fixed",
@@ -1825,8 +2047,8 @@ class TestDevelopStepInnerCheckLoop:
             patch.object(develop_mod.log, "warning") as mock_warning,
         ):
             mock_run.side_effect = [
-                MagicMock(success=True),  # command -v probe
-                MagicMock(success=False, stdout=long_stdout, stderr=""),  # initial check
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout=long_stdout, stderr=""),  # initial check
             ]
             passed, _summary = await step._run_inner_check_loop(ctx)
 
@@ -1858,22 +2080,22 @@ class TestDevelopStepInnerCheckLoop:
             patch("sova.core.steps.develop._get_dirty_test_files", new_callable=AsyncMock) as mock_dirty,
         ):
             mock_run.side_effect = [
-                MagicMock(success=True),  # command -v probe
-                MagicMock(success=False, stdout="FAIL", stderr=""),  # initial check
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout="FAIL", stderr=""),  # initial check
                 # Cycle 1: test weakening -> skip (not last cycle)
-                MagicMock(success=True, stdout="abc123\n"),  # rev-parse HEAD (pre)
-                MagicMock(success=True, stdout=" src/foo.py | 2 +-\n"),  # git diff (has changes)
-                MagicMock(success=True, stdout=""),  # git diff --cached
-                MagicMock(success=True, stdout="abc123\n"),  # rev-parse HEAD (post, same)
-                MagicMock(success=True, stdout=""),  # git status --porcelain (no untracked)
-                MagicMock(success=True),  # git checkout to restore tests
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # rev-parse HEAD (pre)
+                MagicMock(timed_out=False, success=True, stdout=" src/foo.py | 2 +-\n"),  # git diff (has changes)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # rev-parse HEAD (post, same)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
+                MagicMock(timed_out=False, success=True),  # git checkout to restore tests
                 # Cycle 2: no test weakening, re-check passes
-                MagicMock(success=True, stdout="abc123\n"),  # rev-parse HEAD (pre)
-                MagicMock(success=True, stdout=" src/foo.py | 2 +-\n"),  # git diff (has changes)
-                MagicMock(success=True, stdout=""),  # git diff --cached
-                MagicMock(success=True, stdout="abc123\n"),  # rev-parse HEAD (post, same)
-                MagicMock(success=True, stdout=""),  # git status --porcelain (no untracked)
-                MagicMock(success=True, stdout="All passed", stderr=""),  # re-check passes
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # rev-parse HEAD (pre)
+                MagicMock(timed_out=False, success=True, stdout=" src/foo.py | 2 +-\n"),  # git diff (has changes)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # rev-parse HEAD (post, same)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
+                MagicMock(timed_out=False, success=True, stdout="All passed", stderr=""),  # re-check passes
             ]
             mock_invoke.return_value = LLMResult(
                 text="Fixed",
@@ -1912,17 +2134,17 @@ class TestDevelopStepInnerCheckLoop:
             patch("sova.core.steps.develop._get_dirty_test_files", new_callable=AsyncMock) as mock_dirty,
         ):
             mock_run.side_effect = [
-                MagicMock(success=True),  # command -v probe
-                MagicMock(success=False, stdout="FAIL", stderr=""),  # initial check
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout="FAIL", stderr=""),  # initial check
                 # Cycle 1: LLM committed, so new commits exist
-                MagicMock(success=True, stdout="abc123\n"),  # rev-parse HEAD (pre)
-                MagicMock(success=True, stdout=""),  # git diff (no unstaged)
-                MagicMock(success=True, stdout=""),  # git diff --cached (no staged)
-                MagicMock(success=True, stdout="def456\n"),  # rev-parse HEAD (post, DIFFERENT)
-                MagicMock(success=True, stdout=""),  # git status --porcelain (no untracked)
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # rev-parse HEAD (pre)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff (no unstaged)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached (no staged)
+                MagicMock(timed_out=False, success=True, stdout="def456\n"),  # rev-parse HEAD (post, DIFFERENT)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
                 # _check_test_weakening: committed diff shows test file
-                MagicMock(success=True, stdout="tests/test_bar.py\nsrc/bar.py\n"),
-                MagicMock(success=True),  # git reset --hard pre_hash
+                MagicMock(timed_out=False, success=True, stdout="tests/test_bar.py\nsrc/bar.py\n"),
+                MagicMock(timed_out=False, success=True),  # git reset --hard pre_hash
             ]
             mock_invoke.return_value = LLMResult(
                 text="Fixed",
@@ -1953,10 +2175,10 @@ class TestDevelopStepInnerCheckLoop:
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
             # Case: only staged changes
             mock_run.side_effect = [
-                MagicMock(success=True, stdout=""),  # git diff (no unstaged)
-                MagicMock(success=True, stdout=" file.py | 1 +\n"),  # git diff --cached (staged)
-                MagicMock(success=True, stdout="abc123\n"),  # rev-parse HEAD (same as pre)
-                MagicMock(success=True, stdout=""),  # git status --porcelain (no untracked)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff (no unstaged)
+                MagicMock(timed_out=False, success=True, stdout=" file.py | 1 +\n"),  # git diff --cached (staged)
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # rev-parse HEAD (same as pre)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain (no untracked)
             ]
             changes = await step._detect_fix_changes(ctx, "abc123")
 
@@ -1975,10 +2197,12 @@ class TestDevelopStepInnerCheckLoop:
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
             mock_run.side_effect = [
-                MagicMock(success=True, stdout=""),  # git diff (no unstaged)
-                MagicMock(success=True, stdout=""),  # git diff --cached (no staged)
-                MagicMock(success=True, stdout="abc123\n"),  # rev-parse HEAD (same as pre)
-                MagicMock(success=True, stdout="?? new_file.py\n"),  # git status --porcelain (untracked)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff (no unstaged)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached (no staged)
+                MagicMock(timed_out=False, success=True, stdout="abc123\n"),  # rev-parse HEAD (same as pre)
+                MagicMock(
+                    timed_out=False, success=True, stdout="?? new_file.py\n"
+                ),  # git status --porcelain (untracked)
             ]
             changes = await step._detect_fix_changes(ctx, "abc123")
 
@@ -1996,7 +2220,7 @@ class TestDevelopStepInnerCheckLoop:
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=False, stdout="", stderr="not a repo")
+            mock_run.return_value = MagicMock(timed_out=False, success=False, stdout="", stderr="not a repo")
             result = await step._get_head_hash(ctx)
 
         assert result == ""
@@ -2007,6 +2231,7 @@ class TestDevelopStepInnerCheckLoop:
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = MagicMock(
+                timed_out=False,
                 success=True,
                 stdout="src/module.py\ntests/test_core.py\nutils_test.py\n",
             )
@@ -2118,8 +2343,8 @@ class TestDevelopStepInnerCheckLoop:
             patch("time.monotonic") as mock_time,
         ):
             mock_run.side_effect = [
-                MagicMock(success=True),  # command -v probe
-                MagicMock(success=False, stdout="FAIL", stderr=""),  # initial check
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout="FAIL", stderr=""),  # initial check
             ]
             # loop_start=0, check_start=1, check_end=2 (measured duration=1),
             # then the budget check's own elapsed computation at 10 (>= max_fix_time=1).
@@ -2149,8 +2374,8 @@ class TestDevelopStepInnerCheckLoop:
             patch("time.monotonic") as mock_time,
         ):
             mock_run.side_effect = [
-                MagicMock(success=True),  # command -v probe
-                MagicMock(success=False, stdout="", stderr="FAILED tests/test_foo.py::test_bar"),
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout="", stderr="FAILED tests/test_foo.py::test_bar"),
             ]
             mock_time.side_effect = [0, 1, 2, 10]
             passed, summary = await step._run_inner_check_loop(ctx)
@@ -2179,15 +2404,15 @@ class TestDevelopStepInnerCheckLoop:
             patch("sova.core.steps.develop.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
         ):
             mock_run.side_effect = [
-                MagicMock(success=True),  # command -v probe
-                MagicMock(success=False, stdout=same_error, stderr=""),  # initial check
+                MagicMock(timed_out=False, success=True),  # command -v probe
+                MagicMock(timed_out=False, success=False, stdout=same_error, stderr=""),  # initial check
                 # Cycle 1: duplicate detected immediately (seeded from initial check output)
-                MagicMock(success=True, stdout="hash1\n"),  # rev-parse HEAD (pre)
-                MagicMock(success=True, stdout=" file.py | 1 +\n"),  # git diff (has changes)
-                MagicMock(success=True, stdout=""),  # git diff --cached
-                MagicMock(success=True, stdout="hash2\n"),  # rev-parse HEAD (post)
-                MagicMock(success=True, stdout=""),  # git status --porcelain
-                MagicMock(success=False, stdout=same_error, stderr=""),  # re-run check (DUPLICATE)
+                MagicMock(timed_out=False, success=True, stdout="hash1\n"),  # rev-parse HEAD (pre)
+                MagicMock(timed_out=False, success=True, stdout=" file.py | 1 +\n"),  # git diff (has changes)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git diff --cached
+                MagicMock(timed_out=False, success=True, stdout="hash2\n"),  # rev-parse HEAD (post)
+                MagicMock(timed_out=False, success=True, stdout=""),  # git status --porcelain
+                MagicMock(timed_out=False, success=False, stdout=same_error, stderr=""),  # re-run check (DUPLICATE)
             ]
             mock_invoke.return_value = LLMResult(
                 text="Fixed",

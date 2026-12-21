@@ -77,7 +77,7 @@ class TestFirstCheckReusesTheAgentsPass:
         await record_result(invariant_repo.dir, CHECK_CMD, passed=True)
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=True, stdout="", stderr="")  # command -v probe
+            mock_run.return_value = MagicMock(timed_out=False, success=True, stdout="", stderr="")  # command -v probe
             passed, summary = await DevelopStep()._run_inner_check_loop(_ctx(invariant_repo.dir))
 
         assert passed is True
@@ -98,7 +98,7 @@ class TestFirstCheckReusesTheAgentsPass:
         await record_result(invariant_repo.dir, rendered, passed=True)
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=True, stdout="", stderr="")
+            mock_run.return_value = MagicMock(timed_out=False, success=True, stdout="", stderr="")
             passed, summary = await DevelopStep()._run_inner_check_loop(ctx)
 
         assert (passed, summary) == (True, "checks passed (reused the recorded run)")
@@ -109,7 +109,7 @@ class TestFirstCheckReusesTheAgentsPass:
         invariant_repo.write("new_module.py", "VALUE = 1\n")
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=True, stdout="ok", stderr="")
+            mock_run.return_value = MagicMock(timed_out=False, success=True, stdout="ok", stderr="")
             passed, summary = await DevelopStep()._run_inner_check_loop(_ctx(invariant_repo.dir))
 
         assert (passed, summary) == (True, "checks passed")
@@ -120,7 +120,7 @@ class TestFirstCheckReusesTheAgentsPass:
             patch("sova.core.steps.develop.has_recorded_pass", AsyncMock(side_effect=OSError("disk"))),
             patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run,
         ):
-            mock_run.return_value = MagicMock(success=True, stdout="ok", stderr="")
+            mock_run.return_value = MagicMock(timed_out=False, success=True, stdout="ok", stderr="")
             passed, _summary = await DevelopStep()._run_inner_check_loop(_ctx(invariant_repo.dir))
 
         assert passed is True
@@ -135,12 +135,17 @@ class TestFirstCheckReusesTheAgentsPass:
             await record_result(worktree, CHECK_CMD, passed=True)
             return LLMResult(text="Fixed", model="m", cost_usd=Decimal("0"), input_tokens=1, output_tokens=1)
 
-        responses = {CHECK_CMD: [MagicMock(success=False, stdout="FAILED", stderr=""), MagicMock(success=True)]}
+        responses = {
+            CHECK_CMD: [
+                MagicMock(timed_out=False, success=False, stdout="FAILED", stderr=""),
+                MagicMock(timed_out=False, success=True),
+            ]
+        }
 
         async def fake_run(*args: str, **_kwargs: object) -> MagicMock:
             if args[:3] == ("sh", "-c", CHECK_CMD):
                 return responses[CHECK_CMD].pop(0)
-            return MagicMock(success=True, stdout="changed\n", stderr="")
+            return MagicMock(timed_out=False, success=True, stdout="changed\n", stderr="")
 
         with (
             patch("sova.core.steps.develop.run", AsyncMock(side_effect=fake_run)) as mock_run,
@@ -163,7 +168,7 @@ class TestInnerLoopRecordsItsOwnFullPass:
         ctx.config = ctx.config.model_copy(update={"fast_check_cmd": fast_cmd})
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=True, stdout="ok", stderr="")
+            mock_run.return_value = MagicMock(timed_out=False, success=True, stdout="ok", stderr="")
             passed, summary = await DevelopStep()._run_inner_check_loop(ctx)
 
         assert (passed, summary) == (True, "checks passed")
@@ -183,7 +188,7 @@ class TestInnerLoopRecordsItsOwnFullPass:
         rendered = build_variables(ctx.config)["check_cmd"]
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=True, stdout="ok", stderr="")
+            mock_run.return_value = MagicMock(timed_out=False, success=True, stdout="ok", stderr="")
             await DevelopStep()._run_inner_check_loop(ctx)
 
         assert rendered != "make check"
@@ -198,7 +203,7 @@ class TestInnerLoopRecordsItsOwnFullPass:
             patch.object(step, "_try_fix_cycle", AsyncMock(return_value="fix agent failed")),
         ):
             mock_run.side_effect = lambda *args, **_kw: MagicMock(
-                success=args[:3] != ("sh", "-c", CHECK_CMD), stdout="FAILED", stderr=""
+                timed_out=False, success=args[:3] != ("sh", "-c", CHECK_CMD), stdout="FAILED", stderr=""
             )
             passed, summary = await step._run_inner_check_loop(_ctx(invariant_repo.dir))
 
@@ -210,7 +215,7 @@ class TestInnerLoopRecordsItsOwnFullPass:
             patch("sova.core.steps.develop.record_result", AsyncMock(side_effect=OSError("disk"))),
             patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run,
         ):
-            mock_run.return_value = MagicMock(success=True, stdout="ok", stderr="")
+            mock_run.return_value = MagicMock(timed_out=False, success=True, stdout="ok", stderr="")
             passed, _summary = await DevelopStep()._run_inner_check_loop(_ctx(invariant_repo.dir))
 
         assert passed is True
@@ -224,7 +229,7 @@ class TestInnerLoopRecordsItsOwnFullPass:
         rendered = build_variables(ctx.config)["check_cmd"]
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=True, stdout="ok", stderr="")
+            mock_run.return_value = MagicMock(timed_out=False, success=True, stdout="ok", stderr="")
             await DevelopStep()._run_inner_check_loop(ctx)
 
         mock_run.assert_not_called()
@@ -249,7 +254,7 @@ class TestInnerLoopRecordsItsOwnFullPass:
         ctx.config = ProjectConfig(check_cmd="make ci \n", develop=DevelopConfig(guard_test_weakening=False))
 
         with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = MagicMock(success=True, stdout="ok", stderr="")
+            mock_run.return_value = MagicMock(timed_out=False, success=True, stdout="ok", stderr="")
             passed, _ = await DevelopStep()._run_inner_check_loop(ctx)
 
         assert passed is True
@@ -290,7 +295,7 @@ class TestInnerLoopRecordsItsOwnFullPass:
             patch("sova.core.steps.develop.record_result", spy),
             patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run,
         ):
-            mock_run.return_value = MagicMock(success=True, stdout="ok", stderr="")
+            mock_run.return_value = MagicMock(timed_out=False, success=True, stdout="ok", stderr="")
             await DevelopStep()._run_inner_check_loop(_ctx(invariant_repo.dir))
 
         assert recorded == [CHECK_CMD]
@@ -307,7 +312,7 @@ class TestInnerLoopRecordsItsOwnFullPass:
         async def fake_run(*args: str, **_kwargs: object) -> MagicMock:
             if args[:3] == ("sh", "-c", CHECK_CMD):
                 run_check("first")
-            return MagicMock(success=True, stdout="ok", stderr="")
+            return MagicMock(timed_out=False, success=True, stdout="ok", stderr="")
 
         with patch("sova.core.steps.develop.run", AsyncMock(side_effect=fake_run)):
             await DevelopStep()._run_inner_check_loop(_ctx(worktree))
@@ -320,12 +325,15 @@ class TestInnerLoopRecordsItsOwnFullPass:
         """A fix cycle writes an untracked source file before the passing re-run: it is content, not an output."""
         worktree = invariant_repo.dir
         step = DevelopStep()
-        outcomes = [MagicMock(success=False, stdout="FAILED", stderr=""), MagicMock(success=True, stdout="", stderr="")]
+        outcomes = [
+            MagicMock(timed_out=False, success=False, stdout="FAILED", stderr=""),
+            MagicMock(timed_out=False, success=True, stdout="", stderr=""),
+        ]
 
         async def fake_run(*args: str, **_kwargs: object) -> MagicMock:
             if args[:3] == ("sh", "-c", CHECK_CMD):
                 return outcomes.pop(0)
-            return MagicMock(success=True, stdout="ok", stderr="")
+            return MagicMock(timed_out=False, success=True, stdout="ok", stderr="")
 
         async def fix(*_args: object, **_kwargs: object) -> str | None:
             (worktree / "new_module.py").write_text("VALUE = 1\n", encoding="utf-8")
