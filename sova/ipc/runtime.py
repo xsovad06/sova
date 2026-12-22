@@ -27,7 +27,7 @@ from sova.ipc.claude_stream import claude_event_blocks
 from sova.ipc.control import AgentProcess, FileAgentProcess
 from sova.llm.cli_args import build_claude_cli_args, build_claude_conversation_args
 from sova.llm.errors import ComponentMisconfiguredError
-from sova.llm.models import CURATED_MODELS, StreamEvent, build_claude_cli_result
+from sova.llm.models import CURATED_MODELS, StreamEvent, build_claude_cli_result, claude_assistant_usage
 from sova.utils.env import (
     configured_passthrough,
     scrub_agent_env,
@@ -845,11 +845,20 @@ class ClaudeCodeRuntime(AgentRuntime):
 
         event_type = data.get("type", "")
         if event_type in ("assistant", "user"):
+            # The usage rides on the event so a dispatch stopped before the "result" event can still account
+            # for the spend (issue #1735). A message with no display line (thinking only) still reports it.
+            usage = claude_assistant_usage(data) if event_type == "assistant" else None
             blocks = claude_event_blocks(data)
             if not blocks:
-                return None
+                return StreamEvent(type="usage", usage=usage) if usage is not None else None
             lines = [line for line, _kind in blocks]
-            return StreamEvent(type="content", text="\n".join(lines), lines=lines, kinds=[kind for _l, kind in blocks])
+            return StreamEvent(
+                type="content",
+                text="\n".join(lines),
+                lines=lines,
+                kinds=[kind for _l, kind in blocks],
+                usage=usage,
+            )
 
         if event_type == "result":
             result_text = str(data.get("result", ""))

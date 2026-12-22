@@ -53,7 +53,7 @@ from sova.llm import client
 from sova.llm.cli_output_parsing import extract_claude_cli_failure_detail
 from sova.llm.egress import scan_and_redact
 from sova.llm.errors import BillingError, LLMInvocationError, LLMTimeoutError, classify_error
-from sova.llm.models import LLMResult, accumulate_llm_result
+from sova.llm.models import LLMResult, StreamUsage, accumulate_llm_result, estimate_streamed_usage
 from sova.llm.provider import _assert_command_exists
 from sova.llm.routing import task_type_model_compatible
 from sova.utils.env import with_pytest_worker_cap
@@ -700,6 +700,9 @@ async def _run_agent_process(
     # Every thread of this spawn whose terminal result was folded into ``result``: a spawn can run several
     # (CodexStreamParser._reset_for_thread()), and each one's tokens reach the step's CostRecord with ``result``.
     sessions_with_result: set[str] = set()
+    # The latest usage each assistant message reported, by message id (the CLI repeats it as the message grows).
+    # Read only when the dispatch times out before a terminal result: that result is otherwise the spend's source.
+    streamed_usage: dict[str, StreamUsage] = {}
 
     async def _drain_stdout() -> None:
         nonlocal result, seen_session
@@ -714,6 +717,8 @@ async def _run_agent_process(
                 _start_codex_session_write(ctx, codex_parser)
             if event is None:
                 continue
+            if event.usage is not None:
+                streamed_usage[event.usage.message_id] = event.usage
             if event.type == "result" and event.result is not None:
                 if (
                     codex_parser is not None
@@ -763,6 +768,30 @@ async def _run_agent_process(
             await proc.wait()
     except TimeoutError as exc:
         await _stop_quietly(proc, runtime, cause="agent_dispatch_timeout")
+        # The CLI was stopped before its "result" event, so its own cost figure never arrives. What the stream
+        # already reported is billed as an estimate instead: recorded at nothing, a timed-out attempt read as
+        # free and stayed invisible to agent.max_budget (issue #1735). Left alone once a result did arrive (a
+        # Codex turn that completed and then lingered is recovered from its rollout file).
+        if result is None and ctx is not None:
+            # A failure while estimating or billing must never replace the timeout: callers classify and retry on
+            # LLMTimeoutError, so the estimate is best-effort and the error below is always reached.
+            try:
+                # One result per model, billed least expensive first so the leading model is the one recorded
+                # last (a runtime's own model label is overwritten by each bill) and its share keeps its own name.
+                for streamed in reversed(estimate_streamed_usage(streamed_usage.values())):
+                    log.info(
+                        "agent_dispatch.timeout_usage_estimated",
+                        runtime=runtime.name,
+                        model=streamed.model,
+                        cost_usd=str(streamed.cost_usd),
+                        cost_source=streamed.cost_source.value,
+                        messages=sum(1 for usage in streamed_usage.values() if usage.model == streamed.model),
+                    )
+                    _bill_failed_result(
+                        ctx, runtime, streamed, model=model, pin=pin, route_honoured=route_honoured, task_type=task_type
+                    )
+            except Exception:  # noqa: BLE001 (the estimate is best-effort, the timeout must still surface)
+                log.warning("agent_dispatch.timeout_usage_estimate_failed", runtime=runtime.name, exc_info=True)
         raise LLMTimeoutError(f"Agent runtime {runtime.name!r} timed out after {timeout}s") from exc
     except asyncio.CancelledError:
         await _stop_quietly(proc, runtime, cause="agent_dispatch_cancelled")
@@ -812,35 +841,9 @@ async def _run_agent_process(
                 f": {stderr_tail}" if stderr_tail else ""
             )
         if ctx is not None:
-            # The agent still spent real money before reporting a terminal
-            # failure (run #998: all four findings fixed, then an error turn).
-            # Billing it here, rather than discarding it along with the raised
-            # error, keeps per-run/per-issue budget caps accurate for a
-            # productive-but-ultimately-failing dispatch. Tagged with the same
-            # predicate the success path applies (_dispatch_to_runtime()'s
-            # ``not runtime.honours_model_override`` branch, and
-            # _attribute_pinned_result()'s pinned branch): a model-honouring
-            # runtime's failed turn with no pin is billed like an unpinned
-            # successful one (provider cost_source, not the runtime bucket),
-            # since untagging it unconditionally here previously misattributed
-            # it to a provider that never ran.
-            if not runtime.honours_model_override:
-                result.runtime_name = runtime.name
-                if result.model:
-                    ctx.runtime_model = result.model
-                    ctx.runtime_model_reason = f"runtime:{runtime.name} reported model"
-                else:
-                    ctx.runtime_model = runtime.name
-                    ctx.runtime_model_reason = f"runtime:{runtime.name} reported no model"
-            elif pin is not None:
-                result.runtime_name = runtime.name
-                ctx.runtime_model = result.model or pin[0]
-                ctx.runtime_model_reason = pin[1]
-            routed_reason = None
-            if pin is None and route_honoured and task_type is not None:
-                result.routed_task_type_model = model
-                routed_reason = f"task_type:{task_type} routed to {model}"
-            ctx.add_usage(result, routed_reason=routed_reason)
+            _bill_failed_result(
+                ctx, runtime, result, model=model, pin=pin, route_honoured=route_honoured, task_type=task_type
+            )
     else:
         # Stdout-first, matching the documented "Failure capture must prefer
         # stdout's structured error over stderr" decision
@@ -858,6 +861,46 @@ async def _run_agent_process(
     detail = scan_and_redact(detail).redacted_text[:500]
     message = f"Agent runtime {runtime.name!r} failed (exit {proc.returncode}): {detail}"
     raise classify_error(detail)(message)
+
+
+def _bill_failed_result(
+    ctx: ExecutionContext,
+    runtime: AgentRuntime,
+    result: LLMResult,
+    *,
+    model: str | None,
+    pin: tuple[str, str] | None,
+    route_honoured: bool,
+    task_type: str | None,
+) -> None:
+    """Add a failed or timed-out dispatch's spend to *ctx*, attributed as its successful turn would be.
+
+    The agent still spent real money before reporting a terminal failure (run #998: all four findings fixed,
+    then an error turn), or before a timeout stopped it. Billing it here, rather than discarding it along with
+    the raised error, keeps per-run/per-issue budget caps accurate for a productive-but-ultimately-failing
+    dispatch. Tagged with the same predicate the success path applies (_dispatch_to_runtime()'s
+    ``not runtime.honours_model_override`` branch, and _attribute_pinned_result()'s pinned branch): a
+    model-honouring runtime's failed turn with no pin is billed like an unpinned successful one (provider
+    cost_source, not the runtime bucket), since untagging it unconditionally here previously misattributed it to
+    a provider that never ran.
+    """
+    if not runtime.honours_model_override:
+        result.runtime_name = runtime.name
+        if result.model:
+            ctx.runtime_model = result.model
+            ctx.runtime_model_reason = f"runtime:{runtime.name} reported model"
+        else:
+            ctx.runtime_model = runtime.name
+            ctx.runtime_model_reason = f"runtime:{runtime.name} reported no model"
+    elif pin is not None:
+        result.runtime_name = runtime.name
+        ctx.runtime_model = result.model or pin[0]
+        ctx.runtime_model_reason = pin[1]
+    routed_reason = None
+    if pin is None and route_honoured and task_type is not None:
+        result.routed_task_type_model = model
+        routed_reason = f"task_type:{task_type} routed to {model}"
+    ctx.add_usage(result, routed_reason=routed_reason)
 
 
 def _reported_usage(result: LLMResult) -> bool:

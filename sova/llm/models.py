@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
@@ -227,6 +228,102 @@ def _primary_model(model_usage: dict) -> str:
     )
 
 
+def optional_token_count(usage: dict, key: str) -> int | None:
+    """One non-negative integer token field of a stream ``usage`` dict, or ``None`` when it is absent or invalid."""
+    value = usage.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def usage_token_count(usage: dict, key: str) -> int:
+    """One non-negative integer token field of a stream ``usage`` dict, treating anything else as zero.
+
+    Shared with ``sova.llm.phase_usage``, which reads the same per-message usage for its phase breakdown.
+    """
+    value = optional_token_count(usage, key)
+    return value if value is not None else 0
+
+
+def claude_assistant_usage(data: dict) -> StreamUsage | None:
+    """The usage a Claude CLI stream-json ``assistant`` event reports, or ``None`` when it reports none.
+
+    ``None`` for an event with no message id (nothing to deduplicate its repeats by) or no ``usage`` dict, so a
+    caller never counts a payload it cannot attribute.
+    """
+    message = data.get("message")
+    if not isinstance(message, dict):
+        return None
+    usage = message.get("usage")
+    message_id = message.get("id")
+    if not isinstance(usage, dict) or not isinstance(message_id, str) or not message_id:
+        return None
+    model = message.get("model")
+    return StreamUsage(
+        message_id=message_id,
+        model=model if isinstance(model, str) else "",
+        input_tokens=usage_token_count(usage, "input_tokens"),
+        output_tokens=usage_token_count(usage, "output_tokens"),
+        cache_read_tokens=usage_token_count(usage, "cache_read_input_tokens"),
+        cache_creation_tokens=optional_token_count(usage, "cache_creation_input_tokens"),
+    )
+
+
+def estimate_streamed_usage(usages: Iterable[StreamUsage]) -> list[LLMResult]:
+    """Estimated ``LLMResult``s, one per model, for a session that ended without a ``result`` event.
+
+    Empty when the stream reported no tokens. Each message is priced on its own with ``compute_model_cost()``,
+    because a prompt-length tier applies per call: pricing a model's messages as one sum would push two short
+    prompts over a threshold neither crossed. A model's cost is then the sum of its messages. Every result is
+    ``ESTIMATED`` and a lower bound: the CLI never confirmed it, and the stream's per-message output counts
+    are partial (see ``sova.llm.phase_usage``), while the input and cache counts that make up most of an agent
+    session's cost are exact. A model with no rate is ``UNKNOWN``, so an unpriced share is never read as a
+    complete figure. The results come most expensive model first (then most output tokens, then first seen, as
+    ``_primary_model()`` orders them), and are kept apart so the caller records each model's own share.
+    """
+    per_model: dict[str, LLMResult] = {}
+    for usage in usages:
+        message_cost, message_source = (
+            compute_model_cost(
+                usage.model,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_creation_tokens or 0,
+            )
+            if usage.model
+            else (Decimal("0"), CostSource.UNKNOWN)
+        )
+        share_source = CostSource.ESTIMATED if message_source == CostSource.PRICED else message_source
+        total = per_model.get(usage.model)
+        if total is None:
+            per_model[usage.model] = LLMResult(
+                text="",
+                model=usage.model,
+                cost_usd=message_cost,
+                cost_source=share_source,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cache_read_tokens,
+                cache_creation_tokens=usage.cache_creation_tokens,
+            )
+            continue
+        total.cost_usd += message_cost
+        total.cost_source = combine_cost_sources(total.cost_source, share_source)
+        total.input_tokens += usage.input_tokens
+        total.output_tokens += usage.output_tokens
+        total.cache_read_tokens += usage.cache_read_tokens
+        total.cache_creation_tokens = _sum_optional(total.cache_creation_tokens, usage.cache_creation_tokens)
+    results = [
+        result
+        for result in per_model.values()
+        if result.input_tokens or result.output_tokens or result.cache_read_tokens or result.cache_creation_tokens
+    ]
+    order = {id(result): index for index, result in enumerate(results)}
+    results.sort(key=lambda result: (-result.cost_usd, -result.output_tokens, order[id(result)]))
+    return results
+
+
 def build_claude_cli_result(data: dict, *, stop_reason: str = "") -> LLMResult:
     """Build an ``LLMResult`` from a Claude CLI ``"result"`` event payload.
 
@@ -316,6 +413,23 @@ def accumulate_llm_result(previous: LLMResult | None, latest: LLMResult) -> LLMR
     )
 
 
+@dataclass(frozen=True)
+class StreamUsage:
+    """Token usage one assistant message reported in the stream, before any terminal result.
+
+    The Claude CLI repeats a message's usage on each event of that message, with the output count growing, so a
+    consumer keeps the latest figure per ``message_id`` instead of summing events.
+    """
+
+    message_id: str
+    model: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    # None when the message reported no cache-write figure: NULL means "not reported", never zero.
+    cache_creation_tokens: int | None = None
+
+
 @dataclass
 class StreamEvent:
     """A streaming event from Claude Code CLI.
@@ -323,6 +437,10 @@ class StreamEvent:
     Types:
     - "content": partial text output (text field populated)
     - "result": final result with costs (result field populated)
+    - "usage": an assistant message that produced no display line but reported token usage
+
+    ``usage`` is set on a "content" or "usage" event decoded from a Claude assistant message. It is what lets a
+    dispatch that times out before the "result" event still account for the spend (issue #1735).
 
     ``lines`` is set when one event stands for several output lines (a Claude assistant event with a
     tool call after its text); ``text`` is then those lines joined by newlines. ``kinds``, when set, holds
@@ -336,6 +454,7 @@ class StreamEvent:
     result: LLMResult | None = field(default=None)
     lines: list[str] = field(default_factory=list)
     kinds: list[str] = field(default_factory=list)
+    usage: StreamUsage | None = field(default=None)
 
 
 @dataclass

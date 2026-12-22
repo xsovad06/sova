@@ -13,7 +13,15 @@ import pytest
 from sova.core.context import ExecutionContext, TokenUsage
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.core.workflow import WorkflowEngine
-from sova.llm.models import CostSource, LLMResult, combine_cost_sources
+from sova.llm.models import (
+    CostSource,
+    LLMResult,
+    StreamUsage,
+    claude_assistant_usage,
+    combine_cost_sources,
+    compute_model_cost,
+    estimate_streamed_usage,
+)
 
 
 @pytest.fixture
@@ -375,6 +383,141 @@ class TestProviderModelBySpend:
 
         assert ctx.provider_model == "claude-haiku-5-5"
         assert "gpt-6.2-astra" not in ctx.provider_model_spend
+
+
+class TestStreamedUsageEstimate:
+    """Usage an assistant message reports mid-stream, and the estimate built from it (issue #1735)."""
+
+    def test_assistant_event_usage_is_read(self) -> None:
+        usage = claude_assistant_usage(
+            {
+                "type": "assistant",
+                "message": {
+                    "id": "msg_1",
+                    "model": "claude-opus-5-5",
+                    "usage": {
+                        "input_tokens": 3,
+                        "output_tokens": 40,
+                        "cache_read_input_tokens": 5000,
+                        "cache_creation_input_tokens": 70,
+                    },
+                },
+            }
+        )
+
+        assert usage == StreamUsage("msg_1", "claude-opus-5-5", 3, 40, 5000, 70)
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            None,
+            "text",
+            {"id": "msg_1", "model": "m"},
+            {"id": "msg_1", "model": "m", "usage": "n/a"},
+            {"model": "m", "usage": {"output_tokens": 4}},
+            {"id": "", "model": "m", "usage": {"output_tokens": 4}},
+            {"id": 7, "model": "m", "usage": {"output_tokens": 4}},
+        ],
+    )
+    def test_event_that_cannot_be_attributed_reports_no_usage(self, message: object) -> None:
+        assert claude_assistant_usage({"type": "assistant", "message": message}) is None
+
+    def test_malformed_counts_are_zero_and_a_missing_model_is_empty(self) -> None:
+        malformed = {"input_tokens": True, "output_tokens": -4, "cache_read_input_tokens": "9"}
+        usage = claude_assistant_usage({"message": {"id": "msg_1", "usage": malformed}})
+
+        assert usage == StreamUsage("msg_1", "")
+
+    def test_estimate_prices_the_tokens_and_is_marked_estimated(self) -> None:
+        results = estimate_streamed_usage(
+            [
+                StreamUsage("msg_1", "claude-opus-5-5", 10, 500, 20000, 300),
+                StreamUsage("msg_2", "claude-opus-5-5", 5, 700, 40000, 0),
+            ]
+        )
+
+        expected = sum(
+            (
+                compute_model_cost("claude-opus-5-5", 10, 500, 20000, 300)[0],
+                compute_model_cost("claude-opus-5-5", 5, 700, 40000, 0)[0],
+            ),
+            Decimal("0"),
+        )
+        assert expected > 0
+        assert len(results) == 1
+        result = results[0]
+        assert result.cost_usd == expected
+        assert result.cost_source == CostSource.ESTIMATED
+        assert result.model == "claude-opus-5-5"
+        assert (result.input_tokens, result.output_tokens) == (15, 1200)
+        assert (result.cache_read_tokens, result.cache_creation_tokens) == (60000, 300)
+        assert result.num_turns is None
+
+    def test_cache_writes_stay_unreported_when_no_message_reported_them(self) -> None:
+        """NULL means "not reported": a stream with no cache-write field must not become a reported zero."""
+        unreported = estimate_streamed_usage([StreamUsage("msg_1", "claude-opus-5-5", 10, 500, 20000)])
+        mixed = estimate_streamed_usage(
+            [
+                StreamUsage("msg_1", "claude-opus-5-5", 10, 500, 20000),
+                StreamUsage("msg_2", "claude-opus-5-5", 10, 500, 20000, 300),
+            ]
+        )
+
+        assert unreported[0].cache_creation_tokens is None
+        assert mixed[0].cache_creation_tokens == 300
+
+    def test_each_message_is_priced_on_its_own_prompt_length(self) -> None:
+        """Two prompts under a tier threshold are not one prompt over it (CodeRabbit, PR #1741)."""
+        usages = [
+            StreamUsage("msg_1", "claude-haiku-5-5", 60_000, 10, 0, 0),
+            StreamUsage("msg_2", "claude-haiku-5-5", 60_000, 10, 0, 0),
+        ]
+
+        results = estimate_streamed_usage(usages)
+
+        per_message = compute_model_cost("claude-haiku-5-5", 60_000, 10, 0, 0)[0]
+        assert len(results) == 1
+        assert results[0].cost_usd == per_message * 2
+        assert results[0].input_tokens == 120_000
+
+    def test_estimate_keeps_one_result_per_model_most_expensive_first(self) -> None:
+        results = estimate_streamed_usage(
+            [
+                StreamUsage("msg_1", "claude-haiku-5-5", 10, 50, 0, 0),
+                StreamUsage("msg_2", "claude-opus-5-5", 10, 5000, 0, 0),
+            ]
+        )
+
+        assert [result.model for result in results] == ["claude-opus-5-5", "claude-haiku-5-5"]
+        assert all(result.cost_source == CostSource.ESTIMATED for result in results)
+        assert results[0].cost_usd == compute_model_cost("claude-opus-5-5", 10, 5000, 0, 0)[0]
+        assert results[1].cost_usd == compute_model_cost("claude-haiku-5-5", 10, 50, 0, 0)[0]
+
+    def test_unknown_model_is_unknown_not_a_priced_zero(self) -> None:
+        results = estimate_streamed_usage([StreamUsage("msg_1", "model-nobody-prices", 10, 500, 0, 0)])
+
+        assert len(results) == 1
+        assert results[0].cost_usd == Decimal("0")
+        assert results[0].cost_source == CostSource.UNKNOWN
+        assert results[0].output_tokens == 500
+
+    def test_one_unpriced_model_keeps_the_priced_share_and_stays_unknown_on_its_own(self) -> None:
+        results = estimate_streamed_usage(
+            [
+                StreamUsage("msg_1", "claude-opus-5-5", 10, 500, 0, 0),
+                StreamUsage("msg_2", "", 10, 500, 0, 0),
+            ]
+        )
+
+        assert [(result.model, result.cost_source) for result in results] == [
+            ("claude-opus-5-5", CostSource.ESTIMATED),
+            ("", CostSource.UNKNOWN),
+        ]
+        assert results[0].cost_usd > 0
+
+    @pytest.mark.parametrize("usages", [[], [StreamUsage("msg_1", "claude-opus-5-5")]])
+    def test_no_tokens_means_no_estimate(self, usages: list[StreamUsage]) -> None:
+        assert estimate_streamed_usage(usages) == []
 
 
 class _SpendingStep(BaseStep):
