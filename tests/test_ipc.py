@@ -1744,6 +1744,71 @@ class TestClaudeCodeRuntime:
         assert event is not None
         assert event.type == "content"
         assert event.text == "Hello"
+        assert event.usage is None
+
+    def test_parse_output_assistant_event_carries_its_usage(self) -> None:
+        import json
+
+        from sova.ipc.runtime import ClaudeCodeRuntime
+        from sova.llm.models import StreamUsage
+
+        message = {
+            "id": "msg_1",
+            "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "Hello"}],
+            "usage": {"input_tokens": 2, "output_tokens": 9, "cache_read_input_tokens": 100},
+        }
+        event = ClaudeCodeRuntime().parse_output(json.dumps({"type": "assistant", "message": message}))
+
+        assert event is not None
+        assert event.type == "content"
+        assert event.text == "Hello"
+        assert event.usage == StreamUsage("msg_1", "claude-opus-5-5", 2, 9, 100, None)
+
+    def test_parse_output_assistant_event_without_display_lines_still_reports_usage(self) -> None:
+        """A thinking-only message has nothing to show, and used to be dropped along with its token count."""
+        import json
+
+        from sova.ipc.runtime import ClaudeCodeRuntime
+
+        message = {
+            "id": "msg_2",
+            "model": "claude-opus-5-5",
+            "content": [{"type": "thinking", "thinking": "..."}],
+            "usage": {"output_tokens": 40},
+        }
+        event = ClaudeCodeRuntime().parse_output(json.dumps({"type": "assistant", "message": message}))
+
+        assert event is not None
+        assert event.type == "usage"
+        assert event.text == ""
+        assert event.lines == []
+        assert event.usage is not None
+        assert event.usage.output_tokens == 40
+
+    def test_parse_output_assistant_event_without_lines_or_usage_is_dropped(self) -> None:
+        import json
+
+        from sova.ipc.runtime import ClaudeCodeRuntime
+
+        line = json.dumps({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "..."}]}})
+
+        assert ClaudeCodeRuntime().parse_output(line) is None
+
+    def test_parse_output_user_event_never_carries_usage(self) -> None:
+        import json
+
+        from sova.ipc.runtime import ClaudeCodeRuntime
+
+        message = {
+            "id": "msg_3",
+            "content": [{"type": "tool_result", "is_error": True, "content": "boom"}],
+            "usage": {"output_tokens": 40},
+        }
+        event = ClaudeCodeRuntime().parse_output(json.dumps({"type": "user", "message": message}))
+
+        assert event is not None
+        assert event.usage is None
 
     def test_parse_output_result_event(self) -> None:
         import json

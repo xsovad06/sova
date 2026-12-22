@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from structlog.testing import capture_logs
@@ -22,7 +23,7 @@ from sova.core.context import ExecutionContext
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.ipc.runtime import RUN_RUNTIME_MODEL_OVERRIDE_ENV, AgentRuntime
 from sova.llm.errors import BillingError, LLMInvocationError, LLMTimeoutError, RateLimitError
-from sova.llm.models import LLMResult, StreamEvent
+from sova.llm.models import CostSource, LLMResult, StreamEvent, StreamUsage, compute_model_cost
 
 
 class _TextOnlyStep(BaseStep):
@@ -2022,3 +2023,242 @@ class TestCodexTurnCompletion:
             result = await dispatch_prompt(_ToolStep(), "fix it", cwd=tmp_path)
 
         assert (result.text, result.full_text, result.stop_reason) == ("", None, "end_turn")
+
+
+class _UsageRuntime(_StubRuntime):
+    """Runtime whose stream reports per-message usage the way ClaudeCodeRuntime's does.
+
+    ``USAGE:<message id>:<model>:<output tokens>:<cache read tokens>`` is one assistant message's usage.
+    """
+
+    def parse_output(self, line: str) -> StreamEvent | None:
+        if line.startswith("USAGE:"):
+            _tag, message_id, model, output_tokens, cache_read = line.split(":")
+            usage = StreamUsage(message_id, model, 10, int(output_tokens), int(cache_read), 0)
+            return StreamEvent(type="usage", usage=usage)
+        if line == "__RESULT__":
+            result = LLMResult(
+                text="done",
+                model="claude-opus-5-5",
+                cost_usd=Decimal("0.75"),
+                cost_source=CostSource.PRICED,
+                output_tokens=4000,
+            )
+            return StreamEvent(type="result", text="done", result=result)
+        return super().parse_output(line)
+
+
+class _RuntimeBucketUsageRuntime(_UsageRuntime):
+    """A usage-reporting runtime that ignores the model it is handed (its spend is the runtime bucket's)."""
+
+    @property
+    def honours_model_override(self) -> bool:
+        return False
+
+
+class TestTimeoutBillsStreamedUsage:
+    """A dispatch stopped by its timeout still accounts for what the stream reported (issue #1735).
+
+    The CLI is killed before its "result" event, so the attempt used to be recorded at nothing: a 32 minute
+    Opus session read as free and never counted against ``agent.max_budget``.
+    """
+
+    @staticmethod
+    def _ctx(tmp_path: Path) -> ExecutionContext:
+        return ExecutionContext(
+            project_dir=tmp_path,
+            config=ProjectConfig(),
+            adapter=AsyncMock(),
+            issue_number="1",
+            role="developer",
+            run_label="test",
+        )
+
+    async def _dispatch_until_timeout(
+        self,
+        tmp_path: Path,
+        stdout: list[str],
+        *,
+        runtime_cls: type[_UsageRuntime] = _UsageRuntime,
+        task_type: str | None = None,
+        patches: tuple = (),
+    ) -> ExecutionContext:
+        _write_command(tmp_path, "develop", "Do the thing")
+        ctx = self._ctx(tmp_path)
+        runtime = runtime_cls(_StubProcess(stdout=stdout, hang=True))
+        step = _ToolStep()
+        with (
+            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
+            _stub_preflight(timeout=0.05),
+            contextlib.ExitStack() as stack,
+        ):
+            for extra in patches:
+                stack.enter_context(extra)
+            with pytest.raises(LLMTimeoutError):
+                await dispatch_command(
+                    step, "/develop", args="42", cwd=tmp_path, ctx=ctx, timeout=0.05, task_type=task_type
+                )
+        return ctx
+
+    async def test_streamed_usage_is_billed_as_an_estimate(self, tmp_path: Path) -> None:
+        ctx = await self._dispatch_until_timeout(
+            tmp_path, ["USAGE:msg_1:claude-opus-5-5:500:20000", "USAGE:msg_2:claude-opus-5-5:700:40000"]
+        )
+
+        expected = (
+            compute_model_cost("claude-opus-5-5", 10, 500, 20000, 0)[0]
+            + compute_model_cost("claude-opus-5-5", 10, 700, 40000, 0)[0]
+        )
+        assert expected > 0
+        assert ctx.cost_usd == expected
+        assert ctx.cost_source == CostSource.ESTIMATED
+        assert (ctx.output_tokens, ctx.cache_read_tokens) == (1200, 60000)
+        assert ctx.provider_model == "claude-opus-5-5"
+        assert ctx.runtime_usage is None
+
+    async def test_mixed_models_keep_their_own_spend_for_the_step_label(self, tmp_path: Path) -> None:
+        """The estimate is billed per model, so a later provider call cannot be outranked by a lumped total."""
+        ctx = await self._dispatch_until_timeout(
+            tmp_path, ["USAGE:msg_1:claude-haiku-5-5:50:0", "USAGE:msg_2:claude-opus-5-5:5000:0"]
+        )
+
+        opus_cost = compute_model_cost("claude-opus-5-5", 10, 5000, 0, 0)[0]
+        haiku_cost = compute_model_cost("claude-haiku-5-5", 10, 50, 0, 0)[0]
+        assert ctx.provider_model_spend == {
+            "claude-haiku-5-5": (haiku_cost, 50),
+            "claude-opus-5-5": (opus_cost, 5000),
+        }
+        assert ctx.provider_model == "claude-opus-5-5"
+        assert ctx.cost_usd == opus_cost + haiku_cost
+
+    async def test_repeated_usage_of_one_message_counts_once_at_its_latest_value(self, tmp_path: Path) -> None:
+        ctx = await self._dispatch_until_timeout(
+            tmp_path,
+            ["USAGE:msg_1:claude-opus-5-5:5:20000", "USAGE:msg_1:claude-opus-5-5:300:20000"],
+        )
+
+        assert (ctx.output_tokens, ctx.cache_read_tokens, ctx.input_tokens) == (300, 20000, 10)
+
+    async def test_timeout_before_any_usage_records_nothing(self, tmp_path: Path) -> None:
+        ctx = await self._dispatch_until_timeout(tmp_path, ["thinking about it"])
+
+        assert ctx.cost_usd == Decimal("0")
+        assert ctx.cost_source is None
+        assert ctx.output_tokens == 0
+        assert ctx.provider_model is None
+
+    async def test_unpriced_model_is_recorded_as_unknown_not_as_a_priced_zero(self, tmp_path: Path) -> None:
+        ctx = await self._dispatch_until_timeout(tmp_path, ["USAGE:msg_1:model-nobody-prices:500:0"])
+
+        assert ctx.cost_usd == Decimal("0")
+        assert ctx.cost_source == CostSource.UNKNOWN
+        assert ctx.output_tokens == 500
+
+    async def test_result_that_arrived_before_the_timeout_is_not_replaced_by_the_estimate(self, tmp_path: Path) -> None:
+        """Out of scope here (a Codex turn that completed is recovered from its rollout), so nothing is added."""
+        ctx = await self._dispatch_until_timeout(tmp_path, ["USAGE:msg_1:claude-opus-5-5:500:20000", "__RESULT__"])
+
+        assert ctx.cost_usd == Decimal("0")
+        assert ctx.output_tokens == 0
+
+    async def test_a_failing_estimate_never_replaces_the_timeout(self, tmp_path: Path) -> None:
+        """Callers classify and retry on LLMTimeoutError, so a bug in the best-effort estimate must not mask it."""
+        ctx = await self._dispatch_until_timeout(
+            tmp_path,
+            ["USAGE:msg_1:claude-opus-5-5:500:20000"],
+            patches=(patch("sova.core.agent_dispatch.estimate_streamed_usage", side_effect=ValueError("boom")),),
+        )
+
+        assert ctx.cost_usd == Decimal("0")
+
+    async def test_a_runtime_that_ignores_the_model_override_records_the_costlier_model_last(
+        self, tmp_path: Path
+    ) -> None:
+        """The runtime label is overwritten by each bill, so the least expensive share must be billed first."""
+        ctx = await self._dispatch_until_timeout(
+            tmp_path,
+            ["USAGE:msg_1:claude-haiku-5-5:50:0", "USAGE:msg_2:claude-opus-5-5:5000:0"],
+            runtime_cls=_RuntimeBucketUsageRuntime,
+        )
+
+        opus_cost = compute_model_cost("claude-opus-5-5", 10, 5000, 0, 0)[0]
+        haiku_cost = compute_model_cost("claude-haiku-5-5", 10, 50, 0, 0)[0]
+        assert ctx.runtime_model == "claude-opus-5-5"
+        assert ctx.runtime_cost_usd == opus_cost + haiku_cost
+        assert ctx.provider_model is None
+
+    async def test_a_pinned_runtime_model_is_the_reason_recorded_for_the_estimate(self, tmp_path: Path) -> None:
+        ctx = await self._dispatch_until_timeout(
+            tmp_path,
+            ["USAGE:msg_1:claude-opus-5-5:500:20000"],
+            patches=(
+                patch(
+                    "sova.core.agent_dispatch.resolve_runtime_model_pin",
+                    return_value=("claude-opus-5-5", "roles.developer_runtime_model"),
+                ),
+            ),
+        )
+
+        assert ctx.runtime_model == "claude-opus-5-5"
+        assert ctx.runtime_model_reason == "roles.developer_runtime_model"
+        assert ctx.runtime_cost_usd > 0
+
+    async def test_a_routed_task_type_buckets_each_models_share_under_the_model_that_ran(self, tmp_path: Path) -> None:
+        ctx = await self._dispatch_until_timeout(
+            tmp_path,
+            ["USAGE:msg_1:claude-haiku-5-5:50:0", "USAGE:msg_2:claude-opus-5-5:5000:0"],
+            task_type="develop",
+            patches=(
+                patch(
+                    "sova.core.agent_dispatch._ensure_task_type_model_compatible",
+                    return_value=("claude-sonnet-5-5", True),
+                ),
+            ),
+        )
+
+        assert set(ctx.routed_spend) == {"claude-haiku-5-5", "claude-opus-5-5"}
+
+    async def test_a_usage_only_event_writes_nothing_to_the_output(self, tmp_path: Path) -> None:
+        """A thinking-only message reports usage with no display line: it must not become a blank output line."""
+        _write_command(tmp_path, "develop", "Do the thing")
+        ctx = self._ctx(tmp_path)
+        ctx.output_writer = MagicMock()
+        ctx.output_writer.should_flush.return_value = False
+        runtime = _UsageRuntime(
+            _StubProcess(stdout=["the last answer line", "USAGE:msg_1:claude-opus-5-5:500:20000", "__RESULT__"])
+        )
+        with (
+            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
+            _stub_preflight(),
+        ):
+            result = await dispatch_command(_ToolStep(), "/develop", args="42", cwd=tmp_path, ctx=ctx)
+
+        assert [call.args for call in ctx.output_writer.write_line.call_args_list] == [("the last answer line",)]
+        assert result.text == "done"
+
+    async def test_timeout_without_a_context_still_raises(self, tmp_path: Path) -> None:
+        _write_command(tmp_path, "develop", "Do the thing")
+        runtime = _UsageRuntime(_StubProcess(stdout=["USAGE:msg_1:claude-opus-5-5:500:20000"], hang=True))
+        step = _ToolStep()
+        with (
+            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
+            _stub_preflight(timeout=0.05),
+        ):
+            with pytest.raises(LLMTimeoutError):
+                await dispatch_command(step, "/develop", args="42", cwd=tmp_path, timeout=0.05)
+
+    async def test_normal_result_is_not_double_counted_with_the_streamed_usage(self, tmp_path: Path) -> None:
+        _write_command(tmp_path, "develop", "Do the thing")
+        ctx = self._ctx(tmp_path)
+        runtime = _UsageRuntime(_StubProcess(stdout=["USAGE:msg_1:claude-opus-5-5:500:20000", "__RESULT__"]))
+        with (
+            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
+            _stub_preflight(),
+        ):
+            result = await dispatch_command(_ToolStep(), "/develop", args="42", cwd=tmp_path, ctx=ctx)
+
+        assert result.cost_usd == Decimal("0.75")
+        assert result.output_tokens == 4000
+        # The dispatch returns a successful result for its caller to record: it adds nothing itself.
+        assert ctx.cost_usd == Decimal("0")
+        assert ctx.output_tokens == 0

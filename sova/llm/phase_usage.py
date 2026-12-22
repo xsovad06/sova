@@ -27,6 +27,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from sova.llm.models import usage_token_count
+
 UNMARKED_PHASE = "unmarked"
 
 # The phase names each command prints, in file order. This is a contract:
@@ -142,9 +144,9 @@ class PhaseTally:
         if not isinstance(usage, dict):
             return
         self._reported_usage = True
-        bucket.input_tokens += _token_count(usage, "input_tokens")
-        bucket.cache_read_tokens += _token_count(usage, "cache_read_input_tokens")
-        bucket.cache_write_tokens += _token_count(usage, "cache_creation_input_tokens")
+        bucket.input_tokens += usage_token_count(usage, "input_tokens")
+        bucket.cache_read_tokens += usage_token_count(usage, "cache_read_input_tokens")
+        bucket.cache_write_tokens += usage_token_count(usage, "cache_creation_input_tokens")
 
     def _switch_to(self, phase: str) -> None:
         now = self._clock()
@@ -152,8 +154,3 @@ class PhaseTally:
         self._current = phase
         self._phase_started_at = now
         self._buckets.setdefault(phase, _PhaseBucket())
-
-
-def _token_count(usage: dict, key: str) -> int:
-    value = usage.get(key)
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
