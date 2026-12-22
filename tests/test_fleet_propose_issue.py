@@ -81,6 +81,8 @@ class TestStepAreaMap:
             "address_sonarcloud_findings",
             "assess",
             "capture_baseline",
+            "check_new_code",
+            "check_new_code_rules",
             "commit",
             "confidence_score",
             "create_pr",

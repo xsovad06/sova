@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sova.core.steps import get_developer_step_names
 from sova.db.models import StepExecution, TaskRun
 from sova.db.session import get_session
 
@@ -98,10 +99,10 @@ async def test_running_run(session: AsyncSession):
     assert status.pipeline_variant == "developer"
     assert status.current_step == "develop"
     assert status.step_index == 4  # develop is index 4 in developer pipeline
-    assert status.total_steps == 18
+    assert status.total_steps == len(get_developer_step_names())
     assert status.completed_steps == ["sync", "assess", "create_worktree"]
-    # 3 completed out of 18 steps
-    assert abs(status.step_progress_pct - (3 / 18 * 100)) < 0.01
+    # 3 completed out of the developer pipeline's steps
+    assert abs(status.step_progress_pct - (3 / len(get_developer_step_names()) * 100)) < 0.01
     # Should have positive time in step (at least ~30 seconds)
     assert status.time_in_step_ms > 0
     assert status.time_in_step_known is True  # from the in-progress "develop" StepExecution
@@ -162,7 +163,7 @@ async def test_passed_status_counted_as_completed(session: AsyncSession):
     status = await _status_for(run.id)
     assert status is not None
     assert status.completed_steps == ["sync", "assess", "create_worktree"]
-    assert abs(status.step_progress_pct - (3 / 18 * 100)) < 0.01
+    assert abs(status.step_progress_pct - (3 / len(get_developer_step_names()) * 100)) < 0.01
 
 
 @pytest.mark.asyncio
@@ -276,8 +277,10 @@ async def test_estimation_with_history(session: AsyncSession):
             ("create_worktree", 2000),
             ("capture_baseline", 1000),
             ("develop", 300000),
+            ("check_new_code", 20000),
             ("simplify", 60000),
             ("self_review", 40000),
+            ("check_new_code_rules", 5000),
             ("commit", 10000),
             ("validate", 20000),
             ("push", 5000),
@@ -339,13 +342,15 @@ async def test_estimation_with_history(session: AsyncSession):
     assert status is not None
     assert status.estimated_remaining_ms is not None
     assert status.estimated_remaining_ms > 0
-    # Remaining steps: capture_baseline through handoff_to_reviewer (15 steps)
-    # Expected: sum of averages = 700000
+    # Remaining steps: capture_baseline through handoff_to_reviewer (17 steps)
+    # Expected: sum of averages = 720000
     expected = (
         1000
         + 300000
+        + 20000
         + 60000
         + 40000
+        + 5000
         + 10000
         + 20000
         + 5000

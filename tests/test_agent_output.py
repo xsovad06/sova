@@ -43,10 +43,10 @@ class TestStepProgress:
                 "commit",
                 {"role": "developer", "pr_number": 147},
                 "developer",
-                7,
+                9,
                 id="shared-step-with-pr-number-is-developer",
             ),
-            pytest.param("commit", {}, "developer", 7, id="shared-step-without-pr-number-is-developer"),
+            pytest.param("commit", {}, "developer", 9, id="shared-step-without-pr-number-is-developer"),
             pytest.param("agent", {"role": "command:review-pr"}, "command", 0, id="command-role-with-agent-step"),
         ],
     )
@@ -72,7 +72,7 @@ class TestStepProgress:
             ),
             pytest.param(None, {"role": "command:integrate-pr"}, "command", 0, 1, id="command-role-is-command"),
             pytest.param(None, {"role": "reviewer"}, "command", 0, 1, id="reviewer-role-is-command"),
-            pytest.param("capture_baseline", {}, "developer", 3, 18, id="capture-baseline-in-developer-pipeline"),
+            pytest.param("capture_baseline", {}, "developer", 3, 20, id="capture-baseline-in-developer-pipeline"),
             pytest.param("ensure_worktree", {}, "address_review", 0, 13, id="ensure-worktree-in-address-review"),
         ],
     )

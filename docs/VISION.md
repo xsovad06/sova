@@ -26,7 +26,7 @@ A unified repository that ships:
 sova/
   sova/                            # Python package (15 modules)
     cli/                           # Typer CLI (29 subcommands)
-    core/                          # Workflow engine, 29 step implementations, state machine
+    core/                          # Workflow engine, 33 step implementations, state machine
     roles/                         # Agent roles (triage, researcher, developer, reviewer)
     adapters/                      # Task source plugins (GitHub implemented; JIRA, Linear planned)
     dashboard/                     # FastAPI web UI (32 routers, 49 services, 27 templates)
@@ -128,8 +128,8 @@ The wizard (CLI or UI) walks the user through these decisions:
 
 ## Agent Pipeline
 
-### Developer Pipeline (18 steps)
-Sync -> Assess -> CreateWorktree -> CaptureBaseline -> Develop -> Simplify -> SelfReview -> Commit -> Validate -> Push -> CreatePR -> WaitForExternalReviews -> AddressExternalFindings -> MonitorCI -> AddressSonarCloudFindings -> ConfidenceScore -> ExtractMemory -> HandoffToReviewer
+### Developer Pipeline (20 steps)
+Sync -> Assess -> CreateWorktree -> CaptureBaseline -> Develop -> CheckNewCode -> Simplify -> SelfReview -> CheckNewCodeRules -> Commit -> Validate -> Push -> CreatePR -> WaitForExternalReviews -> AddressExternalFindings -> MonitorCI -> AddressSonarCloudFindings -> ConfidenceScore -> ExtractMemory -> HandoffToReviewer
 
 ### Address-Review Pipeline (13 steps)
 EnsureWorktree -> Rebase -> AddressReview -> RearrangeCommits -> Validate -> Push -> ResolveReviewThreads -> RefreshPrBody -> MonitorCI -> AddressSonarCloudFindings -> ResolveExternalReviews -> ExtractMemory -> HandoffToReviewer

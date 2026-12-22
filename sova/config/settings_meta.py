@@ -1336,6 +1336,15 @@ REGISTRY: list[SettingMeta] = [
         "number",
     ),
     SettingMeta(
+        "external_reviews.batch_fixes",
+        "Batch post-CI fixes",
+        "Fix the external review findings in the same push as the fix that follows CI (monitor_ci's for a red "
+        "head, address_sonarcloud_findings' after it passes), instead of address_external_findings pushing its own "
+        "fix before CI. Needs SonarCloud set up",
+        "external_reviews",
+        "boolean",
+    ),
+    SettingMeta(
         "external_reviews.sonarcloud.project_key",
         "SonarCloud project key",
         "SonarCloud project key (e.g. org_repo)",
@@ -1345,6 +1354,23 @@ REGISTRY: list[SettingMeta] = [
         "external_reviews.sonarcloud.coverage_threshold",
         "Coverage threshold",
         "Minimum coverage percentage on new code (must match SonarCloud quality gate)",
+        "external_reviews",
+        "number",
+    ),
+    SettingMeta(
+        "external_reviews.sonarcloud.local_precheck",
+        "Check new code before the first push",
+        "Before the first push, measure the share of added lines the test run covered (from the coverage.xml "
+        "`make check` wrote) and run SonarCloud's most frequent rules locally, and have the agent fix a shortfall",
+        "external_reviews",
+        "boolean",
+    ),
+    SettingMeta(
+        "external_reviews.sonarcloud.local_precheck_attempts",
+        "New-code fix attempts",
+        "Agent passes each pre-push new-code check may run (after develop, and the rules-only re-check before "
+        "commit): a coverage gap gets one, rule findings are re-checked after each. A shortfall left after them is "
+        "logged and the push goes ahead (0 reports without fixing)",
         "external_reviews",
         "number",
     ),

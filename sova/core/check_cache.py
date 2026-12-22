@@ -45,6 +45,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+from sova.core.new_code_coverage import report_stamp
 from sova.utils.files import read_text_or_none
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
@@ -379,9 +380,27 @@ async def has_recorded_pass(cwd: Path, check_cmd: str) -> bool:
     wrote (``excluded``) are left out of the current content too, so rewriting a
     coverage report after the run does not turn a hit into a miss.
     """
+    return await _matching_pass(cwd, check_cmd) is not None
+
+
+async def recorded_report_stamp(cwd: Path, check_cmd: str) -> str | None:
+    """The coverage report stamp stored with the pass :func:`has_recorded_pass` matches.
+
+    ``None`` when no pass matches, ``""`` when the matching record stored no
+    stamp (it predates the field, or the run wrote no report).
+    """
+    entry = await _matching_pass(cwd, check_cmd)
+    if entry is None:
+        return None
+    stamp = entry.get("report_stamp")
+    return stamp if isinstance(stamp, str) else ""
+
+
+async def _matching_pass(cwd: Path, check_cmd: str) -> dict | None:
+    """The recorded pass for this exact worktree content and check command, or ``None``."""
     marker = _read_marker(cwd)
     if marker is None:
-        return False
+        return None
     # The command text is part of every hash, so a record for another command can never match.
     passed = [
         entry for entry in _entries(marker) if entry.get("passed") is True and entry.get("check_cmd") == check_cmd
@@ -393,8 +412,8 @@ async def has_recorded_pass(cwd: Path, check_cmd: str) -> bool:
             hash_by_exclusion[excluded] = await _compute_hash(cwd, check_cmd, excluded)
         current = hash_by_exclusion[excluded]
         if current is not None and current == entry.get("hash"):
-            return True
-    return False
+            return entry
+    return None
 
 
 async def _write_pending(cwd: Path, check_cmd: str) -> None:
@@ -509,6 +528,9 @@ async def record_result(
         "excluded": sorted(excluded),
         "recorded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if passed and (stamp := report_stamp(cwd)):
+        # The coverage report this run wrote: a reader reusing the pass can tell whether a later run replaced it.
+        entry["report_stamp"] = stamp
     current_by_exclusion: dict[frozenset[str], str | None] = {}
     earlier: list[dict] = []
     for e in earlier_entries:

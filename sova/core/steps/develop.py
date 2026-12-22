@@ -21,8 +21,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sova.core.agent_dispatch import dispatch_command, dispatch_prompt
-from sova.core.check_cache import has_recorded_pass, record_result, snapshot_untracked
+from sova.core.check_cache import record_result, recorded_report_stamp, snapshot_untracked
 from sova.core.context import BUDGET_STOP_RETRY_THRESHOLD, ExecutionContext
+from sova.core.new_code_coverage import report_stamp
 from sova.core.steps._spec_helpers import issue_criteria_for_prompt
 from sova.core.steps.base import (
     BaseStep,
@@ -964,6 +965,9 @@ class DevelopStep(BaseStep):
         """
         import time
 
+        # A stamp from an earlier attempt names a report this attempt's own runs may have replaced, and an empty
+        # one reads as "provenance unknown" to check_new_code, so no path below leaves a stale one behind.
+        ctx.coverage_report_stamp = ""
         develop_cfg = ctx.config.develop
         max_cycles = develop_cfg.max_fix_cycles
         if max_cycles == 0:
@@ -976,7 +980,12 @@ class DevelopStep(BaseStep):
 
         loop_start_time = time.monotonic()
 
-        if await self._agent_recorded_pass(ctx, check_cmd):
+        recorded_stamp = await self._agent_recorded_pass(ctx, check_cmd)
+        if recorded_stamp is not None:
+            # The stamp stored with the recorded full check names the report it wrote: a targeted test run after
+            # it that rewrote coverage.xml makes check_new_code report the report as replaced. A record with no
+            # stamp leaves it empty, which is unknown provenance.
+            ctx.coverage_report_stamp = recorded_stamp
             # The marker is written by the agent's own `sova checks record` call, so a reused pass is
             # trusted rather than re-verified. `reused` marks it in the log, and the summary below
             # carries the same wording into the StepResult, so this path can be audited.
@@ -996,6 +1005,7 @@ class DevelopStep(BaseStep):
             timeout=check_timeout,
             env=scrub_check_env(config=ctx.config),
         )
+        ctx.coverage_report_stamp = report_stamp(Path(ctx.working_dir))
         last_check_duration = time.monotonic() - check_start
         max_check_duration = last_check_duration
         if check_result.timed_out:
@@ -1049,6 +1059,7 @@ class DevelopStep(BaseStep):
                 timeout=check_timeout,
                 env=scrub_check_env(config=ctx.config),
             )
+            ctx.coverage_report_stamp = report_stamp(Path(ctx.working_dir))
             last_check_duration = time.monotonic() - check_start
             max_check_duration = max(max_check_duration, last_check_duration)
             if check_result.timed_out:
@@ -1162,8 +1173,10 @@ class DevelopStep(BaseStep):
             return f"checks still failing after {cycle} fix cycle(s) (duplicate failure)"
         return None
 
-    async def _agent_recorded_pass(self, ctx: ExecutionContext, check_cmd: str) -> bool:
-        """Whether the develop agent already recorded a passing check for this exact worktree content.
+    async def _agent_recorded_pass(self, ctx: ExecutionContext, check_cmd: str) -> str | None:
+        """The coverage report stamp of a passing check the develop agent already recorded for this worktree content.
+
+        ``None`` when none is recorded; ``""`` for a record that stored no stamp.
 
         The marker is keyed by the command text, so both spellings of the project's full check are
         looked up: *check_cmd* (this step's own, ``make check`` when a Makefile exists and
@@ -1180,12 +1193,13 @@ class DevelopStep(BaseStep):
 
             candidates = dict.fromkeys((check_cmd, build_variables(ctx.config)["check_cmd"]))
             for candidate in candidates:
-                if await has_recorded_pass(Path(ctx.working_dir), candidate):
-                    return True
-            return False
+                stamp = await recorded_report_stamp(Path(ctx.working_dir), candidate)
+                if stamp is not None:
+                    return stamp
+            return None
         except Exception:  # noqa: BLE001 (a failed cache lookup degrades to running the real check)
             log.warning("step.develop.check_reuse_lookup_failed", exc_info=True)
-            return False
+            return None
 
     async def _record_full_pass(self, ctx: ExecutionContext, check_cmd: str, pre_untracked: set[str] | None) -> None:
         """Record this loop's own full-check pass for the worktree content, so a later call site reuses it.

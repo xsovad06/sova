@@ -18,6 +18,7 @@ import pytest
 from sova.config.models import DevelopConfig, ProjectConfig
 from sova.core.check_cache import PIPELINE_STAGE_ENV_KEY, has_recorded_pass, record_result
 from sova.core.context import ExecutionContext
+from sova.core.new_code_coverage import report_stamp
 from sova.core.steps.develop import DevelopStep
 from sova.llm.models import LLMResult
 from tests.conftest import InvariantRepo
@@ -87,6 +88,44 @@ class TestFirstCheckReusesTheAgentsPass:
         assert ctx.develop_checks_passed is True
         assert _check_runs(mock_run) == 0
 
+    async def test_a_reused_pass_carries_the_report_stamp_recorded_with_it(self, invariant_repo: InvariantRepo) -> None:
+        # The agent's recorded full check wrote this report: check_new_code can still measure it, and a later
+        # targeted run that rewrites it changes the stamp, so it is reported as replaced.
+        (invariant_repo.dir / "coverage.xml").write_text("<coverage/>", encoding="utf-8")
+        await record_result(invariant_repo.dir, CHECK_CMD, passed=True)
+        ctx = _ctx(invariant_repo.dir)
+        ctx.coverage_report_stamp = "stale:1"
+
+        with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
+            mock_run.return_value = MagicMock(timed_out=False, success=True, stdout="", stderr="")
+            await DevelopStep()._run_inner_check_loop(ctx)
+
+        assert ctx.coverage_report_stamp == report_stamp(invariant_repo.dir) != ""
+
+    async def test_a_reused_pass_recorded_without_a_report_leaves_the_stamp_empty(
+        self, invariant_repo: InvariantRepo
+    ) -> None:
+        await record_result(invariant_repo.dir, CHECK_CMD, passed=True)
+        ctx = _ctx(invariant_repo.dir)
+        ctx.coverage_report_stamp = "stale:1"
+
+        with patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run:
+            mock_run.return_value = MagicMock(timed_out=False, success=True, stdout="", stderr="")
+            await DevelopStep()._run_inner_check_loop(ctx)
+
+        assert ctx.coverage_report_stamp == ""
+
+    async def test_a_loop_that_runs_no_check_clears_an_earlier_attempts_stamp(
+        self, invariant_repo: InvariantRepo
+    ) -> None:
+        ctx = _ctx(invariant_repo.dir)
+        ctx.config.develop.max_fix_cycles = 0
+        ctx.coverage_report_stamp = "stale:1"
+
+        await DevelopStep()._run_inner_check_loop(ctx)
+
+        assert ctx.coverage_report_stamp == ""
+
     async def test_an_unset_check_cmd_matches_the_command_the_agent_was_rendered(
         self, invariant_repo: InvariantRepo
     ) -> None:
@@ -120,7 +159,7 @@ class TestFirstCheckReusesTheAgentsPass:
 
     async def test_a_failed_lookup_runs_the_command(self, invariant_repo: InvariantRepo) -> None:
         with (
-            patch("sova.core.steps.develop.has_recorded_pass", AsyncMock(side_effect=OSError("disk"))),
+            patch("sova.core.steps.develop.recorded_report_stamp", AsyncMock(side_effect=OSError("disk"))),
             patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run,
         ):
             mock_run.return_value = MagicMock(timed_out=False, success=True, stdout="ok", stderr="")

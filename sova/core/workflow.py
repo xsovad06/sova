@@ -1048,6 +1048,12 @@ class WorkflowEngine:
 
         cfg = self._ctx.config.develop if step_name == "develop" else self._ctx.config.agent
         agent_timeout = tier_timeout(self._ctx.complexity, cfg.step_timeout_normal, cfg.step_timeout_complex)
+        if step_name in ("check_new_code", "check_new_code_rules"):
+            # Up to local_precheck_attempts agent passes in one step, each capped at validation.fix_timeout:
+            # the single-call default would let the engine kill a step whose shortfall must never block the push.
+            from sova.core.steps.check_new_code import step_timeout
+
+            return step_timeout(self._ctx, agent_timeout)
         if step_name == "address_sonarcloud_findings":
             # Three phases in one step: wait for SonarCloud's analysis, one agent
             # fix, then a full monitor_ci watch of the pushed fix.

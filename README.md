@@ -23,7 +23,7 @@ SOVA is a standalone application that turns GitHub Issues into merged pull reque
 ## Key Features
 
 - **Role-Based Agents**: specialized triage, researcher, developer, and reviewer roles with automatic dispatch and autonomous Developer-Reviewer chaining
-- **Gate-Checked Pipeline**: every step validates its output before the next begins; Developer pipeline (18 steps), Address-Review pipeline (13 steps)
+- **Gate-Checked Pipeline**: every step validates its output before the next begins; Developer pipeline (20 steps), Address-Review pipeline (13 steps)
 - **Web Dashboard**: 24-page UI for monitoring runs, costs, agent control, lifecycle tracking, and configuration
 - **24/7 Server Mode**: an optional scheduler (off by default) whose watch loop picks up issues from trusted authors through the same checks as a dashboard start; `sova parallel` runs several issues concurrently
 - **Handoff System**: per-issue handoff files eliminate race conditions in parallel agent runs; dashboard renders action buttons for human decisions
