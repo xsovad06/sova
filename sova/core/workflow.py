@@ -777,6 +777,7 @@ class WorkflowEngine:
         self._ctx.runtime_model = None
         self._ctx.runtime_model_reason = None
         self._ctx.provider_model = None
+        self._ctx.provider_model_spend = {}
         self._ctx.runtime_cost_source = None
         self._ctx.runtime_usage = None
         self._ctx.runtime_cost_usd = Decimal("0")
