@@ -5,13 +5,16 @@ Split from tests/test_core.py; see docs/testing-guidelines.md, "Test File Layout
 
 from __future__ import annotations
 
+import contextlib
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from sova.config.models import ProjectConfig
+from sova.core.steps.base import StepResult
 from tests.core_helpers import _make_ctx
 
 # Every test in this module runs against the shared per-worker in-memory DB
@@ -2091,3 +2094,116 @@ class TestMonitorCIGate:
 
         gate = await MonitorCIStep().validate_output(_make_ctx(tmp_path, pr_number=42, branch_name=""))
         assert gate.passed is False
+
+
+class TestMonitorCIBatchedExternalFindings:
+    """With batching, the CI fix also carries the external review findings, so one push holds both."""
+
+    @pytest.fixture(autouse=True)
+    def _stub_pr_head_verification(self):
+        with patch("sova.core.steps.monitor_ci.get_pr_head_sha", AsyncMock(return_value="abc123def456")):
+            yield
+
+    async def _run(
+        self,
+        tmp_path: Path,
+        *,
+        batched: bool,
+        entry: str = "execute",
+        has_work: bool = True,
+        collect_error: Exception | None = None,
+        validate: list[tuple[bool, StepResult | None]] | None = None,
+        push_error: Exception | None = None,
+        after_fixes: tuple[bool, ...] = (False, True),
+        expect_success: bool = True,
+    ) -> dict[str, Any]:
+        """Run the step on a red head; *after_fixes* is whether CI passes on each pushed fix, in order."""
+        from sova.adapters.external_reviews import ExternalFinding
+        from sova.core.steps.address_external_findings import ExternalBatch
+        from sova.core.steps.monitor_ci import MonitorCIStep
+        from sova.llm.models import LLMResult
+
+        ctx = _make_ctx(tmp_path, pr_number=10, branch_name="feat/test", worktree_dir=tmp_path / "wt")
+        step = MonitorCIStep()
+        finding = ExternalFinding("coderabbit", "sova/x.py", 3, "MAJOR", "Handle the empty list.", "T1")
+        batch = ExternalBatch(findings=[finding], thread_ids=["T1"]) if has_work else ExternalBatch()
+        failed, passed = _make_ci_check("Tests", passed=False), _make_ci_check("Tests", passed=True)
+        collect_kwargs: dict[str, Any] = {"side_effect": collect_error} if collect_error else {"return_value": batch}
+        with (
+            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
+            patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as checks,
+            patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock, return_value="ERROR"),
+            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.monitor_ci.batches_into_sonarcloud", return_value=batched),
+            patch("sova.core.steps.monitor_ci.collect_batch", new_callable=AsyncMock, **collect_kwargs) as collect,
+            patch("sova.adapters.external_reviews.resolve_coderabbit_threads", new_callable=AsyncMock) as resolve,
+            patch("sova.core.steps.validate.find_pre_push_hook", new_callable=AsyncMock, return_value=None),
+            patch("sova.git.operations.push", new_callable=AsyncMock, side_effect=push_error) as push,
+            patch("sova.core.steps.monitor_ci.dispatch_prompt", new_callable=AsyncMock) as invoke,
+            patch("sova.utils.shell.run", new_callable=AsyncMock, side_effect=_shell_side_effect),
+            patch.object(step, "_validate_fix", new_callable=AsyncMock, side_effect=validate)
+            if validate
+            else contextlib.nullcontext(),
+        ):
+            checks.side_effect = [[failed], *([passed] if ok else [failed] for ok in after_fixes)]
+            invoke.return_value = LLMResult(text="Fixed", model="opus", cost_usd=Decimal("0.10"))
+            result = await (step.execute(ctx) if entry == "execute" else step.watch(ctx))
+        assert result.success is expect_success
+        return {"collect": collect, "resolve": resolve, "push": push, "invoke": invoke, "ctx": ctx}
+
+    @staticmethod
+    def _prompts(mocks: dict[str, Any]) -> list[str]:
+        return [call.args[1] for call in mocks["invoke"].await_args_list]
+
+    async def test_the_fix_carries_the_review_findings_and_leaves_their_threads_open(self, tmp_path: Path) -> None:
+        # A fix led by the CI failure proves nothing about a review finding, even on the same file: the thread
+        # stays open for address_sonarcloud_findings, which collects it again on the green head.
+        mocks = await self._run(tmp_path, batched=True)
+
+        prompts = self._prompts(mocks)
+        assert len(prompts) == 2
+        assert "Handle the empty list." in prompts[0]
+        assert "Handle the empty list." not in prompts[1]
+        mocks["resolve"].assert_not_awaited()
+        # What went out, and the head it started from, for the green head's step to settle the threads by.
+        assert mocks["ctx"].ci_folded_external == {"T1": "abc123def456"}
+
+    async def test_an_attempt_that_failed_validation_leaves_the_findings_for_the_next(self, tmp_path: Path) -> None:
+        # Attempt 1 fails validation and never pushes, so attempt 2 still carries the findings.
+        mocks = await self._run(tmp_path, batched=True, validate=[(True, None), (False, None)], after_fixes=(True,))
+
+        prompts = self._prompts(mocks)
+        assert len(prompts) == 2
+        assert all("Handle the empty list." in prompt for prompt in prompts)
+        mocks["push"].assert_awaited_once()
+
+    async def test_a_failed_push_after_a_folded_fix_resolves_nothing(self, tmp_path: Path) -> None:
+        mocks = await self._run(tmp_path, batched=True, push_error=RuntimeError("rejected"), expect_success=False)
+
+        mocks["push"].assert_awaited_once()
+        mocks["resolve"].assert_not_awaited()
+        assert mocks["ctx"].ci_folded_external == {}
+
+    async def test_a_batch_without_work_runs_the_plain_ci_fix(self, tmp_path: Path) -> None:
+        mocks = await self._run(tmp_path, batched=True, has_work=False)
+
+        mocks["collect"].assert_awaited_once()
+        assert all("external review tools" not in prompt for prompt in self._prompts(mocks))
+
+    async def test_a_failed_collection_still_runs_the_ci_fix(self, tmp_path: Path) -> None:
+        mocks = await self._run(tmp_path, batched=True, collect_error=RuntimeError("GitHub API 502"))
+
+        mocks["collect"].assert_awaited_once()
+        assert mocks["invoke"].await_count == 2
+        assert all("Handle the empty list." not in prompt for prompt in self._prompts(mocks))
+        mocks["resolve"].assert_not_awaited()
+
+    @pytest.mark.parametrize(("batched", "entry"), [(False, "execute"), (True, "watch")])
+    async def test_nothing_is_collected_without_batching_or_on_a_later_step_rewatch(
+        self, tmp_path: Path, batched: bool, entry: str
+    ) -> None:
+        mocks = await self._run(tmp_path, batched=batched, entry=entry)
+
+        mocks["collect"].assert_not_awaited()
+        mocks["resolve"].assert_not_awaited()
+        assert all("Handle the empty list." not in prompt for prompt in self._prompts(mocks))

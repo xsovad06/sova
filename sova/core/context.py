@@ -282,6 +282,10 @@ class ExecutionContext:
     # yet passed, so a retry of that step re-watches CI on it instead of waiting for SonarCloud,
     # which never analyses a red head and would read as "did not report".
     sonarcloud_unverified_head: str = ""
+    # Finding ids (a CodeRabbit finding's id is its thread's) that monitor_ci put in a CI fix it pushed, each mapped
+    # to the head that fix started from. address_sonarcloud_findings settles those threads from the files the fix
+    # changed instead of handing the same findings to the agent again.
+    ci_folded_external: dict[str, str] = field(default_factory=dict)
     # coverage.xml's stamp (new_code_coverage.report_stamp) right after develop's own check run wrote it, so
     # check_new_code measures that report and not one a later targeted test run rewrote. Empty when develop ran no
     # check, or reused a recorded pass that stored none: no known provenance, so check_new_code reports the
