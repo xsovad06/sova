@@ -16,6 +16,7 @@ from sova.core.steps.address_sonarcloud_findings import AddressSonarCloudFinding
 from sova.core.steps.assess import AssessStep
 from sova.core.steps.base import BaseStep
 from sova.core.steps.capture_baseline import CaptureBaselineStep
+from sova.core.steps.check_new_code import CheckNewCodeRulesStep, CheckNewCodeStep
 from sova.core.steps.commit import CommitStep
 from sova.core.steps.confidence_score import ConfidenceScoreStep
 from sova.core.steps.create_pr import CreatePRStep
@@ -60,8 +61,10 @@ def get_developer_steps() -> list[BaseStep]:
         WorktreeStep(),
         CaptureBaselineStep(),
         DevelopStep(),
+        CheckNewCodeStep(),
         SimplifyStep(),
         SelfReviewStep(),
+        CheckNewCodeRulesStep(),
         CommitStep(),
         ValidateStep(),
         PushStep(),
@@ -155,6 +158,8 @@ STEP_REGISTRY: dict[str, type[BaseStep]] = {
         AddressSonarCloudFindingsStep,
         AssessStep,
         CaptureBaselineStep,
+        CheckNewCodeRulesStep,
+        CheckNewCodeStep,
         CommitStep,
         ConfidenceScoreStep,
         CreatePRStep,
@@ -190,6 +195,11 @@ STEP_REGISTRY: dict[str, type[BaseStep]] = {
 # non-fatal warnings from validate_pipeline().
 _ORDERING_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("create_worktree", "develop"),
+    ("develop", "check_new_code"),
+    ("check_new_code", "commit"),
+    ("self_review", "check_new_code_rules"),
+    ("check_new_code", "check_new_code_rules"),
+    ("check_new_code_rules", "commit"),
     ("commit", "push"),
     ("push", "create_pr"),
     ("push", "refresh_pr_body"),

@@ -808,8 +808,10 @@ class PipelineDefinitions(BaseSettings):
             "create_worktree",
             "capture_baseline",
             "develop",
+            "check_new_code",
             "simplify",
             "self_review",
+            "check_new_code_rules",
             "commit",
             "validate",
             "push",
@@ -850,6 +852,9 @@ class SonarCloudConfig(BaseSettings):
 
     project_key: str = ""
     coverage_threshold: Decimal = Decimal("80.0")
+    # The pre-push check_new_code step: new-code coverage from coverage.xml plus the local SonarCloud rules.
+    local_precheck: bool = True
+    local_precheck_attempts: int = Field(2, ge=0)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_SONARCLOUD_")
 
@@ -869,6 +874,9 @@ class ExternalReviewsConfig(BaseSettings):
     tools: list[str] = Field(default_factory=list)
     poll_interval: int = Field(30, gt=0)
     timeout: int = Field(15, gt=0)
+    # address_external_findings leaves its findings to the steps after CI: monitor_ci folds them into its first
+    # fix of a red head, address_sonarcloud_findings into its SonarCloud fix, so they share a push.
+    batch_fixes: bool = True
 
     sonarcloud: SonarCloudConfig = Field(default_factory=SonarCloudConfig)
     coderabbit: CodeRabbitConfig = Field(default_factory=CodeRabbitConfig)

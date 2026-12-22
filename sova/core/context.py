@@ -247,6 +247,10 @@ class ExecutionContext:
     # behaves differently per pipeline (HandoffToReviewerStep) cannot infer
     # the variant from step history on a fresh run.
     pipeline_variant: str = "developer"
+    # The step names of the pipeline this run executes, in order, set by WorkflowEngine. A step whose work a later
+    # step can take over (address_external_findings, batched into address_sonarcloud_findings) checks it, so a
+    # custom pipeline without that later step never loses the work. Empty outside an engine run.
+    pipeline_step_names: tuple[str, ...] = ()
 
     # Output writer (set by WorkflowEngine, used by steps for heartbeats)
     output_writer: OutputWriter | None = None
@@ -278,6 +282,12 @@ class ExecutionContext:
     # yet passed, so a retry of that step re-watches CI on it instead of waiting for SonarCloud,
     # which never analyses a red head and would read as "did not report".
     sonarcloud_unverified_head: str = ""
+    # coverage.xml's stamp (new_code_coverage.report_stamp) right after develop's own check run wrote it, so
+    # check_new_code measures that report and not one a later targeted test run rewrote. Empty when develop ran no
+    # check, or reused a recorded pass that stored none: no known provenance, so check_new_code reports the
+    # coverage as unverified, never a figure from whatever report is on disk. A reused pass carries the stamp stored
+    # with it, so a report a later targeted run rewrote is reported as replaced.
+    coverage_report_stamp: str = ""
     # Set by AddressReviewStep once the LLM has addressed the reviewer's findings,
     # read by ResolveReviewThreadsStep to post the address summary on the PR
     # after the push, and by the handoff step to record what was addressed.

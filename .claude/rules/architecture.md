@@ -5,7 +5,7 @@
 SOVA has four main components:
 
 ### 1. CLI (`sova/cli/`)
-- Python CLI built with Typer, entry point `sova` (via pyproject.toml)
+- Typer CLI, entry point `sova` (via pyproject.toml)
 - Subcommands: `run`, `watch`, `parallel`, `triage`, `harden`, `install`, `setup`, `uninstall`, `dashboard`, `server`, `commands`, `status`, `costs`, `cleanup`, `doctor`, `address-pr`, `maintain-pr`, `review-pr`, `linked-issues`, `pr-verdict`, `merge-subject`, `finish-address`, `handoff-summary`, `init-db`, `migrate-config`, `config` (show, `config get`, `config set`), `mcp`, `supervisor`, `briefing`, `assess` (`set`, `get`, `clear`), `db` (`db status`, `db backup`, `db restore`), `checks` (`checks should-skip`, `checks record`), `board` (`board add`), `audit` (`audit report-path`, `audit disclosure`), `retro` (`record`, `backfill`, `report`, `top-rules`), `pr` (the `/pr` and `/integrate-pr` phases, one verdict line each)
 - Registered in `sova/cli/app.py`, implementations in `sova/cli/commands/`
 
@@ -14,8 +14,8 @@ SOVA has four main components:
 - `core/state.py`: 21-state TaskStatus StrEnum, source of `TASK_RUN_TERMINAL` (no transition validation: many paths write `TaskRun.status`)
 - `core/context.py`: ExecutionContext dataclass threading state through steps
 - `core/output.py`: OutputWriter for per-run DB-backed output (timed flush), read_lines, retention cleanup
-- `core/steps/`: 32 BaseStep implementations with execute/validate_output/verify_output/can_skip. Four pipeline variants:
-  - **Developer pipeline** (18 steps): sync -> assess -> create_worktree -> capture_baseline -> develop -> simplify -> self_review -> commit -> validate -> push -> create_pr -> wait_for_external_reviews -> address_external_findings -> monitor_ci -> address_sonarcloud_findings -> confidence_score -> extract_memory -> handoff_to_reviewer
+- `core/steps/`: 33 BaseStep implementations with execute/validate_output/verify_output/can_skip. Four pipeline variants:
+  - **Developer pipeline** (20 steps): sync -> assess -> create_worktree -> capture_baseline -> develop -> check_new_code -> simplify -> self_review -> check_new_code_rules -> commit -> validate -> push -> create_pr -> wait_for_external_reviews -> address_external_findings -> monitor_ci -> address_sonarcloud_findings -> confidence_score -> extract_memory -> handoff_to_reviewer
   - **Address-review pipeline** (13 steps): ensure_worktree -> rebase -> address_review -> rearrange_commits -> validate -> push -> resolve_review_threads -> refresh_pr_body -> monitor_ci -> address_sonarcloud_findings -> resolve_external_reviews -> extract_memory -> handoff_to_reviewer. With Codex, dashboard `/address-pr` runs it and SOVA owns Git and validation (`docs/codex-runtime-setup.md`).
   - **Researcher pipeline** (4 steps): fetch_task -> research -> spec -> extract_memory
   - **Planner pipeline** (4 steps): scan_project -> generate_tasks -> validate_tasks -> extract_memory
