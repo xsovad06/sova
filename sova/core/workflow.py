@@ -151,6 +151,7 @@ class WorkflowEngine:
     def __init__(self, *, steps: list[BaseStep], ctx: ExecutionContext) -> None:
         self._steps = steps
         self._ctx = ctx
+        ctx.pipeline_step_names = tuple(step.name for step in steps)
         self._task_run_id: int | None = None
         self._output_writer: OutputWriter | None = None
         self._run_started_at: float = 0.0
@@ -1056,9 +1057,14 @@ class WorkflowEngine:
             return step_timeout(self._ctx, agent_timeout)
         if step_name == "address_sonarcloud_findings":
             # Three phases in one step: wait for SonarCloud's analysis, one agent
-            # fix, then a full monitor_ci watch of the pushed fix.
+            # fix, then a full monitor_ci watch of the pushed fix. Batched with the
+            # external findings, the fix can take three agent calls: the combined
+            # pass, then one per source if it fails.
+            from sova.core.steps.address_external_findings import batches_into_sonarcloud
+
+            agent_calls = 3 if batches_into_sonarcloud(self._ctx) else 1
             wait = self._ctx.config.external_reviews.timeout * 60
-            return wait + agent_timeout + self._ctx.config.ci.max_wait + 120
+            return wait + agent_calls * agent_timeout + self._ctx.config.ci.max_wait + 120
         return agent_timeout
 
     def _effective_step_timeout(self, step_name: str) -> tuple[int, bool]:

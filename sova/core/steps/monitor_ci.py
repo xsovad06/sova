@@ -15,6 +15,11 @@ from typing import Any
 
 from sova.core.agent_dispatch import dispatch_prompt
 from sova.core.context import BUDGET_STOP_RETRY_THRESHOLD, ExecutionContext
+from sova.core.steps.address_external_findings import (
+    ExternalBatch,
+    batches_into_sonarcloud,
+    collect_batch,
+)
 from sova.core.steps.base import (
     BaseStep,
     GateCheckResult,
@@ -63,6 +68,17 @@ def _redact_logs(text: str) -> str:
     return scan_and_redact(text).redacted_text
 
 
+def _external_prompt(ctx: ExecutionContext, batch: ExternalBatch) -> str:
+    """The batched external review findings, as a section of the CI fix prompt."""
+    from sova.adapters.external_reviews import format_findings_for_prompt
+
+    findings = format_findings_for_prompt(batch.findings, security=ctx.config.security)
+    return (
+        "The external review tools also reported these findings on this pull request. Fix them in the same "
+        f"change, so one push carries the CI fix and the review fixes:\n\n{findings}"
+    )
+
+
 class MonitorCIStep(BaseStep):
     name = "monitor_ci"
     TASK_TYPE = "monitor_ci"
@@ -87,17 +103,30 @@ class MonitorCIStep(BaseStep):
             if resume_result is not None:
                 return resume_result
 
-        return await self.watch(ctx)
+        return await self.watch(ctx, fold_external=batches_into_sonarcloud(ctx))
 
-    async def watch(self, ctx: ExecutionContext) -> StepResult:
-        """Poll CI on the working tree's HEAD and run the fix loop when it fails.
+    async def watch(self, ctx: ExecutionContext, *, fold_external: bool = False, expected_sha: str = "") -> StepResult:
+        """Poll CI on *expected_sha* (the working tree's HEAD when empty) and run the fix loop when it fails.
 
         The part of :meth:`execute` a later step reuses after it pushes a
         commit of its own (``address_sonarcloud_findings``), without the
         no-new-commits and resume shortcuts, which describe this step's own
-        push rather than the later one.
+        push rather than the later one. That step passes the head its last
+        successful push put on the PR, which a later local commit whose push
+        failed can have left behind HEAD.
+
+        With *fold_external* (the developer pipeline, where
+        ``address_external_findings`` left its findings for later), every fix
+        attempt until the first successful push also gets the external review
+        findings open on the PR, so the CI fix and the review fixes go out in
+        one push. Their threads are never resolved here: a fix led by the CI
+        failure proves nothing about a review finding, so they stay open and
+        ``address_sonarcloud_findings`` collects them again on the green head.
+        SonarCloud has not analysed a red head, so its findings still wait for
+        that step too. A failed collection only drops the findings from this
+        fix: the CI fix still runs.
         """
-        result, failed = await self._poll_ci(ctx)
+        result, failed = await self._poll_ci(ctx, expected_sha=expected_sha)
         if result.success or not failed:
             return result
 
@@ -105,7 +134,16 @@ class MonitorCIStep(BaseStep):
         if max_attempts == 0:
             return result
 
-        return await self._try_fix_ci(ctx, failed, max_attempts)
+        batch = await self._collect_batch(ctx) if fold_external else None
+        return await self._try_fix_ci(ctx, failed, max_attempts, batch=batch if batch and batch.has_work else None)
+
+    async def _collect_batch(self, ctx: ExecutionContext) -> ExternalBatch | None:
+        """The external findings to fold into the CI fix, or None when collecting them failed."""
+        try:
+            return await collect_batch(ctx, sonar_coverage=False, step=self.name)
+        except Exception:  # noqa: BLE001 (a failed review-tool lookup must never block the CI fix)
+            log.warning("step.monitor_ci.collect_batch_failed", pr=ctx.pr_number, exc_info=True)
+            return None
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
         """Gate: no commit on the working tree is missing from the PR branch.
@@ -642,8 +680,16 @@ class MonitorCIStep(BaseStep):
         ctx: ExecutionContext,
         failed_checks: list[CICheck],
         max_attempts: int,
+        *,
+        batch: ExternalBatch | None = None,
     ) -> StepResult:
-        """Attempt to fix CI failures by invoking Claude, re-pushing, and re-polling."""
+        """Attempt to fix CI failures by invoking Claude, re-pushing, and re-polling.
+
+        *batch* holds external review findings that every attempt until the
+        first successful push also fixes. Their threads stay open: the fix is
+        led by the CI failure, so address_sonarcloud_findings collects them
+        again on the green head and resolves them there.
+        """
         import functools
         from decimal import Decimal
 
@@ -653,6 +699,7 @@ class MonitorCIStep(BaseStep):
         invoke = functools.partial(dispatch_prompt, self)
         total_fix_cost = Decimal("0")
 
+        fold_base = await self._get_local_head_sha(ctx) if batch else ""
         for attempt in range(1, max_attempts + 1):
             if ctx.is_budget_exceeded:
                 names = ", ".join(c.name for c in failed_checks)
@@ -682,7 +729,8 @@ class MonitorCIStep(BaseStep):
 
             log.info("step.monitor_ci.fix_attempt", attempt=attempt, max=max_attempts)
 
-            fix_cost, error = await self._invoke_fix(ctx, failed_checks, invoke, run, attempt)
+            extra = _external_prompt(ctx, batch) if batch else ""
+            fix_cost, error = await self._invoke_fix(ctx, failed_checks, invoke, run, attempt, extra_prompt=extra)
             total_fix_cost += fix_cost
             if error:
                 msg = f"CI fix LLM invocation failed on attempt {attempt}: {error}"
@@ -715,6 +763,12 @@ class MonitorCIStep(BaseStep):
                 log.error("step.monitor_ci.push_failed", error=str(exc), exc_info=True)
                 msg = f"CI fix push failed on attempt {attempt}: {exc}"
                 return StepResult(success=False, summary=msg, error=str(exc), cost_usd=total_fix_cost)
+
+            # The findings are on the PR now; a later attempt fixes only CI. Their ids are kept for the green head.
+            if batch:
+                folded = {f.tool_id for f in batch.findings if f.tool_id} | set(batch.thread_ids)
+                ctx.ci_folded_external.update(dict.fromkeys(folded, fold_base))
+            batch = None
 
             result, new_failed = await self._poll_ci(ctx, expected_sha=head_sha)
             if result.success:
@@ -749,8 +803,12 @@ class MonitorCIStep(BaseStep):
         invoke: _LLMInvoker,
         run: _ShellRunner,
         attempt: int,
+        *,
+        extra_prompt: str = "",
     ) -> tuple:
         """Invoke Claude to fix CI failures. Returns (cost, error_or_None).
+
+        *extra_prompt* (batched external review findings) is appended to the CI fix prompt.
 
         *attempt* selects the model through ``resolve_fix_attempt_route()``,
         shared with ``ValidateStep``: attempt 1 routes by task type, every
@@ -778,6 +836,8 @@ class MonitorCIStep(BaseStep):
             prompt = self._build_fix_prompt(failed_checks, ci_logs, recent_commits, ctx)
             if coverage_prompt:
                 prompt += f"\n\n---\n\n{coverage_prompt}"
+        if extra_prompt:
+            prompt += f"\n\n---\n\n{extra_prompt}"
 
         budget = ctx.config.agent.max_budget - ctx.cost_usd
         if budget <= 0:
