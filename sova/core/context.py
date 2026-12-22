@@ -402,13 +402,19 @@ class ExecutionContext:
     runtime_model: str | None = None
     runtime_model_reason: str | None = None
 
-    # Step-scoped: the model the provider reported for this attempt's provider-path
-    # results (the last one that named a model), set by add_usage(). The CostRecord
-    # writer labels the provider share with it before resolved_model: a step with no
-    # resolved model (the researcher's spec call, a routed commit subject) used to be
-    # stored as a literal "claude" whatever served it. Reset before every step
-    # attempt, like runtime_model. Issue #1396.
+    # Step-scoped: the model that carries most of this attempt's provider-path spend,
+    # set by add_usage() from provider_model_spend. The CostRecord writer labels the
+    # provider share with it before resolved_model: a step with no resolved model (the
+    # researcher's spec call, a routed commit subject) used to be stored as a literal
+    # "claude" whatever served it. Reset before every step attempt, like runtime_model.
+    # Issue #1396.
     provider_model: str | None = None
+    # Step-scoped: cost and output tokens of the provider-path results per reported
+    # model, in first-seen order. provider_model is the largest entry, so a small
+    # helper call after the agent session (DevelopStep's implementation notes on the
+    # extraction route) no longer relabels the whole record with its own model.
+    # Reset together with provider_model. Issue #1735.
+    provider_model_spend: dict[str, tuple[Decimal, int]] = field(default_factory=dict)
 
     # Provenance of the dollars behind this step's spend, mirroring
     # runtime_model/resolved_model's split. add_usage() writes both: a result
@@ -526,12 +532,25 @@ class ExecutionContext:
                 self._add_routed_spend(result, routed_reason)
                 return
             self.cost_source = combine_cost_sources(self.cost_source, result.cost_source)
-            self.provider_model = result.model or self.provider_model
+            self._note_provider_model(result)
             return
         delta = self.usage_snapshot() - runtime_before
         self.runtime_usage = delta if self.runtime_usage is None else self.runtime_usage + delta
         self.runtime_cost_usd += result.cost_usd
         self.runtime_cost_source = combine_cost_sources(self.runtime_cost_source, result.cost_source)
+
+    def _note_provider_model(self, result: LLMResult) -> None:
+        """Keep ``provider_model`` on the model that did most of this attempt's provider-path work.
+
+        The same order ``sova.llm.models._primary_model()`` applies inside one CLI session: highest cost, then
+        most output tokens, then the first one seen. A result that names no model changes nothing.
+        """
+        if not result.model:
+            return
+        cost, output_tokens = self.provider_model_spend.get(result.model, (Decimal("0"), 0))
+        self.provider_model_spend[result.model] = (cost + result.cost_usd, output_tokens + result.output_tokens)
+        names = list(self.provider_model_spend)
+        self.provider_model = max(names, key=lambda name: (*self.provider_model_spend[name], -names.index(name)))
 
     def _add_routed_spend(self, result: LLMResult, reason: str) -> None:
         """Bucket one off-``resolved_model`` provider result under the model that ran.

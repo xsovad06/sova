@@ -321,6 +321,62 @@ class TestAddUsageRuntimeSplit:
         assert ctx.runtime_cost_source == CostSource.UNKNOWN
 
 
+class TestProviderModelBySpend:
+    """``provider_model`` names the model that did most of a step attempt's provider-path work (issue #1735).
+
+    The last result used to win, so DevelopStep's implementation-notes call on the extraction route relabelled
+    a whole Opus or Sonnet session's CostRecord as Haiku.
+    """
+
+    def test_small_later_call_does_not_relabel_the_step(self, ctx: ExecutionContext) -> None:
+        ctx.add_usage(_llm_result(model="claude-opus-5-5", cost_usd=Decimal("1.40"), output_tokens=5000))
+        ctx.add_usage(_llm_result(model="claude-haiku-5-5", cost_usd=Decimal("0.01"), output_tokens=300))
+
+        assert ctx.provider_model == "claude-opus-5-5"
+
+    def test_label_does_not_depend_on_call_order(self, ctx: ExecutionContext) -> None:
+        ctx.add_usage(_llm_result(model="claude-haiku-5-5", cost_usd=Decimal("0.01")))
+        ctx.add_usage(_llm_result(model="claude-opus-5-5", cost_usd=Decimal("1.40")))
+
+        assert ctx.provider_model == "claude-opus-5-5"
+
+    def test_cost_is_summed_per_model_before_comparing(self, ctx: ExecutionContext) -> None:
+        ctx.add_usage(_llm_result(model="claude-sonnet-5-5", cost_usd=Decimal("0.30")))
+        ctx.add_usage(_llm_result(model="claude-opus-5-5", cost_usd=Decimal("0.50")))
+        ctx.add_usage(_llm_result(model="claude-sonnet-5-5", cost_usd=Decimal("0.30")))
+
+        assert ctx.provider_model == "claude-sonnet-5-5"
+
+    def test_single_call_keeps_its_model(self, ctx: ExecutionContext) -> None:
+        ctx.add_usage(_llm_result(model="claude-sonnet-5-5"))
+
+        assert ctx.provider_model == "claude-sonnet-5-5"
+
+    def test_result_without_a_model_changes_nothing(self, ctx: ExecutionContext) -> None:
+        ctx.add_usage(_llm_result(model=""))
+        assert ctx.provider_model is None
+
+        ctx.add_usage(_llm_result(model="claude-sonnet-5-5", cost_usd=Decimal("0.02")))
+        ctx.add_usage(_llm_result(model="", cost_usd=Decimal("9")))
+
+        assert ctx.provider_model == "claude-sonnet-5-5"
+
+    def test_unpriced_calls_fall_back_to_output_tokens_then_first_seen(self, ctx: ExecutionContext) -> None:
+        ctx.add_usage(_llm_result(model="model-a", cost_usd=Decimal("0"), output_tokens=10))
+        ctx.add_usage(_llm_result(model="model-b", cost_usd=Decimal("0"), output_tokens=900))
+        assert ctx.provider_model == "model-b"
+
+        ctx.add_usage(_llm_result(model="model-a", cost_usd=Decimal("0"), output_tokens=890))
+        assert ctx.provider_model == "model-a"
+
+    def test_runtime_tagged_result_does_not_touch_the_provider_label(self, ctx: ExecutionContext) -> None:
+        ctx.add_usage(_llm_result(model="claude-haiku-5-5", cost_usd=Decimal("0.01")))
+        ctx.add_usage(_llm_result(model="gpt-6.2-astra", cost_usd=Decimal("5"), runtime_name="codex"))
+
+        assert ctx.provider_model == "claude-haiku-5-5"
+        assert "gpt-6.2-astra" not in ctx.provider_model_spend
+
+
 class _SpendingStep(BaseStep):
     name = "develop"
 
@@ -418,6 +474,22 @@ class TestEngineAttribution:
         await WorkflowEngine(steps=[step], ctx=ctx)._run_step_with_timeout(step)
 
         assert ctx.provider_model is None
+
+    @pytest.mark.asyncio
+    async def test_provider_model_spend_is_reset_before_each_attempt(self, ctx: ExecutionContext) -> None:
+        """A cheap call in this attempt must not lose the label to an earlier attempt's larger spend."""
+        ctx.add_usage(_llm_result(model="claude-opus-5-5", cost_usd=Decimal("5")))
+
+        class _HaikuStep(_SpendingStep):
+            async def execute(self, ctx: ExecutionContext) -> StepResult:
+                ctx.add_usage(_llm_result(model="claude-haiku-5-5", cost_usd=Decimal("0.01")))
+                return StepResult(success=True, summary="done")
+
+        step = _HaikuStep()
+        await WorkflowEngine(steps=[step], ctx=ctx)._run_step_with_timeout(step)
+
+        assert ctx.provider_model == "claude-haiku-5-5"
+        assert list(ctx.provider_model_spend) == ["claude-haiku-5-5"]
 
     @pytest.mark.asyncio
     async def test_delta_excludes_spend_from_earlier_steps(self, ctx: ExecutionContext) -> None:
