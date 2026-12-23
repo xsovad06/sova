@@ -22,6 +22,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import psutil
 import pytest
 
 from sova.ipc.control import TerminationRecord
@@ -499,3 +500,11 @@ def _push_branch(root: Path, branch: str) -> None:
         git(root.parent, "init", "-q", "--bare", str(bare))
         git(root, "remote", "add", "origin", str(bare))
     git(root, "push", "-q", "origin", branch)
+
+
+def is_running(pid: int) -> bool:
+    """Whether *pid* still runs: a zombie has ended, although ``os.kill`` answers for it until it is reaped."""
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
