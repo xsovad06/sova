@@ -28,6 +28,7 @@ from sova.git.pr import PRLookupError, find_pr_for_issue_checked
 from sova.git.rebase import RebaseFailure, rebase_with_conflict_resolution
 from sova.git.worktree import check_worktree_active_agent, cleanup_worktree, create_worktree, find_worktree_by_branch
 from sova.ipc.handoff import DashboardHandoff, HandoffAction, write_handoff_file
+from sova.runs.issue_lifecycle import get_lifecycle_for_issue
 from sova.utils.env import scrub_check_env
 from sova.utils.gh import resolve_gh_env
 from sova.utils.logging import get_logger
@@ -138,7 +139,7 @@ async def attempt_auto_rebase(
         if not cfg.github_repo:
             return {"status": "skipped", "reason": "No github_repo configured"}
 
-        pr_info = await ops.get_pr_info(issue_number, cfg.github_repo, cfg.github_user)
+        pr_info = await ops.get_pr_info(issue_number, cfg.github_repo, cfg.github_user, session_factory)
         if pr_info is None:
             return {"status": "skipped", "reason": f"No open PR found for issue #{issue_number}"}
     except PRLookupError as exc:
@@ -462,45 +463,88 @@ async def _run_rebase_and_push(
     return {"status": "success", "pr_number": pr_number, "conflicts_resolved": result.conflicts_resolved}
 
 
-async def _get_pr_info(issue_number: int, repo: str, github_user: str) -> dict[str, Any] | None:
+async def _get_pr_info(
+    issue_number: int, repo: str, github_user: str, session_factory: async_sessionmaker
+) -> dict[str, Any] | None:
     """Fetch PR number, branch, and HEAD SHA for an issue.
 
-    Returns None only for a confirmed empty search. Raises PRLookupError when the search or
-    the `gh pr view` call fails or returns an unusable result, so a failed lookup is never
-    reported as "no PR found".
+    The PR recorded on the issue's lifecycle wins while it is open, so a rebase works even when the
+    search cannot recognize the PR (a Jira key in the branch name). Otherwise the PR is searched for.
+
+    Returns None only for a confirmed empty search. Raises PRLookupError when the search or a
+    `gh pr view` call fails or returns an unusable result, so a failed lookup is never reported as
+    "no PR found". A database error while reading the lifecycle is logged and the search still runs,
+    but an empty search then raises too, because the lifecycle's PR could not be checked.
     """
+    recorded_pr: int | None = None
+    lifecycle_unreadable = False
+    try:
+        recorded_pr = await _lifecycle_pr_number(issue_number, session_factory)
+    except Exception as exc:  # noqa: BLE001 (a database problem must not block a rebase the search can resolve)
+        log.warning("auto_rebase.lifecycle_read_failed", issue=issue_number, error=str(exc), exc_info=True)
+        lifecycle_unreadable = True
+
+    if recorded_pr is not None:
+        data = await _view_pr(recorded_pr, repo, github_user, "state,headRefOid,headRefName,baseRefName")
+        state = data.get("state")
+        if state == "OPEN":
+            return _pr_facts(recorded_pr, repo, data)
+        if state not in ("CLOSED", "MERGED"):
+            raise PRLookupError(f"gh pr view returned no usable state for PR #{recorded_pr} in {repo!r}")
+
     pr = await find_pr_for_issue_checked(str(issue_number), repo=repo, github_user=github_user)
     if pr is None:
+        if lifecycle_unreadable:
+            raise PRLookupError(
+                f"the search found no open PR for issue #{issue_number} in {repo!r}, "
+                "and the PR recorded on its lifecycle could not be checked"
+            )
         return None
 
-    head_result = await run(
+    data = await _view_pr(pr.number, repo, github_user, "headRefOid,headRefName,baseRefName")
+    return _pr_facts(pr.number, repo, data)
+
+
+async def _lifecycle_pr_number(issue_number: int, session_factory: async_sessionmaker) -> int | None:
+    """The PR recorded on the issue's active lifecycle, or None when there is no lifecycle or no PR on it."""
+    async with session_factory() as session:
+        lifecycle = await get_lifecycle_for_issue(session, str(issue_number))
+        return lifecycle.pr_number if lifecycle is not None else None
+
+
+async def _view_pr(pr_number: int, repo: str, github_user: str, fields: str) -> dict[str, Any]:
+    """Return `gh pr view --json fields` for a PR, raising PRLookupError when it cannot be read."""
+    result = await run(
         "gh",
         "pr",
         "view",
-        str(pr.number),
+        str(pr_number),
         "--repo",
         repo,
         "--json",
-        "headRefOid,headRefName,baseRefName",
+        fields,
         env=await resolve_gh_env(github_user),
     )
-    if not head_result.success:
-        raise PRLookupError(f"gh pr view failed for PR #{pr.number} in {repo!r}: {head_result.stderr[:200]}")
+    if not result.success:
+        raise PRLookupError(f"gh pr view failed for PR #{pr_number} in {repo!r}: {result.stderr[:200]}")
 
     try:
-        data = json.loads(head_result.stdout)
+        data = json.loads(result.stdout)
     except ValueError:
-        raise PRLookupError(f"gh pr view returned unparseable output for PR #{pr.number} in {repo!r}") from None
+        raise PRLookupError(f"gh pr view returned unparseable output for PR #{pr_number} in {repo!r}") from None
 
-    if not isinstance(data, dict):
-        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def _pr_facts(pr_number: int, repo: str, data: dict[str, Any]) -> dict[str, Any]:
+    """The facts a rebase needs from a `gh pr view` answer."""
     branch = data.get("headRefName")
     head_sha = data.get("headRefOid")
     if not branch or not head_sha:
-        raise PRLookupError(f"gh pr view returned no head ref for PR #{pr.number} in {repo!r}")
+        raise PRLookupError(f"gh pr view returned no head ref for PR #{pr_number} in {repo!r}")
 
     return {
-        "number": pr.number,
+        "number": pr_number,
         "branch": branch,
         "head_sha": head_sha,
         "base_branch": data.get("baseRefName", ""),

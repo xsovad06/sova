@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -11,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.core.state import TaskStatus
-from sova.db.models import Base, TaskRun
+from sova.db.models import Base, IssueLifecycle, TaskRun
 from sova.git.pr import PRLookupError
 from sova.supervisor import rebase as rebase_module
 from sova.supervisor.rebase import (
@@ -30,6 +31,7 @@ from sova.supervisor.rebase import (
     attempt_auto_rebase,
     running_rebase_stale_after,
 )
+from sova.supervisor.rebase import _lifecycle_pr_number as _real_lifecycle_pr_number
 
 
 def _make_ops(**overrides: object) -> RebaseOperations:
@@ -77,6 +79,13 @@ def _no_real_gh_token_lookup():
     """`_get_pr_info()` resolves a per-user GH_TOKEN through `gh auth token`; keep tests off the real gh CLI."""
     with patch("sova.supervisor.rebase.resolve_gh_env", new_callable=AsyncMock, return_value=None):
         yield
+
+
+@pytest.fixture(autouse=True)
+def lifecycle_pr():
+    """The PR the issue's lifecycle records: none unless a test sets one."""
+    with patch("sova.supervisor.rebase._lifecycle_pr_number", new_callable=AsyncMock, return_value=None) as mock:
+        yield mock
 
 
 def _mock_session_factory():
@@ -172,15 +181,13 @@ class TestGetPrInfo:
     @patch("sova.supervisor.rebase.find_pr_for_issue_checked", new_callable=AsyncMock)
     async def test_no_pr_returns_none(self, mock_find: AsyncMock) -> None:
         mock_find.return_value = None
-        result = await _get_pr_info(42, "owner/repo", "user")
+        result = await _get_pr_info(42, "owner/repo", "user", MagicMock())
         assert result is None
 
     @pytest.mark.asyncio
     @patch("sova.supervisor.rebase.run", new_callable=AsyncMock)
     @patch("sova.supervisor.rebase.find_pr_for_issue_checked", new_callable=AsyncMock)
     async def test_successful_lookup(self, mock_find: AsyncMock, mock_run: AsyncMock) -> None:
-        import json
-
         mock_pr = MagicMock()
         mock_pr.number = 55
         mock_find.return_value = mock_pr
@@ -188,11 +195,101 @@ class TestGetPrInfo:
             success=True,
             stdout=json.dumps({"headRefOid": "abc123def", "headRefName": "feat/my-feature", "baseRefName": "main"}),
         )
-        result = await _get_pr_info(42, "owner/repo", "user")
+        result = await _get_pr_info(42, "owner/repo", "user", MagicMock())
         assert result is not None
         assert result["number"] == 55
         assert result["branch"] == "feat/my-feature"
         assert result["head_sha"] == "abc123def"
+
+
+def _view(state: str, branch: str = "feat/recorded") -> MagicMock:
+    data = {"state": state, "headRefName": branch, "headRefOid": "abc123", "baseRefName": "main"}
+    return MagicMock(success=True, stdout=json.dumps(data))
+
+
+@patch("sova.supervisor.rebase.run", new_callable=AsyncMock)
+@patch("sova.supervisor.rebase.find_pr_for_issue_checked", new_callable=AsyncMock)
+class TestGetPrInfoFromLifecycle:
+    @pytest.mark.asyncio
+    async def test_open_recorded_pr_is_used_without_searching(self, mock_find, mock_run, lifecycle_pr) -> None:
+        lifecycle_pr.return_value = 77
+        mock_run.return_value = _view("OPEN")
+
+        factory = MagicMock()
+        result = await _get_pr_info(42, "owner/repo", "user", factory)
+
+        assert result == {"number": 77, "branch": "feat/recorded", "head_sha": "abc123", "base_branch": "main"}
+        lifecycle_pr.assert_awaited_once_with(42, factory)
+        mock_find.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", ["CLOSED", "MERGED"])
+    async def test_recorded_pr_no_longer_open_falls_back_to_search(
+        self, mock_find, mock_run, lifecycle_pr, state: str
+    ) -> None:
+        lifecycle_pr.return_value = 77
+        mock_find.return_value = MagicMock(number=88)
+        mock_run.side_effect = [_view(state), _view("OPEN", "feat/newer")]
+
+        result = await _get_pr_info(42, "owner/repo", "user", MagicMock())
+
+        assert (result["number"], result["branch"]) == (88, "feat/newer")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "view",
+        [
+            MagicMock(success=False, stdout="", stderr="Could not resolve to a PullRequest"),
+            MagicMock(success=True, stdout="not json"),
+            MagicMock(success=True, stdout='{"headRefName": "feat/x", "headRefOid": "abc123"}'),
+            MagicMock(success=True, stdout='{"state": "OPEN", "headRefName": "feat/x"}'),
+        ],
+    )
+    async def test_unreadable_recorded_pr_raises_without_searching(
+        self, mock_find, mock_run, lifecycle_pr, view: MagicMock
+    ) -> None:
+        lifecycle_pr.return_value = 77
+        mock_run.return_value = view
+
+        with pytest.raises(PRLookupError):
+            await _get_pr_info(42, "owner/repo", "user", MagicMock())
+        mock_find.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", ["CLOSED", "MERGED"])
+    async def test_recorded_pr_no_longer_open_and_empty_search_returns_none(
+        self, mock_find, mock_run, lifecycle_pr, state: str
+    ) -> None:
+        lifecycle_pr.return_value = 77
+        mock_find.return_value = None
+        mock_run.return_value = _view(state)
+
+        assert await _get_pr_info(42, "owner/repo", "user", MagicMock()) is None
+        mock_find.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unreadable_lifecycle_warns_and_uses_the_searched_pr(self, mock_find, mock_run, lifecycle_pr) -> None:
+        lifecycle_pr.side_effect = OSError("database is locked")
+        mock_find.return_value = MagicMock(number=88)
+        mock_run.return_value = _view("OPEN", "feat/searched")
+
+        with patch.object(rebase_module, "log") as mock_log:
+            result = await _get_pr_info(42, "owner/repo", "user", MagicMock())
+
+        assert (result["number"], result["branch"]) == (88, "feat/searched")
+        mock_log.warning.assert_called_once()
+        assert mock_log.warning.call_args.kwargs["issue"] == 42
+        assert mock_log.warning.call_args.kwargs["error"] == "database is locked"
+
+    @pytest.mark.asyncio
+    async def test_unreadable_lifecycle_and_empty_search_raises(self, mock_find, mock_run, lifecycle_pr) -> None:
+        lifecycle_pr.side_effect = OSError("database is locked")
+        mock_find.return_value = None
+
+        with pytest.raises(PRLookupError, match="lifecycle could not be checked"):
+            await _get_pr_info(42, "owner/repo", "user", MagicMock())
+        mock_find.assert_awaited_once()
+        mock_run.assert_not_awaited()
 
 
 class TestRunPrePushHook:
@@ -358,7 +455,7 @@ class TestGetPrInfoEdgeCases:
         mock_find.return_value = self._pr()
         mock_run.return_value = MagicMock(success=False, stdout="", stderr="Could not resolve to a Repository")
         with pytest.raises(PRLookupError, match="Could not resolve to a Repository"):
-            await _get_pr_info(42, "owner/repo", "user")
+            await _get_pr_info(42, "owner/repo", "user", MagicMock())
 
     @pytest.mark.asyncio
     @patch("sova.supervisor.rebase.run", new_callable=AsyncMock)
@@ -367,7 +464,7 @@ class TestGetPrInfoEdgeCases:
         mock_find.return_value = self._pr()
         mock_run.return_value = MagicMock(success=True, stdout="not valid json")
         with pytest.raises(PRLookupError, match="unparseable"):
-            await _get_pr_info(42, "owner/repo", "user")
+            await _get_pr_info(42, "owner/repo", "user", MagicMock())
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -388,14 +485,14 @@ class TestGetPrInfoEdgeCases:
         mock_find.return_value = self._pr()
         mock_run.return_value = MagicMock(success=True, stdout=stdout)
         with pytest.raises(PRLookupError, match="no head ref"):
-            await _get_pr_info(42, "owner/repo", "user")
+            await _get_pr_info(42, "owner/repo", "user", MagicMock())
 
     @pytest.mark.asyncio
     @patch("sova.supervisor.rebase.find_pr_for_issue_checked", new_callable=AsyncMock)
     async def test_search_lookup_error_propagates(self, mock_find) -> None:
         mock_find.side_effect = PRLookupError("all searches failed")
         with pytest.raises(PRLookupError, match="all searches failed"):
-            await _get_pr_info(42, "owner/repo", "user")
+            await _get_pr_info(42, "owner/repo", "user", MagicMock())
 
     @pytest.mark.asyncio
     @patch("sova.supervisor.rebase.resolve_gh_env", new_callable=AsyncMock)
@@ -407,7 +504,7 @@ class TestGetPrInfoEdgeCases:
         mock_run.return_value = MagicMock(
             success=True, stdout='{"headRefOid": "abc123", "headRefName": "feat/x", "baseRefName": "main"}'
         )
-        await _get_pr_info(42, "owner/repo", "dsova06")
+        await _get_pr_info(42, "owner/repo", "dsova06", MagicMock())
         mock_env.assert_awaited_once_with("dsova06")
         assert mock_run.call_args.kwargs["env"] == {"GH_TOKEN": "tok"}
 
@@ -996,6 +1093,20 @@ async def real_session_factory(tmp_path: Path):
     await engine.dispose()
 
 
+class TestLifecyclePrNumber:
+    @pytest.mark.asyncio
+    async def test_no_lifecycle_returns_none(self, real_session_factory) -> None:
+        assert await _real_lifecycle_pr_number(42, real_session_factory) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pr_number", [None, 123])
+    async def test_returns_the_recorded_pr_number(self, real_session_factory, pr_number: int | None) -> None:
+        async with real_session_factory() as session, session.begin():
+            session.add(IssueLifecycle(issue_number="42", pr_number=pr_number))
+
+        assert await _real_lifecycle_pr_number(42, real_session_factory) == pr_number
+
+
 def _real_ops(pr_info: dict, **overrides: object) -> RebaseOperations:
     """Mocked collaborators except the DB-backed ones, which run against the real session factory."""
     ops = _make_ops(
@@ -1050,6 +1161,33 @@ class TestRebaseWithRealDatabase:
         manual = await attempt_auto_rebase(42, Path("/fake"), real_session_factory, retry_failed=True, ops=ops)
         assert manual["status"] == "failed"
         assert ops.rebase_with_conflict_resolution.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_jira_keyed_pr_the_search_cannot_match_is_rebased(
+        self, real_session_factory, worktree: MagicMock
+    ) -> None:
+        """#1727: the lifecycle names the PR; its `codex/<key>-...` branch and Jira-only body defeat the search."""
+        async with real_session_factory() as session, session.begin():
+            session.add(IssueLifecycle(issue_number="50990", pr_number=123))
+        branch = "codex/RHCLOUD-50990-fix"
+        ok = MagicMock(success=True, conflicts_resolved=1)
+        ops = _real_ops(
+            {},
+            create_worktree=AsyncMock(return_value=worktree),
+            rebase_with_conflict_resolution=AsyncMock(return_value=(ok, Decimal("0"))),
+        )
+        ops.get_pr_info = _get_pr_info
+
+        with (
+            patch.object(rebase_module, "_lifecycle_pr_number", _real_lifecycle_pr_number),
+            patch.object(rebase_module, "run", AsyncMock(return_value=_view("OPEN", branch))),
+            patch.object(rebase_module, "find_pr_for_issue_checked", AsyncMock(return_value=None)) as mock_find,
+        ):
+            result = await attempt_auto_rebase(50990, Path("/fake"), real_session_factory, ops=ops)
+
+        assert result == {"status": "success", "pr_number": 123, "conflicts_resolved": 1}
+        assert ops.run.await_args.args == ("git", "push", "origin", branch, "--force-with-lease")
+        mock_find.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
