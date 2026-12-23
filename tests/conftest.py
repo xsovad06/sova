@@ -299,13 +299,23 @@ def _trust_test_transport_hosts() -> Iterator[None]:
 
 # The first function-scoped autouse fixture: torn down after every other function fixture of the test.
 @pytest.fixture(autouse=True)
-def _collect_garbage_on_ci() -> Iterator[None]:
-    """On CI, collect garbage after a test's other fixtures are torn down, so a leak fails the test that made it.
+def _collect_garbage_on_ci(request: pytest.FixtureRequest) -> Iterator[None]:
+    """On CI, collect a test's garbage after its other fixtures are torn down, so a leak fails the test that made it.
 
-    An unclosed connection or file otherwise warns whenever the collector next runs, failing an unrelated test
-    later on the same worker (#1680). Limited to CI (``CI`` set) to keep local runs fast. ``gc.freeze()`` then moves
-    what survived out of the collector's view, so the next collection scans only the next test's objects: a full
-    collection of the whole heap after every test doubled the suite's wall time.
+    An unclosed connection or file otherwise fails whichever later test the collector interrupts (#1680). Collects
+    only the youngest objects: a full collection after every test doubled the suite's wall time.
+    """
+    yield
+    if os.environ.get("CI"):
+        request.node.funcargs.clear()  # pytest keeps these past the module's teardown, hiding a leak they hold
+        gc.collect(0)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _collect_module_garbage_on_ci() -> Iterator[None]:
+    """On CI, collect what a module's fixtures dropped, so a leak among it fails the module's last test.
+
+    Survivors stay frozen: unfreezing here rescanned every earlier module's, 400 s per worker (#1745).
     """
     yield
     if os.environ.get("CI"):
@@ -313,14 +323,11 @@ def _collect_garbage_on_ci() -> Iterator[None]:
         gc.freeze()
 
 
-@pytest.fixture(scope="module", autouse=True)
+@pytest.fixture(scope="session", autouse=True)
 def _collect_frozen_garbage_on_ci() -> Iterator[None]:
-    """On CI, unfreeze and collect the whole heap once a module's own fixtures are torn down.
+    """On CI, collect the whole heap once per worker, so a leak the module collections cannot see fails the last test.
 
-    ``_collect_garbage_on_ci`` freezes what a test leaves alive, which includes the module's fixtures (an app, an
-    engine). Frozen objects are never collected, so once their module drops them, a reference cycle among them would
-    hold memory for the rest of the worker's run, and an unclosed connection in it would never warn. One full
-    collection per module frees them and blames a leak on the module's last test, at a fraction of the per-test cost.
+    That is one dropped after its module ended, or one held in a cycle by an object frozen before its module ran.
     """
     yield
     if os.environ.get("CI"):
@@ -2647,7 +2654,7 @@ def stub_collision_cleanup() -> Iterator[None]:
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:
-    # On CI, _collect_garbage_on_ci's first collection then scans only the first test's objects, not collection's.
+    # On CI, the first module's collection then scans only that module's objects, not collection's.
     if os.environ.get("CI"):
         gc.collect()
         gc.freeze()
