@@ -16,6 +16,7 @@ from pathlib import Path
 
 from sova.core.check_cache import clear_marker, seed_outputs, snapshot_untracked
 from sova.core.context import ExecutionContext
+from sova.core.full_check import CheckQueueTimeoutError, full_check_env, full_check_turn
 from sova.core.steps.base import BaseStep, StepResult
 from sova.core.test_baseline import baseline_path, run_test_suite, save_baseline
 from sova.git.worktree import link_worktree_env
@@ -75,12 +76,13 @@ class CaptureBaselineStep(BaseStep):
 
         try:
             pre_untracked = await _snapshot_untracked(ctx.worktree_dir)
-            snapshot = await run_test_suite(
-                test_cmd=test_cmd,
-                cwd=ctx.worktree_dir,
-                cmd_timeout=ctx.config.testing.baseline_timeout,
-                config=ctx.config,
-            )
+            async with full_check_turn(ctx, check="baseline") as turn:
+                snapshot = await run_test_suite(
+                    test_cmd=test_cmd,
+                    cwd=ctx.worktree_dir,
+                    cmd_timeout=ctx.config.testing.baseline_timeout,
+                    env=full_check_env(ctx.config, turn),
+                )
             await _seed_outputs(ctx.worktree_dir, pre_untracked)
             path = save_baseline(snapshot, ctx.worktree_dir)
             ctx.test_baseline_path = path
@@ -91,6 +93,8 @@ class CaptureBaselineStep(BaseStep):
             log.info("step.capture_baseline.done", mode=snapshot.mode, tests=test_count)
             return StepResult(success=True, summary=summary)
 
+        except CheckQueueTimeoutError as exc:
+            return StepResult(success=True, summary=f"Test baseline not measured (non-fatal): {exc}")
         except Exception as exc:  # noqa: BLE001 (baseline capture is non-fatal; the pipeline continues without it)
             log.warning("step.capture_baseline.failed", error=str(exc), exc_info=True)
             return StepResult(

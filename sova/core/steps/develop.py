@@ -17,12 +17,15 @@ from __future__ import annotations
 import asyncio
 import re
 import stat
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sova.core.agent_dispatch import dispatch_command, dispatch_prompt
 from sova.core.check_cache import record_result, recorded_report_stamp, snapshot_untracked
 from sova.core.context import BUDGET_STOP_RETRY_THRESHOLD, ExecutionContext
+from sova.core.full_check import CheckQueueTimeoutError, full_check_env, full_check_turn
 from sova.core.new_code_coverage import report_stamp
 from sova.core.steps._spec_helpers import issue_criteria_for_prompt
 from sova.core.steps.base import (
@@ -37,6 +40,7 @@ from sova.git.artifact_exclusions import RUNTIME_ARTIFACT_PREFIXES
 from sova.llm.client import invoke
 from sova.llm.complexity import score_diff, tier_gap
 from sova.llm.errors import (
+    CHECK_QUEUE_TIMEOUT_PREFIX,
     CHECK_TIMEOUT_PREFIX,
     LLMTimeoutError,
     format_check_timeout,
@@ -44,11 +48,10 @@ from sova.llm.errors import (
     format_fix_llm_failure,
 )
 from sova.llm.payload import TRUNCATION_MARKER, trim_payload
-from sova.utils.env import scrub_check_env
 from sova.utils.issue_criteria import DEVELOP_PURPOSE
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import quote_untrusted
-from sova.utils.shell import run
+from sova.utils.shell import ShellResult, run
 
 if TYPE_CHECKING:
     from sova.config.models import DevelopConfig
@@ -444,8 +447,17 @@ _CHECK_OUTPUT_PROMPT_CHARS = 3000
 
 
 def _is_check_timeout_summary(summary: str) -> bool:
-    """True when *summary* is a loop result _report_check_timeout() built, i.e. the check timed out."""
-    return summary.startswith(CHECK_TIMEOUT_PREFIX)
+    """True when *summary* says the check timed out, or never started because its turn did not come."""
+    return summary.startswith((CHECK_TIMEOUT_PREFIX, CHECK_QUEUE_TIMEOUT_PREFIX))
+
+
+@dataclass(frozen=True)
+class _CheckRun:
+    """One check run of the inner loop. Without a *result* there is nothing to fix: the loop ends on *stop_summary*."""
+
+    result: ShellResult | None
+    duration: float = 0.0
+    stop_summary: str = ""
 
 
 def _report_check_timeout(effective_timeout: float, configured_timeout: int, cycles_done: int) -> str:
@@ -919,8 +931,8 @@ class DevelopStep(BaseStep):
                 summary=summary,
                 cost_usd=ctx.cost_usd - cost_before_develop,
                 error=check_summary if not checks_passed else None,
-                # A timed-out check: a whole-step retry would re-run /develop and the same check against the
-                # same deadline, and its different error would replace the check_timeout attribution.
+                # A timed-out check (or one whose turn never came): a whole-step retry would re-run /develop and the
+                # same check against the same limit, and its different error would replace this attribution.
                 non_retryable=not checks_passed and _is_check_timeout_summary(check_summary),
             )
         except RuntimeError as exc:
@@ -960,11 +972,9 @@ class DevelopStep(BaseStep):
 
         Returns a (passed, summary) tuple where passed is True when checks
         succeed (or are skipped) and summary is a short description string.
-        A loop that ended on a timed-out check returns a ``check_timeout (`` summary
-        (_is_report_check_timeout()).
+        A loop that ended on a timed-out check returns a ``check_timeout (`` summary, and one whose
+        check never got its turn a ``check_queue_timeout (`` one (_is_check_timeout_summary()).
         """
-        import time
-
         # A stamp from an earlier attempt names a report this attempt's own runs may have replaced, and an empty
         # one reads as "provenance unknown" to check_new_code, so no path below leaves a stale one behind.
         ctx.coverage_report_stamp = ""
@@ -979,6 +989,7 @@ class DevelopStep(BaseStep):
             return True, ""
 
         loop_start_time = time.monotonic()
+        waited_before_loop = ctx.check_wait_seconds
 
         recorded_stamp = await self._agent_recorded_pass(ctx, check_cmd)
         if recorded_stamp is not None:
@@ -995,21 +1006,11 @@ class DevelopStep(BaseStep):
 
         # Initial check run
         pre_untracked = await self._snapshot_untracked(ctx)
-        check_start = time.monotonic()
-        check_timeout = _check_timeout_for_remaining(ctx, develop_cfg.check_timeout)
-        check_result = await run(
-            "sh",
-            "-c",
-            check_cmd,
-            cwd=ctx.working_dir,
-            timeout=check_timeout,
-            env=scrub_check_env(config=ctx.config),
-        )
-        ctx.coverage_report_stamp = report_stamp(Path(ctx.working_dir))
-        last_check_duration = time.monotonic() - check_start
-        max_check_duration = last_check_duration
-        if check_result.timed_out:
-            return False, _report_check_timeout(check_timeout, develop_cfg.check_timeout, cycles_done=0)
+        check_run = await self._run_check(ctx, check_cmd, cycles_done=0)
+        max_check_duration = check_run.duration
+        check_result = check_run.result
+        if check_result is None:
+            return False, check_run.stop_summary
         if check_result.success:
             log.info("step.develop.checks_passed_first_try")
             ctx.develop_checks_passed = True
@@ -1022,8 +1023,10 @@ class DevelopStep(BaseStep):
         last_check_output_tail: str = check_output[-_CHECK_OUTPUT_PROMPT_CHARS:]
 
         for cycle in range(1, max_cycles + 1):
+            # Every wait for the check turn is left out of max_fix_time: this loop's checks' and the fix agent's own.
+            waited = ctx.check_wait_seconds - waited_before_loop
             budget_check = self._check_loop_budget(
-                ctx, loop_start_time, develop_cfg.max_fix_time, cycle, max_check_duration
+                ctx, loop_start_time + waited, develop_cfg.max_fix_time, cycle, max_check_duration
             )
             if budget_check is not None:
                 return False, _with_check_output_tail(budget_check, check_output)
@@ -1049,21 +1052,11 @@ class DevelopStep(BaseStep):
 
             # Re-run checks
             pre_untracked = await self._snapshot_untracked(ctx)
-            check_start = time.monotonic()
-            check_timeout = _check_timeout_for_remaining(ctx, develop_cfg.check_timeout)
-            check_result = await run(
-                "sh",
-                "-c",
-                check_cmd,
-                cwd=ctx.working_dir,
-                timeout=check_timeout,
-                env=scrub_check_env(config=ctx.config),
-            )
-            ctx.coverage_report_stamp = report_stamp(Path(ctx.working_dir))
-            last_check_duration = time.monotonic() - check_start
-            max_check_duration = max(max_check_duration, last_check_duration)
-            if check_result.timed_out:
-                return False, _report_check_timeout(check_timeout, develop_cfg.check_timeout, cycles_done=cycle)
+            check_run = await self._run_check(ctx, check_cmd, cycles_done=cycle)
+            max_check_duration = max(max_check_duration, check_run.duration)
+            check_result = check_run.result
+            if check_result is None:
+                return False, check_run.stop_summary
             if check_result.success:
                 log.info("step.develop.checks_passed_after_fix", cycles=cycle)
                 ctx.develop_checks_passed = True
@@ -1081,6 +1074,34 @@ class DevelopStep(BaseStep):
             )
 
         return False, _with_check_output_tail(f"checks still failing after {max_cycles} fix cycle(s)", check_output)
+
+    async def _run_check(self, ctx: ExecutionContext, check_cmd: str, *, cycles_done: int) -> _CheckRun:
+        """Run the full check once in the machine-wide turn (full_check_turn()), given back before this returns.
+
+        The timeout is sized only once the turn is held, so waiting for another run's check costs this one
+        nothing. A check that timed out, or never got its turn, has no result to act on.
+        """
+        configured_timeout = ctx.config.develop.check_timeout
+        try:
+            async with full_check_turn(ctx, check="develop") as turn:
+                check_timeout = _check_timeout_for_remaining(ctx, configured_timeout)
+                start = time.monotonic()
+                result = await run(
+                    "sh",
+                    "-c",
+                    check_cmd,
+                    cwd=ctx.working_dir,
+                    timeout=check_timeout,
+                    env=full_check_env(ctx.config, turn),
+                )
+                duration = time.monotonic() - start
+        except CheckQueueTimeoutError as exc:
+            return _CheckRun(result=None, stop_summary=str(exc))
+        ctx.coverage_report_stamp = report_stamp(Path(ctx.working_dir))
+        if result.timed_out:
+            summary = _report_check_timeout(check_timeout, configured_timeout, cycles_done)
+            return _CheckRun(result=None, stop_summary=summary)
+        return _CheckRun(result=result, duration=duration)
 
     def _check_loop_budget(
         self,
@@ -1132,8 +1153,6 @@ class DevelopStep(BaseStep):
         until the outer asyncio.timeout fires, which WorkflowEngine already
         classifies as a resumable runaway event.
         """
-        import time
-
         elapsed = time.monotonic() - loop_start_time
         if elapsed >= max_fix_time:
             log.warning("step.develop.max_fix_time_exceeded", elapsed=int(elapsed), limit=max_fix_time)

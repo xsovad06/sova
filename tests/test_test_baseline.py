@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -22,6 +21,7 @@ from sova.core.test_baseline import (
     run_test_suite,
     save_baseline,
 )
+from sova.utils.check_turn import TurnOwner, acquire_check_turn, release_check_turn
 from sova.utils.shell import run
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -291,16 +291,13 @@ class TestRunTestSuite:
         assert len(result.tests) == 2
         assert result.exit_code == 1
 
-    async def test_worker_cap_comes_from_the_passed_config(self, tmp_path: Path) -> None:
-        config = ProjectConfig()
-        config.testing.check_workers = 7
+    async def test_the_suite_runs_in_the_env_of_the_callers_turn(self, tmp_path: Path) -> None:
         with patch("sova.core.test_baseline.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = MagicMock(returncode=0, success=True, stdout="", stderr="")
-            with patch.dict("os.environ", {}, clear=False):
-                os.environ.pop("PYTEST_XDIST_AUTO_NUM_WORKERS", None)
-                await run_test_suite("npm test", tmp_path, cmd_timeout=60, config=config)
+            await run_test_suite("pytest", tmp_path, cmd_timeout=60, env={"PATH": "/bin"})
 
-        assert mock_run.call_args.kwargs["env"]["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "7"
+        # The run with the report flags and the fallback without them.
+        assert [call.kwargs["env"] for call in mock_run.call_args_list] == [{"PATH": "/bin"}] * 2
 
     async def test_pytest_fallback_when_report_corrupt(self, tmp_path: Path) -> None:
         sova_dir = tmp_path / ".sova"
@@ -387,6 +384,24 @@ class TestCaptureBaselineStep:
         assert "1 tests" in result.summary
         assert ctx.test_baseline_path is not None
         assert ctx.test_baseline_path.exists()
+
+    async def test_a_turn_that_never_came_is_not_measured_rather_than_empty(self, tmp_path: Path) -> None:
+        from sova.core.steps.capture_baseline import CaptureBaselineStep
+
+        config = ProjectConfig(develop={"check_queue_timeout": 1})
+        ctx = _make_ctx(tmp_path, config=config, worktree_dir=tmp_path)
+        turn = await acquire_check_turn(TurnOwner(project="other"), max_wait=0)
+        try:
+            with patch("sova.core.steps.capture_baseline.run_test_suite", new_callable=AsyncMock) as mock_run:
+                result = await CaptureBaselineStep().execute(ctx)
+        finally:
+            release_check_turn(turn)
+
+        mock_run.assert_not_awaited()
+        assert result.success
+        assert "not measured (non-fatal): check_queue_timeout (1s)" in result.summary
+        assert ctx.test_baseline_path is None
+        assert not baseline_path(tmp_path).exists()
 
     async def test_disabled_via_config(self, tmp_path: Path) -> None:
         from sova.core.steps.capture_baseline import CaptureBaselineStep

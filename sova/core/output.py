@@ -35,6 +35,10 @@ _MAX_BACKOFF_INTERVAL_SECONDS = 60.0
 # First key of the PostgreSQL advisory lock that serialises a run's line numbering (the run id is the second).
 _OUTPUT_LINE_LOCK_NS = 0x4F4C  # "OL"
 
+# Starts the lines sova.core.full_check writes through write_full_check_line(). The watchdog takes the waits they
+# report off a run's time on its step, so no other text (an agent's own output) may be stored with this start.
+FULL_CHECK_LINE_PREFIX = "Full check: "
+
 
 class OutputWriter:
     """Buffered writer that persists output lines to the database.
@@ -75,12 +79,18 @@ class OutputWriter:
     def write_line(self, text: str) -> None:
         """Buffer a line, stamped now, for later DB persistence (synchronous, no I/O).
 
-        ANSI escapes are stripped first, and a line left empty by that (or empty to begin with) is dropped.
+        ANSI escapes are stripped first, and a line left empty by that (or empty to begin with) is dropped. A line
+        that starts like SOVA's own full-check notices is stored quoted (``> ``), so it is never read as one.
         """
-        if self._closed:
-            return
         text = strip_ansi(text).rstrip("\n")
-        if not text:
+        self._append(f"> {text}" if text.startswith(FULL_CHECK_LINE_PREFIX) else text)
+
+    def write_full_check_line(self, message: str) -> None:
+        """Buffer a notice about this run's full check, which the watchdog trusts. Never pass an agent's text."""
+        self._append(FULL_CHECK_LINE_PREFIX + message)
+
+    def _append(self, text: str) -> None:
+        if self._closed or not text:
             return
         self._buffer.append((text, datetime.now(timezone.utc)))
         self._ensure_timer()

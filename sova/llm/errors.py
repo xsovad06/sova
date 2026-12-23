@@ -401,6 +401,18 @@ def format_check_timeout(effective_timeout: float, configured_timeout: int, cycl
     return summary
 
 
+# The same marker for a check that never started because other full checks held the machine's turn (issue #1749).
+CHECK_QUEUE_TIMEOUT_PREFIX = "check_queue_timeout ("
+
+
+def format_check_queue_timeout(waited_seconds: float, configured_timeout: int, holder: str) -> str:
+    """Format a full check that gave up waiting for its turn with a stable "check_queue_timeout" marker."""
+    return (
+        f"{CHECK_QUEUE_TIMEOUT_PREFIX}{configured_timeout}s): the check command was not started, it waited "
+        f"{int(waited_seconds)}s for another full check on this machine, {holder} (develop.check_queue_timeout)"
+    )
+
+
 def is_billing_failure(detail: str | BaseException | None) -> bool:
     """Return True if the failure indicates a billing, rate-limit, or availability failure.
 

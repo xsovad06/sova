@@ -16,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -174,6 +176,7 @@ class WorkflowEngine:
         # (time.monotonic() cannot be patched globally without breaking asyncio).
         if not self._run_started_at:
             self._run_started_at = time.monotonic()
+            self._ctx.check_wait_seconds = 0.0
             # Fresh counter per run: a resumed run's own retry/fallback loops
             # must not inherit a stale count from whatever call happened to run
             # earlier in this process or asyncio task tree.
@@ -376,7 +379,7 @@ class WorkflowEngine:
         from sova.llm.complexity import complexity_multiplier
 
         runaway = self._ctx.config.runaway
-        elapsed = time.monotonic() - self._run_started_at
+        elapsed = self._run_elapsed_seconds()
         scaled_wall_clock = runaway.max_run_wall_clock_seconds * complexity_multiplier(self._ctx.complexity)
         call_count = get_call_count()
 
@@ -789,7 +792,7 @@ class WorkflowEngine:
         self._ctx.codex_session_writes = []
         self._ctx.partial_work_blocked = ""
         try:
-            async with asyncio.timeout(timeout_seconds):
+            async with self._step_timeout_scope(timeout_seconds):
                 result = await step.execute(self._ctx)
         except TimeoutError:
             partial_work = await self._preserve_partial_work_on_timeout(step.name)
@@ -955,7 +958,7 @@ class WorkflowEngine:
             timeout_seconds = step_timeout
 
         try:
-            async with asyncio.timeout(timeout_seconds):
+            async with self._step_timeout_scope(timeout_seconds):
                 gate = await step.verify_output(self._ctx)
         except TimeoutError:
             log.warning("workflow.verify.timeout", step=step.name, timeout_seconds=timeout_seconds)
@@ -974,6 +977,8 @@ class WorkflowEngine:
 
         # Record that verification ran and passed (audit trail).
         record.gate = gate
+        if gate.reason:
+            await self._append_step_note(step_exec_id, record, gate.reason)
         return "done"
 
     def _has_fallback_models(self) -> bool:
@@ -1068,6 +1073,20 @@ class WorkflowEngine:
             return wait + agent_calls * agent_timeout + self._ctx.config.ci.max_wait + 120
         return agent_timeout
 
+    def _run_elapsed_seconds(self) -> float:
+        """The run's wall clock without the time it waited for another run's full check (issue #1749)."""
+        return time.monotonic() - self._run_started_at - self._ctx.check_wait_seconds
+
+    @asynccontextmanager
+    async def _step_timeout_scope(self, timeout_seconds: float) -> AsyncIterator[None]:
+        """``asyncio.timeout()`` that the step can pause through ``ctx.step_clock_paused()``."""
+        async with asyncio.timeout(timeout_seconds) as scope:
+            self._ctx.step_timeout_scope = scope
+            try:
+                yield
+            finally:
+                self._ctx.step_timeout_scope = None
+
     def _effective_step_timeout(self, step_name: str) -> tuple[int, bool]:
         """Return ``(timeout_seconds, capped_by_runaway)`` for the active attempt.
 
@@ -1091,7 +1110,7 @@ class WorkflowEngine:
         from sova.llm.complexity import complexity_multiplier
 
         scaled = runaway.max_run_wall_clock_seconds * complexity_multiplier(self._ctx.complexity)
-        remaining = max(0, int(scaled - (time.monotonic() - self._run_started_at)))
+        remaining = max(0, int(scaled - self._run_elapsed_seconds()))
         if remaining < step_timeout:
             return remaining, True
         return step_timeout, False
@@ -1505,6 +1524,19 @@ class WorkflowEngine:
             if record:
                 record.gate_check_result = gate.reason
                 record.status = "gate_failed"
+
+    async def _append_step_note(self, step_exec_id: int, record: StepRecord, note: str) -> None:
+        """Add *note*, a passing gate's caveat, to the step's summary so the run shows it."""
+        if record.result is None:
+            return
+        record.result.summary = f"{record.result.summary}. {note}" if record.result.summary else note
+        try:
+            async with await get_session(self._ctx.project_dir) as session, session.begin():
+                row = await session.get(StepExecution, step_exec_id)
+                if row:
+                    row.output_summary = record.result.summary
+        except Exception:  # noqa: BLE001 (non-fatal: DB bookkeeping failure must not fail a passed step)
+            log.warning("workflow.step_exec.note_failed", step=record.step_name, exc_info=True)
 
     async def _record_failure(
         self, step_name: str, failure_type: str, message: str, *, announced: bool = False

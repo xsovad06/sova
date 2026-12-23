@@ -96,14 +96,14 @@ def _ancestor_pids() -> set[int] | None:
         return None
 
 
-def _enclosing_lease_pid() -> int | None:
-    """The pid ``LEASE_ENV_KEY`` names when it is one of this process's ancestors, else None.
+def enclosing_marker_pid(env_key: str) -> int | None:
+    """The pid the environment marker *env_key* names when it is one of this process's ancestors, else None.
 
-    A marker naming this process is its own lease (the registry knows it), and one naming any other pid was
+    A marker naming this process is its own (its registry knows it), and one naming any other pid was
     inherited from a run this process has outlived, so both are ignored. When the ancestors cannot be read
     the marker is trusted, as it was before the check existed.
     """
-    marker = os.environ.get(LEASE_ENV_KEY, "").strip()
+    marker = os.environ.get(env_key, "").strip()
     if not marker.isdigit():
         return None
     pid = int(marker)
@@ -129,6 +129,36 @@ def _parse_lease(text: str) -> tuple[int, float, str] | None:
     return pid, recorded, name
 
 
+def live_record_pid(text: str) -> int | None:
+    """The pid a process record (``process_record()`` as JSON) names when that process still runs, else None.
+
+    Raises ``LeaseUnreadableError`` when the process exists but cannot be inspected.
+    """
+    lease = _parse_lease(text)
+    if lease is None:
+        return None
+    pid, recorded, name = lease
+    current = _identity(pid)
+    if current is None:
+        return None
+    create_time, current_name = current
+    if abs(create_time - recorded) > _CREATE_TIME_TOLERANCE_SECONDS or current_name != name:
+        return None
+    return pid
+
+
+def process_record(pid: int) -> dict[str, object] | None:
+    """The pid, create time and name that identify process *pid*, or None when it is gone or unreadable."""
+    try:
+        identity = _identity(pid)
+    except LeaseUnreadableError:
+        return None
+    if identity is None:
+        return None
+    create_time, name = identity
+    return {"pid": pid, "create_time": create_time, "name": name}
+
+
 def _live_lease_pid(path: Path) -> int | None:
     """The pid a lease file names when that process still runs, else None (the lease is stale).
 
@@ -141,17 +171,7 @@ def _live_lease_pid(path: Path) -> int | None:
         return None
     except OSError as exc:
         raise LeaseUnreadableError(f"lease {path} cannot be read: {exc}") from exc
-    lease = _parse_lease(text)
-    if lease is None:
-        return None
-    pid, recorded, name = lease
-    current = _identity(pid)
-    if current is None:
-        return None
-    create_time, current_name = current
-    if abs(create_time - recorded) > _CREATE_TIME_TOLERANCE_SECONDS or current_name != name:
-        return None
-    return pid
+    return live_record_pid(text)
 
 
 def _live_leases() -> dict[Path, int | None]:
@@ -214,7 +234,7 @@ def _caller_is_counted(live: dict[Path, int | None]) -> bool:
     with _held_lock:
         if any(inherits and path in live for path, inherits in _held.items()):
             return True
-    enclosing = _enclosing_lease_pid()
+    enclosing = enclosing_marker_pid(LEASE_ENV_KEY)
     if enclosing is not None and enclosing in live.values():
         return True
     return _under_supervised_lease(live)
@@ -245,21 +265,17 @@ def acquire_lease(*, inherit: bool = True) -> Path | None:
     failure is logged and the run continues without a lease: the count then falls back to counting the
     spawn alone.
     """
-    if _enclosing_lease_pid() is not None or _under_a_supervised_lease():
+    if enclosing_marker_pid(LEASE_ENV_KEY) is not None or _under_a_supervised_lease():
         return None
     pid = os.getpid()
-    try:
-        identity = _identity(pid)
-    except LeaseUnreadableError:
-        identity = None
-    if identity is None:
+    record = process_record(pid)
+    if record is None:
         log.warning("agent_lease.acquire_failed", reason="own process identity unreadable")
         return None
-    create_time, name = identity
     path = _LEASE_DIR / f"{pid}-{uuid.uuid4().hex}.json"
     try:
         _LEASE_DIR.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(path, json.dumps({"pid": pid, "create_time": create_time, "name": name}))
+        write_text_atomic(path, json.dumps(record))
     except OSError:
         log.warning("agent_lease.acquire_failed", path=str(path), exc_info=True)
         return None
@@ -289,18 +305,14 @@ def acquire_lease_for(pid: int) -> Path | None:
     ``release_lease()`` when the child is reaped. Nothing is marked in this process: the caller stays an
     uncounted supervisor. A write failure is logged and the child runs without a lease.
     """
-    try:
-        identity = _identity(pid)
-    except LeaseUnreadableError:
-        identity = None
-    if identity is None:
+    record = process_record(pid)
+    if record is None:
         log.warning("agent_lease.acquire_failed", reason="child process identity unreadable", child_pid=pid)
         return None
-    create_time, name = identity
     path = _LEASE_DIR / f"{pid}-{uuid.uuid4().hex}{_SUPERVISED_SUFFIX}"
     try:
         _LEASE_DIR.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(path, json.dumps({"pid": pid, "create_time": create_time, "name": name}))
+        write_text_atomic(path, json.dumps(record))
     except OSError:
         log.warning("agent_lease.acquire_failed", path=str(path), exc_info=True)
         return None

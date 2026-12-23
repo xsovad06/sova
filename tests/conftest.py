@@ -1877,6 +1877,15 @@ def _redirect_home(monkeypatch: pytest.MonkeyPatch, fake_home: Path) -> None:
     monkeypatch.setattr(agent_leases, "_held", {})
     monkeypatch.delenv(agent_leases.LEASE_ENV_KEY, raising=False)
 
+    # The machine-wide check turn: the suite usually runs inside a check that holds the real one, so a test that
+    # reached the real file would wait for its own parent, and the parent's marker would make it skip the lock.
+    from sova.utils import check_turn
+
+    monkeypatch.setattr(check_turn, "_LOCK_PATH", fake_config_dir / "check-turn.lock")
+    monkeypatch.delenv(check_turn.CHECK_TURN_ENV_KEY, raising=False)
+    monkeypatch.delenv(check_turn.CHECK_WAIT_DIR_ENV_KEY, raising=False)
+    monkeypatch.delenv(check_turn.CHECK_TURN_OWNER_ENV_KEY, raising=False)
+
     # ``_CONFIG_DIR``, ``_ALLOWED_ROOTS``, and the ``DEFAULT_TOKEN_PATH``/
     # ``DEFAULT_CREDENTIALS_PATH`` constants derived from it are all bound to
     # the real ``Path.home()`` at import time, so a test that forgets to pass

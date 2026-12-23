@@ -2170,7 +2170,7 @@ class TestDevelopStepInnerCheckLoop:
         with (
             patch("sova.core.steps.develop.run", side_effect=mock_run_func),
             patch("sova.core.steps.develop.dispatch_prompt", new_callable=AsyncMock) as mock_invoke,
-            patch("time.monotonic", side_effect=monotonic_values),
+            patch("sova.core.steps.develop.time", MagicMock(monotonic=MagicMock(side_effect=monotonic_values))),
             patch.object(DevelopStep, "_check_loop_budget", return_value=None) as mock_budget,
         ):
             mock_invoke.return_value = LLMResult(
@@ -2762,7 +2762,7 @@ class TestDevelopStepInnerCheckLoop:
 
         with (
             patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run,
-            patch("time.monotonic") as mock_time,
+            patch("sova.core.steps.develop.time") as mock_time,
         ):
             mock_run.side_effect = [
                 MagicMock(timed_out=False, success=True),  # command -v probe
@@ -2770,7 +2770,7 @@ class TestDevelopStepInnerCheckLoop:
             ]
             # loop_start=0, check_start=1, check_end=2 (measured duration=1),
             # then the budget check's own elapsed computation at 10 (>= max_fix_time=1).
-            mock_time.side_effect = [0, 1, 2, 10]
+            mock_time.monotonic.side_effect = [0, 1, 2, 10]
             passed, summary = await step._run_inner_check_loop(ctx)
 
         assert passed is False
@@ -2793,13 +2793,13 @@ class TestDevelopStepInnerCheckLoop:
 
         with (
             patch("sova.core.steps.develop.run", new_callable=AsyncMock) as mock_run,
-            patch("time.monotonic") as mock_time,
+            patch("sova.core.steps.develop.time") as mock_time,
         ):
             mock_run.side_effect = [
                 MagicMock(timed_out=False, success=True),  # command -v probe
                 MagicMock(timed_out=False, success=False, stdout="", stderr="FAILED tests/test_foo.py::test_bar"),
             ]
-            mock_time.side_effect = [0, 1, 2, 10]
+            mock_time.monotonic.side_effect = [0, 1, 2, 10]
             passed, summary = await step._run_inner_check_loop(ctx)
 
         assert passed is False

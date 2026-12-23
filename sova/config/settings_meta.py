@@ -736,6 +736,14 @@ REGISTRY: list[SettingMeta] = [
         "number",
     ),
     SettingMeta(
+        "develop.check_queue_timeout",
+        "Check queue timeout (s)",
+        "How long a full check waits for another run's full check on this machine before giving up. "
+        "The wait does not count against the check timeout or the step's deadline.",
+        "develop",
+        "number",
+    ),
+    SettingMeta(
         "develop.guard_test_weakening",
         "Guard test weakening",
         "Detect and reject LLM fixes that weaken test files instead of fixing code",

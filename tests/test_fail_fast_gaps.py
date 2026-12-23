@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
 from unittest.mock import AsyncMock, Mock, patch
@@ -95,6 +96,8 @@ def mock_ctx(tmp_path, mock_config):
     ctx.output_writer = None
     ctx.step_time_remaining = None
     ctx.step_deadline_is_runaway = False
+    ctx.step_clock_paused = nullcontext
+    ctx.check_wait_seconds = 0.0
     ctx.partial_work_blocked = ""
     ctx.complexity = None
 
@@ -459,7 +462,7 @@ class TestInnerCheckLoopTimeControl:
             patch("sova.core.steps.develop.run") as mock_run,
             # loop_start_time=0, check_start=5, check_end=7 (measured duration=2), then
             # the budget check's own elapsed computation at 650 (>= max_fix_time=600).
-            patch("time.monotonic", side_effect=[0, 5, 7, 650]),
+            patch("sova.core.steps.develop.time", Mock(monotonic=Mock(side_effect=[0, 5, 7, 650]))),
         ):
             mock_invoke_cmd.return_value = MockLLMResult(
                 text="done",
