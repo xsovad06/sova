@@ -26,10 +26,10 @@ A unified repository that ships:
 sova/
   sova/                            # Python package (15 modules)
     cli/                           # Typer CLI (29 subcommands)
-    core/                          # Workflow engine, 33 step implementations, state machine
+    core/                          # Workflow engine, 34 step implementations, state machine
     roles/                         # Agent roles (triage, researcher, developer, reviewer)
     adapters/                      # Task source plugins (GitHub implemented; JIRA, Linear planned)
-    dashboard/                     # FastAPI web UI (32 routers, 49 services, 27 templates)
+    dashboard/                     # FastAPI web UI (33 routers, 44 services, 29 templates)
     scheduler/                     # Watch loop, server daemon
     llm/                           # Claude CLI async wrapper, cost tracking
     mcp/                           # MCP server for tool integration
@@ -156,7 +156,7 @@ FastAPI web UI with Catppuccin dark theme, Tailwind CSS, and SVG icon system.
 - **Style Guide**: design system reference with live component examples
 
 ### API
-32 routers under `/api` and 48 backend services covering run management, cost aggregation, agent lifecycle, handoff processing, batch operations, and more. See `docs/ARCHITECTURE.md`'s Project Structure for the full per-module list.
+33 routers under `/api` and 44 backend services covering run management, cost aggregation, agent lifecycle, handoff processing, batch operations, and more. See `docs/ARCHITECTURE.md`'s Project Structure for the full per-module list.
 
 ## Task Source Abstraction
 

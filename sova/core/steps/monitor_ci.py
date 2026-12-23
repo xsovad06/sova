@@ -8,7 +8,6 @@ pre-existing behaviour).
 
 from __future__ import annotations
 
-import asyncio
 import time
 from collections.abc import Callable
 from typing import Any
@@ -52,6 +51,7 @@ _LLMInvoker = Callable[..., Any]
 log = get_logger(component="step.monitor_ci")
 
 _CI_LOG_LIMIT = 12_000
+_CI_POLL_LABEL = "CI poll"
 
 # Operator-facing wording for each _pr_confirms_no_checks() non-confirmation
 # reason, keyed by the reason string it returns.
@@ -330,12 +330,14 @@ class MonitorCIStep(BaseStep):
                             pr=ctx.pr_number,
                             sha=sha_short,
                         )
-                        self._write_heartbeat(
+                        await self._sleep_between_polls(
                             ctx,
-                            f"CI poll: {elapsed}s/{max_wait}s elapsed, GitHub reports unknown commit "
-                            f"{sha_short} but {reason} (retrying)",
+                            poll_interval,
+                            label=_CI_POLL_LABEL,
+                            elapsed=elapsed,
+                            max_wait=max_wait,
+                            progress=f"GitHub reports unknown commit {sha_short} but {reason} (retrying)",
                         )
-                        await asyncio.sleep(poll_interval)
                         elapsed = int(time.monotonic() - start_time)
                         continue
                     log.error("step.monitor_ci.unknown_commit", pr=ctx.pr_number, sha=sha_short)
@@ -351,8 +353,14 @@ class MonitorCIStep(BaseStep):
 
             if checks is None:
                 log.warning("step.monitor_ci.fetch_failed", elapsed=elapsed)
-                self._write_heartbeat(ctx, f"CI poll: {elapsed}s/{max_wait}s elapsed, fetch failed (retrying)")
-                await asyncio.sleep(poll_interval)
+                await self._sleep_between_polls(
+                    ctx,
+                    poll_interval,
+                    label=_CI_POLL_LABEL,
+                    elapsed=elapsed,
+                    max_wait=max_wait,
+                    progress="fetch failed (retrying)",
+                )
                 elapsed = int(time.monotonic() - start_time)
                 continue
 
@@ -397,12 +405,14 @@ class MonitorCIStep(BaseStep):
                         )
                     if not confirm_sha:
                         log.info("step.monitor_ci.no_checks_head_unresolvable", elapsed=elapsed)
-                        self._write_heartbeat(
+                        await self._sleep_between_polls(
                             ctx,
-                            f"CI poll: {elapsed}s/{max_wait}s elapsed, no checks registered yet "
-                            f"(PR head unresolvable, retrying)",
+                            poll_interval,
+                            label=_CI_POLL_LABEL,
+                            elapsed=elapsed,
+                            max_wait=max_wait,
+                            progress="no checks registered yet (PR head unresolvable, retrying)",
                         )
-                        await asyncio.sleep(poll_interval)
                         elapsed = int(time.monotonic() - start_time)
                         continue
                     # On the PR-level fallback path (expected_sha unresolved), `checks`
@@ -419,12 +429,14 @@ class MonitorCIStep(BaseStep):
                             reason=reason,
                         )
                         reason_text = _NO_CHECKS_REASON_TEXT.get(reason, "absence of CI not yet confirmed")
-                        self._write_heartbeat(
+                        await self._sleep_between_polls(
                             ctx,
-                            f"CI poll: {elapsed}s/{max_wait}s elapsed, no checks registered yet for "
-                            f"{confirm_sha[:8]} ({reason_text})",
+                            poll_interval,
+                            label=_CI_POLL_LABEL,
+                            elapsed=elapsed,
+                            max_wait=max_wait,
+                            progress=f"no checks registered yet for {confirm_sha[:8]} ({reason_text})",
                         )
-                        await asyncio.sleep(poll_interval)
                         elapsed = int(time.monotonic() - start_time)
                         continue
                     log.warning(
@@ -440,8 +452,14 @@ class MonitorCIStep(BaseStep):
                         [],
                     )
                 log.debug("step.monitor_ci.no_checks", elapsed=elapsed)
-                self._write_heartbeat(ctx, f"CI poll: {elapsed}s/{max_wait}s elapsed, no checks registered yet")
-                await asyncio.sleep(poll_interval)
+                await self._sleep_between_polls(
+                    ctx,
+                    poll_interval,
+                    label=_CI_POLL_LABEL,
+                    elapsed=elapsed,
+                    max_wait=max_wait,
+                    progress="no checks registered yet",
+                )
                 elapsed = int(time.monotonic() - start_time)
                 continue
 
@@ -502,11 +520,14 @@ class MonitorCIStep(BaseStep):
                 )
 
             completed_count = sum(1 for c in checks if c.is_completed)
-            self._write_heartbeat(
+            await self._sleep_between_polls(
                 ctx,
-                f"CI poll: {elapsed}s/{max_wait}s elapsed, {completed_count}/{len(checks)} checks completed",
+                poll_interval,
+                label=_CI_POLL_LABEL,
+                elapsed=elapsed,
+                max_wait=max_wait,
+                progress=f"{completed_count}/{len(checks)} checks completed",
             )
-            await asyncio.sleep(poll_interval)
             elapsed = int(time.monotonic() - start_time)
 
         return (
@@ -562,12 +583,6 @@ class MonitorCIStep(BaseStep):
                 error=f"No passing checks: {names}",
             )
         return StepResult(success=True, summary=f"CI already passed (resumed after interruption, {len(checks)} checks)")
-
-    @staticmethod
-    def _write_heartbeat(ctx: ExecutionContext, message: str) -> None:
-        """Write a progress line so the watchdog's no-output detector works."""
-        if ctx.output_writer is not None:
-            ctx.output_writer.write_line(message)
 
     @staticmethod
     async def _find_pr_head_mismatch(ctx: ExecutionContext, expected_sha: str) -> str | None:

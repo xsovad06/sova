@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -702,46 +702,83 @@ class TestWaitForExternalReviewsStep:
                 new_callable=AsyncMock,
                 return_value=pending,
             ),
-            patch("sova.core.steps.wait_for_external_reviews.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             result = await WaitForExternalReviewsStep().execute(ctx)
         assert result.success
         assert "timed out" in result.summary
 
     @pytest.mark.parametrize(
-        ("polls", "expect_polls", "expect_summary"),
+        ("polls", "expect_lines", "expect_summary"),
         [
             # A failed poll keeps the wait going; the next good, all-completed poll ends it.
-            ([None, "done"], 2, "completed"),
+            ([None, "done"], ["could not read check status"], "completed"),
             # A failed poll after a good pending one is never read as finished, and a wait that only ever
             # failed to read says so instead of "checks still pending".
-            (["pending", None], 2, "could not read check status"),
-            ([None, None], 2, "could not read check status"),
-            (["pending", "pending"], 2, "still pending"),
+            (["pending", None], ["waiting for SonarCloud", "could not read"], "could not read check status"),
+            ([None, None], ["could not read", "could not read"], "could not read check status"),
+            (["pending", "pending"], ["waiting for SonarCloud", "waiting for SonarCloud"], "still pending"),
+            (["unregistered", "done"], ["no review checks registered yet"], "completed"),
         ],
-        ids=["failed_then_done", "pending_then_failed", "always_failed", "always_pending"],
+        ids=["failed_then_done", "pending_then_failed", "always_failed", "always_pending", "unregistered_then_done"],
     )
     async def test_execute_failed_poll_keeps_waiting(
-        self, polls: list[str | None], expect_polls: int, expect_summary: str
+        self, polls: list[str | None], expect_lines: list[str], expect_summary: str
     ) -> None:
+        """Every poll that does not end the wait writes one progress line, so the watchdog sees a live run."""
         from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
 
         ext = _ext_config(timeout=1, poll_interval=30)
         ctx = _make_ctx(config=ProjectConfig(external_reviews=ext), pr_number=94)
+        ctx.output_writer = MagicMock()
         lists = {
             None: None,
+            "unregistered": [],
             "done": [ExternalCheckStatus("SonarCloud Code Analysis", completed=True, passed=True)],
             "pending": [ExternalCheckStatus("SonarCloud Code Analysis", completed=False, passed=False)],
         }
         poll = AsyncMock(side_effect=[lists[p] for p in polls])
         with (
             patch("sova.core.steps.wait_for_external_reviews.get_check_statuses", poll),
-            patch("sova.core.steps.wait_for_external_reviews.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             result = await WaitForExternalReviewsStep().execute(ctx)
         assert result.success
-        assert poll.await_count == expect_polls
+        assert poll.await_count == len(polls)
         assert expect_summary in result.summary
+        lines = [call.args[0] for call in ctx.output_writer.write_line.call_args_list]
+        assert len(lines) == len(expect_lines)
+        assert all(expected in line for expected, line in zip(expect_lines, lines, strict=True))
+
+    @pytest.mark.parametrize(
+        ("poll_interval", "expect_sleeps"),
+        [(30, [30, 30]), (300, [300]), (1500, [300] * 5), (1501, [300] * 5 + [1])],
+    )
+    async def test_long_poll_interval_never_leaves_the_run_silent(
+        self, poll_interval: int, expect_sleeps: list[int]
+    ) -> None:
+        """A poll interval past the watchdog's kill threshold still gets a heartbeat before each short sleep."""
+        from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep
+
+        ext = _ext_config(timeout=1, poll_interval=poll_interval)
+        ctx = _make_ctx(config=ProjectConfig(external_reviews=ext), pr_number=94)
+        ctx.output_writer = MagicMock()
+        pending = [ExternalCheckStatus("CodeRabbit", completed=False, passed=False)]
+        with (
+            patch(
+                "sova.core.steps.wait_for_external_reviews.get_check_statuses",
+                new_callable=AsyncMock,
+                return_value=pending,
+            ) as poll,
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock) as sleep,
+        ):
+            await WaitForExternalReviewsStep().execute(ctx)
+
+        assert [call.args[0] for call in sleep.await_args_list] == expect_sleeps
+        assert poll.await_count == (2 if poll_interval == 30 else 1), "slicing must not add polls"
+        lines = [call.args[0] for call in ctx.output_writer.write_line.call_args_list]
+        starts = [sum(expect_sleeps[:i]) for i in range(len(expect_sleeps))]
+        assert lines == [f"External review poll: {s}s/60s elapsed, waiting for CodeRabbit" for s in starts]
 
     async def test_execute_without_tools_does_not_poll(self) -> None:
         from sova.core.steps.wait_for_external_reviews import WaitForExternalReviewsStep

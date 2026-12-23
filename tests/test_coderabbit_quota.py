@@ -1050,6 +1050,52 @@ class TestStarAwareStatus:
         assert (first.stars, first.reviews_per_hour) == (None, 1), "a failure never yields a larger limit"
         assert f.await_count == 1
 
+    async def test_a_star_read_cut_off_by_the_callers_timeout_backs_off_too(self) -> None:
+        import asyncio
+
+        reading = asyncio.Event()
+
+        async def hang(*_args: object, **_kwargs: object) -> None:
+            reading.set()
+            await asyncio.sleep(3600)
+
+        cfg = CodeRabbitQuotaConfig(enabled=True, plan="free")
+        with patch("sova.supervisor.coderabbit_quota._fetch_star_count", new_callable=AsyncMock, side_effect=hang) as f:
+            # Cancel once the read has started, as a caller's timeout would, without racing a short one.
+            cut_off_read = asyncio.create_task(self._status(cfg))
+            await asyncio.wait_for(reading.wait(), timeout=5)
+            cut_off_read.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cut_off_read
+            status = await asyncio.wait_for(self._status(cfg), timeout=5)
+        assert status.reviews_per_hour == 1
+        assert f.await_count == 1
+
+    async def test_a_cut_off_star_read_clears_a_previously_cached_count(self) -> None:
+        import asyncio
+
+        from sova.db.session import get_session
+        from sova.supervisor.coderabbit_quota import _stars_cache, sync_from_github
+
+        reading = asyncio.Event()
+
+        async def hang(*_args: object, **_kwargs: object) -> None:
+            reading.set()
+            await asyncio.sleep(3600)
+
+        _stars_cache["owner/repo"] = 500
+        cfg = CodeRabbitQuotaConfig(enabled=True, plan="oss")
+        with patch("sova.supervisor.coderabbit_quota._fetch_star_count", new_callable=AsyncMock, side_effect=hang):
+            async with await get_session() as session:
+                sync = asyncio.create_task(sync_from_github(session, "owner/repo", cfg, force=True))
+                await asyncio.wait_for(reading.wait(), timeout=5)
+                sync.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await sync
+
+        status = await self._status(cfg)
+        assert (status.stars, status.reviews_per_hour) == (None, 1)
+
     async def test_concurrent_gate_checks_share_one_star_read(self) -> None:
         import asyncio
 

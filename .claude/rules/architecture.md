@@ -14,7 +14,7 @@ SOVA has four main components:
 - `core/state.py`: 21-state TaskStatus StrEnum, source of `TASK_RUN_TERMINAL` (no transition validation: many paths write `TaskRun.status`)
 - `core/context.py`: ExecutionContext dataclass threading state through steps
 - `core/output.py`: OutputWriter for per-run DB-backed output (timed flush), read_lines, retention cleanup
-- `core/steps/`: 33 BaseStep implementations with execute/validate_output/verify_output/can_skip. Four pipeline variants:
+- `core/steps/`: 34 BaseStep implementations with execute/validate_output/verify_output/can_skip. Four pipeline variants:
   - **Developer pipeline** (20 steps): sync -> assess -> create_worktree -> capture_baseline -> develop -> check_new_code -> simplify -> self_review -> check_new_code_rules -> commit -> validate -> push -> create_pr -> wait_for_external_reviews -> address_external_findings -> monitor_ci -> address_sonarcloud_findings -> confidence_score -> extract_memory -> handoff_to_reviewer
   - **Address-review pipeline** (13 steps): ensure_worktree -> rebase -> address_review -> rearrange_commits -> validate -> push -> resolve_review_threads -> refresh_pr_body -> monitor_ci -> address_sonarcloud_findings -> resolve_external_reviews -> extract_memory -> handoff_to_reviewer. With Codex, dashboard `/address-pr` runs it and SOVA owns Git and validation (`docs/codex-runtime-setup.md`).
   - **Researcher pipeline** (4 steps): fetch_task -> research -> spec -> extract_memory

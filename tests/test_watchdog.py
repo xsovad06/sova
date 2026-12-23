@@ -205,11 +205,15 @@ class TestDetectAnomalies:
         assert len(no_output) == 1
         assert no_output[0].action == WatchdogAction.WARN
 
+    @pytest.mark.parametrize(
+        "current_step", ["develop", "create_pr", "wait_for_external_reviews", "address_sonarcloud_findings"]
+    )
     @patch("sova.supervisor.watchdog.is_process_alive", return_value=True)
-    def test_no_output_kill(self, _mock_alive: MagicMock) -> None:
+    def test_no_output_kill(self, _mock_alive: MagicMock, current_step: str) -> None:
+        """No step is exempt: one that waits by polling and falls silent is killed like any other."""
         wd = _make_watchdog(no_output_warn_minutes=15, no_output_kill_minutes=25)
         now = datetime.now(timezone.utc)
-        run = _make_run(started_at=now - timedelta(minutes=30))
+        run = _make_run(current_step=current_step, started_at=now - timedelta(minutes=30))
         findings = wd._detect_anomalies(run, now, {})
         no_output_kill = [f for f in findings if f.signal == AnomalySignal.NO_OUTPUT_KILL]
         assert len(no_output_kill) == 1

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+from functools import partial
 from typing import TYPE_CHECKING
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
 
     from sova.adapters.base import TaskAdapter
     from sova.config.models import LdapConfig
+    from sova.supervisor.coderabbit_quota import QuotaStatus
 
 log = get_logger(component="step.create_pr")
 
@@ -370,7 +372,12 @@ class CreatePRStep(BaseStep):
 
         result = None
         try:
-            result = await poll_until_created(_session_factory, entry_id, timeout_seconds=wait_seconds)
+            result = await poll_until_created(
+                _session_factory,
+                entry_id,
+                timeout_seconds=wait_seconds,
+                on_pending=partial(self._report_queue_wait, ctx, wait_seconds),
+            )
         except QueueEntryMissingError:
             # Not a timeout: the row was deleted under the wait, so nothing is left to cancel and whether the
             # loop created a PR first cannot be read back.
@@ -450,8 +457,8 @@ class CreatePRStep(BaseStep):
         return StepResult(success=False, summary="PR creation timed out in queue", error=error)
 
     @staticmethod
-    async def _next_slot_hint(ctx: ExecutionContext) -> str:
-        """Describe when the CodeRabbit quota next has a free slot, for the queue timeout error."""
+    async def _read_quota(ctx: ExecutionContext) -> QuotaStatus | None:
+        """The CodeRabbit quota, or None when it cannot be read in time. Never raises an ordinary exception."""
         from sova.supervisor.coderabbit_quota import get_quota_status
 
         try:
@@ -459,15 +466,43 @@ class CreatePRStep(BaseStep):
                 asyncio.timeout(_QUEUE_CLEANUP_TIMEOUT_SECONDS),
                 await get_session(project_dir=ctx.project_dir) as session,
             ):
-                quota = await get_quota_status(
+                return await get_quota_status(
                     session,
                     ctx.config.coderabbit_quota,
                     project_slug=ctx.config.github_repo,
                     repo=ctx.config.github_repo,
                     github_user=ctx.config.github_user,
                 )
-        except Exception:  # noqa: BLE001 (a hint must not replace the queue timeout error, whatever the lookup raises)
+        except Exception:  # noqa: BLE001 (only words a message: must not end the wait or replace its error)
             log.warning("step.create_pr.quota_status_failed", exc_info=True)
+            return None
+
+    async def _report_queue_wait(self, ctx: ExecutionContext, wait_seconds: float, entry: dict, elapsed: float) -> None:
+        """Write one progress line for a queue entry that is not finished yet."""
+        from sova.db.models import PRQueueStatus
+
+        progress = f"PR queue poll: {int(elapsed)}s/{int(wait_seconds)}s elapsed"
+        if entry["status"] == PRQueueStatus.CREATING:
+            self._write_heartbeat(ctx, f"{progress}, the PR is being created")
+        else:
+            self._write_heartbeat(ctx, f"{progress}, {await self._queue_wait_reason(ctx)}")
+
+    async def _queue_wait_reason(self, ctx: ExecutionContext) -> str:
+        """Why the queue entry is still pending, for the progress line. An unknown next slot is left out."""
+        quota = await self._read_quota(ctx)
+        if quota is not None and quota.can_create_pr:
+            return "waiting its turn under the CodeRabbit review limit"
+        reason = "waiting for the CodeRabbit review limit"
+        if quota is None or quota.next_available_minutes is None:
+            return reason
+        # A slot due this very moment reads as 0 minutes left while the limit still holds.
+        return f"{reason}, next slot opens in {max(1, math.ceil(quota.next_available_minutes))} min"
+
+    @staticmethod
+    async def _next_slot_hint(ctx: ExecutionContext) -> str:
+        """Describe when the CodeRabbit quota next has a free slot, for the queue timeout error."""
+        quota = await CreatePRStep._read_quota(ctx)
+        if quota is None:
             return "the next free CodeRabbit quota slot could not be determined"
         if quota.can_create_pr:
             return "a CodeRabbit quota slot was free, so the throttle loop is not draining the queue"

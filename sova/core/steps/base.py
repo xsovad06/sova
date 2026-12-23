@@ -11,6 +11,7 @@ Every workflow step inherits from BaseStep and implements:
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from decimal import Decimal
@@ -24,6 +25,9 @@ if TYPE_CHECKING:
     from sova.llm.models import LLMResult
 
 log = get_logger(component="step.base")
+
+# Longest silence inside one poll interval, well under the watchdog's default watchdog.no_output_kill_minutes (25).
+_HEARTBEAT_INTERVAL_SECONDS = 300
 
 
 @dataclass
@@ -130,6 +134,31 @@ class BaseStep(ABC):
         polymorphic-await reason as verify_output() above.
         """
         return self.name in ctx.completed_steps
+
+    @staticmethod
+    def _write_heartbeat(ctx: ExecutionContext, message: str) -> None:
+        """Write a progress line, so the watchdog's no-output check does not read a polling wait as a hang.
+
+        Call it only from the wait loop's own iterations, never from a separate timer: a loop that really hangs
+        must fall silent and be stopped.
+        """
+        if ctx.output_writer is not None:
+            ctx.output_writer.write_line(message)
+
+    async def _sleep_between_polls(
+        self, ctx: ExecutionContext, poll_interval: int, *, label: str, elapsed: int, max_wait: int, progress: str
+    ) -> None:
+        """Sleep one poll interval, with a heartbeat at its start and every ``_HEARTBEAT_INTERVAL_SECONDS`` in it.
+
+        The poll interval is an operator setting with no upper bound, so one heartbeat per poll is not enough to
+        keep a waiting run visibly alive.
+        """
+        slept = 0
+        while slept < poll_interval:
+            self._write_heartbeat(ctx, f"{label}: {elapsed + slept}s/{max_wait}s elapsed, {progress}")
+            chunk = min(poll_interval - slept, _HEARTBEAT_INTERVAL_SECONDS)
+            await asyncio.sleep(chunk)
+            slept += chunk
 
 
 def resolve_fix_attempt_route(ctx: ExecutionContext, task_type: str, attempt: int) -> tuple[str | None, str | None]:
