@@ -75,6 +75,14 @@ Measured (#1695, 2026-12-11): replayed over the 311 commits on main since 2026-1
 - **Docs-only change**: the suite is skipped, but the test files that name a changed doc still run (`scripts/affected_tests.py --files`, fed the paths the detector judged), so a doc that a test caps or checks cannot break main after merge. Without that list, when the selector fails, or when it answers `tests/` (the whole suite), the whole suite runs as `make test-ci`.
 - **Opt-in, real-money targets**: `make test-codex-smoke` (shells out to a real `codex` CLI) and `make test-evaluation` (runs the model-evaluation fixture matrix against a live LLM provider; see `docs/model-selection-architecture.md` section 2.11). Neither is kept out of CI by its marker: CI collects both and each is skipped only by its own env-var `skipif` (`SOVA_CODEX_SMOKE`, `SOVA_EVAL_LIVE`). `make test-py` deselects `evaluation` but not `codex_smoke`, which its own `skipif` handles.
 
+## Re-run and Flake Record on Main
+
+On a push to main, `.github/scripts/rerun-failed-tests.sh` runs the command of `make test-ci` and, when 1 to 5 tests failed, runs only those once more (`pytest tests/ --lf --lfnf=none`, one process, the same warning filters) (#1738). A pull request never re-runs: no job there may write the record, so a pass would hide the flake.
+
+- **Recovered**: the job is green, and each test gets a warning annotation, a job summary line and an entry in the `flaky-tests-py<version>-attempt<n>` artifact, which `main-red-alert` records on the test file's `flaky-test` issue. `coverage.xml` stays the first pass's.
+- **Still red, with no flake recorded**: a test fails again, is skipped or is not found on the re-run; more than 5 failed; a file could not be collected; the session reported a problem outside any test (a shared `/tmp` path changed, a stray `gh` or agent CLI); the first pass is under the coverage floor; or pytest exited with anything but 1. The script runs the recipe `make -n test-ci` prints, because `make` itself turns every pytest exit status into 2.
+- **Fix the flake, not the signal**: never answer a `flaky-test` issue with a retry, a skip or a wider `filterwarnings` ignore.
+
 ## Framework Configuration
 
 ```toml

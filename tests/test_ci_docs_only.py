@@ -2388,6 +2388,30 @@ def run_alert(tmp_path: Path) -> Callable[..., AlertRun]:
     return run
 
 
+class TestReRunOnMain:
+    def test_only_a_push_to_main_re_runs(self, ci_text: str) -> None:
+        """A pull request must run plain `make test-ci`: nothing there may record a flake, so a pass would hide it."""
+        step = _step(ci_text, "python-test", "Run tests")
+        on_main = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        runner = f"${{{{ {on_main} && '.github/scripts/rerun-failed-tests.sh' || 'make test-ci' }}}}"
+        assert step["run"] == f"{runner} ${{{{ !matrix.coverage && 'TEST_CI_COVERAGE=' || '' }}}}"
+        assert "continue-on-error" not in step
+
+    def test_the_flaky_list_is_published_under_the_name_the_alert_job_reads(self, ci_text: str) -> None:
+        steps = _steps(ci_text, "python-test")
+        names = [step.get("name") for step in steps]
+        upload = steps[names.index("Upload the flaky test list")]
+        assert names.index("Upload the flaky test list") == names.index("Run tests") + 1
+        assert upload["if"] == "steps.tests.outputs.flaky == 'true'"
+        attempt_name = "flaky-tests-py${{ matrix.python-version }}-attempt${{ github.run_attempt }}"
+        assert upload["with"]["name"] == attempt_name
+        # A failed upload must not turn a passing suite red and hold merges.
+        assert upload["continue-on-error"] is True
+        assert upload["with"]["path"] == "${{ runner.temp }}/flaky-tests.txt"
+        # A missing list fails the upload step, which shows as an error on the run.
+        assert upload["with"]["if-no-files-found"] == "error"
+
+
 class TestMainRedAlert:
     @pytest.fixture
     def jobs(self, ci_text: str) -> dict:

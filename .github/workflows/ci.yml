@@ -563,11 +563,26 @@ jobs:
       # several others 6 to 7s, and a loaded runner once stretched one to 9.2s.
       # 12s is about 1.5x the slowest; a test that needs more takes
       # `slow(reason=...)` (#1680).
+      # On a push to main rerun-failed-tests.sh runs that same recipe, then
+      # re-runs 1 to 5 failed tests once (#1738). A pull request never does: no
+      # job there may record a flake, so a pass would hide it.
       - name: Run tests
+        id: tests
         if: steps.decide.outputs.code != 'false' || steps.doc-tests.outputs.full == 'true'
         env:
           SOVA_TEST_DURATION_BUDGET: "12"
-        run: make test-ci ${{ !matrix.coverage && 'TEST_CI_COVERAGE=' || '' }}
+        run: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '.github/scripts/rerun-failed-tests.sh' || 'make test-ci' }} ${{ !matrix.coverage && 'TEST_CI_COVERAGE=' || '' }}
+
+      # main-red-alert records each listed test on its issue. Each attempt has its own name, so a re-run cannot replace
+      # a list not yet recorded. A failed upload must not turn a passing suite red: the annotations still name the flakes.
+      - name: Upload the flaky test list
+        if: steps.tests.outputs.flaky == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flaky-tests-py${{ matrix.python-version }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/flaky-tests.txt
+          if-no-files-found: error
 
       # No coverage here: a handful of test files measure nothing worth reporting, and the docs-only marker below
       # tells sonarcloud.yml to reuse the baseline verdict. Exit status 5 means the selected files collect no tests.

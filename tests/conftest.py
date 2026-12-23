@@ -176,6 +176,8 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 # collects them in pytest_testnodedown and reports them in its own pytest_sessionfinish (#1425).
 _WORKER_PROBLEMS_KEY = "sova_session_problems"
 _controller_problems: list[str] = []
+# .github/scripts/rerun-failed-tests.sh re-runs nothing when this cache entry exists.
+_SESSION_PROBLEMS_CACHE_KEY = "sova/session_problems"
 
 
 def _session_problems() -> list[str]:
@@ -217,6 +219,9 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     problems.extend(_controller_problems)
     for problem in dict.fromkeys(problems):
         print(problem)
+    cache = getattr(session.config, "cache", None)
+    if problems and cache is not None:
+        cache.set(_SESSION_PROBLEMS_CACHE_KEY, problems)
     if problems and exitstatus == 0:
         session.exitstatus = 1
 

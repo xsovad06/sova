@@ -214,6 +214,19 @@ class TestSessionProblemsUnderXdist:
         assert session.exitstatus == 1
         assert "worker saw a stray gh" in capsys.readouterr().out
 
+    @pytest.mark.parametrize("problems", [["worker saw a stray gh"], []])
+    def test_the_controller_caches_problems_even_when_a_test_already_failed(
+        self, monkeypatch: pytest.MonkeyPatch, problems: list[str]
+    ) -> None:
+        monkeypatch.setattr(conftest, "_controller_problems", problems)
+        cached: dict = {}
+        session = self._session(None)
+        session.config.cache = type("Cache", (), {"set": staticmethod(cached.__setitem__)})()
+
+        conftest.pytest_sessionfinish(session, 1)
+
+        assert cached == ({"sova/session_problems": problems} if problems else {})
+
     def test_a_clean_session_keeps_its_exit_status(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(conftest, "_controller_problems", [])
         session = self._session(None)
