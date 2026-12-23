@@ -122,7 +122,7 @@ class TestMonitorCIStep:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
             # elapsed is now measured via time.monotonic() (#1175 finding 6), so a
             # loop that never completes on its own needs a fake clock that actually
             # advances past max_wait, or mocking out asyncio.sleep leaves real wall
@@ -173,7 +173,7 @@ class TestMonitorCIStep:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_sha_checks,
             patch("sova.git.pr.run", new_callable=AsyncMock, side_effect=fake_run) as mock_run,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
         ):
             mock_sha_checks.return_value = []
             result = await step.execute(ctx)
@@ -207,7 +207,7 @@ class TestMonitorCIStep:
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
             patch("sova.core.steps.monitor_ci.sha_has_workflow_runs", new_callable=AsyncMock) as mock_runs,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
             patch("sova.core.steps.monitor_ci.time.monotonic", side_effect=[0, 10, 20]),
         ):
             mock_checks.return_value = []
@@ -237,7 +237,7 @@ class TestMonitorCIStep:
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
             patch("sova.core.steps.monitor_ci.sha_has_workflow_runs", new_callable=AsyncMock) as mock_runs,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
             patch("sova.core.steps.monitor_ci.time.monotonic", side_effect=[0, 10, 20]),
         ):
             mock_checks.return_value = []
@@ -279,7 +279,7 @@ class TestMonitorCIStep:
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
             patch("sova.core.steps.monitor_ci.sha_has_workflow_runs", new_callable=AsyncMock) as mock_runs,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
             patch("sova.core.steps.monitor_ci.time.monotonic", side_effect=itertools.count(0, 30)),
         ):
             mock_checks.return_value = [excluded]
@@ -320,7 +320,7 @@ class TestMonitorCIStep:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.sha_has_workflow_runs", new_callable=AsyncMock) as mock_runs,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.side_effect = [[excluded], [excluded, failing]]
             result = await step.execute(ctx)
@@ -348,7 +348,7 @@ class TestMonitorCIStep:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
             patch("sova.core.steps.monitor_ci.time.monotonic", side_effect=[0, 10, 20]),
         ):
             mock_checks.return_value = []
@@ -391,7 +391,7 @@ class TestMonitorCIStep:
                 new_callable=AsyncMock,
                 return_value=True,
             ) as mock_runs,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
             patch("sova.core.steps.monitor_ci.time.monotonic", side_effect=[0, 0, 10, 10, 20]),
         ):
             result = await step.execute(ctx)
@@ -444,7 +444,7 @@ class TestMonitorCIStep:
         with (
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             # No checks on first poll, then checks appear
             mock_checks.side_effect = [[], [check]]
@@ -467,7 +467,7 @@ class TestMonitorCIStep:
         with (
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.side_effect = [None, None, [passed_check]]
             result = await step.execute(ctx)
@@ -488,7 +488,7 @@ class TestMonitorCIStep:
         with (
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
             patch("sova.core.steps.monitor_ci.time.monotonic", side_effect=[0, 10, 20]),
         ):
             mock_checks.return_value = None
@@ -563,7 +563,7 @@ class TestMonitorCIStep:
                 new_callable=AsyncMock,
                 return_value="differentsha789",
             ),
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
         ):
             result = await step.execute(ctx)
 
@@ -607,7 +607,7 @@ class TestMonitorCIStep:
                 return_value="newsha789",
             ),
             patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
             # start_time=0; rebind resets grace_start=60 and elapsed=60; the
             # next empty-checks grace check reads 65-60=5s since reset (well
             # under the 50s grace period) even though overall elapsed is 60s
@@ -757,7 +757,7 @@ class TestMonitorCIStep:
         with (
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             # Resume check returns incomplete, then normal poll returns passed
             mock_checks.side_effect = [[incomplete], [passed]]
@@ -806,7 +806,7 @@ class TestMonitorCIStep:
         with (
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.side_effect = [[incomplete], [passed]]
             result = await step.execute(ctx)
@@ -853,7 +853,7 @@ class TestMonitorCIStep:
                 new_callable=AsyncMock,
                 side_effect=UnknownCommitError("GitHub has no record of commit deadbeef0000"),
             ) as mock_checks,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
         ):
             result = await step.execute(ctx)
 
@@ -886,7 +886,7 @@ class TestMonitorCIStep:
                 new_callable=AsyncMock,
                 side_effect=[UnknownCommitError("transient"), [passed_check]],
             ) as mock_checks,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
         ):
             # Autouse fixture stubs get_pr_head_sha to "abc123def456", matching
             # expected_sha, so the cross-check confirms the commit exists.
@@ -923,7 +923,7 @@ class TestMonitorCIStep:
                 new_callable=AsyncMock,
                 return_value="",
             ),
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
         ):
             result = await step.execute(ctx)
 
@@ -957,7 +957,7 @@ class TestMonitorCIStep:
                 new_callable=AsyncMock,
                 return_value=[cancelled_check],
             ),
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             result = await step.execute(ctx)
 
@@ -992,8 +992,44 @@ class TestMonitorCIStep:
         assert result.success
         assert "2 CI checks passed" in result.summary
 
+    async def test_a_long_poll_interval_never_leaves_the_run_silent(self, tmp_path: Path) -> None:
+        """ci.poll_interval has no upper bound, so one line per poll could outlast the watchdog's no-output limit."""
+        from sova.core.steps.monitor_ci import MonitorCIStep
+
+        config = ProjectConfig()
+        config.ci.poll_interval = 1800
+        config.ci.max_wait = 3600
+        ctx = _make_ctx(tmp_path, pr_number=10, config=config)
+        ctx.output_writer = MagicMock()
+        step = MonitorCIStep()
+        running = MagicMock(is_completed=False, is_passed=False, is_failed=False)
+        running.name = "build"
+        passed = MagicMock(is_completed=True, is_passed=True, is_failed=False)
+        passed.name = "build"
+
+        with (
+            patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
+            patch(
+                "sova.core.steps.monitor_ci.get_ci_checks_for_sha",
+                new_callable=AsyncMock,
+                side_effect=[None, [running], [passed]],
+            ),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        ):
+            result = await step.execute(ctx)
+
+        assert result.success
+        sleeps = [call.args[0] for call in mock_sleep.await_args_list]
+        assert max(sleeps) <= 300
+        assert sum(sleeps) == 2 * config.ci.poll_interval
+        lines = [call.args[0] for call in ctx.output_writer.write_line.call_args_list]
+        assert len(lines) == len(sleeps)
+        assert all(line.startswith("CI poll: ") for line in lines)
+
 
 # ---------------------------------------------------------------------------
+
+
 class TestCheckExistingCI:
     """Tests for MonitorCIStep._check_existing_ci fast path."""
 
@@ -1063,7 +1099,7 @@ class TestCheckExistingCI:
         passed.name = "CI"
         with (
             patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.side_effect = [[running], [passed]]
             result = await step.execute(ctx)
@@ -1126,7 +1162,7 @@ class TestCheckExistingCI:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_sha_checks,
             patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
             patch("sova.core.steps.monitor_ci.time.monotonic", side_effect=[0, 10, 20]),
         ):
             mock_pr_checks.side_effect = [[], [in_flight]]
@@ -1151,7 +1187,7 @@ class TestCheckExistingCI:
         passed.name = "CI"
         with (
             patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.side_effect = [None, [passed]]
             result = await step.execute(ctx)
@@ -1209,7 +1245,7 @@ class TestCheckExistingCI:
             patch("sova.core.steps.monitor_ci.get_ci_checks", new_callable=AsyncMock) as mock_pr_checks,
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_sha_checks,
             patch("sova.core.steps.monitor_ci.sha_has_workflow_runs", new_callable=AsyncMock) as mock_runs,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_pr_checks.return_value = [excluded]
             mock_sha_checks.side_effect = [[excluded], [excluded, failing]]
@@ -1441,7 +1477,7 @@ class TestMonitorCIFixLoop:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock) as mock_logs,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.side_effect = [
                 [failed_check],  # initial poll
@@ -1479,7 +1515,7 @@ class TestMonitorCIFixLoop:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock) as mock_logs,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.side_effect = [
                 [failed_check],  # initial poll
@@ -1529,7 +1565,7 @@ class TestMonitorCIFixLoop:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock) as mock_logs,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.side_effect = [
                 [failed_check],  # initial poll
@@ -1580,7 +1616,7 @@ class TestMonitorCIFixLoop:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock) as mock_logs,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.return_value = [failed_check]
             mock_logs.return_value = "ERROR: persistent failure"
@@ -1623,7 +1659,7 @@ class TestMonitorCIFixLoop:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock) as mock_logs,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.return_value = [failed_check]
             mock_logs.return_value = "ERROR: persistent failure"
@@ -1665,7 +1701,7 @@ class TestMonitorCIFixLoop:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock) as mock_logs,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.return_value = [failed_check]
             mock_logs.return_value = "ERROR: persistent failure"
@@ -1715,7 +1751,7 @@ class TestMonitorCIFixLoop:
         with (
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.return_value = [failed_check]
             result = await step.execute(ctx)
@@ -1738,7 +1774,7 @@ class TestMonitorCIFixLoop:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock, return_value="error"),
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.return_value = [failed_check]
 
@@ -1779,7 +1815,7 @@ class TestMonitorCIFixLoop:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock, return_value="error"),
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.return_value = [failed_check]
 
@@ -1810,7 +1846,7 @@ class TestMonitorCIFixLoop:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as mock_checks,
             patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock) as mock_logs,
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
         ):
             mock_checks.side_effect = [[failed_check], [passed_check]]
             mock_logs.return_value = ""
@@ -2133,7 +2169,7 @@ class TestMonitorCIBatchedExternalFindings:
             patch.object(step, "_get_local_head_sha", new_callable=AsyncMock, return_value="abc123def456"),
             patch("sova.core.steps.monitor_ci.get_ci_checks_for_sha", new_callable=AsyncMock) as checks,
             patch("sova.core.steps.monitor_ci.get_ci_failure_logs", new_callable=AsyncMock, return_value="ERROR"),
-            patch("sova.core.steps.monitor_ci.asyncio.sleep", new_callable=AsyncMock),
+            patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock),
             patch("sova.core.steps.monitor_ci.batches_into_sonarcloud", return_value=batched),
             patch("sova.core.steps.monitor_ci.collect_batch", new_callable=AsyncMock, **collect_kwargs) as collect,
             patch("sova.adapters.external_reviews.resolve_coderabbit_threads", new_callable=AsyncMock) as resolve,

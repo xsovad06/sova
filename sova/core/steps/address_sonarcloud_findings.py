@@ -16,7 +16,6 @@ reports on the head commit it proceeds without waiting out the full timeout.
 
 from __future__ import annotations
 
-import asyncio
 import time
 from dataclasses import dataclass
 from decimal import Decimal
@@ -508,7 +507,8 @@ class AddressSonarCloudFindingsStep(AddressExternalFindingsStep):
         check_name = _CHECK_NAMES[SONARCLOUD_SOURCE]
         ext = ctx.config.external_reviews
         grace = ctx.config.ci.no_checks_grace_period
-        deadline = time.monotonic() + ext.timeout * 60
+        max_wait = ext.timeout * 60
+        start_time = time.monotonic()
         settled_since: float | None = None
 
         while True:
@@ -522,9 +522,18 @@ class AddressSonarCloudFindingsStep(AddressExternalFindingsStep):
             if verdict is not None:
                 return verdict
 
-            if time.monotonic() >= deadline:
+            elapsed = time.monotonic() - start_time
+            if elapsed >= max_wait:
                 return SonarAnalysis.TIMED_OUT
-            await asyncio.sleep(ext.poll_interval)
+            progress = "fetch failed (retrying)" if checks is None else "analysis not finished yet"
+            await self._sleep_between_polls(
+                ctx,
+                ext.poll_interval,
+                label="SonarCloud poll",
+                elapsed=int(elapsed),
+                max_wait=max_wait,
+                progress=progress,
+            )
 
     async def _handled_tool_ids(self, ctx: ExecutionContext) -> set[str]:
         """SonarCloud issue keys an agent was already given on this PR.

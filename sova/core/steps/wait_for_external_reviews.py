@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-
 from sova.adapters.external_reviews import ExternalCheckStatus, get_check_statuses
 from sova.core.context import ExecutionContext
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
@@ -56,6 +54,7 @@ class WaitForExternalReviewsStep(BaseStep):
 
             if statuses is None:
                 log.warning("step.wait_external_reviews.poll_failed", pr=ctx.pr_number, elapsed=elapsed)
+                progress = "could not read check status (retrying)"
             else:
                 pending = [s.name for s in statuses if not s.completed]
                 log.debug(
@@ -63,7 +62,10 @@ class WaitForExternalReviewsStep(BaseStep):
                     pending=pending,
                     elapsed=elapsed,
                 )
-            await asyncio.sleep(poll_interval)
+                progress = f"waiting for {', '.join(pending)}" if pending else "no review checks registered yet"
+            await self._sleep_between_polls(
+                ctx, poll_interval, label="External review poll", elapsed=elapsed, max_wait=max_wait, progress=progress
+            )
             elapsed += poll_interval
 
         if statuses is None:

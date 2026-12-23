@@ -257,6 +257,7 @@ async def poll_until_created(
     entry_id: int,
     *,
     timeout_seconds: float = 3600,
+    on_pending: Callable[[dict, float], Awaitable[None]] | None = None,
 ) -> dict | None:
     """Poll a queue entry until it reaches a terminal status.
 
@@ -267,8 +268,14 @@ async def poll_until_created(
     other way out of the wait too (step deadline, cancellation), and a
     ``creating`` entry must not be marked failed under a ``gh pr create`` that
     may still succeed.
+
+    *on_pending* is awaited after every poll that finds the entry unfinished, with its status dict and the
+    seconds waited so far. It only reports: an exception it raises is logged and the wait goes on. It is not
+    called once the wait has run out, and is cancelled at the deadline, so a report never delays the caller's
+    cleanup past it.
     """
-    deadline = time.monotonic() + timeout_seconds
+    started = time.monotonic()
+    deadline = started + timeout_seconds
     while time.monotonic() < deadline:
         # Never sleep past the deadline: the wait is sized to leave the caller time to clean up.
         await asyncio.sleep(min(_POLL_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic())))
@@ -278,6 +285,13 @@ async def poll_until_created(
             raise QueueEntryMissingError(entry_id)
         if status["status"] in (PRQueueStatus.CREATED, PRQueueStatus.FAILED, PRQueueStatus.CANCELLED):
             return status
+        remaining = deadline - time.monotonic()
+        if on_pending is not None and remaining > 0:
+            try:
+                async with asyncio.timeout(remaining):
+                    await on_pending(status, time.monotonic() - started)
+            except Exception:  # noqa: BLE001 (no error from a progress report may end the wait)
+                log.warning("pr_throttle.on_pending_failed", entry_id=entry_id, exc_info=True)
     return None
 
 

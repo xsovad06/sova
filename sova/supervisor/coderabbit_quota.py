@@ -337,12 +337,16 @@ def start_background_sync(
 
 async def _refresh_star_count(repo: str, *, github_user: str = "") -> None:
     """Read *repo*'s star count into the cache. A failed read clears it: unknown, never a stale larger count."""
-    stars = await _fetch_star_count(repo, github_user=github_user)
-    _stars_attempted[repo] = time.monotonic()
-    if stars is None:
-        _stars_cache.pop(repo, None)
-    else:
-        _stars_cache[repo] = stars
+    stars: int | None = None
+    try:
+        stars = await _fetch_star_count(repo, github_user=github_user)
+    finally:
+        # Also when a caller's timeout cancels the read: a hung GitHub must back off and clear like a failing one.
+        _stars_attempted[repo] = time.monotonic()
+        if stars is None:
+            _stars_cache.pop(repo, None)
+        else:
+            _stars_cache[repo] = stars
 
 
 async def _fetch_star_count(repo: str, *, github_user: str = "") -> int | None:

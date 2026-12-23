@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from collections.abc import AsyncIterator
-from datetime import datetime, timedelta, timezone
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone, tzinfo
+from itertools import pairwise
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -864,6 +866,97 @@ class TestPollUntilCreated:
                 await poll_until_created(_session_factory, 999, timeout_seconds=5)
         assert excinfo.value.entry_id == 999
 
+    @pytest.mark.parametrize("error", [None, RuntimeError("report failed")], ids=["reports", "raises"])
+    async def test_on_pending_runs_once_per_unfinished_poll_and_never_ends_the_wait(
+        self, error: Exception | None
+    ) -> None:
+        from sova.db.session import get_session
+        from sova.supervisor.pr_throttle import poll_until_created
+
+        run_id = await _create_task_run()
+        entry_id = await _enqueue_entry(run_id)
+        seen: list[str] = []
+
+        async def _session_factory() -> AsyncSession:
+            return await get_session()
+
+        async def _on_pending(entry: dict, elapsed: float) -> None:
+            assert elapsed > 0
+            seen.append(entry["status"])
+            await _set_entry_status(run_id, "creating" if len(seen) == 1 else "created", pr_number=5)
+            if error is not None:
+                raise error
+
+        with patch("sova.supervisor.pr_throttle._POLL_INTERVAL_SECONDS", 0.01):
+            result = await poll_until_created(_session_factory, entry_id, timeout_seconds=5, on_pending=_on_pending)
+
+        assert result is not None
+        assert result["pr_number"] == 5
+        assert seen == ["pending", "creating"]  # the finished poll reports nothing
+
+    async def test_no_report_once_the_wait_has_run_out(self) -> None:
+        from sova.db.session import get_session
+        from sova.supervisor.pr_throttle import poll_until_created
+
+        entry_id = await _enqueue_entry(await _create_task_run())
+        on_pending = AsyncMock()
+
+        async def _session_factory() -> AsyncSession:
+            return await get_session()
+
+        # The only poll sleeps right up to the deadline, so no wait is left to report on.
+        with patch("sova.supervisor.pr_throttle._POLL_INTERVAL_SECONDS", 3600):
+            result = await poll_until_created(_session_factory, entry_id, timeout_seconds=0.2, on_pending=on_pending)
+
+        assert result is None
+        on_pending.assert_not_awaited()
+
+    async def test_a_report_is_cut_off_at_the_deadline(self) -> None:
+        from sova.db.session import get_session
+        from sova.supervisor.pr_throttle import poll_until_created
+
+        entry_id = await _enqueue_entry(await _create_task_run())
+        cut_off = asyncio.Event()
+
+        async def _session_factory() -> AsyncSession:
+            return await get_session()
+
+        async def _hang(_entry: dict, _elapsed: float) -> None:
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                cut_off.set()
+                raise
+
+        with patch("sova.supervisor.pr_throttle._POLL_INTERVAL_SECONDS", 0.01):
+            wait = poll_until_created(_session_factory, entry_id, timeout_seconds=0.5, on_pending=_hang)
+            assert await asyncio.wait_for(wait, timeout=5) is None
+
+        assert cut_off.is_set()
+
+    async def test_cancellation_inside_on_pending_propagates(self) -> None:
+        from sova.db.session import get_session
+        from sova.supervisor.pr_throttle import poll_until_created
+
+        entry_id = await _enqueue_entry(await _create_task_run())
+        reporting = asyncio.Event()
+
+        async def _session_factory() -> AsyncSession:
+            return await get_session()
+
+        async def _hang(_entry: dict, _elapsed: float) -> None:
+            reporting.set()
+            await asyncio.sleep(3600)
+
+        with patch("sova.supervisor.pr_throttle._POLL_INTERVAL_SECONDS", 0.01):
+            task = asyncio.create_task(
+                poll_until_created(_session_factory, entry_id, timeout_seconds=60, on_pending=_hang)
+            )
+            await asyncio.wait_for(reporting.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
     async def test_zero_timeout_returns_without_polling(self) -> None:
         from sova.supervisor.pr_throttle import poll_until_created
 
@@ -953,6 +1046,145 @@ class TestNextSlotHint:
         ):
             hint = await CreatePRStep._next_slot_hint(_throttle_ctx(tmp_path))
         assert hint == "the next free CodeRabbit quota slot could not be determined"
+
+
+class TestQueueWaitReason:
+    """The progress line names the CodeRabbit limit, and gives a countdown only when there is one."""
+
+    @pytest.mark.parametrize(
+        ("can_create", "minutes", "expected"),
+        [
+            (True, None, "waiting its turn under the CodeRabbit review limit"),
+            (False, None, "waiting for the CodeRabbit review limit"),
+            (False, 11.2, "waiting for the CodeRabbit review limit, next slot opens in 12 min"),
+            (False, 0.0, "waiting for the CodeRabbit review limit, next slot opens in 1 min"),
+        ],
+    )
+    async def test_describes_the_wait(
+        self, tmp_path: Path, can_create: bool, minutes: float | None, expected: str
+    ) -> None:
+        from sova.core.steps.create_pr import CreatePRStep
+
+        quota = MagicMock(can_create_pr=can_create, next_available_minutes=minutes)
+        with (
+            patch("sova.core.steps.create_pr.get_session", new_callable=AsyncMock, return_value=_mock_session()),
+            patch("sova.supervisor.coderabbit_quota.get_quota_status", new_callable=AsyncMock, return_value=quota),
+        ):
+            assert await CreatePRStep()._queue_wait_reason(_throttle_ctx(tmp_path)) == expected
+
+    async def test_hung_quota_lookup_is_bounded_and_leaves_the_estimate_out(self, tmp_path: Path) -> None:
+        from sova.core.steps.create_pr import CreatePRStep
+
+        async def _hang(*_args: object, **_kwargs: object) -> None:
+            await asyncio.sleep(3600)
+
+        with (
+            patch("sova.core.steps.create_pr._QUEUE_CLEANUP_TIMEOUT_SECONDS", 0.05),
+            patch("sova.core.steps.create_pr.get_session", new_callable=AsyncMock, return_value=_mock_session()),
+            patch("sova.supervisor.coderabbit_quota.get_quota_status", side_effect=_hang),
+        ):
+            reason = await asyncio.wait_for(CreatePRStep()._queue_wait_reason(_throttle_ctx(tmp_path)), timeout=5)
+        assert reason == "waiting for the CodeRabbit review limit"
+
+
+class _FakeClock:
+    """Stands in for the wall clock, the monotonic clock and ``asyncio.sleep`` of the code under test."""
+
+    def __init__(self, on_sleep: Callable[[], Awaitable[None]]) -> None:
+        self.start = datetime.now(timezone.utc)
+        self.elapsed = 0.0
+        self._on_sleep = on_sleep
+
+    @property
+    def now(self) -> datetime:
+        return self.start + timedelta(seconds=self.elapsed)
+
+    async def sleep(self, seconds: float) -> None:
+        self.elapsed += seconds
+        await self._on_sleep()
+
+    @contextmanager
+    def installed(self) -> Iterator[None]:
+        clock = self
+
+        class _Datetime(datetime):
+            @classmethod
+            def now(cls, tz: tzinfo | None = None) -> datetime:
+                return clock.now.astimezone(tz)
+
+        # The names in each module, not the shared modules' attributes: the event loop needs the real clock.
+        with (
+            patch("sova.supervisor.pr_throttle.time", SimpleNamespace(monotonic=lambda: self.elapsed, time=time.time)),
+            patch("sova.supervisor.pr_throttle.asyncio", SimpleNamespace(sleep=self.sleep, timeout=asyncio.timeout)),
+            patch("sova.core.output.datetime", _Datetime),
+        ):
+            yield
+
+
+class TestQueueWaitKeepsTheWatchdogQuiet:
+    @pytest.mark.parametrize("quota_fails", [False, True], ids=["quota_read", "quota_lookup_fails"])
+    async def test_wait_longer_than_the_kill_threshold_is_not_read_as_a_hang(
+        self, tmp_path: Path, quota_fails: bool
+    ) -> None:
+        """The real step, poll loop, output table and watchdog check, with only the clock replaced."""
+        from sova.config.models import WatchdogConfig
+        from sova.core.output import OutputWriter, read_lines
+        from sova.core.steps.create_pr import CreatePRStep
+        from sova.db.session import get_session
+        from sova.supervisor.coderabbit_quota import get_quota_status
+        from sova.supervisor.watchdog import AgentWatchdog, _as_utc
+
+        config = WatchdogConfig()
+        watchdog = AgentWatchdog(config, tmp_path)
+        run_id = await _create_task_run()
+        await _exhaust_free_plan_quota()
+        writer = OutputWriter(tmp_path, run_id)
+        run = MagicMock(id=run_id, issue_number="42", current_step="create_pr")
+        findings = []
+
+        async def _watchdog_scan() -> None:
+            """What the watchdog sees at the end of each sleep; the PR is created 10 minutes past the threshold."""
+            await writer.flush()
+            async with await get_session() as session:
+                last = (await watchdog._get_last_output_times(session, [run_id])).get(run_id)
+            baseline = clock.start if last is None else _as_utc(last)
+            findings.append(watchdog._check_no_output(run, (clock.now - baseline).total_seconds() / 60))
+            if clock.elapsed >= (config.no_output_kill_minutes + 10) * 60:
+                await _set_entry_status(run_id, "created", pr_number=9)
+
+        clock = _FakeClock(_watchdog_scan)
+        ctx = _throttle_ctx(tmp_path, task_run_id=run_id)
+        ctx.output_writer = writer
+        lookup = AsyncMock(side_effect=OSError("disk") if quota_fails else get_quota_status)
+        with clock.installed(), patch("sova.supervisor.coderabbit_quota.get_quota_status", lookup):
+            result = await CreatePRStep()._create_pr_throttled(ctx, "title", "body")
+        await writer.close()
+
+        assert result.success is True
+        assert clock.elapsed > config.no_output_kill_minutes * 60
+        assert [f for f in findings if f is not None] == []
+        lines, times, _total = await read_lines(tmp_path, run_id)
+        assert all("CodeRabbit review limit" in line for line in lines)
+        assert all(("next slot opens in" in line) is not quota_fails for line in lines)
+        stamps = [clock.start, *(_as_utc(stamp) for stamp in times if stamp is not None), clock.now]
+        assert max(b - a for a, b in pairwise(stamps)) <= timedelta(minutes=5)
+
+    async def test_an_entry_being_created_is_not_reported_as_waiting_for_the_limit(self, tmp_path: Path) -> None:
+        from sova.core.steps.create_pr import CreatePRStep
+
+        run_id = await _create_task_run()
+        ctx = _throttle_ctx(tmp_path, task_run_id=run_id)
+
+        async def _advance() -> None:
+            await _set_entry_status(run_id, "creating" if clock.elapsed < 60 else "created", pr_number=9)
+
+        clock = _FakeClock(_advance)
+        with clock.installed():
+            result = await CreatePRStep()._create_pr_throttled(ctx, "title", "body")
+        assert result.success is True
+        assert [call.args[0] for call in ctx.output_writer.write_line.call_args_list] == [
+            "PR queue poll: 30s/3600s elapsed, the PR is being created"
+        ]
 
 
 class TestCreatePRStepThrottledInternals:

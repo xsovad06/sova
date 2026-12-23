@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -96,7 +96,7 @@ def _patched(
         patch(f"{_MODULE}._head_sha", new_callable=AsyncMock, return_value=_HEAD),
         patch(f"{_MODULE}.get_pr_head_sha", new_callable=AsyncMock, return_value=_HEAD) as pr_head,
         patch(f"{_MODULE}.get_ci_checks_for_sha", new_callable=AsyncMock, side_effect=polls) as get_checks,
-        patch(f"{_MODULE}.asyncio.sleep", new_callable=AsyncMock) as sleep,
+        patch("sova.core.steps.base.asyncio.sleep", new_callable=AsyncMock) as sleep,
         patch(
             f"{_MODULE}.fetch_sonarcloud_issues",
             new_callable=AsyncMock,
@@ -195,11 +195,27 @@ class TestWaitForAnalysis:
         assert analysis == SonarAnalysis.PASSED
         assert mocks["get_checks"].await_count == 3
 
-    async def test_failed_lookup_is_retried(self) -> None:
-        with _patched(checks=[None, [_check(_SONAR)]]):
-            analysis = await AddressSonarCloudFindingsStep()._wait_for_analysis(_ctx())
+    async def test_waiting_polls_write_a_progress_line(self) -> None:
+        """A failed lookup is retried, and each poll that keeps waiting shows the watchdog a live run."""
+        writer = MagicMock()
+        with _patched(checks=[None, [_check(_SONAR, done=False)], [_check(_SONAR)]]):
+            analysis = await AddressSonarCloudFindingsStep()._wait_for_analysis(_ctx(output_writer=writer))
 
         assert analysis == SonarAnalysis.PASSED
+        lines = [call.args[0] for call in writer.write_line.call_args_list]
+        assert len(lines) == 2
+        assert "fetch failed (retrying)" in lines[0]
+        assert "analysis not finished yet" in lines[1]
+
+    async def test_long_poll_interval_never_leaves_the_run_silent(self) -> None:
+        writer = MagicMock()
+        ctx = _ctx(_ext(poll_interval=650), output_writer=writer)
+        with _patched(checks=[[_check(_SONAR, done=False)], [_check(_SONAR)]]) as mocks:
+            analysis = await AddressSonarCloudFindingsStep()._wait_for_analysis(ctx)
+
+        assert analysis == SonarAnalysis.PASSED
+        assert [call.args[0] for call in mocks["sleep"].await_args_list] == [300, 300, 50]
+        assert writer.write_line.call_count == 3
 
     async def test_failed_check_reads_as_failed(self) -> None:
         with _patched(checks=[[_check(_SONAR, conclusion=CheckConclusion.FAILURE)]]):
