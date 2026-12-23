@@ -492,12 +492,15 @@ class TestMerge:
         assert gh.merge_args == []
 
     def test_the_alert_title_and_label_match_ci(self) -> None:
-        """The hold looks for the issue ci.yml's main-red-alert job opens: the two must name it alike."""
-        alert = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
-        job = alert["jobs"]["main-red-alert"]
-        assert job["env"]["ISSUE_TITLE"] == pr_phases.RED_MAIN_ISSUE_TITLE
-        script = job["steps"][0]["run"]
-        assert f'--label "{pr_phases.RED_MAIN_ISSUE_LABEL}"' in script
+        """The hold looks for the issue the main-red-alert job's script opens: the two must name it alike."""
+        github = REPO_ROOT / ".github"
+        job = yaml.safe_load((github / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]["main-red-alert"]
+        script = (github / "scripts" / "main-red-alert.sh").read_text(encoding="utf-8")
+        assert f'readonly ALERT_TITLE="{pr_phases.RED_MAIN_ISSUE_TITLE}"' in script
+        assert f'readonly ALERT_LABEL="{pr_phases.RED_MAIN_ISSUE_LABEL}"' in script
+        assert any("main-red-alert.sh report" in step.get("run", "") for step in job["steps"])
+        create = script[script.index('gh issue create --title "$ALERT_TITLE"') :].split("return", 1)[0]
+        assert '--label "$ALERT_LABEL"' in create
         assert "refs/heads/" + pr_phases.RED_MAIN_BRANCH in job["if"]
 
     async def test_merges_only_at_the_gated_head(self, monkeypatch, tmp_path: Path) -> None:
