@@ -554,7 +554,7 @@ async def resolve_base(cwd: Path, *, env: dict[str, str] | None) -> str:
 
 
 # The branch ci.yml's main-red-alert job watches, and the exact title of the one issue it keeps open while that branch
-# is red (`ISSUE_TITLE` there; tests/test_sova_pr_phases.py checks the two agree). It lists open issues by this label,
+# is red (main-red-alert.sh; tests/test_sova_pr_phases.py checks the two agree). It lists open issues by this label,
 # never by --search, whose index lags behind a just-created issue.
 RED_MAIN_BRANCH = "main"
 RED_MAIN_ISSUE_TITLE = "main is red: CI failed on a push to main"

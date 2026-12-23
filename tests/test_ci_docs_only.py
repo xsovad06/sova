@@ -49,12 +49,16 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 import yaml
 
 from sova.commands.catalog import get_canonical_dir
+from sova.git.pr_phases import RED_MAIN_ISSUE_LABEL, RED_MAIN_ISSUE_TITLE
 
 REPO_ROOT = Path(__file__).parent.parent
 
@@ -1069,11 +1073,8 @@ class TestCIWorkflowGate:
         assert f"github.event_name == 'push' && github.ref == 'refs/heads/main' && '{main_legs}'" in block
         # Every other event (a pull request) keeps a single leg, and that leg still measures coverage.
         assert '|| \'[{"python-version":"3.12","coverage":true}]\'' in block
-        # A failing leg on main has to reach the alert: the alert needs this job and fires on any needed failure.
-        alert = yaml.safe_load(ci_text)["jobs"]["main-red-alert"]
-        assert "python-test" in alert["needs"]
-        assert "contains(needs.*.result, 'failure')" in alert["if"]
-        assert "github.ref == 'refs/heads/main'" in alert["if"]
+        # A failing leg on main has to reach the alert, which reads the result of every job it needs.
+        assert "python-test" in yaml.safe_load(ci_text)["jobs"]["main-red-alert"]["needs"]
 
 
 # ---------------------------------------------------------------------------
@@ -2234,7 +2235,157 @@ class TestIngestReviewFallsThroughOnNoFindings:
 # main-red-alert: one tracking issue per red main (issue #1188)
 # ---------------------------------------------------------------------------
 
-ALERT_TITLE = "main is red: CI failed on a push to main"
+ALERT_SCRIPT = REPO_ROOT / ".github" / "scripts" / "main-red-alert.sh"
+THIS_SHA = "a" * 40
+EARLIER_SHA = "b" * 40
+OTHER_SHA = "c" * 40
+ALERT_RUN_URL = "https://example.test/o/r/actions/runs/1/attempts/2"
+FLAKY_ID = "tests/test_a.py::TestA::test_x[1]"
+
+# A `gh` that keeps issues in a JSON file, so a second lookup sees what an earlier call wrote. It logs every call and
+# applies --jq with the real jq, which exercises the script's filters.
+FAKE_GH = """\
+import json, os, pathlib, subprocess, sys
+
+args = sys.argv[1:]
+state_file = pathlib.Path(os.environ["FAKE_GH_STATE"])
+state = json.loads(state_file.read_text(encoding="utf-8"))
+state["calls"].append(args)
+
+
+def values(flag):
+    return [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == flag]
+
+
+def finish(payload=None):
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    if payload is not None:
+        jq = values("--jq")
+        if jq:
+            sys.exit(subprocess.run(["jq", "-r", jq[0]], input=json.dumps(payload), text=True).returncode)
+        print(json.dumps(payload))
+    sys.exit(0)
+
+
+command = " ".join(args[:2]) if args[0] != "api" else "api " + [a for a in args[1:] if a.startswith("repos/")][0]
+if any(command.startswith(prefix) for prefix in state["fail"]):
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit("gh: simulated failure")
+issue = next((i for i in state["issues"] if str(i["number"]) == args[2]), None) if args[0] == "issue" else None
+if command == "issue list":
+    # The search index lags: only a label listing sees an issue created a moment ago.
+    assert "--search" not in args and values("--state") == ["open"] and values("--limit") == ["200"], args
+    labels = set(values("--label"))
+    finish([i for i in state["issues"] if i["state"] == "OPEN" and labels <= {n["name"] for n in i["labels"]}])
+if command == "issue view":
+    finish(issue)
+if command == "issue create":
+    labels = [{"name": name} for name in values("--label")]
+    new = {"title": values("--title")[0], "body": values("--body")[0], "labels": labels}
+    state["issues"].append({"number": 100 + len(state["issues"]), "state": "OPEN", "comments": [], **new})
+elif command == "issue comment":
+    issue["comments"].append({"author": {"login": "github-actions"}, "body": values("--body")[0]})
+    if state["closed_meanwhile"]:
+        issue["state"] = "CLOSED"
+elif command == "issue close":
+    issue["comments"].extend({"author": {"login": "github-actions"}, "body": body} for body in values("--comment"))
+    issue["state"] = "CLOSED"
+elif command == "issue reopen":
+    issue["state"] = "OPEN"
+elif command == "issue edit":
+    kept = [n for n in issue["labels"] if n["name"] not in values("--remove-label")]
+    issue["labels"] = kept + [{"name": name} for name in values("--add-label")]
+elif command.startswith("api repos/o/r/compare/"):
+    status = state["compare"]
+    if isinstance(status, dict):
+        status = status[command.split("compare/")[1].split("...")[0]]
+    finish({"status": status})
+elif command.startswith("api repos/o/r/actions/runs/1/artifacts"):
+    finish({"artifacts": [{"name": name} for name in ["coverage-xml", *state["artifacts"]]]})
+elif command == "run download":
+    target = pathlib.Path(values("--dir")[0])
+    target.mkdir(parents=True, exist_ok=True)
+    ids = state["artifacts"][values("--name")[0]]
+    (target / "flaky-tests.txt").write_text("".join(f"{i}\\n" for i in ids), encoding="utf-8")
+else:
+    sys.exit(f"unexpected gh call: {args}")
+finish()
+"""
+
+
+def _comment(body: str, login: str = "github-actions") -> dict:
+    return {"author": {"login": login}, "body": body}
+
+
+def _issue(number: int, title: str, *, body: str = "", comments: tuple[str, ...] = (), labels: tuple[str, ...]) -> dict:
+    return {
+        "number": number,
+        "title": title,
+        "body": body,
+        "state": "OPEN",
+        "labels": [{"name": name} for name in labels],
+        "comments": [_comment(comment) for comment in comments],
+    }
+
+
+def _alert_issue(*commits: str, title: str = RED_MAIN_ISSUE_TITLE) -> dict:
+    """An alert issue whose body, then comments, record *commits* in the script's own format."""
+    records = [f"CI failed.\n\n- Commit: https://example.test/o/r/commit/{sha}\n- Run: x" for sha in commits]
+    body, *comments = records or [""]
+    return _issue(7, title, body=body, comments=tuple(comments), labels=(RED_MAIN_ISSUE_LABEL, "type: bug"))
+
+
+@dataclass
+class AlertRun:
+    returncode: int
+    output: str
+    issues: list[dict]
+    calls: list[list[str]]
+
+    @property
+    def writes(self) -> list[str]:
+        """The commands that changed something, in order: `issue comment 7`, `issue create`, ..."""
+        reads = (["issue", "list"], ["issue", "view"], ["run", "download"])
+        changing = [call for call in self.calls if call[0] != "api" and call[:2] not in reads]
+        return [" ".join(call[: 2 if call[1] == "create" else 3]) for call in changing]
+
+
+@pytest.fixture
+def run_alert(tmp_path: Path) -> Callable[..., AlertRun]:
+    """Run main-red-alert.sh against the fake gh; a later call in one test sees the issues the earlier one left."""
+    state_file = tmp_path / "gh-state.json"
+    fake = tmp_path / "fake_gh.py"
+    fake.write_text(FAKE_GH, encoding="utf-8")
+    gh = tmp_path / "bin" / "gh"
+    gh.parent.mkdir()
+    gh.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "{fake}" "$@"\n', encoding="utf-8")
+    gh.chmod(0o755)
+
+    def run(
+        mode: str, *, results: tuple[str, ...] = ("success", "success"), run_id: str = "1", **state: object
+    ) -> AlertRun:
+        known = {"issues": [], "compare": "ahead", "artifacts": {}, "fail": [], "closed_meanwhile": False}
+        if state_file.exists():
+            known = json.loads(state_file.read_text(encoding="utf-8"))
+        state_file.write_text(json.dumps({**known, **state, "calls": []}), encoding="utf-8")
+        env = {
+            **os.environ,
+            "PATH": f"{gh.parent}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_GH_STATE": str(state_file),
+            "NEEDS_JSON": json.dumps(
+                {job: {"result": result} for job, result in zip(("checks", "python-test"), results, strict=True)}
+            ),
+            "RUN_ID": run_id,
+            "RUN_URL": ALERT_RUN_URL,
+            "COMMIT_SHA": THIS_SHA,
+            "GH_REPO": "o/r",
+            "GITHUB_SERVER_URL": "https://example.test",
+        }
+        result = subprocess.run(["bash", str(ALERT_SCRIPT), mode], env=env, capture_output=True, text=True, check=False)
+        after = json.loads(state_file.read_text(encoding="utf-8"))
+        return AlertRun(result.returncode, result.stdout + result.stderr, after["issues"], after["calls"])
+
+    return run
 
 
 class TestMainRedAlert:
@@ -2245,124 +2396,255 @@ class TestMainRedAlert:
     def test_waits_for_every_other_job(self, jobs: dict) -> None:
         assert set(jobs["main-red-alert"]["needs"]) == set(jobs) - {"main-red-alert"}
 
-    def test_runs_only_for_a_failure_on_a_push_to_main(self, jobs: dict) -> None:
-        condition = jobs["main-red-alert"]["if"]
-        # Without a status-check function the implicit success() gate skips the job whenever a need failed.
-        assert condition.startswith("always() && ")
-        assert "github.event_name == 'push'" in condition
-        assert "github.ref == 'refs/heads/main'" in condition
-        assert "contains(needs.*.result, 'failure')" in condition
-        # A job past its timeout-minutes reports `cancelled`, and with per-commit push groups nothing else cancels one.
-        assert "contains(needs.*.result, 'cancelled')" in condition
+    def test_runs_on_every_push_to_main_and_nothing_else(self, jobs: dict) -> None:
+        # Without always(), the implicit success() gate skips the job whenever a need failed.
+        expected = "always() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        assert jobs["main-red-alert"]["if"] == expected
 
-    def test_alerts_are_serialised_without_cancelling(self, jobs: dict) -> None:
-        assert jobs["main-red-alert"]["concurrency"] == {"group": "main-red-alert", "cancel-in-progress": False}
+    def test_alerts_are_serialised_and_none_is_dropped(self, jobs: dict) -> None:
+        # Without `queue: max` a green run waiting for the group replaces a red one, and that break goes unreported.
+        expected = {"group": "main-red-alert", "cancel-in-progress": False, "queue": "max"}
+        assert jobs["main-red-alert"]["concurrency"] == expected
 
     def test_no_other_job_declares_write_permission_in_yaml(self, ci_text: str, jobs: dict) -> None:
         # Checks the YAML only: jobs without a permissions block inherit the repository's
         # default token permission, which this file cannot see (docs/workflow-history.md).
-        assert jobs["main-red-alert"]["permissions"] == {"contents": "read", "issues": "write"}
+        expected = {"contents": "read", "actions": "read", "issues": "write"}
+        assert jobs["main-red-alert"]["permissions"] == expected
         assert "permissions" not in yaml.safe_load(ci_text)
         others = [name for name in jobs if name != "main-red-alert"]
         assert all("write" not in str(jobs[name].get("permissions", "")) for name in others)
 
-    def test_run_url_names_the_attempt(self, ci_text: str) -> None:
-        env = yaml.safe_load(ci_text)["jobs"]["main-red-alert"]["env"]
-        assert env["RUN_URL"].endswith("/attempts/${{ github.run_attempt }}")
+    def test_an_issue_failure_does_not_fail_the_run(self, jobs: dict) -> None:
+        # sonarcloud.yml scans only a commit whose CI run passed.
+        assert jobs["main-red-alert"]["continue-on-error"] is True
 
-    def test_untrusted_values_reach_the_script_through_env(self, ci_text: str) -> None:
-        script = _step_script(ci_text, "Open or update the red-main issue")
-        assert "${{" not in script
+    def test_run_url_names_the_attempt(self, jobs: dict) -> None:
+        assert jobs["main-red-alert"]["env"]["RUN_URL"].endswith("/attempts/${{ github.run_attempt }}")
 
-    @pytest.mark.skipif(not shutil.which("jq"), reason="jq not installed")
+    def test_flakes_are_recorded_even_when_reporting_the_state_failed(self, jobs: dict) -> None:
+        checkout, report, record = jobs["main-red-alert"]["steps"]
+        assert checkout["with"]["persist-credentials"] is False
+        assert report["run"] == ".github/scripts/main-red-alert.sh report"
+        assert record["run"] == ".github/scripts/main-red-alert.sh record"
+        assert record["if"] == "${{ !cancelled() }}"
+
+    @_NEEDS_JQ
     @pytest.mark.parametrize(
-        ("open_issues", "lookup_ok", "expected_call", "issue_state"),
+        ("issues", "closed_meanwhile", "expected_writes"),
         [
-            ([{"number": 7, "title": ALERT_TITLE}, {"number": 9, "title": "other"}], True, "issue comment 7", "OPEN"),
+            ([_alert_issue(OTHER_SHA, EARLIER_SHA)], False, ["issue comment 7"]),
             # A maintainer closed it after the lookup: the comment alone would hold nothing.
-            ([{"number": 7, "title": ALERT_TITLE}], True, "issue comment 7", "CLOSED"),
-            ([{"number": 9, "title": ALERT_TITLE + " (copy)"}], True, "issue create", "OPEN"),
-            ([], True, "issue create", "OPEN"),
-            ([], False, None, "OPEN"),
+            ([_alert_issue(EARLIER_SHA)], True, ["issue comment 7", "issue reopen 7"]),
+            ([_alert_issue(EARLIER_SHA, title=RED_MAIN_ISSUE_TITLE + " (copy)")], False, ["issue create"]),
+            ([], False, ["issue create"]),
         ],
-        ids=[
-            "comments-on-open-issue",
-            "reopens-an-issue-closed-meanwhile",
-            "ignores-near-title",
-            "creates-when-none",
-            "lookup-failure-is-loud",
+        ids=["comments-on-open-issue", "reopens-an-issue-closed-meanwhile", "ignores-near-title", "creates-when-none"],
+    )
+    def test_a_failure_opens_or_updates_exactly_one_issue(
+        self,
+        run_alert: Callable[..., AlertRun],
+        issues: list[dict],
+        closed_meanwhile: bool,
+        expected_writes: list[str],
+    ) -> None:
+        run = run_alert("report", results=("failure", "cancelled"), issues=issues, closed_meanwhile=closed_meanwhile)
+        assert run.returncode == 0, run.output
+        assert run.writes == expected_writes
+        created = expected_writes == ["issue create"]
+        alert = run.issues[-1]
+        text = alert["body"] if created else alert["comments"][-1]["body"]
+        assert alert["state"] == "OPEN"
+        assert f"https://example.test/o/r/commit/{THIS_SHA}" in text
+        assert ALERT_RUN_URL in text
+        assert "- checks (failure)\n- python-test (cancelled)" in text
+        # Only a comment reports the range, from the last commit recorded: a new issue has no earlier alert.
+        compare = f"Changes since the last alert: https://example.test/o/r/compare/{EARLIER_SHA}...{THIS_SHA}"
+        assert (compare in text) != created
+        if created:
+            # red_main_issue() finds the alert by this title and label; human-only keeps the pipeline off it.
+            assert alert["title"] == RED_MAIN_ISSUE_TITLE
+            assert [n["name"] for n in alert["labels"]] == ["type: bug", RED_MAIN_ISSUE_LABEL, "agent:human-only"]
+
+    @_NEEDS_JQ
+    def test_only_the_job_that_failed_is_named(self, run_alert: Callable[..., AlertRun]) -> None:
+        run = run_alert("report", results=("success", "failure"))
+        assert "- python-test (failure)" in run.issues[0]["body"]
+        assert "checks" not in run.issues[0]["body"]
+
+    @_NEEDS_JQ
+    @pytest.mark.parametrize(
+        ("compare", "wording"), [("ahead", "a later commit"), ("identical", "a re-run of the same commit")]
+    )
+    def test_a_green_push_closes_the_alert(
+        self, run_alert: Callable[..., AlertRun], compare: str, wording: str
+    ) -> None:
+        # The person's comment links another commit, which is not a record of a failure.
+        alert = _alert_issue(OTHER_SHA, EARLIER_SHA)
+        alert["comments"].append(_comment(f"Fix: https://example.test/o/r/commit/{'d' * 40}"))
+        # Nor is a record line that someone else wrote.
+        alert["comments"].append(_comment(f"- Commit: https://example.test/o/r/commit/{'e' * 40}", "someone"))
+        run = run_alert("report", issues=[alert], compare=compare)
+        assert run.returncode == 0, run.output
+        assert run.writes == ["issue close 7"]
+        compared = sorted(arg for call in run.calls if call[0] == "api" for arg in call if "/compare/" in arg)
+        assert compared == [f"repos/o/r/compare/{sha}...{THIS_SHA}" for sha in (EARLIER_SHA, OTHER_SHA)]
+        comment = run.issues[0]["comments"][-1]["body"]
+        assert run.issues[0]["state"] == "CLOSED"
+        assert wording in comment
+        assert f"https://example.test/o/r/commit/{THIS_SHA}" in comment
+        assert ALERT_RUN_URL in comment
+
+    @_NEEDS_JQ
+    @pytest.mark.parametrize(
+        "state",
+        [
+            {"compare": "behind"},
+            {"compare": "diverged"},
+            {"fail": ["api repos/o/r/compare/"]},
+            {"issues": [_alert_issue()]},
+        ],
+        ids=["behind", "diverged", "unreadable", "no-recorded-commit"],
+    )
+    def test_a_green_push_that_proves_nothing_leaves_the_alert_open(
+        self, run_alert: Callable[..., AlertRun], state: dict
+    ) -> None:
+        run = run_alert("report", **{"issues": [_alert_issue(EARLIER_SHA)], **state})
+        assert run.returncode == 0, run.output
+        assert run.writes == []
+        assert "::warning" in run.output
+
+    @_NEEDS_JQ
+    def test_an_older_failure_reported_last_does_not_hide_a_newer_one(self, run_alert: Callable[..., AlertRun]) -> None:
+        # OTHER_SHA failed after this commit but was recorded first: this green run does not cover it.
+        compare = {OTHER_SHA: "behind", EARLIER_SHA: "ahead"}
+        run = run_alert("report", issues=[_alert_issue(OTHER_SHA, EARLIER_SHA)], compare=compare)
+        assert run.returncode == 0, run.output
+        assert run.writes == []
+        assert "::warning" in run.output
+
+    @_NEEDS_JQ
+    @pytest.mark.parametrize("results", [("success", "success"), ("success", "skipped")])
+    def test_nothing_is_written_when_there_is_nothing_to_report(
+        self, run_alert: Callable[..., AlertRun], results: tuple[str, ...]
+    ) -> None:
+        # A skipped job proves nothing about main, so it neither alerts nor closes an open alert.
+        issues = [] if "skipped" not in results else [_alert_issue(EARLIER_SHA)]
+        run = run_alert("report", results=results, issues=issues)
+        assert run.returncode == 0, run.output
+        assert run.writes == []
+
+    @_NEEDS_JQ
+    @pytest.mark.parametrize("results", [("success", "failure"), ("success", "success")], ids=["red", "green"])
+    @pytest.mark.parametrize("failing", ["issue list", "issue view"])
+    def test_a_failed_issue_lookup_fails_the_job(
+        self, run_alert: Callable[..., AlertRun], results: tuple[str, ...], failing: str
+    ) -> None:
+        run = run_alert("report", results=results, issues=[_alert_issue(EARLIER_SHA)], fail=[failing])
+        assert run.returncode != 0
+        assert "simulated failure" in run.output
+        assert run.writes == []
+
+    @_NEEDS_JQ
+    def test_a_first_flake_opens_an_issue_for_its_test_file(self, run_alert: Callable[..., AlertRun]) -> None:
+        run = run_alert("record", artifacts={"flaky-tests-py3.14": [FLAKY_ID]})
+        assert run.returncode == 0, run.output
+        assert run.writes == ["issue create"]
+        issue = run.issues[0]
+        assert "<!-- flaky-test-file: tests/test_a.py -->" in issue["body"]
+        assert [n["name"] for n in issue["labels"]] == ["type: bug", "priority: medium", "flaky-test"]
+        for expected in (FLAKY_ID, "3.14", f"https://example.test/o/r/commit/{THIS_SHA}", ALERT_RUN_URL):
+            assert expected in issue["body"]
+
+    @_NEEDS_JQ
+    def test_flakes_in_one_file_share_its_issue(self, run_alert: Callable[..., AlertRun]) -> None:
+        other = _issue(5, "other", body="<!-- flaky-test-file: tests/test_ab.py -->", labels=("flaky-test",))
+        run = run_alert(
+            "record",
+            issues=[other],
+            artifacts={
+                "flaky-tests-py3.12": [FLAKY_ID, "tests/test_a.py::test_y"],
+                "flaky-tests-py3.14": ["tests/test_b.py::test_z"],
+            },
+        )
+        assert run.returncode == 0, run.output
+        assert run.writes == ["issue create", "issue comment 101", "issue create"]
+        assert "tests/test_a.py::test_y" in run.issues[1]["comments"][0]["body"]
+        assert run.issues[0]["comments"] == []
+
+    @_NEEDS_JQ
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            ("priority: medium", "priority: high"),
+            ("priority: critical", "priority: critical"),
+            ("priority: high", "priority: high"),
         ],
     )
-    def test_script_opens_or_updates_exactly_one_issue(
-        self,
-        ci_text: str,
-        tmp_path: Path,
-        open_issues: list[dict],
-        lookup_ok: bool,
-        expected_call: str | None,
-        issue_state: str,
+    def test_the_third_occurrence_raises_the_priority(
+        self, run_alert: Callable[..., AlertRun], before: str, after: str
     ) -> None:
-        calls = tmp_path / "calls.log"
-        bin_dir = tmp_path / "bin"
-        bin_dir.mkdir()
-        gh = bin_dir / "gh"
-        gh.write_text(
-            "#!/usr/bin/env bash\n"
-            f'echo "$*" | tr "\\n" " " >> "{calls}"; echo >> "{calls}"\n'
-            'if [ "$1 $2" = "issue list" ]; then\n'
-            # The search index lags; a consistent label listing is the only safe lookup.
-            '  case "$*" in *--search*) exit 3 ;; esac\n'
-            f"  {'cat <<JSON' if lookup_ok else 'exit 1'}\n"
-            + (f"{json.dumps(open_issues)}\nJSON\n" if lookup_ok else "")
-            + "fi\n"
-            # The real calls filter with --jq; the stub returns each output (the state, the last alerted commit).
-            + 'if [ "$1 $2" = "issue view" ]; then\n'
-            + '  case "$*" in *"--json state"*) echo "$ISSUE_STATE" ;; *) echo "${PREV_SHA:-}" ;; esac\n'
-            + "fi\n"
-        )
-        gh.chmod(0o755)
-        script = tmp_path / "alert.sh"
-        script.write_text(_step_script(ci_text, "Open or update the red-main issue"))
-        needs = {
-            "checks": {"result": "failure"},
-            "python-test": {"result": "cancelled"},
-            "unrelated": {"result": "success"},
-        }
-        env = {
-            **os.environ,
-            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-            "NEEDS_JSON": json.dumps(needs),
-            "ISSUE_TITLE": ALERT_TITLE,
-            "RUN_URL": "https://example.test/run/1/attempts/2",
-            "COMMIT_SHA": "abc123",
-            "PREV_SHA": "def456",
-            "ISSUE_STATE": issue_state,
-            "GH_REPO": "o/r",
-            "GITHUB_SERVER_URL": "https://example.test",
-        }
-        result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
-        logged = calls.read_text().splitlines()
-        if expected_call is None:
-            assert result.returncode != 0
-            assert not any(line.startswith("issue create") or line.startswith("issue comment") for line in logged)
-            return
-        assert result.returncode == 0, result.stderr
-        lookups = [line for line in logged if line.startswith("issue list")]
-        assert len(lookups) == 1
-        assert "--label priority: critical" in lookups[0]
-        writes = [line for line in logged if not line.startswith(("issue list", "issue view"))]
-        reopens = [line for line in writes if line.startswith("issue reopen")]
-        assert reopens == (["issue reopen 7 "] if issue_state == "CLOSED" else [])
-        writes = [line for line in writes if line not in reopens]
-        assert len(writes) == 1
-        assert writes[0].startswith(expected_call)
-        assert "https://example.test/o/r/commit/abc123" in writes[0]
-        assert "https://example.test/run/1/attempts/2" in writes[0]
-        compare = "Changes since the last alert: https://example.test/o/r/compare/def456...abc123"
-        # Only a comment reports the range: a new issue has no earlier alert to compare against.
-        assert (compare in writes[0]) == (expected_call == "issue comment 7")
-        assert "- checks (failure)" in writes[0]
-        assert "- python-test (cancelled)" in writes[0]
-        assert "unrelated" not in writes[0]
-        if expected_call == "issue create":
-            assert "--label type: bug --label priority: critical" in writes[0]
+        def priorities(run: AlertRun) -> list[str]:
+            return [n["name"] for n in run.issues[0]["labels"] if n["name"].startswith("priority: ")]
+
+        # Written by a person: its history is prose, so only the recorded occurrences count.
+        body = "<!-- flaky-test-file: tests/test_a.py -->\nSeen three times."
+        issue = _issue(5, "flaky", body=body, labels=("flaky-test", "type: bug", before))
+        artifacts = {"flaky-tests-py3.12": [FLAKY_ID]}
+        run_alert("record", issues=[issue], artifacts=artifacts)
+        # The fake serves run 1 only, so later runs differ by Python version here.
+        second = run_alert("record", artifacts={"flaky-tests-py3.13": [FLAKY_ID]})
+        assert priorities(second) == [before]
+        third = run_alert("record", artifacts={"flaky-tests-py3.14": [FLAKY_ID]})
+        assert third.returncode == 0, third.output
+        assert priorities(third) == [after]
+        assert len(third.issues[0]["comments"]) == 3
+
+    @_NEEDS_JQ
+    def test_each_attempt_is_recorded_once_and_others_markers_do_not_count(
+        self, run_alert: Callable[..., AlertRun]
+    ) -> None:
+        body = "<!-- flaky-test-file: tests/test_a.py -->"
+        issue = _issue(5, "flaky", body=body, labels=("flaky-test", "priority: medium"))
+        issue["comments"] = [_comment(f"<!-- flaky-occurrence: {i} -->", "someone") for i in range(3)]
+        artifacts = {f"flaky-tests-py3.12-attempt{n}": [FLAKY_ID] for n in (1, 2)}
+        run = run_alert("record", issues=[issue], artifacts=artifacts)
+        assert run.returncode == 0, run.output
+        assert run.writes == ["issue comment 5"]
+        assert "- Python: 3.12\n" in run.issues[0]["comments"][-1]["body"]
+
+    @_NEEDS_JQ
+    def test_re_running_the_job_records_nothing_twice(self, run_alert: Callable[..., AlertRun]) -> None:
+        ids = [FLAKY_ID, "tests/test_a.py::test_y"]
+        run_alert("record", artifacts={"flaky-tests-py3.12": ids})
+        again = run_alert("record")
+        assert again.returncode == 0, again.output
+        assert again.writes == []
+
+    @_NEEDS_JQ
+    @pytest.mark.parametrize(
+        ("fail", "ok"),
+        [
+            ([], True),
+            (["api repos/o/r/actions/runs/1/artifacts"], False),
+            (["run download"], False),
+            (["issue list"], False),
+            (["issue view"], False),
+            (["issue comment"], False),
+        ],
+        ids=["no-artifact", "listing-fails", "download-fails", "lookup-fails", "view-fails", "comment-fails"],
+    )
+    def test_a_flake_is_never_dropped_silently(
+        self, run_alert: Callable[..., AlertRun], fail: list[str], ok: bool
+    ) -> None:
+        issue = _issue(5, "flaky", body="<!-- flaky-test-file: tests/test_a.py -->", labels=("flaky-test",))
+        artifacts = {} if ok else {"flaky-tests-py3.12": [FLAKY_ID]}
+        run = run_alert("record", issues=[issue], artifacts=artifacts, fail=fail)
+        assert (run.returncode == 0) is ok, run.output
+        assert ("simulated failure" in run.output) is not ok
+        assert run.issues[0]["comments"] == []
+
+    @pytest.mark.parametrize("args", [[], ["reprot"]])
+    def test_an_unknown_mode_is_a_usage_error(self, args: list[str]) -> None:
+        result = subprocess.run(["bash", str(ALERT_SCRIPT), *args], capture_output=True, text=True, check=False)
+        assert result.returncode == 2
