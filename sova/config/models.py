@@ -340,6 +340,11 @@ class ReviewConfig(BaseSettings):
     # terminal stream, and tying this feature's usefulness to a future
     # tightening of that unrelated cap would silently shrink it.
     repo_context_max_chars: int = Field(8000, gt=0)
+    # An approving review that recorded advisory findings resolves to one address cycle that fixes them (#1736);
+    # a pass that changes at most final_fix_pass_max_lines lines of the PR's patch then goes to Integrate without
+    # a re-review. 0 is a legitimate limit: every pass that changed a line is then re-reviewed.
+    final_fix_pass: bool = True
+    final_fix_pass_max_lines: int = Field(150, ge=0)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_REVIEW_")
 

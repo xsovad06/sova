@@ -29,7 +29,7 @@ This command runs as a headless agent. You MUST execute every step below through
 2. Fetch the PR's findings (step 13's list, read before any edit as the input for steps 5 to 7) and branch names:
    ```bash
    gh pr view <PR_NUMBER> --json body,title,headRefName,baseRefName
-   sova finish-address <PR_NUMBER> --list || exit 1  # unreadable: STOP
+   sova finish-address <PR_NUMBER> --list $(sova finish-address --help | grep -qe --start && echo --start) || exit 1  # failed: STOP
    BASE=$(gh pr view <PR_NUMBER> --json baseRefName --jq .baseRefName)
    HEAD_BRANCH=$(gh pr view <PR_NUMBER> --json headRefName --jq .headRefName)
    echo "Base branch: $BASE, head branch: $HEAD_BRANCH"
@@ -330,7 +330,7 @@ This command runs as a headless agent. You MUST execute every step below through
        "evidence": "sova/x.py: guard added; tests/test_x.py::test_none", "reply": "Guarded the None case."}
     ]}
     ```
-    `status` is `fixed` (this round's push fixed it), `already_fixed` (the head already had the fix, so no push is needed), `declined` (acknowledged in step 7) or `needs_input`. `evidence` names the file, test or commit (required for `fixed` and `already_fixed`), or your private justification for declining or asking (run record only, never posted). A claim edited or a thread answered after `--list` stays open under `remaining`: rerun `--list` and re-assess it. `reply` is a short public note (the thread reply, or a `needs_input` row of the summary), required for `declined`: the reason, replied on the thread and shown in its row. A duplicate takes the disposition of the finding it repeats. Outside step 5's exception, give no disposition to an untrusted author's comment; it stays open.
+    `status` is `fixed` (this round's push fixed it; cite a file it changed), `already_fixed` (the head already had the fix; no push needed), `declined` (acknowledged in step 7) or `needs_input`. `evidence` names the file, test or commit (required for `fixed` and `already_fixed`), or your private reason for declining or asking (never posted). A claim edited or a thread answered after `--list` stays open under `remaining`: rerun `--list` and re-assess it. `reply` is a short public note (the thread reply, or a `needs_input` row of the summary), required for `declined`: the reason, replied on the thread and shown in its row. A duplicate takes the disposition of the finding it repeats. Outside step 5's exception, give no disposition to an untrusted author's comment; it stays open.
 
 14. **Phase 1: replies, resolutions and the summary** (MANDATORY, whatever the CI state, once the head is verified):
     ```bash

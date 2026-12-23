@@ -797,6 +797,20 @@ async def get_pr_head_sha(pr_number: int, *, repo: str, github_user: str = "") -
     return data.get("headRefOid", "") or ""
 
 
+async def get_pr_base_branch(pr_number: int, *, repo: str, github_user: str = "") -> str:
+    """The branch a PR targets. Returns empty string on failure."""
+    env = await resolve_gh_env(github_user)
+    result = await run("gh", "pr", "view", str(pr_number), "--repo", repo, "--json", "baseRefName", env=env)
+    _track_gh_rate_limit(result, github_user)
+    if not result.success:
+        return ""
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return ""
+    return data.get("baseRefName", "") or ""
+
+
 async def get_pr_branch_and_head_sha(pr_number: int, *, repo: str, github_user: str = "") -> tuple[str, str]:
     """Get the head branch name and head commit SHA of a PR in a single API call.
 

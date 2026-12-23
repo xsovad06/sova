@@ -4,11 +4,16 @@ Leaf module (no intra-project imports) so the pipeline steps under
 ``sova/core/`` and the dashboard's verdict resolver can share one definition
 without pulling ``sova.roles`` into an import cycle.
 
-Two markers exist:
+The markers:
 
 * ``<!-- sova-review: {verdict} sha={sha} -->`` opens every SOVA review body
   (formatted by ``sova.roles._review_format``). The dashboard reads the
   verdict and the reviewed commit from it.
+* ``<!-- sova-review-partial -->`` marks a review that left files unread, whatever else it found, so no
+  re-review takes its commit as already reviewed.
+* ``<!-- sova-review-advisory: {count} -->`` follows an approving verdict that
+  recorded advisory findings, which ``review.final_fix_pass`` sends to one
+  address cycle.
 * ``<!-- sova-addressed: sha={sha} -->`` opens the summary an address cycle
   posts once it has pushed its fixes. It is posted as a COMMENT-state PR
   review, not an issue comment, so it arrives in the same review history
@@ -20,6 +25,9 @@ Two markers exist:
   pushed head, so a retry finds the marker for its head and posts no second one
   (``sova finish-address`` updates that summary in place instead); a pipeline
   cycle that pushed nothing always posts its own marker, so the budget counts it.
+  A ``<!-- sova-addressed-lines: {n} -->`` line under it states the cycle's size in the PR's own patch, left out
+  when it could not be read or the round left work open. A separate marker, so a reader that predates it still
+  counts the round.
   Only a summary SOVA's own login wrote counts.
 * ``<!-- sova-handled: <ref> ... -->`` closes a ``sova finish-address`` summary
   and names the review-body claims it recorded as verified (fixed or already
@@ -101,7 +109,17 @@ INCOMPLETE_REVIEW_CATEGORY = "incomplete-review"
 SOVA_INCOMPLETE_REVIEW_MARKER = "<!-- sova-review-incomplete -->"
 SOVA_INCOMPLETE_REVIEW_MARKER_RE = re.compile(r"<!--\s*sova-review-incomplete\s*-->", re.IGNORECASE)
 
+# Follows the verdict marker of a review that left files unread, also when real findings block beside the gap.
+SOVA_PARTIAL_REVIEW_MARKER = "<!-- sova-review-partial -->"
+SOVA_PARTIAL_REVIEW_MARKER_RE = re.compile(r"<!--\s*sova-review-partial\s*-->", re.IGNORECASE)
+
 _FINDING_TEXT_MAX = 140
+
+
+def leaves_diff_unread(body: str) -> bool:
+    """True when a review body's leading markers say part of the diff was not reviewed."""
+    markers = _leading_markers(body)
+    return bool(SOVA_INCOMPLETE_REVIEW_MARKER_RE.search(markers) or SOVA_PARTIAL_REVIEW_MARKER_RE.search(markers))
 
 
 def parse_verdict_marker(body: str) -> tuple[str, str | None] | None:
@@ -118,11 +136,50 @@ def parse_verdict_marker(body: str) -> tuple[str, str | None] | None:
     return m.group(1).lower(), (sha.lower() if sha else None)
 
 
-def addressed_marker(sha: str | None = None) -> str:
-    """Return the ``sova-addressed`` marker, anchored to ``sha`` when one is known."""
+def addressed_marker(sha: str | None = None, lines: int | None = None) -> str:
+    """Return the ``sova-addressed`` marker, anchored to ``sha`` when one is known.
+
+    ``lines`` is how many lines the cycle changed in the PR's own patch, stated on a second marker line, only with
+    a ``sha`` and only when given (``None`` for an unknown size or an unfinished round, never a small pass).
+    """
     if sha and SHA_RE.fullmatch(sha):
-        return f"<!-- sova-addressed: sha={sha.lower()} -->"
+        size = f"\n<!-- sova-addressed-lines: {lines} -->" if lines is not None and lines >= 0 else ""
+        return f"<!-- sova-addressed: sha={sha.lower()} -->{size}"
     return "<!-- sova-addressed -->"
+
+
+# The run of HTML comments a body opens with: where SOVA writes its markers, ahead of any quoted text.
+_LEADING_MARKERS_RE = re.compile(r"\s*(?:<!--.*?-->\s*)*", re.DOTALL)
+
+
+def _leading_markers(body: str) -> str:
+    m = _LEADING_MARKERS_RE.match(body)
+    return m.group(0) if m else ""
+
+
+_ADDRESSED_LINES_RE = re.compile(r"<!--\s*sova-addressed-lines:\s*(\d{1,9})\s*-->", re.IGNORECASE)
+
+
+def parse_addressed_lines(body: str) -> int | None:
+    """The size a ``sova-addressed-lines`` marker states, or None when the body has none."""
+    m = _ADDRESSED_LINES_RE.search(_leading_markers(body))
+    return int(m.group(1)) if m else None
+
+
+# Follows the verdict marker of an approving review that recorded advisory findings, with their count: what
+# ``review.final_fix_pass`` routes to one address cycle. A separate marker, so the verdict marker's shape is unchanged.
+SOVA_ADVISORY_MARKER_RE = re.compile(r"<!--\s*sova-review-advisory:\s*(\d{1,4})\s*-->", re.IGNORECASE)
+
+
+def advisory_marker(count: int) -> str:
+    """The ``sova-review-advisory`` marker for ``count`` advisory findings, or "" for none."""
+    return f"<!-- sova-review-advisory: {count} -->" if count > 0 else ""
+
+
+def parse_advisory_count(body: str) -> int:
+    """The advisory-finding count a review body's ``sova-review-advisory`` marker states, 0 without one."""
+    m = SOVA_ADVISORY_MARKER_RE.search(_leading_markers(body))
+    return int(m.group(1)) if m else 0
 
 
 def handled_marker(refs: Iterable[str]) -> str:
@@ -248,6 +305,7 @@ def format_address_summary(
     cycle_id: str = "",
     notice: str = "",
     declined_closed: Iterable[str] = (),
+    pass_lines: int | None = None,
 ) -> str:
     """Format the summary body an address cycle posts after pushing its fixes.
 
@@ -265,7 +323,7 @@ def format_address_summary(
     ``cycle_id`` names the pipeline cycle the summary belongs to (:func:`cycle_marker`), and ``notice`` is a line
     SOVA states above the rows, such as why a cycle's decisions could not be applied yet. ``declined_closed`` are
     the review threads SOVA answered as declined and resolved on ``head_sha`` (a hidden ``sova-declined-closed``
-    marker).
+    marker). ``pass_lines`` is the cycle's size in the PR's own patch, stated in the marker (:func:`addressed_marker`).
     A row with no ``action`` of an unpushed cycle is open, never "Addressed": nothing reached the branch.
     """
     short = head_sha[:7] if head_sha else None
@@ -273,7 +331,7 @@ def format_address_summary(
         action = "Open: not processed yet."
     else:
         action = f"Addressed in {short}." if short else "Addressed."
-    lines = [addressed_marker(head_sha), "", f"## Address Review: Round {round_no}", ""]
+    lines = [addressed_marker(head_sha, pass_lines), "", f"## Address Review: Round {round_no}", ""]
     lines.extend(_summary_intro(bool(findings), pushed=pushed, docs_only=docs_only, notice=notice))
     if findings:
         if not pushed:

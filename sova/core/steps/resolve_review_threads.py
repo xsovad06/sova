@@ -20,9 +20,11 @@ from sova.adapters.review_threads import (
     OPEN_KINDS,
     SUMMARY_FAILED,
     FinishOutcome,
+    ReviewSnapshot,
     RoundContext,
     TreeDrift,
     apply_dispositions,
+    cycle_start_sha,
     post_address_summary,
     resolve_sova_login,
     verify_decisions,
@@ -30,6 +32,7 @@ from sova.adapters.review_threads import (
 from sova.core.context import ExecutionContext
 from sova.core.review_findings import read_address_snapshot
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
+from sova.git.diff import PatchChanges, PatchUnreadable, compare_pr_patches
 from sova.git.head_ci import read_head_ci_state
 from sova.git.pr import get_pr_head_sha
 from sova.utils.gh import resolve_gh_env
@@ -69,6 +72,47 @@ async def _diff_paths(ctx: ExecutionContext, old: str, new: str) -> frozenset[st
         log.warning("step.resolve_review_threads.diff_failed", stderr=result.stderr[:200])
         return None
     return frozenset(path for path in result.stdout.split("\0") if path)
+
+
+async def _cycle_changes(
+    ctx: ExecutionContext, local_head: str | None, remote_head: str
+) -> PatchChanges | PatchUnreadable:
+    """How the cycle changed the PR's own patch, from the head it started on to the PR's head (#1736).
+
+    A cycle that pushed nothing (every finding declined) reads as no change only while the checkout is at the PR's
+    head, so a fix that did not reach the branch is never taken for one that was not needed.
+    """
+    base = ctx.address_cycle_base_head
+    if not base or not local_head:
+        return PatchUnreadable("the cycle's base head or local head is unknown")
+    if local_head.lower() != remote_head.lower():
+        return PatchUnreadable("the checkout is not at the PR head")
+    changes = await compare_pr_patches(ctx.working_dir, f"origin/{ctx.base_branch}", base, local_head)
+    if isinstance(changes, PatchUnreadable):
+        log.info("step.resolve_review_threads.cycle_changes_unreadable", pr=ctx.pr_number, reason=changes.reason)
+    return changes
+
+
+async def _pass_lines(
+    ctx: ExecutionContext, snapshot: ReviewSnapshot, changes: PatchChanges | PatchUnreadable, head: str
+) -> int | None:
+    """The lines the PR's own patch changed since the commit SOVA's previous marker names, or None when unknown.
+
+    The cycle's recorded base is its local head after the rebase step, so what a conflict resolution changed there
+    would go uncounted, and a final fix pass that small merges without a re-review.
+    """
+    if isinstance(changes, PatchUnreadable):
+        return None
+    start = cycle_start_sha(snapshot.reviews, snapshot.sova_login, head, cycle_id=ctx.address_cycle_id)
+    if not start:
+        return None
+    if ctx.address_cycle_base_head.lower().startswith(start.lower()):
+        return changes.line_count
+    whole = await compare_pr_patches(ctx.working_dir, f"origin/{ctx.base_branch}", start, head)
+    if isinstance(whole, PatchUnreadable):
+        log.info("step.resolve_review_threads.pass_size_unreadable", pr=ctx.pr_number, reason=whole.reason)
+        return None
+    return whole.line_count
 
 
 async def _tree_drift(ctx: ExecutionContext, local_tree: str | None) -> dict[str, TreeDrift]:
@@ -156,6 +200,17 @@ async def _ci_line(ctx: ExecutionContext, head_sha: str | None) -> str | None:
     return state.describe(head_sha)
 
 
+async def _summary_ci_line(ctx: ExecutionContext, head_sha: str, pushed: bool) -> str:
+    """The CI line for the cycle's summary, or an empty string when there is none to state.
+
+    The summary states the CI of a pushed head only; an unchanged one is no newly verified head. A rerun rewrites
+    the head's summary, so it reads the CI again rather than drop the line.
+    """
+    if not pushed:
+        return ""
+    return await _ci_line(ctx, head_sha) or ""
+
+
 async def _pr_head(ctx: ExecutionContext, pushed_head: str | None) -> str | None:
     """The PR head as GitHub's API reports it, or None when it cannot be read.
 
@@ -194,10 +249,7 @@ async def finish_cycle_for_context(ctx: ExecutionContext) -> StepResult:
         return skipped
 
     log.info("step.resolve_review_threads", pr=ctx.pr_number, decisions=len(ctx.address_decisions))
-    if not ctx.address_cycle_id and not ctx.address_summary_posted:
-        # A record from before the cycle id, whose summary is not on the PR yet: name the cycle now, so its summary
-        # (even a marker-only one) is found and rewritten by a retry instead of posted twice or not at all.
-        ctx.address_cycle_id = secrets.token_hex(8)
+    _ensure_cycle_id(ctx)
     github_user = ctx.config.github_user
     local_head = await _local_head(ctx)
     local_tree = await _local_head(ctx, "HEAD^{tree}") if local_head else None
@@ -222,6 +274,8 @@ async def finish_cycle_for_context(ctx: ExecutionContext) -> StepResult:
         message = f"Could not read the PR's review {snapshot.unreadable} in full; nothing was resolved"
         return await _write_failed(ctx, code, remote_head, message)
 
+    changes = await _cycle_changes(ctx, local_head, remote_head)
+    readable = isinstance(changes, PatchChanges)
     dispositions, pending = verify_decisions(
         ctx.address_decisions,
         snapshot,
@@ -231,6 +285,7 @@ async def finish_cycle_for_context(ctx: ExecutionContext) -> StepResult:
         pushed=pushed,
         tree_changes=ctx.address_tree_changes,
         tree_drift=await _tree_drift(ctx, local_tree),
+        cycle_files=changes.files if readable and pushed else None,
     )
     assessment = _assessment_reasons(ctx)
     pending = {**assessment, **pending}
@@ -244,12 +299,12 @@ async def finish_cycle_for_context(ctx: ExecutionContext) -> StepResult:
         head_sha=remote_head,
         snapshot=snapshot,
         dispositions=dispositions,
-        # The summary states the CI of a pushed head only; an unchanged one is no newly verified head. A rerun
-        # rewrites the head's summary, so it reads the CI again rather than drop the line.
-        ci_line=(await _ci_line(ctx, remote_head) or "") if pushed else "",
+        ci_line=await _summary_ci_line(ctx, remote_head, pushed),
         ci={},
         ci_passing=False,
-        round_ctx=_round_context(ctx, pending, pushed, frozenset(assessment)),
+        round_ctx=_round_context(
+            ctx, pending, pushed, frozenset(assessment), await _pass_lines(ctx, snapshot, changes, remote_head)
+        ),
     )
     _record_outcome(ctx, code, remote_head, outcome, pushed_head)
     return _cycle_result(ctx, outcome)
@@ -272,6 +327,15 @@ def _skip_result(ctx: ExecutionContext) -> StepResult | None:
     return None
 
 
+def _ensure_cycle_id(ctx: ExecutionContext) -> None:
+    """Name a cycle recorded before the cycle id existed, when its summary is not on the PR yet.
+
+    Its summary (even a marker-only one) is then found and rewritten by a retry instead of posted twice or not at all.
+    """
+    if not ctx.address_cycle_id and not ctx.address_summary_posted:
+        ctx.address_cycle_id = secrets.token_hex(8)
+
+
 def _recorded_push(ctx: ExecutionContext) -> str | None:
     """The head an earlier attempt of this cycle pushed, or None.
 
@@ -285,9 +349,13 @@ def _recorded_push(ctx: ExecutionContext) -> str | None:
 
 
 def _round_context(
-    ctx: ExecutionContext, pending: dict[str, str], pushed: bool, assessment: frozenset[str] = frozenset()
+    ctx: ExecutionContext,
+    pending: dict[str, str],
+    pushed: bool,
+    assessment: frozenset[str] = frozenset(),
+    pass_lines: int | None = None,
 ) -> RoundContext:
-    """The round this cycle's summary states, from what it pushed and what stays pending."""
+    """The round this cycle's summary states, from what it pushed, what stays pending and its size."""
     return RoundContext(
         pending=pending,
         assessment=assessment,
@@ -300,6 +368,7 @@ def _round_context(
         new_round=not pushed and (bool(ctx.address_cycle_id) or not ctx.address_summary_posted),
         cycle_id=ctx.address_cycle_id,
         reply_on_closed=False,
+        pass_lines=pass_lines,
     )
 
 

@@ -29,7 +29,13 @@ from sova.core.schemas import get_review_schema
 from sova.core.spec_utils import SpecFreshness, check_spec_freshness, find_spec_file, spec_freshness_caveat
 from sova.db.models import TaskRun
 from sova.db.session import get_session
-from sova.git.diff import parse_diff_lines
+from sova.git.diff import (
+    PatchUnreadable,
+    changed_diff_lines,
+    compare_pr_patches,
+    function_context_diff,
+    parse_diff_lines,
+)
 from sova.git.operations import (
     find_pr_for_issue,
     get_pr_branch_and_head_sha,
@@ -89,6 +95,7 @@ from sova.roles._review_comments import (
     _sova_verdict_label_name,
     _try_parse_findings,
     _verdict_label,
+    lower_unchanged_findings,
     review_failure_cause,
     verify_evidence,
 )
@@ -282,6 +289,8 @@ class ReviewerRole(AgentRole):
         # branch), so skip paying for the sub-call's wall clock and Codex
         # turn entirely when panel review is enabled.
         repo_context = "" if ctx.config.review.panel.enabled else await self._gather_repo_context(ctx, files)
+        # Only the prompt gets the wider diff: inline comments are placed from the gh pr diff lines (_post_review).
+        prompt_diff = diff if ctx.config.review.panel.enabled else await self._prompt_diff(ctx, diff, head_sha)
 
         # The calls made so far survive a cancellation (SIGTERM) or an error mid-review: each completed
         # LLMResult is appended here as it returns, so its CostRecord is still written.
@@ -290,7 +299,7 @@ class ReviewerRole(AgentRole):
             review = await self._run_review(
                 ctx,
                 task,
-                diff,
+                prompt_diff,
                 files,
                 addressed_findings=earlier,
                 repo_context=repo_context,
@@ -306,6 +315,8 @@ class ReviewerRole(AgentRole):
             await asyncio.shield(self._record_review_costs(ctx, accumulator))
             raise
         await self._record_review_costs(ctx, review)
+        if rereview:
+            await self._lower_unchanged(ctx, review, head_sha)
 
         protected = _check_protected_paths(files, ctx.config.review.protected_paths)
         if protected:
@@ -324,6 +335,7 @@ class ReviewerRole(AgentRole):
         post_succeeded = await self._post_review(ctx, review, diff, sha=head_sha or None)
         if not post_succeeded:
             review.post_failed = True
+        review.final_pass = await self._final_pass_due(ctx, review)
 
         if not review.post_failed:
             await self._write_verdict_label(ctx, review)
@@ -689,6 +701,71 @@ class ReviewerRole(AgentRole):
         if marker is None:
             return bool(addressed)
         return marker["address_cycles"] > 0
+
+    async def _prompt_diff(self, ctx: ExecutionContext, diff: str, head_sha: str) -> str:
+        """The diff the review prompt shows: the PR's patch with whole-function context when that is safe.
+
+        Falls back to the ``gh pr diff`` text when the checkout lacks the head commit or the local diff fails,
+        when the local diff changes other lines (a stale local base branch), and when it would add a chunk: a
+        review that fits one chunk must not be split.
+        """
+        wide = await function_context_diff(ctx.working_dir, f"origin/{ctx.base_branch}", head_sha)
+        reason = ""
+        if not wide or not wide.strip():
+            reason = "local diff unavailable"
+        elif changed_diff_lines(wide) != changed_diff_lines(diff):
+            reason = "local diff changes other lines"
+        elif len(_chunk_diff(wide)) > len(_chunk_diff(diff)):
+            reason = "function context adds a chunk"
+        if reason:
+            log.info("reviewer.function_context_skipped", pr=ctx.pr_number, reason=reason)
+            return diff
+        return wide
+
+    async def _previous_review_sha(self, ctx: ExecutionContext) -> str | None:
+        """The commit the PR's newest ``sova-review`` marker reviewed, kept after an address cycle; None if unknown."""
+        try:
+            marker = await self._review_history(ctx)
+        except (RuntimeError, OSError, ValueError, KeyError):
+            log.warning("reviewer.previous_review_sha_failed", pr=ctx.pr_number, exc_info=True)
+            return None
+        return (marker or {}).get("last_review_sha") or None
+
+    async def _lower_unchanged(self, ctx: ExecutionContext, review: ReviewResult, head_sha: str) -> None:
+        """Record a re-review's blocking findings on code unchanged since the previous round as advisory (#1736)."""
+        previous = await self._previous_review_sha(ctx)
+        if previous and head_sha:
+            changes = await compare_pr_patches(ctx.working_dir, f"origin/{ctx.base_branch}", previous, head_sha)
+        else:
+            changes = PatchUnreadable("the previously reviewed commit is unknown")
+        lowered = lower_unchanged_findings(
+            review.findings,
+            changes,
+            revise_at=ctx.config.review.revise_severity,
+            block_at=ctx.config.review.block_severity,
+        )
+        log.info("reviewer.unchanged_findings_lowered", pr=ctx.pr_number, count=lowered)
+
+    async def _final_pass_due(self, ctx: ExecutionContext, review: ReviewResult) -> bool:
+        """True when review.final_fix_pass sends this posted approval's advisory findings to one address cycle.
+
+        Only a posted, complete approval with fixable advisory findings qualifies, on a PR whose one final pass
+        has not run and whose address-review budget has a cycle to spare, as ``resolve_next_action()`` decides it:
+        a pass on the last cycle would leave the approved PR exhausted instead. An unreadable history runs none.
+        """
+        if not ctx.config.review.final_fix_pass or review.post_failed or review.unreviewed_files:
+            return False
+        if review.blocking(ctx.config.review.revise_severity) or not review.fixable:
+            return False
+        try:
+            marker = await self._review_history(ctx)
+        except (RuntimeError, OSError, ValueError, KeyError):
+            log.warning("reviewer.final_pass_check_failed", pr=ctx.pr_number, exc_info=True)
+            return False
+        if marker is None or marker["final_pass_used"]:
+            return False
+        cap = ctx.config.pipeline.max_address_review_cycles
+        return cap <= 0 or marker["address_cycles"] + 1 < cap
 
     async def _marker_posted_since(self, ctx: ExecutionContext, sha: str | None, since: datetime) -> bool:
         """True when GitHub already holds this run's ``sova-review`` marker for ``sha``, posted after ``since``.
@@ -1659,6 +1736,8 @@ def _review_next_action(review: ReviewResult, blocking: list[ReviewFinding]) -> 
         return "review_incomplete"
     if review.findings and not review.actionable:
         return "needs_human_review"
+    if review.final_pass:
+        return "address_review"
     return "approve"
 
 
@@ -1685,10 +1764,15 @@ def _review_next_handoff_action(
 ) -> HandoffAction:
     """The dashboard action offered for *next_action* (see ``_review_next_action``)."""
     if next_action == "address_review":
+        description = (
+            f"Fix {len(blocking)} blocking findings"
+            if blocking
+            else f"Final fix pass: fix {len(review.fixable)} advisory findings"
+        )
         return HandoffAction(
             id="address_review",
             label="Address Review",
-            description=f"Fix {len(blocking)} blocking findings",
+            description=description,
             style="approve",
             mode="agent",
             command="",

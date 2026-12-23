@@ -56,7 +56,7 @@ from sova.supervisor.gates.slots import check_slot_gate, get_alive_count
 from sova.supervisor.planner import PlanResult
 from sova.utils.logging import get_logger
 from sova.work.feed import FeedEventSeverity, emit_safe
-from sova.work.state import WorkItemState, build_pr_facts, resolve_next_action
+from sova.work.state import WorkItemState, build_pr_facts, final_fix_pass_limit, resolve_next_action
 from sova.work.verdict import resolve_sova_verdict
 
 log = get_logger(component="supervisor.progression")
@@ -1425,6 +1425,7 @@ class TaskProgressionEngine:
             # The same owner rule and login source (config) the gate and dashboard use;
             # empty turns it off with respect_ownership.
             github_user=self._config.github_user if self._config.supervisor.respect_ownership else "",
+            final_fix_pass_max_lines=final_fix_pass_limit(self._config),
         )
         resolution = resolve_next_action(facts)
         if resolution.state is WorkItemState.PR_OWNED_BY_OTHER:

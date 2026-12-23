@@ -28,7 +28,9 @@ error (a malformed file). Stdout carries one JSON object, even for an internal e
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
 import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Optional
@@ -38,6 +40,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from sova.config.loader import load_config
+from sova.git.diff import PatchChanges, PatchUnreadable, compare_pr_patches
 from sova.git.head_ci import CI_WAIT_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
@@ -94,6 +97,9 @@ def finish_address(
     list_findings: Annotated[
         bool, typer.Option("--list", help="Print the PR's open findings and current head as JSON.")
     ] = False,
+    start: Annotated[
+        bool, typer.Option("--start", help="With --list, before any edit: record the head this round starts on.")
+    ] = False,
     project: Annotated[Optional[Path], typer.Option("--project", "-p", help="Project directory.")] = None,
 ) -> None:
     """Apply an /address-pr round's dispositions: replies, resolutions, the summary and authorized dismissals.
@@ -112,6 +118,7 @@ def finish_address(
                 wait_ci=wait_ci,
                 wait_seconds=timeout,
                 list_findings=list_findings,
+                start=start,
                 project_dir=project,
                 amend_round=amend_round,
             )
@@ -147,12 +154,15 @@ def _check_options(
     dispositions_path: Path | None,
     allow_dismiss: tuple[int, ...],
     amend_round: bool = False,
+    start: bool = False,
 ) -> None:
     """Reject an option combination that has no meaning (a usage error)."""
     if amend_round and (list_findings or wait_ci or dispositions_path is None):
         raise _UsageError("--amend-round is a phase 1 option: it needs --dispositions and no --list or --wait-ci")
     if list_findings and (wait_ci or dispositions_path or allow_dismiss):
-        raise _UsageError("--list takes no other option")
+        raise _UsageError("--list takes no other option but --start")
+    if start and not list_findings:
+        raise _UsageError("--start needs --list")
     if not list_findings and not wait_ci and dispositions_path is None:
         raise _UsageError("phase 1 needs --dispositions <file> (or pass --list or --wait-ci)")
     if allow_dismiss and dispositions_path is None:
@@ -194,6 +204,7 @@ async def _finish_address(
     project_dir: Path | None,
     wait_seconds: int = CI_WAIT_TIMEOUT_SECONDS,
     amend_round: bool = False,
+    start: bool = False,
 ) -> int:
     from sova.git.worktree import get_primary_worktree_root
 
@@ -203,6 +214,7 @@ async def _finish_address(
         dispositions_path=dispositions_path,
         allow_dismiss=allow_dismiss,
         amend_round=amend_round,
+        start=start,
     )
     dispositions = _load(dispositions_path, pr)
 
@@ -217,7 +229,7 @@ async def _finish_address(
         return _fail(None, "head_unreadable", f"Could not read the head commit of PR #{pr}; nothing was written.")
 
     if list_findings:
-        return await _list(config, pr, head, root)
+        return await _list(config, pr, head, root, start=start)
     if dispositions is not None:
         from sova.adapters.review_threads import stale_dispositions
 
@@ -318,12 +330,65 @@ async def _load_listing(pr: int) -> dict[str, dict]:
     return {str(k): v for k, v in findings.items() if isinstance(v, dict)} if isinstance(findings, dict) else {}
 
 
+async def _round_path(pr: int, root: Path | None) -> Path | None:
+    """Where the round's start head is recorded: the git dir every worktree shares, or None outside a repository."""
+    from sova.utils.shell import run
+
+    try:
+        result = await run("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=root or Path.cwd())
+    except OSError:
+        return None
+    git_dir = result.stdout.strip() if result.success else ""
+    return Path(git_dir) / f"sova-round-{pr}.json" if git_dir else None
+
+
+async def _read_round(pr: int, root: Path | None) -> dict:
+    """The round record of ``pr``, or {} when there is none to read."""
+    path = await _round_path(pr, root)
+    # A record that cannot be rewritten may be an earlier round's that a failed --start could not replace or remove.
+    if path is None or not os.access(path, os.W_OK):
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+async def _write_round(pr: int, start: str, root: Path | None, applied: str | None = None) -> bool:
+    """Record the round's start head and the head phase 1 last applied it to. False when nothing was saved."""
+    path = await _round_path(pr, root)
+    if path is None:
+        return False
+    try:
+        path.write_text(json.dumps({"start": start, "applied": applied}), encoding="utf-8")
+    except OSError as exc:
+        console.print(f"[yellow]Could not record the round ({escape(str(exc))}).[/yellow]")
+        # An earlier round's record must not stand in for the one that could not be written.
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        return False
+    return True
+
+
+async def _round_start(pr: int, head: str, root: Path | None, *, amend_round: bool = False) -> str:
+    """The head ``--list --start`` recorded for this round, or "" when it recorded none.
+
+    A start phase 1 already applied to another head belongs to an earlier round, unless ``amend_round`` moves it.
+    """
+    record = await _read_round(pr, root)
+    start, applied = record.get("start"), record.get("applied")
+    if not isinstance(start, str) or (applied and applied != head and not amend_round):
+        return ""
+    return start
+
+
 def _snapshot_failed(pr: int, head: str, source: str, done: str = "nothing was written") -> int:
     message = f"Could not read every page of the review {source} of PR #{pr}; {done}."
     return _fail(head, "reviews_unreadable", message, unreadable=source)
 
 
-async def _list(config: ProjectConfig, pr: int, head: str, root: Path | None = None) -> int:
+async def _list(config: ProjectConfig, pr: int, head: str, root: Path | None = None, *, start: bool = False) -> int:
     from sova.adapters.review_threads import listed_fingerprints
 
     snapshot = await _snapshot(config, pr, head, root)
@@ -331,6 +396,8 @@ async def _list(config: ProjectConfig, pr: int, head: str, root: Path | None = N
         return _snapshot_failed(pr, head, snapshot.unreadable, "nothing was listed")
     listed = listed_fingerprints(snapshot.findings)
     await _save_listing(pr, head, listed)
+    if start and not await _write_round(pr, head, root):
+        return _fail(head, "start_unrecorded", f"Could not record the head this round of PR #{pr} starts on.")
     change_requests = [
         {
             "review_id": r["id"],
@@ -378,8 +445,16 @@ async def _phase_one(
     if unknown:
         message = f"No finding or thread matches {', '.join(unknown)}; nothing was written."
         return _fail(head, "unknown", message, unknown=unknown)
+    base = await _pr_base(config, pr)
+    changes = await _cycle_changes(base, snapshot, head, root, amend_round=amend_round)
+    readable = isinstance(changes, PatchChanges)
     # A claim edited or a thread followed up since the listing the agent decided on stays open, as in the pipeline.
-    dispositions, pending = check_listed_claims(dispositions, snapshot, await _load_listing(pr))
+    dispositions, pending = check_listed_claims(
+        dispositions,
+        snapshot,
+        await _load_listing(pr),
+        cycle_files=await _cycle_files(base, pr, head, root, amend_round=amend_round),
+    )
     ci = await read_head_ci_state(head, repo=config.github_repo, github_user=config.github_user)
     moved = await _head_moved(config, pr, head)
     if moved is not None:
@@ -398,12 +473,61 @@ async def _phase_one(
         ci_passing=ci.passing,
         allow_dismiss=allow_dismiss,
         still_head=still_head,
-        round_ctx=RoundContext(amend_round=amend_round, pending=pending),
+        round_ctx=RoundContext(
+            amend_round=amend_round, pending=pending, pass_lines=changes.line_count if readable else None
+        ),
     )
+    start = await _round_start(pr, head, root, amend_round=amend_round)
+    if start:
+        await _write_round(pr, start, root, applied=head)
     _emit(outcome.to_dict())
     if not outcome.ok:
         console.print("[red]Some writes failed; rerun the same call to retry only what is missing.[/red]")
     return 0 if outcome.ok else 1
+
+
+async def _pr_base(config: ProjectConfig, pr: int) -> str:
+    """The PR's base branch, or the configured one when it cannot be read."""
+    from sova.git.pr import get_pr_base_branch
+
+    base = await get_pr_base_branch(pr, repo=config.github_repo, github_user=config.github_user)
+    return base or config.base_branch
+
+
+async def _cycle_files(
+    base_branch: str, pr: int, head: str, root: Path | None, *, amend_round: bool = False
+) -> frozenset[str] | None:
+    """The files this round changed, or None when they cannot be read, which skips the claimed-fix rule.
+
+    Measured from the head ``--list --start`` recorded, so a commit someone else pushed is not counted as this
+    round's. SOVA's previous marker cannot stand in: it does not say what was pushed since.
+    """
+    start = await _round_start(pr, head, root, amend_round=amend_round)
+    if not start:
+        console.print(
+            "[yellow]No start head recorded for this round (--list --start): cited files are not checked.[/yellow]"
+        )
+        return None
+    changes = await compare_pr_patches(root or Path.cwd(), f"origin/{base_branch}", start, head)
+    if isinstance(changes, PatchUnreadable):
+        console.print(f"[yellow]The round's change could not be read ({escape(changes.reason)}).[/yellow]")
+        return None
+    return changes.files
+
+
+async def _cycle_changes(
+    base_branch: str, snapshot: ReviewSnapshot, head: str, root: Path | None, *, amend_round: bool = False
+) -> PatchChanges | PatchUnreadable:
+    """How this cycle changed the PR's own patch: from the commit SOVA's previous marker names to ``head`` (#1736)."""
+    from sova.adapters.review_threads import cycle_start_sha
+
+    start = cycle_start_sha(snapshot.reviews, snapshot.sova_login, head, amend_round=amend_round)
+    if not start:
+        return PatchUnreadable("no earlier SOVA marker names a commit")
+    changes = await compare_pr_patches(root or Path.cwd(), f"origin/{base_branch}", start, head)
+    if isinstance(changes, PatchUnreadable):
+        console.print(f"[yellow]The cycle's change could not be read ({escape(changes.reason)}).[/yellow]")
+    return changes
 
 
 def _report_ci(ci: HeadCiState, head: str, wait_seconds: int) -> int:
@@ -466,7 +590,11 @@ async def _wait_ci(
         snapshot = await _snapshot(config, pr, head, root)
         if not snapshot.complete:
             return _snapshot_failed(pr, head, snapshot.unreadable, "no review was dismissed")
-        dispositions, pending = check_listed_claims(dispositions, snapshot, await _load_listing(pr))
+        # Phase 1 applied the round to this head by now, so it is measured from the same start.
+        cycle_files = await _cycle_files(await _pr_base(config, pr), pr, head, root)
+        dispositions, pending = check_listed_claims(
+            dispositions, snapshot, await _load_listing(pr), cycle_files=cycle_files
+        )
         moved = await _head_moved(config, pr, head)
         if moved is not None:
             message = f"The head of PR #{pr} moved from {head[:7]}; no review was dismissed."

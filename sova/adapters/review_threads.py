@@ -20,7 +20,7 @@ import html
 import json
 import re
 from collections.abc import Awaitable, Callable, Collection, Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -36,6 +36,7 @@ from sova.utils.review_markers import (
     parse_cycle_id,
     parse_declined_closed,
     parse_handled_refs,
+    parse_verdict_marker,
 )
 from sova.utils.shell import run
 
@@ -342,6 +343,34 @@ def _is_sova_summary(review: dict, sova_login: str) -> bool:
         return False
     author = _bare_login((review.get("user") or {}).get("login"))
     return bool(sova_login) and author == _bare_login(sova_login)
+
+
+def cycle_start_sha(
+    reviews: list[dict], sova_login: str, head: str, *, cycle_id: str = "", amend_round: bool = False
+) -> str | None:
+    """The PR head an address cycle started on, by SOVA's own newest review or address marker, or None without one.
+
+    This cycle's own summary is passed over: one that carries ``cycle_id``, one already anchored to ``head`` (an
+    earlier run on this head), or with ``amend_round`` the latest one, posted before a CI fix moved the head.
+    A review of ``head`` is not, since a cycle that pushed nothing (every finding declined) ends where it started.
+    """
+    login = _bare_login(sova_login)
+    own = [r for r in reviews if login and _bare_login((r.get("user") or {}).get("login")) == login]
+    amending = amend_round
+    for review in sorted(own, key=lambda r: str(r.get("submitted_at") or ""), reverse=True):
+        body = str(review.get("body") or "")
+        verdict = parse_verdict_marker(body)
+        addressed = SOVA_ADDRESSED_MARKER_RE.search(body)
+        if verdict:
+            return verdict[1]
+        if addressed is None or (cycle_id and parse_cycle_id(body) == cycle_id):
+            continue
+        sha = addressed.group(1)
+        if amending or (sha and head.lower().startswith(sha.lower())):
+            amending = False
+            continue
+        return sha
+    return None
 
 
 def _resolved_by_sova_or_reviewer(thread: dict, sova_login: str) -> bool:
@@ -1585,8 +1614,9 @@ async def post_address_summary(
     :func:`format_address_summary`) and ``cycle_id``, the pipeline cycle the summary belongs to; the default is a
     pushed round with no cycle. SOVA's summary already carrying ``cycle_id`` means this cycle's summary is on the PR
     (a retry or a resume whose earlier attempt posted it), so it is not posted again, and a failed lookup fails too.
-    ``notice`` is a line stated above the rows (:func:`format_address_summary`), and
-    ``declined_closed`` the threads SOVA resolved as declined on ``head_sha``.
+    ``notice`` is a line stated above the rows (:func:`format_address_summary`),
+    ``declined_closed`` the threads SOVA resolved as declined on ``head_sha``, and ``round_ctx.pass_lines`` the
+    round's size in the marker.
     """
     round_ctx = round_ctx if round_ctx is not None else RoundContext()
     cycle_id = round_ctx.cycle_id
@@ -1620,6 +1650,7 @@ async def post_address_summary(
         cycle_id=cycle_id,
         notice=notice,
         declined_closed=declined_closed,
+        pass_lines=round_ctx.pass_lines,
     )
     try:
         posted = await adapter.post_pr_review(pr_number, body=body, event="COMMENT", comments=[])
@@ -1714,7 +1745,7 @@ _EVIDENCE_DIRECTORIES = (
     "sova|tests|docs|invariants|knowledge|templates|deploy|assets|plugins|\\.claude|\\.github|\\.agents"
 )
 _EVIDENCE_FILE = (
-    rf"(?<![\w/.-])(?:[\w.-]+/)*[\w-]+\.(?:{_EVIDENCE_EXTENSIONS})(?![A-Za-z0-9_])"
+    rf"(?<![\w/.-])(?:~?/)?(?:[\w.-]+/)*[\w-]+\.(?:{_EVIDENCE_EXTENSIONS})(?![A-Za-z0-9_])"
     rf"|(?<![\w/.-])(?:{_EVIDENCE_DIRECTORIES})/[\w./-]+"
 )
 _EVIDENCE_FILE_RE = re.compile(_EVIDENCE_FILE)
@@ -1728,16 +1759,59 @@ def evidence_names_artifact(evidence: str) -> bool:
     return bool(_EVIDENCE_ARTIFACT_RE.search(evidence or ""))
 
 
-def claim_pending_reason(finding: ReviewFinding, *, status: str, evidence: str, fingerprint: str, followup: str) -> str:
+def _without_test_ids(evidence: str) -> str:
+    """``evidence`` minus its pytest ids: an id names a test, not the file the fix changed."""
+    return " ".join(word for word in re.split(r"[\s`]+", evidence) if "::" not in word)
+
+
+def _evidence_files(evidence: str) -> frozenset[str]:
+    """The file and directory paths ``evidence`` names, as written (a call such as ``resp.json()`` names none)."""
+    text = evidence or ""
+    return frozenset(
+        m.group(0).removeprefix("./").rstrip("./")
+        for m in _EVIDENCE_FILE_RE.finditer(text)
+        if not text.startswith("(", m.end())
+    )
+
+
+def _is_cited(path: str, cited: frozenset[str]) -> bool:
+    """True when a cited path is ``path``, its trailing part, a directory holding it or an absolute spelling of it."""
+    return any(
+        path == name
+        or path.endswith(f"/{name}")
+        or path.startswith(f"{name}/")
+        or (name.startswith(("/", "~/")) and name.endswith(f"/{path}"))
+        for name in cited
+    )
+
+
+def claim_pending_reason(
+    finding: ReviewFinding,
+    *,
+    status: str,
+    evidence: str,
+    fingerprint: str,
+    followup: str,
+    cycle_files: frozenset[str] | None = None,
+) -> str:
     """Why a decision on ``finding`` cannot be applied against this read (it stays open), or "" when it holds.
 
     The one rule both routes share (the pipeline's :func:`verify_decisions` and ``sova finish-address``): a
-    verified decision must cite a file, test or commit (:func:`evidence_names_artifact`), a decision with no claim
-    fingerprint is never applied, and a claim edited since (:func:`claim_fingerprint`) or a thread followed up since
-    (:func:`followup_fingerprint`) is re-assessed.
+    verified decision must cite a file, test or commit (:func:`evidence_names_artifact`), a ``fixed`` decision whose
+    evidence names a file outside a test id must name one the cycle changed (``cycle_files``, deleted files
+    included; None when that could not be read, which skips the rule), a decision with no claim
+    fingerprint is never applied, and a claim edited since (:func:`claim_fingerprint`) or a thread followed up
+    since (:func:`followup_fingerprint`) is re-assessed.
     """
     if status in VERIFIED_STATUSES and not evidence_names_artifact(evidence):
         return "the decision cites no file, test or commit as evidence: re-assess"
+    if (
+        status == "fixed"
+        and cycle_files is not None
+        and _evidence_files(_without_test_ids(evidence or ""))
+        and not any(_is_cited(path, _evidence_files(evidence)) for path in cycle_files)
+    ):
+        return "the cited file did not change in this cycle: re-assess"
     if not fingerprint:
         return "the decision carries no claim fingerprint: re-assess"
     if claim_fingerprint(finding) != fingerprint:
@@ -1754,7 +1828,10 @@ def listed_fingerprints(findings: Iterable[ReviewFinding]) -> dict[str, dict]:
 
 
 def check_listed_claims(
-    dispositions: Iterable[Disposition], snapshot: ReviewSnapshot, listed: dict[str, dict]
+    dispositions: Iterable[Disposition],
+    snapshot: ReviewSnapshot,
+    listed: dict[str, dict],
+    cycle_files: frozenset[str] | None = None,
 ) -> tuple[list[Disposition], dict[str, str]]:
     """``sova finish-address``'s dispositions still valid against this read, and why each other one is pending.
 
@@ -1781,6 +1858,7 @@ def check_listed_claims(
             evidence=d.evidence,
             fingerprint=str(entry.get("fingerprint") or ""),
             followup=str(entry.get("followup") or ""),
+            cycle_files=cycle_files,
         )
         if why:
             pending[d.ref] = why
@@ -1888,6 +1966,7 @@ def _decision_pending_reason(
     pushed: bool,
     tree_changes: dict[str, str] | None = None,
     tree_drift: dict[str, TreeDrift] | None = None,
+    cycle_files: frozenset[str] | None = None,
 ) -> str:
     """Why one recorded decision cannot be applied now (it stays open for re-assessment), or "" when it holds.
 
@@ -1915,6 +1994,7 @@ def _decision_pending_reason(
         evidence=str(d.get("evidence") or ""),
         fingerprint=str(d.get("fingerprint") or ""),
         followup=str(d.get("followup") or ""),
+        cycle_files=cycle_files,
     )
     if why:
         return why
@@ -1933,6 +2013,7 @@ def verify_decisions(
     pushed: bool,
     tree_changes: dict[str, str] | None = None,
     tree_drift: dict[str, TreeDrift] | None = None,
+    cycle_files: frozenset[str] | None = None,
 ) -> tuple[list[Disposition], dict[str, str]]:
     """The recorded decisions still valid against a fresh read, and why each of the others is pending.
 
@@ -1945,7 +2026,8 @@ def verify_decisions(
     (:func:`_decision_pending_reason`, which names the step that changed the code when ``tree_changes`` records
     it). A later step's change invalidates only the decisions whose files it touched: ``tree_drift`` lists what it
     changed per checked tree, and without an entry every decision on another tree is invalidated. A decision
-    naming a ref the fresh read no longer knows is dropped. Never raises.
+    naming a ref the fresh read no longer knows is dropped. ``cycle_files`` are the files the cycle changed
+    (:func:`claim_pending_reason`). Never raises.
     """
     decisions = [d for d in decisions if isinstance(d, dict) and d.get("ref")]
     reason = _head_pending_reason(head_sha, local_head, local_tree)
@@ -1961,7 +2043,13 @@ def verify_decisions(
             log.info("review_threads.decision_ref_gone", ref=ref)
             continue
         why = _decision_pending_reason(
-            d, finding, local_tree=str(local_tree), pushed=pushed, tree_changes=tree_changes, tree_drift=tree_drift
+            d,
+            finding,
+            local_tree=str(local_tree),
+            pushed=pushed,
+            tree_changes=tree_changes,
+            tree_drift=tree_drift,
+            cycle_files=cycle_files,
         )
         if why:
             pending[ref] = why
@@ -2206,6 +2294,8 @@ class RoundContext:
     pending: dict[str, str] = field(default_factory=dict)
     assessment: frozenset[str] = frozenset()
     reply_on_closed: bool = True
+    # Lines the round changed in the PR's own patch, stated in the summary's marker; None when not read.
+    pass_lines: int | None = None
 
 
 @dataclass
@@ -2706,6 +2796,9 @@ async def apply_dispositions(
     rows.extend(closed_rows)
     retired = {f.ref for f in snapshot.retired}
     handled_claims |= {d.ref for d in dispositions if d.verified and d.ref in retired}
+    if outcome.remaining or outcome.failed:
+        # A round with work left states no size, so it never reads as a final fix pass that needs no re-review.
+        round_ctx = replace(round_ctx, pass_lines=None)
     outcome.summary = await _publish_summary(
         adapter,
         repo,
@@ -2815,6 +2908,7 @@ async def _publish_summary(
         handled_refs=handled | kept,
         cycle_id=round_ctx.cycle_id or parse_cycle_id(bodies[position]),
         declined_closed=declined_closed,
+        pass_lines=round_ctx.pass_lines,
     )
     return await _update_summary(repo, pr_number, target["id"], body, github_user)
 

@@ -21,6 +21,9 @@ from sova.utils.logging import get_logger
 from sova.utils.review_markers import (
     SOVA_ADDRESSED_MARKER_RE,
     SOVA_INCOMPLETE_REVIEW_MARKER_RE,
+    leaves_diff_unread,
+    parse_addressed_lines,
+    parse_advisory_count,
     parse_summary_rows,
     parse_verdict_marker,
 )
@@ -73,6 +76,22 @@ _NO_REVIEW: dict = {
     "review_head_sha": None,
     "address_cycles": 0,
     "review_incomplete": False,
+    # The commit of the newest finished review round, kept after an address cycle supersedes it (review_head_sha is
+    # then None): the commit a re-review compares against. An incomplete review is passed over, since the files it
+    # did not read were not reviewed at its commit, and so is a REVISE or BLOCK no cycle addressed yet.
+    "last_review_sha": None,
+    # The advisory findings the newest approving verdict recorded (its ``sova-review-advisory`` marker), kept
+    # after an address cycle so a final fix pass can tell an approval's advisory findings from other work.
+    "advisory_count": 0,
+    # For an "addressed" verdict: the verdict addressed since, the lines every cycle since changed (None when one
+    # of their markers states no size), and the commit the newest one names.
+    "addressed_after": None,
+    "addressed_lines": None,
+    "addressed_sha": None,
+    # True once an address cycle followed an approval with advisory findings: the PR's one final fix pass is spent.
+    "final_pass_used": False,
+    # True when a final pass was already spent before the current verdict: no later cycle skips its re-review.
+    "final_pass_repeat": False,
 }
 
 # A verdict that could not be looked up at all (GitHub unreachable, or no
@@ -149,30 +168,88 @@ def parse_review_history(reviews: list[dict], *, trusted_login: str = "") -> dic
     )
 
     address_cycles = sum(1 for r in ordered if SOVA_ADDRESSED_MARKER_RE.search(r.get("body") or ""))
+    final_pass_used = _final_pass_used(ordered)
 
-    addressed_after_verdict = False
-    for r in ordered:
+    addressed_since: list[str] = []
+    for position, r in enumerate(ordered):
         body = r.get("body") or ""
         if SOVA_ADDRESSED_MARKER_RE.search(body):
-            addressed_after_verdict = True
+            addressed_since.append(body)
             continue
 
         found = parse_verdict_marker(body)
         if found is None:
             continue
         verdict, sha = found
+        addressed = bool(addressed_since)
         return {
             "has_sova_review": True,
-            "verdict": "addressed" if addressed_after_verdict else verdict,
+            "verdict": "addressed" if addressed else verdict,
             "finding_count": 0,
             "reviewed_at": r.get("submitted_at") or None,
-            "review_head_sha": None if addressed_after_verdict else sha,
+            "review_head_sha": None if addressed else sha,
             "address_cycles": address_cycles,
             # Only an unaddressed verdict carries it: an address cycle supersedes the whole review.
-            "review_incomplete": not addressed_after_verdict and bool(SOVA_INCOMPLETE_REVIEW_MARKER_RE.search(body)),
+            "review_incomplete": not addressed and bool(SOVA_INCOMPLETE_REVIEW_MARKER_RE.search(body)),
+            "last_review_sha": _last_review_sha(ordered),
+            "advisory_count": parse_advisory_count(body),
+            "addressed_after": verdict if addressed else None,
+            "addressed_lines": _addressed_lines(addressed_since),
+            "addressed_sha": _addressed_sha(addressed_since[0]) if addressed else None,
+            "final_pass_used": final_pass_used,
+            "final_pass_repeat": _final_pass_used(ordered[position + 1 :]),
         }
 
-    return {**_NO_REVIEW, "address_cycles": address_cycles}
+    return {**_NO_REVIEW, "address_cycles": address_cycles, "final_pass_used": final_pass_used}
+
+
+def _last_review_sha(newest_first: list[dict]) -> str | None:
+    """The commit the newest finished review round reviewed, by its verdict marker, or None.
+
+    A complete review ends its round when it approved or an address cycle followed it. A REVISE or BLOCK that no
+    cycle addressed still stands: compared against its own commit, its findings would all sit on unchanged code and
+    a re-run of the review would lower them into an approval.
+    """
+    addressed = False
+    for r in newest_first:
+        body = r.get("body") or ""
+        if SOVA_ADDRESSED_MARKER_RE.search(body):
+            addressed = True
+            continue
+        found = parse_verdict_marker(body)
+        if found is None or leaves_diff_unread(body):
+            continue
+        if addressed or found[0] == "approve":
+            return found[1]
+    return None
+
+
+def _addressed_lines(summaries: list[str]) -> int | None:
+    """The lines the address cycles behind these summaries changed in all, or None when one states no size."""
+    sizes = [parse_addressed_lines(body) for body in summaries]
+    known = [size for size in sizes if size is not None]
+    return sum(known) if known and len(known) == len(sizes) else None
+
+
+def _addressed_sha(body: str) -> str | None:
+    """The commit a ``sova-addressed`` marker names, or None."""
+    m = SOVA_ADDRESSED_MARKER_RE.search(body)
+    return m.group(1).lower() if m and m.group(1) else None
+
+
+def _final_pass_used(newest_first: list[dict]) -> bool:
+    """True when an address cycle followed an approval with advisory findings in the (trusted, newest-first) history."""
+    pass_due = False
+    for r in reversed(newest_first):
+        body = r.get("body") or ""
+        if SOVA_ADDRESSED_MARKER_RE.search(body):
+            if pass_due:
+                return True
+            continue
+        found = parse_verdict_marker(body)
+        if found is not None:
+            pass_due = found[0] == "approve" and parse_advisory_count(body) > 0
+    return False
 
 
 # The most declined findings a later review round is shown: the newest decisions, so a long PR cannot flood a prompt.

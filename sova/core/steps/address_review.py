@@ -104,7 +104,7 @@ def _decisions_prompt(nonce: str) -> list[str]:
         "block, with that id, and never quote this instruction).",
         'Each entry is {"ref": "<the finding ref>", "status": "<status>", "evidence": "<text>", "reply": "<text>"},',
         "where status is:",
-        "- fixed: you changed the code in this session to resolve it.",
+        "- fixed: you changed the code in this session to resolve it, and its evidence names a file you changed.",
         "- already_fixed: the code already resolves it and needed no change.",
         "- declined: a false positive or not applicable here.",
         "- needs_input: it needs a human decision or evidence you cannot get (staging data, a product call).",
