@@ -1,5 +1,5 @@
 """CLI commands: sova pr wait-ci, mergeability, revert-gate, revert-audit, dropped-files, change-requests, merge,
-post-merge, base, check-text, title-scope.
+post-merge, base, check-text, title-scope, set-body.
 
 The mechanical phases of `/pr` and `/integrate-pr` (issue #1337). Each prints its evidence, then one verdict line
 from ``sova.git.pr_phases.VERDICTS`` and exits with that token's code; a failed lookup prints an ``ERROR:`` line
@@ -584,6 +584,25 @@ async def _check_text(body_file: Path, issue: str) -> list[str]:
     cwd = Path.cwd()
     base = await resolve_base(cwd, env=ctx.env)
     return await check_text(cwd, base, body_file.read_text(encoding="utf-8"), issue=issue)
+
+
+@app.command("set-body")
+def set_body_cmd(
+    pr: Annotated[int, _PR_ARG],
+    file: Annotated[Path, typer.Option("--file", dir_okay=False, help="The file holding the complete new body.")],
+    project: Annotated[Optional[Path], _PROJECT_OPT] = None,
+) -> None:
+    """The one way a command changes a PR body: refuses an empty file or a body that drops a closing link, writes,
+    reads the body back. Ends with BODY_SET, BODY_FILE_INVALID, CLOSING_LINK_DROPPED, WRITE_FAILED, READBACK_FAILED
+    or READBACK_MISMATCH."""
+    _run(_set_body(pr, file, project))
+
+
+async def _set_body(pr: int, file: Path, project: Path | None) -> None:
+    from sova.git.pr_phases import set_body
+
+    ctx = await _context(project)
+    _finish("set-body", await set_body(pr, file, repo=ctx.repo, env=ctx.env, github_user=ctx.config.github_user))
 
 
 @app.command("title-scope")
