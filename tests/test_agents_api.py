@@ -437,6 +437,29 @@ class TestAgentsAPI:
             )
             assert resp.status_code == 200
 
+    @pytest.mark.parametrize(
+        ("extra", "message"),
+        [
+            ({}, "Started the reviewer agent"),
+            ({"notice": "Removed human-only from #42"}, "Started the reviewer agent. Removed human-only from #42"),
+        ],
+    )
+    async def test_a_start_reports_the_label_it_removed(
+        self, client: AsyncClient, extra: dict[str, str], message: str
+    ) -> None:
+        """The notice reaches the caller and the card's success line, and a start that removed nothing has none."""
+        from unittest.mock import AsyncMock, patch
+
+        from sova.dashboard.services import action_registry
+
+        action_registry.reset_actions()
+        started = {"run_id": 1, "status": "started", "pid": 4242, "role": "reviewer", **extra}
+        with patch("sova.runs.lifecycle.start_agent", AsyncMock(return_value=started)):
+            resp = await client.post("/api/agents/start", json={"issue": "42", "role": "reviewer"})
+
+        assert resp.json() == started
+        assert [a["message"] for a in action_registry.list_actions(None)] == [message]
+
     async def test_work_items_returns_unified_payload(self, client: AsyncClient) -> None:
         from unittest.mock import AsyncMock, patch
 
@@ -700,7 +723,7 @@ class TestAgentsAPI:
         assert data["status"] == "started"
         assert data["run_id"] == 1
 
-    async def test_run_command_notice_is_the_cards_success_line(self, client: AsyncClient) -> None:
+    async def test_run_command_notice_is_on_the_cards_success_line(self, client: AsyncClient) -> None:
         """A start that ran SOVA's current recipe over a stale copy says so on the card (#1516)."""
         from unittest.mock import AsyncMock, patch
 
@@ -715,7 +738,7 @@ class TestAgentsAPI:
 
         assert resp.status_code == 200
         assert resp.json()["notice"] == notice
-        assert [a["message"] for a in action_registry.list_actions(None)] == [notice]
+        assert [a["message"] for a in action_registry.list_actions(None)] == [f"Started /integrate-pr. {notice}"]
 
     @pytest.mark.parametrize(
         "body",

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,7 +19,7 @@ import pytest
 import typer
 from httpx import ASGITransport, AsyncClient
 
-from sova.adapters.base import Task, TaskState
+from sova.adapters.base import Task, TaskAdapter, TaskState
 from sova.config.models import DashboardConfig, LLMConfig, ProjectConfig, RolesConfig
 from sova.dashboard.services.batch_service import start_batch_run
 from sova.runs import approval as agent_approval
@@ -1400,3 +1401,66 @@ class TestNonEnforcingCallers:
         with patch("sova.runs.lifecycle.start_agent", start):
             await engine.execute_decision(decision)
         _assert_not_enforced(start)
+
+
+class TestMoveToReviewForLaunch:
+    """What ``move_to_review_for_launch()`` leaves alone (its callers: tests/test_agent_lifecycle_start.py)."""
+
+    @pytest.mark.parametrize("case", ["jira", "slow-pr-read"])
+    async def test_the_issue_is_left_alone(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+        """A PR body names no Jira key (a bare number in it is a GitHub issue), and a stalled read ends at the shared
+        deadline, since the caller holds the project lock."""
+        from sova.runs import validation
+
+        async def read_pr(*_args: object, **_kwargs: object) -> tuple[str, str, str]:
+            if case == "slow-pr-read":
+                await asyncio.sleep(60)
+            return "Change", "Closes #80", "OPEN"
+
+        pull = AsyncMock(side_effect=read_pr)
+        adapter = MagicMock(transition_state_if=AsyncMock())
+        task = Task(id="80", title="t", state=TaskState.HUMAN_ONLY, labels=["agent:human-only"])
+        tracker = "jira" if case == "jira" else "github"
+        cfg = ProjectConfig(github_repo="owner/repo", task_source={"type": tracker})
+        monkeypatch.setattr(validation, "load_config", lambda _project_dir: cfg)
+        monkeypatch.setattr(validation, "_fetch_launch_task", AsyncMock(return_value=task))
+        monkeypatch.setattr(validation, "_SUITABILITY_CHECK_TIMEOUT_S", 0.05)
+        monkeypatch.setattr("sova.git.pr.get_pr_title_body_state", pull)
+        monkeypatch.setattr("sova.adapters.create_adapter", lambda _cfg: adapter)
+
+        move = await validation.move_to_review_for_launch("80", "reviewer", tmp_path, pr_number=88, autonomous=False)
+
+        assert move == validation.ReviewMove()
+        assert pull.await_count == (1 if case == "slow-pr-read" else 0)
+        adapter.transition_state_if.assert_not_awaited()
+
+    async def test_the_read_before_the_write_shares_the_deadline(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The second read runs under the project lock too, so a stall there ends with nothing written."""
+        from sova.runs import validation
+
+        task = Task(id="80", title="t", state=TaskState.HUMAN_ONLY, labels=["agent:human-only"])
+        adapter = AsyncMock(spec=TaskAdapter)
+
+        async def stall(_issue: str) -> Task:
+            await asyncio.sleep(60)
+            return task
+
+        adapter.get_task.side_effect = stall
+        adapter.transition_state_if = partial(TaskAdapter.transition_state_if, adapter)
+        cfg = ProjectConfig(github_repo="owner/repo", task_source={"type": "github"})
+        monkeypatch.setattr(validation, "load_config", lambda _project_dir: cfg)
+        monkeypatch.setattr(validation, "_fetch_launch_task", AsyncMock(return_value=task))
+        monkeypatch.setattr(validation, "_pr_open_and_links", AsyncMock(return_value=True))
+        monkeypatch.setattr(validation, "_SUITABILITY_CHECK_TIMEOUT_S", 0.05)
+        monkeypatch.setattr("sova.adapters.create_adapter", lambda _cfg: adapter)
+
+        async with asyncio.timeout(5):
+            move = await validation.move_to_review_for_launch(
+                "80", "reviewer", tmp_path, pr_number=88, autonomous=False
+            )
+
+        assert move == validation.ReviewMove()
+        adapter.get_task.assert_awaited_once()
+        adapter.transition_state.assert_not_awaited()

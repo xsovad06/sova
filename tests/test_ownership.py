@@ -513,6 +513,11 @@ class TestAPersonsStartGoesAhead:
             patch("sova.runs.context.load_config", return_value=cfg),
             patch("sova.runs.mcp_token.load_config", return_value=cfg),
             patch.object(agent_lifecycle, "_resolve_project_gh_env", AsyncMock(return_value={"PATH": "/bin"})),
+            patch.multiple(
+                "sova.runs.validation",
+                load_config=MagicMock(return_value=cfg),
+                _fetch_launch_task=AsyncMock(return_value=None),
+            ),
             patch.object(agent_lifecycle, "_create_task_run", AsyncMock(return_value=5)),
             patch.object(agent_lifecycle, "_finalize_orphaned_run", AsyncMock()),
             patch.object(agent_lifecycle, "_project_runtime_async", AsyncMock(return_value=runtime)),

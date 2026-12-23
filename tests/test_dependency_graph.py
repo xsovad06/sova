@@ -227,6 +227,10 @@ class TestDependencyGraph:
         graph = DependencyGraph(tasks)
         assert graph.get_ready_tasks() == []
 
+    def test_on_qa_excluded_from_ready(self) -> None:
+        graph = DependencyGraph([_task(1, state=TaskState.ON_QA)])
+        assert graph.get_ready_tasks() == []
+
     def test_in_review_excluded_from_ready(self) -> None:
         tasks = [_task(1, state=TaskState.IN_REVIEW)]
         graph = DependencyGraph(tasks)

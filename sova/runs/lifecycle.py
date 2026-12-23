@@ -96,6 +96,7 @@ from sova.runs.restart_hold import notify_restart_required_once, restart_hold_re
 from sova.runs.validation import (
     _check_issue_conflict,
     _transition_to_in_progress,
+    blocked_by_label,
     canonical_role,
     check_developer_state,
     check_issue_budget,
@@ -106,6 +107,8 @@ from sova.runs.validation import (
     check_write_ownership,
     dispatched_role,
     fetch_launch_task,
+    human_only_epic_refusal,
+    move_to_review_for_launch,
     unknown_role_refusal,
 )
 from sova.utils.agent_leases import acquire_lease_for, release_lease
@@ -180,7 +183,8 @@ class ActiveAgentsResponse(TypedDict):
 class StartAgentResponse(TypedDict):
     """A successful ``start_agent()`` result, as ``POST /agents/start`` returns it (a refusal is an error status).
 
-    ``status`` is ``started``; ``warnings`` is present only when the run ignores the requested model.
+    ``status`` is ``started``; ``warnings`` is present only when the run ignores the requested model, ``notice``
+    only when the start removed the issue's human-only or needs-spec label.
     """
 
     status: str
@@ -188,6 +192,7 @@ class StartAgentResponse(TypedDict):
     pid: int
     role: str
     warnings: NotRequired[list[str]]
+    notice: NotRequired[str]
 
 
 # The error codes of a command start_command() refuses before anything else: a name outside the
@@ -201,6 +206,20 @@ COMMAND_INPUT_ERRORS = frozenset({UNKNOWN_COMMAND, INVALID_COMMAND_ARGS})
 # Reviewer and triage do not run a workflow step pipeline.
 _DIRECT_SPAWN_ROLES = DIRECT_SPAWN_ROLES
 _GITHUB_PR_ROLES = frozenset({"developer", "reviewer"})
+
+
+def _with_notice(result: dict, notice: str) -> dict:
+    """*result* carrying *notice*, or as it is when there is none."""
+    return {**result, "notice": notice} if notice else result
+
+
+def _failed_start(error: str, code: str, notice: str) -> dict:
+    """The result of a start that broke after its launch checks passed.
+
+    *notice* (the label the start removed, which is not put back) is in the error text too, the one part every
+    caller shows.
+    """
+    return _with_notice({"error": f"{error}. {notice}" if notice else error, "code": code}, notice)
 
 
 def _project_runtime(project_dir: Path | None) -> AgentRuntime:
@@ -722,8 +741,9 @@ async def start_agent(
     repeated here so no caller can launch a run whose override is ignored.
 
     *enforce_suitability* is set by callers where a user picked the issue: an epic or human-only issue then
-    returns a ``suitability_blocked`` error unless *override_suitability* is set. It is separate from *force*,
-    which never implies the override. Autonomous and continuation callers leave it off. An override with no
+    returns a ``suitability_blocked`` error unless *override_suitability* is set, or a person's start on the issue's
+    PR moved it to in review (``move_to_review_for_launch()``). The override is separate from *force*, which never
+    implies it. Autonomous and continuation callers leave it off. An override with no
     *role* on a human-only issue launches as the configured default role, since the dispatcher has no role for
     that state and the run would otherwise fail after being reported as started.
     """
@@ -827,6 +847,11 @@ async def start_agent(
         except AmbiguousPRError as exc:
             return _ambiguous_pr_refusal(issue, exc)
 
+    if launch_task is not None and effective_role == "developer" and not autonomous:
+        # With a PR the issue is not read here, and move_to_review_for_launch() refuses the epic below.
+        if epic_refusal := human_only_epic_refusal(issue, launch_task):
+            return epic_refusal
+
     if launch_task is not None and not pr_number and not force:
         # Before any spawn: a developer refused by its own Gate 3 would still have moved the issue to in progress.
         # A role-less start is checked only when dispatch() would route it to the developer; triage, the
@@ -888,15 +913,17 @@ async def start_agent(
                 "running": len(pa.agents),
             }
 
+        suitability_error: dict | None = None
         if issue:
             conflict = await _check_issue_conflict(issue, pa, force=force)
             if conflict:
                 return conflict
             if enforce_suitability and not override_suitability:
                 suitability_error = await check_issue_suitability(issue, role, pa.project_dir, task=launch_task)
-                if suitability_error:
+                # On a person's start with a PR, moving the issue to in review below may answer a label's refusal.
+                move_may_answer = not autonomous and pr_number and blocked_by_label(suitability_error)
+                if suitability_error and not move_may_answer:
                     return suitability_error
-            _evict_completed_for_issue(pa, issue)
 
         branch_name = await _resolve_branch_name(pr_number, project_dir)
         isolation_reasons: list[str] = []
@@ -922,6 +949,17 @@ async def start_agent(
                 detail="Per-issue budget N/A; per-run budget still applies",
             )
 
+        # Last of the launch checks, so a start any other one refuses leaves the issue's labels alone.
+        review_move = await move_to_review_for_launch(
+            issue, effective_role, project_dir, pr_number=pr_number, autonomous=autonomous
+        )
+        if review_move.refusal:
+            return review_move.refusal
+        if suitability_error and not review_move.notice:
+            return suitability_error
+        if issue:
+            _evict_completed_for_issue(pa, issue)
+
         suitability_check = None
         if override_suitability:
             suitability_check = SUITABILITY_OVERRIDDEN
@@ -939,7 +977,7 @@ async def start_agent(
             assessment=assessment or None,
         )
         if run_id is None:
-            return {"error": "Failed to create task run record", "code": RUN_RECORD_FAILED}
+            return _failed_start("Failed to create task run record", RUN_RECORD_FAILED, review_move.notice)
 
         if _budget_override_pending:
             await _record_budget_override(issue, run_id, _budget_override_pending, project_dir)
@@ -1046,7 +1084,7 @@ async def start_agent(
         except Exception as exc:  # noqa: BLE001 (any spawn failure must finalize the run rather than leave it orphaned)
             log.error("agent.spawn_failed", run_id=run_id, error=str(exc), exc_info=True)
             await _finalize_orphaned_run(run_id, project_dir)
-            return {"error": f"Failed to spawn agent process: {exc}", "code": SPAWN_FAILED}
+            return _failed_start(f"Failed to spawn agent process: {exc}", SPAWN_FAILED, review_move.notice)
 
         stream_reader_drain_timeout = None
         if effective_role not in _DIRECT_SPAWN_ROLES:
@@ -1116,7 +1154,7 @@ async def start_agent(
     result = {"status": "started", "pid": pid, "run_id": run_id, "role": effective_role}
     if model_override_warning:
         result["warnings"] = [model_override_warning]
-    return result
+    return _with_notice(result, review_move.notice)
 
 
 async def stop_agent(
@@ -1379,10 +1417,17 @@ async def start_command(
             unused = " The older copy in this project was not run." if stale is not None else ""
             return {"code": "stale_command", "error": f"Could not load the current /{command} recipe. {exc}{unused}"}
         prompt = command_prompt.text
-        notice = None
+        notice = ""
         if stale is not None:
             notice = _current_recipe_notice(command, stale, stale_where)
             log.warning("start_command.stale_copy_replaced", command=command, reason=stale.reason, where=stale_where)
+
+        # Last of the launch checks, so a start any other one refuses leaves the issue's labels alone.
+        review_move = await move_to_review_for_launch(
+            issue, f"command:{command}", project_dir, pr_number=pr_number, autonomous=autonomous
+        )
+        if review_move.refusal:
+            return review_move.refusal
 
         pre_run_head_sha = None
         if pre_run_sha is None:
@@ -1404,7 +1449,7 @@ async def start_command(
         role = f"command:{command}"
         pre_run_id = await _create_task_run(issue, role, project_dir, pr_number=pr_number)
         if pre_run_id is None:
-            return {"error": "Failed to create task run record", "code": RUN_RECORD_FAILED}
+            return _failed_start("Failed to create task run record", RUN_RECORD_FAILED, review_move.notice)
 
         from sova.runs.context import merge_mcp_env
 
@@ -1428,7 +1473,7 @@ async def start_command(
         except Exception as exc:  # noqa: BLE001 (any spawn failure must finalize the run rather than leave it orphaned)
             log.error("command.spawn_failed", command=command, issue=issue, error=str(exc), exc_info=True)
             await _finalize_orphaned_run(pre_run_id, project_dir)
-            return {"error": f"Failed to spawn runtime: {exc}", "code": SPAWN_FAILED}
+            return _failed_start(f"Failed to spawn runtime: {exc}", SPAWN_FAILED, review_move.notice)
 
         stream_reader_drain_timeout = None
         try:
@@ -1472,7 +1517,8 @@ async def start_command(
         )
         pa.agents[run_id] = agent
 
-    if notice is not None:
+    notice = " ".join(part for part in (notice, review_move.notice) if part)
+    if notice:
         await _buffer_line(agent, f"[SOVA] {notice}")
     if command_prompt.attached:
         await _buffer_line(
@@ -1492,7 +1538,4 @@ async def start_command(
     wait_task.add_done_callback(lambda _task: release_lease(child_lease))
 
     log.info("command.started", command=command, pid=process.pid, run_id=run_id, cwd=str(cwd))
-    started: dict = {"status": "started", "pid": process.pid, "run_id": run_id}
-    if notice is not None:
-        started["notice"] = notice
-    return started
+    return _with_notice({"status": "started", "pid": process.pid, "run_id": run_id}, notice)

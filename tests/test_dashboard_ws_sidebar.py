@@ -85,7 +85,8 @@ class TestPushChanged:
 class TestFeedForwarding:
     async def test_a_feed_event_reaches_the_socket_and_the_subscription_is_released(self) -> None:
         feed = FeedService()
-        feed._schedule_persist = MagicMock()  # type: ignore[method-assign]  (history persistence is not under test)
+        # History persistence is not under test: publish at once, as without an event loop.
+        feed._schedule_persist = MagicMock(return_value=False)  # type: ignore[method-assign]
         mgr = _ConnectionManager()
         ws = _socket()
         mgr._groups[None] = [ws]
@@ -108,7 +109,8 @@ class TestFeedForwarding:
     async def test_feed_events_are_process_wide_and_reach_the_sockets_of_every_project(self, tmp_path: Path) -> None:
         # FeedEvent carries no project, so nothing here can filter by one: the same stream feeds /feed/stream.
         feed = FeedService()
-        feed._schedule_persist = MagicMock()  # type: ignore[method-assign]  (history persistence is not under test)
+        # History persistence is not under test: publish at once, as without an event loop.
+        feed._schedule_persist = MagicMock(return_value=False)  # type: ignore[method-assign]
         mgr = _ConnectionManager()
         other = tmp_path / "other"
         ws_a, ws_b = _socket(), _socket()
@@ -369,7 +371,8 @@ class TestPushChangedEncoding:
 class TestFeedLoopGuard:
     async def test_one_event_that_fails_to_forward_does_not_end_the_forwarder(self) -> None:
         feed = FeedService()
-        feed._schedule_persist = MagicMock()  # type: ignore[method-assign]  (history persistence is not under test)
+        # History persistence is not under test: publish at once, as without an event loop.
+        feed._schedule_persist = MagicMock(return_value=False)  # type: ignore[method-assign]
         mgr = _ConnectionManager()
         ws = _socket()
         mgr._groups[None] = [ws]

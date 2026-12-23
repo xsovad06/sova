@@ -478,6 +478,7 @@ def _refusal_codes() -> frozenset[str]:
     from sova.runs.lifecycle import NO_FREE_SLOT
     from sova.runs.validation import (
         GH_LOGIN_MISMATCH,
+        HUMAN_ONLY_EPIC,
         ISSUE_CONFLICT,
         MEMORY_PRESSURE,
         OWNED_BY_OTHER,
@@ -493,6 +494,7 @@ def _refusal_codes() -> frozenset[str]:
             # Another login owns the PR or issue, or gh acts as another account (#1594): a refusal, not a failure.
             OWNED_BY_OTHER,
             GH_LOGIN_MISMATCH,
+            HUMAN_ONLY_EPIC,
             "network_unreachable",
             "budget_exceeded",
             "suitability_blocked",

@@ -14,6 +14,7 @@ from sova.adapters.base import Milestone, Task, TaskAdapter, TaskFilters, TaskSt
 from sova.adapters.github import _STATE_LABELS, _STATE_TO_BOARD_NAMES, GitHubAdapter, _parse_issue
 from sova.adapters.priority import Priority
 from sova.config.models import _VALID_TASK_STATES
+from sova.utils.shell import ShellResult
 
 # ---------------------------------------------------------------------------
 # TaskState enum
@@ -436,6 +437,101 @@ class TestGitHubAdapter:
         assert "label" in create_args
         assert "create" in create_args
         assert "agent:in-progress" in create_args
+
+    @pytest.mark.parametrize("accepted", [True, False])
+    async def test_transition_state_if_judges_the_labels_the_patch_replaces(
+        self, mock_run: AsyncMock, accepted: bool
+    ) -> None:
+        issue = {"number": 42, "state": "OPEN", "labels": [{"name": "agent:human-only"}, {"name": "bug"}]}
+        mock_run.side_effect = [_shell_result(stdout=json.dumps(issue)), _shell_result()]
+        judged: list[tuple[TaskState, list[str]]] = []
+
+        def eligible(task: Task) -> bool:
+            judged.append((task.state, task.labels))
+            return accepted
+
+        task, moved = await self.adapter.transition_state_if("42", TaskState.IN_REVIEW, eligible)
+
+        assert judged == [(TaskState.HUMAN_ONLY, ["agent:human-only", "bug"])]
+        assert (task.id, moved) == ("42", accepted)
+        writes = [json.loads(call.kwargs["stdin"]) for call in mock_run.call_args_list[1:]]
+        assert writes == ([{"labels": ["bug", "agent:in-review"]}] if accepted else [])
+
+    @pytest.mark.parametrize(
+        ("read", "error"),
+        [({"returncode": 1, "stderr": "boom"}, "Failed to read labels"), ({"stdout": "{"}, "Failed to parse labels")],
+    )
+    async def test_transition_state_if_never_writes_on_an_unreadable_issue(
+        self, mock_run: AsyncMock, read: dict, error: str
+    ) -> None:
+        mock_run.return_value = _shell_result(**read)
+
+        with pytest.raises(RuntimeError, match=error):
+            await self.adapter.transition_state_if("42", TaskState.IN_REVIEW, lambda _task: True)
+
+        assert mock_run.await_count == 1
+
+    @pytest.mark.parametrize("hang", ["read", "write"])
+    async def test_transition_state_if_deadline_bounds_the_read_and_not_the_write(
+        self, mock_run: AsyncMock, hang: str
+    ) -> None:
+        issue = {"number": 42, "state": "OPEN", "labels": [{"name": "agent:human-only"}]}
+        calls: list[str] = []
+
+        async def gh(*args: object, **_kwargs: object) -> ShellResult:
+            kind = "read" if "view" in args else "write"
+            calls.append(kind)
+            if kind == hang:
+                await asyncio.sleep(0.2)
+            return _shell_result(stdout=json.dumps(issue))
+
+        mock_run.side_effect = gh
+        deadline = asyncio.get_running_loop().time() + 0.05
+        move = self.adapter.transition_state_if("42", TaskState.IN_REVIEW, lambda _task: True, read_deadline=deadline)
+
+        if hang == "read":
+            with pytest.raises(TimeoutError):
+                await move
+            assert calls == ["read"]
+        else:
+            assert (await move)[1] is True
+            assert calls == ["read", "write"]
+
+    async def test_transition_state_if_to_a_state_with_no_label_writes_no_label(self, mock_run: AsyncMock) -> None:
+        mock_run.return_value = _shell_result(stdout=json.dumps({"number": 42, "state": "OPEN", "labels": []}))
+
+        _, moved = await self.adapter.transition_state_if("42", TaskState.BACKLOG, lambda _task: True)
+
+        assert moved is True
+        assert not any("PATCH" in call.args for call in mock_run.call_args_list)
+
+    async def test_the_default_transition_state_if_deadline_ends_a_stalled_read(self) -> None:
+        async def stall(_task_id: str) -> Task:
+            await asyncio.sleep(60)
+            raise AssertionError("unreachable")
+
+        adapter = AsyncMock(spec=TaskAdapter)
+        adapter.get_task.side_effect = stall
+        deadline = asyncio.get_running_loop().time() + 0.05
+
+        with pytest.raises(TimeoutError):
+            await TaskAdapter.transition_state_if(
+                adapter, "42", TaskState.IN_REVIEW, lambda _task: True, read_deadline=deadline
+            )
+
+        adapter.transition_state.assert_not_awaited()
+
+    @pytest.mark.parametrize("accepted", [True, False])
+    async def test_the_default_transition_state_if_reads_checks_then_moves(self, accepted: bool) -> None:
+        """What a tracker without its own override (Jira) gets."""
+        task = Task(id="42", title="t", state=TaskState.HUMAN_ONLY)
+        adapter = AsyncMock(spec=TaskAdapter)
+        adapter.get_task.return_value = task
+
+        result = await TaskAdapter.transition_state_if(adapter, "42", TaskState.IN_REVIEW, lambda _task: accepted)
+
+        assert result == (task, accepted)
+        assert adapter.transition_state.await_count == int(accepted)
 
     async def test_transition_state_concurrent_calls_never_expose_zero_or_dual_labels(self) -> None:
         """Two concurrent transition_state() calls on the same issue must never let a
@@ -892,17 +988,22 @@ class TestGitHubAdapter:
 
     # get_state
 
-    async def test_get_state_from_labels(self, mock_run: AsyncMock) -> None:
-        issue_json = json.dumps(
-            {
-                "state": "OPEN",
-                "labels": [{"name": "agent:in-progress"}],
-            }
-        )
-        mock_run.return_value = _shell_result(stdout=issue_json)
+    @pytest.mark.parametrize(
+        ("labels", "expected"),
+        [
+            (["agent:in-progress"], TaskState.IN_PROGRESS),
+            (["agent:on-qa"], TaskState.ON_QA),
+            (["agent:in-review", "agent:on-qa"], TaskState.ON_QA),
+            (["agent:on-qa", "agent:human-only"], TaskState.HUMAN_ONLY),
+        ],
+    )
+    async def test_state_from_labels(self, mock_run: AsyncMock, labels: list[str], expected: TaskState) -> None:
+        """``get_state()`` and a parsed issue read the same state from the same labels."""
+        issue = {"number": 42, "title": "t", "state": "OPEN", "labels": [{"name": name} for name in labels]}
+        mock_run.return_value = _shell_result(stdout=json.dumps(issue))
 
-        state = await self.adapter.get_state("42")
-        assert state == TaskState.IN_PROGRESS
+        assert await self.adapter.get_state("42") == expected
+        assert _parse_issue(issue).state == expected
 
     async def test_get_state_closed_is_done(self, mock_run: AsyncMock) -> None:
         issue_json = json.dumps({"state": "CLOSED", "labels": []})

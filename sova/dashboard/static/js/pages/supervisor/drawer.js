@@ -156,6 +156,7 @@ async function spawnAgent(issue, role, overrideSuitability = false) {
       return;
     }
     if (!r.ok) throw new Error((data.detail && data.detail.message) || data.detail || 'Spawn failed');
+    if (data.notice) showToast(data.notice, 'info');
     hideDrawer();
     setTimeout(loadGraph, 1500);
   } catch (e) {

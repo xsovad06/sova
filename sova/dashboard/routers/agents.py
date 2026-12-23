@@ -883,6 +883,8 @@ async def start_agent(req: StartAgentRequest, project_dir: ActiveProject) -> Sta
             status_code = _START_REFUSAL_STATUS.get(result.get("code"), 409)
             raise HTTPException(status_code=status_code, detail=_start_error_detail(result))
         action.message = f"Started the {result.get('role', role)} agent"
+        if result.get("notice"):
+            action.message += f". {result['notice']}"
     return result
 
 
@@ -1062,8 +1064,11 @@ async def run_command(req: RunCommandRequest, project_dir: ActiveProject) -> dic
             raise HTTPException(status_code=400, detail=result["error"])
         if isinstance(result, dict) and ("error" in result or result.get("status") == "error"):
             raise HTTPException(status_code=409, detail=result.get("detail") or result.get("error") or "Command failed")
-        # A stale project copy was replaced by SOVA's current recipe: say so on the card (#1516).
-        action.message = result.get("notice") or f"Started /{req.command}"
+        # A stale project copy was replaced by SOVA's current recipe (#1516), or the start removed the issue's
+        # human-only or needs-spec label (#1748): say so on the card.
+        action.message = f"Started /{req.command}"
+        if result.get("notice"):
+            action.message += f". {result['notice']}"
     return result
 
 

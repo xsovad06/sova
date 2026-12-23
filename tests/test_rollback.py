@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
-from sova.adapters.base import TaskState
+from sova.adapters.base import TaskAdapter, TaskState
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 
@@ -31,6 +34,8 @@ async def mock_adapter():
     adapter = MagicMock()
     adapter.transition_state = AsyncMock()
     adapter.get_task = AsyncMock(return_value=MagicMock(state=TaskState.IN_PROGRESS))
+    # The base method, so the write goes through get_task and transition_state above.
+    adapter.transition_state_if = partial(TaskAdapter.transition_state_if, adapter)
     return adapter
 
 
@@ -180,17 +185,101 @@ class TestRollbackIssueState:
 
         mock_adapter.transition_state.assert_awaited_once_with("42", TaskState.TRIAGED)
 
-    async def test_an_unreadable_state_reads_as_unknown_not_as_not_in_progress(self, mock_adapter) -> None:
-        """A failed read must not look like an answer: the helper reports None, never False."""
-        from sova.runs.recovery import _issue_in_progress
+    @pytest.mark.parametrize(
+        ("role", "status", "pr_number"),
+        [
+            ("developer", "failed", None),
+            ("developer", "stopped", 123),
+            ("reviewer", "failed", 123),
+            ("researcher", "interrupted", None),
+            ("triage", "failed", None),
+            ("command:address-pr", "stopped", 123),
+            ("command:integrate-pr", "interrupted", 123),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("state", "label"),
+        [
+            (TaskState.HUMAN_ONLY, "agent:human-only"),
+            (TaskState.NEEDS_SPEC, "agent:needs-spec"),
+            (TaskState.ON_QA, "agent:on-qa"),
+            (TaskState.DONE, ""),
+        ],
+    )
+    async def test_a_protected_state_is_left_alone_whatever_the_role(
+        self,
+        session: AsyncSession,
+        mock_adapter: MagicMock,
+        mock_config: MagicMock,
+        tmp_path: Path,
+        role: str,
+        status: str,
+        pr_number: int | None,
+        state: TaskState,
+        label: str,
+    ) -> None:
+        """These states are a person's call or past review: a run that ended badly must not undo them (#1748)."""
+        from sova.runs.recovery import rollback_issue_state
 
-        mock_adapter.get_task.side_effect = RuntimeError("Failed to fetch issue #42")
-        assert await _issue_in_progress(mock_adapter, "42") is None
-        mock_adapter.get_task.side_effect = None
-        mock_adapter.get_task.return_value = MagicMock(state=TaskState.TRIAGED)
-        assert await _issue_in_progress(mock_adapter, "42") is False
-        mock_adapter.get_task.return_value = MagicMock(state=TaskState.IN_PROGRESS)
-        assert await _issue_in_progress(mock_adapter, "42") is True
+        mock_adapter.remove_label = AsyncMock()
+        mock_adapter.get_task.return_value = MagicMock(state=state, labels=[label] if label else [])
+        task_run = TaskRun(
+            issue_number="42",
+            role=role,
+            status=status,
+            pr_number=pr_number,
+            assessment_json={"prior_state": "researched"},
+            started_at=datetime.now(timezone.utc),
+        )
+        session.add(task_run)
+        await session.commit()
+
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
+            with patch("sova.adapters.create_adapter", return_value=mock_adapter):
+                moved = await rollback_issue_state(task_run.id, tmp_path)
+
+        assert moved is False
+        mock_adapter.transition_state.assert_not_awaited()
+        mock_adapter.remove_label.assert_not_awaited()
+
+    @pytest.mark.parametrize("answer", ["error", "sentinel", "hang"])
+    async def test_an_unreadable_state_is_left_alone_and_logged(
+        self,
+        session: AsyncSession,
+        mock_adapter: MagicMock,
+        mock_config: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        answer: str,
+    ) -> None:
+        from sova.runs import recovery
+
+        async def hang(_issue: str) -> None:
+            await asyncio.sleep(60)
+
+        monkeypatch.setattr(recovery, "_STATE_READ_RETRY_DELAY_S", 0)
+        monkeypatch.setattr(recovery, "_STATE_READ_TIMEOUT_S", 0.01)
+        if answer == "sentinel":
+            mock_adapter.get_task.return_value = MagicMock(state=None, labels=[])
+        else:
+            mock_adapter.get_task.side_effect = RuntimeError("HTTP 502") if answer == "error" else hang
+        task_run = TaskRun(
+            issue_number="42", role="reviewer", status="failed", pr_number=123, started_at=datetime.now(timezone.utc)
+        )
+        session.add(task_run)
+        await session.commit()
+
+        with (
+            patch("sova.runs.recovery.load_config", return_value=mock_config),
+            patch("sova.adapters.create_adapter", return_value=mock_adapter),
+            capture_logs() as logs,
+        ):
+            moved = await recovery.rollback_issue_state(task_run.id, tmp_path)
+
+        assert moved is False
+        mock_adapter.transition_state.assert_not_awaited()
+        [skipped] = [e for e in logs if e["event"] == "rollback.skipped_state_unknown"]
+        assert (skipped["log_level"], skipped["issue"], skipped["run_id"]) == ("warning", "42", task_run.id)
 
     async def test_rollback_developer_unreadable_state_is_retried_once_then_surfaced(
         self, session, mock_adapter, mock_config, tmp_path, monkeypatch
@@ -230,7 +319,8 @@ class TestRollbackIssueState:
         from sova.runs.recovery import rollback_issue_state
 
         monkeypatch.setattr(agent_recovery, "_STATE_READ_RETRY_DELAY_S", 0)
-        mock_adapter.get_task.side_effect = [RuntimeError("blip"), MagicMock(state=TaskState.IN_PROGRESS)]
+        in_progress = MagicMock(state=TaskState.IN_PROGRESS)
+        mock_adapter.get_task.side_effect = [RuntimeError("blip"), in_progress, in_progress]
         task_run = TaskRun(
             issue_number="42",
             role="developer",
@@ -322,7 +412,9 @@ class TestRollbackIssueState:
 
         mock_adapter.remove_label = AsyncMock()
         mock_adapter.get_task = AsyncMock(
-            return_value=MagicMock(labels=["agent:triaged", "type:feature", "agent:in-progress"])
+            return_value=MagicMock(
+                state=TaskState.TRIAGED, labels=["agent:triaged", "type:feature", "agent:in-progress"]
+            )
         )
 
         with patch("sova.runs.recovery.load_config", return_value=mock_config):
@@ -359,7 +451,7 @@ class TestRollbackIssueState:
         session.add(task_run)
         await session.commit()
         mock_adapter.remove_label = AsyncMock(side_effect=remove_effect)
-        mock_adapter.get_task = AsyncMock(return_value=MagicMock(labels=labels))
+        mock_adapter.get_task = AsyncMock(return_value=MagicMock(state=TaskState.TRIAGED, labels=labels))
 
         with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
@@ -381,13 +473,50 @@ class TestRollbackIssueState:
         await session.commit()
 
         mock_adapter.remove_label = AsyncMock()
-        mock_adapter.get_task = AsyncMock(return_value=MagicMock(labels=["agent:ready", "agent:on-hold"]))
+        mock_adapter.get_task = AsyncMock(
+            return_value=MagicMock(state=TaskState.TRIAGED, labels=["agent:ready", "agent:on-hold"])
+        )
 
         with patch("sova.runs.recovery.load_config", return_value=mock_config):
             with patch("sova.adapters.create_adapter", return_value=mock_adapter):
                 await rollback_issue_state(task_run.id, tmp_path)
 
         mock_adapter.remove_label.assert_awaited_once_with("42", "agent:ready")
+
+    @pytest.mark.parametrize(
+        ("protected", "label"),
+        [(TaskState.HUMAN_ONLY, "agent:human-only"), (TaskState.NEEDS_SPEC, "agent:needs-spec")],
+    )
+    async def test_rollback_triage_leaves_a_state_set_after_its_first_read(
+        self,
+        session: AsyncSession,
+        mock_adapter: MagicMock,
+        mock_config: MagicMock,
+        tmp_path: Path,
+        protected: TaskState,
+        label: str,
+    ) -> None:
+        """The label removal reads the issue again, so a protected state set in between keeps every label."""
+        from sova.runs.recovery import rollback_issue_state
+
+        task_run = TaskRun(issue_number="42", role="triage", status="failed", started_at=datetime.now(timezone.utc))
+        session.add(task_run)
+        await session.commit()
+
+        mock_adapter.remove_label = AsyncMock()
+        mock_adapter.get_task = AsyncMock(
+            side_effect=[
+                MagicMock(state=TaskState.TRIAGED, labels=["agent:triaged"]),
+                MagicMock(state=protected, labels=[label]),
+            ]
+        )
+
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
+            with patch("sova.adapters.create_adapter", return_value=mock_adapter):
+                assert await rollback_issue_state(task_run.id, tmp_path) is False
+
+        assert mock_adapter.get_task.await_count == 2
+        mock_adapter.remove_label.assert_not_awaited()
 
     async def test_rollback_command_integrate_pr(self, session, mock_adapter, mock_config, tmp_path):
         """Command integrate-pr rolls back to in_review."""
@@ -472,6 +601,42 @@ class TestRollbackIssueState:
                 await rollback_issue_state(task_run.id, tmp_path)
 
         mock_adapter.transition_state.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("role", "pr_number", "changed_to"),
+        [
+            ("reviewer", None, TaskState.HUMAN_ONLY),
+            ("developer", 88, TaskState.ON_QA),
+            ("developer", None, TaskState.IN_REVIEW),
+        ],
+    )
+    async def test_rollback_leaves_a_state_set_after_its_first_read(
+        self, session, mock_adapter, mock_config, tmp_path, role, pr_number, changed_to
+    ):
+        """The write checks the issue again, so a label set between the two reads stays."""
+        from sova.runs.recovery import rollback_issue_state
+
+        task_run = TaskRun(
+            issue_number="42",
+            role=role,
+            pr_number=pr_number,
+            status="failed",
+            assessment_json={"prior_state": "researched"},
+            started_at=datetime.now(timezone.utc),
+        )
+        session.add(task_run)
+        await session.commit()
+        mock_adapter.get_task.side_effect = [
+            MagicMock(state=TaskState.IN_PROGRESS),
+            MagicMock(state=changed_to),
+        ]
+
+        with patch("sova.runs.recovery.load_config", return_value=mock_config):
+            with patch("sova.adapters.create_adapter", return_value=mock_adapter):
+                assert await rollback_issue_state(task_run.id, tmp_path) is False
+
+        assert mock_adapter.get_task.await_count == 2
+        mock_adapter.transition_state.assert_not_awaited()
 
     async def test_rollback_is_non_fatal_on_api_error(self, session, mock_adapter, mock_config, tmp_path):
         """Rollback logs and continues on GitHub API error."""

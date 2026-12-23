@@ -220,6 +220,7 @@ async def _run_workflow(
         raise
     finally:
         release_lease(lease)
+        await _drain_feed()
 
     if result.success or result.awaiting_approval:
         if recorded_role is not None:
@@ -240,6 +241,26 @@ async def _run_workflow(
                 exit_code=_WORKFLOW_FAILED_EXIT_CODE,
             )
         raise typer.Exit(code=_WORKFLOW_FAILED_EXIT_CODE)
+
+
+# How long an ending run waits for its last feed events before it reports its result, well inside the 10 s a stop
+# gives before SIGKILL.
+_FEED_DRAIN_TIMEOUT_S = 3.0
+
+
+async def _drain_feed() -> None:
+    """Wait, bounded, for feed events still being stored: the loop cancels them when the process exits.
+
+    At the deadline this returns without cancelling the drain: a write blocked on a locked database ends only at
+    SQLite's own busy timeout, and a cancel would wait for that here. Closing the loop still does, after the run
+    has reported its result.
+    """
+    from sova.work.feed import get_feed_service
+
+    drain = asyncio.ensure_future(get_feed_service().drain_persist())
+    _, pending = await asyncio.wait({drain}, timeout=_FEED_DRAIN_TIMEOUT_S)
+    if pending:
+        log.warning("run.feed_drain_timeout")
 
 
 # The exit code of a `sova run` whose workflow failed, recorded on the run and raised, so the two cannot differ.
@@ -709,7 +730,10 @@ async def _parallel(*, issues: list[str], project_dir: Path | None, force: bool)
             except Exception as exc:  # noqa: BLE001 (one issue must not abort the batch; the error lands in the result row)
                 return issue, "fail", str(exc)
 
-    results = await asyncio.gather(*[process_issue(i) for i in issues])
+    try:
+        results = await asyncio.gather(*[process_issue(i) for i in issues])
+    finally:
+        await _drain_feed()
 
     console.print("\n[bold]Results:[/bold]")
     badges = {"ok": "[green]OK[/green]", "paused": "[yellow]PAUSED[/yellow]", "fail": "[red]FAIL[/red]"}

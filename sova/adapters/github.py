@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from urllib.parse import quote
 
@@ -455,6 +455,32 @@ class GitHubAdapter(TaskAdapter):
 
         await self._move_on_board(task_id, new_state)
 
+    async def transition_state_if(
+        self,
+        task_id: str,
+        new_state: TaskState,
+        eligible: Callable[[Task], bool],
+        *,
+        read_deadline: float | None = None,
+    ) -> tuple[Task, bool]:
+        """See the base method: *eligible* judges the very labels the PATCH replaces.
+
+        A state with no label only moves the board, as in ``transition_state()``, and no issue is closed here.
+        """
+        new_label = _STATE_LABELS.get(new_state)
+        # The deadline covers the wait for the label lock and the read, then is lifted for the write.
+        async with asyncio.timeout_at(read_deadline) as deadline, self._label_lock(task_id):
+            data = await self._read_for_label_write(task_id, "number,labels,state")
+            deadline.reschedule(None)
+            task = _parse_issue(data)
+            if not eligible(task):
+                return task, False
+            if new_label:
+                await self._write_state_label(task_id, data, new_label)
+        log.info("transition_state", issue=task_id, new_state=str(new_state), repo=self.repo)
+        await self._move_on_board(task_id, new_state)
+        return task, True
+
     async def assign(self, task_id: str, agent_role: str) -> bool:
         # GitHub assignees are users, not roles. Assign the configured
         # github_user and add the role as a label.
@@ -641,20 +667,7 @@ class GitHubAdapter(TaskAdapter):
         if data.get("state") in _TERMINAL_TASK_STATES:
             return TaskState.DONE
 
-        labels = set(lbl["name"] for lbl in data.get("labels", []))
-        for priority_state in (
-            TaskState.HUMAN_ONLY,
-            TaskState.IN_REVIEW,
-            TaskState.IN_PROGRESS,
-            TaskState.NEEDS_SPEC,
-            TaskState.RESEARCHED,
-            TaskState.TRIAGED,
-        ):
-            label_name = _STATE_LABELS.get(priority_state)
-            if label_name and label_name in labels:
-                return priority_state
-
-        return TaskState.BACKLOG
+        return _state_from_labels(lbl["name"] for lbl in data.get("labels", []))
 
     async def link_pr(self, task_id: str, pr_url: str) -> None:
         # GitHub auto-links via "Closes #N" in PR body. Post a comment
@@ -1085,31 +1098,29 @@ class GitHubAdapter(TaskAdapter):
         replacement array.
         """
         async with self._label_lock(task_id):
-            result = await self._gh(
-                "issue",
-                "view",
-                task_id,
-                "--repo",
-                self.repo,
-                "--json",
-                "labels",
-            )
-            if not result.success:
-                raise RuntimeError(f"Failed to read labels for issue #{task_id}: {result.stderr[:200]}")
+            data = await self._read_for_label_write(task_id, "labels")
+            await self._write_state_label(task_id, data, new_label)
 
-            try:
-                data = json.loads(result.stdout)
-            except json.JSONDecodeError as e:
-                raise RuntimeError(f"Failed to parse labels for issue #{task_id}: {e}") from e
+    async def _read_for_label_write(self, task_id: str, fields: str) -> dict:
+        """The issue's *fields* (``labels`` among them), read under the caller's ``_label_lock``."""
+        result = await self._gh("issue", "view", task_id, "--repo", self.repo, "--json", fields)
+        if not result.success:
+            raise RuntimeError(f"Failed to read labels for issue #{task_id}: {result.stderr[:200]}")
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"Failed to parse labels for issue #{task_id}: {e}") from e
 
-            current_labels = [lbl["name"] for lbl in data.get("labels", [])]
-            final_labels = [lbl for lbl in current_labels if lbl not in _LABEL_TO_STATE]
-            final_labels.append(new_label)
+    async def _write_state_label(self, task_id: str, data: dict, new_label: str) -> None:
+        """Replace the state labels in *data*, read under the same ``_label_lock``, with *new_label*."""
+        current_labels = [lbl["name"] for lbl in data.get("labels", [])]
+        final_labels = [lbl for lbl in current_labels if lbl not in _LABEL_TO_STATE]
+        final_labels.append(new_label)
 
-            # Every label already on the issue is known to exist repo-wide; only
-            # the newly-added state label can be missing, so it is the only one
-            # worth an auto-create retry (mirrors _add_label()'s fallback).
-            await self._patch_labels(task_id, final_labels, retry_label=new_label)
+        # Every label already on the issue is known to exist repo-wide; only
+        # the newly-added state label can be missing, so it is the only one
+        # worth an auto-create retry (mirrors _add_label()'s fallback).
+        await self._patch_labels(task_id, final_labels, retry_label=new_label)
 
     async def _patch_labels(self, task_id: str, labels: list[str], retry_label: str) -> None:
         """Replace an issue's full label set via one REST PATCH call."""
@@ -1410,6 +1421,25 @@ def _errored_aliases(errors: object) -> set[str] | None:
     return aliases
 
 
+# Which state an open issue carrying several state labels is in. HUMAN_ONLY wins, so a progress label cannot
+# override a blocking one; ON_QA comes before the in-review label a merge may have left behind.
+_STATE_LABEL_PRIORITY = (
+    TaskState.HUMAN_ONLY,
+    TaskState.ON_QA,
+    TaskState.IN_REVIEW,
+    TaskState.IN_PROGRESS,
+    TaskState.NEEDS_SPEC,
+    TaskState.RESEARCHED,
+    TaskState.TRIAGED,
+)
+
+
+def _state_from_labels(labels: Iterable[str]) -> TaskState:
+    """The state an open issue's labels put it in; BACKLOG when none is a state label."""
+    present = set(labels)
+    return next((state for state in _STATE_LABEL_PRIORITY if _STATE_LABELS[state] in present), TaskState.BACKLOG)
+
+
 def _parse_issue(data: dict) -> Task:
     """Parse a GitHub issue JSON object into a Task."""
     from sova.llm.guard import sanitize_external_input
@@ -1425,23 +1455,7 @@ def _parse_issue(data: dict) -> Task:
     if data.get("state") in _TERMINAL_TASK_STATES:
         state = TaskState.DONE
     else:
-        # Check labels in priority order: HUMAN_ONLY always wins over any other
-        # agent state label so that a blocking label cannot be overridden by an
-        # earlier-added progress label.
-        label_set = set(labels)
-        state = TaskState.BACKLOG
-        for priority_state in (
-            TaskState.HUMAN_ONLY,
-            TaskState.IN_REVIEW,
-            TaskState.IN_PROGRESS,
-            TaskState.NEEDS_SPEC,
-            TaskState.RESEARCHED,
-            TaskState.TRIAGED,
-        ):
-            label_name = _STATE_LABELS.get(priority_state)
-            if label_name and label_name in label_set:
-                state = priority_state
-                break
+        state = _state_from_labels(labels)
 
     metadata: dict = {}
     if data.get("createdAt"):

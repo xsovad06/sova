@@ -421,6 +421,9 @@ class TestComputeWorkItemState:
     def test_label_in_review_no_pr(self) -> None:
         assert _state(task_state="in_review") == WorkItemState.PR_AWAITING_REVIEW
 
+    def test_on_qa_is_done_not_backlog(self) -> None:
+        assert _state(task_state="on_qa") == WorkItemState.DONE
+
     @pytest.mark.parametrize(
         ("task_state", "expected"),
         [

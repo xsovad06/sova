@@ -52,6 +52,11 @@ export async function queueIssue(issue) {
   return { position: queue.indexOf(Number(issue)) + 1, length: queue.length };
 }
 
+// A start's message, followed by the server's notice when it has one.
+function _withNotice(message, res) {
+  return res && res.notice ? message + '. ' + res.notice : message;
+}
+
 // Start the agent an issue's stage calls for: `role` is its board entry's `start` action's role (the server's
 // sova.work.state.start_action()), so a triaged issue gets the researcher and a researched one the developer. With no
 // free slot the server refuses with code no_free_slot, and the issue is queued instead; the returned message
@@ -61,8 +66,8 @@ export async function queueIssue(issue) {
 export async function startOrQueue(issue, role, owner) {
   if (!role) throw new Error('No agent runs on #' + issue + ' in its current state');
   try {
-    await _send('POST', '/agents/start', { issue: String(issue), role: role }, 'Could not start #' + issue);
-    return 'Started the ' + role + ' agent on #' + issue;
+    var res = await _send('POST', '/agents/start', { issue: String(issue), role: role }, 'Could not start #' + issue);
+    return _withNotice('Started the ' + role + ' agent on #' + issue, res);
   } catch (e) {
     if (e.code !== _NO_FREE_SLOT) throw e;
     if (owner) {
@@ -122,16 +127,17 @@ function _startRole(issue, role, prNumber, label) {
   return _track(issue, label, async function() {
     var body = { issue: issue != null ? String(issue) : '', role: role };
     if (prNumber) body.pr_number = Number(prNumber);
-    await _send('POST', '/agents/start', body, 'Could not start the ' + role + ' agent');
-    return 'Started the ' + role + ' agent';
+    var res = await _send('POST', '/agents/start', body, 'Could not start the ' + role + ' agent');
+    return _withNotice('Started the ' + role + ' agent', res);
   }, prNumber);
 }
 
 function _runCommand(issue, command, args) {
   return _track(issue, 'Starting /' + command, async function() {
     var res = await _send('POST', '/agents/command', { command: command, args: args }, 'Could not start /' + command);
-    // A stale project copy was replaced by SOVA's current recipe: the server's notice says so (#1516).
-    return (res && res.notice) || 'Started /' + command + (args.pr ? ' for PR #' + args.pr : '');
+    // A stale project copy was replaced by SOVA's current recipe (#1516), or the start removed the issue's
+    // human-only or needs-spec label (#1748): the server's notice says so.
+    return _withNotice('Started /' + command + (args.pr ? ' for PR #' + args.pr : ''), res);
   }, args.pr);
 }
 
