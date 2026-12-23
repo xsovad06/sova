@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -16,6 +20,7 @@ from sova.oversight.observation import (
     ProjectSnapshot,
     PRSummary,
     RunSummary,
+    _close_and_join,  # noqa: PLC2701
     _collect_all_projects,  # noqa: PLC2701
     _collect_db_data,  # noqa: PLC2701
     _collect_fleet_slots,  # noqa: PLC2701
@@ -243,8 +248,6 @@ class TestCollectDbData:
         cancellation has landed, so each case is pinned to its stage rather than to a count of loop turns.
         """
         import gc
-        import sqlite3
-        import threading
         import warnings
 
         def workers() -> set[threading.Thread]:
@@ -268,12 +271,14 @@ class TestCollectDbData:
                 release.wait(timeout=5)
                 super().close()
 
-        def gated_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        def gated_connect(database: object, *args: object, **kwargs: object) -> sqlite3.Connection:
+            if not str(database).startswith(db_path.as_uri()):  # another connection is not this test's to gate
+                return real_connect(database, *args, **kwargs)
             if stage == "open":
                 entered.set()
                 release.wait(timeout=5)
-                return real_connect(*args, **kwargs)
-            return real_connect(*args, factory=GatedConnection, **kwargs)
+                return real_connect(database, *args, **kwargs)
+            return real_connect(database, *args, factory=GatedConnection, **kwargs)
 
         monkeypatch.setattr(sqlite3, "connect", gated_connect)
 
@@ -314,6 +319,93 @@ class TestCollectDbData:
     ) -> None:
         """The per-project ``wait_for`` and the outer timeout can both fire; the close still runs to the end."""
         await self._cancel_inside(tmp_path, monkeypatch, "close", cancels=2)
+
+    @staticmethod
+    def _hold_worker_before_stop(monkeypatch: pytest.MonkeyPatch, hold: Callable[[], object]) -> list[threading.Thread]:
+        """Make aiosqlite's worker run *hold* before each stop; return the list of workers told to stop."""
+        import aiosqlite
+
+        stopped: list[threading.Thread] = []
+        real_stop = aiosqlite.Connection.stop
+
+        def held_stop(self: aiosqlite.Connection) -> asyncio.Future | None:
+            stopped.append(self._thread)
+            self._tx.put_nowait((None, hold))
+            return real_stop(self)
+
+        monkeypatch.setattr(aiosqlite.Connection, "stop", held_stop)
+        return stopped
+
+    async def test_a_failed_open_waits_for_its_worker_thread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#1708: aiosqlite does not await the stop after a failed open, so a slow worker outlived the event loop."""
+        stopped = self._hold_worker_before_stop(monkeypatch, lambda: time.sleep(0.05))
+        project = ProjectSnapshot(slug="test", path=str(tmp_path))
+
+        await _collect_db_data(project, tmp_path / "missing.db")
+
+        [worker] = stopped
+        outlived = worker.is_alive()
+        worker.join(timeout=5)  # while the loop is open, so a failure here does not spill into the next test
+        assert not outlived
+        assert project.failure_reason == "db_error"
+
+    @pytest.mark.parametrize("cancels", [1, 2])
+    async def test_cancellation_after_a_failed_open_still_waits_for_the_worker_thread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancels: int
+    ) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold() -> None:
+            entered.set()
+            release.wait(timeout=5)
+
+        stopped = self._hold_worker_before_stop(monkeypatch, hold)
+        project = ProjectSnapshot(slug="test", path=str(tmp_path))
+        task = asyncio.ensure_future(_collect_db_data(project, tmp_path / "missing.db"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5), "aiosqlite never stopped its worker"
+            for _ in range(cancels):
+                task.cancel()
+                await asyncio.sleep(0)
+            await asyncio.sleep(0.05)
+            returned_early = task.done()
+            release.set()
+            await asyncio.wait({task}, timeout=5)
+            outlived = [worker.is_alive() for worker in stopped]  # before the cleanup below joins it
+        finally:
+            release.set()
+            for worker in stopped:
+                await asyncio.to_thread(worker.join, 5)
+        assert not returned_early
+        assert outlived == [False]
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    async def test_a_successful_open_needs_no_executor_slot_to_close(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """close() already awaited the worker, so a busy default executor must not delay a successful collection."""
+        db_path = tmp_path / "sova.db"
+        sqlite3.connect(db_path).close()
+        to_thread = AsyncMock()
+        monkeypatch.setattr(asyncio, "to_thread", to_thread)
+
+        await _collect_db_data(ProjectSnapshot(slug="test", path=str(tmp_path)), db_path)
+
+        to_thread.assert_not_awaited()
+
+    async def test_a_worker_that_cannot_be_joined_is_reported(self) -> None:
+        """An aiosqlite release without the private ``_thread`` must not lose the wait silently."""
+        db = MagicMock(spec=["close"])
+        db.close = AsyncMock()
+
+        with patch("sova.oversight.observation.log") as log:
+            await _close_and_join(db, join_worker=True)
+
+        log.warning.assert_called_once_with("oversight.observation.db_worker_join_failed", exc_info=True)
 
 
 # ---------------------------------------------------------------------------

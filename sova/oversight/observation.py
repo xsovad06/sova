@@ -232,6 +232,20 @@ async def _complete_despite_cancellation(awaitable: Awaitable[object]) -> None:
     await task
 
 
+async def _close_and_join(db: aiosqlite.Connection, *, join_worker: bool) -> None:
+    """Close *db* and, when *join_worker*, wait for its worker thread to exit."""
+    await db.close()
+    if not join_worker:
+        return
+    # After a failed open, close() is a no-op and aiosqlite has already stopped the worker without awaiting it.
+    # A second stop() would never resolve, so join the thread, off the loop it still has to post to.
+    # ``_thread`` is private to aiosqlite (0.22; 0.21 has none), so a lost wait is logged apart from a failed close.
+    try:
+        await asyncio.to_thread(db._thread.join)
+    except Exception:  # noqa: BLE001 (a failed join must not replace the error or cancellation in flight)
+        log.warning("oversight.observation.db_worker_join_failed", exc_info=True)
+
+
 @asynccontextmanager
 async def _read_only_db(uri: str) -> AsyncIterator[aiosqlite.Connection]:
     """``aiosqlite.connect()`` that closes its raw connection and worker thread under cancellation too.
@@ -239,15 +253,18 @@ async def _read_only_db(uri: str) -> AsyncIterator[aiosqlite.Connection]:
     A per-project or outer timeout cancels collection at any await. Cancelled inside ``aiosqlite.connect()``,
     the worker thread still opens a raw connection nobody closes; cancelled inside ``close()``, the thread
     outlives the event loop and fails posting its result to it. Both the open and the close therefore run
-    to the end before the cancellation propagates. ``close()`` is a no-op once closed or never opened.
+    to the end before the cancellation propagates. A failed open waits for the worker thread too (#1708).
     """
     db = aiosqlite.connect(uri, uri=True, timeout=5)
+    opened = False
     try:
         await _complete_despite_cancellation(db)
+        opened = True
         yield db
     finally:
         try:
-            await _complete_despite_cancellation(db.close())
+            # A successful close() has already awaited the worker's last post, so only a failed open needs the join.
+            await _complete_despite_cancellation(_close_and_join(db, join_worker=not opened))
         except Exception:  # noqa: BLE001 (a failed close must not replace the error or cancellation in flight)
             log.debug("oversight.observation.db_close_failed", exc_info=True)
 
