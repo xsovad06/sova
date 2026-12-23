@@ -16,6 +16,7 @@ from pathlib import Path
 
 from sova.core.agent_dispatch import dispatch_prompt
 from sova.core.context import BUDGET_STOP_RETRY_THRESHOLD, ExecutionContext
+from sova.core.full_check import CheckQueueTimeoutError, full_check_env, full_check_turn
 from sova.core.steps._commit_fold import (
     _AUTOSQUASH_PREFIXES,
     _is_on_base,
@@ -468,12 +469,15 @@ class ValidateStep(BaseStep):
             return None
 
         try:
-            current = await run_test_suite(
-                test_cmd=test_cmd,
-                cwd=test_dir,
-                cmd_timeout=ctx.config.testing.baseline_timeout,
-                config=ctx.config,
-            )
+            async with full_check_turn(ctx, check="regression") as turn:
+                current = await run_test_suite(
+                    test_cmd=test_cmd,
+                    cwd=test_dir,
+                    cmd_timeout=ctx.config.testing.baseline_timeout,
+                    env=full_check_env(ctx.config, turn),
+                )
+        except CheckQueueTimeoutError as exc:
+            return GateCheckResult(passed=True, reason=f"Regression check not measured (non-fatal): {exc}")
         except Exception:  # noqa: BLE001 (regression check is advisory; validation proceeds without a baseline diff)
             log.warning("step.validate.regression_check_failed", exc_info=True)
             return None

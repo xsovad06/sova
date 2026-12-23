@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -24,6 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from sova.config.models import MemoryGuardConfig, WatchdogConfig
+from sova.core.full_check import parse_wait_line
+from sova.core.output import FULL_CHECK_LINE_PREFIX
 from sova.core.state import TASK_RUN_TERMINAL
 from sova.db.models import OutputLine, TaskRun
 from sova.db.session import get_session
@@ -40,6 +42,39 @@ except ImportError:
     _PSUTIL_AVAILABLE = False
 
 log = get_logger(component="supervisor.watchdog")
+
+
+# A run reports an open wait about once a minute. With no report for this long the wait ended without its closing
+# line (the run was killed and resumed), so it counts only up to its last report.
+_WAIT_REPORT_GRACE = timedelta(minutes=3)
+
+# When a wait for the machine-wide check turn began and ended.
+type WaitSpan = tuple[datetime, datetime]
+
+
+def _wait_spans(lines: list[tuple[str, datetime]], now: datetime) -> list[WaitSpan]:
+    """The waits one run's output *lines* (oldest first) report; one still open ends *now*."""
+    spans: list[WaitSpan] = []
+    pending: tuple[int, datetime, bool] | None = None  # the open wait's last report: seconds, when, by_agent
+
+    def add(seconds: int, reported_at: datetime, end: datetime) -> None:
+        spans.append((reported_at - timedelta(seconds=seconds), end))
+
+    for text, created_at in lines:
+        report = parse_wait_line(text)
+        if report is None:
+            continue
+        seconds, is_open, by_agent = report
+        if pending is not None and (
+            by_agent != pending[2] or seconds < pending[0] or (is_open and seconds == pending[0])
+        ):
+            add(pending[0], pending[1], pending[1])  # this is another wait: the one before it never reported its end
+        pending = (seconds, created_at, by_agent) if is_open else None
+        if not is_open:
+            add(seconds, created_at, created_at)
+    if pending is not None:
+        add(pending[0], pending[1], now if now - pending[1] <= _WAIT_REPORT_GRACE else pending[1])
+    return spans
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -157,12 +192,13 @@ class AgentWatchdog:
 
             run_ids = [r.id for r in active_runs]
             last_output_times = await self._get_last_output_times(session, run_ids)
+            now = datetime.now(timezone.utc)
+            waits = await self._get_waits(session, run_ids, now)
 
-        now = datetime.now(timezone.utc)
         active_run_ids = set(run_ids)
 
         for run in active_runs:
-            run_findings = self._detect_anomalies(run, now, last_output_times)
+            run_findings = self._detect_anomalies(run, now, last_output_times, waits)
             for finding in run_findings:
                 if self._is_on_cooldown(finding):
                     continue
@@ -209,13 +245,34 @@ class AgentWatchdog:
         result = await session.execute(stmt)
         return {row[0]: row[1] for row in result.all()}
 
+    async def _get_waits(self, session: AsyncSession, run_ids: list[int], now: datetime) -> dict[int, list[WaitSpan]]:
+        """When each run waited for the machine-wide check turn, read from the lines its full checks wrote."""
+        stmt = (
+            select(OutputLine.task_run_id, OutputLine.text, OutputLine.created_at)
+            .where(
+                OutputLine.task_run_id.in_(run_ids),
+                OutputLine.text.startswith(FULL_CHECK_LINE_PREFIX, autoescape=True),
+                OutputLine.created_at.isnot(None),  # legacy rows: their wait cannot be reconstructed
+            )
+            .order_by(OutputLine.task_run_id, OutputLine.line_number)
+        )
+        lines: dict[int, list[tuple[str, datetime]]] = {}
+        for run_id, text, created_at in (await session.execute(stmt)).all():
+            lines.setdefault(run_id, []).append((text, _as_utc(created_at)))
+        return {run_id: _wait_spans(run_lines, now) for run_id, run_lines in lines.items()}
+
     def _detect_anomalies(
         self,
         run: TaskRun,
         now: datetime,
         last_output_times: dict[int, datetime],
+        waits: dict[int, list[WaitSpan]] | None = None,
     ) -> list[WatchdogFinding]:
-        """Check a single run for all anomaly types."""
+        """Check a single run for all anomaly types.
+
+        *waits* holds when each run waited for its full check's turn: that time is another run's, not this step
+        being stuck, so it is left out of the time on the step (issue #1749).
+        """
         findings: list[WatchdogFinding] = []
 
         # 1. Pipeline not adopted: current_step is still "agent" sentinel
@@ -252,10 +309,8 @@ class AgentWatchdog:
 
         # 4. Step timeout: track when each step was first seen, warn when too long
         if run.current_step and run.current_step != "agent":
-            step_key = (run.id, run.current_step)
-            if step_key not in self._step_started_at:
-                self._step_started_at[step_key] = time.monotonic()
-        step_finding = self._check_step_timeout(run)
+            self._step_started_at.setdefault((run.id, run.current_step), time.monotonic())
+        step_finding = self._check_step_timeout(run, now, (waits or {}).get(run.id, []))
         if step_finding:
             findings.append(step_finding)
 
@@ -315,11 +370,12 @@ class AgentWatchdog:
             )
         return None
 
-    def _check_step_timeout(self, run: TaskRun) -> WatchdogFinding | None:
+    def _check_step_timeout(self, run: TaskRun, now: datetime, waits: list[WaitSpan]) -> WatchdogFinding | None:
         """Kill if stuck on the same step beyond kill threshold, warn at warn threshold.
 
         Uses per-step first-seen timestamps so long-running healthy runs (with
-        many sequential steps) are not false-positively flagged.
+        many sequential steps) are not false-positively flagged. The part of *waits*
+        that falls after the step was first seen does not count.
         """
         if not run.current_step or run.current_step == "agent":
             return None
@@ -327,7 +383,10 @@ class AgentWatchdog:
         step_first_seen = self._step_started_at.get(step_key)
         if step_first_seen is None:
             return None
-        minutes_on_step = (time.monotonic() - step_first_seen) / 60.0
+        seconds_on_step = time.monotonic() - step_first_seen
+        first_seen = now - timedelta(seconds=seconds_on_step)
+        seconds_waited = sum(max(0.0, (end - max(start, first_seen)).total_seconds()) for start, end in waits)
+        minutes_on_step = (seconds_on_step - seconds_waited) / 60.0
         if minutes_on_step >= self._config.step_kill_minutes:
             return WatchdogFinding(
                 run_id=run.id,

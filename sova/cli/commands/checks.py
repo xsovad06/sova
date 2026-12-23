@@ -1,14 +1,18 @@
-"""CLI commands: sova checks should-skip, record, prose.
+"""CLI commands: sova checks should-skip, record, prose, turn.
 
 ``should-skip`` and ``record`` let a command's full-check instruction (develop.md,
 simplify.md, review.md, pr.md) avoid re-running an identical check the autonomous
 pipeline already ran earlier in the same cycle (see sova.core.check_cache).
 ``prose`` runs the comment and docstring length check (sova.core.local_prose_rules).
+``turn`` runs a full check in the machine-wide turn (sova.utils.check_turn).
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
+import signal
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Optional
 
@@ -125,3 +129,122 @@ def _prose_limits(root: Path) -> ProseLimits:
     except Exception as exc:  # noqa: BLE001 (an unloadable config must not stop a check that has defaults)
         typer.echo(f"Config not loaded ({exc}); using the default limits.", err=True)
         return ProseLimits()
+
+
+# `sova checks turn` ends with this when it did not run the command (EX_TEMPFAIL: try again later). Outside
+# pytest's 0 to 5 and make's 2, so it is never read as the command's own verdict.
+TURN_BUSY_EXIT_CODE = 75
+
+# An agent's Bash call has a time limit of its own, so a wait inside it has to stay short.
+_DEFAULT_TURN_WAIT_SECONDS = 60
+
+# Seconds a stopped check gets to exit after SIGTERM before what is left of it is killed (as in sova.utils.shell).
+_STOP_GRACE_SECONDS = 2
+
+# Seconds between two looks at what the running check has started.
+_TREE_WATCH_SECONDS = 1.0
+
+
+@app.command("turn")
+def turn_cmd(
+    command: Annotated[list[str], typer.Argument(help="The check to run, after `--`.")],
+    max_wait: Annotated[
+        int, typer.Option("--max-wait", min=0, help="Seconds to wait for another full check to finish.")
+    ] = _DEFAULT_TURN_WAIT_SECONDS,
+) -> None:
+    """Run a full check while no other full check runs on this machine, and exit with its exit code.
+
+    When another one is still running after --max-wait seconds, the command is not started and the exit code is 75.
+    """
+    raise typer.Exit(code=asyncio.run(_run_in_turn(command, max_wait)))
+
+
+async def _run_in_turn(command: list[str], max_wait: int) -> int:
+    from sova.utils.check_turn import (
+        CHECK_WAIT_DIR_ENV_KEY,
+        TurnOwner,
+        TurnState,
+        acquire_check_turn,
+        announced_wait,
+        release_check_turn,
+    )
+    from sova.utils.env import with_pytest_worker_cap
+
+    def say(message: str) -> None:
+        typer.echo(f"check-turn: {message}", err=True)
+
+    with announced_wait():
+        turn = await acquire_check_turn(
+            TurnOwner.from_env(),
+            max_wait=max_wait,
+            on_wait=lambda holder, _waited: say(f"waiting up to {max_wait}s for another full check: {holder}"),
+        )
+    try:
+        if turn.state is TurnState.TIMED_OUT:
+            say(f"NOT RUN: `{' '.join(command)}` was not started. This is not a test failure.")
+            say(f"Another full check is still running on this machine: {turn.holder}.")
+            say("Run only the tests for the files you changed, and leave the full suite to the SOVA pipeline, which")
+            say("runs it when its turn comes. Do not report or record this check as passed or failed.")
+            return TURN_BUSY_EXIT_CODE
+        env = {key: value for key, value in os.environ.items() if key != CHECK_WAIT_DIR_ENV_KEY}
+        if turn.state is TurnState.UNAVAILABLE:
+            say(f"running without the machine-wide turn: {turn.reason}")
+        else:
+            env = turn.mark_env(with_pytest_worker_cap(env, project_dir=Path.cwd(), solo=True))
+        return await _run_attached(command, env)
+    finally:
+        release_check_turn(turn)
+
+
+async def _run_attached(command: list[str], env: dict[str, str]) -> int:
+    """Run *command* on this terminal and return its exit code (128 plus the signal number when one killed it).
+
+    In this process's own process group, unlike ``sova.utils.shell.run()``: whatever stops the agent's Bash call
+    signals that group, and the check must not outlive the turn it runs in. A SIGTERM, Ctrl-C or a command killed by
+    a signal ends everything the command started before this returns.
+    """
+    loop = asyncio.get_running_loop()
+    stop_requested = asyncio.Event()
+    # Before the spawn: a SIGTERM while the command starts must not end this process and leave the command running.
+    with contextlib.suppress(NotImplementedError):
+        loop.add_signal_handler(signal.SIGTERM, stop_requested.set)
+    try:
+        try:
+            proc = await asyncio.create_subprocess_exec(*command, env=env)
+        except OSError as exc:
+            typer.echo(f"check-turn: {command[0]} cannot be started: {exc}", err=True)
+            return 127
+        return await _wait_or_stop(proc, stop_requested)
+    finally:
+        with contextlib.suppress(NotImplementedError):
+            loop.remove_signal_handler(signal.SIGTERM)
+
+
+async def _wait_or_stop(proc: asyncio.subprocess.Process, stop_requested: asyncio.Event) -> int:
+    from sova.utils.process import ProcessTree
+
+    tree = ProcessTree(proc.pid)
+
+    async def watch_tree() -> None:
+        while True:
+            tree.refresh()
+            await asyncio.sleep(_TREE_WATCH_SECONDS)
+
+    watcher = asyncio.create_task(watch_tree())
+    exited = asyncio.create_task(proc.wait())
+    stopped = asyncio.create_task(stop_requested.wait())
+    try:
+        await asyncio.wait({exited, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        # A signal to the whole group can end the command before its workers, so its own exit is not enough here. After
+        # a normal exit nothing is stopped: a background process the command left running on purpose stays.
+        interrupted = stop_requested.is_set() or (exited.done() and exited.result() < 0)
+        if interrupted and not await tree.stop(grace=_STOP_GRACE_SECONDS):
+            return 128 + signal.SIGKILL  # stuck in the kernel: waiting for it could take forever
+        code = await exited
+    except asyncio.CancelledError:  # Ctrl-C
+        await tree.stop(grace=_STOP_GRACE_SECONDS)
+        raise
+    finally:
+        for task in (watcher, exited, stopped):
+            task.cancel()
+    return code if code >= 0 else 128 - code

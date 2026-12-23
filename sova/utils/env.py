@@ -60,20 +60,17 @@ def scrub_check_env(
     config: ProjectConfig | None = None,
     project_dir: Path | None = None,
     quiet: bool = False,
+    solo: bool = False,
 ) -> dict[str, str]:
     """Return scrub_orchestrator_env() plus the pytest worker cap, for a call that may run the project's suite.
 
-    A copy, so the pipeline keeps its connection and every other variable reaches the check. The cap
-    (with_pytest_worker_cap()) is read from *config* when given, else from the config loaded for
-    *project_dir*, else from the one for the current working directory, which belongs to whoever runs
-    the call (a server process may sit in another project). Pass *config* or *project_dir* wherever
-    either is in hand; a call that runs no suite should use scrub_orchestrator_env().
-
-    Every decision is logged at INFO as ``env.worker_cap``. *quiet* moves it to DEBUG for a git helper
-    (commit, push) that passes through here only so a hook that runs the suite is capped: it runs on every
-    call and the line explains no slow check.
+    A copy. The cap is read from *config*, else from the config of *project_dir*, else from that of the current
+    folder, which in a server may be another project: pass one wherever it is in hand. *quiet* logs the decision
+    at DEBUG, for a git helper that is here only so a hook that runs the suite is capped. *solo* gives a check
+    that holds the machine-wide turn (``sova.utils.check_turn``) the share of one running check. A call that runs
+    no suite should use scrub_orchestrator_env().
     """
-    return with_pytest_worker_cap(scrub_orchestrator_env(env), config, project_dir, quiet=quiet)
+    return with_pytest_worker_cap(scrub_orchestrator_env(env), config, project_dir, quiet=quiet, solo=solo)
 
 
 # pytest-xdist reads this for `-n auto`. `make check` runs `-n auto` so it stays the exact CI
@@ -144,16 +141,20 @@ def _log_cap(quiet: bool, **fields: object) -> None:
     (log.debug if quiet else log.info)(_WORKER_CAP_EVENT, **fields)
 
 
-def _auto_pytest_workers(max_parallel_agents: int, *, quiet: bool = False) -> int:
+def _auto_pytest_workers(max_parallel_agents: int, *, quiet: bool = False, solo: bool = False) -> int:
     """``max(2, min(cpu share, memory share))`` for the agents active now, or the static split when unreadable.
+
+    With *solo* the divisor is 1: no other full check runs, so the leases of waiting agents do not count.
 
     Logs every decision as ``env.worker_cap``. A lease directory or memory reading that fails returns
     ``pytest_worker_count(0, max_parallel_agents)`` and says why, so a degraded value is told apart from
     a computed one in the log.
     """
     cpus = os.cpu_count() or 1
+    if solo:
+        max_parallel_agents = 1
     try:
-        active = active_agent_count()
+        active = 1 if solo else active_agent_count()
     except OSError as exc:
         return _degraded_workers(max_parallel_agents, f"leases unreadable: {exc}")
     try:
@@ -168,6 +169,7 @@ def _auto_pytest_workers(max_parallel_agents: int, *, quiet: bool = False) -> in
         workers=workers,
         cpu_cores=cpus,
         active_agents=active,
+        solo=solo,
         available_mb=available // 1024**2,
         cpu_share=cpu_share,
         mem_share=mem_share,
@@ -210,13 +212,15 @@ def decide_pytest_workers(
     *,
     inherited: str | None = None,
     quiet: bool = False,
+    solo: bool = False,
 ) -> tuple[int | str, str]:
     """The (workers, marker) for one check: ``testing.check_workers``, else *inherited*, else the machine split.
 
     Reads *config*, or the config loaded for *project_dir* (cwd when None). The project's own explicit
     ``testing.check_workers`` wins over *inherited*, a value a parent SOVA process set from its config, which
     in turn wins over the split. The marker is WORKER_CAP_SOURCE_CONFIG for the first two and
-    WORKER_CAP_SOURCE_COMPUTED for the split, which a nested process recomputes rather than keeps.
+    WORKER_CAP_SOURCE_COMPUTED for the split, which a nested process recomputes rather than keeps. *solo* sizes
+    the split for one running check.
     """
     cfg = _cap_config(config, project_dir)
     if cfg is not None and cfg.testing.check_workers > 0:
@@ -226,7 +230,7 @@ def decide_pytest_workers(
         _log_cap(quiet, source="inherited", workers=inherited)
         return inherited, WORKER_CAP_SOURCE_CONFIG
     max_parallel = cfg.max_parallel_agents if cfg is not None else DEFAULT_MAX_PARALLEL_AGENTS
-    return _auto_pytest_workers(max_parallel, quiet=quiet), WORKER_CAP_SOURCE_COMPUTED
+    return _auto_pytest_workers(max_parallel, quiet=quiet, solo=solo), WORKER_CAP_SOURCE_COMPUTED
 
 
 def with_pytest_worker_cap(
@@ -235,16 +239,14 @@ def with_pytest_worker_cap(
     project_dir: Path | None = None,
     *,
     quiet: bool = False,
+    solo: bool = False,
 ) -> dict[str, str]:
     """Set PYTEST_WORKERS_ENV_KEY in *env* (in place, and returned) unless the operator already set it.
 
-    An empty or whitespace-only value counts as unset, as it does for pytest-xdist itself. A value with no
-    WORKER_CAP_SOURCE_ENV_KEY marker is the operator's: it wins, is neither clamped nor rebalanced, and is
-    logged as ``operator``. A value SOVA set is marked, and what happens to it depends on the mark. A
-    ``config`` value (a parent's ``testing.check_workers``) is kept for the subtree, unless this project sets
-    its own ``testing.check_workers``. A ``computed`` value was sized for the agents active when its
-    process was spawned, so it is replaced by a split of the agents active now: an agent started alone does
-    not keep every core for the hour while later agents split the rest.
+    A blank value counts as unset, as in pytest-xdist. A value without a WORKER_CAP_SOURCE_ENV_KEY marker is the
+    operator's and wins as it is. One marked ``config`` (a parent's ``testing.check_workers``) is kept unless this
+    project sets its own. One marked ``computed`` is replaced by a split of the agents active now, since it was
+    sized for those active when its process was spawned; with *solo*, by the share of one running check.
     """
     existing = env.get(PYTEST_WORKERS_ENV_KEY, "").strip()
     marker = env.get(WORKER_CAP_SOURCE_ENV_KEY)
@@ -252,7 +254,7 @@ def with_pytest_worker_cap(
         _log_cap(quiet, source="operator", workers=existing)
         return env
     inherited = existing if existing and marker == WORKER_CAP_SOURCE_CONFIG else None
-    workers, source = decide_pytest_workers(config, project_dir, inherited=inherited, quiet=quiet)
+    workers, source = decide_pytest_workers(config, project_dir, inherited=inherited, quiet=quiet, solo=solo)
     env[PYTEST_WORKERS_ENV_KEY] = str(workers)
     env[WORKER_CAP_SOURCE_ENV_KEY] = source
     return env

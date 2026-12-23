@@ -24,6 +24,7 @@ from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.ipc.runtime import RUN_RUNTIME_MODEL_OVERRIDE_ENV, AgentRuntime
 from sova.llm.errors import BillingError, LLMInvocationError, LLMTimeoutError, RateLimitError
 from sova.llm.models import CostSource, LLMResult, StreamEvent, StreamUsage, compute_model_cost
+from sova.utils.check_turn import CHECK_TURN_OWNER_ENV_KEY, CHECK_WAIT_DIR_ENV_KEY, TurnOwner, announced_wait
 
 
 class _TextOnlyStep(BaseStep):
@@ -587,6 +588,43 @@ class _ExplodingRuntime(_StubRuntime):
 
     def parse_output(self, line: str) -> StreamEvent | None:
         raise ValueError("malformed stream line")
+
+
+class TestAgentWaitsForTheCheckTurn:
+    async def test_the_wait_of_the_agents_own_check_does_not_use_up_its_timeout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The agent's `sova checks turn` waits longer than the dispatch has left, then the agent finishes."""
+
+        class _WaitingProcess(_StubProcess):
+            async def stdout_lines(self) -> AsyncIterator[str]:
+                monkeypatch.setenv(CHECK_WAIT_DIR_ENV_KEY, runtime.spawn_calls[0]["env"][CHECK_WAIT_DIR_ENV_KEY])
+                with announced_wait():
+                    await asyncio.sleep(1)
+                yield "__RESULT__"
+
+        _write_command(tmp_path, "develop", "Do the thing")
+        monkeypatch.setattr("sova.core.full_check._AGENT_WAIT_POLL_SECONDS", 0.02)
+        runtime = _StubRuntime(_WaitingProcess())
+        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight(timeout=0.5):
+            result = await dispatch_command(_ToolStep(), "/develop", args="42", cwd=tmp_path, timeout=0.5)
+        assert result.text == "done"
+        assert not Path(runtime.spawn_calls[0]["env"][CHECK_WAIT_DIR_ENV_KEY]).exists()
+
+    async def test_the_agent_is_told_which_run_started_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Its own `sova checks turn` names that run to the checks that wait behind it."""
+        _write_command(tmp_path, "develop", "Do the thing")
+        ctx = ExecutionContext(
+            project_dir=tmp_path, config=ProjectConfig(), adapter=AsyncMock(), issue_number="1749", task_run_id=7
+        )
+        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
+        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight():
+            await dispatch_command(_ToolStep(), "/develop", args="42", cwd=tmp_path, timeout=5, ctx=ctx)
+        env = runtime.spawn_calls[0]["env"]
+        monkeypatch.setenv(CHECK_TURN_OWNER_ENV_KEY, env[CHECK_TURN_OWNER_ENV_KEY])
+        assert TurnOwner.from_env() == TurnOwner(project=tmp_path.name, run_id="7", issue="1749")
 
 
 class TestRuntimeFailureHandling:

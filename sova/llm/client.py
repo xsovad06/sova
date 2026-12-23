@@ -812,6 +812,7 @@ async def walk_model_chain(
     is_eligible: Callable[[Exception], bool] = is_fallback_eligible,
     normalize: Callable[[str | None], str | None] = _normalize_model,
     prepend: str | None = None,
+    excluded_seconds: Callable[[], float] | None = None,
 ) -> LLMResult:
     """Walk the model chain until an attempt succeeds, sharing one deadline and budget.
 
@@ -887,12 +888,14 @@ async def walk_model_chain(
     if len(chain) == 1:
         return await attempt(chain[0], caller_fallback, timeout, max_budget_usd)
 
-    deadline = time.monotonic() + timeout * _DEADLINE_SAFETY_MARGIN
+    # A running total of time no attempt's timeout counts (a wait for the check turn): the shared deadline skips it too.
+    excluded = excluded_seconds or (lambda: 0.0)
+    deadline = time.monotonic() + timeout * _DEADLINE_SAFETY_MARGIN - excluded()
     last_error: Exception | None = None
     filtered_models: list[str] = []
 
     for index, model in enumerate(chain):
-        remaining = deadline - time.monotonic()
+        remaining = deadline + excluded() - time.monotonic()
         if last_error is not None and remaining < _MIN_ATTEMPT_SECONDS:
             log.warning("llm.fallback.budget_exhausted", model=model, remaining_s=round(remaining, 1))
             break

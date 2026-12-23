@@ -825,3 +825,29 @@ class TestRunModelOverride:
             result = await client.invoke("prompt", model="opus", timeout=900.0)
         assert result.model == "opus"
         assert [c.kwargs["model"] for c in provider.invoke.call_args_list] == ["haiku", "opus"]
+
+
+async def test_excluded_time_is_left_out_of_the_shared_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A wait for the check turn during one attempt must not shorten the next one (issue #1749)."""
+    now, waited = [0.0], [50.0]
+    monkeypatch.setattr(client.time, "monotonic", lambda: now[0])
+    timeouts: list[float] = []
+
+    async def _attempt(model, next_hop, timeout, budget):
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            now[0] += 500
+            waited[0] += 400
+            raise RuntimeError("rate_limit")
+        return LLMResult(text="ok", model="m")
+
+    await client.walk_model_chain(
+        _attempt,
+        primary="opus",
+        cfg=_cfg("sonnet"),
+        caller_fallback=None,
+        timeout=900.0,
+        identity=None,
+        excluded_seconds=lambda: waited[0],
+    )
+    assert timeouts[1] == pytest.approx(timeouts[0] - 100)

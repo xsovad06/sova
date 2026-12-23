@@ -391,6 +391,9 @@ class DevelopConfig(BaseSettings):
 
     max_fix_cycles: int = Field(3, ge=0)
     check_timeout: int = Field(600, gt=0)
+    # How long a full check (this step's, the test baseline's, the regression run's) waits for the machine-wide
+    # turn before it gives up; check_timeout starts only once the turn is held. Covers two checks ahead at 2700s.
+    check_queue_timeout: int = Field(7200, gt=0)
     guard_test_weakening: bool = True
     max_fix_time: int = Field(1800, gt=0)
     fix_timeout: int = Field(600, gt=0)

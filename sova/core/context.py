@@ -7,6 +7,9 @@ object that is threaded through every step of the workflow.
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -21,6 +24,22 @@ from sova.llm.models import CostSource, combine_cost_sources
 if TYPE_CHECKING:
     from sova.core.output import OutputWriter
     from sova.llm.models import LLMResult
+
+
+@contextmanager
+def timeout_paused(scope: asyncio.Timeout | None) -> Iterator[None]:
+    """Keep *scope* from expiring inside the block, and give it back the time it had left. None is a no-op."""
+    deadline = scope.when() if scope is not None and not scope.expired() else None
+    if scope is None or deadline is None:
+        yield
+        return
+    scope.reschedule(None)
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        scope.reschedule(deadline + time.monotonic() - start)
+
 
 # Budget degradation thresholds (fraction of max_budget remaining).
 # Below each threshold, the developer pipeline degrades gracefully rather
@@ -471,6 +490,13 @@ class ExecutionContext:
     # runaway guard's pause/resume semantics.
     step_deadline_is_runaway: bool = False
 
+    # The asyncio.timeout() that bounds the current step's execute() or verify_output(), set by WorkflowEngine for
+    # exactly that long. step_clock_paused() moves its deadline.
+    step_timeout_scope: asyncio.Timeout | None = None
+
+    # Seconds this run spent waiting for the machine-wide check turn, left out of every run-wide wall-clock limit.
+    check_wait_seconds: float = 0.0
+
     def add_cost(self, amount: Decimal) -> None:
         """Accumulate cost from an LLM invocation."""
         self.cost_usd += amount
@@ -639,10 +665,8 @@ class ExecutionContext:
         if not max_seconds or not self.run_started_at:
             return 1.0
 
-        import time
-
         scaled_max = max_seconds * complexity_multiplier(self.complexity)
-        elapsed = time.monotonic() - self.run_started_at
+        elapsed = time.monotonic() - self.run_started_at - self.check_wait_seconds
         fraction = 1.0 - (elapsed / scaled_max)
         return max(0.0, min(1.0, fraction))
 
@@ -693,10 +717,26 @@ class ExecutionContext:
         if self.step_deadline_seconds is None or not self.step_started_at:
             return None
 
-        import time
-
         elapsed = time.monotonic() - self.step_started_at
         return self.step_deadline_seconds - elapsed
+
+    @contextmanager
+    def step_clock_paused(self) -> Iterator[None]:
+        """Leave the time spent in the block out of the step's deadline and the run's wall-clock limits.
+
+        For a wait that is not the step's own work and has its own bound (another run's full check, issue #1749).
+        The engine's timeout cannot fire inside the block, and afterwards the step has as much time left as it had
+        before it. The added-back time is counted once per block, also when the block is cancelled.
+        """
+        start = time.monotonic()
+        try:
+            with timeout_paused(self.step_timeout_scope):
+                yield
+        finally:
+            waited = time.monotonic() - start
+            if self.step_started_at:
+                self.step_started_at += waited
+            self.check_wait_seconds += waited
 
     def address_cycle_state(self) -> dict | None:
         """The address cycle's record in the shape persisted to ``TaskRun.assessment_json``, or None.

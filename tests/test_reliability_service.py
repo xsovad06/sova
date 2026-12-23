@@ -12,7 +12,12 @@ import pytest
 from sova.dashboard.services import reliability_service
 from sova.db.models import CostRecord, StepExecution, TaskRun
 from sova.db.session import get_session
-from sova.llm.errors import LLMTimeoutError, format_check_timeout, format_fix_llm_failure
+from sova.llm.errors import (
+    LLMTimeoutError,
+    format_check_queue_timeout,
+    format_check_timeout,
+    format_fix_llm_failure,
+)
 from sova.supervisor.watchdog import AnomalySignal
 
 NOW = datetime.now(timezone.utc)
@@ -69,6 +74,11 @@ class TestClassifyFailureCause:
             pytest.param(format_check_timeout(600, 600, 1), "check_timeout", id="check-timeout-after-fix-cycle"),
             pytest.param(
                 format_check_timeout(120, 900, 0), "check_timeout", id="check-timeout-capped-by-step-deadline"
+            ),
+            pytest.param(
+                format_check_queue_timeout(7200.4, 7200, "run #3 (issue 9, sova, pid 1, since 10:00:00)"),
+                "check_queue_timeout",
+                id="check-queue-timeout",
             ),
             pytest.param(
                 format_fix_llm_failure(LLMTimeoutError("exceeded develop.check_timeout"), 2),

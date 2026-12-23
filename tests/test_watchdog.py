@@ -10,14 +10,18 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from structlog.testing import capture_logs
 
 from sova.config.models import WatchdogConfig
+from sova.db.models import Base, OutputLine
 from sova.supervisor.watchdog import (
     AgentWatchdog,
     AnomalySignal,
     WatchdogAction,
     WatchdogFinding,
+    _wait_spans,
 )
 
 # ---------------------------------------------------------------------------
@@ -258,6 +262,88 @@ class TestDetectAnomalies:
         step_kill = [f for f in findings if f.signal == AnomalySignal.STEP_TIMEOUT_KILL]
         assert len(step_kill) == 1
         assert step_kill[0].action == WatchdogAction.KILL
+
+    @patch("sova.supervisor.watchdog.is_process_alive", return_value=True)
+    def test_waiting_for_the_check_turn_is_not_time_stuck_on_the_step(self, _mock_alive: MagicMock) -> None:
+        """Only the wait is left out: the time the step ran before it still counts."""
+        wd = _make_watchdog(step_warn_minutes=45, step_kill_minutes=60)
+        now = datetime.now(timezone.utc)
+        run = _make_run(current_step="develop", started_at=now - timedelta(minutes=200))
+        output = {run.id: now - timedelta(minutes=1)}
+
+        def signals(*waits: tuple[int, int]) -> list[AnomalySignal]:
+            """The findings for a step first seen 100 minutes ago; each wait is (began, ended) in minutes ago."""
+            wd._step_started_at[(run.id, "develop")] = time.monotonic() - (100 * 60)
+            spans = [(now - timedelta(minutes=began), now - timedelta(minutes=ended)) for began, ended in waits]
+            return [f.signal for f in wd._detect_anomalies(run, now, output, {run.id: spans})]
+
+        assert signals((70, 10)) == []  # 30 minutes before the wait and 10 after it
+        assert signals((70, 20)) == [AnomalySignal.STEP_TIMEOUT_WARN]
+        assert signals((70, 35)) == [AnomalySignal.STEP_TIMEOUT_KILL]
+        assert signals((90, 60), (50, 20)) == []  # two waits in one step
+        assert signals((190, 95)) == [AnomalySignal.STEP_TIMEOUT_KILL]  # an earlier step's wait, bar 5 minutes
+
+    @pytest.mark.parametrize(
+        ("lines", "expected"),
+        [
+            pytest.param([(90, "waiting for its turn, 0s so far. x")], [(90, 0)], id="open"),
+            pytest.param([(900, "waiting for its turn, 60s so far. x")], [(960, 900)], id="never closed, long ago"),
+            pytest.param(
+                [(130, "waiting for its turn, 0s so far. x"), (70, "waiting for its turn, 60s so far. x")],
+                [(130, 0)],
+                id="open, reported twice",
+            ),
+            pytest.param(
+                [(130, "waiting for its turn, 0s so far. x"), (40, "turn taken after waiting 90s")],
+                [(130, 40)],
+                id="turn taken",
+            ),
+            pytest.param([(40, "not started after waiting 90s. x")], [(130, 40)], id="gave up"),
+            pytest.param([(40, "the agent's own check waited 50s for its turn")], [(90, 40)], id="the agent's wait"),
+            pytest.param(
+                [(500, "waiting for its turn, 0s so far. x"), (90, "waiting for its turn, 0s so far. x")],
+                [(500, 500), (90, 0)],
+                id="a wait cut short, then another",
+            ),
+            pytest.param(
+                [(900, "waiting for its turn, 600s so far. x"), (40, "the agent's own check waited 50s for its turn")],
+                [(1500, 900), (90, 40)],
+                id="a wait cut short, then the agent's",
+            ),
+            pytest.param(
+                [(900, "waiting for its turn, 10s so far. x"), (40, "the agent's own check waited 50s for its turn")],
+                [(910, 900), (90, 40)],
+                id="a wait cut short, then a longer one of the agent",
+            ),
+            pytest.param(
+                [(900, "waiting for its turn, 600s so far. x"), (40, "not started after waiting 5s. x")],
+                [(1500, 900), (45, 40)],
+                id="a wait cut short, then a shorter one that ended",
+            ),
+            pytest.param(
+                [(130, "waiting for its turn, 0s so far. x"), (40, "no turn after waiting 90s")],
+                [(130, 40)],
+                id="the lock failed while waiting",
+            ),
+            pytest.param([(40, "running without the machine-wide turn, x")], [], id="no wait"),
+            pytest.param([(90, "the agent's own check is waiting, 0s so far")], [(90, 0)], id="the agent's wait, open"),
+            pytest.param(
+                [
+                    (130, "the agent's own check is waiting, 0s so far"),
+                    (70, "the agent's own check is waiting, 60s so far"),
+                    (40, "the agent's own check waited 90s for its turn"),
+                ],
+                [(130, 40)],
+                id="the agent's wait, reported and ended",
+            ),
+        ],
+    )
+    def test_the_waits_are_read_from_the_output(
+        self, lines: list[tuple[int, str]], expected: list[tuple[int, int]]
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        spans = _wait_spans([(f"Full check: {text}", now - timedelta(seconds=ago)) for ago, text in lines], now)
+        assert spans == [(now - timedelta(seconds=a), now - timedelta(seconds=b)) for a, b in expected]
 
     @patch("sova.supervisor.watchdog.is_process_alive", return_value=True)
     def test_no_anomalies_healthy_run(self, _mock_alive: MagicMock) -> None:
@@ -854,3 +940,18 @@ class TestReloadConfigMemoryGuard:
         wd = _make_watchdog_with_memory_guard(runtime_action="stop_newest")
         wd.reload_config(_make_config())
         assert wd._memory_guard.runtime_action == "stop_newest"
+
+
+async def test_an_output_row_without_a_timestamp_is_skipped() -> None:
+    """Legacy rows keep a NULL created_at, which must not end the whole scan."""
+    engine = create_async_engine("sqlite+aiosqlite://")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    text = "Full check: turn taken after waiting 90s"
+    async with AsyncSession(engine) as session:
+        session.add(OutputLine(task_run_id=1, line_number=1, text=text))
+        await session.commit()
+        await session.execute(update(OutputLine).values(created_at=None))
+        waits = await _make_watchdog()._get_waits(session, [1], datetime.now(timezone.utc))
+    await engine.dispose()
+    assert waits == {}

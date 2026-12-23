@@ -39,6 +39,9 @@ check: lint test-bash test-ci ## Run linter + tests (uses the same pytest invoca
 # A selector that fails runs the whole suite rather than nothing, and selected files that collect no test (a new,
 # still-empty test file: pytest's exit code 5) pass with a note. The selector runs under the system python3 like the Makefile's other
 # scripts (it needs only Python 3.9, MIN_PYTHON) and names the interpreter when it is older than that.
+# When the whole suite is selected in a run a SOVA agent started (SOVA_AGENT_RUN), it runs in the machine-wide check
+# turn (`sova checks turn`, issue #1749): while another full check runs, it ends after a short wait with a NOT RUN
+# message instead of slowing both. Selected files, a run started by hand and CI never wait.
 CHECK_FAST_BASE ?= origin/main
 
 check-fast: lint ## Run linter + only the tests this branch's changes select (the whole suite stays in `make check` and CI)
@@ -47,7 +50,12 @@ check-fast: lint ## Run linter + only the tests this branch's changes select (th
 	if [ -z "$$selected" ]; then \
 		echo "check-fast: no tests to run"; \
 	else \
-		status=0; $(PYTEST) $$selected -n auto -q --timeout=60 || status=$$?; \
+		turn=""; \
+		if [ "$$selected" = "tests/" ] && [ -n "$$SOVA_AGENT_RUN" ]; then \
+			if sova checks turn --help >/dev/null 2>&1; then turn="sova checks turn --"; \
+			else echo "check-fast: the installed sova has no 'checks turn', not waiting for other full checks" >&2; fi; \
+		fi; \
+		status=0; $$turn $(PYTEST) $$selected -n auto -q --timeout=60 || status=$$?; \
 		if [ "$$status" -eq 5 ]; then echo "check-fast: the selected test files collect no tests"; status=0; fi; \
 		exit "$$status"; \
 	fi

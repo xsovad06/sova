@@ -264,6 +264,23 @@ class TestOutputService:
         assert times == [first.created_at, second.created_at]
 
     @pytest.mark.asyncio
+    async def test_only_a_full_check_line_may_start_like_one(self, session, tmp_path: Path) -> None:
+        """The watchdog trusts these lines, so an agent that prints one gets it stored quoted."""
+        from sova.core.output import OutputWriter, read_lines
+
+        await self._create_run(session, 7)
+        writer = OutputWriter(tmp_path / "fake", run_id=7)
+        writer.write_line("\x1b[1mFull check: \x1b[0mwaiting for its turn, 9s so far")
+        writer.write_full_check_line("turn taken after waiting 9s")
+        await writer.close()
+
+        lines, _times, _total = await read_lines(tmp_path / "fake", run_id=7)
+        assert lines == [
+            "> Full check: waiting for its turn, 9s so far",
+            "Full check: turn taken after waiting 9s",
+        ]
+
+    @pytest.mark.asyncio
     async def test_timer_flushes_pending_lines_and_close_stops_it(self, session, tmp_path: Path) -> None:
         import asyncio
 

@@ -319,6 +319,7 @@ class TestPytestWorkerCap:
             "workers": 4,
             "cpu_cores": 12,
             "active_agents": 3,
+            "solo": False,
             "available_mb": 64 * 1024,
             "cpu_share": 4,
             "mem_share": 40,

@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING
 
 from sova.commands.catalog import parse_frontmatter
 from sova.core.check_cache import PIPELINE_STAGE_ENV_KEY
+from sova.core.full_check import agent_wait_dir, agent_waits_excluded, turn_owner
 from sova.ipc.claude_stream import KIND_PROGRESS
 from sova.ipc.codex import CodexStreamParser
 from sova.ipc.codex_recovery import record_codex_session
@@ -56,6 +57,7 @@ from sova.llm.errors import BillingError, LLMInvocationError, LLMTimeoutError, c
 from sova.llm.models import LLMResult, StreamUsage, accumulate_llm_result, estimate_streamed_usage
 from sova.llm.provider import _assert_command_exists
 from sova.llm.routing import task_type_model_compatible
+from sova.utils.check_turn import CHECK_WAIT_DIR_ENV_KEY
 from sova.utils.env import with_pytest_worker_cap
 from sova.utils.files import read_text_or_none
 from sova.utils.logging import get_logger
@@ -332,6 +334,22 @@ def _codex_billing_hint(runtime: AgentRuntime) -> str:
     return f"; {exhausted_budget_hint()}"
 
 
+def _stamp_runtime_report(result: LLMResult, runtime: AgentRuntime, ctx: ExecutionContext | None) -> None:
+    """Record what a runtime that ignores the model override says it ran."""
+    # Never written to ctx.resolved_model: it is the Claude model id later text-only steps ask for, so a runtime's
+    # name there would leak into their calls. The step-scoped runtime_model is preferred only for this step's
+    # CostRecord (issue #1128), and is always set so Codex spend is never labelled as Claude spend.
+    # runtime_name routes the result's usage to that record through ctx.add_usage().
+    result.runtime_name = runtime.name
+    if ctx is not None:
+        if result.model:
+            ctx.runtime_model = result.model
+            ctx.runtime_model_reason = f"runtime:{runtime.name} reported model"
+        else:
+            ctx.runtime_model = runtime.name
+            ctx.runtime_model_reason = f"runtime:{runtime.name} reported no model"
+
+
 async def _dispatch_to_runtime(
     runtime: AgentRuntime,
     prompt: str,
@@ -392,20 +410,22 @@ async def _dispatch_to_runtime(
         nonlocal tree_changed
         baseline = await _worktree_fingerprint(cwd)
         try:
-            return await _run_agent_process(
-                runtime,
-                prompt,
-                cwd=cwd,
-                model=_sanitize_model_for_runtime(runtime, candidate),
-                fallback_model=_sanitize_model_for_runtime(runtime, next_hop),
-                max_budget_usd=attempt_budget,
-                timeout=attempt_timeout,
-                ctx=ctx,
-                pin=pin,
-                route_honoured=route_honoured,
-                task_type=task_type,
-                read_only=read_only,
-            )
+            with agent_wait_dir() as check_wait_dir:
+                return await _run_agent_process(
+                    runtime,
+                    prompt,
+                    cwd=cwd,
+                    model=_sanitize_model_for_runtime(runtime, candidate),
+                    fallback_model=_sanitize_model_for_runtime(runtime, next_hop),
+                    max_budget_usd=attempt_budget,
+                    timeout=attempt_timeout,
+                    ctx=ctx,
+                    pin=pin,
+                    route_honoured=route_honoured,
+                    task_type=task_type,
+                    read_only=read_only,
+                    check_wait_dir=check_wait_dir,
+                )
         except Exception:
             if baseline is not None:
                 after = await _worktree_fingerprint(cwd)
@@ -414,40 +434,7 @@ async def _dispatch_to_runtime(
 
     if not runtime.honours_model_override:
         result = await _attempt(model, fallback_model, timeout, max_budget_usd)
-        # ``ctx.resolved_model`` was set from ``agent.model`` (a Claude model
-        # id) back in AssessStep, long before this runtime was chosen; for a
-        # runtime that ignores the model override entirely, that id is simply
-        # wrong, not just stale, as a description of what THIS runtime ran.
-        # But resolved_model is shared across the whole pipeline run and read
-        # by every later text-only LLMProvider step (create_pr, spec,
-        # research) to pick the model THEY ask for, which has no
-        # relationship to what this step's runtime happened to run.
-        # Overwriting it here would leak e.g. "gpt-5-codex" into a later
-        # Claude-CLI invocation. The runtime's own report instead goes on the
-        # step-scoped ``runtime_model``/``runtime_model_reason`` fields,
-        # which WorkflowEngine resets before every step attempt and prefers
-        # over resolved_model only when writing that step's CostRecord.
-        # Issue #1128.
-        #
-        # Always set (never left None), even when the stream named no model:
-        # on today's default Codex config, ``result.model`` is "" (no model
-        # field in the JSONL and ``codex.model`` unset), and leaving
-        # runtime_model at None here would fall the CostRecord writer through
-        # to resolved_model/"claude", mislabeling Codex spend as Claude spend.
-        # Falling back to the runtime's own name is honest instead of borrowed.
-        #
-        # The tag routes this result's usage and cost provenance to the step's
-        # runtime CostRecord when the step passes it to ctx.add_usage(), which
-        # also combines runtime_cost_source across every dispatch in the step
-        # rather than letting the last one overwrite it.
-        result.runtime_name = runtime.name
-        if ctx is not None:
-            if result.model:
-                ctx.runtime_model = result.model
-                ctx.runtime_model_reason = f"runtime:{runtime.name} reported model"
-            else:
-                ctx.runtime_model = runtime.name
-                ctx.runtime_model_reason = f"runtime:{runtime.name} reported no model"
+        _stamp_runtime_report(result, runtime, ctx)
         return result
 
     def _is_eligible(exc: Exception) -> bool:
@@ -481,6 +468,7 @@ async def _dispatch_to_runtime(
         # litellm provider with a missing optional dependency, failing a
         # tool-using step whose runtime is perfectly healthy).
         normalize=lambda m: m,
+        excluded_seconds=(lambda: ctx.check_wait_seconds) if ctx is not None else None,
     )
 
 
@@ -628,6 +616,7 @@ async def _run_agent_process(
     route_honoured: bool = False,
     task_type: str | None = None,
     read_only: bool = False,
+    check_wait_dir: Path | None = None,
 ) -> LLMResult:
     """Spawn *prompt* on *runtime* and wait for its terminal result.
 
@@ -671,6 +660,9 @@ async def _run_agent_process(
     CostRecord. Only applies when *pin* is ``None``, matching the callers'
     own precedence (a role-level runtime pin always outranks a task-type
     route).
+
+    *check_wait_dir*, when given, is where the agent's own full check announces that it waits for the
+    machine-wide turn: that time counts against neither *timeout* nor the step's deadline.
     """
     # Marks the spawned agent as an autonomous pipeline dispatch, distinct
     # from a human's own interactive session or the dashboard's one-off
@@ -682,6 +674,10 @@ async def _run_agent_process(
     spawn_env = with_pytest_worker_cap(
         {**os.environ, PIPELINE_STAGE_ENV_KEY: "1"}, ctx.config if ctx is not None else None
     )
+    if check_wait_dir is not None:
+        spawn_env[CHECK_WAIT_DIR_ENV_KEY] = str(check_wait_dir)
+    if ctx is not None:
+        turn_owner(ctx).mark_env(spawn_env)
     proc = await runtime.spawn(
         prompt,
         cwd,
@@ -754,7 +750,7 @@ async def _run_agent_process(
             stderr_lines.append(line)
 
     try:
-        async with asyncio.timeout(timeout):
+        async with asyncio.timeout(timeout) as scope, agent_waits_excluded(ctx, scope, check_wait_dir):
             # TaskGroup, not asyncio.gather(): when one drain task raises (the
             # parser-error case this function handles below), a TaskGroup
             # cancels its sibling and waits for it before propagating, so the
