@@ -613,7 +613,8 @@ async def _set_body(pr: int, file: Path, project: Path | None) -> None:
 @app.command("title-scope")
 def title_scope_cmd(title: Annotated[str, typer.Argument(help="The PR title /pr chose.")]) -> None:
     """/pr step 7: print the title with the narrowest configured scope that covers every file the branch deletes
-    50 or more lines from, or unchanged when its scope already does (issue #1650)."""
+    50 or more lines from, or unchanged when its scope already does (issue #1650) or the checkout's guard does not have
+    SOVA's scope map (issue #1723)."""
     typer.echo(_run(_title_scope(title)))
 
 

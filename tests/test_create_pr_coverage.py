@@ -15,6 +15,10 @@ from sova.core.context import ExecutionContext
 from sova.core.steps._pr_body import _closing_keyword_re
 from sova.llm.models import LLMResult
 
+_SOVA_GUARD = (Path(__file__).resolve().parents[1] / "invariants" / "silent-revert-guard.sh").read_text(
+    encoding="utf-8"
+)
+
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
 pytestmark = pytest.mark.usefixtures("reset_db_rows")
@@ -612,7 +616,7 @@ class TestCreatePRStepTitleCandidate:
         the PR deletes 50 or more lines from; a checkout without that guard keeps its own scope meanings (#1650)."""
         if guarded:
             (tmp_path / "invariants").mkdir()
-            (tmp_path / "invariants" / "silent-revert-guard.sh").write_text("", encoding="utf-8")
+            (tmp_path / "invariants" / "silent-revert-guard.sh").write_text(_SOVA_GUARD, encoding="utf-8")
         from sova.core.steps._pr_body import TITLE_MARKER
         from sova.core.steps.create_pr import CreatePRStep
 
@@ -641,7 +645,7 @@ class TestCreatePRStepTitleCandidate:
     async def test_failed_numstat_keeps_the_title(self, mock_run, mock_invoke, tmp_path: Path) -> None:
         """A deletion count that cannot be read leaves the title alone rather than guessing a scope (#1650)."""
         (tmp_path / "invariants").mkdir()
-        (tmp_path / "invariants" / "silent-revert-guard.sh").write_text("", encoding="utf-8")
+        (tmp_path / "invariants" / "silent-revert-guard.sh").write_text(_SOVA_GUARD, encoding="utf-8")
         from sova.core.steps._pr_body import TITLE_MARKER
         from sova.core.steps.create_pr import CreatePRStep
 
@@ -1519,7 +1523,7 @@ class TestCoveringTitle:
     def _guarded_ctx(tmp_path: Path) -> ExecutionContext:
         guard = tmp_path / "invariants" / "silent-revert-guard.sh"
         guard.parent.mkdir(parents=True)
-        guard.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        guard.write_text(_SOVA_GUARD, encoding="utf-8")
         config = ProjectConfig(commit={"types": ["refactor", "feat"], "scopes": list(DEFAULT_COMMIT_SCOPES)})
         return _make_ctx(tmp_path, worktree_dir=tmp_path, config=config)
 
@@ -1532,6 +1536,18 @@ class TestCoveringTitle:
         with patch("sova.core.steps.create_pr.run", AsyncMock(return_value=numstat)):
             title = await CreatePRStep._covering_title(ctx, "refactor(cli): trim models", enabled=True)
         assert title == "refactor(db): trim models"
+
+    async def test_a_port_with_another_map_skips_the_numstat(self, tmp_path: Path) -> None:
+        from sova.core.steps.create_pr import CreatePRStep
+
+        ctx = self._guarded_ctx(tmp_path)
+        ported = _SOVA_GUARD.replace('db) echo "sova/db/"', 'db) echo "app/db/"')
+        assert ported != _SOVA_GUARD
+        (tmp_path / "invariants" / "silent-revert-guard.sh").write_text(ported, encoding="utf-8")
+        with patch("sova.core.steps.create_pr.run", AsyncMock()) as mock_run:
+            title = await CreatePRStep._covering_title(ctx, "refactor(cli): trim models", enabled=True)
+        assert title == "refactor(cli): trim models"
+        mock_run.assert_not_awaited()
 
     @pytest.mark.parametrize("failure", [OSError("boom"), TimeoutError()])
     async def test_a_numstat_that_raises_leaves_the_title_alone(self, tmp_path: Path, failure: Exception) -> None:

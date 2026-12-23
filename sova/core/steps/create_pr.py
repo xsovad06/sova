@@ -636,7 +636,7 @@ class CreatePRStep(BaseStep):
         neither the path-count fallback scope nor the model's scope can be trusted to cover the deletions (#1650).
         The deletions come from their own numstat, never the prompt diff, whose paths a ``diff.noPrefix`` setting,
         path quoting or a size cap would hide from a parser. A freeform or Jira title, a numstat that fails, or a
-        checkout without that guard is left alone.
+        checkout whose guard is absent or has another scope map (``runs_scope_guard()``) is left alone.
         """
         if not enabled or ctx.config.task_source.is_jira or not runs_scope_guard(ctx.working_dir):
             return title
