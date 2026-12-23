@@ -2005,7 +2005,7 @@ class TestGroupedSettingFlags:
         assert _entry(payload, "max_parallel_agents")["default"] == ProjectConfig.model_fields[
             "max_parallel_agents"
         ].get_default(call_default_factory=True)
-        assert _entry(payload, "agent.model")["default"] == "claude-opus-5-5"
+        assert _entry(payload, "agent.model")["default"] == "claude-opus-5-6"
         assert _entry(payload, "agent.model")["value"] == "from-env"
 
     @pytest.mark.parametrize(

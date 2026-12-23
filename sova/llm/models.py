@@ -495,7 +495,7 @@ class _ModelRates:
     """Per-million-token pricing for one rate card entry.
 
     ``cache_read_multiplier`` scales ``input_per_mtok`` for tokens served from
-    the prompt cache: a tenth for most models, less for Opus 5.5 and Fable 5.1.
+    the prompt cache: a tenth unless the entry sets its own.
     ``long_prompt`` is set only for a model with prompt-length tiers (today
     Haiku 5.5); it replaces both rates for a call whose whole prompt is longer
     than its threshold.
@@ -523,8 +523,10 @@ class _ModelRates:
 _ANTHROPIC_RATE_CARD: dict[str, _ModelRates] = {
     "claude-fable-5-1": _ModelRates(Decimal("10"), Decimal("50"), cache_read_multiplier=Decimal("0.025")),
     "claude-fable-5": _ModelRates(Decimal("10"), Decimal("50")),
+    "claude-opus-5-6": _ModelRates(Decimal("4"), Decimal("20"), cache_read_multiplier=Decimal("0.05")),
     "claude-opus-5-5": _ModelRates(Decimal("4"), Decimal("20"), cache_read_multiplier=Decimal("0.05")),
     "claude-opus-5": _ModelRates(Decimal("5"), Decimal("25")),
+    "claude-sonnet-5-6": _ModelRates(Decimal("2"), Decimal("10"), cache_read_multiplier=Decimal("0.05")),
     "claude-sonnet-5-5": _ModelRates(Decimal("2"), Decimal("10")),
     "claude-sonnet-5": _ModelRates(Decimal("2"), Decimal("10")),
     "claude-haiku-5-5": _ModelRates(
@@ -560,11 +562,11 @@ _MTOK = Decimal("1_000_000")
 # (batch submission, AnthropicAPIProvider.normalize_model_name), so a stale entry
 # does not merely skew a cost estimate: it makes those calls fail outright.
 _ALIAS_TO_CURRENT_MODEL: dict[str, str] = {
-    "opus": "claude-opus-5-5",
-    "sonnet": "claude-sonnet-5-5",
+    "opus": "claude-opus-5-6",
+    "sonnet": "claude-sonnet-5-6",
     "haiku": "claude-haiku-5-5",
-    "smart": "claude-opus-5-5",
-    "fast": "claude-sonnet-5-5",
+    "smart": "claude-opus-5-6",
+    "fast": "claude-sonnet-5-6",
     "cheap": "claude-haiku-5-5",
 }
 
@@ -635,8 +637,8 @@ CURATED_MODELS: tuple[ModelInfo, ...] = tuple(
         source="curated",
     )
     for model_id, display_name in (
-        ("claude-opus-5-5", "Claude Opus 5.5"),
-        ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        ("claude-opus-5-6", "Claude Opus 5.6"),
+        ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
         ("claude-haiku-5-5", "Claude Haiku 5.5"),
         ("claude-fable-5-1", "Claude Fable 5.1"),
     )
@@ -687,7 +689,7 @@ def _lookup_rates(model: str) -> _ModelRates | None:
     """Return the rate card entry for *model*: its exact ID, else that of the snapshot it dates.
 
     Only a trailing snapshot date is stripped. A bare prefix match would price
-    any later release whose ID extends an older key (``claude-opus-5-6`` against
+    any later release whose ID extends an older key (``claude-opus-5-7`` against
     ``claude-opus-5``) at the older model's rates and report it as priced; such
     an ID has no entry, so it returns ``None`` and surfaces as ``UNKNOWN``.
     """

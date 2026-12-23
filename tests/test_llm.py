@@ -858,13 +858,13 @@ class TestInvokeBatch:
         ("model", "task_type", "routing", "expected"),
         [
             # A bare family alias becomes a full model ID before the batch API sees it.
-            ("sonnet", None, None, "claude-sonnet-5-5"),
+            ("sonnet", None, None, "claude-sonnet-5-6"),
             ("claude-opus-5", None, None, "claude-opus-5"),
             # No model and no task_type leaves the provider default in charge.
             ("", None, None, ""),
             ("", "triage", {"triage": "haiku"}, "claude-haiku-5-5"),
             # An explicit request model outranks task_type routing.
-            ("opus", "triage", {"triage": "haiku"}, "claude-opus-5-5"),
+            ("opus", "triage", {"triage": "haiku"}, "claude-opus-5-6"),
         ],
     )
     async def test_model_resolved_before_provider(
@@ -4652,11 +4652,11 @@ class TestAnthropicRateCard:
     def test_resolve_model_alias_known(self) -> None:
         from sova.llm.models import resolve_model_alias
 
-        assert resolve_model_alias("sonnet") == "claude-sonnet-5-5"
-        assert resolve_model_alias("opus") == "claude-opus-5-5"
+        assert resolve_model_alias("sonnet") == "claude-sonnet-5-6"
+        assert resolve_model_alias("opus") == "claude-opus-5-6"
         assert resolve_model_alias("haiku") == "claude-haiku-5-5"
-        assert resolve_model_alias("smart") == "claude-opus-5-5"
-        assert resolve_model_alias("fast") == "claude-sonnet-5-5"
+        assert resolve_model_alias("smart") == "claude-opus-5-6"
+        assert resolve_model_alias("fast") == "claude-sonnet-5-6"
         assert resolve_model_alias("cheap") == "claude-haiku-5-5"
 
     def test_resolve_model_alias_passes_through_unknown(self) -> None:
@@ -4715,8 +4715,10 @@ class TestRateCardPerModel:
         [
             ("claude-fable-5-1", "10", "50"),
             ("claude-fable-5", "10", "50"),
+            ("claude-opus-5-6", "4", "20"),
             ("claude-opus-5-5", "4", "20"),
             ("claude-opus-5", "5", "25"),
+            ("claude-sonnet-5-6", "2", "10"),
             ("claude-sonnet-5-5", "2", "10"),
             ("claude-sonnet-5", "2", "10"),
             ("claude-haiku-5-5", "0.10", "0.50"),
@@ -4751,8 +4753,10 @@ class TestRateCardPerModel:
         [
             ("claude-fable-5-1", "0.25"),
             ("claude-fable-5", "1"),
+            ("claude-opus-5-6", "0.20"),
             ("claude-opus-5-5", "0.20"),
             ("claude-opus-5", "0.50"),
+            ("claude-sonnet-5-6", "0.10"),
             ("claude-sonnet-5-5", "0.20"),
             ("claude-sonnet-5", "0.20"),
             ("claude-haiku-5-5", "0.01"),
@@ -4760,13 +4764,23 @@ class TestRateCardPerModel:
         ],
     )
     def test_cache_read_price(self, model: str, cache_read_per_mtok: str) -> None:
-        """Cache reads are not a flat tenth of the input rate: Opus 5.5 and Fable 5.1 read cheaper."""
+        """Cache reads are not a flat tenth of the input rate: several models read cheaper."""
         from sova.llm.models import compute_anthropic_cost
 
         cost = compute_anthropic_cost(model, input_tokens=0, output_tokens=0, cache_read_tokens=10_000)
         assert cost == (Decimal(cache_read_per_mtok) * 10_000 / 1_000_000).quantize(Decimal("0.000001"))
 
-    @pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-haiku-5-5"])
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-fable-5-1",
+            "claude-haiku-5-5",
+        ],
+    )
     def test_cache_creation_is_a_quarter_over_input(self, model: str) -> None:
         from sova.llm.models import compute_anthropic_cost, input_rate_per_mtok
 
@@ -4822,7 +4836,17 @@ class TestRateCardPerModel:
         )
         assert write == Decimal("0.062505")  # 10 at $0.50 plus 100K writes at 1.25 x $0.50
 
-    @pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-haiku-4-5"])
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-fable-5-1",
+            "claude-haiku-4-5",
+        ],
+    )
     def test_other_models_have_no_prompt_length_tier(self, model: str) -> None:
         from sova.llm.models import compute_anthropic_cost, input_rate_per_mtok
 
@@ -4834,6 +4858,14 @@ class TestRateCardPerModel:
 
         assert input_rate_per_mtok("claude-haiku-5-5") == Decimal("0.10")
         assert input_rate_per_mtok("claude-opus-5-5") == Decimal("4")
+
+    def test_defaults_and_short_names_are_the_same_release(self) -> None:
+        """A model update that moves one and forgets the other fails here."""
+        from sova.config.models import DEFAULT_OPUS_MODEL, DEFAULT_SONNET_MODEL
+        from sova.llm.models import resolve_model_alias
+
+        assert resolve_model_alias("opus") == DEFAULT_OPUS_MODEL
+        assert resolve_model_alias("sonnet") == DEFAULT_SONNET_MODEL
 
     def test_every_alias_target_is_priced(self) -> None:
         from sova.llm.models import CostSource, compute_model_cost, resolve_model_alias
@@ -4874,8 +4906,10 @@ class TestRateCardLookup:
     @pytest.mark.parametrize(
         ("snapshot", "family_rate"),
         [
+            ("claude-opus-5-6-20261201", "4"),
             ("claude-opus-5-5-20261001", "4"),
             ("claude-opus-5-20260101", "5"),
+            ("claude-sonnet-5-6-20261201", "2"),
             ("claude-sonnet-5-5-20261001", "2"),
             ("claude-haiku-5-5-20261101", "0.10"),
             ("claude-haiku-4-5-20251001", "1"),
@@ -4917,8 +4951,8 @@ class TestRateCardLookup:
     @pytest.mark.parametrize(
         "model",
         [
-            "claude-opus-5-6",
-            "claude-sonnet-5-6",
+            "claude-opus-5-7",
+            "claude-sonnet-5-7",
             "claude-haiku-5-6",
             "claude-fable-5-2",
             "claude-opus-4-9",
@@ -5243,13 +5277,13 @@ class TestAnthropicAPIProvider:
 
         client = mock_anthropic.AsyncAnthropic.return_value
         client.messages.create = AsyncMock(
-            return_value=_MockAnthropicResponse(text="ok", model="claude-sonnet-5-5"),
+            return_value=_MockAnthropicResponse(text="ok", model="claude-sonnet-5-6"),
         )
 
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-test-key"}):
             await AnthropicAPIProvider().invoke("Hello")
 
-        assert client.messages.create.call_args.kwargs["model"] == "claude-sonnet-5-5"
+        assert client.messages.create.call_args.kwargs["model"] == "claude-sonnet-5-6"
         assert client.messages.create.call_args.kwargs["model"] == resolve_model_alias("sonnet")
 
     async def test_invoke_basic(self, mock_anthropic: MagicMock) -> None:
@@ -5274,7 +5308,7 @@ class TestAnthropicAPIProvider:
 
         client.messages.create.assert_called_once()
         call_kwargs = client.messages.create.call_args[1]
-        assert call_kwargs["model"] == "claude-sonnet-5-5"
+        assert call_kwargs["model"] == "claude-sonnet-5-6"
         assert call_kwargs["messages"] == [{"role": "user", "content": "Hello"}]
 
     async def test_invoke_with_system_prompt(self, mock_anthropic: MagicMock) -> None:
@@ -5316,7 +5350,7 @@ class TestAnthropicAPIProvider:
             await provider.invoke("Hello", model="sonnet")
 
         call_kwargs = client.messages.create.call_args[1]
-        assert call_kwargs["model"] == "claude-sonnet-5-5"
+        assert call_kwargs["model"] == "claude-sonnet-5-6"
 
     async def test_invoke_missing_api_key(self, mock_anthropic: MagicMock) -> None:
         from sova.llm.providers.anthropic_api import AnthropicAPIProvider
@@ -5545,11 +5579,11 @@ class TestAnthropicAPIProvider:
 
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-test-key"}):
             provider = AnthropicAPIProvider()
-        assert provider.normalize_model_name("sonnet") == "claude-sonnet-5-5"
-        assert provider.normalize_model_name("opus") == "claude-opus-5-5"
+        assert provider.normalize_model_name("sonnet") == "claude-sonnet-5-6"
+        assert provider.normalize_model_name("opus") == "claude-opus-5-6"
         assert provider.normalize_model_name("haiku") == "claude-haiku-5-5"
-        assert provider.normalize_model_name("fast") == "claude-sonnet-5-5"
-        assert provider.normalize_model_name("smart") == "claude-opus-5-5"
+        assert provider.normalize_model_name("fast") == "claude-sonnet-5-6"
+        assert provider.normalize_model_name("smart") == "claude-opus-5-6"
         assert provider.normalize_model_name("cheap") == "claude-haiku-5-5"
         assert provider.normalize_model_name("claude-opus-5") == "claude-opus-5"
 
@@ -5825,7 +5859,7 @@ class TestAnthropicAPIProvider:
         client.models.list = AsyncMock(
             return_value=_MockAnthropicModelsPage(
                 [
-                    _MockAnthropicModelEntry("claude-opus-5-5", "Claude Opus 5.5"),
+                    _MockAnthropicModelEntry("claude-opus-5-6", "Claude Opus 5.6"),
                     _MockAnthropicModelEntry("mystery-model-9000"),
                 ]
             )
@@ -5836,11 +5870,11 @@ class TestAnthropicAPIProvider:
             models = await AnthropicAPIProvider().list_available_models()
         reset_availability_cache()
 
-        assert {m.id for m in models} == {"claude-opus-5-5", "mystery-model-9000"}
-        opus = next(m for m in models if m.id == "claude-opus-5-5")
+        assert {m.id for m in models} == {"claude-opus-5-6", "mystery-model-9000"}
+        opus = next(m for m in models if m.id == "claude-opus-5-6")
         assert opus.family == ModelFamily.ANTHROPIC
         assert opus.tier == "smart"
-        assert opus.display_name == "Claude Opus 5.5"
+        assert opus.display_name == "Claude Opus 5.6"
         assert opus.source == "anthropic_api"
         mystery = next(m for m in models if m.id == "mystery-model-9000")
         assert mystery.family == ModelFamily.UNKNOWN
@@ -6566,8 +6600,8 @@ class TestModelTierForId:
     def test_known_ids(self) -> None:
         from sova.llm.models import model_tier_for_id
 
-        assert model_tier_for_id("claude-opus-5-5") == "smart"
-        assert model_tier_for_id("claude-sonnet-5-5") == "fast"
+        assert model_tier_for_id("claude-opus-5-6") == "smart"
+        assert model_tier_for_id("claude-sonnet-5-6") == "fast"
         assert model_tier_for_id("claude-haiku-5-5") == "cheap"
 
     def test_unknown_id_returns_empty_string(self) -> None:
@@ -6604,8 +6638,8 @@ class TestCuratedModels:
         from sova.llm.models import CURATED_MODELS
 
         assert {m.id: m.display_name for m in CURATED_MODELS} == {
-            "claude-opus-5-5": "Claude Opus 5.5",
-            "claude-sonnet-5-5": "Claude Sonnet 5.5",
+            "claude-opus-5-6": "Claude Opus 5.6",
+            "claude-sonnet-5-6": "Claude Sonnet 5.6",
             "claude-haiku-5-5": "Claude Haiku 5.5",
             "claude-fable-5-1": "Claude Fable 5.1",
         }
@@ -6982,11 +7016,11 @@ class TestClaudeCodeListAvailableModels:
         from sova.llm.models import CURATED_MODELS
         from sova.llm.providers.claude_code import ClaudeCodeProvider
 
-        mock_run = AsyncMock(side_effect=self._run_side_effect(available_ids={"claude-opus-5-5", "claude-sonnet-5-5"}))
+        mock_run = AsyncMock(side_effect=self._run_side_effect(available_ids={"claude-opus-5-6", "claude-sonnet-5-6"}))
         with patch("sova.llm.providers.claude_code.run", mock_run):
             models = await ClaudeCodeProvider().list_available_models()
 
-        assert {m.id for m in models} == {"claude-opus-5-5", "claude-sonnet-5-5"}
+        assert {m.id for m in models} == {"claude-opus-5-6", "claude-sonnet-5-6"}
         assert all(m.source == "probed" for m in models)
         assert mock_run.await_count == 1 + len(CURATED_MODELS)
 
@@ -7053,7 +7087,7 @@ class TestClaudeCodeListAvailableModels:
                 )
             if "--model" in args:
                 idx = args.index("--model")
-                if args[idx + 1] == "claude-opus-5-5":
+                if args[idx + 1] == "claude-opus-5-6":
                     raise OSError("claude binary vanished")
                 return ShellResult(returncode=0, stdout="{}", stderr="")
             return ShellResult(returncode=0, stdout="{}", stderr="")
@@ -7061,7 +7095,7 @@ class TestClaudeCodeListAvailableModels:
         with patch("sova.llm.providers.claude_code.run", _flaky_run):
             models = await ClaudeCodeProvider().list_available_models()
 
-        assert "claude-opus-5-5" not in {m.id for m in models}
+        assert "claude-opus-5-6" not in {m.id for m in models}
         assert len(models) == len(CURATED_MODELS) - 1
 
     async def test_probe_configuration_error_is_not_cached_as_unavailable(self) -> None:
@@ -7120,14 +7154,14 @@ class TestClaudeCodeListAvailableModels:
 
             return _run
 
-        with patch("sova.llm.providers.claude_code.run", await _run_for("a@example.com", "claude-opus-5-5")):
+        with patch("sova.llm.providers.claude_code.run", await _run_for("a@example.com", "claude-opus-5-6")):
             models_a = await ClaudeCodeProvider().list_available_models()
 
-        with patch("sova.llm.providers.claude_code.run", await _run_for("b@example.com", "claude-sonnet-5-5")):
+        with patch("sova.llm.providers.claude_code.run", await _run_for("b@example.com", "claude-sonnet-5-6")):
             models_b = await ClaudeCodeProvider().list_available_models()
 
-        assert {m.id for m in models_a} == {"claude-opus-5-5"}
-        assert {m.id for m in models_b} == {"claude-sonnet-5-5"}
+        assert {m.id for m in models_a} == {"claude-opus-5-6"}
+        assert {m.id for m in models_b} == {"claude-sonnet-5-6"}
 
     async def test_every_probe_failing_returns_curated_and_is_not_cached(self) -> None:
         """A whole-list wipeout is a CLI/account outage, not "this account can
@@ -7198,7 +7232,7 @@ class TestClaudeCodeListAvailableModels:
             if "--model" in args:
                 idx = args.index("--model")
                 model_id = args[idx + 1]
-                ok = model_id == "claude-opus-5-5"
+                ok = model_id == "claude-opus-5-6"
                 return ShellResult(returncode=0 if ok else 1, stdout="{}", stderr="" if ok else "boom")
             return ShellResult(returncode=0, stdout="{}", stderr="")
 
@@ -7214,7 +7248,7 @@ class TestClaudeCodeListAvailableModels:
 
         identity_a = _claude_code_enumeration_identity({"email": "a@example.com"})
         identity_b = _claude_code_enumeration_identity({"email": "b@example.com"})
-        assert {m.id for m in models} == {"claude-opus-5-5"}
+        assert {m.id for m in models} == {"claude-opus-5-6"}
 
         from sova.llm.client import get_availability_cache
 

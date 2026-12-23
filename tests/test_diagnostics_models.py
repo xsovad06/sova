@@ -138,7 +138,7 @@ class TestConfiguredModels:
         cfg, provider, _ = discovery
         cfg.llm.model_aliases = {"chosen": "sonnet"}
         cfg.llm.model = "chosen"
-        provider.list_available_models.return_value = [_model("claude-sonnet-5-5")]
+        provider.list_available_models.return_value = [_model("claude-sonnet-5-6")]
         rows = {row.name: row for row in await diagnostics._check_configured_models(tmp_path)}
         assert rows["model: llm.model"].passed
         assert rows["model: llm.model_aliases.chosen"].passed
@@ -147,7 +147,7 @@ class TestConfiguredModels:
         cfg, provider, _ = discovery
         cfg.llm.resolve_tier_aliases = False
         cfg.llm.model = "sonnet"
-        provider.list_available_models.return_value = [_model("claude-sonnet-5-5")]
+        provider.list_available_models.return_value = [_model("claude-sonnet-5-6")]
         rows = {row.name: row for row in await diagnostics._check_configured_models(tmp_path)}
         assert rows["model: llm.model"].passed
 

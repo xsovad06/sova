@@ -195,6 +195,11 @@ class TestTierForShippedDefault:
         assert tier_for_shipped_default(DEFAULT_OPUS_MODEL) == "opus"
         assert tier_for_shipped_default(DEFAULT_SONNET_MODEL) == "sonnet"
 
+    def test_an_earlier_default_still_maps_to_its_tier(self) -> None:
+        """A project may have the 5.5 default stored, and Vertex and Bedrock do not serve that ID as written."""
+        assert tier_for_shipped_default("claude-opus-5-5") == "opus"
+        assert tier_for_shipped_default("claude-sonnet-5-5") == "sonnet"
+
     def test_any_other_id_returns_none(self) -> None:
         assert tier_for_shipped_default("claude-sonnet-4-6") is None
         assert tier_for_shipped_default("sonnet") is None

@@ -109,6 +109,9 @@ _BEDROCK_ID_PREFIXES: tuple[str, ...] = ("anthropic.", "us.anthropic.", "eu.anth
 # sent the bare tier before #1381, which resolve_alias() expanded to a Vertex or Bedrock candidate; it keeps
 # doing so through this table instead of sending a firstParty ID neither backend serves.
 _SHIPPED_DEFAULT_TIERS: dict[str, str] = {
+    "claude-opus-5-6": "opus",
+    "claude-sonnet-5-6": "sonnet",
+    # Earlier defaults stay: a project may have one stored in its settings.
     "claude-opus-5-5": "opus",
     "claude-sonnet-5-5": "sonnet",
 }

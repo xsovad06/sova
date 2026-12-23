@@ -2189,7 +2189,7 @@ class TestOpenAIOnlyModels:
             [row] = await mod._check_openai_models(tmp_path)
         assert not row.passed
         assert not row.required
-        assert "confidence.model=claude-sonnet-5-5" in row.detail
+        assert "confidence.model=claude-sonnet-5-6" in row.detail
 
     async def test_non_codex_runtime_is_informational_for_a_mixed_setup(self, tmp_path: Path) -> None:
         """OpenAI text calls with the default claude-code runtime: the runtime's own Claude IDs do not fail the row."""

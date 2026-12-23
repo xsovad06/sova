@@ -66,14 +66,14 @@ def _findings_response(summary: str = "OK") -> str:
 
 class TestRolesConfigDefaults:
     def test_reviewer_model_defaults_to_an_explicit_id(self) -> None:
-        assert RolesConfig().reviewer_model == "claude-sonnet-5-5"
+        assert RolesConfig().reviewer_model == "claude-sonnet-5-6"
 
     def test_developer_model_defaults_to_empty(self) -> None:
         """Empty so complexity routing keeps working for the developer role."""
         assert RolesConfig().developer_model == ""
 
     def test_planner_model_defaults_to_an_explicit_id(self) -> None:
-        assert RolesConfig().planner_model == "claude-sonnet-5-5"
+        assert RolesConfig().planner_model == "claude-sonnet-5-6"
 
     def test_env_prefix_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("SOVA_ROLES_REVIEWER_MODEL", "haiku")
@@ -712,8 +712,8 @@ class TestModelMap:
             "trivial": "claude-haiku-5-5",
             "simple": "claude-sonnet-5-5",
             "moderate": "claude-sonnet-5-5",
-            "complex": "claude-opus-5-5",
-            "epic": "claude-opus-5-5",
+            "complex": "claude-opus-5-6",
+            "epic": "claude-opus-5-6",
         }
 
     def test_an_address_review_run_uses_the_default_model_not_the_developer_model(self) -> None:
@@ -777,12 +777,14 @@ class TestModelMap:
         cfg = ProjectConfig(agent={"model": "claude-sonnet-5-5"}, **sections)
         return develop_model_for(cfg, ComplexityTier(tier), runtime_honours_model=honours)
 
+    # simple and moderate are the agent.model _develop_model() sets (the sonnet tier pins to it), not the built-in
+    # default. complex and epic are another family, so they show the built-in opus.
     _SIZE_MODELS = {
         "trivial": "claude-haiku-5-5",
         "simple": "claude-sonnet-5-5",
         "moderate": "claude-sonnet-5-5",
-        "complex": "claude-opus-5-5",
-        "epic": "claude-opus-5-5",
+        "complex": "claude-opus-5-6",
+        "epic": "claude-opus-5-6",
     }
 
     def test_every_issue_size_has_an_expected_develop_model(self) -> None:
@@ -953,7 +955,7 @@ class TestModelMap:
 
     def test_a_short_role_model_runs_as_its_exact_id(self) -> None:
         review = _steps(self._payload(roles={"reviewer_model": "sonnet"}))["review"]
-        assert (review["model"], review["runs_as"], review["source"]) == ("sonnet", "claude-sonnet-5-5", "role")
+        assert (review["model"], review["runs_as"], review["source"]) == ("sonnet", "claude-sonnet-5-6", "role")
 
     def test_extraction_falls_back_to_the_built_in_short_name(self) -> None:
         extraction = _steps(self._payload())["extraction"]
@@ -1236,10 +1238,10 @@ class TestPinAll:
         assert result["status"] == "ok", result
         cfg = load_config(tmp_path)
         assert short_name_settings(cfg) == []
-        assert cfg.agent.model == "claude-opus-5-5"
-        assert cfg.roles.reviewer_model == "claude-sonnet-5-5"
-        assert cfg.roles.triage_model == "claude-sonnet-5-5"
-        assert cfg.agent.fallback_models == ["claude-sonnet-5-5", "claude-haiku-5-5"]
+        assert cfg.agent.model == "claude-opus-5-6"
+        assert cfg.roles.reviewer_model == "claude-sonnet-5-6"
+        assert cfg.roles.triage_model == "claude-sonnet-5-6"
+        assert cfg.agent.fallback_models == ["claude-sonnet-5-6", "claude-haiku-5-5"]
         assert cfg.roles.developer_fallback_models == ["claude-haiku-5-5"]
         # A routing row is pinned to agent.model's family first, as routing applies it.
         assert cfg.llm.routing == {"extraction": "claude-haiku-5-5"}
@@ -1251,9 +1253,9 @@ class TestPinAll:
         await _store_rows(tmp_path, {"roles.planner_model": "sonnet", "roles.triage_model": "sonnet"})
         result = await pin_short_names(tmp_path, keys=["roles.planner_model"])
 
-        assert result["pinned"] == {"roles.planner_model": "claude-sonnet-5-5"}
+        assert result["pinned"] == {"roles.planner_model": "claude-sonnet-5-6"}
         cfg = load_config(tmp_path)
-        assert (cfg.roles.planner_model, cfg.roles.triage_model) == ("claude-sonnet-5-5", "sonnet")
+        assert (cfg.roles.planner_model, cfg.roles.triage_model) == ("claude-sonnet-5-6", "sonnet")
 
     async def test_an_unresolved_name_takes_the_single_model_of_its_family(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
@@ -1298,7 +1300,7 @@ class TestPinAll:
         assert result["unavailable"] is True
         assert "roles.reviewer_model" in result["committed"]
         assert "llm.routing.simplify" not in result["committed"]
-        assert load_config(tmp_path).roles.reviewer_model == "claude-sonnet-5-5"
+        assert load_config(tmp_path).roles.reviewer_model == "claude-sonnet-5-6"
 
     async def test_an_ambiguous_name_is_left_alone(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config

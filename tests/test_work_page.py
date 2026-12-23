@@ -354,7 +354,7 @@ class TestSpecFacts:
         assert entry["spec"]["complexity"] == "complex"
         assert (entry["spec"]["open_questions"], entry["spec"]["unanswered"]) == (3, 2)
         model = entry["spec"]["develop_model"]
-        assert (model["runs_as"], model["source"]) == ("claude-opus-5-5", "size")
+        assert (model["runs_as"], model["source"]) == ("claude-opus-5-6", "size")
         assert "spec_facts" not in board["unavailable"]
 
     async def test_the_size_is_the_one_the_developer_run_will_read(self) -> None:
@@ -406,7 +406,7 @@ class TestSpecFacts:
         facts = (await self._board([self._sized_task(7, "complex")], None))["needs"][0]["spec"]
 
         assert facts["complexity"] == "complex"
-        assert facts["develop_model"]["runs_as"] == "claude-opus-5-5"
+        assert facts["develop_model"]["runs_as"] == "claude-opus-5-6"
         assert (facts["open_questions"], facts["unanswered"]) == (None, None)
 
     async def test_a_readable_spec_keeps_its_questions_without_the_issue(self) -> None:
