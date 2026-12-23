@@ -962,8 +962,19 @@ async def get_pr_title_body_state(pr_number: int, *, repo: str, github_user: str
     return data.get("title", "") or "", data.get("body", "") or "", data.get("state", "") or ""
 
 
+class EmptyPrBodyError(RuntimeError):
+    """A PR body write was refused because the new body is empty or whitespace only (#1724)."""
+
+
 async def update_pr_body(pr_number: int, *, body: str, repo: str, github_user: str = "") -> None:
-    """Overwrite a pull request's body via gh CLI."""
+    """Overwrite a pull request's body via gh CLI.
+
+    Raises :class:`EmptyPrBodyError` without a ``gh`` call when *body* is empty or whitespace only: a blank body
+    drops the PR's closing keyword, so GitHub would no longer close the issue on merge (PR #1715).
+    """
+    if not body.strip():
+        log.warning("git.update_pr_body.empty_refused", pr=pr_number)
+        raise EmptyPrBodyError(f"Refusing to write an empty body to PR #{pr_number}")
     log.info("git.update_pr_body", pr=pr_number)
     env = await resolve_gh_env(github_user)
     result = await run("gh", "pr", "edit", str(pr_number), "--repo", repo, "--body", body, env=env)

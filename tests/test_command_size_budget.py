@@ -50,7 +50,9 @@ _COMMAND_CAPS: dict[str, int] = {
     # rewritten-summary and no-checks rules take about 300 characters of that saving back.
     # Issue #1669 raised this by 200: a declined thread with a reason is now answered and resolved, so the
     # dispositions and phase 1 steps state that its `reply` is the reason and that it closes as declined, not fixed.
-    "address-pr.md": 40_900,
+    # Issue #1724 raised this by 400 for the rule that a PR body changes only through `sova pr set-body`, after
+    # an empty file written back with `gh api -X PATCH` dropped PR #1715's closing link.
+    "address-pr.md": 41_300,
     "find-task.md": 15_500,
     # Raised from the #1363 target of 24,000 by 2,500 for folding open issues before filing: the fold search,
     # the fold comment posted only after confirmation, and the separate `folded=` and `deferred=` tracker

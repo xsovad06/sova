@@ -18,7 +18,15 @@ from typing import TYPE_CHECKING
 
 from sova.config.models import IntegrationConfig
 from sova.git.merge import _build_merge_args, resolve_merge_method
-from sova.git.pr import CheckConclusion, CICheck, UnknownCommitError, get_ci_checks_for_sha, sha_has_workflow_runs
+from sova.git.pr import (
+    CheckConclusion,
+    CICheck,
+    UnknownCommitError,
+    get_ci_checks_for_sha,
+    sha_has_workflow_runs,
+    update_pr_body,
+)
+from sova.utils.files import read_text_or_none
 from sova.utils.gh import TRUSTED_AUTHOR_ASSOCIATIONS, parse_issue_links
 from sova.utils.shell import run
 
@@ -62,6 +70,14 @@ VERDICTS: dict[str, dict[str, int]] = {
         "CHANGES_REQUESTED": 70,
         "DISMISS_FAILED": 71,
         "CI_NOT_PASSED": 72,
+    },
+    "set-body": {
+        "BODY_SET": 0,
+        "BODY_FILE_INVALID": 80,
+        "CLOSING_LINK_DROPPED": 81,
+        "WRITE_FAILED": 82,
+        "READBACK_FAILED": 83,
+        "READBACK_MISMATCH": 84,
     },
 }
 ERROR_EXIT = 1
@@ -727,3 +743,37 @@ async def check_text(cwd: Path, base: str, body: str, *, issue: str = "") -> lis
 def stray_closing_links(body: str, issue: str) -> list[str]:
     """Issues a closing keyword in *body* names other than *issue* (#1354): a quoted `Closes #12` still closes."""
     return [n for n in parse_issue_links(body).closes if n != issue.lstrip("#")]
+
+
+def _normalized_body(body: str) -> str:
+    return body.replace("\r\n", "\n").strip()
+
+
+async def set_body(pr: int, body_file: Path, *, repo: str, env: dict[str, str] | None, github_user: str) -> Verdict:
+    """Write *body_file* as PR *pr*'s body, then read it back (#1724).
+
+    Refuses before any write when the file is missing, unreadable or empty, or when the new body drops a closing
+    reference the current body has. An unreadable current body raises :class:`PhaseError`, never reads as "": an
+    empty current body would disable the closing check, the hole PR #1715 lost its issue link through.
+    """
+    body = read_text_or_none(body_file)
+    if body is None:
+        return Verdict("BODY_FILE_INVALID", f"{body_file} is missing or not readable UTF-8 text")
+    if not body.strip():
+        return Verdict("BODY_FILE_INVALID", f"{body_file} is empty")
+    current = str((await pr_view(pr, "body", repo=repo, env=env)).get("body") or "")
+    dropped = sorted(set(parse_issue_links(current).closes) - set(parse_issue_links(body).closes), key=int)
+    if dropped:
+        refs = ", ".join(f"#{number}" for number in dropped)
+        return Verdict("CLOSING_LINK_DROPPED", f"the new body no longer closes {refs}: nothing written")
+    try:
+        await update_pr_body(pr, body=body, repo=repo, github_user=github_user)
+    except RuntimeError as exc:
+        return Verdict("WRITE_FAILED", " ".join(str(exc).split()))
+    try:
+        written = str((await pr_view(pr, "body", repo=repo, env=env)).get("body") or "")
+    except PhaseError as exc:
+        return Verdict("READBACK_FAILED", " ".join(str(exc).split()))
+    if _normalized_body(written) != _normalized_body(body):
+        return Verdict("READBACK_MISMATCH", f"PR #{pr}'s body differs from {body_file} after the write")
+    return Verdict("BODY_SET", f"PR #{pr}'s body matches {body_file}")

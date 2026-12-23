@@ -467,5 +467,6 @@ This command runs as a headless agent. You MUST execute every step below through
 ## Rules
 
 - **Don't blindly accept bot suggestions**: evaluate each one against project conventions
+- **Change the PR body only with `sova pr set-body <PR_NUMBER> --file <file>`**, the complete new body in the file; never `gh api -X PATCH`, `gh pr edit --body` or `--body-file`. It refuses an empty file and a dropped closing link, and reads the body back: on any verdict but `BODY_SET` the body is unchanged or unverified, so report it
 - NEVER use emojis in any output
 - Never post a reply or summary comment containing a space-dash-dash-space separator: rewrite it first
