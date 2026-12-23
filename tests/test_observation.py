@@ -138,54 +138,17 @@ class TestDataclasses:
 class TestCollectDbData:
     @pytest.mark.asyncio
     async def test_generic_exception_sets_timed_out(self, tmp_path: Path) -> None:
-        """Cover the generic Exception handler in _collect_db_data (lines 228-230).
-
-        Uses a non-OperationalError exception so the first except clause misses it.
-        """
-        import aiosqlite as aiosqlite_mod
+        """A failure other than OperationalError, on a connection that opened, is reported as "error"."""
+        import aiosqlite
 
         db_path = tmp_path / "sova.db"
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        # Create a valid DB so connect succeeds, then break the execute call
-        async with aiosqlite_mod.connect(str(db_path)) as db:
-            await db.execute("CREATE TABLE task_runs (id TEXT PRIMARY KEY, status TEXT)")
-            await db.commit()
-
+        await _create_project_db(db_path)
         project = ProjectSnapshot(slug="test", path=str(tmp_path))
 
-        # Patch db.execute to raise a non-OperationalError after connect succeeds
-        original_connect = aiosqlite_mod.connect
-
-        class _BrokenConnection:
-            """Context manager that raises TypeError on execute after PRAGMA."""
-
-            def __init__(self, *args, **kwargs):
-                self._real = original_connect(*args, **kwargs)
-                self._conn = None
-                self._call_count = 0
-
-            async def __aenter__(self):
-                self._conn = await self._real.__aenter__()
-                original_execute = self._conn.execute
-
-                def patched_execute(sql, *a, **kw):
-                    self._call_count += 1
-                    if self._call_count > 2:
-                        raise TypeError("simulated non-OperationalError")
-                    return original_execute(sql, *a, **kw)
-
-                self._conn.execute = patched_execute
-                return self._conn
-
-            async def __aexit__(self, *args):
-                return await self._real.__aexit__(*args)
-
-        with patch("sova.oversight.observation.aiosqlite") as mock_mod:
-            mock_mod.connect = lambda *a, **kw: _BrokenConnection(*a, **kw)
-            mock_mod.Row = aiosqlite_mod.Row
-            mock_mod.OperationalError = aiosqlite_mod.OperationalError
+        with patch.object(aiosqlite.Connection, "execute", side_effect=TypeError("simulated")) as execute:
             await _collect_db_data(project, db_path)
 
+        execute.assert_called_once()  # the open succeeded, so the failure is the simulated one
         assert project.timed_out is True
         assert project.failure_reason == "error"
 
