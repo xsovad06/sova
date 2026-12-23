@@ -44,7 +44,7 @@ from sqlalchemy.pool import StaticPool
 import sova.db.session as _dbs
 from sova.db.models import Base, CostRecord, StepExecution, TaskRun
 from sova.db.session import get_session, init_db
-from sova.utils.env import GIT_LOCATION_VARS
+from sova.utils.env import GIT_LOCATION_VARS, PYTEST_WORKERS_ENV_KEY
 
 # Enables the ``pytester`` fixture: ``tests/test_shared_db_fixture.py`` uses it to
 # drive a deterministic, isolated two-test pytest run in a subprocess.
@@ -134,6 +134,36 @@ def _snapshot_tree(root: Path) -> dict[str, float | str]:
         except OSError:
             snapshot[str(child)] = _ABSENT
     return snapshot
+
+
+def _worker_cap() -> int | None:
+    """The ``PYTEST_XDIST_AUTO_NUM_WORKERS`` SOVA sets for a check, or None when it is unset or not a positive int."""
+    try:
+        cap = int(os.environ.get(PYTEST_WORKERS_ENV_KEY, ""))
+    except ValueError:
+        return None
+    return cap if cap > 0 else None
+
+
+def _lower_fixed_numprocesses(config: pytest.Config) -> None:
+    """Lower a fixed ``-n`` above SOVA's worker cap to the cap, so an agent's ``-n 8`` cannot oversubscribe (#1713).
+
+    ``-n auto`` and ``-n logical`` already resolve to the cap, and ``-n 0`` or no ``-n`` start no workers. An xdist
+    worker never re-runs this: it has ``workerinput`` and no ``numprocesses``.
+    """
+    requested = getattr(config.option, "numprocesses", None)
+    cap = _worker_cap()
+    if hasattr(config, "workerinput") or not isinstance(requested, int) or cap is None or requested <= cap:
+        return
+    config.option.numprocesses = cap
+    sys.stderr.write(f"warning: -n {requested} lowered to {cap} by {PYTEST_WORKERS_ENV_KEY} (SOVA worker cap)\n")
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_cmdline_main(config: pytest.Config) -> Iterator[None]:
+    # A wrapper runs before xdist's own tryfirst pytest_cmdline_main, which turns numprocesses into the workers.
+    _lower_fixed_numprocesses(config)
+    return (yield)
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:

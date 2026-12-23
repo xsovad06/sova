@@ -46,8 +46,8 @@ _SUBPROCESS_LINE_LIMIT = 10 * 1024 * 1024  # 10 MB: agent JSON lines can exceed 
 
 # Provider-neutral guardrails shared by every headless runtime: pipeline
 # boundary, quoted text as data, literal execution of SOVA's own commands,
-# worktree conflict recovery, the no-background-waiting contract, and output
-# discipline. None of this text assumes a specific CLI.
+# worktree conflict recovery, the no-background-waiting contract, the pytest
+# worker rule, and output discipline. None of this text assumes a specific CLI.
 _HEADLESS_PREAMBLE_CORE = (
     "[HEADLESS MODE] You are running as an autonomous agent with no "
     "human operator. Do not ask for confirmation or pose questions. "
@@ -83,6 +83,10 @@ _HEADLESS_PREAMBLE_CORE = (
     "stop to 'wait' for it. Run it as a single synchronous foreground "
     "command that blocks until it finishes, and keep issuing tool calls "
     "until the entire task is actually complete.\n\n"
+    "PYTEST WORKERS: When you run a Python test suite yourself, pass -n auto or no -n, "
+    "never a fixed worker count such as -n 8. SOVA caps each agent's "
+    "workers through PYTEST_XDIST_AUTO_NUM_WORKERS, which only -n auto "
+    "follows, so a fixed count starves the other agents' checks.\n\n"
     "OUTPUT DISCIPLINE: Keep your own prose short and let tool calls do "
     "the work. Do not narrate a tool call before or after making it, do "
     "not restate file contents, diffs or command output a tool already "

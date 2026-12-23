@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from tests.conftest import closing_stand_in
+from tests.conftest import _lower_fixed_numprocesses, closing_stand_in
 
 
 async def _noop() -> None:
@@ -82,3 +86,83 @@ def _walk(traceback: object) -> list:
         entries.append(traceback)
         traceback = traceback.tb_next  # type: ignore[attr-defined]
     return entries
+
+
+class TestLowerFixedNumprocesses:
+    """A fixed ``-n`` above SOVA's ``PYTEST_XDIST_AUTO_NUM_WORKERS`` cap is lowered to it, with one warning (#1713)."""
+
+    @pytest.mark.parametrize(
+        ("cap", "requested", "expected"),
+        [
+            ("2", 8, 2),
+            (None, 8, 8),
+            ("2", 2, 2),
+            ("4", 2, 2),
+            ("2", 0, 0),
+            ("2", None, None),
+            ("2", "auto", "auto"),
+            ("2", "logical", "logical"),
+            ("many", 8, 8),
+            ("0", 8, 8),
+            ("-3", 8, 8),
+        ],
+    )
+    def test_only_a_count_above_a_valid_cap_is_lowered(
+        self,
+        cap: str | None,
+        requested: object,
+        expected: object,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        if cap is None:
+            monkeypatch.delenv("PYTEST_XDIST_AUTO_NUM_WORKERS", raising=False)
+        else:
+            monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", cap)
+        config = SimpleNamespace(option=SimpleNamespace(numprocesses=requested))
+
+        _lower_fixed_numprocesses(config)  # type: ignore[arg-type]
+
+        assert config.option.numprocesses == expected
+        warning = capsys.readouterr().err
+        assert warning == (
+            f"warning: -n {requested} lowered to {expected} by PYTEST_XDIST_AUTO_NUM_WORKERS (SOVA worker cap)\n"
+            if expected != requested
+            else ""
+        )
+
+    def test_no_xdist_option_and_an_xdist_worker_are_left_alone(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", "2")
+        without_xdist = SimpleNamespace(option=SimpleNamespace())
+        worker = SimpleNamespace(option=SimpleNamespace(numprocesses=8), workerinput={})
+
+        _lower_fixed_numprocesses(without_xdist)  # type: ignore[arg-type]
+        _lower_fixed_numprocesses(worker)  # type: ignore[arg-type]
+
+        assert not hasattr(without_xdist.option, "numprocesses")
+        assert worker.option.numprocesses == 8
+
+    @pytest.mark.slow(reason="a pytest subprocess whose two xdist workers each import the suite conftest")
+    def test_a_real_run_starts_the_capped_worker_count_and_warns_once(
+        self, pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytester.syspathinsert(Path(__file__).resolve().parent.parent)
+        # pytester's throwaway HOME hides user site-packages from the subprocess.
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join(p for p in sys.path if p))
+        monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", "2")
+        pytester.makeini("[pytest]\nasyncio_default_fixture_loop_scope = function\nfilterwarnings = error\n")
+        pytester.makepyfile(
+            test_count="""
+                import os
+
+                def test_count() -> None:
+                    assert os.environ["PYTEST_XDIST_WORKER_COUNT"] == "2"
+            """
+        )
+
+        result = pytester.runpytest_subprocess("-p", "tests.conftest", "-n", "3")
+
+        result.assert_outcomes(passed=1)
+        assert (
+            result.errlines.count("warning: -n 3 lowered to 2 by PYTEST_XDIST_AUTO_NUM_WORKERS (SOVA worker cap)") == 1
+        )
