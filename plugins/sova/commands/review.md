@@ -180,11 +180,11 @@ git diff  # review your own fixes
 
 ## 7. Run CI Checks Locally
 
-Run the full CI-equivalent checks:
+Run the full CI-equivalent checks, skipping only when an identical check already passed earlier in this autonomous pipeline cycle for this exact worktree state (never outside the autonomous pipeline):
 ```bash
 the project's CI-equivalent check command (see its Makefile, package.json scripts, or CI config)
 ```
-That command is only as complete as the project configured it: if it is not the same target CI runs, also run the CI steps it omits (read the CI workflow file). If any check fails, fix the issue and loop back to Step 6.
+That command is only as complete as the project configured it: if it is not the same target CI runs, also run the CI steps it omits (read the CI workflow file). If any check fails, fix the issue and loop back to Step 6. A `NOT RUN` is no failure and no pass: run the changed files' tests and report it.
 
 If the project has pre-push invariant scripts (`invariants/*.sh`), run every one against the base too; they are what the pre-push hook and CI enforce, and a lint-plus-test target usually leaves them out:
 
