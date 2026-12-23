@@ -400,6 +400,21 @@ class TestScopePathsMirrorTheGuard:
         prose_body = re.search(r"^is_prose_file\(\) \{\n(.*?)^\}", text, re.S | re.M).group(1)
         assert re.findall(r"^\s+(\S+)\) return 0 ;;$", prose_body, re.M) == ["docs/*.md"]
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param("", id="empty-body"),
+            pytest.param("  # only a comment\n", id="comments-only"),
+            pytest.param('  echo "sova/"\n', id="no-case"),
+            pytest.param('  case "$2" in\n    db) echo "sova/db/" ;;\n  esac\n', id="other-argument"),
+            pytest.param('  case "$1" in\n    db) echo "sova/db/" ;;\n', id="unclosed-case"),
+            pytest.param('  case "$1" in\n    db) echo "sova/db/" ;;\n  esac\n  echo "web/"\n', id="trailing-code"),
+        ],
+    )
+    def test_parse_scope_paths_rejects_a_body_that_is_not_one_case(self, body: str) -> None:
+        """None, not the arms it could read: a partial map could equal SCOPE_PATHS by accident (#1723)."""
+        assert parse_scope_paths(f"scope_paths() {{\n{body}}}\n") is None
+
 
 class TestDeletionsFromNumstat:
     def test_counts_per_post_image_path(self) -> None:
