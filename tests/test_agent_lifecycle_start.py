@@ -11,6 +11,7 @@ import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import AsyncClient
@@ -1002,6 +1003,369 @@ class TestTriageLaunchCredentials:
         assert direct_spawn == []
         assert fake_runtime.spawn_calls == []
         assert await _task_run_count() == 0
+
+
+_REMOVED_FOR = {"agent:human-only": "human-only", "agent:needs-spec": "needs-spec"}
+# A person's starts on PR 88 of issue 80; the last names no PR, so the start has to find it.
+_PR_STARTS = ("reviewer", "developer", "address-pr", "reviewer-finds-pr")
+
+
+class TestAPersonsStartMovesABlockedIssueToReview:
+    """A person's review or address start on a human-only or needs-spec issue moves it to in review (#1748)."""
+
+    @pytest.fixture(autouse=True)
+    def spawn_sees(
+        self,
+        project_agents: ProjectAgents,
+        direct_spawn: list[dict],
+        fake_runtime: FakeAgentRuntime,
+        launch_read_through_gh: FakeGh,
+        git_project: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> list[bool]:
+        """Issue 80 with a worktree for PR 88's branch; returns, per spawn, whether the issue had moved by then."""
+        from sova.git import pr
+        from sova.runs import lifecycle as agent_lifecycle
+        from sova.supervisor import github_quota
+
+        pr._find_pr_cache.clear()  # module-level: PR 88 found by one test must not answer the next
+        # Trackers are process-wide: a rate limit hit left by an earlier test would skip the branch search.
+        monkeypatch.setattr(github_quota, "get_github_quota_tracker", lambda *_: github_quota.GitHubQuotaTracker())
+        monkeypatch.setenv("SOVA_GITHUB_REPO", "owner/repo")
+        add_issue_worktree(git_project, "80", "feat/issue-80")
+        moved: list[bool] = []
+
+        def recording(spawn: Callable) -> Callable:
+            async def record(*args: object, **kwargs: object) -> FakeAgentProcess:
+                moved.append(_moved_80(launch_read_through_gh))
+                return await spawn(*args, **kwargs)
+
+            return record
+
+        monkeypatch.setattr(agent_lifecycle, "spawn_direct", recording(agent_lifecycle.spawn_direct))
+        monkeypatch.setattr(fake_runtime, "spawn", recording(fake_runtime.spawn))
+        return moved
+
+    @staticmethod
+    def _script(
+        fake_gh: FakeGh,
+        *labels: str,
+        body: str = "Closes #7\n\nPart of #80",
+        state: str = "OPEN",
+        pr_code: int = 0,
+        patch_code: int = 0,
+    ) -> None:
+        pull = {"number": 88, "url": "u", "headRefName": "feat/issue-80", "author": {"login": "me"}}
+        fake_gh.respond_json("issue", "view", "80", payload=_issue_read("80", *labels))
+        fake_gh.respond("api", "repos/owner/repo/issues/80", "--method PATCH", stdout="{}", returncode=patch_code)
+        fake_gh.respond(
+            "pr view 88",
+            "title,body,state",
+            stdout=json.dumps({"title": "Change", "body": body, "state": state}),
+            returncode=pr_code,
+        )
+        fake_gh.respond_json("pr", "view", "88", payload={**pull, "state": "OPEN", "body": body})
+        fake_gh.respond_json("pr", "list", payload=[{**pull, "body": body}])
+
+    @staticmethod
+    async def _start(kind: str, *, autonomous: bool = False) -> dict:
+        from sova.runs.lifecycle import start_agent
+
+        if kind == "address-pr":
+            return await start_command("address-pr", {"issue": "80", "pr": 88}, autonomous=autonomous)
+        pr_number = None if kind == "reviewer-finds-pr" else 88
+        return await start_agent("80", role=kind.split("-")[0], pr_number=pr_number, autonomous=autonomous)
+
+    @pytest.mark.parametrize("label", sorted(_REMOVED_FOR))
+    @pytest.mark.parametrize("kind", _PR_STARTS)
+    async def test_the_issue_moves_before_the_spawn_and_the_response_says_so(
+        self, fake_gh: FakeGh, spawn_sees: list[bool], kind: str, label: str
+    ) -> None:
+        self._script(fake_gh, label, "priority: high")
+
+        result = await self._start(kind)
+
+        assert result["status"] == "started", result
+        assert result["notice"] == f"Removed {_REMOVED_FOR[label]} from #80"
+        assert spawn_sees == [True]
+        [patch_body] = fake_gh.inputs("repos/owner/repo/issues/80", "PATCH")
+        assert sorted(json.loads(patch_body)["labels"]) == ["agent:in-review", "priority: high"]
+
+    @pytest.mark.parametrize(
+        ("pull", "started"),
+        [pytest.param({}, True, id="moved"), pytest.param({"state": "CLOSED"}, False, id="unmoved")],
+    )
+    async def test_an_enforced_address_start_is_refused_only_when_nothing_moved(
+        self, fake_gh: FakeGh, spawn_sees: list[bool], pull: dict, started: bool
+    ) -> None:
+        """POST /agents/start enforces suitability, which refuses human-only: the move answers that refusal."""
+        from sova.runs.lifecycle import start_agent
+
+        self._script(fake_gh, "agent:human-only", **pull)
+
+        result = await start_agent("80", role="developer", pr_number=88, enforce_suitability=True, autonomous=False)
+
+        assert (result.get("status") == "started", result.get("code") == "suitability_blocked") == (
+            started,
+            not started,
+        )
+        assert (_moved_80(fake_gh), spawn_sees) == (started, [True] if started else [])
+        assert await _task_run_count() == int(started)
+
+    async def test_a_refused_start_keeps_the_issues_completed_entry(
+        self, fake_gh: FakeGh, spawn_sees: list[bool]
+    ) -> None:
+        from sova.runs import lifecycle
+        from sova.runs.pool import CompletedAgent
+
+        self._script(fake_gh, "agent:human-only", state="CLOSED")
+        pa = lifecycle.get_project_agents()
+        done = CompletedAgent(run_id=1, issue="80", role="developer", status="done", cost=0.0)
+        pa.recently_completed.append(done)
+
+        result = await lifecycle.start_agent(
+            "80", role="developer", pr_number=88, enforce_suitability=True, autonomous=False
+        )
+
+        assert result["code"] == "suitability_blocked"
+        assert done in pa.recently_completed
+
+    async def test_a_local_assessment_still_blocks_and_keeps_the_label(
+        self, fake_gh: FakeGh, spawn_sees: list[bool]
+    ) -> None:
+        """The move answers a refusal the label caused, not one a person recorded with `sova assess`."""
+        from sova.knowledge.assessments import set_assessment
+        from sova.runs.lifecycle import start_agent
+
+        self._script(fake_gh, "agent:needs-spec")
+        async with await get_session() as session:
+            await set_assessment(
+                session, project_slug="owner/repo", issue_number="80", suitability="human_only", reasoning="mine"
+            )
+
+        async def start(override: bool) -> dict:
+            return await start_agent(
+                "80",
+                role="developer",
+                pr_number=88,
+                enforce_suitability=True,
+                override_suitability=override,
+                autonomous=False,
+            )
+
+        assert (await start(False))["code"] == "suitability_blocked"
+        assert (_moved_80(fake_gh), spawn_sees) == (False, [])
+        assert (await start(True))["notice"] == "Removed needs-spec from #80"
+        assert spawn_sees == [True]
+
+    @pytest.mark.parametrize(
+        ("kind", "notice"),
+        [("reviewer", "Removed human-only and needs-spec from #80"), ("developer", None), ("address-pr", None)],
+    )
+    async def test_on_hold_keeps_the_labels_of_an_address_start_only(
+        self, fake_gh: FakeGh, kind: str, notice: str | None
+    ) -> None:
+        """The developer's own gate refuses an issue on hold, so its label would be lost for nothing."""
+        self._script(fake_gh, "agent:human-only", "agent:needs-spec", "agent:on-hold")
+
+        result = await self._start(kind)
+
+        assert (result["status"], result.get("notice")) == ("started", notice)
+        assert _moved_80(fake_gh) is (notice is not None)
+        if notice:
+            [patch_body] = fake_gh.inputs("repos/owner/repo/issues/80", "PATCH")
+            assert sorted(json.loads(patch_body)["labels"]) == ["agent:in-review", "agent:on-hold"]
+
+    @pytest.mark.parametrize("kind", ["reviewer", "developer", "address-pr"])
+    async def test_an_automatic_start_never_moves_it(self, fake_gh: FakeGh, spawn_sees: list[bool], kind: str) -> None:
+        self._script(fake_gh, "agent:human-only")
+
+        result = await self._start(kind, autonomous=True)
+
+        assert (result["status"], "notice" in result, spawn_sees) == ("started", False, [False])
+        assert not _moved_80(fake_gh)
+
+    @pytest.mark.parametrize(
+        ("labels", "pull"),
+        [
+            pytest.param(["agent:human-only"], {"state": "CLOSED"}, id="closed-pr"),
+            pytest.param(["agent:human-only"], {"state": "MERGED"}, id="merged-pr"),
+            pytest.param(["agent:needs-spec"], {"body": "Closes #7"}, id="pr-links-another-issue"),
+            pytest.param(["agent:needs-spec"], {"body": ""}, id="pr-without-body"),
+            pytest.param(["agent:human-only"], {"pr_code": 1}, id="unreadable-pr"),
+            pytest.param(["agent:human-only"], {"patch_code": 1}, id="failed-transition"),
+            pytest.param(["agent:needs-spec", "type: epic"], {}, id="needs-spec-epic"),
+            pytest.param(["agent:in-review"], {}, id="already-in-review"),
+        ],
+    )
+    async def test_the_start_goes_on_to_the_roles_gate_without_a_notice(
+        self, fake_gh: FakeGh, labels: list[str], pull: dict
+    ) -> None:
+        self._script(fake_gh, *labels, **pull)
+
+        result = await self._start("reviewer")
+
+        assert (result["status"], "notice" in result) == ("started", False)
+        # A failed PATCH was tried; every other case never writes.
+        assert _moved_80(fake_gh) is ("patch_code" in pull)
+        if labels == ["agent:in-review"]:
+            assert not fake_gh.called_with("pr view 88", "title,body,state"), "a settled state costs no PR read"
+
+    @pytest.mark.parametrize(
+        ("kind", "now", "code"),
+        [
+            pytest.param("reviewer", ["agent:on-qa"], None, id="moved-on"),
+            pytest.param("address-pr", ["agent:human-only", "agent:on-hold"], None, id="put-on-hold"),
+            pytest.param("reviewer", ["agent:human-only", "type: epic"], "human_only_epic", id="made-an-epic"),
+        ],
+    )
+    async def test_labels_changed_while_the_pr_is_read_are_kept(
+        self, fake_gh: FakeGh, kind: str, now: list[str], code: str | None
+    ) -> None:
+        """The write judges the labels it would replace, not the ones the start read first."""
+        fake_gh.respond_json("issue", "view", "80", "--json number,labels,state", payload=_issue_read("80", *now))
+        self._script(fake_gh, "agent:human-only")
+
+        result = await self._start(kind)
+
+        assert (result.get("code"), "notice" in result) == (code, False)
+        assert fake_gh.called_with("issue", "view", "80", "--json number,labels,state")
+        assert not _moved_80(fake_gh)
+
+    async def test_the_notice_names_the_label_the_write_removed(self, fake_gh: FakeGh) -> None:
+        now = _issue_read("80", "agent:needs-spec")
+        fake_gh.respond_json("issue", "view", "80", "--json number,labels,state", payload=now)
+        self._script(fake_gh, "agent:human-only")
+
+        assert (await self._start("reviewer"))["notice"] == "Removed needs-spec from #80"
+
+    async def test_a_pr_opened_after_a_cached_miss_is_found(self, fake_gh: FakeGh, git_project: Path) -> None:
+        from sova.config.loader import load_config
+        from sova.git.pr import find_pr_for_issue_checked
+
+        fake_gh.respond_json("pr", "list", payload=[])
+        github_user = load_config(git_project).github_user
+        assert await find_pr_for_issue_checked("80", repo="owner/repo", github_user=github_user) is None
+        fake_gh.reset()
+        self._script(fake_gh, "agent:human-only")
+
+        assert (await self._start("reviewer-finds-pr"))["notice"] == "Removed human-only from #80"
+
+    @pytest.mark.parametrize("kind", _PR_STARTS)
+    async def test_a_human_only_epic_is_refused_before_the_spawn(
+        self, fake_gh: FakeGh, spawn_sees: list[bool], kind: str
+    ) -> None:
+        self._script(fake_gh, "agent:human-only", "type: epic", state="MERGED" if kind == "reviewer" else "OPEN")
+
+        result = await self._start(kind)
+
+        assert result["code"] == "human_only_epic"
+        assert "#80 is a human-only epic" in result["error"]
+        assert spawn_sees == []
+        assert await _task_run_count() == 0
+        assert not _moved_80(fake_gh)
+
+    @pytest.mark.parametrize("pr_number", [None, 88])
+    @pytest.mark.parametrize("options", [{}, {"force": True}, {"override_suitability": True}])
+    async def test_an_enforced_developer_start_on_a_human_only_epic_names_the_epic(
+        self, fake_gh: FakeGh, spawn_sees: list[bool], options: dict[str, bool], pr_number: int | None
+    ) -> None:
+        """Neither a force start nor "Launch anyway" runs an agent on it."""
+        from sova.runs.lifecycle import start_agent
+
+        self._script(fake_gh, "agent:human-only", "type: epic")
+
+        result = await start_agent(
+            "80", role="developer", pr_number=pr_number, enforce_suitability=True, autonomous=False, **options
+        )
+
+        assert result["code"] == "human_only_epic"
+        assert spawn_sees == []
+        assert await _task_run_count() == 0
+
+    @pytest.mark.parametrize("kind", ["reviewer", "address-pr"])
+    @pytest.mark.parametrize("check", ["slot", "conflict"])
+    async def test_a_start_another_check_refuses_leaves_the_labels(
+        self,
+        project_agents: ProjectAgents,
+        fake_gh: FakeGh,
+        kind: str,
+        check: str,
+    ) -> None:
+        self._script(fake_gh, "agent:human-only")
+        if check == "slot":
+            project_agents.max_concurrent = 0
+        else:
+            async with await get_session() as session, session.begin():
+                session.add(TaskRun(issue_number="80", role="developer", status="running", pid=os.getpid()))
+
+        result = await self._start(kind)
+
+        assert result["code"] == {"slot": "no_free_slot", "conflict": "issue_conflict"}[check]
+        assert not _moved_80(fake_gh)
+
+    async def test_a_start_over_budget_leaves_the_labels(
+        self, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._script(fake_gh, "agent:human-only")
+        over = AsyncMock(return_value={"error": "over budget", "code": "budget_exceeded"})
+        monkeypatch.setattr("sova.runs.lifecycle.check_issue_budget", over)
+
+        assert (await self._start("reviewer"))["code"] == "budget_exceeded"
+        assert not _moved_80(fake_gh)
+
+    @pytest.mark.parametrize("kind", ["reviewer", "address-pr"])
+    async def test_a_failed_spawn_still_reports_the_removed_label(
+        self, fake_gh: FakeGh, fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch, kind: str
+    ) -> None:
+        """The label is not put back, so the failure has to say it is gone."""
+        self._script(fake_gh, "agent:human-only")
+        failing = AsyncMock(side_effect=OSError("no such file"))
+        monkeypatch.setattr("sova.runs.lifecycle.spawn_direct", failing)
+        monkeypatch.setattr(fake_runtime, "spawn", failing)
+
+        result = await self._start(kind)
+
+        assert (result["code"], result["notice"]) == ("spawn_failed", "Removed human-only from #80")
+        assert result["error"].endswith("no such file. Removed human-only from #80")
+
+    @pytest.mark.parametrize("kind", ["reviewer", "address-pr"])
+    async def test_an_unrecorded_run_still_reports_the_removed_label(
+        self, fake_gh: FakeGh, spawn_sees: list[bool], monkeypatch: pytest.MonkeyPatch, kind: str
+    ) -> None:
+        self._script(fake_gh, "agent:human-only")
+        monkeypatch.setattr("sova.runs.db.get_session", AsyncMock(side_effect=OSError("disk full")))
+
+        result = await self._start(kind)
+
+        assert (result["code"], result["notice"]) == ("run_record_failed", "Removed human-only from #80")
+        assert result["error"].endswith(". Removed human-only from #80")
+        assert spawn_sees == []
+
+    async def test_a_review_of_an_issue_with_no_open_pr_keeps_the_label(self, fake_gh: FakeGh) -> None:
+        fake_gh.respond_json("pr", "list", payload=[])
+        self._script(fake_gh, "agent:human-only")
+
+        assert "notice" not in await self._start("reviewer-finds-pr")
+        assert not _moved_80(fake_gh)
+
+    async def test_the_notice_follows_the_one_about_a_stale_recipe(
+        self, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from sova.commands.staleness import StaleCopy, StaleReason
+
+        self._script(fake_gh, "agent:human-only")
+        stale = StaleCopy(reason=StaleReason.OUTDATED, customized=False)
+        monkeypatch.setattr("sova.runs.lifecycle.check_stale_command", lambda *_args: stale)
+
+        notice = (await self._start("address-pr"))["notice"]
+
+        assert notice.startswith("Ran SOVA's current /address-pr;")
+        assert notice.endswith(". Removed human-only from #80")
+
+
+def _moved_80(fake_gh: FakeGh) -> bool:
+    return fake_gh.called_with("api", "repos/owner/repo/issues/80", "--method", "PATCH")
 
 
 class TestStartCommandWorktreeResolution:

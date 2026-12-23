@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
@@ -219,6 +220,28 @@ class TaskAdapter(ABC):
     @abstractmethod
     async def transition_state(self, task_id: str, new_state: TaskState) -> None:
         """Move a task to a new lifecycle state on the tracker."""
+
+    async def transition_state_if(
+        self,
+        task_id: str,
+        new_state: TaskState,
+        eligible: Callable[[Task], bool],
+        *,
+        read_deadline: float | None = None,
+    ) -> tuple[Task, bool]:
+        """Move a task only when *eligible* accepts it as read for this write; returns that read and whether it moved.
+
+        For a caller whose own check of the task may be out of date by the time it writes. An adapter whose write
+        is built from a read of its own overrides this to check that read, and may fill only the task's id, state
+        and labels. *read_deadline* (event loop time) bounds what precedes the write, raising TimeoutError with
+        nothing written; the write itself is never cancelled by it.
+        """
+        async with asyncio.timeout_at(read_deadline):
+            task = await self.get_task(task_id)
+        if not eligible(task):
+            return task, False
+        await self.transition_state(task_id, new_state)
+        return task, True
 
     @abstractmethod
     async def assign(self, task_id: str, agent_role: str) -> bool:

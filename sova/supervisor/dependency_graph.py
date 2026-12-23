@@ -50,7 +50,7 @@ _DEP_PATTERN = re.compile(r"#(\d+)")
 # States that should be excluded from "ready to work on": either already
 # being worked on, already completed, or explicitly rejected/blocked.
 _EXCLUDED_FROM_READY: frozenset[TaskState] = frozenset(
-    {TaskState.DONE, TaskState.IN_PROGRESS, TaskState.IN_REVIEW, TaskState.HUMAN_ONLY}
+    {TaskState.DONE, TaskState.IN_PROGRESS, TaskState.IN_REVIEW, TaskState.ON_QA, TaskState.HUMAN_ONLY}
 )
 
 # Actions a user or supervisor can take for each issue state, surfaced in the graph drawer.
@@ -285,7 +285,7 @@ class DependencyGraph:
         """Issues classified `autonomous` or `unclassified` by `assess_suitability`.
 
         Missing deps are treated as blocking (fail-closed).
-        Issues already in progress, in review, done, or human-only are excluded
+        Issues already in progress, in review, on QA, done, or human-only are excluded
         by state; epics, human-only/interactive-recommended/on-hold labels, and open
         non-epic dependencies are excluded via the suitability classifier.
 

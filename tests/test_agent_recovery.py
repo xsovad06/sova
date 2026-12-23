@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -2222,9 +2223,9 @@ class TestRollbackIssueState:
         mock_adapter.transition_state.assert_not_called()
 
     async def test_developer_with_pr_rolls_back_to_in_review(self, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
+        from unittest.mock import AsyncMock, MagicMock
 
-        from sova.adapters.base import TaskState
+        from sova.adapters.base import TaskAdapter, TaskState
         from sova.runs.recovery import rollback_issue_state
 
         session = await get_session()
@@ -2235,6 +2236,8 @@ class TestRollbackIssueState:
             run_id = run.id
 
         mock_adapter = AsyncMock()
+        mock_adapter.get_task.return_value = MagicMock(state=TaskState.IN_REVIEW)
+        mock_adapter.transition_state_if = partial(TaskAdapter.transition_state_if, mock_adapter)
         monkeypatch.setattr("sova.runs.recovery.load_config", lambda _: object())
         monkeypatch.setattr("sova.adapters.create_adapter", lambda _: mock_adapter)
 
@@ -2245,7 +2248,7 @@ class TestRollbackIssueState:
     async def test_developer_without_pr_rolls_back_to_researched(self, monkeypatch) -> None:
         from unittest.mock import AsyncMock, MagicMock
 
-        from sova.adapters.base import TaskState
+        from sova.adapters.base import TaskAdapter, TaskState
         from sova.runs.recovery import rollback_issue_state
 
         session = await get_session()
@@ -2259,6 +2262,7 @@ class TestRollbackIssueState:
 
         mock_adapter = AsyncMock()
         mock_adapter.get_task.return_value = MagicMock(state=TaskState.IN_PROGRESS)
+        mock_adapter.transition_state_if = partial(TaskAdapter.transition_state_if, mock_adapter)
         monkeypatch.setattr("sova.runs.recovery.load_config", lambda _: object())
         monkeypatch.setattr("sova.adapters.create_adapter", lambda _: mock_adapter)
 
@@ -2267,9 +2271,9 @@ class TestRollbackIssueState:
         mock_adapter.transition_state.assert_awaited_once_with("73", TaskState.RESEARCHED)
 
     async def test_command_prefix_role_is_parsed(self, monkeypatch) -> None:
-        from unittest.mock import AsyncMock
+        from unittest.mock import AsyncMock, MagicMock
 
-        from sova.adapters.base import TaskState
+        from sova.adapters.base import TaskAdapter, TaskState
         from sova.runs.recovery import rollback_issue_state
 
         session = await get_session()
@@ -2280,6 +2284,8 @@ class TestRollbackIssueState:
             run_id = run.id
 
         mock_adapter = AsyncMock()
+        mock_adapter.get_task.return_value = MagicMock(state=TaskState.IN_REVIEW)
+        mock_adapter.transition_state_if = partial(TaskAdapter.transition_state_if, mock_adapter)
         monkeypatch.setattr("sova.runs.recovery.load_config", lambda _: object())
         monkeypatch.setattr("sova.adapters.create_adapter", lambda _: mock_adapter)
 

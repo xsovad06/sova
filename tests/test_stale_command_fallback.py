@@ -911,9 +911,12 @@ class TestStartCommandUsesTheCurrentRecipe:
         from contextlib import ExitStack
 
         from sova.runs.lifecycle import start_command
+        from sova.runs.validation import ReviewMove
 
         mocks: dict = {}
         with ExitStack() as stack:
+            unmoved = AsyncMock(return_value=ReviewMove())
+            stack.enter_context(patch("sova.runs.lifecycle.move_to_review_for_launch", unmoved))
             for p in _start_command_patches(*dirs, stale=stale, prompt=prompt):
                 mock = stack.enter_context(p)
                 mocks[p.attribute] = mock

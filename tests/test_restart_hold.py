@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,6 +11,7 @@ import pytest
 from sova.config.models import ProjectConfig
 from sova.runs import restart_hold
 from sova.utils.version import CodeStaleness
+from tests.conftest import drain_feed_persist
 
 STALE = CodeStaleness("a" * 40, "b" * 40, True)
 CURRENT = CodeStaleness("a" * 40, "a" * 40, False)
@@ -20,6 +22,13 @@ def _fresh_latch():
     restart_hold.reset_restart_notification()
     yield
     restart_hold.reset_restart_notification()
+
+
+@pytest.fixture
+async def _feed_settled() -> AsyncIterator[None]:
+    """A start emits feed events: let their writes end before the test's loop closes under them."""
+    yield
+    await drain_feed_persist()
 
 
 @pytest.mark.parametrize(
@@ -84,7 +93,7 @@ def test_a_project_with_no_channel_leaves_the_notification_to_the_next() -> None
     assert [call.kwargs["project_dir"] for call in send.call_args_list] == [Path("/a"), Path("/b")]
 
 
-@pytest.mark.usefixtures("no_launch_gh")
+@pytest.mark.usefixtures("no_launch_gh", "_feed_settled")
 async def test_start_agent_holds_an_automatic_start(project_agents, fake_runtime) -> None:
     from sova.runs import lifecycle
 
@@ -99,7 +108,7 @@ async def test_start_agent_holds_an_automatic_start(project_agents, fake_runtime
     send.assert_called_once()
 
 
-@pytest.mark.usefixtures("no_launch_gh")
+@pytest.mark.usefixtures("no_launch_gh", "_feed_settled")
 @pytest.mark.parametrize("autonomous", [True, False], ids=["automatic", "person"])
 async def test_force_does_not_exempt_an_automatic_start(project_agents, fake_runtime, autonomous: bool) -> None:
     """Only a person's start passes the hold: a forced automatic start is held like any other (issue #1675)."""
@@ -120,6 +129,7 @@ async def test_force_does_not_exempt_an_automatic_start(project_agents, fake_run
         send.assert_not_called()
 
 
+@pytest.mark.usefixtures("_feed_settled")
 @pytest.mark.parametrize("autonomous", [True, False], ids=["automatic", "person"])
 async def test_start_command_holds_only_an_automatic_start(project_agents, fake_runtime, autonomous: bool) -> None:
     from sova.runs import lifecycle

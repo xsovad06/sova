@@ -320,6 +320,8 @@ _LABEL_STATE_MAP: dict[str, WorkItemState] = {
     "in_review": WorkItemState.PR_AWAITING_REVIEW,
     "needs_spec": WorkItemState.NEEDS_SPEC,
     "human_only": WorkItemState.HUMAN_ONLY,
+    # work_stage() puts on_qa in done, so an item must not read as untouched backlog.
+    "on_qa": WorkItemState.DONE,
     "done": WorkItemState.DONE,
 }
 

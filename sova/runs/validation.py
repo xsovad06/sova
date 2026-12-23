@@ -407,6 +407,11 @@ async def check_issue_suitability(
     }
 
 
+def blocked_by_label(suitability_error: dict | None) -> bool:
+    """Whether tracker labels alone caused this ``suitability_blocked`` refusal, not a local ``sova assess`` record."""
+    return suitability_error is not None and all(r["source"] == "label" for r in suitability_error["reasons"])
+
+
 async def _fetch_launch_task(issue: str, project_dir: Path, cfg: ProjectConfig | None) -> Task | None:
     """The tracker issue, or None (logged) when it cannot be read; the caller's deadline bounds the read."""
     try:
@@ -430,6 +435,120 @@ async def fetch_launch_task(issue: str, project_dir: Path) -> Task | None:
     except TimeoutError:
         log.warning("launch_task_fetch.timeout", issue=issue)
         return None
+
+
+# The code of a person's review or address start refused because its issue is a human-only epic.
+HUMAN_ONLY_EPIC = "human_only_epic"
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewMove:
+    """What ``move_to_review_for_launch()`` did: *refusal* stops the start, *notice* names the label it removed.
+
+    Both are empty when the issue was left as it was and the start goes on to the role's own gate.
+    """
+
+    refusal: dict | None = None
+    notice: str = ""
+
+
+def human_only_epic_refusal(issue: str, task: Task) -> dict | None:
+    """The refusal of a person's start on *task* when it is a human-only epic (``HUMAN_ONLY_EPIC``), else None."""
+    from sova.adapters.base import TaskState
+    from sova.supervisor.labels import is_epic
+
+    if task.state is not TaskState.HUMAN_ONLY or not is_epic(task.labels):
+        return None
+    log.info("launch.human_only_epic_refused", issue=issue)
+    error = f"Issue #{issue} is a human-only epic, not meant for an agent. Its labels were left as they are."
+    return {"error": error, "code": HUMAN_ONLY_EPIC}
+
+
+async def _pr_open_and_links(cfg: ProjectConfig, issue: str, pr_number: int | None) -> bool:
+    """Whether the PR (the issue's own when *pr_number* is None) is open and closes, or is part of, *issue*.
+
+    Raises when the PR cannot be read.
+    """
+    from sova.git.pr import find_pr_for_issue_checked, get_pr_title_body_state
+    from sova.utils.gh import parse_issue_links
+
+    if pr_number is None:
+        # A cached miss may predate the PR the person just opened.
+        found = await find_pr_for_issue_checked(
+            issue, repo=cfg.github_repo, github_user=cfg.github_user, trust_cached_miss=False
+        )
+        if found is None:
+            return False
+        pr_number = found.number
+    _, body, pr_state = await get_pr_title_body_state(pr_number, repo=cfg.github_repo, github_user=cfg.github_user)
+    links = parse_issue_links(body)
+    return pr_state == "OPEN" and issue in (*links.closes, *links.part_of)
+
+
+def _may_move_to_review(task: Task, role: str) -> bool:
+    """Whether a person's start as *role* may move *task* to in_review, as far as its state and labels say."""
+    from sova.adapters.base import TaskState
+    from sova.supervisor.labels import is_epic, is_on_hold
+
+    # The developer gate refuses an issue on hold, so moving it would lose the label for nothing.
+    held = role != "reviewer" and is_on_hold(task.labels)
+    return task.state in (TaskState.HUMAN_ONLY, TaskState.NEEDS_SPEC) and not is_epic(task.labels) and not held
+
+
+async def move_to_review_for_launch(
+    issue: str, role: str, project_dir: Path, *, pr_number: int | None, autonomous: bool
+) -> ReviewMove:
+    """Move a human-only or needs-spec issue to in_review for a person's start on its open, linked PR.
+
+    Call it after every check that can still refuse the start. A human-only epic is refused whatever its PR's state;
+    anything else that rules the move out leaves the issue alone, for the role's own gate to decide. The write checks
+    the issue again, since a person may change its labels while the PR is read.
+    """
+    from sova.adapters import create_adapter
+    from sova.adapters.base import TaskState
+
+    issue = issue.lstrip("#")
+    works_on_a_pr = role == "reviewer" or (role in ("developer", "command:address-pr") and pr_number is not None)
+    if autonomous or not issue or not works_on_a_pr:
+        return ReviewMove()
+    try:
+        cfg = load_config(project_dir)
+        # One deadline for every read, since callers hold the project lock. It never covers the write, which must
+        # not be cancelled halfway.
+        deadline = asyncio.get_running_loop().time() + _SUITABILITY_CHECK_TIMEOUT_S
+        async with asyncio.timeout_at(deadline):
+            task = await _fetch_launch_task(issue, project_dir, cfg)
+            if task is None:
+                return ReviewMove()
+            if refusal := human_only_epic_refusal(issue, task):
+                return ReviewMove(refusal=refusal)
+            # A PR body names no Jira key.
+            if not _may_move_to_review(task, role) or cfg.task_source.type != "github":
+                return ReviewMove()
+            if not await _pr_open_and_links(cfg, issue, pr_number):
+                log.info("launch_review_move.no_open_linked_pr", issue=issue, pr=pr_number)
+                return ReviewMove()
+    except Exception:  # noqa: BLE001 (an unreadable config or PR or a missed deadline leaves the gate to the role)
+        log.warning("launch_review_move.read_failed", issue=issue, pr=pr_number, exc_info=True)
+        return ReviewMove()
+
+    try:
+        task, moved = await create_adapter(cfg).transition_state_if(
+            issue,
+            TaskState.IN_REVIEW,
+            lambda current: _may_move_to_review(current, role),
+            read_deadline=deadline,
+        )
+    except Exception:  # noqa: BLE001 (adapter and tracker each fail differently; the role's gate decides)
+        log.warning("launch_review_move.transition_failed", issue=issue, labels=task.labels, exc_info=True)
+        return ReviewMove()
+    if not moved:
+        log.info("launch_review_move.issue_changed", issue=issue, state=task.state.value)
+        return ReviewMove(refusal=human_only_epic_refusal(issue, task))
+    # The move removes both when the issue carries both.
+    removed = " and ".join(name for name in ("human-only", "needs-spec") if f"agent:{name}" in task.labels)
+    log.info("launch_review_move.moved", issue=issue, pr=pr_number, role=role, removed=removed)
+    return ReviewMove(notice=f"Removed {removed} from #{issue}")
 
 
 # Codes of a write refused because another login owns the PR or issue, or gh acts as another account.

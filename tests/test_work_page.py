@@ -838,6 +838,52 @@ if (scenario === 'start-no-slot') {
     out.ownedError = null;
   } catch (e) { out.ownedError = e.message; }
   out.ownedRequests = requests.map(r => r.key);
+} else if (scenario === 'start-notice') {
+  // The real click dispatcher and the launch modal's direct start, with the server removing a label or not.
+  const listeners = [];
+  document.body.addEventListener = (type, fn) => listeners.push(fn);
+  globalThis.sovaOutputStream = globalThis.sovaOutputRenderer = () => proxy();  // the log panel is not under test
+  // The reload after a start schedules refresh timers, which must not keep Node alive.
+  const realSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const timer = realSetTimeout(fn, ms, ...args);
+    return ms ? timer.unref() : timer;
+  };
+  const shared = await import(pathToFileURL(path.join(staticDir, 'js', 'components', 'actions.js')).href);
+  const modal = await import(pathToFileURL(path.join(staticDir, 'js', 'pages', 'agents', 'launch-modal.js')).href);
+  const actions = await work('actions');
+  shared.init();
+  actions.init();
+  const toasts = [];
+  globalThis.showToast = (message, type) => toasts.push([message, type]);
+  globalThis.blockedByConnectivity = () => false;
+  let result = null;
+  globalThis.runTrackedAction = async (key, label, fn) => { result = await fn(); return result; };
+  const click = (name, args) => {
+    const attrs = { 'data-action': name, 'data-args': JSON.stringify(args) };
+    const el = { getAttribute: (k) => attrs[k] };
+    listeners.forEach((fn) => fn({ target: { closest: () => el } }));
+  };
+  const settle = async () => { for (let i = 0; i < 20; i++) await tick(); };
+  for (const [name, extra] of [['removed', { notice: 'Removed human-only from #42' }], ['plain', {}]]) {
+    routes = {
+      'POST /api/agents/start': [200, { run_id: 9, status: 'started', role: 'reviewer', ...extra }],
+      'POST /api/agents/command': [200, { run_id: 9, status: 'started', ...extra }],
+      'GET /api/agents/issue/42/complexity': [200, { confirm_model: 'never' }],
+      'GET /api/agents/active': [200, { agents: [], completed: [], max_concurrent: 3, slots_available: 3 }],
+    };
+    out[name] = { start: await actions.startOrQueue(42, 'reviewer') };
+    click('work-review', [42, 7]);
+    await settle();
+    out[name].review = result;
+    click('work-address', [42, 7]);
+    await settle();
+    out[name].address = result;
+    toasts.length = 0;
+    modal.showLaunchModal('42', 'reviewer', false, 7);
+    await settle();
+    out[name].modal = toasts.slice();
+  }
 } else if (scenario === 'card-start') {
   document.getElementById = () => null;  // no icon template: buttons render their labels alone
   const board = await work('board');
@@ -2868,6 +2914,25 @@ class TestRunsWithNoCard:
         assert "'work-stop', [run.run_id" in card
         assert "'work-view-log', [run.run_id, 'running']" in card
         assert "_board.other_runs" in source
+
+
+class TestStartNotice:
+    def test_the_board_and_the_launch_modal_show_the_removed_label(self, tmp_path: Path) -> None:
+        """A start that removed human-only or needs-spec says so (#1748); any other start says nothing extra."""
+        out = _run_node(tmp_path, "start-notice")
+
+        assert out["removed"] == {
+            "start": "Started the reviewer agent on #42. Removed human-only from #42",
+            "review": "Started the reviewer agent. Removed human-only from #42",
+            "address": "Started /address-pr for PR #7. Removed human-only from #42",
+            "modal": [["Agent started: #42", "success"], ["Removed human-only from #42", "info"]],
+        }
+        assert out["plain"] == {
+            "start": "Started the reviewer agent on #42",
+            "review": "Started the reviewer agent",
+            "address": "Started /address-pr for PR #7",
+            "modal": [["Agent started: #42", "success"]],
+        }
 
 
 class TestStartWithNoFreeSlot:

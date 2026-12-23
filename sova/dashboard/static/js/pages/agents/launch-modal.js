@@ -64,6 +64,7 @@ async function _doStartAgent(issue, role, force, prNumber, model, budgetOverride
       if (Array.isArray(result.warnings)) {
         result.warnings.forEach(function (w) { showToast(w, 'warning'); });
       }
+      if (result.notice) showToast(result.notice, 'info');
       if (dismissRunId) {
         // The relaunch leaves the originating interrupted run's own status
         // unchanged, so without this it stays in the banner with a Restart

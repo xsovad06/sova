@@ -16,16 +16,19 @@ import asyncio
 import os
 import signal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
+from structlog.testing import capture_logs
 from typer.testing import CliRunner
 
 from sova.cli.app import app
-from sova.db.models import StepExecution, TaskRun
+from sova.db.models import FeedEventRecord, StepExecution, TaskRun
 from sova.db.session import get_session, init_db
+from sova.work.feed import get_feed_service
 from tests.process_fakes import FakeGh, send_signal_when
 
 pytestmark = pytest.mark.usefixtures("no_cli_provider_init", "quiet_logs", "migrated_db_from_template")
@@ -105,6 +108,15 @@ async def _seed_custom_role(project: Path, name: str, *, input_states: list[str]
     await init_db(project)
     async with await get_session(project) as session, session.begin():
         session.add(WorkflowDefinition(name=name, graph_json={"nodes": [], "edges": []}, input_states=input_states))
+
+
+def _feed_titles(project_dir: Path) -> list[str]:
+    async def read() -> list[str]:
+        await init_db(project_dir, run_migrations=False)
+        async with await get_session(project_dir) as session:
+            return list((await session.execute(select(FeedEventRecord.title))).scalars())
+
+    return asyncio.run(read())
 
 
 class TestRunIssue:
@@ -247,6 +259,66 @@ class TestRunIssue:
         assert result.exit_code == 128 + signal.SIGTERM
         assert "Workflow terminated (SIGTERM)" in result.stderr
 
+    @pytest.mark.parametrize("error", [None, RuntimeError("boom")], ids=["finished", "raised"])
+    def test_a_feed_event_emitted_last_is_stored_before_the_process_exits(
+        self, run_project: Path, monkeypatch: pytest.MonkeyPatch, error: Exception | None
+    ) -> None:
+        """The store runs in a background task, which the closing event loop would cancel."""
+
+        async def late_emit(*_args: object, **_kwargs: object) -> tuple[object, object]:
+            get_feed_service().emit("Outdated spec")
+            if error is not None:
+                raise error
+            return SimpleNamespace(name="triage"), SimpleNamespace(success=True, awaiting_approval=False, summary="")
+
+        monkeypatch.setattr("sova.roles.dispatcher.dispatch", late_emit)
+        _run("42", "--role", "triage", project=run_project)
+
+        assert _feed_titles(run_project) == ["Outdated spec"]
+
+    def test_a_feed_write_that_hangs_does_not_hold_up_the_exit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sova.cli.commands import run as run_module
+
+        async def hang() -> None:
+            await asyncio.sleep(60)
+
+        monkeypatch.setattr(run_module, "_FEED_DRAIN_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(get_feed_service(), "drain_persist", hang)
+        with capture_logs() as logs:
+            asyncio.run(run_module._drain_feed())
+
+        assert [(e["event"], e["log_level"]) for e in logs] == [("run.feed_drain_timeout", "warning")]
+
+    def test_the_drain_returns_at_its_deadline_though_the_write_ignores_a_cancel(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A write blocked in SQLite does not end when cancelled, so the drain must not wait for that."""
+        from sova.cli.commands import run as run_module
+
+        async def drain_while_blocked() -> tuple[bool, bool]:
+            unlocked = asyncio.Event()
+            cancelled = False
+
+            async def blocked_write() -> None:
+                nonlocal cancelled
+                while not unlocked.is_set():
+                    try:
+                        await unlocked.wait()
+                    except asyncio.CancelledError:
+                        cancelled = True
+
+            write = asyncio.ensure_future(blocked_write())
+            monkeypatch.setattr(get_feed_service(), "_pending_persist", {write})
+            drain = asyncio.ensure_future(run_module._drain_feed())
+            returned, _ = await asyncio.wait({drain}, timeout=5)
+            unlocked.set()
+            await asyncio.gather(write, drain)
+            return bool(returned), cancelled
+
+        monkeypatch.setattr(run_module, "_FEED_DRAIN_TIMEOUT_S", 0.01)
+
+        assert asyncio.run(drain_while_blocked()) == (True, False)
+
 
 class TestRecordWrappedRoleFailure:
     """`_record_wrapped_role_failure()` leaves rows it must not touch and survives a failed write."""
@@ -366,8 +438,6 @@ class TestRecordWrappedRoleFailure:
         self, run_project: Path, fake_gh: FakeGh, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The wrapper sees the first exit 1, fixes the cause and runs `sova run --run-id` again, which succeeds."""
-        from types import SimpleNamespace
-
         fake_gh.respond_json("issue", "view", "43", payload=_issue(43, state="CLOSED"))
         run_id = asyncio.run(
             _seed_run(run_project, issue_number="43", status="running", role="docs-sweep", pid=os.getpid())
@@ -551,6 +621,41 @@ class TestRunResume:
 
 
 class TestParallel:
+    def test_a_feed_event_emitted_last_is_stored_before_the_process_exits(
+        self, run_project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def late_emit(*_args: object, **_kwargs: object) -> tuple[object, object]:
+            get_feed_service().emit("Outdated spec")
+            return None, SimpleNamespace(success=True, summary="")
+
+        monkeypatch.setattr("sova.roles.dispatcher.dispatch", late_emit)
+        runner.invoke(app, ["parallel", "41", "--project", str(run_project)])
+
+        assert _feed_titles(run_project) == ["Outdated spec"]
+
+    def test_a_feed_event_is_stored_when_the_batch_is_interrupted(
+        self, run_project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from sova.cli.commands import run as run_module
+        from sova.db.session import close_db
+
+        async def emit_then_cancel(*_args: object, **_kwargs: object) -> tuple[object, object]:
+            get_feed_service().emit("Outdated spec")
+            raise asyncio.CancelledError
+
+        async def interrupted_batch() -> None:
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await run_module._parallel(issues=["41"], project_dir=run_project, force=False)
+                assert not get_feed_service()._pending_persist
+            finally:
+                await close_db()
+
+        monkeypatch.setattr("sova.roles.dispatcher.dispatch", emit_then_cancel)
+        asyncio.run(interrupted_batch())
+
+        assert _feed_titles(run_project) == ["Outdated spec"]
+
     def test_reports_one_result_row_per_issue(self, run_project: Path, fake_gh: FakeGh) -> None:
         fake_gh.respond_json("issue", "view", "41", payload=_issue(41, state="CLOSED"))
 

@@ -822,7 +822,7 @@ class TaskProgressionEngine:
                     log.info("stale_reset.rollback_did_not_move", issue=issue_number, run_id=last_run.id)
                     return {
                         "error": f"Rolling back #{issue_number} via run {last_run.id} did not move it "
-                        "(no prior state recorded, its state unreadable, or the transition failed)"
+                        "(no prior state recorded, its state unreadable or protected, or the transition failed)"
                     }
                 target_desc = f"run {last_run.id} (role: {last_run.role or 'unknown'})"
             else:

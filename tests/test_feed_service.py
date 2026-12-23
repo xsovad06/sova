@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
+from collections.abc import AsyncIterator
+from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from structlog.testing import capture_logs
 
+from sova.db.models import FeedEventRecord
 from sova.work.feed import (
     FeedEvent,
     FeedEventSeverity,
@@ -202,6 +209,7 @@ async def test_an_event_emitted_outside_the_dashboard_reaches_its_history(
 async def test_feed_history_returns_events(client: AsyncClient, feed_service: FeedService) -> None:
     feed_service.emit("Event A")
     feed_service.emit("Event B")
+    await feed_service.drain_persist()
     resp = await client.get("/api/feed/history")
     assert resp.status_code == 200
     events = resp.json()["events"]
@@ -215,6 +223,7 @@ async def test_feed_history_since_id(client: AsyncClient, feed_service: FeedServ
     feed_service.emit("Event A")
     e2 = feed_service.emit("Event B")
     feed_service.emit("Event C")
+    await feed_service.drain_persist()
     resp = await client.get(f"/api/feed/history?since_id={e2.id}")
     assert resp.status_code == 200
     events = resp.json()["events"]
@@ -303,7 +312,8 @@ class TestFeedPersistence:
             event = feed_service.emit("Unpersisted event")
             await feed_service.drain_persist()
 
-        assert [e["event_id"] for e in logs if e["event"] == "feed.persist_failed"] == [event.id]
+        failures = [(e["event_id"], e["log_level"]) for e in logs if e["event"] == "feed.persist_failed"]
+        assert failures == [(event.id, "warning")]
         events, _ = feed_service.history()
         assert events[-1].title == "Unpersisted event"
 
@@ -395,6 +405,208 @@ class TestFeedPersistence:
         assert deleted == 1
         events, _ = await feed_service.history_page(limit=50)
         assert [e["title"] for e in events] == ["fresh"]
+
+
+class _FeedDatabases:
+    """One real SQLite file per project, and other processes that take an id between a read and its insert."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[Path, async_sessionmaker] = {}
+        self._engines: list[AsyncEngine] = []
+        self.races = 0
+
+    async def add(self, project_dir: Path, *stored_ids: int) -> None:
+        project_dir.mkdir(parents=True, exist_ok=True)
+        engine = create_async_engine(f"sqlite+aiosqlite:///{project_dir / 'feed.db'}")
+        async with engine.begin() as conn:
+            await conn.run_sync(FeedEventRecord.metadata.create_all, tables=[FeedEventRecord.__table__])
+        self._engines.append(engine)
+        self._sessions[project_dir] = async_sessionmaker(engine, class_=self._racing_session(project_dir))
+        for stored_id in stored_ids:
+            self.insert(project_dir, stored_id)
+
+    def _racing_session(self, project_dir: Path) -> type[AsyncSession]:
+        databases = self
+
+        class RacingSession(AsyncSession):
+            async def scalar(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+                value = await super().scalar(statement, *args, **kwargs)
+                if "max(" in str(statement) and databases.races:
+                    databases.races -= 1
+                    databases.insert(project_dir, (value or 0) + 1)
+                return value
+
+        return RacingSession
+
+    def insert(self, project_dir: Path, event_id: int) -> None:
+        with closing(sqlite3.connect(project_dir / "feed.db")) as conn, conn:
+            conn.execute(
+                "INSERT INTO feed_events (id, severity, title, category, created_at) "
+                "VALUES (?, 'info', 'other process', 'system', '2026-12-01')",
+                (event_id,),
+            )
+
+    def rows(self, project_dir: Path) -> list[tuple[int, str]]:
+        with closing(sqlite3.connect(project_dir / "feed.db")) as conn:
+            return conn.execute("SELECT id, title FROM feed_events ORDER BY id").fetchall()
+
+    async def get_session(self, project_dir: Path | None = None) -> AsyncSession:
+        assert project_dir is not None
+        return self._sessions[project_dir]()
+
+    async def dispose(self) -> None:
+        for engine in self._engines:
+            await engine.dispose()
+
+
+async def _emit(svc: FeedService, title: str, project_dir: Path) -> FeedEvent:
+    with patch("sova.config.context.get_project_dir", return_value=project_dir):
+        event = svc.emit(title)
+    await svc.drain_persist()
+    return event
+
+
+class TestFeedIdsAcrossProcesses:
+    """A server and each ``sova run`` keep their own id counter but write one table (#1748)."""
+
+    @pytest.fixture
+    async def databases(self, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_FeedDatabases]:
+        databases = _FeedDatabases()
+        monkeypatch.setattr("sova.work.feed.get_session", databases.get_session)
+        yield databases
+        await databases.dispose()
+
+    async def test_two_processes_both_store_above_every_earlier_event(
+        self, databases: _FeedDatabases, tmp_path: Path
+    ) -> None:
+        """Low ids are free (retention pruned them): a new process must still not sort behind the history."""
+        await databases.add(tmp_path, 40, 41)
+        server, run = FeedService(), FeedService()
+
+        await _emit(server, "server 1", tmp_path)
+        await _emit(run, "run 1", tmp_path)
+        await _emit(run, "run 2", tmp_path)
+        await _emit(server, "server 2", tmp_path)
+
+        assert databases.rows(tmp_path)[2:] == [(42, "server 1"), (43, "run 1"), (44, "run 2"), (45, "server 2")]
+
+    async def test_an_id_taken_between_the_read_and_the_write_is_retried(
+        self, databases: _FeedDatabases, tmp_path: Path
+    ) -> None:
+        await databases.add(tmp_path)
+        databases.races = 2
+        svc = FeedService()
+        _sub_id, queue = svc.subscribe()
+
+        event = await _emit(svc, "mine", tmp_path)
+
+        assert databases.rows(tmp_path)[-1] == (3, "mine")
+        assert event.id == 3
+        assert queue.get_nowait().to_dict()["id"] == 3, "a subscriber sees the id the event was stored with"
+        assert (await _emit(svc, "next", tmp_path)).id == 4
+
+    async def test_an_event_that_never_finds_a_free_id_is_logged_and_still_shown_live(
+        self, databases: _FeedDatabases, tmp_path: Path
+    ) -> None:
+        await databases.add(tmp_path)
+        databases.races = 1000
+        svc = FeedService()
+
+        with capture_logs() as logs:
+            await _emit(svc, "unlucky", tmp_path)
+
+        assert [e["log_level"] for e in logs if e["event"] == "feed.persist_failed"] == ["warning"]
+        assert "unlucky" not in [title for _id, title in databases.rows(tmp_path)]
+        [live] = svc.history()[0]
+        assert live.title == "unlucky"
+        assert live.id not in [stored_id for stored_id, _title in databases.rows(tmp_path)], "the client drops a repeat"
+
+    async def test_a_stalled_write_does_not_hold_the_event_back(
+        self, databases: _FeedDatabases, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await databases.add(tmp_path)
+        monkeypatch.setattr("sova.work.feed._PUBLISH_WAIT_S", 0.01)
+        svc = FeedService()
+        release = asyncio.Event()
+        store = svc._store
+
+        async def stalled(*args: object) -> None:
+            await release.wait()
+            await store(*args)
+
+        monkeypatch.setattr(svc, "_store", stalled)
+        _, queue = svc.subscribe()
+        with patch("sova.config.context.get_project_dir", return_value=tmp_path):
+            first, second = svc.emit("first"), svc.emit("second")
+
+        async with asyncio.timeout(5):
+            live = [(await queue.get()).id, (await queue.get()).id]
+        assert databases.rows(tmp_path) == []
+        release.set()
+        await svc.drain_persist()
+
+        assert live == [first.id, second.id] == [1, 2]
+        assert databases.rows(tmp_path) == [(1, "first"), (2, "second")], "the row keeps the id subscribers saw"
+        assert queue.empty(), "published once"
+
+    async def test_a_slow_commit_publishes_the_id_the_row_is_stored_under(
+        self, databases: _FeedDatabases, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Other processes' rows put the chosen id far above the provisional one before the commit stalls."""
+        await databases.add(tmp_path)
+        databases.insert(tmp_path, 43)
+        monkeypatch.setattr("sova.work.feed._PUBLISH_WAIT_S", 0.05)
+        release = asyncio.Event()
+        commit = AsyncSession.commit
+
+        async def stalled(session: AsyncSession) -> None:
+            await release.wait()
+            await commit(session)
+
+        monkeypatch.setattr(AsyncSession, "commit", stalled)
+        svc = FeedService()
+        _, queue = svc.subscribe()
+        with patch("sova.config.context.get_project_dir", return_value=tmp_path):
+            svc.emit("slow")
+
+        async with asyncio.timeout(5):
+            live = (await queue.get()).id
+        release.set()
+        await svc.drain_persist()
+
+        assert live == 44
+        assert databases.rows(tmp_path)[-1] == (44, "slow")
+
+    async def test_a_failure_that_is_no_id_collision_is_not_retried(
+        self, databases: _FeedDatabases, tmp_path: Path
+    ) -> None:
+        await databases.add(tmp_path)
+        with closing(sqlite3.connect(tmp_path / "feed.db")) as conn, conn:
+            conn.execute("CREATE UNIQUE INDEX one_title ON feed_events (category)")
+        databases.insert(tmp_path, 1)
+        svc = FeedService()
+
+        with capture_logs() as logs:
+            await _emit(svc, "same category", tmp_path)
+
+        assert [e["event"] for e in logs if e["event"] in ("feed.persist_failed", "feed.id_taken")] == [
+            "feed.persist_failed"
+        ]
+
+    async def test_a_hubs_projects_do_not_disturb_each_other(self, databases: _FeedDatabases, tmp_path: Path) -> None:
+        """Each write is checked against its own project's table, and live ids still only rise."""
+        high, low = tmp_path / "high", tmp_path / "low"
+        await databases.add(high, 900)
+        await databases.add(low, 3)
+        hub = FeedService()
+
+        await _emit(hub, "in high", high)
+        await _emit(hub, "in low", low)
+        await _emit(hub, "in high again", high)
+
+        assert databases.rows(high)[1:] == [(901, "in high"), (903, "in high again")]
+        assert databases.rows(low)[1:] == [(902, "in low")]
+        assert [e.id for e in hub.history()[0]] == [901, 902, 903]
 
 
 @pytest.mark.asyncio

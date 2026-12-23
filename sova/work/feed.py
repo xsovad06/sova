@@ -7,6 +7,10 @@ The in-memory ring buffer drives SSE fan-out and fast reconnection gap-fill.
 Events are also persisted to the ``feed_events`` table so the chat-style
 cockpit timeline (issue #852) has durable history that survives page reloads
 and server restarts, and can be paginated backward (infinite scroll).
+
+Several processes (the server, each ``sova run``) write one project's table, so
+the stored id is settled at write time, and an event reaches the buffer and the
+subscribers after that write (issue #1748), or after ``_PUBLISH_WAIT_S`` when the write is slower.
 """
 
 from __future__ import annotations
@@ -16,13 +20,13 @@ import itertools
 import json
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from sova.db.session import get_session
 from sova.utils.logging import get_logger
@@ -46,6 +50,8 @@ class FeedEvent:
     category: str = "system"
     metadata: dict[str, Any] = field(default_factory=dict)
     timestamp: float = field(default_factory=time.time)
+    # True on a row still being written whose event subscribers already have, so the write keeps that id.
+    shown: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -61,6 +67,10 @@ class FeedEvent:
 
 _BUFFER_SIZE = 500
 _QUEUE_MAX = 100
+# Writes tried for one event while other processes keep taking the id it was about to use.
+_PERSIST_ATTEMPTS = 5
+# How long a write may hold an event back from live subscribers: a locked database must not stall the live feed.
+_PUBLISH_WAIT_S = 2.0
 
 
 def _record_to_dict(record: Any) -> dict[str, Any]:
@@ -88,6 +98,8 @@ class FeedService:
         self._buffer: deque[FeedEvent] = deque(maxlen=_BUFFER_SIZE)
         self._subscribers: dict[int, asyncio.Queue[FeedEvent]] = {}
         self._id_counter = itertools.count(1)
+        # The highest id handed to subscribers, so ids only rise in the buffer even across a hub's databases.
+        self._last_published_id = 0
         self._sub_counter = 0
         # Holds references to in-flight persistence tasks so they are not
         # garbage-collected before they finish (asyncio only holds weak refs).
@@ -99,18 +111,10 @@ class FeedService:
         self._persist_lock = asyncio.Lock()
 
     async def init_counter(self, project_dir: Path | None = None) -> None:
-        """Advance the in-memory id counter past the DB max id at startup.
+        """Advance the id counter past the project's highest stored id at startup, never backwards.
 
-        The in-memory ``FeedEvent.id`` and the persisted ``FeedEventRecord.id``
-        share one id space: ``_persist()`` writes the event's id as the primary
-        key. Without seeding, the counter would restart at 1 after a process
-        restart and collide with already-persisted rows, corrupting client-side
-        dedup, ordering, and the pagination cursor.
-
-        Safe to call once per project (multi-project mode): the counter only
-        advances, never rewinds, so after seeding from every project it sits
-        above the highest persisted id across all of them. Only counts not yet
-        handed out are affected, so concurrent emit() during startup is safe.
+        Safe to call once per project of a hub, and while events are emitted. ``_store()`` still checks each write,
+        since another process may store events after this.
         """
         try:
             from sqlalchemy import func, select
@@ -120,10 +124,13 @@ class FeedService:
             async with await get_session(project_dir) as session:
                 max_id = (await session.execute(select(func.max(FeedEventRecord.id)))).scalar()
             if max_id:
-                current = next(self._id_counter)
-                self._id_counter = itertools.count(max(current, max_id + 1))
+                self._advance_counter(max_id)
         except (OSError, RuntimeError, SQLAlchemyError):
             log.debug("feed.init_counter_failed", exc_info=True)
+
+    def _advance_counter(self, used_id: int) -> None:
+        """Move the id counter past *used_id*, never backwards."""
+        self._id_counter = itertools.count(max(next(self._id_counter), used_id + 1))
 
     def emit(
         self,
@@ -134,6 +141,11 @@ class FeedService:
         category: str = "system",
         metadata: dict[str, Any] | None = None,
     ) -> FeedEvent:
+        """Record an event and return it.
+
+        With a running event loop the event is stored first and reaches the buffer and the subscribers after that,
+        so its ``id`` is provisional until ``_persist()`` has run. Without one it is published at once, unstored.
+        """
         event = FeedEvent(
             id=next(self._id_counter),
             severity=severity,
@@ -142,6 +154,14 @@ class FeedService:
             category=category,
             metadata=metadata or {},
         )
+        if not self._schedule_persist(event):
+            self._publish(event)
+        return event
+
+    def _publish(self, event: FeedEvent) -> None:
+        """Hand the event, whose id is final, to the ring buffer and every subscriber."""
+        self._last_published_id = max(self._last_published_id, event.id)
+        self._advance_counter(event.id)
         self._buffer.append(event)
 
         for queue in self._subscribers.values():
@@ -150,14 +170,12 @@ class FeedService:
             except asyncio.QueueFull:
                 pass  # drop for slow consumers
 
-        self._schedule_persist(event)
-        log.debug("Feed event emitted", event_id=event.id, title=title)
-        return event
+        log.debug("Feed event emitted", event_id=event.id, title=event.title)
 
-    def _schedule_persist(self, event: FeedEvent) -> None:
-        """Persist the event to the DB as a non-blocking background task.
+    def _schedule_persist(self, event: FeedEvent) -> bool:
+        """Persist, then publish, the event in a non-blocking background task. True when one was scheduled.
 
-        No-op when there is no running event loop (e.g. sync CLI contexts):
+        False when there is no running event loop (e.g. sync CLI contexts):
         persistence is a best-effort side effect, never fatal to emit().
         The active project_dir is captured now because the background task
         runs outside the request's contextvar scope.
@@ -165,7 +183,7 @@ class FeedService:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return
+            return False
 
         from sova.config.context import get_project_dir
 
@@ -173,6 +191,7 @@ class FeedService:
         task = loop.create_task(self._persist(event, project_dir))
         self._pending_persist.add(task)
         task.add_done_callback(self._pending_persist.discard)
+        return True
 
     async def drain_persist(self) -> None:
         """Await all in-flight persistence tasks. Call before close_db()."""
@@ -180,23 +199,86 @@ class FeedService:
             await asyncio.gather(*self._pending_persist, return_exceptions=True)
 
     async def _persist(self, event: FeedEvent, project_dir: Path | None) -> None:
-        try:
-            from sova.db.models import FeedEventRecord
+        """Store the event, then publish it under its stored id; a failed write is logged, not raised.
 
-            async with self._persist_lock, await get_session(project_dir) as session:
-                record = FeedEventRecord(
-                    id=event.id,  # keep the in-memory id and DB id in one space
-                    severity=event.severity.value,
-                    title=event.title[:500],
-                    detail=event.detail,
-                    category=event.category[:64],
-                    metadata_json=event.metadata or None,
-                    created_at=datetime.fromtimestamp(event.timestamp, tz=timezone.utc),
+        A write slower than ``_PUBLISH_WAIT_S`` no longer holds the event back: it is published under the id
+        the write holds so far while the write, which works on a copy, carries on.
+        """
+        row = replace(event)
+        write = asyncio.create_task(self._write(row, project_dir))
+        try:
+            done, _ = await asyncio.wait({write}, timeout=_PUBLISH_WAIT_S)
+            if not done:
+                event.id = row.id  # the write may already have chosen it, past other processes' events
+                self._publish_unstored(event)
+                log.warning("feed.persist_slow", event_id=event.id, title=event.title)
+                row.id, row.shown = max(row.id, event.id), True
+            stored = await write
+            if done:
+                event.id = row.id
+                if stored:
+                    self._publish(event)
+                else:
+                    self._publish_unstored(event)
+        finally:
+            # A second cancel, on a write already being cancelled, would cut off the closing of its session.
+            if not write.done() and not write.cancelling():
+                write.cancel()
+
+    async def _write(self, row: FeedEvent, project_dir: Path | None) -> bool:
+        """``_store()`` one event at a time; False, logged, when it failed."""
+        async with self._persist_lock:
+            try:
+                await self._store(row, project_dir)
+            except Exception:  # noqa: BLE001 (a failed feed write must never reach the emitter; the event still shows live)
+                log.warning("feed.persist_failed", event_id=row.id, title=row.title, exc_info=True)
+                return False
+        return True
+
+    def _publish_unstored(self, event: FeedEvent) -> None:
+        """Publish an event that has no stored id yet, above every id already published."""
+        event.id = max(event.id, self._last_published_id + 1)
+        self._publish(event)
+
+    async def _store(self, event: FeedEvent, project_dir: Path | None) -> None:
+        """Insert the event above every id already in the project's table, moving ``event.id`` up when needed.
+
+        Another process may take the chosen id between the read and the insert, so a collision reads the highest id
+        again, up to ``_PERSIST_ATTEMPTS`` times; the last one is raised with ``event.id`` past the taken id. Any
+        other failure is raised at once.
+        """
+        from sqlalchemy import func, select
+
+        from sova.db.models import FeedEventRecord
+
+        async with await get_session(project_dir) as session:
+            for attempt in range(1, _PERSIST_ATTEMPTS + 1):
+                stored_max = await session.scalar(select(func.max(FeedEventRecord.id))) or 0
+                floor = 0 if event.shown else self._last_published_id + 1
+                event.id = record_id = max(event.id, stored_max + 1, floor)
+                session.add(
+                    FeedEventRecord(
+                        id=record_id,  # keep the in-memory id and DB id in one space
+                        severity=event.severity.value,
+                        title=event.title[:500],
+                        detail=event.detail,
+                        category=event.category[:64],
+                        metadata_json=event.metadata or None,
+                        created_at=datetime.fromtimestamp(event.timestamp, tz=timezone.utc),
+                    )
                 )
-                session.add(record)
-                await session.commit()
-        except (OSError, RuntimeError, SQLAlchemyError):
-            log.debug("feed.persist_failed", event_id=event.id, exc_info=True)
+                try:
+                    await session.commit()
+                    return
+                except IntegrityError:
+                    await session.rollback()
+                    taken = await session.scalar(select(FeedEventRecord.id).where(FeedEventRecord.id == record_id))
+                    if taken is None:
+                        raise
+                    if attempt == _PERSIST_ATTEMPTS:
+                        event.id += 1  # published unstored, so never under the id of another process's event
+                        raise
+                    log.debug("feed.id_taken", event_id=event.id, attempt=attempt)
 
     def subscribe(self) -> tuple[int, asyncio.Queue[FeedEvent]]:
         self._sub_counter += 1

@@ -702,20 +702,32 @@ def _parse_task_state(raw: object) -> TaskState | None:
         return None
 
 
-async def _issue_in_progress(adapter: TaskAdapter, issue_number: str) -> bool | None:
-    """Whether the tracker shows the issue in progress: True or False, or None when its state could not be read."""
+# One bound for each tracker read of a rollback, and the pause before the one retry of an unreadable state.
+_STATE_READ_TIMEOUT_S = 15.0
+_STATE_READ_RETRY_DELAY_S = 1.0
+
+
+async def _read_rollback_state(adapter: TaskAdapter, issue_number: str) -> TaskState | None:
+    """The issue's tracker state, or None when two bounded reads could not tell it.
+
+    An answer that is no ``TaskState`` is unreadable too.
+    """
     from sova.adapters.base import TaskState
 
-    try:
-        task = await adapter.get_task(issue_number)
-    except Exception:  # noqa: BLE001 (adapter raises AdapterError, RuntimeError or ValueError; reported as unknown)
-        log.warning("rollback.state_read_failed", issue=issue_number, exc_info=True)
-        return None
-    return task.state is TaskState.IN_PROGRESS
-
-
-# Pause before the one retry of an unreadable tracker state in a failed run's rollback.
-_STATE_READ_RETRY_DELAY_S = 1.0
+    for attempt in range(2):
+        if attempt:
+            await asyncio.sleep(_STATE_READ_RETRY_DELAY_S)
+        try:
+            async with asyncio.timeout(_STATE_READ_TIMEOUT_S):
+                task = await adapter.get_task(issue_number)
+        except Exception:  # noqa: BLE001 (each adapter raises its own error types; reported as unknown)
+            log.warning("rollback.state_read_failed", issue=issue_number, exc_info=True)
+            continue
+        if not isinstance(task.state, TaskState):
+            log.warning("rollback.state_not_recognized", issue=issue_number, state=repr(task.state))
+            continue
+        return task.state
+    return None
 
 
 def _emit_rollback_stranded_event(run_id: int, issue_number: str, reason: str) -> None:
@@ -745,7 +757,11 @@ async def _rollback_triage_labels(adapter: TaskAdapter, issue_number: str) -> bo
     removed = 0
     failed = False
     try:
-        task = await adapter.get_task(issue_number)
+        async with asyncio.timeout(_STATE_READ_TIMEOUT_S):
+            task = await adapter.get_task(issue_number)
+        if _is_protected_state(task.state):
+            log.info("rollback.skipped_protected_state", issue=issue_number, state=task.state.value)
+            return False
         agent_labels = [label for label in task.labels if label.startswith("agent:") and not is_on_hold([label])]
         for label in agent_labels:
             await adapter.remove_label(issue_number, label)
@@ -758,10 +774,39 @@ async def _rollback_triage_labels(adapter: TaskAdapter, issue_number: str) -> bo
     return removed > 0 and not failed
 
 
-async def _developer_rollback_target(
-    adapter: TaskAdapter, run_id: int, issue_number: str, pr_number: int | None, prior_state_raw: object
+def _is_protected_state(state: TaskState) -> bool:
+    """Whether *state* is one a failed run must not undo."""
+    from sova.adapters.base import TaskState
+
+    return state in (TaskState.HUMAN_ONLY, TaskState.NEEDS_SPEC, TaskState.ON_QA, TaskState.DONE)
+
+
+async def _rollback_start_state(
+    adapter: TaskAdapter, run_id: int, issue_number: str, recorded_state: TaskState | None
 ) -> TaskState | None:
-    """The state a failed developer run's issue goes back to, or None when the rollback must be skipped."""
+    """The issue's current state when a rollback may change it; None when it is unreadable or protected.
+
+    *recorded_state* is the state the run recorded before it moved the issue to in progress, None when it moved
+    nothing. An unreadable state after such a move is surfaced as a feed event.
+    """
+    from sova.adapters.base import TaskState
+
+    state = await _read_rollback_state(adapter, issue_number)
+    if state is None:
+        log.warning("rollback.skipped_state_unknown", run_id=run_id, issue=issue_number)
+        if recorded_state not in (None, TaskState.IN_PROGRESS):
+            _emit_rollback_stranded_event(run_id, issue_number, "the tracker state could not be read")
+        return None
+    if _is_protected_state(state):
+        log.info("rollback.skipped_protected_state", run_id=run_id, issue=issue_number, state=state.value)
+        return None
+    return state
+
+
+def _developer_rollback_target(
+    state: TaskState, run_id: int, issue_number: str, pr_number: int | None, prior_state_raw: object
+) -> TaskState | None:
+    """The state a failed developer run's issue, now in *state*, goes back to; None when the rollback is skipped."""
     from sova.adapters.base import TaskState
 
     if pr_number:
@@ -769,7 +814,7 @@ async def _developer_rollback_target(
     # Undo only the in-progress state this run set, by restoring the state recorded before the
     # transition. Nothing recorded means the run never moved the issue (a Gate 3 refusal, a Resume on
     # an issue already in progress): "restoring" researched would promote a triaged issue past
-    # research it never had. An unreadable state is unknown, not "not in progress".
+    # research it never had.
     prior_state = _parse_task_state(prior_state_raw)
     if prior_state is TaskState.IN_PROGRESS:
         log.info("rollback.skipped_already_in_progress", run_id=run_id, issue=issue_number)
@@ -779,30 +824,61 @@ async def _developer_rollback_target(
         # launch (so the label was never moved). Say so when the issue is nonetheless in progress,
         # rather than leave it without a word.
         log.info("rollback.skipped_no_prior_state", run_id=run_id, issue=issue_number)
-        if await _issue_in_progress(adapter, issue_number):
+        if state is TaskState.IN_PROGRESS:
             _emit_rollback_stranded_event(run_id, issue_number, "no tracker state was recorded before it started")
         return None
-    in_progress = await _issue_in_progress(adapter, issue_number)
-    if in_progress is None:
-        await asyncio.sleep(_STATE_READ_RETRY_DELAY_S)
-        in_progress = await _issue_in_progress(adapter, issue_number)
-    if in_progress is None:
-        log.warning("rollback.skipped_state_unknown", run_id=run_id, issue=issue_number)
-        _emit_rollback_stranded_event(run_id, issue_number, "the tracker state could not be read")
-        return None
-    if not in_progress:
+    if state is not TaskState.IN_PROGRESS:
         log.info("rollback.skipped_not_in_progress", run_id=run_id, issue=issue_number)
         return None
     return prior_state
+
+
+async def _load_rollback_run(run_id: int, project_dir: Path | None) -> tuple[str, str, int | None, str | None] | None:
+    """The run's ``(issue, role, pr, prior state)``; None when it has nothing to roll back."""
+    from sqlalchemy import select
+
+    from sova.db.models import TaskRun
+    from sova.runs.db import PRIOR_STATE_KEY
+
+    async with await get_session(project_dir=project_dir) as session:
+        task_run = await session.get(TaskRun, run_id)
+        if task_run is None:
+            return None
+
+        issue_number = task_run.issue_number
+        if not issue_number:
+            log.debug("rollback.no_issue", run_id=run_id)
+            return None
+
+        # Check for concurrent runs on the same issue
+        stmt = (
+            select(TaskRun.id)
+            .where(
+                TaskRun.issue_number == issue_number,
+                TaskRun.id != run_id,
+                TaskRun.status.notin_(TASK_RUN_TERMINAL),
+            )
+            .limit(1)
+        )
+        result = await session.execute(stmt)
+        if result.scalar_one_or_none() is not None:
+            log.info("rollback.skipped_concurrent_run", run_id=run_id, issue=issue_number)
+            return None
+
+        prior_state_raw = (task_run.assessment_json or {}).get(PRIOR_STATE_KEY)
+        return issue_number, task_run.role or "", task_run.pr_number, prior_state_raw
 
 
 async def rollback_issue_state(run_id: int, project_dir: Path | None = None) -> bool:
     """Roll back issue state on agent failure.
 
     Maps the failed agent's role to the appropriate prior state and calls
-    adapter.transition_state(). Skips rollback when:
+    adapter.transition_state_if(). Skips rollback when:
     - issue_number is missing (logs and returns)
     - Another non-terminal run exists for the same issue (concurrent work)
+    - The issue is human_only, needs_spec, on_qa or done, whatever the role: a person's call, or work past review,
+      that a failed run must not undo (transition_state() replaces every state label)
+    - The issue's state cannot be read (two bounded reads, logged as a warning)
     - GitHub API fails (logs warning, non-fatal)
 
     Special cases:
@@ -811,49 +887,22 @@ async def rollback_issue_state(run_id: int, project_dir: Path | None = None) -> 
     - Developer with PR: rolls back to in_review (not in_progress)
     - Developer without PR: restores the state the issue had before this run moved it to in progress
       (``PRIOR_STATE_KEY``), and only while the tracker still shows in progress. A run that recorded no prior
-      state (a Resume on an issue already in progress, a refused or force-started run that never moved it) and
-      an unreadable tracker state (read twice, then surfaced as a feed event) both leave the issue alone.
+      state (a Resume on an issue already in progress, a refused or force-started run that never moved it)
+      leaves the issue alone. An unreadable state after a recorded move is also surfaced as a feed event, since
+      the in-progress label may be left with no agent.
 
     Returns True only when it fully moved the issue (a state transition, or triage's removal of every agent label);
     every skip, a triage run with no label to remove, and every failure returns False, including a triage removal
     that failed partway (some labels removed, one left), so a caller never reports a rollback that did not finish.
     """
     try:
-        from sqlalchemy import select
-
         from sova.adapters import create_adapter
         from sova.adapters.base import TaskState
-        from sova.db.models import TaskRun
-        from sova.runs.db import PRIOR_STATE_KEY
 
-        async with await get_session(project_dir=project_dir) as session:
-            task_run = await session.get(TaskRun, run_id)
-            if task_run is None:
-                return False
-
-            issue_number = task_run.issue_number
-            if not issue_number:
-                log.debug("rollback.no_issue", run_id=run_id)
-                return False
-
-            role = task_run.role or ""
-            pr_number = task_run.pr_number
-            prior_state_raw = (task_run.assessment_json or {}).get(PRIOR_STATE_KEY)
-
-            # Check for concurrent runs on the same issue
-            stmt = (
-                select(TaskRun.id)
-                .where(
-                    TaskRun.issue_number == issue_number,
-                    TaskRun.id != run_id,
-                    TaskRun.status.notin_(TASK_RUN_TERMINAL),
-                )
-                .limit(1)
-            )
-            result = await session.execute(stmt)
-            if result.scalar_one_or_none() is not None:
-                log.info("rollback.skipped_concurrent_run", run_id=run_id, issue=issue_number)
-                return False
+        record = await _load_rollback_run(run_id, project_dir)
+        if record is None:
+            return False
+        issue_number, role, pr_number, prior_state_raw = record
 
         # Load adapter outside DB session (GitHub API calls)
         config = load_config(project_dir)
@@ -862,11 +911,6 @@ async def rollback_issue_state(run_id: int, project_dir: Path | None = None) -> 
         # Parse role for command variants
         role_clean = role.removeprefix("command:").removeprefix("/").split()[0]
 
-        # Special case: triage role removes all agent: labels except agent:on-hold,
-        # which a lead or /find-task set, never triage, so a failed run must not lift it
-        if role_clean == "triage":
-            return await _rollback_triage_labels(adapter, issue_number)
-
         # Map role to rollback state
         rollback_state_map = {
             "researcher": TaskState.TRIAGED,
@@ -874,20 +918,44 @@ async def rollback_issue_state(run_id: int, project_dir: Path | None = None) -> 
             "integrate-pr": TaskState.IN_REVIEW,
             "address-pr": TaskState.IN_REVIEW,
         }
-
-        # Developer maps to different states based on PR existence
-        if role_clean == "developer":
-            target_state = await _developer_rollback_target(adapter, run_id, issue_number, pr_number, prior_state_raw)
-            if target_state is None:
-                return False
-        else:
-            target_state = rollback_state_map.get(role_clean)
-
-        if target_state is None:
+        if role_clean not in rollback_state_map and role_clean not in ("triage", "developer"):
             log.debug("rollback.unknown_role", role=role, issue=issue_number)
             return False
 
-        await adapter.transition_state(issue_number, target_state)
+        # Only a developer run without a PR moves the issue to in progress, so only its record can strand one
+        recorded_state = _parse_task_state(prior_state_raw) if role_clean == "developer" and not pr_number else None
+        state = await _rollback_start_state(adapter, run_id, issue_number, recorded_state)
+        if state is None:
+            return False
+
+        # Special case: triage role removes all agent: labels except agent:on-hold,
+        # which a lead or /find-task set, never triage, so a failed run must not lift it
+        if role_clean == "triage":
+            return await _rollback_triage_labels(adapter, issue_number)
+
+        # Developer maps to different states based on PR existence
+        target_state = (
+            _developer_rollback_target(state, run_id, issue_number, pr_number, prior_state_raw)
+            if role_clean == "developer"
+            else rollback_state_map[role_clean]
+        )
+        if target_state is None:
+            return False
+
+        # The state read above may be out of date by now, so the write checks the issue again.
+        only_in_progress = role_clean == "developer" and not pr_number
+        task, moved = await adapter.transition_state_if(
+            issue_number,
+            target_state,
+            lambda current: (
+                not _is_protected_state(current.state)
+                and (not only_in_progress or current.state is TaskState.IN_PROGRESS)
+            ),
+            read_deadline=asyncio.get_running_loop().time() + _STATE_READ_TIMEOUT_S,
+        )
+        if not moved:
+            log.info("rollback.skipped_state_changed", run_id=run_id, issue=issue_number, state=task.state.value)
+            return False
         log.info("rollback.completed", run_id=run_id, issue=issue_number, target_state=target_state.value)
         return True
     except Exception:  # noqa: BLE001 (config load, DB read and tracker call each fail differently)
