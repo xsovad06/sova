@@ -384,6 +384,13 @@ CLOSING_KEYWORDS = r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)"
 CLOSING_SEPARATOR = r"\s*:?\s+"
 CLOSING_REFERENCE_PREFIX = rf"\b{CLOSING_KEYWORDS}{CLOSING_SEPARATOR}"
 CLOSES_RE = re.compile(rf"{CLOSING_REFERENCE_PREFIX}#(\d+)", re.IGNORECASE)
+# Every form GitHub closes on: ``#N``, ``owner/repo#N`` and the issue's URL. Read by closing_issue_refs() only:
+# CLOSES_RE feeds callers that act on a bare number in the PR's own repository, where another one's must not appear.
+_CLOSES_ANY_REPO_RE = re.compile(
+    rf"{CLOSING_REFERENCE_PREFIX}"
+    r"(?:(?P<repo>[\w.-]+/[\w.-]+)?#|https://github\.com/(?P<url_repo>[\w.-]+/[\w.-]+)/issues/)(?P<number>\d+)",
+    re.IGNORECASE,
+)
 
 # The issue number SOVA's own branches carry (``feat/issue-1354``); shared by the dashboard resolver and
 # resolve_linked_issue() so both break a multi-issue tie the same way.
@@ -435,6 +442,22 @@ class IssueLinks:
     part_of: tuple[str, ...]
 
 
+def _linkable_prose(body: str) -> str:
+    """*body* without its fenced blocks and code spans, where GitHub links nothing."""
+    return INLINE_CODE_RE.sub(" ", mask_fenced_blocks(body))
+
+
+def closing_issue_refs(body: str, *, repo: str) -> set[tuple[str, int]]:
+    """Every issue a closing keyword in *body* names, as ``(owner/repo, number)`` with the repository in lower case.
+
+    A bare ``#N`` belongs to *repo*, so ``Closes #5`` and ``Closes owner/repo#5`` are the same issue there.
+    """
+    return {
+        ((m["repo"] or m["url_repo"] or repo).lower(), int(m["number"]))
+        for m in _CLOSES_ANY_REPO_RE.finditer(_linkable_prose(body))
+    }
+
+
 def parse_issue_links(body: str) -> IssueLinks:
     """Split the issue references in a PR *body* into closing and "Part of" links.
 
@@ -450,7 +473,7 @@ def parse_issue_links(body: str) -> IssueLinks:
     phrase without linking has to put it in a code span or fenced block, or word it differently
     (for example "stays open" instead of "does not close #12").
     """
-    prose = INLINE_CODE_RE.sub(" ", mask_fenced_blocks(body))
+    prose = _linkable_prose(body)
     closes = tuple(dict.fromkeys(m.group(1) for m in CLOSES_RE.finditer(prose)))
     part_of_scope = extract_section(prose, "Issue") or prose
     part_of = tuple(

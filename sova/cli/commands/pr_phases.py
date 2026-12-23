@@ -50,13 +50,18 @@ class _Context:
 
 
 async def _context(project: Path | None) -> _Context:
+    from sova.git.pr_phases import PhaseError
     from sova.git.worktree import get_primary_worktree_root
     from sova.utils.gh import resolve_gh_env
 
     # A linked worktree has no sova.db, so read the primary checkout's config, as `sova linked-issues` does.
     root = project or await get_primary_worktree_root()
     config = load_config(root)
-    return _Context(root=root, config=config, env=await resolve_gh_env(config.github_user))
+    try:
+        env = await resolve_gh_env(config.github_user)
+    except OSError as exc:
+        raise PhaseError(f"Unable to start gh: {exc}") from exc
+    return _Context(root=root, config=config, env=env)
 
 
 def _run(coro: Awaitable[_T]) -> _T:

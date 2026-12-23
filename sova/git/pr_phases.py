@@ -27,7 +27,7 @@ from sova.git.pr import (
     update_pr_body,
 )
 from sova.utils.files import read_text_or_none
-from sova.utils.gh import TRUSTED_AUTHOR_ASSOCIATIONS, parse_issue_links
+from sova.utils.gh import TRUSTED_AUTHOR_ASSOCIATIONS, closing_issue_refs, parse_issue_links
 from sova.utils.shell import run
 
 if TYPE_CHECKING:
@@ -126,7 +126,10 @@ def bucket(check: CICheck) -> str:
 
 
 async def _gh(*args: str, env: dict[str, str] | None, cwd: Path | None = None) -> tuple[bool, str, str]:
-    result = await run("gh", *args, env=env, cwd=cwd)
+    try:
+        result = await run("gh", *args, env=env, cwd=cwd)
+    except OSError as exc:
+        raise PhaseError(f"Unable to start gh: {exc}") from exc
     return result.success, result.stdout, result.stderr
 
 
@@ -752,23 +755,27 @@ def _normalized_body(body: str) -> str:
 async def set_body(pr: int, body_file: Path, *, repo: str, env: dict[str, str] | None, github_user: str) -> Verdict:
     """Write *body_file* as PR *pr*'s body, then read it back (#1724).
 
-    Refuses before any write when the file is missing, unreadable or empty, or when the new body drops a closing
-    reference the current body has. An unreadable current body raises :class:`PhaseError`, never reads as "": an
-    empty current body would disable the closing check, the hole PR #1715 lost its issue link through.
+    Refuses before any write when the file is missing, unreadable, empty or holds a NUL character (no process
+    argument can carry one), or when the new body drops a closing reference the current body has, in any repository.
+    An unreadable current body raises :class:`PhaseError`, never reads as "": an empty current body would disable the
+    closing check, the hole PR #1715 lost its issue link through.
     """
     body = read_text_or_none(body_file)
     if body is None:
         return Verdict("BODY_FILE_INVALID", f"{body_file} is missing or not readable UTF-8 text")
     if not body.strip():
         return Verdict("BODY_FILE_INVALID", f"{body_file} is empty")
+    if "\0" in body:
+        return Verdict("BODY_FILE_INVALID", f"{body_file} contains a NUL character")
     current = str((await pr_view(pr, "body", repo=repo, env=env)).get("body") or "")
-    dropped = sorted(set(parse_issue_links(current).closes) - set(parse_issue_links(body).closes), key=int)
+    dropped = sorted(closing_issue_refs(current, repo=repo) - closing_issue_refs(body, repo=repo))
     if dropped:
-        refs = ", ".join(f"#{number}" for number in dropped)
+        own = repo.lower()
+        refs = ", ".join(f"#{number}" if name == own else f"{name}#{number}" for name, number in dropped)
         return Verdict("CLOSING_LINK_DROPPED", f"the new body no longer closes {refs}: nothing written")
     try:
         await update_pr_body(pr, body=body, repo=repo, github_user=github_user)
-    except RuntimeError as exc:
+    except (RuntimeError, OSError) as exc:  # OSError: gh did not start, e.g. the body exceeds the argument limit
         return Verdict("WRITE_FAILED", " ".join(str(exc).split()))
     try:
         written = str((await pr_view(pr, "body", repo=repo, env=env)).get("body") or "")
