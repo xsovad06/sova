@@ -665,6 +665,7 @@ async def _finish_address(
             patch("sova.adapters.create_adapter", return_value=writes.adapter),
             patch("sova.cli.commands.finish_address._unpushed", new=AsyncMock(return_value=False)),
             patch("sova.cli.commands.finish_address._pr_branch", new=AsyncMock(return_value="feat/x")),
+            patch("sova.cli.commands.finish_address._pr_base", new=AsyncMock(return_value="main")),
             patch(
                 "sova.cli.commands.finish_address._listing_path",
                 new=AsyncMock(return_value=project / "sova-findings.json"),

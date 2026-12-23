@@ -29,6 +29,7 @@ from sova.dashboard.services.work_item_service import (
     _index_prs_by_issue,
     _index_running_agents,
     _issues_linked_by_prs,
+    _ItemSettings,
     _jira_project_prs,
     _load_graph_or_none,
     _parse_issue_number,
@@ -1121,8 +1122,26 @@ class TestResolveNextAction:
         """The all-green default only matches the final rule, so every earlier rule is listed."""
         resolution = resolve_next_action(_facts())
         assert resolution.state == WorkItemState.PR_READY_TO_MERGE
-        assert resolution.reason_chain[-1] == "ready_to_merge"
-        assert len(resolution.reason_chain) == 17
+        assert resolution.reason_chain == (
+            "agent_running",
+            "merged",
+            "owned_by_other",
+            "conflicting",
+            "draft",
+            "ci_failed",
+            "ci_running",
+            "review_history_unresolved",
+            "review_budget_exhausted",
+            "sova_standing_changes",
+            "sova_verdict_stale",
+            "external_changes_or_unresolved_threads",
+            "sova_verdict_addressed",
+            "no_sova_review",
+            "bot_rereview_pending",
+            "final_fix_pass",
+            "merge_blocked_by_github",
+            "ready_to_merge",
+        )
 
     def test_resolution_is_frozen(self) -> None:
         resolution = resolve_next_action(_facts())
@@ -2333,7 +2352,7 @@ class TestAppendStandalonePrItems:
         prs = [{"number": 300, "linked_issue": None, "computed_state": "approved", "state": "OPEN"}]
         verdicts = {"pr:300": {"has_sova_review": False, "verdict": None, "finding_count": 0, "reviewed_at": None}}
         _append_standalone_pr_items(
-            items, prs, set(), {}, {}, verdicts_by_issue=verdicts, external_reviews_enabled=True
+            items, prs, set(), {}, {}, verdicts_by_issue=verdicts, settings=_ItemSettings(external_reviews_enabled=True)
         )
         assert len(items) == 1
         assert items[0]["state"] == "pr_sova_pending"
@@ -2344,7 +2363,13 @@ class TestAppendStandalonePrItems:
         prs = [{"number": 400, "linked_issue": None, "computed_state": "approved", "state": "OPEN"}]
         verdicts = {"pr:400": {"has_sova_review": False, "verdict": None, "finding_count": 0, "reviewed_at": None}}
         _append_standalone_pr_items(
-            items, prs, set(), {}, {}, verdicts_by_issue=verdicts, external_reviews_enabled=False
+            items,
+            prs,
+            set(),
+            {},
+            {},
+            verdicts_by_issue=verdicts,
+            settings=_ItemSettings(external_reviews_enabled=False),
         )
         assert len(items) == 1
         assert items[0]["state"] == "pr_awaiting_review"

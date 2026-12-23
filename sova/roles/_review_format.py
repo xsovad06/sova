@@ -15,11 +15,19 @@ from sova.utils.review_markers import (
     INLINE_COMMENT_STUB,
     SHA_RE,
     SOVA_INCOMPLETE_REVIEW_MARKER,
+    SOVA_PARTIAL_REVIEW_MARKER,
+    advisory_marker,
 )
 
 _SEVERITY_CRITICAL = 7
 _SEVERITY_HIGH = 5
 _SEVERITY_MEDIUM = 3
+
+# Opens a finding whose quoted evidence the review was not shown (``verify_evidence()``).
+UNVERIFIED_EVIDENCE_PREFIX = "[Unverified: the cited code is not in the diff or context the review was shown] "
+
+# Findings no fix cycle can act on: a human approves a protected path, a re-run closes a review gap.
+_NON_ACTIONABLE_CATEGORIES = frozenset({"protected-path", INCOMPLETE_REVIEW_CATEGORY})
 
 
 def clamp_severity(severity: int) -> int:
@@ -174,6 +182,14 @@ def format_review_body(
     lines = [f"<!-- sova-review: {verdict.lower()}{sha_suffix} -->"]
     if rerun_pending or (blocking and all(f.get("category") == INCOMPLETE_REVIEW_CATEGORY for f in blocking)):
         lines.append(SOVA_INCOMPLETE_REVIEW_MARKER)
+    if any(f.get("category") == INCOMPLETE_REVIEW_CATEGORY for f in findings):
+        lines.append(SOVA_PARTIAL_REVIEW_MARKER)
+    if verdict == "APPROVE":
+        fixable = [f for f in advisory if f.get("category") not in _NON_ACTIONABLE_CATEGORIES]
+        # An evidence-rejected finding is a human's call, and a final pass would take on every finding.
+        rejected = any(str(f.get("description", "")).startswith(UNVERIFIED_EVIDENCE_PREFIX) for f in findings)
+        if fixable and not rejected:
+            lines.append(advisory_marker(len(fixable)))
     lines.extend(["", f"## Review: {verdict}", ""])
 
     effective_summary = (summary or "").strip() or "Review of changes."

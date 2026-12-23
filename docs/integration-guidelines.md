@@ -46,6 +46,17 @@ The GitHub adapter centralizes this in a private `_gh()` method so every call in
 
 `post_pr_review()` sends JSON via stdin (`--input -`). If inline comments fail (422), retries body-only. GitHub returns 422 for `APPROVE`/`REQUEST_CHANGES` on own PRs; fall back to `event=COMMENT`.
 
+**SOVA's review markers**: hidden comments in a review body SOVA's own login posted (`sova/utils/review_markers.py`); a marker from any other login is ignored, and an older marker without the optional parts still parses.
+
+| Marker | Meaning |
+|--------|---------|
+| `sova-review: <verdict> sha=<head>` | The verdict and the commit it reviewed |
+| `sova-review-incomplete` | Part of the diff was not reviewed |
+| `sova-review-partial` | Files went unread, whatever else blocks: no re-review takes this commit as reviewed |
+| `sova-review-advisory: <N>` | An approval that recorded N advisory findings, which `review.final_fix_pass` sends to one address cycle |
+| `sova-addressed: sha=<head>` | One completed address cycle |
+| `sova-addressed-lines: <N>` | Under it, how much of the PR's own patch the cycle changed; left out when that could not be read or the round left work open, so neither is taken for a small pass |
+
 ### GraphQL
 
 Used for Projects V2 board operations via `gh api graphql -f query=...`. Board metadata is cached in `_board_meta` to avoid repeated fetches.

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -52,6 +53,7 @@ from sova.adapters.review_threads import (
 from sova.adapters.review_threads import _is_sova_reply as is_sova_reply
 from sova.cli.app import app
 from sova.config.models import ProjectConfig
+from sova.git.diff import PatchUnreadable
 from sova.git.head_ci import (
     FAILING,
     NO_CHECKS,
@@ -71,7 +73,7 @@ from sova.utils.review_markers import (
     parse_declined_closed,
     parse_handled_refs,
 )
-from tests.process_fakes import FakeGh
+from tests.process_fakes import FakeGh, git
 
 _HEAD = "892372e3512475e42638ffe7cab9a14d0734a2b5"
 _ME = "me"  # the login SOVA writes as in these tests (github_user)
@@ -790,6 +792,7 @@ def cli_env():
         patch("sova.adapters.create_adapter", return_value=_adapter()),
         patch(f"{_CLI}._unpushed", new=AsyncMock(return_value=False)),
         patch(f"{_CLI}._pr_branch", new=AsyncMock(return_value="feat/x")),
+        patch(f"{_CLI}._pr_base", new=AsyncMock(return_value="main")),
     ):
         yield snapshot, apply
 
@@ -1906,6 +1909,28 @@ class TestFinishAddressWaitCiDismissal:
         assert _json(result.stdout)["dismissed"] == [20]
         run.assert_awaited_once()
 
+    def test_the_dismissal_applies_the_changed_file_rule(self, tmp_path: Path, cli_env, git_project: Path) -> None:
+        """#1736: a claim phase 1 left open for citing an unchanged file stays unverified in the second phase."""
+        start = _commit_round_start(git_project)
+        head = _commit_change(git_project, "other.py")
+        cli_env[0].return_value = self._bot_snapshot(thread_open=True)
+        args = ["finish-address", "7", "-p", str(git_project)]
+        with patch("sova.git.pr.get_pr_head_sha", new=AsyncMock(return_value=start)):
+            assert runner.invoke(app, [*args, "--list", "--start"]).exit_code == 0
+        path = _write(tmp_path, [{**_entry("thread:T1", head), "evidence": "a.py:3 checks it"}])
+        with (
+            patch("sova.git.pr.get_pr_head_sha", new=AsyncMock(return_value=head)),
+            patch("sova.git.head_ci.wait_for_head_ci", new=AsyncMock(return_value=HeadCiState(PASSING))),
+            patch("sova.adapters.review_threads.dismiss_verified_reviews", new=AsyncMock()) as dismiss,
+        ):
+            dismiss.return_value = MagicMock(dismissed=[], kept=[], failed=[])
+            result = runner.invoke(app, [*args, "--wait-ci", "--dispositions", str(path), "--allow-dismiss", "20"])
+
+        assert result.exit_code == 0, result.output
+        assert dismiss.await_args.kwargs["pending"] == {
+            "thread:T1": "the cited file did not change in this cycle: re-assess"
+        }
+
     def test_a_thread_a_person_closed_keeps_the_review_despite_a_fixed_disposition(
         self, tmp_path: Path, cli_env
     ) -> None:
@@ -1936,6 +1961,22 @@ class TestFinishAddressWaitCiDismissal:
 # ---------------------------------------------------------------------------
 
 
+def _commit_change(root: Path, name: str) -> str:
+    """Commit a new line in ``name`` and return the commit."""
+    with (root / name).open("a", encoding="utf-8") as handle:
+        handle.write("line\n")
+    git(root, "add", name)
+    git(root, "commit", "-q", "-m", f"chore(core): {name}")
+    return git(root, "rev-parse", "HEAD").strip()
+
+
+def _commit_round_start(root: Path) -> str:
+    """A PR branch over ``origin/main`` with one commit; return it."""
+    git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(root, "checkout", "-q", "-b", "feat/x")
+    return _commit_change(root, "feature.py")
+
+
 @pytest.fixture
 def gh_project(git_project: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A real git project whose config names ``owner/repo`` and no GitHub user (so ``gh`` runs unscoped)."""
@@ -1944,8 +1985,10 @@ def gh_project(git_project: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return git_project
 
 
-def _script_pr(fake_gh: FakeGh, *, threads: list[dict], reviews: list[dict], comments: tuple[dict, ...] = ()) -> None:
-    fake_gh.respond_json("pr", "view", "7", "headRefOid", payload={"headRefOid": _HEAD})
+def _script_pr(
+    fake_gh: FakeGh, *, threads: list[dict], reviews: list[dict], comments: tuple[dict, ...] = (), head: str = _HEAD
+) -> None:
+    fake_gh.respond_json("pr", "view", "7", "headRefOid", payload={"headRefOid": head})
     fake_gh.respond("--paginate", "pulls/7/reviews", stdout="".join(json.dumps(r) + "\n" for r in reviews))
     fake_gh.respond("--paginate", "issues/7/comments", stdout="".join(json.dumps(c) + "\n" for c in comments))
     page = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": threads}
@@ -1955,8 +1998,8 @@ def _script_pr(fake_gh: FakeGh, *, threads: list[dict], reviews: list[dict], com
     fake_gh.respond("graphql", "addPullRequestReviewThreadReply", stdout="{}")
     fake_gh.respond("graphql", "resolveReviewThread", stdout="{}")
     running = {"name": "test", "status": "in_progress", "conclusion": None}
-    fake_gh.respond_json(f"commits/{_HEAD}/check-runs", payload={"total_count": 1, "check_runs": [running]})
-    fake_gh.respond_json(f"commits/{_HEAD}/status", payload={"total_count": 0, "statuses": []})
+    fake_gh.respond_json(f"commits/{head}/check-runs", payload={"total_count": 1, "check_runs": [running]})
+    fake_gh.respond_json(f"commits/{head}/status", payload={"total_count": 0, "statuses": []})
     fake_gh.respond("pulls/7/reviews", "--input", stdout="{}")
 
 
@@ -2017,6 +2060,150 @@ class TestFinishAddressThroughGh:
         assert [(r["ref"], r["kind"], r["reason"]) for r in data["remaining"]] == [("thread:T1", "pending", reason)]
         assert not fake_gh.called_with("addPullRequestReviewThreadReply")
         assert not fake_gh.called_with("resolveReviewThread")
+
+    @pytest.mark.parametrize("record_start", [True, False])
+    def test_a_fixed_claim_citing_an_unchanged_file_stays_open(
+        self, gh_project: Path, fake_gh: FakeGh, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_start: bool
+    ) -> None:
+        """#1736: the command route applies the changed-file rule from the head the round started on."""
+        monkeypatch.setenv("SOVA_GITHUB_USER", _ME)  # SOVA's own marker sizes the round
+        marked = _commit_round_start(gh_project)
+        start = _commit_change(gh_project, "a.py")  # a teammate's push after SOVA's marker
+        head = _commit_change(gh_project, "b.py")  # this round's push
+        reviews = [_review(30, _ME, f"<!-- sova-addressed: sha={marked} -->", state="COMMENTED")]
+        reviews[0]["submitted_at"] = "2026-01-01T00:00:00Z"
+        threads = [_thread("T1"), _thread("T2", path="b.py", body="other")]
+        args = ["finish-address", "7", "--project", str(gh_project)]
+        _script_pr(fake_gh, threads=threads, reviews=reviews, head=start)
+        listing = [*args, "--list", *(["--start"] if record_start else [])]
+        assert runner.invoke(app, listing).exit_code == 0
+        fake_gh.reset()
+        _script_pr(fake_gh, threads=threads, reviews=reviews, head=head)
+        assert runner.invoke(app, [*args, "--list"]).exit_code == 0
+        entries = [
+            {**_entry("thread:T1", head), "evidence": "a.py:3 checks it"},
+            {**_entry("thread:T2", head), "evidence": "b.py:3 checks it"},
+        ]
+
+        result = runner.invoke(app, [*args, "--dispositions", str(_write(tmp_path, entries))])
+
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.stdout)
+        summary = fake_gh.inputs("pulls/7/reviews")[0]
+        assert f"<!-- sova-addressed: sha={head} -->" in summary
+        if record_start:
+            assert [h["ref"] for h in data["handled"]] == ["thread:T2"]
+            assert [(r["ref"], r["reason"]) for r in data["remaining"]] == [
+                ("thread:T1", "the cited file did not change in this cycle: re-assess")
+            ]
+            # Work left open: no size, so the round is never taken for a small final pass.
+            assert "sova-addressed-lines" not in summary
+        else:
+            # No recorded start: the round's change is unreadable, never "nothing changed", so the rule is skipped.
+            assert {h["ref"] for h in data["handled"]} == {"thread:T1", "thread:T2"}
+            # The size is measured from SOVA's own marker, not from the start: a.py and b.py, one line each.
+            assert "<!-- sova-addressed-lines: 2 -->" in summary
+
+    def test_a_start_that_cannot_be_recorded_fails_and_leaves_no_earlier_one(
+        self, gh_project: Path, fake_gh: FakeGh
+    ) -> None:
+        record = gh_project / ".git" / "sova-round-7.json"
+        args = ["finish-address", "7", "--list", "--start", "--project", str(gh_project)]
+        _script_pr(fake_gh, threads=[], reviews=[])
+        assert runner.invoke(app, args).exit_code == 0
+        assert record.exists()
+        write_text = Path.write_text
+
+        def refuse_the_record(path: Path, *a: object, **kw: object) -> int:
+            if path.name == record.name:
+                raise OSError("disk full")
+            return write_text(path, *a, **kw)
+
+        with patch.object(Path, "write_text", refuse_the_record):
+            result = runner.invoke(app, args)
+
+        assert result.exit_code == 1
+        assert json.loads(result.stdout)["error"] == "start_unrecorded"
+        assert not record.exists()
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+    def test_a_start_that_can_neither_be_replaced_nor_removed_is_not_trusted(
+        self, gh_project: Path, fake_gh: FakeGh, tmp_path: Path
+    ) -> None:
+        start = _commit_round_start(gh_project)
+        args = ["finish-address", "7", "--project", str(gh_project)]
+        threads = [_thread("T1", path="b.py")]
+        _script_pr(fake_gh, threads=threads, reviews=[], head=start)
+        assert runner.invoke(app, [*args, "--list", "--start"]).exit_code == 0
+        head = _commit_change(gh_project, "b.py")
+        fake_gh.reset()
+        _script_pr(fake_gh, threads=threads, reviews=[], head=head)
+        git_dir = gh_project / ".git"
+        record = git_dir / "sova-round-7.json"
+        entry = {**_entry("thread:T1", head), "evidence": "a.py:1 checks it"}
+        record.chmod(0o400)
+        git_dir.chmod(0o500)
+        try:
+            failed = runner.invoke(app, [*args, "--list", "--start"])
+            assert runner.invoke(app, [*args, "--list"]).exit_code == 0
+            result = runner.invoke(app, [*args, "--dispositions", str(_write(tmp_path, [entry]))])
+        finally:
+            git_dir.chmod(0o700)
+            record.chmod(0o600)
+
+        assert failed.exit_code == 1
+        assert record.exists()
+        assert result.exit_code == 0, result.output
+        assert [h["ref"] for h in json.loads(result.stdout)["handled"]] == ["thread:T1"]
+
+    def test_a_start_applied_to_another_head_is_not_reused(
+        self, gh_project: Path, fake_gh: FakeGh, tmp_path: Path
+    ) -> None:
+        start = _commit_round_start(gh_project)
+        args = ["finish-address", "7", "--project", str(gh_project)]
+        threads = [_thread("T1", path="b.py")]
+        _script_pr(fake_gh, threads=threads, reviews=[], head=start)
+        assert runner.invoke(app, [*args, "--list", "--start"]).exit_code == 0
+        assert runner.invoke(app, [*args, "--dispositions", str(_write(tmp_path, []))]).exit_code == 0
+        head = _commit_change(gh_project, "b.py")
+        fake_gh.reset()
+        _script_pr(fake_gh, threads=threads, reviews=[], head=head)
+        assert runner.invoke(app, [*args, "--list"]).exit_code == 0
+        entry = {**_entry("thread:T1", head), "evidence": "a.py:1 checks it"}
+
+        result = runner.invoke(app, [*args, "--dispositions", str(_write(tmp_path, [entry]))])
+
+        assert result.exit_code == 0, result.output
+        assert [h["ref"] for h in json.loads(result.stdout)["handled"]] == ["thread:T1"]
+
+    def test_the_cycle_is_compared_against_the_pr_base_branch(
+        self, gh_project: Path, fake_gh: FakeGh, tmp_path: Path
+    ) -> None:
+        start = _commit_round_start(gh_project)
+        args = ["finish-address", "7", "--project", str(gh_project)]
+        _script_pr(fake_gh, threads=[_thread("T1")], reviews=[], head=start)
+        fake_gh.respond_json("pr", "view", "7", "baseRefName", payload={"baseRefName": "release"})
+        assert runner.invoke(app, [*args, "--list", "--start"]).exit_code == 0
+
+        with patch(
+            "sova.cli.commands.finish_address.compare_pr_patches",
+            new=AsyncMock(return_value=PatchUnreadable("x")),
+        ) as compare:
+            result = runner.invoke(app, [*args, "--dispositions", str(_write(tmp_path, []))])
+
+        assert result.exit_code == 0, result.output
+        assert compare.await_args.args == (gh_project.resolve(), "origin/release", start, start)
+
+    def test_start_needs_list(self, gh_project: Path, tmp_path: Path) -> None:
+        path = _write(tmp_path, [])
+
+        result = runner.invoke(
+            app, ["finish-address", "7", "--start", "--dispositions", str(path), "--project", str(gh_project)]
+        )
+
+        assert result.exit_code == 2
+        assert "--start needs --list" in result.output
+        assert not (gh_project / ".git" / "sova-round-7.json").exists()
 
     def test_dispositions_without_a_listing_are_pending(
         self, gh_project: Path, fake_gh: FakeGh, tmp_path: Path
@@ -2991,6 +3178,8 @@ class TestDecisionEvidenceAndTreeChanges:
             ("verified and/or checked", False),
             ("looks fine.Done", False),
             ("sova/adapters/ guard added", True),
+            ("/home/u/proj/.claude/worktrees/issue-12/sova/x.py: guard added", True),
+            ("~/proj/a.py:3 checks it", True),
         ],
     )
     def test_verified_evidence_must_name_a_file_test_or_commit(self, evidence: str, ok: bool) -> None:

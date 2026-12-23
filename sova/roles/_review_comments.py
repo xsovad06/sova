@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from sova.adapters.base import Task
+from sova.git.diff import PatchChanges, PatchUnreadable
 from sova.llm.errors import (
     BillingError,
     ConfigurationError,
@@ -28,8 +29,10 @@ from sova.llm.guard import PromptInjectionError
 from sova.llm.models import LLMResult
 from sova.llm.payload import trim_payload
 from sova.roles._review_format import (
+    _NON_ACTIONABLE_CATEGORIES,
     _SEVERITY_CRITICAL,
     _SEVERITY_MEDIUM,
+    UNVERIFIED_EVIDENCE_PREFIX,
     clamp_severity,
     format_from_data,
     format_review_body,
@@ -78,9 +81,6 @@ def _extract_spec_sections(raw_content: str) -> dict[str, str]:
     return sections
 
 
-_NON_ACTIONABLE_CATEGORIES = frozenset({"protected-path", INCOMPLETE_REVIEW_CATEGORY})
-
-
 @dataclass
 class ReviewFinding:
     """A single finding from the code review."""
@@ -116,10 +116,23 @@ class ReviewResult:
     # a head): the posted body then parks the PR and the handoff re-runs the review, so no fix cycle runs
     # on half a review.
     rerun_pending: bool = False
+    # Set before the handoff when review.final_fix_pass routes this approval's advisory findings to one address
+    # cycle (``ReviewerRole._final_pass_due``).
+    final_pass: bool = False
 
     @property
     def actionable(self) -> list[ReviewFinding]:
         return [f for f in self.findings if f.category not in _NON_ACTIONABLE_CATEGORIES]
+
+    @property
+    def fixable(self) -> list[ReviewFinding]:
+        """The findings a final fix pass may take on: none when :func:`verify_evidence` rejected one.
+
+        The address cycle reads every finding of the review (its comments and body entries), and a rejected one is a
+        human's call.
+        """
+        rejected = any(f.description.startswith(UNVERIFIED_EVIDENCE_PREFIX) for f in self.findings)
+        return [] if rejected else self.actionable
 
     @property
     def verdict_findings(self) -> list[ReviewFinding]:
@@ -641,7 +654,6 @@ def _findings_from_data(data: dict) -> list[ReviewFinding]:
 
 _DIFF_LINE_MARKER_RE = re.compile(r"^[+-]", re.MULTILINE)
 _WHITESPACE_RE = re.compile(r"\s+")
-UNVERIFIED_EVIDENCE_PREFIX = "[Unverified: the cited code is not in the diff or context the review was shown] "
 
 
 def _normalize_code(text: str) -> str:
@@ -680,6 +692,45 @@ def verify_evidence(findings: list[ReviewFinding], shown: str, revise_at: int) -
         finding.description = UNVERIFIED_EVIDENCE_PREFIX + finding.description
         kept.append(finding)
     return kept
+
+
+UNCHANGED_CODE_PREFIX = "[Advisory: the code is unchanged since the previous review round] "
+# Never lowered for sitting on unchanged code: a gap in the review, a protected path or an unmet criterion stays.
+_LOWERING_EXEMPT_CATEGORIES = _NON_ACTIONABLE_CATEGORIES | {CRITERIA_CATEGORY}
+
+
+def lower_unchanged_findings(
+    findings: list[ReviewFinding], changes: PatchChanges | PatchUnreadable, *, revise_at: int, block_at: int
+) -> int:
+    """Record a re-review's blocking finding on code unchanged since the previous round as advisory; returns how many.
+
+    Runs after :func:`verify_evidence`, in code rather than in the prompt, so a model that scores a finding higher
+    to pass the threshold is caught. A finding counts as on changed code when its file's patch changed and it sits
+    within ``NEAR_CHANGE_LINES`` of a changed line (any line of that file when it names none). It drops to
+    ``revise_at - 1``, labelled, the convention verify_evidence() uses. A finding at or above ``block_at``, an
+    exempt category, or a ``revise_at`` of 1 (no advisory severity) keeps its severity, and an unreadable
+    comparison lowers nothing.
+    """
+    if isinstance(changes, PatchUnreadable):
+        log.info("reviewer.unchanged_code_check_skipped", reason=changes.reason)
+        return 0
+    if revise_at <= 1:
+        return 0
+    lowered = 0
+    for finding in findings:
+        severity = clamp_severity(finding.severity)
+        if severity < revise_at or severity >= block_at or finding.category in _LOWERING_EXEMPT_CATEGORIES:
+            continue
+        if not (finding.file or "").strip():
+            log.info("reviewer.finding_without_a_path_kept", severity=severity)
+            continue
+        if changes.near_change(finding.file, finding.line):
+            continue
+        log.info("reviewer.finding_on_unchanged_code", file=finding.file, line=finding.line, severity=severity)
+        finding.severity = revise_at - 1
+        finding.description = UNCHANGED_CODE_PREFIX + finding.description
+        lowered += 1
+    return lowered
 
 
 def _is_review_payload(data: dict) -> bool:

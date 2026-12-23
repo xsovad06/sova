@@ -24,8 +24,9 @@ SOVA has four main components:
 - `roles/`: AgentRole ABC with 6 implementations: triage, researcher, developer, reviewer, custom, planner
 - `roles/custom.py` (CustomRole): executes user-defined DAG workflows via DAGExecutor
 - `roles/dispatcher.py`: routes tasks to appropriate roles based on state; `get_role_async()` falls back to DB lookup for custom roles
-- **Role chaining**: Developer -> Reviewer -> Developer handoff chain runs autonomously by default via `HandoffAction.auto_execute` (budget below); both auto-spawn directions (`pipeline.auto_handoff`, `pipeline.auto_address_review`) are configurable in `sova.toml`. Issue stays `IN_REVIEW` until a human merges via `/integrate-pr` (full entry: docs/architecture-deep-dive.md).
-- **Address-review budget is a resolver state, not a separate gate**: `resolve_next_action()`'s `review_budget_exhausted` rule compares completed `sova-addressed` cycles against `pipeline.max_address_review_cycles` (default 3, 0=unlimited) ahead of every verdict- and thread-based rule (conflict, draft and red or pending CI still win), resolves an over-budget PR to `PR_REVIEW_EXHAUSTED` with Integrate, and holds it (never Integrate) on an unreadable history or a pending bot re-review (full entry: docs/architecture-deep-dive.md).
+- **Role chaining**: Developer -> Reviewer -> Developer runs autonomously by default (budget below, toggles under Handoff system). Issue stays `IN_REVIEW` until a human merges via `/integrate-pr` (full entry: docs/architecture-deep-dive.md).
+- **Address-review budget is a resolver state, not a separate gate**: `resolve_next_action()`'s `review_budget_exhausted` rule compares completed `sova-addressed` cycles against `pipeline.max_address_review_cycles` ahead of every verdict- and thread-based rule (conflict, draft and red or pending CI still win), resolves an over-budget PR to `PR_REVIEW_EXHAUSTED` with Integrate, and holds it on an unreadable history or a pending bot re-review (full entry: docs/architecture-deep-dive.md).
+- **A re-review judges only what changed**; a claimed fix must name a changed file, and `review.final_fix_pass` fixes an approval's advisory findings once (full entry: docs/architecture-deep-dive.md).
 - **Step gate checks (two-phase)**: a fast structural `validate_output()` (`validation.gate_timeout`), then an optional heavyweight `verify_output()` (only `ValidateStep` overrides it). `validate_output()` checks every form of change (unstaged, staged, commits ahead of base, untracked); a step with no artefact sets `BaseStep.no_artifact`, else the base gate fails (full entry: docs/architecture-deep-dive.md).
 - **Context persistence at step boundaries**: `_sync_task_run_context()` persists `worktree_path`, `branch_name` and `pr_number` to the TaskRun after every step, so resume can restore them (full entry: docs/architecture-deep-dive.md).
 
@@ -109,8 +110,7 @@ The project's full name is **SOVA** (Software Orchestration Via Agents).
 
 ## Development Workflow
 - `Makefile` at repo root provides all development targets
-- `make serve`: start dashboard
-- `make check`: lint + test (CI-equivalent)
+- `make check`: lint + test
 - `make test`: bash (shellcheck + invariant --help) + python (pytest)
 - `make lint`: shellcheck + ruff + `lint-js` (static JS and inline template scripts) + `lint-tree` (whole-tree `no-double-dash`, `file-encoding` and `logger-name` scans, also CI's Static Checks job, not in pytest) + `lint-imports` (layers contract; full entry: docs/architecture-deep-dive.md, "Target layout")
 - `make format`: ruff auto-format

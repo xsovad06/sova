@@ -651,6 +651,22 @@ REGISTRY: list[SettingMeta] = [
         "number",
     ),
     SettingMeta(
+        "review.final_fix_pass",
+        "Final fix pass",
+        "An approving review with advisory findings runs one address cycle to fix them. A pass within "
+        "Final fix pass max lines then goes to Integrate without a re-review; a larger one is re-reviewed",
+        "review",
+        "boolean",
+    ),
+    SettingMeta(
+        "review.final_fix_pass_max_lines",
+        "Final fix pass max lines",
+        "The most lines (added plus removed in the PR's own patch) a final fix pass may change and still go "
+        "to Integrate without a re-review. 0 re-reviews every pass that changed a line",
+        "review",
+        "number",
+    ),
+    SettingMeta(
         "review.protected_paths",
         "Protected paths",
         "File path prefixes requiring human approval (e.g. .github/, deploy/, CODEOWNERS). "

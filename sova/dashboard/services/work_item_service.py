@@ -47,6 +47,7 @@ from sova.work.state import (
     build_action,
     compute_work_item_resolution,
     describe_reason_chain,
+    final_fix_pass_limit,
     get_actions,
     run_action,
     sort_items,
@@ -665,6 +666,7 @@ def _build_task_item(
     github_user: str = "",
     compare_assignees: bool = True,
     linked_by_open_pr: bool = False,
+    final_fix_pass_max_lines: int | None = None,
 ) -> dict:
     """Build a work item from a queue task and its linked PR/handoff/agent.
 
@@ -684,6 +686,7 @@ def _build_task_item(
         sova_verdict=sova_verdict if pr_data else None,
         external_reviews_enabled=external_reviews_enabled,
         max_address_cycles=max_address_cycles,
+        final_fix_pass_max_lines=final_fix_pass_max_lines,
         closed_pr_number=closed_pr_number,
         # "No PR exists" needs proof: the open-PR list was read and no PR links the issue (a PR's second linked
         # issue too), and the run history was read and holds no run or handoff (an agent's own record of one).
@@ -769,6 +772,7 @@ def _build_pr_item(
     external_reviews_enabled: bool = True,
     max_address_cycles: int = 0,
     github_user: str = "",
+    final_fix_pass_max_lines: int | None = None,
 ) -> dict:
     """Build a work item from a standalone or unlinked PR."""
     resolution, facts = compute_work_item_resolution(
@@ -778,6 +782,7 @@ def _build_pr_item(
         sova_verdict=sova_verdict,
         external_reviews_enabled=external_reviews_enabled,
         max_address_cycles=max_address_cycles,
+        final_fix_pass_max_lines=final_fix_pass_max_lines,
     )
     state = resolution.state
     reason_chain = _reason_chain_payload(resolution, facts)
@@ -837,10 +842,8 @@ def _append_standalone_pr_items(
     jira_base_url: str = "",
     is_jira: bool = False,
     *,
-    external_reviews_enabled: bool = True,
-    max_address_cycles: int = 0,
     jira_tickets: dict[str, Task] | None = None,
-    github_user: str = "",
+    settings: _ItemSettings | None = None,
 ) -> None:
     """Add work items for PRs not already covered by a queue task.
 
@@ -848,6 +851,7 @@ def _append_standalone_pr_items(
     graph's copy, else ``jira_tickets`` (looked up by key, see ``jira_ticket_service``). Only a row neither
     resolves keeps its PR-label priority.
     """
+    settings = settings if settings is not None else _ItemSettings()
     for pr in prs:
         issue_num = str(pr.get("linked_issue", "")) if pr.get("linked_issue") else None
         if issue_num and issue_num in linked_issue_numbers:
@@ -870,9 +874,10 @@ def _append_standalone_pr_items(
             handoff,
             issue_num,
             sova_verdict=verdict,
-            external_reviews_enabled=external_reviews_enabled,
-            max_address_cycles=max_address_cycles,
-            github_user=github_user,
+            external_reviews_enabled=settings.external_reviews_enabled,
+            max_address_cycles=settings.max_address_cycles,
+            github_user=settings.owner_check_user,
+            final_fix_pass_max_lines=settings.final_fix_pass_max_lines,
         )
         # A linked issue outside the actionable queue still has its own tracker title and URL.
         task = graph.get_task(int(issue_num)) if graph is not None and issue_num and issue_num.isdigit() else None
@@ -961,6 +966,8 @@ class _ItemSettings:
     # 0 disables the review_budget_exhausted rule: fail open to the
     # pre-budget-cap routing rather than inventing an exhausted state.
     max_address_cycles: int = 0
+    # None keeps the final fix pass off (review.final_fix_pass), as without config.
+    final_fix_pass_max_lines: int | None = None
     # Empty turns the owner note off, as supervisor.respect_ownership=false turns the gate off.
     owner_check_user: str = ""
     github_user: str = ""
@@ -980,6 +987,7 @@ class _ItemSettings:
         return cls(
             external_reviews_enabled=cfg.external_reviews.enabled,
             max_address_cycles=cfg.pipeline.max_address_review_cycles,
+            final_fix_pass_max_lines=final_fix_pass_limit(cfg),
             owner_check_user=cfg.github_user if cfg.supervisor.respect_ownership else "",
             github_user=cfg.github_user,
             is_jira=is_jira,
@@ -1083,6 +1091,7 @@ async def get_work_items(project_dir: Path | None = None) -> WorkItemsPayload:
                 sova_verdict=verdicts_by_issue.get(issue_num) if pr_data else None,
                 external_reviews_enabled=settings.external_reviews_enabled,
                 max_address_cycles=settings.max_address_cycles,
+                final_fix_pass_max_lines=settings.final_fix_pass_max_lines,
                 suitability=_classify_queue_item(task, graph),
                 open_pr_numbers=open_pr_numbers,
                 github_user=settings.owner_check_user,
@@ -1102,10 +1111,8 @@ async def get_work_items(project_dir: Path | None = None) -> WorkItemsPayload:
         graph=graph,
         jira_base_url=settings.jira_base_url,
         is_jira=settings.is_jira,
-        external_reviews_enabled=settings.external_reviews_enabled,
-        max_address_cycles=settings.max_address_cycles,
         jira_tickets=jira_tickets,
-        github_user=settings.owner_check_user,
+        settings=settings,
     )
 
     sort_items(items)

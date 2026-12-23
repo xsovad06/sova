@@ -925,6 +925,12 @@ class TestCodeResultAndLegacyRecords:
         assert ctx.address_outcome["counted"] is True
 
 
+def _approval(sha: str) -> dict:
+    """SOVA's own approving review of ``sha``, as the REST API lists it."""
+    body = f"<!-- sova-review: approve sha={sha} -->"
+    return {"id": 1, "state": "COMMENTED", "user": {"login": _ME}, "body": body, "submitted_at": "2026-01-01"}
+
+
 class TestStampFoldResolveOnARealRepository:
     """AddressReviewStep stamps the pre-fold HEAD and the tree the fold commits; the pushed head is a new commit
     over that tree, and the verified decision still closes its thread."""
@@ -948,7 +954,13 @@ class TestStampFoldResolveOnARealRepository:
         git(root, "push", "-q", "-u", "origin", "fix/x")
         base = git(root, "rev-parse", "HEAD").strip()
         thread = _thread("T1", path=fixed)
-        ctx = _ctx(root, [_decision(thread, checked_head="", checked_tree="")])
+        # A fixed decision names a file the cycle changed (#1736): the second one cites a file it did not.
+        uncited = _thread("T2", path=fixed, body="another claim")
+        decisions = [
+            _decision(thread, checked_head="", checked_tree="", evidence=f"{fixed}:1 states it"),
+            _decision(uncited, checked_head="", checked_tree="", evidence="docs/other.md:1 states it"),
+        ]
+        ctx = _ctx(root, decisions)
         ctx.address_cycle_base_head = base
         # The agent leaves its fix unstaged; the step stamps what it checked.
         (root / fixed).write_text("fixed\n", encoding="utf-8")
@@ -960,12 +972,49 @@ class TestStampFoldResolveOnARealRepository:
         pushed = git(root, "rev-parse", "HEAD").strip()
         assert ctx.address_decisions[0]["checked_head"] == base != pushed
 
-        with _GitHub([thread], pr_head=pushed, real_git=True) as gh:
+        with _GitHub([thread, uncited], reviews=[_approval(base)], pr_head=pushed, real_git=True) as gh:
             result = await ResolveReviewThreadsStep().execute(ctx)
 
         assert result.success is True, result.summary
         assert result.summary.startswith("Code: fixes pushed. GitHub: 1 thread resolved")
         assert [c.args[0] for c in gh.resolve.await_args_list] == ["T1"]
+        assert "Open: the cited file did not change in this cycle: re-assess." in _body(ctx)
+        assert _body(ctx).startswith(f"<!-- sova-addressed: sha={pushed} -->")
+        # A thread left open: the round states no size, so it is never taken for a small final pass.
+        assert "sova-addressed-lines" not in _body(ctx)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("rebase_edit", "lines"), [(False, 0), (True, 2)])
+    async def test_the_summary_states_the_change_since_the_reviewed_commit(
+        self, tmp_path: Path, rebase_edit: bool, lines: int
+    ) -> None:
+        """A cycle that declined everything changed no line, unless its rebase step's conflict resolution did."""
+        from tests.process_fakes import add_origin, git, init_git_project
+
+        root = init_git_project(tmp_path / "project")
+        add_origin(root, tmp_path / "origin.git")
+        git(root, "checkout", "-q", "-b", "fix/x")
+        (root / "a.py").write_text("one\n", encoding="utf-8")
+        git(root, "add", "a.py")
+        git(root, "commit", "-q", "-m", "feat(core): add a")
+        reviewed = git(root, "rev-parse", "HEAD").strip()
+        if rebase_edit:
+            (root / "a.py").write_text("resolved\n", encoding="utf-8")
+            git(root, "commit", "-q", "-a", "--amend", "-m", "feat(core): add a")
+        git(root, "push", "-q", "-u", "origin", "fix/x")
+        head = git(root, "rev-parse", "HEAD").strip()
+        tree = git(root, "rev-parse", "HEAD^{tree}").strip()
+        thread = _thread("T1", path="README.md")
+        ctx = _ctx(
+            root, [_decision(thread, "declined", checked_head=head, checked_tree=tree, evidence="", reply="By design.")]
+        )
+        ctx.address_cycle_base_head = head
+
+        with _GitHub([thread], reviews=[_approval(reviewed)], pr_head=head, real_git=True):
+            await ResolveReviewThreadsStep().execute(ctx)
+
+        marker = f"<!-- sova-addressed: sha={head} -->\n<!-- sova-addressed-lines: {lines} -->"
+        assert _body(ctx).startswith(marker)
 
 
 class TestALaterStepChangingOtherFilesOnARealRepository:

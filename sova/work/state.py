@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from sova.adapters.base import TaskState
 from sova.core.ownership import pr_owned_by_other
@@ -27,6 +28,9 @@ from sova.work.display import (
     Display,
     RunAction,
 )
+
+if TYPE_CHECKING:
+    from sova.config.models import ProjectConfig
 
 log = get_logger(component="dashboard.work_state")
 
@@ -487,6 +491,14 @@ class PRFacts:
     # supervisor.respect_ownership off) keeps the routing exactly as before.
     pr_author: str = ""
     github_user: str = ""
+    # review.final_fix_pass_max_lines while review.final_fix_pass is on, None while it is off (#1736): None keeps
+    # every route exactly as before, and 0 is a legitimate limit (a pass that changed a line is re-reviewed).
+    final_fix_pass_max_lines: int | None = None
+    # parse_review_history()'s final-pass facts: the advisory findings of the approval, whether the PR's one final
+    # pass already ran, and whether the current head is such a pass within the limit (final_pass_accepted()).
+    sova_advisory_count: int = 0
+    final_pass_used: bool = False
+    final_pass_accepted: bool = False
 
 
 @dataclass(frozen=True)
@@ -512,6 +524,42 @@ def _verdict_is_stale(facts: PRFacts) -> bool:
         and bool(facts.sova_verdict_sha)
         and bool(facts.head_sha)
         and facts.sova_verdict_sha != facts.head_sha
+    )
+
+
+def final_pass_accepted(verdict: dict, *, head_sha: str | None, max_lines: int | None) -> bool:
+    """True when the PR head is a final fix pass small enough to merge without a re-review (#1736).
+
+    *verdict* is ``parse_review_history()``'s answer and *max_lines* :func:`final_fix_pass_limit`. The pass must be
+    the PR's first address cycle after an approval with advisory findings (one after an approval with none, an
+    external review's fix, is no final pass), anchored to the current head (a later push is re-reviewed), with a
+    size within the limit. An unknown size (a marker without one, a comparison that failed) is never small.
+    """
+    if max_lines is None or verdict.get("verdict") != "addressed" or verdict.get("final_pass_repeat"):
+        return False
+    anchor, head = str(verdict.get("addressed_sha") or "").lower(), (head_sha or "").lower()
+    lines = verdict.get("addressed_lines")
+    return (
+        verdict.get("addressed_after") == "approve"
+        and int(verdict.get("advisory_count") or 0) > 0
+        and bool(anchor and head)
+        and (head.startswith(anchor) or anchor.startswith(head))
+        and lines is not None
+        and lines <= max_lines
+    )
+
+
+def _final_pass_due(facts: PRFacts) -> bool:
+    """True when a current approval has advisory findings, no final pass ran and the budget has a cycle to spare."""
+    return (
+        facts.final_fix_pass_max_lines is not None
+        and facts.sova_verdict == "approve"
+        and not facts.sova_verdict_addressed
+        and not _verdict_is_stale(facts)
+        and facts.sova_advisory_count > 0
+        and not facts.final_pass_used
+        # A pass on the last cycle would leave the approved PR exhausted instead of ready to merge.
+        and (facts.max_address_cycles <= 0 or facts.address_cycles + 1 < facts.max_address_cycles)
     )
 
 
@@ -608,7 +656,8 @@ def _unmet_merge_conditions(facts: PRFacts) -> list[str]:
     """
     unmet: list[str] = []
     # A missing fact can arrive as None or as "", so each lookup normalizes both to the one key its table holds.
-    verdict = facts.sova_verdict or None
+    # A small final fix pass stands in for the approval it followed (#1736).
+    verdict = "approve" if facts.final_pass_accepted else (facts.sova_verdict or None)
     if verdict != "approve":
         unmet.append(_VERDICT_BLOCKERS.get(verdict, f"SOVA's review verdict is {verdict}, not approve."))
     if facts.external_changes_requested:
@@ -727,12 +776,13 @@ def resolve_next_action(facts: PRFacts) -> Resolution:
     if facts.external_changes_requested or facts.thread_signal in ("pending", "unknown"):
         return resolved(WorkItemState.PR_EXTERNAL_CHANGES, "address_pr")
 
+    # A small final fix pass falls through to the merge rules below, as the approval it followed would.
     chain.append("sova_verdict_addressed")
-    if facts.sova_verdict_addressed:
+    if facts.sova_verdict_addressed and not facts.final_pass_accepted:
         return resolved(WorkItemState.PR_REVIEW_ADDRESSED, "review_pr")
 
     chain.append("no_sova_review")
-    if facts.sova_verdict is None or verdict_stale:
+    if (facts.sova_verdict is None and not facts.final_pass_accepted) or verdict_stale:
         state = WorkItemState.PR_SOVA_PENDING if facts.external_reviews_enabled else WorkItemState.PR_AWAITING_REVIEW
         return resolved(state, "review_pr")
 
@@ -743,6 +793,12 @@ def resolve_next_action(facts: PRFacts) -> Resolution:
     chain.append("bot_rereview_pending")
     if facts.bot_rereview_pending:
         return resolved(WorkItemState.PR_AWAITING_BOT_REREVIEW, None)
+
+    # Behind the budget rule (an exhausted budget never reaches here) and every rule that holds the PR for other
+    # work: one address cycle fixes the approval's advisory findings before Integrate.
+    chain.append("final_fix_pass")
+    if _final_pass_due(facts):
+        return resolved(WorkItemState.PR_SOVA_CHANGES, "address_review")
 
     chain.append("merge_blocked_by_github")
     if facts.merge_state in _MERGE_STATES_BLOCKED_BY_GITHUB:
@@ -863,6 +919,8 @@ def _fact_sova_verdict_addressed(facts: PRFacts) -> str:
 
 
 def _fact_no_sova_review(facts: PRFacts) -> str:
+    if facts.final_pass_accepted:
+        return "the approval before the final fix pass stands"
     if facts.sova_verdict is None:
         return "no SOVA review exists yet"
     if _verdict_is_stale(facts):
@@ -887,6 +945,18 @@ def _fact_bot_rereview_pending(facts: PRFacts) -> str:
             "waiting for the bot to re-review, or for a human to dismiss it"
         )
     return "no stale bot change request is waiting for a re-review"
+
+
+def _fact_final_fix_pass(facts: PRFacts) -> str:
+    if facts.final_fix_pass_max_lines is None:
+        return "the final fix pass is off"
+    if facts.final_pass_accepted:
+        return f"the final fix pass changed at most {facts.final_fix_pass_max_lines} line(s): no re-review"
+    if facts.final_pass_used:
+        return "the PR's final fix pass already ran"
+    if _final_pass_due(facts):
+        return f"the approval recorded {facts.sova_advisory_count} advisory finding(s): one final fix pass"
+    return "no advisory findings for a final fix pass"
 
 
 def _fact_merge_blocked_by_github(facts: PRFacts) -> str:
@@ -924,6 +994,7 @@ _RULE_RENDERERS: dict[str, Callable[[PRFacts], str]] = {
     "no_sova_review": _fact_no_sova_review,
     "external_changes_or_unresolved_threads": _fact_external_changes_or_unresolved_threads,
     "bot_rereview_pending": _fact_bot_rereview_pending,
+    "final_fix_pass": _fact_final_fix_pass,
     "merge_blocked_by_github": _fact_merge_blocked_by_github,
     "ready_to_merge": _fact_ready_to_merge,
     "awaiting_review": _fact_awaiting_review,
@@ -968,11 +1039,13 @@ def build_pr_facts(
     external_reviews_enabled: bool,
     max_address_cycles: int = 0,
     github_user: str = "",
+    final_fix_pass_max_lines: int | None = None,
 ) -> PRFacts:
     """Translate raw pr_data/sova_verdict dicts into a PRFacts snapshot.
 
     *github_user* is the login the project acts as, passed only while ``supervisor.respect_ownership`` is on;
-    with the PR's ``author`` it lets the resolver keep another login's PR read-only.
+    with the PR's ``author`` it lets the resolver keep another login's PR read-only. *final_fix_pass_max_lines*
+    is :func:`final_fix_pass_limit` of the project's config (None while ``review.final_fix_pass`` is off).
     """
     from sova.work.verdict import TRUNCATED_KEY, UNRESOLVED_KEY
 
@@ -1010,7 +1083,20 @@ def build_pr_facts(
         sova_review_incomplete=bool(verdict.get("review_incomplete", False)) if has_review else False,
         pr_author=pr_author if isinstance(pr_author, str) else "",
         github_user=github_user,
+        final_fix_pass_max_lines=final_fix_pass_max_lines,
+        sova_advisory_count=int(verdict.get("advisory_count") or 0) if has_review else 0,
+        final_pass_used=bool(verdict.get("final_pass_used", False)),
+        final_pass_accepted=final_pass_accepted(
+            verdict, head_sha=pr_data.get("head_sha"), max_lines=final_fix_pass_max_lines
+        ),
     )
+
+
+def final_fix_pass_limit(config: ProjectConfig | None) -> int | None:
+    """``review.final_fix_pass_max_lines`` while ``review.final_fix_pass`` is on, else None (the resolver's input)."""
+    if config is None or not config.review.final_fix_pass:
+        return None
+    return config.review.final_fix_pass_max_lines
 
 
 def compute_work_item_resolution(
@@ -1024,6 +1110,7 @@ def compute_work_item_resolution(
     closed_pr_number: int | None = None,
     github_user: str = "",
     label_unbacked: bool = False,
+    final_fix_pass_max_lines: int | None = None,
 ) -> tuple[Resolution, PRFacts | None]:
     """Compute the full Resolution plus the PRFacts it was built from (#992).
 
@@ -1061,6 +1148,7 @@ def compute_work_item_resolution(
             external_reviews_enabled=external_reviews_enabled,
             max_address_cycles=max_address_cycles,
             github_user=github_user,
+            final_fix_pass_max_lines=final_fix_pass_max_lines,
         )
         if running_agent is not None:
             facts = replace(facts, running_agent=True)
