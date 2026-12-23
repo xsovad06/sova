@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from decimal import Decimal
@@ -91,7 +92,7 @@ class TestCheckNewCodeStep:
         assert "## New-code coverage" in prompts[0]
         assert all("## New-code coverage" not in p for p in prompts[1:])
         assert all("python:S9154" in p for p in prompts)
-        assert "1 local SonarCloud rule finding(s), 1 left" in result.summary
+        assert "1 local rule finding(s), 1 left" in result.summary
 
     async def test_a_fixed_rule_finding_ends_the_loop(self, repo: Path) -> None:
         source = "def a():\n    return 1\n" + _NESTED_WITH
@@ -110,7 +111,7 @@ class TestCheckNewCodeStep:
 
         dispatch.assert_awaited_once()
         assert "## New-code coverage" not in dispatch.await_args.args[1]
-        assert "1 local SonarCloud rule finding(s), 0 left" in result.summary
+        assert "1 local rule finding(s), 0 left" in result.summary
         # Coverage met before the fix: nothing about it was left unmeasured.
         assert "not re-measured" not in result.summary
 
@@ -129,7 +130,7 @@ class TestCheckNewCodeStep:
         prompts = [call.args[1] for call in dispatch.await_args_list]
         assert len(prompts) == 2
         assert "python:S9073" in prompts[1]
-        assert "0 local SonarCloud rule finding(s), 1 left; 2 fix pass(es)" in result.summary
+        assert "0 local rule finding(s), 1 left; 2 fix pass(es)" in result.summary
 
     async def test_a_fix_pass_that_raises_anything_never_blocks_the_push(self, repo: Path) -> None:
         _write_below_threshold(repo)
@@ -156,9 +157,7 @@ class TestCheckNewCodeStep:
         with patch(_DISPATCH, side_effect=dispatch), patch.object(ExecutionContext, "add_usage"):
             result = await CheckNewCodeStep().execute(_step_ctx(repo, local_precheck_attempts=3))
 
-        assert "0 local SonarCloud rule finding(s), 0 left (1 at the most between passes); 2 fix pass(es)" in (
-            result.summary
-        )
+        assert "0 local rule finding(s), 0 left (1 at the most between passes); 2 fix pass(es)" in result.summary
 
     async def test_a_failed_recheck_ends_the_loop(self, repo: Path) -> None:
         _write_below_threshold(repo)
@@ -222,21 +221,24 @@ class TestCheckNewCodeStep:
         dispatch.assert_not_called()
 
     @pytest.mark.parametrize(
-        ("tools", "precheck", "enabled", "skips"),
+        ("tools", "precheck", "enabled", "prose", "skips"),
         [
-            (["sonarcloud"], True, True, False),
-            (["sonarcloud"], False, True, True),
-            (["coderabbit"], True, True, True),
+            (["sonarcloud"], True, True, False, False),
+            (["sonarcloud"], False, True, False, True),
+            (["coderabbit"], True, True, False, True),
             # The usual way SonarCloud is switched off: external reviews disabled, the tool still listed.
-            (["sonarcloud"], True, False, True),
+            (["sonarcloud"], True, False, False, True),
+            # The prose rules run in every project, SonarCloud or not.
+            (["coderabbit"], True, False, True, False),
         ],
     )
-    async def test_runs_only_where_sonarcloud_is_set_up(
-        self, tmp_path: Path, tools: list[str], precheck: bool, enabled: bool, skips: bool
+    async def test_runs_where_sonarcloud_is_set_up_or_the_prose_budget_is_on(
+        self, tmp_path: Path, tools: list[str], precheck: bool, enabled: bool, prose: bool, skips: bool
     ) -> None:
         ctx = _step_ctx(tmp_path, local_precheck=precheck)
         ctx.config.external_reviews.tools = tools
         ctx.config.external_reviews.enabled = enabled
+        ctx.config.validation.prose_budget = prose
 
         assert await CheckNewCodeStep().can_skip(ctx) is skips
         assert await CheckNewCodeRulesStep().can_skip(ctx) is skips
@@ -276,7 +278,7 @@ class TestCheckNewCodeRulesStep:
         dispatch.assert_awaited_once()
         assert "## New-code coverage" not in dispatch.await_args.args[1]
         assert "python:S9154" in dispatch.await_args.args[1]
-        assert result.summary == "1 local SonarCloud rule finding(s), 1 left; 1 fix pass(es)"
+        assert result.summary == "1 local rule finding(s), 1 left; 1 fix pass(es)"
 
     def test_sits_between_self_review_and_commit_in_the_developer_pipeline(self) -> None:
         from sova.config.models import PipelineDefinitions
@@ -288,6 +290,140 @@ class TestCheckNewCodeRulesStep:
         assert validate_pipeline(["self_review", "commit", "check_new_code_rules"]) == [
             "step 'check_new_code_rules' should come before 'commit'"
         ]
+
+
+def _half_edit(repo: Path) -> tuple[Path, str, Any]:
+    """A source with a rule finding, its text, and an agent edit that breaks it."""
+    _write_below_threshold(repo, extra=_NESTED_WITH)
+    source = repo / "sova" / "mod.py"
+    return source, source.read_text(encoding="utf-8"), lambda: source.write_text("half an edit\n", "utf-8")
+
+
+class TestFailedRulesPass:
+    @pytest.mark.parametrize("restorable", [True, False])
+    async def test_its_partial_edits_never_reach_commit_unnoticed(self, repo: Path, restorable: bool) -> None:
+        _write_below_threshold(repo, extra=_NESTED_WITH)
+        source = repo / "sova" / "mod.py"
+        before = source.read_text(encoding="utf-8")
+
+        def break_off() -> None:
+            source.write_text("half an edit\n", encoding="utf-8")
+            (repo / "sova" / "stray.py").write_text("X = 1\n", encoding="utf-8")
+            if not restorable:
+                (repo / ".git" / "HEAD").rename(repo / ".git" / "HEAD.moved")
+            raise TimeoutError("inner timeout")
+
+        with patch(_DISPATCH, side_effect=_agent_edit(repo, break_off)), patch.object(ExecutionContext, "add_usage"):
+            result = await CheckNewCodeRulesStep().execute(_step_ctx(repo, local_precheck_attempts=2))
+
+        assert result.success is restorable
+        if restorable:
+            assert source.read_text(encoding="utf-8") == before
+            assert not (repo / "sova" / "stray.py").exists()
+            assert result.summary.endswith("fix pass failed, its edits discarded")
+        else:
+            assert result.summary.endswith("its edits left UNVERIFIED in the worktree")
+            assert result.error == result.summary
+
+    async def test_a_failed_recheck_discards_the_passs_edits(self, repo: Path) -> None:
+        source, before, edit = _half_edit(repo)
+        added = AsyncMock(side_effect=[{"sova/mod.py": set(range(1, 14))}, None])
+
+        with (
+            patch(_DISPATCH, side_effect=_agent_edit(repo, edit)),
+            patch.object(ExecutionContext, "add_usage"),
+            patch("sova.core.steps.check_new_code.added_lines", added),
+        ):
+            result = await CheckNewCodeRulesStep().execute(_step_ctx(repo, local_precheck_attempts=2))
+
+        assert result.success
+        assert source.read_text(encoding="utf-8") == before
+        assert result.summary.endswith("recheck failed, its edits discarded")
+
+    @pytest.mark.parametrize("restorable", [True, False])
+    async def test_a_cancelled_pass_is_discarded_before_the_engine_can_commit_it(
+        self, repo: Path, restorable: bool
+    ) -> None:
+        source, before, edit = _half_edit(repo)
+
+        def cancel() -> None:
+            edit()
+            if not restorable:
+                (repo / ".git" / "HEAD").rename(repo / ".git" / "HEAD.moved")
+            raise asyncio.CancelledError
+
+        ctx = _step_ctx(repo)
+        with patch(_DISPATCH, side_effect=_agent_edit(repo, cancel)), pytest.raises(asyncio.CancelledError):
+            await CheckNewCodeRulesStep().execute(ctx)
+
+        assert (source.read_text(encoding="utf-8") == before) is restorable
+        assert bool(ctx.partial_work_blocked) is not restorable
+
+    async def test_a_second_cancel_during_the_restore_leaves_partial_work_blocked(self, repo: Path) -> None:
+        _, _, edit = _half_edit(repo)
+        restoring, release = asyncio.Event(), asyncio.Event()
+
+        def cancel() -> None:
+            edit()
+            raise asyncio.CancelledError
+
+        async def slow_restore(cwd: Path, before: str) -> bool:
+            restoring.set()
+            await release.wait()
+            return True
+
+        ctx = _step_ctx(repo)
+        with (
+            patch(_DISPATCH, side_effect=_agent_edit(repo, cancel)),
+            patch("sova.core.steps.check_new_code._restore_tree", slow_restore),
+        ):
+            task = asyncio.create_task(CheckNewCodeRulesStep().execute(ctx))
+            await restoring.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+
+        assert ctx.partial_work_blocked
+
+    async def test_a_cancel_during_a_failed_passs_rollback_leaves_partial_work_blocked(self, repo: Path) -> None:
+        _, _, edit = _half_edit(repo)
+        restoring = asyncio.Event()
+
+        async def slow_restore(cwd: Path, before: str) -> bool:
+            restoring.set()
+            await asyncio.Event().wait()
+            return True
+
+        def fail() -> None:
+            edit()
+            raise TimeoutError
+
+        ctx = _step_ctx(repo)
+        with (
+            patch(_DISPATCH, side_effect=_agent_edit(repo, fail)),
+            patch("sova.core.steps.check_new_code._restore_tree", slow_restore),
+        ):
+            task = asyncio.create_task(CheckNewCodeRulesStep().execute(ctx))
+            await restoring.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert ctx.partial_work_blocked
+
+    async def test_no_pass_runs_without_a_snapshot_to_discard_it_to(self, repo: Path) -> None:
+        _write_below_threshold(repo, extra=_NESTED_WITH)
+
+        with (
+            patch(_DISPATCH) as dispatch,
+            patch("sova.core.steps.check_new_code._checked_tree", AsyncMock(return_value="")),
+        ):
+            result = await CheckNewCodeRulesStep().execute(_step_ctx(repo))
+
+        assert result.success
+        assert result.summary.endswith("no fix pass, the worktree could not be snapshotted")
+        dispatch.assert_not_called()
 
 
 class TestCoverageProvenance:
@@ -348,3 +484,36 @@ def test_step_timeout_covers_every_fix_pass(tmp_path: Path, step_name: str) -> N
     ctx.config.validation.fix_timeout = 1
     # Never shorter than the default for a step with one agent call.
     assert engine._step_timeout(step_name) == engine._step_timeout("confidence_score")
+
+
+_LONG_COMMENT = "".join(f"# reason {i}\n" for i in range(7))
+
+
+class TestProseFindings:
+    @pytest.mark.parametrize("step", [CheckNewCodeStep, CheckNewCodeRulesStep])
+    async def test_reach_the_agent_in_a_project_without_sonarcloud(self, repo: Path, step: Any) -> None:
+        (repo / "sova" / "mod.py").write_text(f"def a():\n    return 1\n\n\n{_LONG_COMMENT}X = 1\n", "utf-8")
+        ctx = _step_ctx(repo, local_precheck_attempts=1)
+        ctx.config.external_reviews.enabled = False
+
+        with patch(_DISPATCH, side_effect=_agent_edit(repo)) as dispatch, patch.object(ExecutionContext, "add_usage"):
+            result = await step().execute(ctx)
+
+        assert result.success
+        prompt = dispatch.await_args.args[1]
+        assert "## Comment and docstring length" in prompt
+        assert "sova/mod.py:5 [prose-comment-block]" in prompt
+        assert "## SonarCloud rules" not in prompt
+        assert "## New-code coverage" not in prompt
+        assert result.summary == "1 local rule finding(s), 1 left; 1 fix pass(es)"
+
+    async def test_the_switch_removes_them(self, repo: Path) -> None:
+        (repo / "sova" / "mod.py").write_text(f"def a():\n    return 1\n{_LONG_COMMENT}", "utf-8")
+        ctx = _step_ctx(repo, local_precheck_attempts=1)
+        ctx.config.validation.prose_budget = False
+
+        with patch(_DISPATCH) as dispatch:
+            result = await CheckNewCodeRulesStep().execute(ctx)
+
+        assert result.summary == "no rule findings"
+        dispatch.assert_not_called()

@@ -6,7 +6,8 @@ runs right after ``develop``, whose inner check loop just ran ``make check``
 and so wrote a ``coverage.xml`` for exactly this worktree. It reports the
 share of added lines that run covered (``sova.core.new_code_coverage``, no
 extra test run) and the local SonarCloud rule findings on them
-(``sova.core.local_sonar_rules``). When coverage is below
+(``sova.core.local_sonar_rules``), plus the comment and docstring length
+findings (``sova.core.local_prose_rules``). When coverage is below
 ``external_reviews.sonarcloud.coverage_threshold`` or a rule fires, the agent
 gets one prompt for both and leaves its edits uncommitted, so ``simplify``,
 ``self_review``, ``commit`` and ``validate`` handle them like the rest of the
@@ -28,29 +29,38 @@ re-checked from the recomputed diff after every pass, up to
 ``external_reviews.sonarcloud.local_precheck_attempts`` passes. Whatever
 shortfall remains is logged and the pipeline goes on to push, never blocked
 by it.
+
+The SonarCloud half runs only where SonarCloud is set up
+(``external_reviews.sonarcloud.local_precheck``); the prose half runs in every
+project unless ``validation.prose_budget`` is off.
 """
 
 from __future__ import annotations
 
+import asyncio
+import os
+import tempfile
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 
+from sova.core import local_prose_rules
 from sova.core.agent_dispatch import dispatch_prompt
 from sova.core.context import BUDGET_STOP_RETRY_THRESHOLD, ExecutionContext
+from sova.core.local_prose_rules import ProseLimits, is_prose_rule
 from sova.core.local_sonar_rules import RuleFinding, check_file, format_findings
 from sova.core.new_code_coverage import (
     CoverageState,
     NewCodeCoverage,
     added_lines,
+    changed_python_files,
     format_gaps,
     measure,
     merge_base,
-    renamed_paths,
 )
 from sova.core.steps._commit_fold import _resolve_base_ref
+from sova.core.steps.address_review import _checked_tree
 from sova.core.steps.base import BaseStep, StepResult
-from sova.utils.files import read_text_or_none
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
 
@@ -61,7 +71,7 @@ log = get_logger(component="step.check_new_code")
 class NewCodeReport:
     """One pass of the check: the coverage result and the rule findings on added lines."""
 
-    # None for the rules-only pass after self_review, which measures no coverage.
+    # None when coverage is not measured: the rules-only pass after self_review, or no SonarCloud set up.
     coverage: NewCodeCoverage | None
     findings: list[RuleFinding] = field(default_factory=list)
     # True once an agent pass was given the coverage gap: the gap is not asked for again, nor re-measured.
@@ -83,34 +93,44 @@ class NewCodeReport:
             return "could not list the added lines; local rules not checked"
         if self.diff_failed:
             return f"{self.coverage.summary()}; local rules not checked"
-        rules = f"{len(self.findings)} local SonarCloud rule finding(s)" if self.findings else "no rule findings"
+        rules = f"{len(self.findings)} local rule finding(s)" if self.findings else "no rule findings"
         return f"{self.coverage.summary()}; {rules}" if self.coverage is not None else rules
 
 
-def _python_changes(added: dict[str, set[int]]) -> list[tuple[str, set[int]]]:
-    """The Python files the change adds lines to, with their added lines, in path order."""
-    return [(path, lines) for path, lines in sorted(added.items()) if path.endswith(".py") and lines]
+@dataclass(frozen=True)
+class RuleSelection:
+    """Which local rules run: the SonarCloud ones, and the prose ones with their limits (``None`` for off)."""
+
+    sonar: bool
+    prose: ProseLimits | None
+
+    @property
+    def any(self) -> bool:
+        return self.sonar or self.prose is not None
 
 
-async def rule_findings(cwd: Path, base_sha: str, added: dict[str, set[int]]) -> list[RuleFinding]:
-    """Run the local rules on every Python file the change adds lines to, against its merge-base version.
+@dataclass
+class _FixPasses:
+    """Where the fix loop ended."""
 
-    A renamed or moved file is compared with the base version at its old path,
-    so a function already over a limit there is not reported as new.
-    """
+    report: NewCodeReport
+    most_findings: int
+    attempts: int = 0
+    note: str = ""
+    # A failed pass whose edits are still in the worktree.
+    unverified: bool = False
+
+
+async def rule_findings(
+    cwd: Path, base_sha: str, added: dict[str, set[int]], rules: RuleSelection
+) -> list[RuleFinding]:
+    """Run the selected local rules on every Python file the change adds lines to, against its merge-base version."""
     findings: list[RuleFinding] = []
-    renames: dict[str, str] | None = None
-    for path, lines in _python_changes(added):
-        text = read_text_or_none(cwd / path)
-        if text is None:
-            continue
-        base = await run("git", "show", f"{base_sha}:{path}", cwd=cwd)
-        if not base.success:
-            if renames is None:
-                renames = await renamed_paths(cwd, base_sha)
-            if path in renames:
-                base = await run("git", "show", f"{base_sha}:{renames[path]}", cwd=cwd)
-        findings.extend(check_file(path, text, lines, base.stdout if base.success else None))
+    async for path, lines, text, base in changed_python_files(cwd, base_sha, added):
+        if rules.sonar:
+            findings.extend(check_file(path, text, lines, base))
+        if rules.prose is not None:
+            findings.extend(local_prose_rules.check_file(path, text, lines, base, rules.prose))
     return findings
 
 
@@ -121,6 +141,7 @@ async def inspect_new_code(
     *,
     expected_stamp: str = "",
     provenance_unknown: bool = False,
+    rules: RuleSelection,
     coverage: bool = True,
 ) -> NewCodeReport:
     """Measure new-code coverage (unless *coverage* is False) and run the local rules on the change's added lines."""
@@ -133,10 +154,12 @@ async def inspect_new_code(
         if coverage
         else None
     )
-    return NewCodeReport(measured, await rule_findings(cwd, base_sha, added))
+    return NewCodeReport(measured, await rule_findings(cwd, base_sha, added, rules))
 
 
-async def recheck_rules(cwd: Path, base_sha: str, previous: NewCodeReport) -> NewCodeReport | None:
+async def recheck_rules(
+    cwd: Path, base_sha: str, previous: NewCodeReport, rules: RuleSelection
+) -> NewCodeReport | None:
     """The report after an agent pass given *previous*: its rules re-run on the diff as it stands now.
 
     The coverage result is carried over, marked fixed when that pass was given
@@ -145,16 +168,13 @@ async def recheck_rules(cwd: Path, base_sha: str, previous: NewCodeReport) -> Ne
     added = await added_lines(cwd, base_sha)
     if added is None:
         return None
-    findings = await rule_findings(cwd, base_sha, added)
+    findings = await rule_findings(cwd, base_sha, added, rules)
     return NewCodeReport(previous.coverage, findings, coverage_fixed=previous.coverage_fixed or previous.coverage_gap)
 
 
 def build_fix_prompt(report: NewCodeReport) -> str:
     """The agent prompt for one pass: the coverage gaps and the rule findings, whichever apply."""
-    sections = [
-        "Before this change is pushed, SOVA checked it the way SonarCloud's quality gate will after CI. "
-        "Fix what it found below."
-    ]
+    sections = ["Before this change is pushed, SOVA checked its new code. Fix what it found below."]
     if report.coverage_gap and report.coverage is not None:
         sections.append(
             "## New-code coverage\n\n"
@@ -164,18 +184,65 @@ def build_fix_prompt(report: NewCodeReport) -> str:
             "Run only the test files you add or change (for example `pytest tests/test_x.py`), "
             "never the whole suite. Test behaviour, not lines: do not add a test that only executes code."
         )
-    if report.findings:
+    sonar = [f for f in report.findings if not is_prose_rule(f.rule)]
+    prose = [f for f in report.findings if is_prose_rule(f.rule)]
+    if sonar:
         sections.append(
             "## SonarCloud rules\n\n"
-            f"These findings are on lines this change added:\n\n{format_findings(report.findings)}\n\n"
+            f"These findings are on lines this change added:\n\n{format_findings(sonar)}\n\n"
             "For a `# noqa:` comment, keep the parenthesised reason the project requires but rephrase it "
             "without a comma. For Cognitive Complexity, extract helpers rather than suppressing it."
+        )
+    if prose:
+        sections.append(
+            "## Comment and docstring length\n\n"
+            f"These comments and docstrings this change added are too long:\n\n{format_findings(prose)}\n\n"
+            "Keep what the code cannot say (a reason, a constraint, a non-obvious contract) and cut what restates "
+            "the code or narrates history. Never reword or remove a directive comment (`noqa`, `NOSONAR`, "
+            "`type: ignore`, `pragma`, `fmt:`). Where the length is genuinely needed (a licence header, "
+            "say), keep it and add `# prose-budget: <reason>` on the block or after the docstring instead."
         )
     sections.append(
         "Leave your edits uncommitted (do not run git commit): the pipeline commits them with the rest of the "
         "change. Do not change behaviour to raise coverage, and do not delete, skip or weaken a test."
     )
     return "\n\n".join(sections)
+
+
+async def _restore_tree(cwd: Path, before: str) -> bool:
+    """Put the worktree's files back to the tree *before*, through a throwaway index; ``False`` when it cannot."""
+    after = await _checked_tree(cwd) if before else ""
+    if not after:
+        return False
+    if after == before:
+        return True
+    try:
+        with tempfile.TemporaryDirectory(prefix="sova-restore-") as scratch:
+            env = {**os.environ, "GIT_INDEX_FILE": str(Path(scratch) / "index")}
+            for args in (
+                ("read-tree", after),
+                ("update-index", "-q", "--refresh"),
+                ("read-tree", "-m", "-u", after, before),
+            ):
+                result = await run("git", *args, cwd=cwd, env=env)
+                if not result.success:
+                    log.warning("step.check_new_code.restore_failed", stderr=result.stderr[:200])
+                    return False
+    except Exception:  # noqa: BLE001 (a failed restore is reported in the summary and must not fail the step)
+        log.warning("step.check_new_code.restore_failed", exc_info=True)
+        return False
+    return True
+
+
+async def _discard_edits(ctx: ExecutionContext, cwd: Path, before: str) -> bool:
+    """Restore *before*, with the timeout's partial-work commit blocked unless the restore succeeds."""
+    previous = ctx.partial_work_blocked
+    # Blocked first: a cancel ends the await while the shielded restore is still running.
+    ctx.partial_work_blocked = "a failed or cancelled fix pass left unverified edits that could not be discarded"
+    restored = await asyncio.shield(_restore_tree(cwd, before))
+    if restored:
+        ctx.partial_work_blocked = previous
+    return restored
 
 
 def step_timeout(ctx: ExecutionContext, floor: int) -> int:
@@ -195,10 +262,13 @@ class CheckNewCodeStep(BaseStep):
     no_artifact = True
     # False for the rules-only pass after self_review: the report predates simplify's and self_review's edits.
     measures_coverage = True
+    # Set where no review step follows: a failed pass's partial edits would otherwise be committed unread.
+    discards_failed_pass = False
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         cwd = Path(ctx.working_dir)
         sonar = ctx.config.external_reviews.sonarcloud
+        rules = _rule_selection(ctx)
         base_ref = await _resolve_base_ref(cwd, ctx.base_branch)
         base_sha = await merge_base(cwd, base_ref) if base_ref else None
         if base_sha is None:
@@ -213,62 +283,119 @@ class CheckNewCodeStep(BaseStep):
             expected_stamp=ctx.coverage_report_stamp,
             # An empty stamp is no known provenance (develop ran no check, or reused a record with none).
             provenance_unknown=not ctx.coverage_report_stamp,
-            coverage=self.measures_coverage,
+            coverage=self.measures_coverage and rules.sonar,
+            rules=rules,
         )
-        first = report
-        most_findings = len(report.findings)
         self._log_report(ctx, report, attempt=0)
-        attempts = 0
-        while report.needs_fix and attempts < sonar.local_precheck_attempts:
-            if ctx.is_budget_exceeded or ctx.resource_remaining_fraction < BUDGET_STOP_RETRY_THRESHOLD:
-                log.warning("step.check_new_code.budget_stop", step=self.name, attempt=attempts)
-                break
-            attempts += 1
-            try:
-                result = await dispatch_prompt(
-                    self,
-                    build_fix_prompt(report),
-                    model=ctx.resolved_model or ctx.config.agent.model,
-                    fallback_model=ctx.get_cli_fallback_model(),
-                    task_type=ctx.routing_task_type("develop"),
-                    cwd=ctx.working_dir,
-                    max_budget_usd=ctx.config.agent.max_budget - ctx.cost_usd,
-                    ctx=ctx,
-                    timeout=ctx.config.validation.fix_timeout,
-                )
-                ctx.add_usage(result)
-            except Exception as exc:  # noqa: BLE001 (a timeout or adapter error must not block the push either)
-                # A shortfall never blocks the push: the post-CI steps still see what SonarCloud reports.
-                log.warning(
-                    "step.check_new_code.fix_failed",
-                    step=self.name,
-                    attempt=attempts,
-                    error=str(exc)[:300],
-                    exc_info=True,
-                )
-                break
-            rechecked = await recheck_rules(cwd, base_sha, report)
-            if rechecked is None:
-                log.warning("step.check_new_code.recheck_failed", step=self.name, attempt=attempts)
-                break
-            report = rechecked
-            most_findings = max(most_findings, len(report.findings))
-            self._log_report(ctx, report, attempt=attempts)
+        passes = await self._fix_passes(ctx, base_sha, report, rules)
 
-        if report.needs_fix:
+        last = passes.report
+        if last.needs_fix:
             log.warning(
                 "step.check_new_code.shortfall_left",
                 step=self.name,
-                attempts=attempts,
-                coverage_gap=report.coverage_gap,
-                share=str(report.coverage.share) if report.coverage is not None else None,
-                rules=sorted({f.rule for f in report.findings}),
+                attempts=passes.attempts,
+                coverage_gap=last.coverage_gap,
+                share=str(last.coverage.share) if last.coverage is not None else None,
+                rules=sorted({f.rule for f in last.findings}),
             )
+        summary = _summary(report, last, passes.attempts, passes.most_findings) + passes.note
         return StepResult(
-            success=True,
-            summary=_summary(first, report, attempts, most_findings),
+            # Edits no check saw and git could not discard must not reach commit as if they had passed.
+            success=not passes.unverified,
+            summary=summary,
+            error=summary if passes.unverified else None,
             cost_usd=ctx.cost_usd - cost_before,
         )
+
+    async def _fix_passes(
+        self, ctx: ExecutionContext, base_sha: str, report: NewCodeReport, rules: RuleSelection
+    ) -> _FixPasses:
+        """Give the agent what *report* found, pass by pass, until nothing is left or a pass cannot run."""
+        passes = _FixPasses(report, most_findings=len(report.findings))
+        limit = ctx.config.external_reviews.sonarcloud.local_precheck_attempts
+        while passes.report.needs_fix and passes.attempts < limit:
+            if ctx.is_budget_exceeded or ctx.resource_remaining_fraction < BUDGET_STOP_RETRY_THRESHOLD:
+                log.warning("step.check_new_code.budget_stop", step=self.name, attempt=passes.attempts)
+                break
+            if not await self._guarded_pass(ctx, base_sha, rules, passes):
+                break
+        return passes
+
+    async def _guarded_pass(
+        self, ctx: ExecutionContext, base_sha: str, rules: RuleSelection, passes: _FixPasses
+    ) -> bool:
+        """Run one pass, discarding edits that cannot be verified when asked to; ``False`` ends the loop."""
+        cwd = Path(ctx.working_dir)
+        before = ""
+        if self.discards_failed_pass:
+            before = await _checked_tree(cwd)
+            if not before:
+                passes.note = "; no fix pass, the worktree could not be snapshotted"
+                return False
+        passes.attempts += 1
+        try:
+            rechecked, failure = await self._fix_pass(ctx, base_sha, passes.report, rules, attempt=passes.attempts)
+        except asyncio.CancelledError:
+            # The engine's step timeout commits whatever the worktree holds, so discard before it does.
+            if before:
+                await _discard_edits(ctx, cwd, before)
+            raise
+        if rechecked is None:
+            if before:
+                passes.unverified = not await _discard_edits(ctx, cwd, before)
+                outcome = "left UNVERIFIED in the worktree" if passes.unverified else "discarded"
+                passes.note = f"; {failure}, its edits {outcome}"
+            return False
+        passes.report = rechecked
+        passes.most_findings = max(passes.most_findings, len(rechecked.findings))
+        self._log_report(ctx, rechecked, attempt=passes.attempts)
+        return True
+
+    async def _fix_pass(
+        self,
+        ctx: ExecutionContext,
+        base_sha: str,
+        report: NewCodeReport,
+        rules: RuleSelection,
+        *,
+        attempt: int,
+    ) -> tuple[NewCodeReport | None, str]:
+        """One agent pass and its recheck: the new report, or ``None`` and why there is none."""
+        if not await self._dispatch_fix(ctx, report, attempt=attempt):
+            return None, "fix pass failed"
+        rechecked = await recheck_rules(Path(ctx.working_dir), base_sha, report, rules)
+        if rechecked is None:
+            log.warning("step.check_new_code.recheck_failed", step=self.name, attempt=attempt)
+            return None, "recheck failed"
+        return rechecked, ""
+
+    async def _dispatch_fix(self, ctx: ExecutionContext, report: NewCodeReport, *, attempt: int) -> bool:
+        """Run one fix pass on *report*; ``False`` when the agent call failed."""
+        try:
+            result = await dispatch_prompt(
+                self,
+                build_fix_prompt(report),
+                model=ctx.resolved_model or ctx.config.agent.model,
+                fallback_model=ctx.get_cli_fallback_model(),
+                task_type=ctx.routing_task_type("develop"),
+                cwd=ctx.working_dir,
+                max_budget_usd=ctx.config.agent.max_budget - ctx.cost_usd,
+                ctx=ctx,
+                timeout=ctx.config.validation.fix_timeout,
+            )
+            ctx.add_usage(result)
+        except Exception as exc:  # noqa: BLE001 (a timeout or adapter error must not block the push either)
+            # A shortfall never blocks the push: the post-CI steps still see what SonarCloud reports.
+            log.warning(
+                "step.check_new_code.fix_failed",
+                step=self.name,
+                attempt=attempt,
+                error=str(exc)[:300],
+                exc_info=True,
+            )
+            return False
+        return True
 
     def _log_report(self, ctx: ExecutionContext, report: NewCodeReport, *, attempt: int) -> None:
         coverage = report.coverage
@@ -294,12 +421,11 @@ class CheckNewCodeStep(BaseStep):
     async def can_skip(self, ctx: ExecutionContext) -> bool:
         if self.name in ctx.completed_steps:
             return True
-        ext = ctx.config.external_reviews
-        return not (ext.sonarcloud_configured and ext.sonarcloud.local_precheck)
+        return not _rule_selection(ctx).any
 
 
 class CheckNewCodeRulesStep(CheckNewCodeStep):
-    """Re-run the local SonarCloud rules on the change as ``simplify`` and ``self_review`` left it, before commit.
+    """Re-run the local rules on the change as ``simplify`` and ``self_review`` left it, before commit.
 
     Coverage is not measured again: those steps ran no test, so the report
     predates their edits. The agent gets up to ``local_precheck_attempts``
@@ -308,6 +434,16 @@ class CheckNewCodeRulesStep(CheckNewCodeStep):
 
     name = "check_new_code_rules"
     measures_coverage = False
+    discards_failed_pass = True
+
+
+def _rule_selection(ctx: ExecutionContext) -> RuleSelection:
+    ext = ctx.config.external_reviews
+    validation = ctx.config.validation
+    return RuleSelection(
+        sonar=ext.sonarcloud_configured and ext.sonarcloud.local_precheck,
+        prose=ProseLimits.from_config(validation) if validation.prose_budget else None,
+    )
 
 
 def _summary(first: NewCodeReport, last: NewCodeReport, attempts: int, most_findings: int) -> str:
@@ -323,7 +459,7 @@ def _summary(first: NewCodeReport, last: NewCodeReport, attempts: int, most_find
     if most_findings:
         # A coverage pass can add a finding of its own (a composite assert in a new test), and a later pass can fix
         # it before the last report: the first count and the last count alone would hide the pass spent on it.
-        text = f"{len(first.findings)} local SonarCloud rule finding(s), {len(last.findings)} left"
+        text = f"{len(first.findings)} local rule finding(s), {len(last.findings)} left"
         if most_findings > max(len(first.findings), len(last.findings)):
             text += f" ({most_findings} at the most between passes)"
         parts.append(text)

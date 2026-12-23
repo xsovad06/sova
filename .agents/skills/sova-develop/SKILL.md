@@ -110,4 +110,5 @@ Before declaring done:
 - Follow patterns from the project's existing code and CLAUDE.md/AGENTS.md
 - NEVER use emojis in any output
 - Do NOT add docstrings, comments, or type annotations to code you didn't change
+- **Comments and docstrings**: say what the code cannot (a reason, a constraint, a non-obvious contract); never restate the code, narrate its history or repeat a project document. A docstring is one line unless the contract needs more.
 - Do NOT refactor or "improve" code outside the scope of the task

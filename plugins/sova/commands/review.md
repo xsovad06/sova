@@ -232,6 +232,7 @@ This step writes nothing to the knowledge system. If the session taught somethin
 - Search the codebase for existing patterns before suggesting a new one.
 - If a finding requires understanding of business logic you don't have, flag it for human review.
 - Do NOT add comments, docstrings, or type annotations unless they fix a real issue.
+- **Comments and docstrings**: say what the code cannot (a reason, a constraint, a non-obvious contract); never restate the code, narrate its history or repeat a project document. A docstring is one line unless the contract needs more.
 - Do NOT reformat code that wasn't changed in this branch.
 - NEVER use emojis in any output.
 

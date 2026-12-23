@@ -13,6 +13,7 @@ from sova.core.new_code_coverage import (
     FileGap,
     NewCodeCoverage,
     added_lines,
+    changed_python_files,
     format_gaps,
     measure,
     merge_base,
@@ -111,12 +112,28 @@ class TestParseAddedLines:
 
         assert await added_lines(repo, await merge_base(repo, "main")) == {"sova/mod.py": {3}}
 
+    async def test_added_lines_run_no_textconv_filter(self, repo: Path) -> None:
+        from tests.cobertura_helpers import git
+
+        git(repo, "config", "diff.doubled.textconv", "sed p")
+        (repo / ".git" / "info" / "attributes").write_text("*.py diff=doubled\n", encoding="utf-8")
+        (repo / "sova" / "mod.py").write_text("def a():\n    return 1\nX = 2\n", encoding="utf-8")
+
+        assert await added_lines(repo, await merge_base(repo, "main")) == {"sova/mod.py": {3}}
+
     async def test_renamed_paths_name_the_base_path_of_a_moved_file(self, repo: Path) -> None:
         from tests.cobertura_helpers import git
 
         git(repo, "mv", "sova/mod.py", "sova/moved.py")
 
         assert await renamed_paths(repo, await merge_base(repo, "main")) == {"sova/moved.py": "sova/mod.py"}
+
+    async def test_changed_python_files_skips_other_files_and_ones_without_added_lines(self, repo: Path) -> None:
+        added = {"README.md": {1}, "sova/empty.py": set(), "sova/mod.py": {1}}
+
+        found = [path async for path, *_ in changed_python_files(repo, await merge_base(repo, "main"), added)]
+
+        assert found == ["sova/mod.py"]
 
     async def test_a_file_moved_with_a_plain_mv_is_a_rename_not_wholly_new_code(self, repo: Path) -> None:
         from tests.cobertura_helpers import git

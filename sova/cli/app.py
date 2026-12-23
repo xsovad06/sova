@@ -131,7 +131,7 @@ _CONFIG_TOLERANT_COMMANDS = frozenset({"doctor", "config"})
 # Commands that never use the LLM provider, so the callback skips provider setup for them entirely. Catching the
 # config errors is not enough: load_config() can also raise OSError, sqlite3.Error or SQLAlchemyError (an unreadable
 # sova.toml, a locked database), which would escape the callback as a traceback and take both health-audit gates down.
-_LLM_FREE_COMMANDS = frozenset({"audit", "board", "pr"})
+_LLM_FREE_COMMANDS = frozenset({"audit", "board", "checks", "pr"})
 
 
 def _init_llm_provider() -> None:
