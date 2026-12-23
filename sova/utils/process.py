@@ -1,6 +1,20 @@
 """Process management utilities."""
 
+import asyncio
+import contextlib
 import os
+import time
+
+import psutil
+
+from sova.utils.logging import get_logger
+
+log = get_logger(component="utils.process")
+
+_TREE_POLL_SECONDS = 0.05
+
+# Seconds a SIGKILLed tree gets to disappear; longer means a process stuck in the kernel.
+_TREE_KILL_SECONDS = 5.0
 
 
 def is_process_alive(pid: int) -> bool:
@@ -29,3 +43,76 @@ def is_process_alive(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+def _process_tree(roots: list[psutil.Process]) -> list[psutil.Process]:
+    """*roots* and all their descendants that still run."""
+    tree: dict[psutil.Process, None] = {}
+    for root in roots:
+        if root in tree:
+            continue  # its descendants came with an earlier root's
+        tree[root] = None
+        with contextlib.suppress(psutil.Error):
+            tree.update(dict.fromkeys(root.children(recursive=True)))
+    return [proc for proc in tree if _still_runs(proc)]
+
+
+def _still_runs(proc: psutil.Process) -> bool:
+    """Whether *proc* still executes. A zombie does not: it only waits for its parent to collect it."""
+    try:
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.Error:
+        return True  # it exists and cannot be inspected
+
+
+async def _wait_gone(procs: list[psutil.Process], seconds: float) -> list[psutil.Process]:
+    """Wait up to *seconds* for *procs* to end and return those that did not.
+
+    Polls instead of ``psutil.wait_procs()``, which would collect the exit status asyncio waits for.
+    """
+    deadline = time.monotonic() + seconds
+    while (left := [proc for proc in procs if _still_runs(proc)]) and time.monotonic() < deadline:
+        await asyncio.sleep(_TREE_POLL_SECONDS)
+    return left
+
+
+class ProcessTree:
+    """A child process and everything it starts, for a child that shares its parent's process group.
+
+    ``sova.utils.shell`` kills a child that leads its own group instead. Call ``refresh()`` now and then while the
+    child runs: a descendant seen once is still known after its own parent has exited, when nothing links it to
+    *pid* any more. One that starts and loses its parent between two calls is missed.
+    """
+
+    def __init__(self, pid: int) -> None:
+        self._known: list[psutil.Process] = []
+        with contextlib.suppress(psutil.NoSuchProcess):
+            self._known = [psutil.Process(pid)]
+
+    def refresh(self) -> None:
+        """Add what started since the last look and drop what has ended."""
+        self._known = _process_tree(self._known)
+
+    async def stop(self, *, grace: float) -> bool:
+        """End the whole tree: SIGTERM, up to *grace* seconds, then SIGKILL for what is left.
+
+        Returns whether every known process has ended. The SIGKILL is sent even when the caller is cancelled
+        during the grace period.
+        """
+        self.refresh()
+        for proc in self._known:
+            with contextlib.suppress(psutil.Error):
+                proc.terminate()
+        try:
+            await _wait_gone(self._known, grace)
+        finally:
+            self.refresh()  # with what the survivors started meanwhile
+            for proc in self._known:
+                with contextlib.suppress(psutil.Error):
+                    proc.kill()
+        left = await _wait_gone(self._known, _TREE_KILL_SECONDS)
+        if left:
+            log.warning("process.tree_survived_kill", pids=[proc.pid for proc in left])
+        return not left
