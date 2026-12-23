@@ -1,11 +1,13 @@
-"""The autouse isolation in tests/conftest.py: git location variables, agent CLIs, remote pushes, network (#1680)."""
+"""The autouse isolation in tests/conftest.py: git location variables, agent CLIs, pushes, network, leaks (#1680)."""
 
 from __future__ import annotations
 
 import os
 import socket
 import subprocess
+import sys
 import tempfile
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -281,3 +283,90 @@ class TestNetwork:
     @pytest.mark.real_network
     def test_the_marker_opts_in(self) -> None:
         assert conftest._network_allowed is True
+
+
+# A socket, because sqlite3 warns about an unclosed connection only from Python 3.13 on.
+_LEAK_HELPERS = """
+import gc, socket, sys
+
+import pytest
+
+gc.disable()  # only the fixtures collect, so the blame does not depend on timing
+
+
+class Leak:
+    \"\"\"An open connection in a reference cycle, which only the garbage collector frees.\"\"\"
+
+    def __init__(self):
+        self.me, self.connection = self, socket.socket()
+"""
+
+
+class TestLeakedConnectionOnCi:
+    def test_a_leak_fails_its_module_or_the_workers_last_test(
+        self, pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Leaks on purpose in a subprocess with ``CI`` set, so the real fixtures collect each leak (#1745)."""
+        pytester.syspathinsert(Path(__file__).resolve().parent.parent)
+        # pytester's throwaway HOME hides user site-packages from the subprocess.
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join(p for p in sys.path if p))
+        monkeypatch.setenv("CI", "true")
+        pytester.makeini("[pytest]\nasyncio_default_fixture_loop_scope = function\nfilterwarnings = error\n")
+        modules = {
+            "test_body": """
+                def test_leaks(): Leak()
+                def test_last(): pass
+            """,
+            # A collection during the test ages the leak past the per-test one.
+            "test_aged": """
+                def test_leaks():
+                    leak = Leak()
+                    gc.collect()
+                def test_last(): pass
+            """,
+            "test_fixture": """
+                @pytest.fixture(scope="module")
+                def app():
+                    leak = Leak()
+                    yield
+                def test_first(app): pass
+                def test_last(app): pass
+            """,
+            "test_fixture_value": """
+                @pytest.fixture(scope="module")
+                def app(): return Leak()
+                def test_first(app): pass
+                def test_last(app): pass
+            """,
+            # A list built at import is frozen, so the module's collection sees neither it nor what it holds.
+            "test_frozen_holder": """
+                HOLDERS = [[]]
+                def test_leaks():
+                    holder = HOLDERS.pop()
+                    holder += [holder, socket.socket()]
+                def test_last(): pass
+            """,
+            "test_outlives_its_module": """
+                def test_leaks(): sys.leak = Leak()
+                def test_last(): pass
+            """,
+            "test_drops_it_later": """
+                def test_first(): del sys.leak
+                def test_last(): pass
+            """,
+        }
+        for name, body in modules.items():
+            pytester.makepyfile(**{name: _LEAK_HELPERS + textwrap.dedent(body)})
+
+        result = pytester.runpytest_subprocess("-p", "tests.conftest", *(f"{name}.py" for name in modules))
+
+        result.assert_outcomes(passed=14, errors=5)
+        assert [line.split()[1] for line in result.outlines if line.startswith("ERROR ")] == [
+            "test_body.py::test_leaks",
+            "test_aged.py::test_last",
+            "test_fixture.py::test_last",
+            "test_fixture_value.py::test_last",
+            "test_drops_it_later.py::test_last",
+        ]
+        # Only the worker's last collection sees the last two leaks, so its last test reports both.
+        result.stdout.fnmatch_lines(["*multiple unraisable exception warnings (2 sub-exceptions)*"])
