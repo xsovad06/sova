@@ -6,6 +6,7 @@ PR #1715 lost its `Closes #1695` link when `/address-pr` read the body with `gh 
 
 from __future__ import annotations
 
+import errno
 import json
 from pathlib import Path
 
@@ -13,10 +14,12 @@ import pytest
 from typer.testing import CliRunner
 
 from sova.cli.commands import pr_phases as pr_phases_cli
+from sova.config.models import ProjectConfig
 from sova.git import pr as pr_module
 from sova.git import pr_phases
 from sova.git.pr import EmptyPrBodyError, update_pr_body
 from sova.git.pr_phases import VERDICTS, PhaseError, Verdict
+from sova.utils import gh as gh_module
 from sova.utils.shell import ShellResult
 
 REPO = "o/r"
@@ -54,6 +57,8 @@ class FakeGitHub:
     async def _edit(self, *args: str, **_kwargs: object) -> ShellResult:
         assert args[:3] == ("gh", "pr", "edit"), args
         self.edits += 1
+        if "launch_error" in self.scenario:
+            raise self.scenario["launch_error"]  # type: ignore[misc]
         if "edit_error" in self.scenario:
             return ShellResult(returncode=1, stdout="", stderr=str(self.scenario["edit_error"]))
         self.body = args[args.index("--body") + 1]
@@ -102,7 +107,11 @@ class TestReplayPr1715:
 
 
 class TestRefusals:
-    @pytest.mark.parametrize("text", [None, "", "  \n\n", b"\xff\xfe not utf-8"], ids=["missing", "empty", "ws", "bin"])
+    @pytest.mark.parametrize(
+        "text",
+        [None, "", "  \n\n", b"\xff\xfe not utf-8", "Closes #1695\n\0"],
+        ids=["missing", "empty", "ws", "bin", "nul"],
+    )
     async def test_an_invalid_file_is_refused_before_any_gh_call(self, monkeypatch, tmp_path: Path, text) -> None:
         gh = FakeGitHub(monkeypatch)
         assert (await set_body(tmp_path, text)).token == "BODY_FILE_INVALID"
@@ -115,6 +124,28 @@ class TestRefusals:
         assert "#12" in verdict.detail
         assert "#1695" not in verdict.detail
         assert gh.edits == 0
+
+    @pytest.mark.parametrize(
+        "reference",
+        ["Octo-Org/octo-repo#100", "https://github.com/octo-org/octo-repo/issues/100"],
+        ids=["short", "url"],
+    )
+    async def test_dropping_another_repositorys_closing_link_is_refused(
+        self, monkeypatch, tmp_path: Path, reference: str
+    ) -> None:
+        """The same number in this repository is another issue, so it does not stand in for the dropped one."""
+        gh = FakeGitHub(monkeypatch, body=f"Fixes {reference}\n")
+        verdict = await set_body(tmp_path, "Updated summary. Fixes #100\n")
+        assert verdict.token == "CLOSING_LINK_DROPPED"
+        assert "octo-org/octo-repo#100" in verdict.detail
+        assert gh.edits == 0
+
+    async def test_a_write_that_cannot_start_gh_is_a_write_failure(self, monkeypatch, tmp_path: Path) -> None:
+        gh = FakeGitHub(monkeypatch, launch_error=OSError(errno.E2BIG, "Argument list too long", "gh"))
+        verdict = await set_body(tmp_path, BODY)
+        assert verdict.token == "WRITE_FAILED"
+        assert "Argument list too long" in verdict.detail
+        assert gh.body == BODY
 
     async def test_a_write_failure_is_its_own_verdict(self, monkeypatch, tmp_path: Path) -> None:
         FakeGitHub(monkeypatch, edit_error="GraphQL: Could not resolve to a PullRequest\nsecond line")
@@ -139,8 +170,10 @@ class TestWrites:
             ("No closing keyword here.", "Rewritten without one."),
             (BODY, BODY),
             (BODY, BODY + "Fixes #12\n"),
+            (BODY, BODY.replace("#1695", "O/R#1695")),
+            ("Quoted: `Fixes a/b#3`", "The quoted link is not one."),
         ],
-        ids=["case-insensitive", "no-keyword", "identical", "adds-a-link"],
+        ids=["case-insensitive", "no-keyword", "identical", "adds-a-link", "own-repo-qualified", "code-span"],
     )
     async def test_writes_and_reads_back(self, monkeypatch, tmp_path: Path, current: str, new: str) -> None:
         gh = FakeGitHub(monkeypatch, body=current)
@@ -171,3 +204,21 @@ class TestCli:
         assert result.exit_code == VERDICTS["set-body"]["BODY_FILE_INVALID"]
         assert result.output.splitlines()[-1] == f"BODY_FILE_INVALID: {path} is empty"
         assert gh.edits == 1
+
+    @pytest.mark.parametrize("github_user", ["", "octocat"], ids=["first-read", "token-lookup"])
+    def test_a_missing_gh_is_one_error_line(self, monkeypatch, tmp_path: Path, github_user: str) -> None:
+        """Without a configured user the first `gh` call is the body read; with one it is the token lookup."""
+
+        async def no_gh(*_args: str, **_kwargs: object) -> ShellResult:
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", "gh")
+
+        config = ProjectConfig(github_repo=REPO, github_user=github_user)
+        monkeypatch.setattr(pr_phases_cli, "load_config", lambda _root: config)
+        monkeypatch.setattr(pr_phases, "run", no_gh)
+        monkeypatch.setattr(gh_module, "run", no_gh)
+        path = tmp_path / "body.md"
+        path.write_text(BODY, encoding="utf-8")
+
+        result = CliRunner().invoke(pr_phases_cli.app, ["set-body", "7", "--file", str(path), "-p", str(tmp_path)])
+        assert result.exit_code == pr_phases.ERROR_EXIT
+        assert result.output.splitlines()[-1].startswith("ERROR: Unable to start gh: ")
