@@ -1881,6 +1881,25 @@ class TestResumeFromApproval:
         assert result["error"] == "spawn_failed"
         assert await self._status(run_id) == "done"
 
+    @pytest.mark.parametrize(
+        ("rules_status", "reviewed"), [("failed", False), ("done", True), ("skipped", True), (None, True)]
+    )
+    async def test_a_resume_reviews_again_after_an_unfinished_rules_pass(
+        self, rules_status: str | None, reviewed: bool
+    ) -> None:
+        from sova.cli.commands.run import _load_checkpoint
+        from sova.db.models import StepExecution
+
+        run_id = await self._paused_run("63")
+        async with await get_session() as session, session.begin():
+            session.add(StepExecution(task_run_id=run_id, step_name="self_review", status="done"))
+            if rules_status:
+                session.add(StepExecution(task_run_id=run_id, step_name="check_new_code_rules", status=rules_status))
+
+        checkpoint = await _load_checkpoint(run_id, "63")
+
+        assert ("self_review" in checkpoint["completed_steps"]) is reviewed
+
     async def test_the_claimed_done_run_is_a_source_sova_run_resume_accepts(self) -> None:
         """The agent's --resume validates the source run's status; the claim leaves it done, which it must accept."""
         from unittest.mock import patch

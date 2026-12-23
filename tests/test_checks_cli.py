@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
+import pytest
 from typer.testing import CliRunner
 
 from sova.cli.app import app
@@ -112,3 +114,79 @@ class TestUnexpectedFailureDegradesSafely:
 
         assert result.exit_code == 0
         assert "not recorded" in result.output
+
+
+def _finding_lines(stdout: str) -> list[str]:
+    """The finding lines, without the debug log lines the unconfigured test logger also prints to stdout."""
+    return [line for line in stdout.splitlines() if line.startswith("mod.py:")]
+
+
+class TestProseCommand:
+    def _branch(self, tmp_path: Path, comment_lines: int) -> None:
+        _init_repo(tmp_path)
+        subprocess.run(["git", "checkout", "-q", "-b", "feat"], cwd=tmp_path, check=True, capture_output=True)
+        comments = "".join(f"# reason {i}\n" for i in range(comment_lines))
+        (tmp_path / "mod.py").write_text(f"{comments}X = 1\n", encoding="utf-8")
+
+    def _base(self, tmp_path: Path) -> str:
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def test_prints_one_line_per_finding_and_exits_1(self, tmp_path: Path) -> None:
+        self._branch(tmp_path, 7)
+
+        result = runner.invoke(app, ["checks", "prose", "--base", self._base(tmp_path), "--cwd", str(tmp_path)])
+
+        assert result.exit_code == 1
+        assert _finding_lines(result.stdout) == [
+            "mod.py:1: [prose-comment-block] Shorten this 7-line comment block to at most 6 lines: "
+            "say what the code cannot, not what it does."
+        ]
+
+    def test_exits_0_without_findings(self, tmp_path: Path) -> None:
+        self._branch(tmp_path, 6)
+
+        result = runner.invoke(app, ["checks", "prose", "--base", self._base(tmp_path), "--cwd", str(tmp_path)])
+
+        assert result.exit_code == 0
+        assert _finding_lines(result.stdout) == []
+
+    @pytest.mark.parametrize("args", [["--base", "no-such-ref"], []])
+    def test_a_usage_error_exits_2(self, tmp_path: Path, args: list[str]) -> None:
+        self._branch(tmp_path, 7)
+
+        result = runner.invoke(app, ["checks", "prose", *args, "--cwd", str(tmp_path)])
+
+        assert result.exit_code == 2
+
+    def test_outside_a_git_repository_exits_2(self, tmp_path: Path) -> None:
+        result = runner.invoke(app, ["checks", "prose", "--base", "main", "--cwd", str(tmp_path)])
+
+        assert result.exit_code == 2
+
+    @pytest.mark.parametrize(
+        ("target", "message"),
+        [
+            ("sova.core.new_code_coverage.merge_base", "no merge base between HEAD and"),
+            ("sova.core.local_prose_rules.prose_findings", "git could not list the added lines"),
+        ],
+    )
+    def test_prose_exits_2_when_git_cannot_answer(self, tmp_path: Path, target: str, message: str) -> None:
+        self._branch(tmp_path, 7)
+
+        with patch(target, AsyncMock(return_value=None)):
+            result = runner.invoke(app, ["checks", "prose", "--base", self._base(tmp_path), "--cwd", str(tmp_path)])
+
+        assert result.exit_code == 2
+        assert message in result.output
+
+    def test_prose_uses_the_default_limits_when_the_config_cannot_be_loaded(self, tmp_path: Path) -> None:
+        self._branch(tmp_path, 7)
+
+        with patch("sova.config.loader.load_config", side_effect=ValueError("bad config")):
+            result = runner.invoke(app, ["checks", "prose", "--base", self._base(tmp_path), "--cwd", str(tmp_path)])
+
+        assert result.exit_code == 1
+        assert "Config not loaded (bad config); using the default limits." in result.output
+        assert len(_finding_lines(result.stdout)) == 1

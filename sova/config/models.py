@@ -429,6 +429,10 @@ class ValidateConfig(BaseSettings):
     hook_timeout: int = Field(120, gt=0)
     gate_timeout: int = Field(60, gt=0)
     verify_timeout: int = Field(0, ge=0)
+    # The comment and docstring length check on added Python lines (sova.core.local_prose_rules).
+    prose_budget: bool = True
+    max_comment_block_lines: int = Field(6, ge=1)
+    max_docstring_lines: int = Field(8, ge=1)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_VALIDATE_")
 
@@ -854,6 +858,7 @@ class SonarCloudConfig(BaseSettings):
     coverage_threshold: Decimal = Decimal("80.0")
     # The pre-push check_new_code step: new-code coverage from coverage.xml plus the local SonarCloud rules.
     local_precheck: bool = True
+    # Also bounds the passes for prose findings (validation.prose_budget), which run without SonarCloud too.
     local_precheck_attempts: int = Field(2, ge=0)
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_SONARCLOUD_")

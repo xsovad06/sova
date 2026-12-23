@@ -71,6 +71,7 @@ _SHARED_HELPER_RE = re.compile(
 # ``loader.load_config`` off the module, and the setup router and fleet manager import ``invalidate_config_cache``
 # inside the function that calls it.
 SOURCE_PATCHES: dict[str, dict[str, tuple[int, tuple[str, ...]]]] = {
+    "test_checks_cli.py": {"load_config": (1, ("sova.cli.commands.checks",))},  # _prose_limits() imports it lazily
     "test_setup_api.py": {
         "invalidate_config_cache": (2, ("sova.dashboard.routers.setup",)),
     },

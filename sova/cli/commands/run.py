@@ -562,6 +562,10 @@ async def _load_checkpoint(run_id: int, issue: str) -> dict:
             assessment = task_run.assessment_json or {}
             completed_steps = {s.step_name for s in steps if s.status in COMPLETED_STEP_STATUSES}
             completed_steps |= set(assessment.get(PRUNED_COMPLETED_STEPS_KEY) or ())
+            # A rules pass that started and never finished may have left edits no review saw.
+            rules = {s.status for s in steps if s.step_name == "check_new_code_rules"}
+            if rules and not rules & (COMPLETED_STEP_STATUSES | {"skipped"}):
+                completed_steps.discard("self_review")
 
             worktree_dir = None
             if task_run.worktree_path:

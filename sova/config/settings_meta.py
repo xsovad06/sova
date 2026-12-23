@@ -826,6 +826,28 @@ REGISTRY: list[SettingMeta] = [
         "validation",
         "number",
     ),
+    SettingMeta(
+        "validation.prose_budget",
+        "Comment and docstring length check",
+        "Report over-long added comment blocks and function docstrings in Python files to the agent in "
+        "check_new_code and check_new_code_rules, and fail invariants/prose-budget.sh on them",
+        "validation",
+        "boolean",
+    ),
+    SettingMeta(
+        "validation.max_comment_block_lines",
+        "Max comment block lines",
+        "Longest run of consecutive comment-only lines an added comment block may have (minimum 1)",
+        "validation",
+        "number",
+    ),
+    SettingMeta(
+        "validation.max_docstring_lines",
+        "Max docstring lines",
+        "Longest added function docstring allowed when it is also longer than the function body (minimum 1)",
+        "validation",
+        "number",
+    ),
     # CI
     SettingMeta("ci.poll_interval", _LABEL_POLL_INTERVAL, "Seconds between CI status checks", "ci", "number"),
     SettingMeta("ci.max_wait", "Max wait (s)", "Maximum seconds to wait for CI to complete", "ci", "number"),
@@ -1369,8 +1391,8 @@ REGISTRY: list[SettingMeta] = [
         "external_reviews.sonarcloud.local_precheck_attempts",
         "New-code fix attempts",
         "Agent passes each pre-push new-code check may run (after develop, and the rules-only re-check before "
-        "commit): a coverage gap gets one, rule findings are re-checked after each. A shortfall left after them is "
-        "logged and the push goes ahead (0 reports without fixing)",
+        "commit): a coverage gap gets one, rule and comment-length findings are re-checked after each. A shortfall "
+        "left after them is logged and the push goes ahead (0 reports without fixing)",
         "external_reviews",
         "number",
     ),

@@ -36,7 +36,7 @@ SOVA (Software Orchestration Via Agents) is a standalone application that any so
 | `docs/workflow-history.md` | Full text and incident history behind `.claude/rules/workflow.md`'s rules |
 | `docs/token-compression.md` | Optional RTK and Headroom token compression setup |
 | `docs/always-on-mac-setup.md` | Unattended Mac: sleep, launchd, restarts, phone access |
-| `docs/commands/health-audit.md` | Maintainer rationale for the health-audit command, kept out of it for its size cap (`tests/test_command_size_budget.py`) |
+| `docs/commands/health-audit.md` | Maintainer rationale behind the health-audit command |
 
 ## Project Structure
 
@@ -82,17 +82,18 @@ This project uses **GitHub Issues** with a project board.
 - **Type hints**: required on all function signatures
 - **f-strings**: preferred for string formatting
 - **No emojis**: not in code or documentation
-- **No double dashes**: never use `--` as a separator in any text: prose, code comments, commit messages, PR bodies, review comments, issue bodies, command descriptions, docs. Use a colon, period, comma or parentheses. Example: `Fixed: updated type hint` not `Fixed -- updated type hint`. Enforced on the whole tree, not only on changed lines: `make lint` and CI run `invariants/no-double-dash.sh --all`, and the same script checks added lines in pre-push and CI.
+- **No double dashes**: never use `--` as a separator in any text (prose, comments, commits, PR, review and issue bodies, docs). Use a colon, period, comma or parentheses: `Fixed: updated type hint`. Enforced on the whole tree: `make lint` and CI run `invariants/no-double-dash.sh --all`, and the same script checks added lines in pre-push and CI.
 - **Line length**: 120 max
 - **Formatter**: Ruff (lint + format) when available
 - **Never clamp an explicit config value against a broader default**: `min(develop.step_timeout, agent.step_timeout)` silently discards the operator's specific override. Let the more specific value win; if a hard ceiling is genuinely required, log when it fires.
 - **Import layering**: `sova/` is layered by an import-linter contract in `pyproject.toml` (`make lint`, CI). Never add an upward import or a baseline entry (it only shrinks): invert the dependency. Every `sova/` `__init__.py` states its `Allowed imports:`.
 - **Failure must not look like success**: a helper that swallows an error returns a sentinel or a multi-state result, never a value in its success range (`0`, `[]`, `False`). See `docs/error-handling-guidelines.md` "Failure Must Not Look Like Success".
 - **Pass context explicitly into deferred work**: anything queued, scheduled, or run in a background task receives `project_dir` and `github_user` as arguments rather than reading an ambient contextvar or the current working directory, which belong to whoever happens to run it later.
-- **Falsy-default trap**: never use `x or default` when `x` can be a legitimate falsy non-`None` value (`0`, `""`, `[]`, `False`). It silently discards the real value. Use `x if x is not None else default` or an explicit membership/identity check instead.
-- **Reading text files: always specify `encoding="utf-8"` and catch `(OSError, UnicodeDecodeError)`**: bare `path.read_text()` uses the platform default encoding, and `UnicodeDecodeError` is not a subclass of `OSError`, so an `except OSError` guard alone still crashes on a non-UTF-8 file. Use the shared `read_text_or_none()` (`sova/utils/files.py`) instead of another hand-rolled copy (full entry: docs/error-handling-guidelines.md, "Reading Text Files").
+- **Falsy-default trap**: never use `x or default` when `x` can be a legitimate falsy non-`None` value (`0`, `""`, `[]`, `False`): it discards the real value. Use `x if x is not None else default` or an explicit membership/identity check.
+- **Reading text files: always specify `encoding="utf-8"` and catch `(OSError, UnicodeDecodeError)`**: bare `path.read_text()` uses the platform default encoding, and `UnicodeDecodeError` is not a subclass of `OSError`, so an `except OSError` guard alone still crashes on a non-UTF-8 file. Use the shared `read_text_or_none()` (`sova/utils/files.py`) (full entry: docs/error-handling-guidelines.md, "Reading Text Files").
 
 ### Change Discipline
+- **Comments and docstrings**: say what the code cannot (a reason, a constraint, a non-obvious contract); never restate the code, narrate its history or repeat a project document. A docstring is one line unless the contract needs more.
 - **Fan-out audit**: when adding a status value, schema field, signal, or helper, or changing a function's return contract, grep every producer, consumer, sibling closure, and mirrored function and update them in the same PR. A translation function's fallback bucket is where a new value is silently absorbed into the wrong category.
 - **LLM-written prose is a claim, not a fact**: before acting on an LLM-written description of code (a PR body, a bot or self-review finding, a doc or cookbook paragraph), grep the cited symbols and check the cited behavior. A finding that contradicts a convention a test enforces is the thing to distrust.
 

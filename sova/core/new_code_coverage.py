@@ -227,6 +227,8 @@ _DIFF_ARGS = (
     "-M",
     "--no-color",
     "--no-ext-diff",
+    # A textconv filter runs a configured command and renumbers the lines.
+    "--no-textconv",
 )
 
 
@@ -299,6 +301,39 @@ async def renamed_paths(cwd: Path, base_sha: str) -> dict[str, str]:
         log.warning("core.new_code_coverage.renames_unread", stderr=result.stderr[:300])
         return {}
     return parse_renames(result.stdout)
+
+
+async def changed_python_files(
+    cwd: Path, base_sha: str, added: dict[str, set[int]]
+) -> AsyncIterator[tuple[str, set[int], str, str | None]]:
+    """Yield (path, added lines, text, base text or ``None``) for every Python file the change adds lines to.
+
+    A renamed or moved file's base text is read at its old path, so its old content is not taken for new.
+    """
+    renames: dict[str, str] | None = None
+    for path, lines in sorted(added.items()):
+        if not path.endswith(".py") or not lines:
+            continue
+        text = read_text_or_none(cwd / path)
+        if text is None:
+            continue
+        base_text, renames = await _base_text(cwd, base_sha, path, renames)
+        yield path, lines, text, base_text
+
+
+async def _base_text(
+    cwd: Path, base_sha: str, path: str, renames: dict[str, str] | None
+) -> tuple[str | None, dict[str, str] | None]:
+    """*path*'s text at *base_sha* (at its old path when renamed), plus the rename map, read only when needed."""
+    base = await run("git", "show", f"{base_sha}:{path}", cwd=cwd)
+    if base.success:
+        return base.stdout, renames
+    if renames is None:
+        renames = await renamed_paths(cwd, base_sha)
+    if path not in renames:
+        return None, renames
+    base = await run("git", "show", f"{base_sha}:{renames[path]}", cwd=cwd)
+    return (base.stdout if base.success else None), renames
 
 
 def report_stamp(cwd: Path) -> str:

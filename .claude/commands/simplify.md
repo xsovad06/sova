@@ -73,6 +73,7 @@ If changes were made, summarize:
 
 - Do NOT reformat code that was not changed in this branch.
 - Do NOT add docstrings, comments, or type annotations to unchanged code.
+- **Comments and docstrings**: say what the code cannot (a reason, a constraint, a non-obvious contract); never restate the code, narrate its history or repeat a project document. A docstring is one line unless the contract needs more.
 - Do NOT create abstractions for fewer than 3 occurrences.
 - Do NOT add error handling for scenarios that cannot happen.
 - Three similar lines of code is better than a premature abstraction.

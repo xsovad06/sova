@@ -120,6 +120,7 @@ This project uses **manual** task input.
 - Keep functions focused and small
 - Make minimal, focused changes — don't refactor unrelated code
 - Don't add features beyond what the issue asks for
+- **Comments and docstrings**: say what the code cannot (a reason, a constraint, a non-obvious contract); never restate the code, narrate its history or repeat a project document. A docstring is one line unless the contract needs more.
 
 ### Testing
 - Always run tests before pushing

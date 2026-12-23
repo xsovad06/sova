@@ -214,6 +214,8 @@ jobs:
           errors=0
           for script in invariants/*.sh; do
             name=$(basename "$script" .sh)
+            # prose-budget runs the sova CLI, whose dependencies the wheel step installs: it has its own step below.
+            if [ "$name" = "prose-budget" ]; then continue; fi
             echo "--- $name ---"
             if bash "$script" . main; then
               echo "  PASS"
@@ -289,6 +291,12 @@ jobs:
         run: |
           sova --version
           sova --help
+
+      # The invariant loop above skips it: it needs the sova CLI's dependencies, which the wheel step installed. A
+      # documentation-only change adds no Python, so skipping it there loses nothing.
+      - name: Run the prose-budget invariant
+        if: ${{ !cancelled() && steps.install-wheel.outcome == 'success' }}
+        run: bash invariants/prose-budget.sh . main
 
       - name: Verify the built version is a real one
         if: ${{ !cancelled() && steps.install-wheel.outcome == 'success' }}

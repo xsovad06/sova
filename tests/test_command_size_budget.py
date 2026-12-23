@@ -74,7 +74,7 @@ _COMMAND_CAPS: dict[str, int] = {
     # Issue Acceptance Criteria block, which the self-review step now sends so it grades like the reviewer.
     # Issue #1716 raised this by 150 for the scope bullet on the Autonomous Run Limits block the self-review
     # step sends, which keeps a timed review from running a full browser suite.
-    "review.md": 12_800,
+    "review.md": 13_000,  # Issue #1742 raised this by 200 for the comment and docstring standard.
     # Issue #1361 raised this by 500 for the review-summary clause on the most-repeated-rules pass and the
     # double-dash check that runs before the review is posted.
     # Issue #1418 raised this by 1,200 for the per-criterion acceptance check that replaced the PR body's
