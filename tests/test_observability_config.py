@@ -112,8 +112,10 @@ class TestCoverageReporting:
         assert step is not None, "`Run tests` step not found in python-test job"
         # The leg with `coverage: true`, whose coverage.xml is uploaded, keeps test-ci's coverage flags; any other
         # leg drops them. The same matrix field gates the upload (tests/test_ci_docs_only.py).
-        expected = "make test-ci ${{ !matrix.coverage && 'TEST_CI_COVERAGE=' || '' }}"
-        assert step.group(1).strip() == expected
+        # On a push to main rerun-failed-tests.sh runs that same target's recipe (tests/test_rerun_failed_tests.py).
+        run = step.group(1).strip()
+        assert "|| 'make test-ci' }}" in run
+        assert run.endswith(" ${{ !matrix.coverage && 'TEST_CI_COVERAGE=' || '' }}")
 
     def test_check_runs_the_ci_invocation(self, makefile_text: str) -> None:
         # `make check` must run what CI runs, not a near copy of it (#1209).
