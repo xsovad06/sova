@@ -15,7 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sova.llm.errors import ComponentMisconfiguredError
+from sova.llm.errors import ComponentMisconfiguredError, CredentialRejectedError
 from sova.llm.models import (
     CURATED_MODELS,
     BatchRequest,
@@ -206,7 +206,7 @@ class LLMProvider(ABC):
         requests: list[BatchRequest],
         *,
         poll_interval: int = 60,
-        timeout: int = 86400,
+        timeout: float = 86400,
     ) -> list[BatchResult]:
         """Submit a batch of prompts and return results in input order.
 
@@ -218,7 +218,7 @@ class LLMProvider(ABC):
         for req in requests:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                results.append(BatchResult(request=req, error=f"Batch timeout of {timeout}s exhausted"))
+                results.append(BatchResult(request=req, error=f"Batch timeout of {timeout:g}s exhausted"))
                 continue
             try:
                 r = await self.invoke(
@@ -231,7 +231,8 @@ class LLMProvider(ABC):
                 results.append(BatchResult(request=req, result=r))
             except Exception as exc:  # noqa: BLE001 (arbitrary provider error)
                 log.warning("llm.batch_item_failed", custom_id=req.custom_id, error=str(exc), exc_info=True)
-                results.append(BatchResult(request=req, error=str(exc)))
+                rejected = isinstance(exc, CredentialRejectedError)
+                results.append(BatchResult(request=req, error=str(exc), credential_rejected=rejected))
         return results
 
     # Stays async with no internal await: callers always `await` this method
@@ -365,15 +366,13 @@ async def _enumerate_provider_models() -> list[str] | None:
     return [m.id for m in await provider.list_available_models(allow_probe=True)]
 
 
-def _resolve_scoped_api_key(cfg: LLMConfig, project_dir: Path | None) -> str:
-    """Resolve ``llm.api_key`` scoped to this project and the active provider.
+# Providers whose key create_provider() resolves through _resolve_scoped_api_key(), so rebuilding one can pick up a
+# key rotated in the keyring.
+KEYRING_KEY_PROVIDERS = frozenset({"openai", "anthropic"})
 
-    The keyring entry is scoped by ``(project_dir, provider)`` (issue #1148):
-    two projects on the same machine, or a provider switch within the same
-    project, must never read each other's credential. Falls back to the
-    legacy, unscoped ``"llm.api_key"`` keyring entry (read-only, never
-    migrated or deleted) for a user upgrading from before this scoping
-    existed, then to ``cfg.api_key`` as stored in the database.
+
+def _resolve_scoped_api_key(cfg: LLMConfig, project_dir: Path | None) -> str:
+    """Resolve ``llm.api_key`` for this project and the active provider (issue #1148), in ``resolve_secret()``'s order.
 
     The scope is the checkout that owns the config: a ``sova run`` started inside a linked worktree (every
     PR run is) resolves its project from the working directory, and the worktree's own path names no
@@ -381,11 +380,16 @@ def _resolve_scoped_api_key(cfg: LLMConfig, project_dir: Path | None) -> str:
     """
     from sova.config.context import resolve_project_dir
     from sova.config.root import owning_config_dir
-    from sova.llm.keyring_store import resolve_secret, scoped_secret_name
+    from sova.llm.keyring_store import LLM_API_KEY, resolve_secret, scoped_secret_name, shared_name_for
 
     resolved_dir = owning_config_dir(resolve_project_dir(project_dir))
-    scoped_name = scoped_secret_name("llm.api_key", resolved_dir, cfg.provider)
-    return resolve_secret(scoped_name, cfg.api_key, legacy_name="llm.api_key")
+    scoped_name = scoped_secret_name(LLM_API_KEY, resolved_dir, cfg.provider)
+    return resolve_secret(
+        scoped_name,
+        cfg.api_key,
+        legacy_name=LLM_API_KEY,
+        shared_name=shared_name_for(LLM_API_KEY, cfg.api_key, cfg.provider),
+    )
 
 
 def create_provider(cfg: LLMConfig, project_dir: Path | None = None) -> LLMProvider:

@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from pydantic import ValidationError
+
 from sova.config.context import resolve_project_dir_or_none
 from sova.config.loader import load_config
 from sova.config.settings_meta import key_requires_restart, match_reload_target
@@ -433,6 +435,37 @@ async def apply_config_update(project_dir: Path, key: str, result: dict) -> None
         result["lifecycle_error"] = lifecycle_error
     if key_requires_restart(key):
         result["restart_required"] = True
+
+
+_SHARED_KEY_RELOAD_FAILED = "Key saved but the llm reload failed"
+
+
+async def reload_after_shared_key_save(project_dir: Path, result: dict) -> None:
+    """Drop every cached LLM provider, so each project using the shared key reads the new one on its next call.
+
+    The global provider is rebuilt from the project it belongs to: the server's own on a multi-project server,
+    which need not be the one the save came from.
+    """
+    from sova.llm.client import clear_project_providers, project_scoped_providers_enabled, reload_provider_async
+    from sova.runs.pool import get_server_project_dir
+
+    clear_project_providers()
+    target: Path | None = project_dir
+    if project_scoped_providers_enabled():
+        target = get_server_project_dir()
+    if target is None:
+        return
+    try:
+        cfg = await asyncio.to_thread(load_config, target)
+        await reload_provider_async(cfg, target)
+    except ValidationError as exc:
+        # No traceback: a validation error echoes the rejected input, which can be a plaintext key.
+        fields = [".".join(str(part) for part in error["loc"]) for error in exc.errors()]
+        log.warning("settings.shared_key_reload_failed", error_type=type(exc).__name__, fields=fields)
+        result["lifecycle_error"] = _SHARED_KEY_RELOAD_FAILED
+    except Exception:  # noqa: BLE001 (the key is saved; an unloadable server project must not read as a failed save)
+        log.warning("settings.shared_key_reload_failed", exc_info=True)
+        result["lifecycle_error"] = _SHARED_KEY_RELOAD_FAILED
 
 
 async def reload_pinned(project_dir: Path, keys: Iterable[str], result: dict) -> None:

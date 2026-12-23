@@ -13,6 +13,7 @@ wake cycle.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -26,6 +27,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from sova.db.models import OversightFinding
 from sova.db.session import get_session
+from sova.llm.client import call_with_auth_retry
 from sova.llm.models import resolve_model_alias
 from sova.llm.provider import LLMProvider
 from sova.utils.json import extract_json
@@ -243,6 +245,24 @@ async def _persist_findings(
         return 0
 
 
+def _new_findings(parsed: list, run_id: str, seen: set[str]) -> list[OversightFinding]:
+    """Findings built from *parsed*, without invalid entries and without any fingerprint in *seen* or repeated."""
+    findings: list[OversightFinding] = []
+    for entry in parsed:
+        if not isinstance(entry, dict):
+            continue
+        finding = _finding_from_dict(entry, run_id)
+        if finding is None:
+            continue
+        if finding.fingerprint and finding.fingerprint in seen:
+            log.debug("oversight.analysis.dedup_skip", title=finding.title, fingerprint=finding.fingerprint)
+            continue
+        findings.append(finding)
+        if finding.fingerprint:
+            seen.add(finding.fingerprint)
+    return findings
+
+
 async def analyze_snapshot(
     snapshot: Any,
     run_id: str,
@@ -274,7 +294,15 @@ async def analyze_snapshot(
         snapshot_text = _serialize_snapshot(snapshot)
         prompt = _build_prompt(persona, snapshot_text)
 
-        llm_result = await provider.invoke(prompt, model=model, timeout=analysis_timeout)
+        try:
+            # One deadline for both attempts and the rebuild between them: the cycle lock is held meanwhile.
+            async with asyncio.timeout(analysis_timeout):
+                llm_result = await call_with_auth_retry(
+                    provider, lambda p: p.invoke(prompt, model=model, timeout=analysis_timeout), project_dir
+                )
+        except TimeoutError:
+            log.error("oversight.analysis.timed_out", run_id=run_id, timeout=analysis_timeout)
+            return ([], f"partial: analysis timed out after {analysis_timeout}s")
         raw_text = llm_result.text
 
         try:
@@ -291,21 +319,7 @@ async def analyze_snapshot(
             log.warning("oversight.analysis.dedup_query_failed", run_id=run_id, exc_info=True)
             recent_fps = set()
 
-        # Build findings, skipping duplicates and invalid entries
-        new_findings: list[OversightFinding] = []
-        for entry in parsed:
-            if not isinstance(entry, dict):
-                continue
-            finding = _finding_from_dict(entry, run_id)
-            if finding is None:
-                continue
-            if finding.fingerprint and finding.fingerprint in recent_fps:
-                log.debug("oversight.analysis.dedup_skip", title=finding.title, fingerprint=finding.fingerprint)
-                continue
-            new_findings.append(finding)
-            if finding.fingerprint:
-                recent_fps.add(finding.fingerprint)
-
+        new_findings = _new_findings(parsed, run_id, recent_fps)
         persisted = await _persist_findings(new_findings, run_id, project_dir=project_dir)
 
         global_count = sum(1 for f in new_findings if f.scope == "global")

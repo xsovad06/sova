@@ -352,8 +352,9 @@ class TestClassifyException:
     )
     def test_credential_failure_is_configuration_error(self, exc: BaseException) -> None:
         """No model and no retry can fix a missing or rejected key, so it is never fallback-eligible."""
-        assert classify_exception(exc) is ConfigurationError
-        assert not is_fallback_eligible(ConfigurationError(str(exc)))
+        category = classify_exception(exc)
+        assert issubclass(category, ConfigurationError)
+        assert not is_fallback_eligible(category(str(exc)))
 
     def test_credential_text_in_a_plain_exception_is_not_a_configuration_error(self) -> None:
         """A non-SDK exception can carry an agent's output; a task touching auth code mentions invalid keys."""

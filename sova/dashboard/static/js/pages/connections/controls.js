@@ -114,8 +114,47 @@ async function activateRuntime(id) {
   }
 }
 
+/* What a shared save did, for the card's result line; ok is false when something still needs the operator. */
+function sharedSaveOutcome(data) {
+  var problems = [data.warning, data.lifecycle_error].filter(Boolean);
+  var codex = data.codex;
+  if (codex && codex.status === 'failed') {
+    problems.push('Codex CLI login ' + codex.status + ': ' + codex.detail + '. To update it, pipe the key to: codex login --with-api-key');
+  }
+  var done = data.saved ? 'Shared key saved' : 'This project now uses the shared key';
+  if (codex && codex.status === 'updated') done += ', Codex CLI login updated';
+  if (codex && codex.status === 'skipped') done += ', Codex CLI login not changed: ' + codex.detail;
+  return {ok: !problems.length, text: [done].concat(problems).join('. ')};
+}
+
+async function saveSharedKey(providerId, input) {
+  try {
+    var res = await fetch(apiUrl('/settings/config/shared-key'), {
+      method: 'POST',
+      headers: jsonCsrfHeaders(),
+      body: JSON.stringify({provider: providerId, value: input.value}),
+    });
+    if (!res.ok) {
+      showResult('result-llm-' + providerId, false, await getErrorDetail(res, 'Failed to save key'));
+      return;
+    }
+    var outcome = sharedSaveOutcome(await res.json());
+    input.value = '';
+    // The reload redraws the card, so the outcome is written to the new one.
+    await loadCatalog();
+    showResult('result-llm-' + providerId, outcome.ok, outcome.text);
+  } catch (e) {
+    showResult('result-llm-' + providerId, false, 'Failed to save key: ' + e.message);
+  }
+}
+
 async function saveApiKey(providerId) {
   var input = document.getElementById('apikey-' + providerId);
+  var shared = document.getElementById('apikey-shared-' + providerId);
+  if (input && shared && shared.checked) {
+    await saveSharedKey(providerId, input);
+    return;
+  }
   if (!input || !input.value) {
     showToast('Enter a key first', 'warning');
     return;

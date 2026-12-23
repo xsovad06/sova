@@ -8,6 +8,7 @@ to work unchanged.  The actual implementation lives in the configured
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import os
 import threading
@@ -19,7 +20,9 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
+from weakref import WeakKeyDictionary
 
+from sova.config.context import resolve_project_dir
 from sova.config.loader import load_config
 from sova.config.models import LLMConfig, RolesConfig
 from sova.config.root import resolve_config_root
@@ -38,6 +41,7 @@ from sova.llm.complexity import ComplexityTier
 from sova.llm.errors import (
     BillingError,
     ContentFilteredError,
+    CredentialRejectedError,
     LLMInvocationError,
     ModelUnavailableError,
     is_fallback_eligible,
@@ -58,7 +62,7 @@ from sova.llm.models import (
 # reload_provider() is the chokepoint tests patch as sova.llm.client.create_provider,
 # and a name bound at import time is what makes that the correct, unambiguous
 # patch target rather than sova.llm.provider.create_provider.
-from sova.llm.provider import create_provider
+from sova.llm.provider import KEYRING_KEY_PROVIDERS, create_provider
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -70,6 +74,9 @@ log = get_logger(component="llm.client")
 _T = TypeVar("_T")
 
 _provider: LLMProvider | None = None
+# (llm.provider, project directory) the global provider was built from by reload_provider(). None for one injected
+# with set_provider(), which a 401 must never replace.
+_provider_source: tuple[str, Path] | None = None
 
 
 def get_provider() -> LLMProvider:
@@ -90,6 +97,19 @@ def get_provider() -> LLMProvider:
 _project_scoped_providers = False
 _project_providers: dict[Path, tuple[str, LLMProvider]] = {}
 _project_providers_lock = threading.Lock()
+# Bumped by clear_project_providers(), so a build that read the config before a settings save is not cached.
+_project_providers_generation = 0
+
+# (llm.provider, llm.api_base) each provider built here was built for: a 401 retry must not send a prepared
+# request anywhere else.
+_provider_origins: WeakKeyDictionary[LLMProvider, tuple[str, str]] = WeakKeyDictionary()
+
+
+def _build_provider(llm: LLMConfig, project_dir: Path | None) -> LLMProvider:
+    built = create_provider(llm, project_dir)
+    with contextlib.suppress(TypeError):  # not weak-referenceable: no recorded origin, so never retried
+        _provider_origins[built] = (llm.provider, llm.api_base)
+    return built
 
 
 def enable_project_scoped_providers(enabled: bool = True) -> None:
@@ -112,8 +132,10 @@ def clear_project_providers(project_dir: Path | None = None) -> None:
     no provider has a close method, and an in-flight call may still hold it, so it is released with its
     last reference.
     """
+    global _project_providers_generation  # noqa: PLW0603
     root = _config_root(project_dir) if project_dir is not None else None
     with _project_providers_lock:
+        _project_providers_generation += 1
         if project_dir is None:
             _project_providers.clear()
         elif root is not None:
@@ -136,7 +158,7 @@ def _cached_project_provider(key: tuple[Path, str]) -> LLMProvider | None:
     return cached[1] if cached is not None and cached[0] == key[1] else None
 
 
-def provider_for(cfg: ProjectConfig | None, cwd: Path | str | None) -> LLMProvider:
+def provider_for(cfg: ProjectConfig | None, cwd: Path | str | None, *, generation: int | None = None) -> LLMProvider:
     """Return the provider for the project owning *cwd*, or the global provider.
 
     The global provider is returned unless project scoping is enabled and both the project's config and
@@ -144,8 +166,11 @@ def provider_for(cfg: ProjectConfig | None, cwd: Path | str | None) -> LLMProvid
     changes, so a provider switch in the settings needs no server restart.
 
     Building one may read the OS keyring, which can block, so it happens outside the cache lock and an
-    event-loop caller uses ``provider_for_async()``.
+    event-loop caller uses ``provider_for_async()``. *generation* is ``_project_providers_generation`` as read
+    before *cfg* was loaded, when the caller loaded it itself.
     """
+    if generation is None:
+        generation = _project_providers_generation
     key = _scoped_provider_key(cfg, cwd)
     if key is None or cfg is None:
         return get_provider()
@@ -153,8 +178,10 @@ def provider_for(cfg: ProjectConfig | None, cwd: Path | str | None) -> LLMProvid
     if cached is not None:
         return cached
     project_dir, fingerprint = key
-    built = create_provider(cfg.llm, project_dir)
+    built = _build_provider(cfg.llm, project_dir)
     with _project_providers_lock:
+        if generation != _project_providers_generation:
+            return built  # a settings save cleared the cache meanwhile: *cfg* may be stale
         current = _project_providers.get(project_dir)
         if current is not None and current[0] == fingerprint:
             return current[1]  # another thread built it first: keep one provider per project
@@ -174,16 +201,115 @@ async def provider_for_async(cfg: ProjectConfig | None, cwd: Path | str | None) 
     return await asyncio.to_thread(provider_for, cfg, cwd)
 
 
+def _rebuild_project_provider(failed: LLMProvider, root: Path) -> LLMProvider | None:
+    """Replace *root*'s cached provider when it still is *failed*, else return the one another call already built."""
+    generation = _project_providers_generation
+    cfg = _try_load_config(root)
+    if cfg is None or cfg.llm.provider not in KEYRING_KEY_PROVIDERS:
+        return None
+    with _project_providers_lock:
+        current = _project_providers.get(root)
+        if current is not None and current[1] is failed:
+            del _project_providers[root]
+    return provider_for(cfg, root, generation=generation)
+
+
+def _rebuild_global_provider(failed: LLMProvider) -> LLMProvider | None:
+    """``_rebuild_project_provider()`` for the global provider, always from the project it was built for."""
+    global _provider  # noqa: PLW0603
+    if _provider_source is None or _provider_source[0] not in KEYRING_KEY_PROVIDERS:
+        return None
+    if _provider is not None and _provider is not failed:
+        return _provider
+    provider_id, source_dir = _provider_source
+    cfg = _try_load_config(source_dir)
+    if cfg is None or cfg.llm.provider != provider_id:
+        return None
+    built = _build_provider(cfg.llm, source_dir)
+    with _project_providers_lock:
+        if _provider is None or _provider is failed:
+            _provider = built
+        return _provider
+
+
+def _rebuild_rejected_provider(failed: LLMProvider, cwd: Path | str | None) -> LLMProvider | None:
+    """Return a provider to retry on after *failed* was answered 401, or None when there is none to build.
+
+    The config and the key are read again for the project whose provider it was (never the ambient directory), so
+    a key rotated in the keyring by another process is picked up. None too when the settings now name another
+    provider or api base: the failed request was not prepared for that destination.
+    """
+    try:
+        root = _config_root(cwd)
+        if _project_scoped_providers and root is not None:
+            rebuilt = _rebuild_project_provider(failed, root)
+        else:
+            rebuilt = _rebuild_global_provider(failed)
+    except Exception:  # noqa: BLE001 (a failed rebuild must not replace the provider's own 401)
+        log.warning("llm.provider_rebuild_failed", exc_info=True)
+        return None
+    origin = _provider_origins.get(failed)
+    if rebuilt is not None and (origin is None or _provider_origins.get(rebuilt) != origin):
+        log.warning("llm.provider_retry_skipped", reason="destination_changed")
+        return None
+    if rebuilt is not None:
+        log.info("llm.provider_rebuilt_after_401", provider=type(rebuilt).__name__, project=str(root) if root else None)
+    return rebuilt
+
+
+async def rebuild_rejected_provider(failed: LLMProvider, cwd: Path | str | None) -> LLMProvider | None:
+    """``_rebuild_rejected_provider()`` in a worker thread: it loads config and reads the OS keyring."""
+    return await asyncio.to_thread(_rebuild_rejected_provider, failed, cwd)
+
+
+# A stream has no call timeout to share, so its rebuild after a 401 gets its own.
+_STREAM_REBUILD_TIMEOUT = 30.0
+
+
+async def _rebuild_rejected_provider_by(
+    failed: LLMProvider, cwd: Path | str | None, deadline: float
+) -> LLMProvider | None:
+    """``rebuild_rejected_provider()``, or None once *deadline* (``time.monotonic()``) passes.
+
+    A keyring read can block, for example on a locked keychain. Its worker thread is abandoned, not stopped.
+    """
+    try:
+        async with asyncio.timeout(deadline - time.monotonic()):
+            return await rebuild_rejected_provider(failed, cwd)
+    except TimeoutError:
+        log.warning("llm.provider_rebuild_timed_out", provider=type(failed).__name__)
+        return None
+
+
+async def call_with_auth_retry[T](
+    provider: LLMProvider, call: Callable[[LLMProvider], Awaitable[T]], cwd: Path | str | None
+) -> T:
+    """Run *call* on *provider* and, after a 401, once more on a provider rebuilt with the current key.
+
+    For a caller holding a cached provider itself; ``invoke()`` and its siblings already retry. Unbounded: the
+    caller puts its own ``asyncio.timeout()`` around both calls and the rebuild.
+    """
+    try:
+        return await call(provider)
+    except CredentialRejectedError:
+        rebuilt = await rebuild_rejected_provider(provider, cwd)
+        if rebuilt is None:
+            raise
+    return await call(rebuilt)
+
+
 def set_provider(provider: LLMProvider) -> None:
     """Replace the active LLM provider (e.g., from config at startup)."""
-    global _provider  # noqa: PLW0603
+    global _provider, _provider_source  # noqa: PLW0603
     _provider = provider
+    _provider_source = None
 
 
 def reset_provider() -> None:
     """Reset the global provider to None (for testing)."""
-    global _provider  # noqa: PLW0603
+    global _provider, _provider_source  # noqa: PLW0603
     _provider = None
+    _provider_source = None
 
 
 # Once-per-process dedup for the reports_cost=False warning below. A plain
@@ -209,13 +335,14 @@ def reload_provider(cfg: ProjectConfig, project_dir: Path | None = None) -> None
     only correct when this call happens to run inside the right request or
     the right working directory.
     """
-    global _last_warned_provider_type  # noqa: PLW0603
+    global _last_warned_provider_type, _provider_source  # noqa: PLW0603
 
     # The whole llm section, not a hand-picked subset: forwarding individual
     # kwargs is what let a new field keep applying at startup but silently stop
     # applying after a settings hot-reload (R12).
-    provider = create_provider(cfg.llm, project_dir)
+    provider = _build_provider(cfg.llm, project_dir)
     set_provider(provider)
+    _provider_source = (cfg.llm.provider, resolve_project_dir(project_dir))
 
     # Single chokepoint for the CLI callback, dashboard lifespan, and the
     # "llm" hot-reload dispatch target in settings.py: a provider that can't
@@ -767,6 +894,10 @@ async def _invoke_with_fallback(
     path walks the coding agent's own model namespace. ``LLMResult.model``
     still comes from whichever attempt succeeded, so a run that falls back off
     the override reports the model that actually executed.
+
+    The one exception to the single provider: the first 401 of the walk rebuilds
+    it and retries the same candidate, before the walk (or any circuit breaker
+    around it) sees the failure. Later candidates use the rebuilt provider.
     """
     provider = await provider_for_async(cfg, cwd)
     _raise_if_budget_cap_unsupported(provider, max_budget_usd)
@@ -775,13 +906,28 @@ async def _invoke_with_fallback(
         override = select_model(override, cfg)
         log.debug("llm.run_model_override", model=override, primary=primary)
 
+    auth_retried = False
+
     async def _bound(
         candidate: str | None,
         next_hop: str | None,
         attempt_timeout: float,
         attempt_budget: Decimal | None,
     ) -> LLMResult:
-        return await attempt(provider, candidate, next_hop, attempt_timeout, attempt_budget)
+        nonlocal provider, auth_retried
+        deadline = time.monotonic() + attempt_timeout
+        try:
+            return await attempt(provider, candidate, next_hop, attempt_timeout, attempt_budget)
+        except CredentialRejectedError:
+            if auth_retried:
+                raise
+            auth_retried = True
+            rebuilt = await _rebuild_rejected_provider_by(provider, cwd, deadline)
+            remaining = deadline - time.monotonic()
+            if rebuilt is None or remaining <= 0:
+                raise
+            provider = rebuilt
+        return await attempt(provider, candidate, next_hop, remaining, attempt_budget)
 
     def _normalize(model: str | None) -> str | None:
         # The walk's de-duplication and availability cache compare names the way the provider making the
@@ -1618,7 +1764,40 @@ async def invoke_batch(
         return await batch_provider.invoke_batch(requests, poll_interval=poll_interval, timeout=timeout)
 
     provider = await provider_for_async(cfg, cwd)
-    return await provider.invoke_batch(requests, poll_interval=poll_interval, timeout=timeout)
+    deadline = time.monotonic() + timeout
+    results = await provider.invoke_batch(requests, poll_interval=poll_interval, timeout=timeout)
+    return await _resend_rejected_requests(
+        provider, requests, results, poll_interval=poll_interval, deadline=deadline, cwd=cwd
+    )
+
+
+async def _resend_rejected_requests(
+    provider: LLMProvider,
+    requests: list[BatchRequest],
+    results: list[BatchResult],
+    *,
+    poll_interval: int,
+    deadline: float,
+    cwd: Path | str | None,
+) -> list[BatchResult]:
+    """Return *results* with the items answered 401 resent once on a provider rebuilt with the current key.
+
+    *deadline* (``time.monotonic()``) covers the rebuild and the resend; past it the rejected results stand.
+    """
+    rejected = [index for index, item in enumerate(results) if item.credential_rejected]
+    if not rejected:
+        return results
+    # The provider reports each item's failure instead of raising, so the 401 retry resends those items only.
+    rebuilt = await _rebuild_rejected_provider_by(provider, cwd, deadline)
+    remaining = deadline - time.monotonic()
+    if rebuilt is None or remaining <= 0:
+        return results
+    retried = await rebuilt.invoke_batch(
+        [requests[index] for index in rejected], poll_interval=poll_interval, timeout=remaining
+    )
+    for index, item in zip(rejected, retried, strict=True):
+        results[index] = item
+    return results
 
 
 async def invoke_streaming(
@@ -1644,7 +1823,19 @@ async def invoke_streaming(
     resolved = select_model(_resolve_task_type_model(model, task_type, cfg=cfg), cfg)
     provider = await provider_for_async(cfg, cwd)
     _raise_if_budget_cap_unsupported(provider, max_budget_usd)
-    async for event in provider.invoke_streaming(prompt, model=resolved, cwd=cwd, max_budget_usd=max_budget_usd):
+    emitted = False
+    try:
+        async for event in provider.invoke_streaming(prompt, model=resolved, cwd=cwd, max_budget_usd=max_budget_usd):
+            emitted = True
+            yield event
+        return
+    except CredentialRejectedError:
+        # Output already handed to the caller cannot be taken back, so only a call that failed up front is retried.
+        deadline = time.monotonic() + _STREAM_REBUILD_TIMEOUT
+        rebuilt = None if emitted else await _rebuild_rejected_provider_by(provider, cwd, deadline)
+        if rebuilt is None:
+            raise
+    async for event in rebuilt.invoke_streaming(prompt, model=resolved, cwd=cwd, max_budget_usd=max_budget_usd):
         yield event
 
 

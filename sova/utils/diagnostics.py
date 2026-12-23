@@ -45,6 +45,7 @@ from sova.utils.shell import ShellResult, check_git_identity, run
 if TYPE_CHECKING:
     from sova.config.models import LLMConfig, ProjectConfig
     from sova.llm.models import ModelInfo
+    from sova.settings.store import SharedKeyUsage
 
 log = get_logger(component="diagnostics")
 
@@ -62,6 +63,7 @@ _LABEL_CLAUDE_CLI = "claude CLI"
 _LABEL_GIT_HOOKS = "git hooks"
 _LABEL_LLM_PROVIDER = "llm provider"
 _LABEL_CONFIGURED_MODELS = "configured models"
+_LABEL_SHARED_KEY = "shared OpenAI key"
 _LABEL_AGENT_RUNTIME = "agent runtime"
 _LABEL_DATABASE_SCHEMA = "database schema"
 _LABEL_AWARENESS_PROVIDERS = "awareness providers"
@@ -904,6 +906,44 @@ def _check_keyring_secrets(project_dir: Path) -> list[DiagnosticCheck]:
     return checks
 
 
+def _shared_key_report(usage: SharedKeyUsage) -> list[str]:
+    if usage.projects:
+        users = f"used by: {', '.join(usage.projects)}"
+    else:
+        users = "no user found" if usage.unreadable or not usage.registry_readable else "used by no project"
+    parts = ["keychain entry found" if usage.entry_exists else "no keychain entry", users]
+    if usage.projects and not usage.entry_exists:
+        parts.append("save it with: sova config set llm.api_key - --shared")
+    if usage.shadowed:
+        parts.append(f"still using their own stored key, not the shared one: {', '.join(usage.shadowed)}")
+    if usage.unreadable:
+        parts.append(f"settings unreadable, so this list is incomplete: {', '.join(usage.unreadable)}")
+    if not usage.registry_readable:
+        parts.append("the project registry is unreadable, so this list is incomplete")
+    return parts
+
+
+def _check_shared_key(project_dir: Path) -> list[DiagnosticCheck]:
+    """Report the shared OpenAI key: whether its keychain entry exists and which projects use it.
+
+    A missing entry is a warning when a project opted in (it falls back to other sources or to no key at all) or when
+    one whose settings cannot be read may have. Silent when nothing is stored, no project opted in and every
+    registered project could be read.
+    """
+    from sova.settings.store import shared_key_usage
+
+    usage = shared_key_usage(project_dir)
+    if not (usage.entry_exists or usage.projects or usage.unreadable or not usage.registry_readable):
+        return []
+    parts = _shared_key_report(usage)
+    passed = (
+        (usage.entry_exists or not (usage.projects or usage.unreadable))
+        and usage.registry_readable
+        and not usage.shadowed
+    )
+    return [DiagnosticCheck(_LABEL_SHARED_KEY, passed, "; ".join(parts), False)]
+
+
 async def _check_ollama(project_dir: Path) -> list[DiagnosticCheck]:
     """Check Ollama availability when routing config references ollama/ models."""
     checks: list[DiagnosticCheck] = []
@@ -1572,6 +1612,8 @@ async def run_all_checks(project_dir: Path) -> list[DiagnosticCheck]:
     checks.extend(await _guarded(_LABEL_OPENAI_MODELS, _check_openai_models, project_dir))
     checks.extend(await _guarded(_LABEL_CONFIGURED_MODELS, _check_configured_models, project_dir))
     checks.extend(await _guarded("keyring secrets", _check_keyring_secrets, project_dir))
+    # In a thread: it reads the settings database of every registered project.
+    checks.extend(await _guarded(_LABEL_SHARED_KEY, asyncio.to_thread, _check_shared_key, project_dir))
     checks.extend(await _guarded("ollama", _check_ollama, project_dir))
     checks.extend(await _guarded(_LABEL_AGENT_RUNTIME, _check_agent_runtime, project_dir))
     checks.extend(await _guarded(_LABEL_AWARENESS_PROVIDERS, _check_awareness_providers, project_dir))

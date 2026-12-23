@@ -138,8 +138,10 @@ is a shell builtin, so it never appears there). The dashboard's Connections page
 
 The key is stored for the project's primary checkout and found from its worktrees too. A multi-project hub
 keeps one provider and one runtime per project and rebuilds them when the provider, model or runtime settings
-change, so a switch needs no restart; a key replaced from the command line does not change those settings, so
-save it on the dashboard's Connections page or restart the hub.
+change, so a switch needs no restart. A key replaced from the command line does not change those settings: the hub
+keeps the old key until OpenAI rejects it with a 401, then reads the keyring again and retries once. To give several
+projects one key and rotate it in one step, see
+[Shared OpenAI Key](ai-provider-setup-guide.md#shared-openai-key).
 
 ## Run
 

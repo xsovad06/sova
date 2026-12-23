@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Literal
 
 from sova.utils.logging import get_logger
 
@@ -44,6 +45,15 @@ SERVICE_NAME = "sova"
 # API key, token, or password a user might type.
 SENTINEL = "keyring:stored"
 
+# Stored instead of SENTINEL by a project that opted in to the machine-level key (issue #1733). Like SENTINEL it is
+# never a credential: resolve_secret() must not return it.
+SHARED_MARKER = "keyring:shared"
+_MARKERS = frozenset({SENTINEL, SHARED_MARKER})
+
+# LLM providers whose key may be shared between projects. Entry names carry the provider, so another can be added.
+SHARED_KEY_PROVIDERS = frozenset({"openai"})
+
+LLM_API_KEY = "llm.api_key"
 NTFY_TOKEN_KEY = "notification.ntfy_token"
 JIRA_TOKEN_KEY = "task_source.jira_api_token"
 SMTP_PASSWORD_KEY = "notification.email_smtp_password"
@@ -52,7 +62,7 @@ NTFY_SCOPE = "ntfy"
 JIRA_SCOPE = "jira"
 SMTP_SCOPE = "smtp"
 
-RESOLVED_SECRET_KEYS = frozenset({"llm.api_key", NTFY_TOKEN_KEY, JIRA_TOKEN_KEY, SMTP_PASSWORD_KEY})
+RESOLVED_SECRET_KEYS = frozenset({LLM_API_KEY, NTFY_TOKEN_KEY, JIRA_TOKEN_KEY, SMTP_PASSWORD_KEY})
 
 # Keys whose keyring scope segment is fixed; every other key is scoped by the LLM provider.
 _FIXED_SCOPES: dict[str, str] = {
@@ -156,30 +166,49 @@ def scoped_secret_name(name: str, project_dir: str | Path, provider: str) -> str
     return f"{name}:{provider}:{resolved_dir}"
 
 
-def resolve_secret(name: str, db_value: str | None, *, legacy_name: str | None = None) -> str:
-    """Resolve a secret's live value: keyring first, then a plaintext database value.
+def is_keyring_marker(value: object) -> bool:
+    """Whether a stored value only says where the secret is kept, so it is not the secret itself."""
+    return isinstance(value, str) and value in _MARKERS
 
-    ``name`` is normally a scoped key built by :func:`scoped_secret_name`.
-    When the scoped entry is absent, ``legacy_name`` (if given and different
-    from ``name``) is read as a read-only fallback: a pre-upgrade global
-    entry (e.g. the old unscoped ``"llm.api_key"``) is never written to or
-    deleted by this function, only read, so upgrading to scoped storage never
-    destructively migrates it.
 
-    ``db_value`` is treated as absent when it equals ``SENTINEL`` (the value
-    was moved to the keyring but the keychain entry is now gone: deleted from
-    the keychain, or the database was copied to another machine without it).
-    Returns "" when nothing resolves; callers apply their own further
-    fallback (e.g. an environment variable) on top of that.
+def shared_secret_name(name: str, provider: str) -> str:
+    """The machine-level keyring entry for *name*, apart from every ``scoped_secret_name()`` (no project path)."""
+    return f"{name}:shared:{provider}"
+
+
+def shared_name_for(name: str, db_value: str | None, provider: str) -> str | None:
+    """The shared entry a project may read, or None unless it stores ``SHARED_MARKER`` and *provider* can share.
+
+    The one opt-in check: a project without the marker, or one that has since switched to another provider, never
+    gets a shared entry name to read.
+    """
+    if db_value != SHARED_MARKER or provider not in SHARED_KEY_PROVIDERS:
+        return None
+    return shared_secret_name(name, provider)
+
+
+def resolve_secret(
+    name: str, db_value: str | None, *, legacy_name: str | None = None, shared_name: str | None = None
+) -> str:
+    """Resolve a secret's live value: *name*'s own keyring entry, the shared one, the legacy one, then *db_value*.
+
+    *name* is normally built by :func:`scoped_secret_name` and *shared_name* by :func:`shared_name_for`.
+    *legacy_name* is a pre-upgrade unscoped entry (``"llm.api_key"``), only ever read here, never rewritten or
+    deleted. A marker in *db_value* counts as absent: the keychain entry behind it is gone, or the database was
+    copied to another machine without it. Returns "" when nothing resolves; a caller adds its own last fallback.
     """
     value = get_secret(name)
     if value:
         return value
+    if shared_name:
+        shared_value = get_secret(shared_name)
+        if shared_value:
+            return shared_value
     if legacy_name and legacy_name != name:
         legacy_value = get_secret(legacy_name)
         if legacy_value:
             return legacy_value
-    if db_value and db_value != SENTINEL:
+    if db_value and not is_keyring_marker(db_value):
         return db_value
     return ""
 
@@ -204,6 +233,17 @@ def resolve_ntfy_token(db_value: str | None, project_dir: str | Path) -> str:
     return resolve_secret(scoped_secret_name(NTFY_TOKEN_KEY, project_dir, NTFY_SCOPE), db_value)
 
 
+def write_verified_secret(name: str, value: str) -> Literal["stored", "unverified", "failed"]:
+    """Write *value* to the keyring and read it back.
+
+    ``"unverified"``: the write was accepted, so the entry changed, but reading it back failed or disagreed.
+    ``"failed"``: the write itself was refused.
+    """
+    if not set_secret(name, value):
+        return "failed"
+    return "stored" if get_secret(name) == value else "unverified"
+
+
 def migrate_plaintext_to_keyring(name: str, value: str) -> bool:
     """Write ``value`` to the keyring and verify it by reading it back.
 
@@ -212,6 +252,4 @@ def migrate_plaintext_to_keyring(name: str, value: str) -> bool:
     succeeds but read-back fails or disagrees) reports False so the caller
     leaves the plaintext copy in place rather than losing the value.
     """
-    if not set_secret(name, value):
-        return False
-    return get_secret(name) == value
+    return write_verified_secret(name, value) == "stored"

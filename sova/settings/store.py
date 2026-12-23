@@ -18,6 +18,7 @@ import os
 import tomllib
 import types
 import typing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -37,6 +38,8 @@ if TYPE_CHECKING:
 log = get_logger(component="dashboard.settings")
 
 _T = TypeVar("_T")
+
+_LLM_API_KEY = "llm.api_key"
 
 # One lock per project, serializing the validate-then-persist sequence in
 # update_config() within this process. Without it, two concurrent saves (e.g.
@@ -118,7 +121,9 @@ def _get_raw_config(project_dir: Path | None = None) -> dict:
 
 
 def get_secret_locations(project_dir: Path | None = None, *, raw: dict | None = None) -> dict[str, str]:
-    """Return ``{key: "keyring"|"database"|"unset"}`` for every secret setting.
+    """Return ``{key: "keyring"|"shared"|"database"|"unset"}`` for every secret setting.
+
+    "shared" is a project that opted in to the machine-level key (``keyring_store.SHARED_MARKER``).
 
     Read-only/diagnostic: drives the settings page's "Move to keychain"
     action. Never exposes the underlying value.
@@ -140,6 +145,8 @@ def get_secret_locations(project_dir: Path | None = None, *, raw: dict | None = 
         value = raw.get(key)
         if value == keyring_store.SENTINEL:
             locations[key] = "keyring"
+        elif value == keyring_store.SHARED_MARKER:
+            locations[key] = "shared"
         elif value:
             locations[key] = "database"
         else:
@@ -264,7 +271,7 @@ def get_grouped_config(flat_config: dict, secret_locations: dict[str, str] | Non
     ``GET /api/models/available?layer=llm``) instead of a plain text input, with a
     "Custom" fallback that keeps the underlying value free text.
     A ``value_type="secret"`` entry additionally carries ``secret_location``
-    ("keyring"/"database"/"unset", from ``secret_locations``) and
+    ("keyring"/"shared"/"database"/"unset", from ``secret_locations``) and
     ``keyring_capable`` (whether this key is actually resolved through the
     keyring; see ``keyring_store.RESOLVED_SECRET_KEYS``), which the settings
     page uses to decide whether to offer a "Move to keychain" action. A registered
@@ -459,8 +466,15 @@ async def _delete_stored_value(project_dir: Path | None, key: str, meta: Setting
     from sova.config.db_loader import delete_setting
     from sova.llm import keyring_store
 
-    async with await get_session(project_dir=project_dir) as session, session.begin():
-        deleted = await delete_setting(session, key, with_children=meta is not None and meta.value_type == "object")
+    keeps_opt_in = False
+    if key == _LLM_API_KEY:
+        keeps_opt_in = _holds_shared_opt_in_of_another_provider(project_dir, _keyring_scope(project_dir, key, ""))
+        if keeps_opt_in is None:
+            raise RuntimeError("the stored settings could not be read")
+    deleted = 0
+    if not keeps_opt_in:
+        async with await get_session(project_dir=project_dir) as session, session.begin():
+            deleted = await delete_setting(session, key, with_children=meta is not None and meta.value_type == "object")
     if not _has_keychain_entry(key, meta):
         return deleted, None
     provider = _keyring_scope(project_dir, key, "")
@@ -1116,7 +1130,7 @@ async def update_config(project_dir: Path | None = None, *, key: str, value: str
         # the stored key with the mask string.
         return {"status": "ok", "key": key, "value": value, "unchanged": True}
 
-    validation_error = _validate_value_type(key, value)
+    validation_error = _validate_value_type(key, value) or _reserved_secret_error(key, value, meta)
     if validation_error:
         return {"error": validation_error}
 
@@ -1336,6 +1350,24 @@ def _clear_keychain_entries(key: str, scoped_name: str, legacy_owned: bool) -> s
     return None
 
 
+def _holds_shared_opt_in_of_another_provider(project_dir: Path | None, provider: str) -> bool | None:
+    """Whether the ``llm.api_key`` row is a shared opt-in that a change for *provider* must keep; None if unreadable.
+
+    The row is one per project, not per provider: a provider that cannot share a key must not remove the opt-in.
+    """
+    from sova.config.db_loader import read_stored_settings
+    from sova.config.root import owning_config_dir
+    from sova.llm import keyring_store
+
+    if provider in keyring_store.SHARED_KEY_PROVIDERS:
+        return False
+    # Read from the row itself: SOVA_LLM_API_KEY would hide the marker in the loaded config.
+    stored = read_stored_settings(owning_config_dir(project_dir if project_dir is not None else Path.cwd()))
+    if stored is None:
+        return None
+    return stored.get(_LLM_API_KEY) == keyring_store.SHARED_MARKER
+
+
 async def _save_secret(
     project_dir: Path | None, key: str, value: str, *, provider: str = ""
 ) -> tuple[bool, str | None]:
@@ -1392,18 +1424,136 @@ async def _save_secret(
     # Only llm.api_key ever had a legacy unscoped entry.
     legacy_owned = keyring_store.fixed_scope(key) is None and resolved_provider == _active_llm_provider(project_dir)
 
+    marker = keyring_store.SENTINEL
+    if key == _LLM_API_KEY:
+        keeps_opt_in = _holds_shared_opt_in_of_another_provider(project_dir, resolved_provider)
+        if keeps_opt_in is None:
+            return False, "The stored settings could not be read; the key was not saved"
+        if keeps_opt_in:
+            marker = keyring_store.SHARED_MARKER
+
     if not value:
         warning = _clear_keychain_entries(key, scoped_name, legacy_owned)
+        if marker == keyring_store.SHARED_MARKER:
+            return True, warning
         db_ok = await _save_setting_to_db(project_dir, key, "")
         return db_ok, warning
 
     if keyring_store.set_secret(scoped_name, value):
-        return await _save_setting_to_db(project_dir, key, keyring_store.SENTINEL), None
+        return await _save_setting_to_db(project_dir, key, marker), None
+
+    if marker == keyring_store.SHARED_MARKER:
+        # A plaintext key in the row would replace the marker and hand that key to OpenAI.
+        return False, "OS keyring write failed; the key was not saved, so this project stays on the shared key"
 
     db_ok = await _save_setting_to_db(project_dir, key, value)
     if keyring_store.is_keyring_available():
         return db_ok, "OS keyring write failed; stored in the project database as plaintext"
     return db_ok, "OS keyring unavailable; stored in the project database as plaintext"
+
+
+def _preserve_other_providers_plaintext_key(project_dir: Path, provider: str) -> str | None:
+    """Move a plaintext key of the active provider, when not *provider*, to the keyring before the row is replaced.
+
+    Returns why the row must not be replaced, else None.
+    """
+    from sova.config.db_loader import read_stored_settings
+    from sova.llm import keyring_store
+
+    stored = read_stored_settings(project_dir)
+    if stored is None:
+        return "The stored settings could not be read; this project was not switched to the shared key"
+    value = stored.get(_LLM_API_KEY)
+    if not value or keyring_store.is_keyring_marker(value):
+        return None
+    active = _active_llm_provider(project_dir)
+    if active == provider:
+        return None
+    if active and keyring_store.migrate_plaintext_to_keyring(
+        keyring_store.scoped_secret_name(_LLM_API_KEY, project_dir, active), str(value)
+    ):
+        return None
+    return (
+        "This project stores another provider's key in its database and it could not be moved to the OS keyring, "
+        "so it was not switched to the shared key"
+    )
+
+
+async def opt_in_to_shared_key(project_dir: Path, provider: str) -> dict:
+    """Make *project_dir* read *provider*'s shared key: store the marker, then drop the project's own entry.
+
+    The own entry wins over the shared one, so leaving it would make opting in have no effect. The marker is
+    committed first: a database failure then leaves the project's key as it was. Returns ``{"status": "ok"}``
+    (with ``warning`` when the old entry could not be removed) or ``{"error": ..., "unavailable": True}``.
+    """
+    from sova.llm import keyring_store
+
+    unreadable = unreadable_database_error(project_dir)
+    if unreadable:
+        return unreadable
+    async with _get_update_lock(project_dir):
+        refusal = _preserve_other_providers_plaintext_key(project_dir, provider)
+        if refusal:
+            return {"error": refusal, "unavailable": True}
+        if not await _save_setting_to_db(project_dir, _LLM_API_KEY, keyring_store.SHARED_MARKER):
+            error = "This project could not be switched to the shared key (DB unavailable)"
+            return {"error": error, "unavailable": True}
+        scoped_name = keyring_store.scoped_secret_name(_LLM_API_KEY, project_dir, provider)
+        warning = _clear_keychain_entries(_LLM_API_KEY, scoped_name, legacy_owned=False)
+    return {"status": "ok", "warning": warning} if warning else {"status": "ok"}
+
+
+@dataclass(frozen=True)
+class SharedKeyUsage:
+    """Which projects opted in to a provider's shared key, and whether that key exists.
+
+    ``unreadable`` projects may or may not use it. ``registry_readable`` False means the project list itself could
+    not be read, so ``projects`` is incomplete.
+    """
+
+    entry_exists: bool
+    projects: tuple[str, ...]
+    # Opted in, but their own stored key is still there and wins over the shared one.
+    shadowed: tuple[str, ...]
+    unreadable: tuple[str, ...]
+    registry_readable: bool
+
+
+def shared_key_usage(project_dir: Path | None, provider: str = "openai") -> SharedKeyUsage:
+    """Read the shared-key marker of every registered project, and of *project_dir* when it is not registered.
+
+    Blocking (one database read per project, one keyring read): an async caller runs it in a thread.
+    """
+    from sova.config.db_loader import read_stored_settings
+    from sova.config.registry import list_projects, registry_readable
+    from sova.config.root import owning_config_dir
+    from sova.llm import keyring_store
+
+    # A blank path is a damaged registry entry; Path("") would read the working directory instead.
+    candidates = [(slug, Path(path) if path else None) for slug, path in sorted(list_projects().items())]
+    if project_dir is not None:
+        current = owning_config_dir(project_dir)
+        if not any(path is not None and path.resolve() == current for _, path in candidates):
+            candidates.append((current.name, current))
+
+    projects: list[str] = []
+    unreadable: list[str] = []
+    shadowed: list[str] = []
+    for name, path in candidates:
+        stored = read_stored_settings(path) if path is not None and path.is_dir() else None
+        if stored is None:
+            unreadable.append(name)
+        elif stored.get(_LLM_API_KEY) == keyring_store.SHARED_MARKER:
+            projects.append(name)
+            if keyring_store.get_secret(keyring_store.scoped_secret_name(_LLM_API_KEY, path, provider)):
+                shadowed.append(name)
+    return SharedKeyUsage(
+        entry_exists=bool(keyring_store.get_secret(keyring_store.shared_secret_name(_LLM_API_KEY, provider))),
+        projects=tuple(projects),
+        shadowed=tuple(shadowed),
+        unreadable=tuple(unreadable),
+        registry_readable=registry_readable(),
+    )
 
 
 async def migrate_secret_to_keyring(project_dir: Path | None, key: str) -> dict:
@@ -1437,7 +1587,7 @@ async def migrate_secret_to_keyring(project_dir: Path | None, key: str) -> dict:
     async with _get_update_lock(project_dir):
         raw = _get_raw_config(project_dir)
         current = raw.get(key)
-        if not current or current == keyring_store.SENTINEL:
+        if not current or keyring_store.is_keyring_marker(current):
             return {"error": f"'{key}' is not currently stored in the database as plaintext"}
 
         if not keyring_store.migrate_plaintext_to_keyring(scoped_name, str(current)):
@@ -1564,6 +1714,15 @@ def _is_masked_secret(value: str) -> bool:
     """
     stripped = value.strip()
     return bool(stripped) and all(ch in _SECRET_MASK_CHARS for ch in stripped)
+
+
+def _reserved_secret_error(key: str, value: str, meta: SettingMeta) -> str | None:
+    """Why *value* cannot be saved as a secret: a storage marker saved as a key would be sent to the provider."""
+    from sova.llm import keyring_store
+
+    if meta.value_type == "secret" and keyring_store.is_keyring_marker(value.strip()):
+        return f"'{key}' was given a reserved storage marker, not a key"
+    return None
 
 
 def _validate_value_type(key: str, value: str) -> str | None:

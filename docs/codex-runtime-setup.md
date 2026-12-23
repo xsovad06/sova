@@ -65,10 +65,13 @@ codex login
 
 This opens a browser-based ChatGPT sign-in flow and hands the resulting
 credential to the store selected above. SOVA never reads, copies, or
-persists it: SOVA's only interaction is a read-only readiness probe,
-`codex login status` (never a model request; see
-`CodexRuntime.check_available()` and `_probe_codex_auth()` in
-`sova/ipc/codex_runtime.py`).
+persists it: it runs a read-only readiness probe, `codex login status`
+(never a model request; see `CodexRuntime.check_available()` and
+`_probe_codex_auth()` in `sova/ipc/codex_runtime.py`). The one time SOVA
+replaces this login is when you save a shared OpenAI key: that save runs
+`codex login --with-api-key` with the key on stdin, which also replaces a
+ChatGPT login (see
+[Shared OpenAI Key](ai-provider-setup-guide.md#shared-openai-key)).
 
 Verify:
 
@@ -181,7 +184,13 @@ incremental per-call dollar cost) or metered per token; it defaults to
 status`'s logged-in signal is positive evidence either way, and only an
 explicit operator declaration promotes the recorded `CostSource` to
 `SUBSCRIPTION` (recorded at $0). A `CODEX_API_KEY` env var, when set, still
-always wins as confirmed metered billing, overriding this setting.
+always wins as confirmed metered billing, overriding this setting. So does an
+API-key login SOVA made while saving a
+[shared OpenAI key](ai-provider-setup-guide.md#shared-openai-key): SOVA records
+it for the machine (`~/.config/sova/codex-api-key-login-*`, one per
+`CODEX_HOME`), and every project that still declares `"subscription"` is priced
+as metered. Run `codex login` to return to ChatGPT; the next spawn sees that
+login in `codex login status` and drops the record.
 
 A metered spawn (a `CODEX_API_KEY`, or `billing_mode` left at `"unknown"`)
 records an estimated cost per turn,

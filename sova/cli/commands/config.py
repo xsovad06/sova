@@ -164,9 +164,21 @@ def set_setting(
         ),
     ],
     project: Annotated[Optional[Path], _PROJECT_OPTION] = None,
+    shared: Annotated[
+        bool,
+        typer.Option(
+            "--shared",
+            help="llm.api_key only: read the OpenAI key from stdin (value '-') into this machine's shared entry, "
+            "switch the project to it and update the Codex CLI login. Empty input only switches the project.",
+        ),
+    ] = False,
 ) -> None:
     """Set one configuration value in the project database."""
     import asyncio
+
+    if shared:
+        _set_shared_key(key, value, project)
+        return
 
     from sova.config.settings_meta import META_BY_KEY
     from sova.settings.store import update_config
@@ -201,6 +213,79 @@ def set_setting(
     if result.get("warning"):
         console.print(f"[yellow]{result['warning']}[/yellow]")
     _warn_if_reload_required(key, meta)
+
+
+def _shared_key_project(project: Path | None) -> Path | None:
+    """The SOVA project to switch to the shared key: *project* or the working directory, or None outside a project."""
+    from sova.config.registry import find_slug_for_path
+    from sova.config.root import owning_config_dir
+
+    root = owning_config_dir(resolve_cli_project(project))
+    if (root / "sova.toml").exists() or (root / ".claude" / "sova.db").exists() or find_slug_for_path(root):
+        return root
+    return None
+
+
+def _report_shared_key_result(result: dict, project_dir: Path | None) -> None:
+    """Print what a successful ``save_shared_key()`` changed and what is left to do by hand."""
+    from sova.settings.shared_key import CODEX_LOGIN_COMMAND
+
+    if result["saved"]:
+        console.print("[green]Shared OpenAI key saved in the OS keyring.[/green]")
+    if result["opted_in"]:
+        removed = "" if result.get("warning") else "; any key of its own was removed"
+        # markup=False: a bracket in the path or a warning is text.
+        console.print(f"{project_dir} is set to use the shared key{removed}.", style="green", markup=False)
+    else:
+        console.print("[yellow]Not inside a SOVA project, so no project was switched to the shared key.[/yellow]")
+    if result.get("warning"):
+        console.print(result["warning"], style="yellow", markup=False)
+    codex = result["codex"]
+    if codex is not None and codex["status"] == "updated":
+        console.print("[green]Codex CLI login updated.[/green]")
+    elif codex is not None:
+        # markup=False: the reason is Codex's own output, where a bracket is text.
+        console.print(f"Codex CLI login {codex['status']}: {codex['detail']}", style="yellow", markup=False)
+        console.print(f"To update it, pipe the key to: {CODEX_LOGIN_COMMAND}", style="yellow", markup=False)
+    if result["saved"]:
+        console.print("Revoke the old key now: a running `sova server` keeps using it until OpenAI rejects it.")
+
+
+def _set_shared_key(key: str, value: str, project: Path | None) -> None:
+    """``sova config set llm.api_key - --shared``: save the machine-level key and report what it changed."""
+    import asyncio
+    import sys
+
+    from sova.settings.shared_key import SHARED_KEY_SETTING, save_shared_key
+
+    if key != SHARED_KEY_SETTING:
+        typer.echo(f"--shared applies to {SHARED_KEY_SETTING} only", err=True)
+        raise typer.Exit(code=2)
+    if value != "-":
+        typer.echo("--shared reads the key from stdin: pass '-' as the value", err=True)
+        raise typer.Exit(code=2)
+
+    project_dir = _shared_key_project(project)
+    if project_dir is None and project is not None:
+        typer.echo(f"Not a SOVA project: {project}", err=True)
+        raise typer.Exit(code=1)
+    provider = "openai"
+    if project_dir is not None:
+        try:
+            provider = load_config(project_dir).llm.provider
+        except Exception as exc:  # noqa: BLE001 (any config load failure is reported with how to repair it)
+            _echo_config_error(exc)
+            raise typer.Exit(code=1) from exc
+
+    result = asyncio.run(save_shared_key(project_dir, sys.stdin.read(), provider=provider))
+    error = result.get("error")
+    if error:
+        typer.echo(error, err=True)
+        if provider != "openai":
+            typer.echo("Run it outside a project, or with --project <a project on OpenAI>.", err=True)
+        raise typer.Exit(code=1)
+
+    _report_shared_key_result(result, project_dir)
 
 
 def _warn_if_reload_required(key: str, meta: SettingMeta | None) -> None:
