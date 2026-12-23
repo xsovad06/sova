@@ -39,7 +39,7 @@ try:
 except ImportError:
     _HAS_ANTHROPIC = False
 
-_DEFAULT_MODEL = "claude-sonnet-5-5"
+_DEFAULT_MODEL = resolve_model_alias("sonnet")
 _DEFAULT_MAX_TOKENS = 4096
 
 

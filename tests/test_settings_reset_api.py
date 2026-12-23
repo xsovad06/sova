@@ -395,7 +395,7 @@ class TestModelsView:
         res = await client.post("/api/settings/models/pin", json={}, headers=_csrf_request_headers(client))
 
         assert res.status_code == 200, res.text
-        assert res.json()["pinned"]["roles.reviewer_model"] == "claude-sonnet-5-5"
+        assert res.json()["pinned"]["roles.reviewer_model"] == "claude-sonnet-5-6"
         assert (await client.get("/api/settings/models/map")).json()["short_names"] == []
 
     async def test_an_unloadable_config_is_a_logged_503_not_a_422(self, startup: tuple[AsyncClient, Path]) -> None:

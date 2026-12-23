@@ -1187,7 +1187,7 @@ def resolve_alias(model: str, cfg: LLMConfig) -> str:
     ``tier_for_known_candidate``, so a pinned value whose backend has since
     drifted (#1029: pinned while Vertex-routed, then the deployment moved to
     firstParty/Bedrock without the pinned value being updated) is corrected
-    the same way. A shipped default ID (``claude-sonnet-5-5``,
+    the same way. A shipped default ID (``claude-sonnet-5-6``,
     ``tier_for_shipped_default``) stands in for the bare tier default it
     replaced (#1381): an entry for that tier (``"{backend}:sonnet"``, then
     ``"sonnet"``) governs it when none is keyed by the ID itself, and reached
@@ -1250,7 +1250,7 @@ def resolve_alias(model: str, cfg: LLMConfig) -> str:
             not backend_can_serve(backend, resolved) or (backend is Backend.FIRSTPARTY and resolved == model)
         )
         if tier is None and reason == "passthrough" and backend in (Backend.VERTEX, Backend.BEDROCK):
-            # A shipped default ID (claude-sonnet-5-5) stands in for the bare tier the default used to be, so a
+            # A shipped default ID (claude-sonnet-5-6) stands in for the bare tier the default used to be, so a
             # project that never set the key keeps the Vertex or Bedrock candidate it resolved to before #1381.
             # Only an unmapped value: a model_aliases entry for it is the operator's own choice and wins.
             tier = tier_for_shipped_default(resolved)
@@ -1291,7 +1291,7 @@ def _former_tier_alias_key(model: str, backend: Backend, aliases: dict[str, str]
 
     *model* must be a shipped default ID (``tier_for_shipped_default``). The backend-scoped key is tried before the
     bare one, as ``resolve_alias()`` does for any name. A pinned shipped ID cannot be told from the default, so an
-    operator who pins ``claude-sonnet-5-5`` and also maps ``sonnet`` gets that mapping for the pinned ID too.
+    operator who pins ``claude-sonnet-5-6`` and also maps ``sonnet`` gets that mapping for the pinned ID too.
     """
     tier = tier_for_shipped_default(model)
     if tier is None:
@@ -1308,7 +1308,7 @@ def resolve_bare_tier_for_provider(model: str, cfg: LLMConfig) -> tuple[str, str
 
     The one rule for a bare tier name (``sonnet``) under a provider that sends model strings straight to its
     backend (anything but claude-code and anthropic): run it through ``resolve_alias()``, and when that leaves
-    it unchanged, fall back to ``cfg.model`` if one is set. A shipped default ID (``claude-sonnet-5-5``,
+    it unchanged, fall back to ``cfg.model`` if one is set. A shipped default ID (``claude-sonnet-5-6``,
     ``tier_for_shipped_default``) takes the same rule on every such provider, so a project that never set the
     key resolves exactly as it did with the bare ``sonnet`` default (a Vertex or Bedrock candidate, else
     ``cfg.model``), and so does any Claude model ID under a provider that serves no Claude model (openai,

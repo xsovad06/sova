@@ -19,8 +19,8 @@ _BARE_CLAUDE_ALIASES = frozenset({"opus", "sonnet", "haiku"})
 # picks next, which a backend such as Vertex may not serve (.claude/rules/architecture.md, "Model Selection System").
 # The role fallbacks (reviewer, planner, review panel) use them too. sova/llm/backends.py:_SHIPPED_DEFAULT_TIERS
 # maps each to the tier it replaced, so a project that never set the key keeps its Vertex or Bedrock candidate.
-DEFAULT_OPUS_MODEL = "claude-opus-5-5"
-DEFAULT_SONNET_MODEL = "claude-sonnet-5-5"
+DEFAULT_OPUS_MODEL = "claude-opus-5-6"
+DEFAULT_SONNET_MODEL = "claude-sonnet-5-6"
 
 _VALID_TASK_STATES = frozenset(
     {
