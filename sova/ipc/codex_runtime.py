@@ -578,7 +578,7 @@ class CodexRuntime(AgentRuntime):
     ``transform_prompt()`` prepends ``_HEADLESS_PREAMBLE_CODEX``, the
     provider-neutral subset of Claude Code's ``_HEADLESS_PREAMBLE`` (pipeline
     boundary, literal command execution, worktree conflict recovery,
-    no-background-waiting; the ``/compact``-referencing CONTEXT MANAGEMENT
+    no-background-waiting, pytest workers; the ``/compact``-referencing CONTEXT MANAGEMENT
     section is Claude Code-specific and is deliberately omitted). This closes
     the pipeline-boundary guardrail gap that used to be tracked here against
     epic #940 (issue #946).

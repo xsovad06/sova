@@ -2065,6 +2065,20 @@ class TestClaudeCodeRuntime:
         ):
             assert rule in discipline, rule
 
+    @pytest.mark.parametrize("runtime", ["claude-code", "codex"])
+    def test_headless_preamble_forbids_a_fixed_pytest_worker_count(self, runtime: str) -> None:
+        """A fixed ``-n`` ignores the per-agent worker cap, so every spawned agent is told not to use one (#1713)."""
+        from sova.ipc.codex_runtime import _HEADLESS_PREAMBLE_CODEX
+        from sova.ipc.runtime import _HEADLESS_PREAMBLE
+
+        preamble = _HEADLESS_PREAMBLE if runtime == "claude-code" else _HEADLESS_PREAMBLE_CODEX
+        paragraphs = {p.split(":", 1)[0]: p for p in preamble.split("\n\n")}
+        workers = paragraphs["PYTEST WORKERS"]
+        for rule in ("-n auto or no -n", "never a fixed worker count", "PYTEST_XDIST_AUTO_NUM_WORKERS"):
+            assert rule in workers, rule
+        # The prompt is on the agent's argv, so the lowercase word would let ``pkill -f pytest`` kill every agent.
+        assert "pytest" not in preamble
+
     def test_output_discipline_paragraph_stays_within_budget(self) -> None:
         """The core is sent on every spawn; issue #1339 allowed the output discipline paragraph 800 characters."""
         from sova.ipc.runtime import _HEADLESS_PREAMBLE_CORE
