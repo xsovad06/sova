@@ -29,8 +29,10 @@ from sova.core.steps.commit_convention import (
     is_valid_commit_line,
     lowercase_first_letter,
     match_type_prefix,
+    parse_scope_paths,
     resolve_default_scope,
     resolve_default_type,
+    runs_scope_guard,
     strip_type_prefix,
     truncate_commit_line,
 )
@@ -381,15 +383,7 @@ GUARD = Path(__file__).resolve().parent.parent / "invariants" / "silent-revert-g
 class TestScopePathsMirrorTheGuard:
     def test_python_map_equals_the_bash_scope_paths(self) -> None:
         """The guard is the authority: an edit to either map without the other fails here (#1650)."""
-        text = GUARD.read_text(encoding="utf-8")
-        body = re.search(r"^scope_paths\(\) \{\n(.*?)^\}", text, re.S | re.M)
-        assert body is not None
-        bash: dict[str, tuple[str, ...]] = {}
-        for names, paths in re.findall(r'^\s+([a-z |*]+)\) echo "([^"]*)" ;;$', body.group(1), re.M):
-            for name in names.split("|"):
-                bash[name.strip()] = tuple(paths.split())
-        assert bash.pop("*") == ()
-        assert bash == SCOPE_PATHS
+        assert parse_scope_paths(GUARD.read_text(encoding="utf-8")) == {**SCOPE_PATHS, "*": ()}
 
     def test_python_counting_basis_equals_the_guards(self) -> None:
         """Check (1)'s thresholds, companion paths and exempt files: a guard edit without the helper fails here, or
@@ -594,3 +588,70 @@ class TestApplyCoveringScope:
         )
         assert result.startswith("docs(core): ")
         assert len(result) <= MAX_LINE_LENGTH
+
+
+_GUARD_TEXT = GUARD.read_text(encoding="utf-8")
+_DB_ARM = '    db) echo "sova/db/" ;;\n'
+
+
+class TestRunsScopeGuard:
+    @staticmethod
+    def _checkout(root: Path, content: bytes) -> Path:
+        guard = root / "invariants" / "silent-revert-guard.sh"
+        guard.parent.mkdir()
+        guard.write_bytes(content)
+        return root
+
+    @pytest.mark.parametrize(
+        ("old", "new", "expected"),
+        [
+            pytest.param("", "", True, id="this-repository"),
+            pytest.param("THRESHOLD:-50}", "THRESHOLD:-5}", True, id="differs-outside-the-map"),
+            pytest.param(_DB_ARM, _DB_ARM + '    # web) echo "web/" ;;\n', True, id="commented-arm"),
+            pytest.param(_DB_ARM, '    db) echo "app/db/" ;;\n', False, id="other-path"),
+            pytest.param(_DB_ARM, _DB_ARM + '    web) echo "web/" ;;\n', False, id="extra-scope"),
+            pytest.param(_DB_ARM, "", False, id="missing-scope"),
+            pytest.param(_DB_ARM, _DB_ARM + '    web) printf "web/" ;;\n', False, id="unrecognised-arm"),
+            pytest.param(_DB_ARM, _DB_ARM + _DB_ARM, False, id="duplicate-arm"),
+            pytest.param("scope_paths() {", "other_paths() {", False, id="no-function"),
+            pytest.param(
+                "# Paths any commit",
+                'function scope_paths {\n  echo "*"\n}\n# Paths any commit',
+                False,
+                id="redefined",
+            ),
+            pytest.param(
+                "# Paths any commit",
+                ':; scope_paths() { echo "app/db/"; }\n# Paths any commit',
+                False,
+                id="redefined-after-separator",
+            ),
+            pytest.param(_DB_ARM, '    *) echo "" ;;\n' + _DB_ARM, False, id="arm-after-catch-all"),
+            pytest.param(
+                "  esac\n}\n", '  esac\n}; scope_paths() { echo "app/db/"; }\n', False, id="closing-redefines"
+            ),
+            pytest.param("  esac\n}\n", "  esac\n} >/dev/null\n", False, id="closing-redirects"),
+        ],
+    )
+    def test_only_an_equal_scope_map_counts(self, tmp_path: Path, old: str, new: str, expected: bool) -> None:
+        assert old in _GUARD_TEXT
+
+        checkout = self._checkout(tmp_path, _GUARD_TEXT.replace(old, new).encode())
+
+        assert runs_scope_guard(checkout) is expected
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            pytest.param(b"", id="empty"),
+            pytest.param(b"#!/usr/bin/env bash\n", id="shebang-only"),
+            pytest.param(_GUARD_TEXT.encode() + b"\n# \xff\n", id="not-utf-8"),
+        ],
+    )
+    def test_guard_without_a_map(self, tmp_path: Path, content: bytes) -> None:
+        assert runs_scope_guard(self._checkout(tmp_path, content)) is False
+
+    def test_absent_guard_or_a_directory(self, tmp_path: Path) -> None:
+        assert runs_scope_guard(tmp_path) is False
+        (tmp_path / "invariants" / "silent-revert-guard.sh").mkdir(parents=True)
+        assert runs_scope_guard(tmp_path) is False

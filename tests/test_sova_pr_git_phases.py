@@ -351,12 +351,18 @@ class TestRevertGateTitleScope:
         assert result.exit_code == 0, result.output
         assert _last(result) == "refactor(db): trim models"
 
+    @pytest.mark.parametrize("guard_state", ["absent", "ported"])
     def test_title_scope_keeps_the_title_without_the_guard(
-        self, gate: Fixture, monkeypatch: pytest.MonkeyPatch
+        self, gate: Fixture, monkeypatch: pytest.MonkeyPatch, guard_state: str
     ) -> None:
-        """Another project's scope names mean other paths, so only a checkout running this guard is fitted (#1650)."""
+        """Another project's scope names mean other paths, so only a checkout whose guard has this map is fitted
+        (#1650), even when a port keeps the file name (#1723)."""
         gate.git("checkout", "-q", "-b", "feat/y")
-        gate.git("rm", "-q", "invariants/silent-revert-guard.sh")
+        if guard_state == "absent":
+            gate.git("rm", "-q", "invariants/silent-revert-guard.sh")
+        else:
+            guard = gate.dir / "invariants" / "silent-revert-guard.sh"
+            guard.write_text(guard.read_text(encoding="utf-8").replace('"sova/db/"', '"app/db/"'), encoding="utf-8")
         gate.write("sova/db/models.py", _lines(5))
         gate.commit("refactor(db): trim models")
         monkeypatch.chdir(gate.dir)

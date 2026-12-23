@@ -14,6 +14,11 @@ from collections.abc import Mapping
 from fnmatch import fnmatchcase
 from pathlib import Path
 
+from sova.utils.files import read_text_or_none
+from sova.utils.logging import get_logger
+
+log = get_logger(component="step.commit_convention")
+
 MAX_LINE_LENGTH = 72
 
 # "ci" is scopeless (invariants/commit-format.sh: "ci: is allowed without
@@ -329,8 +334,8 @@ SCOPE_PATHS: dict[str, tuple[str, ...]] = {
     "work": ("sova/work/", _DASHBOARD_PATH),
 }
 _WIDE_SCOPE = "*"
-# The guard SCOPE_PATHS mirrors. Another project's scope names (a "core" or "docs" of its own) mean other paths, so
-# a title is fitted to the map only in a checkout that runs this guard.
+# The guard SCOPE_PATHS mirrors. Another project's scope names (a "core" or "docs" of its own) mean other paths, and a
+# port of the guard can keep the file name, so a title is fitted to the map only where the guard's own map equals it.
 GUARD_PATH = Path("invariants") / "silent-revert-guard.sh"
 # The guard's check (1) counting basis: its per-file thresholds, the paths every scope may touch, and the
 # generated files it never judges.
@@ -397,9 +402,53 @@ def flagged_deletions(deletions: Mapping[str, int]) -> list[str]:
     return flagged
 
 
+# Searched anywhere in a line, so a redefinition after a command separator (":; scope_paths() ...") counts too.
+_SCOPE_PATHS_DEFINITION_RE = re.compile(r"\bfunction[ \t]+scope_paths\b|(?<!function )\bscope_paths[ \t]*\(")
+_COMMENT_LINE_RE = re.compile(r"^[ \t]*#.*$", re.M)
+_SCOPE_PATHS_BODY_RE = re.compile(r"^scope_paths\(\) \{\n(.*?)^\}[ \t]*$", re.M | re.S)
+_SCOPE_ARM_RE = re.compile(r'^(?P<names>(?:[a-z]+|\*)(?: *\| *(?:[a-z]+|\*))*)\) echo "(?P<paths>[^"]*)" ;;$')
+
+
+def parse_scope_paths(guard_text: str) -> dict[str, tuple[str, ...]] | None:
+    """The map in *guard_text*'s ``scope_paths()`` function, its catch-all included as ``"*"``.
+
+    None, never a partial map, when the function is missing or defined twice, its closing line holds more than
+    the brace, a scope has two arms, an arm follows the catch-all, or the body holds anything but comments and one
+    ``case "$1" in`` of ``names) echo "paths" ;;`` arms.
+    """
+    # Counted first: the body search rescans the whole text from every unclosed header.
+    if len(_SCOPE_PATHS_DEFINITION_RE.findall(_COMMENT_LINE_RE.sub("", guard_text))) != 1:
+        return None
+    body = _SCOPE_PATHS_BODY_RE.search(guard_text)
+    if body is None:
+        return None
+    lines = [line.strip() for line in body.group(1).splitlines()]
+    code = [line for line in lines if line and not line.startswith("#")]
+    if len(code) < 2 or code[0] != 'case "$1" in' or code[-1] != "esac":
+        return None
+    scope_map: dict[str, tuple[str, ...]] = {}
+    for line in code[1:-1]:
+        arm = _SCOPE_ARM_RE.match(line)
+        # Bash takes the first matching arm, so an arm after the catch-all never runs.
+        if arm is None or _WIDE_SCOPE in scope_map:
+            return None
+        for name in arm.group("names").split("|"):
+            if name.strip() in scope_map:
+                return None
+            scope_map[name.strip()] = tuple(arm.group("paths").split())
+    return scope_map
+
+
 def runs_scope_guard(root: Path) -> bool:
-    """True when the checkout at *root* carries the silent-revert guard whose scope map :data:`SCOPE_PATHS` mirrors."""
-    return (root / GUARD_PATH).is_file()
+    """True when the checkout at *root* has a silent-revert guard whose scope map equals :data:`SCOPE_PATHS`."""
+    guard = root / GUARD_PATH
+    text = read_text_or_none(guard)
+    if text is None:
+        return False
+    matches = parse_scope_paths(text) == {**SCOPE_PATHS, _WIDE_SCOPE: ()}
+    if not matches:
+        log.debug("commit_convention.scope_guard_map_differs", guard=str(guard))
+    return matches
 
 
 def scope_covers(scope: str, files: list[str]) -> bool:
