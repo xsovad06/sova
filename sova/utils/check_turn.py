@@ -158,12 +158,39 @@ def _try_lock(fd: int) -> bool:
     return True
 
 
-def _report_wait(on_wait: Callable[[str, float], None], holder: str, waited: float) -> None:
-    """Call *on_wait*; a report that fails (a closed stderr) must not end the wait or read as a lock failure."""
+def _report_wait(on_wait: Callable[[str, float], None], waited: float) -> bool:
+    """Tell *on_wait* who holds the turn; False when it is too early to name the holder and nothing was reported.
+
+    A report that fails (a closed stderr) must not end the wait or read as a lock failure.
+    """
+    holder = _describe_holder()
+    # Two checks that start together: the winner may not have described itself yet, so look once more.
+    if holder == UNKNOWN_HOLDER and waited < _POLL_SECONDS:
+        return False
     try:
         on_wait(holder, waited)
-    except Exception:  # noqa: BLE001 (progress is for display only, whatever the caller's report raises)
+    except Exception:  # noqa: BLE001 (progress is for display only; the caller's report may raise anything)
         log.warning("check_turn.wait_report_failed", exc_info=True)
+    return True
+
+
+async def _wait_for_lock(fd: int, max_wait: float, on_wait: Callable[[str, float], None] | None) -> CheckTurn:
+    """Poll for the lock on *fd* until it is HELD, UNAVAILABLE or TIMED_OUT; *fd* stays the caller's to close."""
+    start = time.monotonic()
+    next_report = 0.0
+    while True:
+        waited = time.monotonic() - start
+        try:
+            if _try_lock(fd):
+                return CheckTurn(TurnState.HELD, waited_seconds=waited)
+        except OSError as exc:
+            reason = f"{_LOCK_PATH} cannot be locked: {exc}"
+            return CheckTurn(TurnState.UNAVAILABLE, waited_seconds=waited, reason=reason)
+        if waited >= max_wait:
+            return CheckTurn(TurnState.TIMED_OUT, waited_seconds=waited, holder=_describe_holder())
+        if on_wait is not None and waited >= next_report and _report_wait(on_wait, waited):
+            next_report = waited + _REPORT_SECONDS
+        await asyncio.sleep(min(_POLL_SECONDS, max_wait - waited))
 
 
 async def acquire_check_turn(
@@ -187,32 +214,16 @@ async def acquire_check_turn(
     except OSError as exc:
         return CheckTurn(TurnState.UNAVAILABLE, reason=f"{_LOCK_PATH} cannot be opened: {exc}")
 
-    acquired: CheckTurn | None = None
-    start = time.monotonic()
-    next_report = 0.0
+    held = False
     try:
-        while True:
-            waited = time.monotonic() - start
-            try:
-                if _try_lock(fd):
-                    break
-            except OSError as exc:
-                reason = f"{_LOCK_PATH} cannot be locked: {exc}"
-                return CheckTurn(TurnState.UNAVAILABLE, waited_seconds=waited, reason=reason)
-            if waited >= max_wait:
-                return CheckTurn(TurnState.TIMED_OUT, waited_seconds=waited, holder=_describe_holder())
-            if on_wait is not None and waited >= next_report:
-                holder = _describe_holder()
-                # Two checks that start together: the winner may not have described itself yet, so look once more.
-                if holder != UNKNOWN_HOLDER or waited >= _POLL_SECONDS:
-                    _report_wait(on_wait, holder, waited)
-                    next_report = waited + _REPORT_SECONDS
-            await asyncio.sleep(min(_POLL_SECONDS, max_wait - waited))
-        _write_holder(fd, owner)
-        acquired = CheckTurn(TurnState.HELD, waited_seconds=time.monotonic() - start, _fd=fd)
-        return acquired
+        turn = await _wait_for_lock(fd, max_wait, on_wait)
+        if turn.state is TurnState.HELD:
+            _write_holder(fd, owner)
+            turn._fd = fd
+            held = True
+        return turn
     finally:
-        if acquired is None:
+        if not held:
             os.close(fd)  # gives the lock back too, if it was taken before the failure
 
 
