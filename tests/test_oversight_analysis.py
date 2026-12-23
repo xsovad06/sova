@@ -1023,3 +1023,26 @@ class TestFindingFromDictFingerprint:
         )
         expected = compute_fingerprint("Test finding", "global", "sova")
         assert finding.fingerprint == expected
+
+
+async def test_analyze_snapshot_shares_one_timeout_between_both_attempts() -> None:
+    """A 401 and the retry after it end within analysis_timeout together: the cycle lock is held meanwhile."""
+    import asyncio
+
+    from sova.llm.errors import CredentialRejectedError
+
+    async def _slow_rejection(*_args: object, **_kwargs: object) -> None:
+        await asyncio.sleep(0.05)
+        raise CredentialRejectedError("401")
+
+    async def _never_answers(*_args: object, **_kwargs: object) -> None:
+        await asyncio.sleep(30)
+
+    rejected, rebuilt = MagicMock(), MagicMock()
+    rejected.invoke = _slow_rejection
+    rebuilt.invoke = AsyncMock(side_effect=_never_answers)
+    with patch("sova.llm.client.rebuild_rejected_provider", AsyncMock(return_value=rebuilt)):
+        findings, error = await analyze_snapshot({}, "run-1", "", rejected, analysis_timeout=0.3)  # type: ignore[arg-type]
+    rebuilt.invoke.assert_awaited_once()
+    assert findings == []
+    assert error == "partial: analysis timed out after 0.3s"

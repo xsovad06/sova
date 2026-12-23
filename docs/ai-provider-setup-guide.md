@@ -10,8 +10,9 @@ This guide explains how to configure SOVA to use different AI providers (Claude 
 4. [Anthropic API Direct](#anthropic-api-direct)
 5. [Google Vertex AI](#google-vertex-ai)
 6. [Routing Claude Code Through Vertex AI](#routing-claude-code-through-vertex-ai)
-7. [Troubleshooting](#troubleshooting)
-8. [Connections Page (Dashboard)](#connections-page-dashboard)
+7. [Shared OpenAI Key](#shared-openai-key)
+8. [Troubleshooting](#troubleshooting)
+9. [Connections Page (Dashboard)](#connections-page-dashboard)
 
 ---
 
@@ -535,6 +536,44 @@ If configured correctly, you should see a response from Claude via Vertex AI.
 
 ---
 
+## Shared OpenAI Key
+
+By default each project has its own `llm.api_key` keyring entry, so projects never read each other's credential. When several projects on one machine use the same OpenAI key, they can opt in to one shared entry instead, and a rotation is then a single step. Only `llm.provider = "openai"` can share a key, and each machine has its own keyring, so a second machine is set up separately.
+
+A project opts in by storing the marker `keyring:shared` as its `llm.api_key`; SOVA writes that marker for you. The key is then looked up in this order: the project's own keyring entry, the shared entry, the old unscoped `llm.api_key` entry, `OPENAI_API_KEY`. A project without the marker never reads the shared entry. An opted-in project sends the shared key to its own `llm.api_base` when one is set, so opt in only a project whose endpoint you trust with it. A Connections check or test that names any other API base is never given the shared key.
+
+### Shared key: opt in or rotate
+
+From the Connections page, on the OpenAI card: tick **Use the shared key**, enter the key and click **Save key**. From a terminal, in a project on OpenAI (or with `--project <dir>`):
+
+```bash
+printf '%s' "$NEW_OPENAI_KEY" | sova config set llm.api_key - --shared
+```
+
+Either way, one save does all of this:
+
+- It writes the key once to the OS keyring (service `sova`). Every project that opted in uses it.
+- It switches this project to the shared key and removes the project's own keyring entry, which would otherwise win.
+- It runs `codex login --with-api-key` with the key on stdin. This **replaces the current Codex CLI login, including a ChatGPT subscription login**. Codex spend is then metered in every project on the machine, so a project that declares `codex.billing_mode = "subscription"` is priced as metered until you run `codex login` with ChatGPT again. If the Codex login fails, the saved key stays, and the page or the command shows the reason and the command to rerun. A machine without the Codex CLI skips this part.
+
+Saves on one machine run one at a time, so the shared entry and the Codex login end on the same key. A save is refused while `SOVA_LLM_API_KEY` is set for that project.
+
+Then revoke the old key at OpenAI.
+
+To opt in another project once the key is stored, tick the box on its Connections page and save with the field empty, or run `sova config set llm.api_key - --shared --project <dir> < /dev/null`. An empty key never overwrites the stored one and does not run the Codex login. Outside any project the command stores the key and logs Codex in, but switches no project. To opt out, save an OpenAI key for the project without the box ticked or without `--shared`; saving an Anthropic key keeps the opt-in.
+
+### Shared key: when a running server picks it up
+
+A save on the Connections page reaches every project of that server on its next call. A save from the command line, or from another server, does not reach a running server directly: it keeps the old key until OpenAI answers 401, then reads the keyring again and retries that call once, unless the settings now name another provider or `llm.api_base`. That is why the old key should be revoked after saving. A second 401 is reported as a configuration error, as before. A server that started with no key at all gets no 401, so restart it or save from its Connections page.
+
+### Shared key: check who uses it
+
+The OpenAI card and `sova doctor` (`shared OpenAI key`) list the projects that opted in and whether the entry exists, and name any that still have their own stored key, which wins over the shared one (save the shared key for it again to remove it). A project whose directory is gone or whose settings cannot be read is listed as unreadable. If the entry is missing and a project uses it, or an unreadable one may, doctor warns; projects that opted in then fall back to the remaining sources above.
+
+The shared key needs an OS keyring. Without one the save is refused rather than stored as plaintext. A project that opted in and then moved to a machine without a keyring can still opt out: untick the box and save its own key.
+
+---
+
 ## Troubleshooting
 
 ### Claude Code Shows "Vertex API"
@@ -666,6 +705,7 @@ The manual, terminal-based workflow above has a dashboard equivalent: **Connecti
 
 - **`GET /api/auth/status`**: read-only status for the provider-status widget in the sidebar footer of every dashboard page.
 - **`POST /api/settings/config`** (`sova/dashboard/routers/settings.py`): not an auth endpoint, but the one the page's "Save key" button calls, with `{"key": "llm.api_key", "value": ..., "provider": ...}`. There is no `/api/connections` endpoint for credentials; secrets reuse the ordinary settings write path, which routes `RESOLVED_SECRET_KEYS` into the keyring.
+- **`POST /api/settings/config/shared-key`**: the same button with **Use the shared key** ticked, with `{"provider": "openai", "value": ...}` (see [Shared OpenAI Key](#shared-openai-key)). The answer's `codex` field reports the Codex CLI login (`updated`, `skipped` or `failed`, with a `detail` that never holds any part of the key); a failed login is still a 200, since the key was saved.
 
 Every `POST` above is guarded by `require_same_origin_csrf`, so these are driven by the dashboard page rather than by hand: a bare `curl` without the matching origin and CSRF headers is rejected. The `GET` endpoints (`/api/auth/status`, `/api/connections`, `/api/connections/reconnect/availability` and the `.../status` routes) require no CSRF token or Origin match and have no side effects. That does not make them safe from every angle: they are also unauthenticated, since the dashboard has no login system (`sova/dashboard/security.py`), so on a non-loopback bind (which that module explicitly supports once a shared CSRF secret is configured) any caller who can reach the port can read them, including `/api/auth/status`'s `account` block (email, org name/ID, subscription tier). This matches the dashboard's single-user, loopback-by-default security model rather than a bug specific to these endpoints.
 

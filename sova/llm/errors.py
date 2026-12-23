@@ -30,6 +30,14 @@ class ConfigurationError(LLMError):
     """
 
 
+class CredentialRejectedError(ConfigurationError):
+    """Raised when the provider answered 401: the key it was built with is rejected, and may have been rotated since.
+
+    Its own type so ``sova.llm.client`` can rebuild a cached provider and retry once. Everything else treats it as
+    the ``ConfigurationError`` it is (``resolve_error_category()`` reports that class).
+    """
+
+
 class ComponentMisconfiguredError(ValueError):
     """A provider or runtime factory refused its config; the message is author-written and safe to show a user.
 
@@ -194,8 +202,9 @@ _EXCEPTION_NAMES: dict[str, type[LLMError]] = {
     "TimeoutError": LLMTimeoutError,
 }
 
-# A missing or rejected credential: no model and no retry can succeed until the operator fixes it, so
-# classify_exception() files these as ConfigurationError (see _is_credential_failure()).
+# A missing or rejected credential: no other model can succeed until the operator fixes it, so classify_exception()
+# files both under ConfigurationError (see _is_credential_failure()), a rejected one (401) as CredentialRejectedError.
+_HTTP_UNAUTHORIZED = 401
 _CREDENTIAL_EXCEPTION_NAMES: frozenset[str] = frozenset({"AuthenticationError"})
 # The message patterns below are only read from an exception a provider SDK raised: one of these class names
 # (matched by name, as _EXCEPTION_NAMES is) or a class defined in one of these packages. A plain exception can
@@ -258,6 +267,8 @@ def classify_exception(exc: BaseException) -> type[LLMError]:
     if isinstance(exc, LLMError):
         return type(exc)
 
+    if _is_rejected_credential(exc):
+        return CredentialRejectedError
     if _is_credential_failure(exc):
         return ConfigurationError
 
@@ -276,17 +287,20 @@ def classify_exception(exc: BaseException) -> type[LLMError]:
     return classify_error(str(exc))
 
 
-def _is_credential_failure(exc: BaseException) -> bool:
-    """Return True when a provider exception says its credential is missing or rejected.
-
-    Checked ahead of the class-name table because LiteLLM wraps a missing API key in an
-    ``InternalServerError``, which maps to ``ProviderUnavailableError``: the fallback chain and the
-    reviewer's chunk retry then resend the call to every model, each failing identically. The message
-    patterns are matched here, only on an exception a provider SDK raised (``_is_sdk_exception()``), and
-    never in ``classify_error()``, which also reads a target project's captured test output.
-    """
+def _is_rejected_credential(exc: BaseException) -> bool:
+    """Whether the provider answered 401, by the SDK's error class or status code, never by the message text."""
     if any(cls.__name__ in _CREDENTIAL_EXCEPTION_NAMES for cls in type(exc).__mro__):
         return True
+    return getattr(exc, "status_code", None) == _HTTP_UNAUTHORIZED
+
+
+def _is_credential_failure(exc: BaseException) -> bool:
+    """Return True when a provider SDK's message says the credential is missing or rejected.
+
+    Checked ahead of the class-name table because LiteLLM wraps a missing API key in an ``InternalServerError``,
+    which would send the call to every fallback model, each failing identically. The patterns are never matched in
+    ``classify_error()``, which also reads a target project's captured test output.
+    """
     if not _is_sdk_exception(exc):
         return False
     lower = str(exc).lower()
@@ -307,12 +321,13 @@ def _is_sdk_exception(exc: BaseException) -> bool:
 def resolve_error_category(exc: object) -> type[LLMError]:
     """Return the category *exc* belongs to.
 
-    A typed error reports its own class. Anything else is classified from its
-    message: every provider today still raises a bare RuntimeError
-    (sova/llm/providers/*), so type-only matching would file every real
-    invocation failure as uncategorized and silently disable the fallback chain.
-    Non-exceptions have no message to classify and stay uncategorized.
+    A typed error reports its own class, except that a ``CredentialRejectedError`` reports ``ConfigurationError``.
+    Any other exception is classified from its message, since providers still raise a bare RuntimeError
+    (sova/llm/providers/*) and type-only matching would silently disable the fallback chain. A non-exception stays
+    uncategorized.
     """
+    if isinstance(exc, CredentialRejectedError):
+        return ConfigurationError
     if isinstance(exc, LLMError):
         return type(exc)
     if isinstance(exc, Exception):
@@ -433,5 +448,5 @@ def is_configuration_failure(detail: str | BaseException | None) -> bool:
     attempt or fallback-model hop.
     """
     if isinstance(detail, BaseException):
-        return classify_exception(detail) is ConfigurationError
+        return issubclass(classify_exception(detail), ConfigurationError)
     return classify_error(detail) is ConfigurationError

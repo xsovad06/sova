@@ -25,6 +25,7 @@ import httpx
 
 from sova.config.loader import load_config
 from sova.dashboard.services.health_service import invalidate_health_checks_cache
+from sova.settings.store import shared_key_usage
 from sova.utils.env import configured_passthrough, scrub_agent_env
 from sova.utils.formatting import decimal_to_json
 from sova.utils.logging import get_logger
@@ -86,6 +87,17 @@ class RuntimeCandidate(TypedDict):
     detail: str
 
 
+class SharedKeyState(TypedDict):
+    """The machine-level OpenAI key: whether it exists, whether this project uses it, and which projects do."""
+
+    entry_exists: bool
+    in_use: bool
+    projects: list[str]
+    shadowed: list[str]
+    unreadable: list[str]
+    registry_readable: bool
+
+
 class ConnectionCatalogResponse(TypedDict):
     """``GET /connections``: every LLM provider and agent runtime with its readiness state."""
 
@@ -93,6 +105,7 @@ class ConnectionCatalogResponse(TypedDict):
     runtimes: list[RuntimeCandidate]
     api_key_configured: bool
     keyring_available: bool
+    shared_key: SharedKeyState
     reconnect: ReconnectAvailability
     checked_at: str
 
@@ -756,9 +769,10 @@ def _build_llm_candidate_provider(
     candidate (e.g. probing "openai" while "anthropic" is active) must
     resolve purely from its own scoped keyring entry, never fall through to
     a different vendor's leftover legacy/database credential (CodeRabbit,
-    issue #1148).
+    issue #1148). The shared key is no such leftover: a project may opt in
+    to it before it activates OpenAI, so that probe reads it.
     """
-    from sova.llm.keyring_store import resolve_secret, scoped_secret_name
+    from sova.llm.keyring_store import resolve_secret, scoped_secret_name, shared_name_for
 
     is_active = provider_id == cfg.llm.provider
     legacy_name = "llm.api_key" if is_active else None
@@ -779,7 +793,14 @@ def _build_llm_candidate_provider(
     from sova.llm.litellm_provider import LiteLLMProvider
 
     scoped_name = scoped_secret_name("llm.api_key", project_dir, provider_id)
-    api_key = resolve_secret(scoped_name, db_value, legacy_name=legacy_name) if provider_id == "openai" else ""
+    # A base named only by the request has no approval to receive the shared key; the saved one does.
+    saved_base = cfg.llm.api_base if is_active else ""
+    shared_name = shared_name_for("llm.api_key", cfg.llm.api_key, provider_id) if api_base in ("", saved_base) else None
+    api_key = (
+        resolve_secret(scoped_name, db_value, legacy_name=legacy_name, shared_name=shared_name)
+        if provider_id == "openai"
+        else ""
+    )
     return LiteLLMProvider(
         model=model or "claude-sonnet-4-6", api_base=api_base or None, vendor=provider_id, api_key=api_key or None
     )
@@ -862,6 +883,7 @@ async def get_connection_catalog(project_dir: Path, *, is_loopback_bind: bool = 
         asyncio.gather(*(_check_llm_candidate(pid, cfg, project_dir) for pid in llm_ids)),
         asyncio.gather(*(_check_runtime_candidate(rid, cfg) for rid in runtime_ids)),
     )
+    usage = await asyncio.to_thread(shared_key_usage, project_dir)
 
     # Vertex/Bedrock CLI routing is a property of the environment, not of
     # whichever llm.provider happens to be active, so it is reported on the
@@ -904,6 +926,14 @@ async def get_connection_catalog(project_dir: Path, *, is_loopback_bind: bool = 
         "runtimes": runtime_candidates,
         "api_key_configured": bool(cfg.llm.api_key),
         "keyring_available": keyring_store.is_keyring_available(),
+        "shared_key": {
+            "entry_exists": usage.entry_exists,
+            "in_use": cfg.llm.api_key == keyring_store.SHARED_MARKER,
+            "projects": list(usage.projects),
+            "shadowed": list(usage.shadowed),
+            "unreadable": list(usage.unreadable),
+            "registry_readable": usage.registry_readable,
+        },
         "reconnect": reconnect_availability(is_loopback_bind=is_loopback_bind),
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }

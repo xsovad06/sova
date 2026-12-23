@@ -160,6 +160,7 @@ async def run(
     capture: bool = True,
     env: dict[str, str] | None = None,
     stdin: str | None = None,
+    log_stderr: bool = True,
 ) -> ShellResult:
     """Run a command asynchronously and return the result.
 
@@ -170,6 +171,7 @@ async def run(
         capture: Whether to capture stdout/stderr.
         env: Environment variables. None inherits parent env.
         stdin: Optional string to pass as stdin to the process.
+        log_stderr: False keeps a failure's stderr out of the log, for a child that may echo a secret from *stdin*.
     """
     log.debug("shell.run", cmd=args, cwd=str(cwd) if cwd else None)
 
@@ -209,7 +211,8 @@ async def run(
     stderr = (stderr_bytes or b"").decode("utf-8", errors="replace")
 
     if proc.returncode != 0:
-        log.debug("shell.failed", cmd=args[0], returncode=proc.returncode, stderr=stderr[:200])
+        shown = stderr[:200] if log_stderr else "(withheld)"
+        log.debug("shell.failed", cmd=args[0], returncode=proc.returncode, stderr=shown)
 
     return ShellResult(returncode=proc.returncode or 0, stdout=stdout, stderr=stderr)
 

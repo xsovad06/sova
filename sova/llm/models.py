@@ -475,6 +475,8 @@ class BatchResult:
     request: BatchRequest
     result: LLMResult | None = None
     error: str = ""
+    # The provider answered 401 for this item, so invoke_batch() may resend it once with a rebuilt provider.
+    credential_rejected: bool = False
 
     @property
     def succeeded(self) -> bool:

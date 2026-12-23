@@ -10,13 +10,19 @@ this module from ``runtime.py`` at module level would be a cycle.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import json
 import os
 import re
+import shutil
 import tomllib
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+from typing import Literal
 
 from sova.config.models import CodexConfig
 from sova.ipc.codex import CodexStreamParser
@@ -33,14 +39,16 @@ from sova.ipc.runtime import (
     _inject_agent_marker,
     _spawn_agent_process,
 )
+from sova.llm.egress import scan_and_redact
 from sova.llm.errors import BillingError, ConfigurationError
 from sova.llm.models import CostSource, StreamEvent, load_litellm_price_table
 from sova.utils.env import (
     ANTHROPIC_CREDENTIAL_VARS,
     ORCHESTRATOR_ONLY_VARS,
 )
+from sova.utils.file_lock import LockTimeoutError, file_lock
 from sova.utils.logging import get_logger
-from sova.utils.shell import run
+from sova.utils.shell import ShellResult, run
 
 # Same component as before the move out of sova.ipc.runtime, so log filters keep matching Codex events.
 log = get_logger(component="ipc.runtime")
@@ -70,6 +78,38 @@ def _resolve_codex_api_key(env: Mapping[str, str] | None = None) -> str | None:
     source = os.environ if env is None else env
     value = source.get("CODEX_API_KEY", "").strip()
     return value or None
+
+
+def _api_key_login_marker() -> Path:
+    """The file recording that SOVA logged the Codex CLI in with an API key, so every project's spend is metered.
+
+    Machine-wide like the login itself, and one per ``CODEX_HOME``, which has its own login.
+    """
+    # Resolved, so a trailing slash, a symlink or a relative spelling names the same record.
+    codex_home = os.path.realpath(os.path.expanduser(os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")))
+    digest = hashlib.sha256(codex_home.encode("utf-8")).hexdigest()[:12]
+    return Path.home() / ".config" / "sova" / f"codex-api-key-login-{digest}"
+
+
+def _api_key_login_recorded() -> bool:
+    """Whether the API-key login record exists. One that cannot be checked counts, so spend is never hidden."""
+    try:
+        # stat(), not exists(): Python 3.14's exists() answers False for a permission error.
+        _api_key_login_marker().stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        log.warning("codex.login_record_unreadable", exc_info=True)
+    return True
+
+
+# Longer than a login plus its status probe, so a waiter outlasts one healthy holder.
+_CODEX_LOGIN_LOCK_TIMEOUT = 60.0
+
+
+def _api_key_login_lock() -> AbstractAsyncContextManager[None]:
+    """Serializes every change to the login record with the CLI login or status it reflects, per ``CODEX_HOME``."""
+    return file_lock(_api_key_login_marker().with_suffix(".lock"), timeout=_CODEX_LOGIN_LOCK_TIMEOUT)
 
 
 def _resolve_codex_cost_source(billing_mode: str = "unknown") -> CostSource:
@@ -122,9 +162,10 @@ def _resolve_codex_cost_source(billing_mode: str = "unknown") -> CostSource:
     ``os.environ`` would miss this check. Fixing it properly means threading
     a per-spawn context into the ABC, deferred rather than guessed at here.
     """
-    if _resolve_codex_api_key() is not None:
+    if _resolve_codex_api_key() is not None or billing_mode != "subscription":
         return CostSource.ESTIMATED
-    return CostSource.SUBSCRIPTION if billing_mode == "subscription" else CostSource.ESTIMATED
+    # An API-key login SOVA made since then (#1733) overrides the declaration: that login is metered.
+    return CostSource.ESTIMATED if _api_key_login_recorded() else CostSource.SUBSCRIPTION
 
 
 def exhausted_budget_hint() -> str:
@@ -135,6 +176,11 @@ def exhausted_budget_hint() -> str:
     """
     if _resolve_codex_api_key() is not None:
         return "Codex spend on the metered CODEX_API_KEY counts toward it as an estimate"
+    if _api_key_login_recorded():
+        return (
+            "the Codex CLI is logged in with a metered API key, so its spend counts toward it as an estimate; to use "
+            'a ChatGPT subscription, run codex login and set codex.billing_mode = "subscription"'
+        )
     return (
         "Codex spend counts toward it as an estimate unless codex.billing_mode is declared, so on a ChatGPT "
         'subscription set codex.billing_mode = "subscription"'
@@ -186,6 +232,8 @@ async def warm_codex_pricing(config: CodexConfig) -> None:
     seconds (and may fetch the remote cost map); warming it here keeps that off the loop. A no-op otherwise. Also
     names, once per process, an undeclared billing mode being priced as metered.
     """
+    if config.billing_mode == "subscription" and _resolve_codex_api_key() is None:
+        await _forget_replaced_api_key_login()
     if _resolve_codex_cost_source(config.billing_mode) is CostSource.ESTIMATED:
         _log_undeclared_billing_once(config)
         await asyncio.to_thread(load_litellm_price_table)
@@ -274,6 +322,108 @@ async def _probe_codex_auth() -> str | None:
     if result.timed_out:
         return None
     return f"{result.stdout}\n{result.stderr}".strip()
+
+
+_CODEX_CHATGPT_LOGIN_RE = re.compile(r"^\s*logged in\b.*\bchatgpt\b", re.MULTILINE | re.IGNORECASE)
+
+
+async def _forget_replaced_api_key_login() -> None:
+    """Drop the API-key login record once the CLI reports a ChatGPT login: the operator ran ``codex login`` since.
+
+    Any other answer keeps the record, so an unreadable status counts spend rather than hiding it.
+    """
+    if not _api_key_login_recorded():
+        return
+    marker = _api_key_login_marker()
+    try:
+        async with _api_key_login_lock():
+            if _CODEX_CHATGPT_LOGIN_RE.search(await _probe_codex_auth() or ""):
+                marker.unlink(missing_ok=True)
+    except OSError:
+        log.warning("codex.login_record_not_removed", path=str(marker), exc_info=True)
+
+
+# `codex login --with-api-key` only stores the key; the margin covers a keychain that asks to be unlocked.
+_CODEX_LOGIN_TIMEOUT = 30.0
+_MAX_LOGIN_DETAIL_CHARS = 200
+_LOGIN_FAILED_EVENT = "codex.login_failed"
+# Shortest piece of a key treated as an echo of it: a CLI may print a masked form such as "sk-p****wxyz".
+_KEY_ECHO_CHARS = 4
+
+
+@dataclass(frozen=True)
+class CodexLoginResult:
+    """Outcome of storing an API key in the Codex CLI. ``detail`` never holds any part of the key."""
+
+    status: Literal["updated", "skipped", "failed"]
+    detail: str = ""
+
+
+def _redact_key_echo(text: str, api_key: str) -> str:
+    """Drop every word of *text* sharing a run of ``_KEY_ECHO_CHARS`` characters with *api_key*, then other secrets."""
+    pieces = {api_key[i : i + _KEY_ECHO_CHARS] for i in range(max(1, len(api_key) - _KEY_ECHO_CHARS + 1))}
+    words = ("[REDACTED]" if any(piece in word for piece in pieces) else word for word in text.split())
+    return scan_and_redact(" ".join(words)).redacted_text
+
+
+async def _run_api_key_login(api_key: str) -> ShellResult | None:
+    """Run ``codex login --with-api-key`` with the key on stdin; None when the CLI could not be started."""
+    env = _inject_agent_marker(None, extra_scrub=ANTHROPIC_CREDENTIAL_VARS)
+    try:
+        return await run(
+            "codex",
+            "login",
+            "--with-api-key",
+            env=env,
+            timeout=_CODEX_LOGIN_TIMEOUT,
+            stdin=api_key,
+            log_stderr=False,
+        )
+    except OSError:
+        log.warning(_LOGIN_FAILED_EVENT, reason="spawn", exc_info=True)
+        return None
+
+
+async def login_codex_with_api_key(api_key: str) -> CodexLoginResult:
+    """Replace the Codex CLI's stored login with *api_key*, through ``codex login --with-api-key``.
+
+    The key goes to the child on stdin only, never in argv or its environment. Never raises: the caller has already
+    saved the key for SOVA, and reports a failure here without undoing that.
+
+    The login makes every project's Codex spend metered, so it is recorded first (``_api_key_login_marker()``) and
+    not attempted when it cannot be. A timed-out attempt keeps the record: it may have replaced the login.
+    """
+    if shutil.which("codex") is None:
+        return CodexLoginResult("skipped", "the Codex CLI is not installed")
+    marker = _api_key_login_marker()
+    try:
+        async with _api_key_login_lock():
+            already_recorded = _api_key_login_recorded()
+            marker.touch()
+            return await _login_and_settle_record(api_key, marker, already_recorded)
+    except LockTimeoutError:
+        log.warning(_LOGIN_FAILED_EVENT, reason="lock", exc_info=True)
+        return CodexLoginResult("failed", "another Codex login may still be running; try again")
+    except OSError:
+        log.warning(_LOGIN_FAILED_EVENT, reason="record", path=str(marker), exc_info=True)
+        return CodexLoginResult("failed", f"the metered login could not be recorded in {marker.parent}")
+
+
+async def _login_and_settle_record(api_key: str, marker: Path, already_recorded: bool) -> CodexLoginResult:
+    """Run the login, dropping the record this attempt made when it cannot have replaced the CLI's login."""
+    result = await _run_api_key_login(api_key)
+    if result is not None and result.success:
+        log.info("codex.login_updated")
+        return CodexLoginResult("updated")
+    if not already_recorded and (result is None or not result.timed_out):
+        with contextlib.suppress(OSError):  # a leftover record is dropped once the CLI reports a ChatGPT login
+            marker.unlink(missing_ok=True)
+    if result is None:
+        return CodexLoginResult("failed", "the Codex CLI could not be started")
+    detail = _redact_key_echo(result.stderr.strip() or result.stdout.strip(), api_key)[:_MAX_LOGIN_DETAIL_CHARS]
+    detail = detail or f"exit code {result.returncode}"
+    log.warning(_LOGIN_FAILED_EVENT, reason="exit", returncode=result.returncode, detail=detail)
+    return CodexLoginResult("failed", detail)
 
 
 _CODEX_STDIN_PROBE_TIMEOUT = _VERSION_CHECK_TIMEOUT

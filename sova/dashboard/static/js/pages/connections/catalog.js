@@ -115,7 +115,33 @@ function renderApiKeyBlock(providerId) {
       '<button type="button" class="sova-btn sova-btn-primary"' + actionAttrs('connections-save-api-key', [providerId]) + '>Save key</button>' +
     '</div>' +
     '<p class="text-xs text-gray-500 mt-1">Stored as llm.api_key.' + envNote + keyringNote + '</p>' +
+    (providerId === 'openai' ? renderSharedKeyBlock() : '') +
   '</div>';
+}
+
+/* The machine-level OpenAI key: one keyring entry for every project that opts in. The effects of a save are listed
+   here because one of them (the Codex login) reaches outside SOVA. */
+function renderSharedKeyBlock() {
+  var shared = CATALOG.shared_key;
+  // Without a keyring a project cannot opt in, but one that did (on another machine) can still opt out.
+  var disabled = CATALOG.keyring_available || shared.in_use ? '' : ' disabled';
+  var checked = shared.in_use ? ' checked' : '';
+  return '<label class="flex items-center gap-2 text-xs text-gray-300 mt-3">' +
+      '<input type="checkbox" id="apikey-shared-openai"' + checked + disabled + '>' +
+      'Use the shared key (one key for every project that opts in)' +
+    '</label>' +
+    '<p class="text-xs text-gray-500 mt-1">With this ticked, Save key stores the key once for this machine, removes this project\'s own key, ' +
+      'and replaces the Codex CLI login, including a ChatGPT subscription login. Leave the field empty to switch this project to the shared key already stored.</p>' +
+    '<p class="text-xs text-gray-400 mt-1" id="shared-key-usage">' + escapeHtml(sharedKeyUsageText(shared)) + '</p>';
+}
+
+function sharedKeyUsageText(shared) {
+  var text = (shared.entry_exists ? 'Shared key stored. ' : 'No shared key stored. ') +
+    (shared.projects.length ? 'Used by: ' + shared.projects.join(', ') + '.' : 'Used by no project.');
+  if (shared.shadowed.length) text += ' Still using their own stored key: ' + shared.shadowed.join(', ') + '.';
+  if (shared.unreadable.length) text += ' Settings unreadable: ' + shared.unreadable.join(', ') + '.';
+  if (!shared.registry_readable) text += ' The project list could not be read, so this may be incomplete.';
+  return text;
 }
 
 function renderRuntimeCard(c) {

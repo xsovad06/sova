@@ -21,6 +21,7 @@ from sova.llm.cost import record_cost
 from sova.llm.errors import (
     BillingError,
     ContentFilteredError,
+    CredentialRejectedError,
     LLMError,
     LLMInvocationError,
     LLMTimeoutError,
@@ -44,6 +45,7 @@ __all__ = [
     "BillingError",
     "ComplexityTier",
     "ContentFilteredError",
+    "CredentialRejectedError",
     "LLMError",
     "LLMInvocationError",
     "LLMProvider",

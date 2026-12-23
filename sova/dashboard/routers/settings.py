@@ -19,10 +19,10 @@ from sova.dashboard.config_errors import load_config_or_http
 from sova.dashboard.project import ActiveProject
 from sova.dashboard.security import require_same_origin_csrf
 from sova.dashboard.services import github_labels_service, settings_service
-from sova.dashboard.services.settings_service import apply_config_update, reload_pinned
+from sova.dashboard.services.settings_service import apply_config_update, reload_after_shared_key_save, reload_pinned
 from sova.db.session import get_session
 from sova.llm.errors import ComponentMisconfiguredError
-from sova.settings import model_profile, store
+from sova.settings import model_profile, shared_key, store
 from sova.settings.store import config_value_to_str, reload_key
 from sova.utils.formatting import decimal_to_float
 from sova.utils.logging import get_logger
@@ -248,6 +248,33 @@ async def update_config(req: ConfigUpdateRequest, project_dir: ActiveProject) ->
     _raise_for_write_error(result)
     if result.get("status") == "ok":
         await apply_config_update(project_dir, reload_key(req.key), result)
+    return result
+
+
+class SharedKeyRequest(BaseModel):
+    provider: str
+    # Blank switches this project to the shared key already stored, without changing it.
+    value: str = ""
+
+
+@router.post(
+    "/config/shared-key",
+    responses={
+        409: {"description": "The write conflicts with the server environment or a concurrent change"},
+        422: {"description": "Not saved: unsupported provider, no key given, or no usable OS keyring"},
+        503: {"description": "The OS keyring or the project database could not be written or read back; retry"},
+    },
+    dependencies=[Depends(require_same_origin_csrf)],
+)
+async def save_shared_key(req: SharedKeyRequest, project_dir: ActiveProject) -> shared_key.SharedKeySaveResponse:
+    """Save the machine-level LLM key, switch this project to it and update the Codex CLI login.
+
+    A failed Codex login is a normal answer (``codex.status`` is ``failed``): the key itself is saved.
+    """
+    result = await shared_key.save_shared_key(project_dir, req.value, provider=req.provider)
+    if result.get("saved") or result.get("opted_in"):
+        await reload_after_shared_key_save(project_dir, result)
+    _raise_for_write_error(result)
     return result
 
 
