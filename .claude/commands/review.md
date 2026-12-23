@@ -166,7 +166,7 @@ git diff  # review your own fixes
 
 ## 7. Run CI Checks Locally
 
-Run the project's fast check, skipping only when an identical check already passed earlier in this autonomous pipeline cycle for this exact worktree state (a no-op outside the autonomous pipeline: `sova checks should-skip` only ever reports a skip there):
+Run the project's fast check, skipping only when an identical check already passed earlier in this autonomous pipeline cycle for this exact worktree state (never outside the autonomous pipeline):
 ```bash
 if sova checks should-skip "make check-fast"; then
   echo "Check already passed for this worktree state earlier in the pipeline cycle; skipping re-run."
@@ -174,7 +174,7 @@ else
   make check-fast && { sova checks record "make check-fast" --passed || true; }
 fi
 ```
-If `make check-fast` differs from `make check`, run only `make check-fast`; the autonomous pipeline runs `make check` once in its own gate. If they match, run it and, when it is not the target CI runs, also run the CI steps it omits (read the CI workflow file). If any check fails, fix the issue and loop back to Step 6.
+If `make check-fast` differs from `make check`, run only `make check-fast`; the autonomous pipeline runs `make check` once in its own gate. If they match, run it and, when it is not the target CI runs, also run the CI steps it omits (read the CI workflow file). If any check fails, fix the issue and loop back to Step 6. A `NOT RUN` is no failure and no pass: run the changed files' tests and report it.
 
 If the project has pre-push invariant scripts (`invariants/*.sh`), run every one against the base too; they are what the pre-push hook and CI enforce, and a lint-plus-test target usually leaves them out:
 

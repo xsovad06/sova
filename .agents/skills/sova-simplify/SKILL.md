@@ -50,6 +50,8 @@ fi
 
 If `make check-fast` differs from `make check`, run only `make check-fast`; the autonomous pipeline runs `make check` once in its own gate. If they match, run it and, when it is not the target CI runs, also run the CI steps it omits (read the CI workflow file).
 
+If the output says `NOT RUN` (another full check was running on this machine), the tests neither passed nor failed: do not run the block again, run only the tests for the files you changed, and report the full check as not run, never as passing.
+
 If a simplification is risky, skip it. Only apply safe, clear improvements.
 
 ### Step 4: Summary
@@ -64,8 +66,10 @@ If changes were made, summarize:
 **Changes applied**: N
 - [brief description of each change]
 
-**Tests**: passing
+**Tests**: passing / failing (which) / NOT RUN (full check deferred; targeted tests: result)
 ```
+
+Write `passing` only when the check in Step 3 passed or was skipped as already passed for this exact state.
 
 ## Rules
 

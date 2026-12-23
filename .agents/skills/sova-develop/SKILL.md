@@ -88,12 +88,14 @@ fi
 
 If `make check-fast` differs from `make check`, run only `make check-fast`; the autonomous pipeline runs `make check` once in its own gate. If they match, run it and, when it is not the target CI runs, also run the CI steps it omits (read the CI workflow file).
 
+If the output says `NOT RUN` (another full check was running on this machine), the tests neither passed nor failed: do not run the block again, run only the tests for the files you changed, and report the full check as not run, never as passing.
+
 If any check fails, fix and re-run the whole block above (up to 3 attempts). The chained `sova checks record` inside it is the only thing that records a pass, and it is harmless if the installed `sova` has no `checks` subcommand yet. Never run `sova checks record ... --passed` as a separate step: a fix loop usually re-runs only the failing tests or the linter, so recording outside the chain would claim a fast-check pass for a worktree state the fast check never verified, and a later call site would skip its own run on the strength of it. A recorded pass is keyed to the merge base the change is taken against as well as to the content (the checks cache hashes both), so it never outlives a change of base (or the different test selection a new base can bring).
 
 ### Step 7: Self-Check
 
 Before declaring done:
-- [ ] All tests pass
+- [ ] All tests pass (or the full check is reported as NOT RUN)
 - [ ] Linter is clean
 - [ ] No debug code or print statements left
 - [ ] No unnecessary changes outside the task scope
