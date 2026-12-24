@@ -153,7 +153,7 @@ _SUBSTITUTIONS: list[tuple[re.Pattern[str], _Replacement]] = [
     # The `sova pr` calls of /pr (issue #1337), each with the prose that names what only the subcommand does.
     (_call_line('sova pr check-text --body-file "$BODY_FILE" --issue "$ISSUE"'), _indented(_GENERIC_CHECK_TEXT)),
     (_call_line("BASE=$(sova pr base) || exit 1"), _indented(_GENERIC_BASE)),
-    (_call_line("sova pr wait-ci"), _indented(_GENERIC_WAIT_CI)),
+    (_call_line("sova pr wait-ci --push-checks"), _indented(_GENERIC_WAIT_CI)),
     # `sova pr title-scope` (issue #1650) fits a title to SOVA's own silent-revert guard, which a project that
     # installed only this plugin does not run, so the exported /pr keeps the title as written.
     (
