@@ -28,6 +28,14 @@ def is_human_only(labels: list[str]) -> bool:
     return any(label.lower().strip() == "agent:human-only" for label in labels)
 
 
+def is_needs_spec(labels: list[str]) -> bool:
+    """Return True if labels include 'agent:needs-spec' (case-insensitive).
+
+    In progress and in review outrank it in the tracker state, so an issue may carry it without reading as needs_spec.
+    """
+    return any(label.lower().strip() == "agent:needs-spec" for label in labels)
+
+
 def is_interactive_recommended(labels: list[str]) -> bool:
     """Return True if labels include 'agent:interactive-recommended' (case-insensitive)."""
     return any(label.lower().strip() == "agent:interactive-recommended" for label in labels)

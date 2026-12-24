@@ -2121,6 +2121,65 @@ class TestSetPriority:
             await adapter.set_priority("42", Priority.HIGH)
 
 
+class TestTransitionStateIf:
+    URL = "https://test.atlassian.net/rest/api/3/issue/TEST-1"
+
+    @pytest.mark.parametrize(
+        ("read", "write", "error"), [(500, 204, RuntimeError), (200, 500, AdapterError)], ids=["read", "write"]
+    )
+    async def test_a_refused_read_or_label_write_raises_and_leaves_the_workflow(
+        self, read: int, write: int, error: type[Exception]
+    ) -> None:
+        adapter = _adapter()
+        with respx.mock, patch.object(adapter, "_trigger_transition", AsyncMock()) as transition:
+            respx.get(self.URL).mock(return_value=httpx.Response(read, json=_issue_json(key="TEST-1")))
+            respx.put(self.URL).mock(return_value=httpx.Response(write))
+            with pytest.raises(error):
+                await adapter.transition_state_if("TEST-1", TaskState.TRIAGED, lambda _task: True)
+
+        transition.assert_not_awaited()
+
+    async def test_an_ineligible_task_is_not_written(self) -> None:
+        adapter = _adapter()
+        with respx.mock, patch.object(adapter, "_trigger_transition", AsyncMock()) as transition:
+            respx.get(self.URL).mock(return_value=httpx.Response(200, json=_issue_json(key="TEST-1")))
+            put = respx.put(self.URL)
+            _, moved = await adapter.transition_state_if("TEST-1", TaskState.TRIAGED, lambda _task: False)
+
+        assert moved is False
+        transition.assert_not_awaited()
+        assert not put.called
+
+    async def test_the_label_write_replaces_only_the_labels_that_were_judged(self) -> None:
+        adapter = _adapter()
+        judged = _issue_json(key="TEST-1", labels=["agent:in-progress"])
+        later = _issue_json(key="TEST-1", labels=["agent:in-progress", "agent:needs-spec"])
+        with respx.mock, patch.object(adapter, "_trigger_transition", AsyncMock(return_value=False)):
+            get = respx.get(self.URL).mock(
+                side_effect=[httpx.Response(200, json=judged), httpx.Response(200, json=later)]
+            )
+            put = respx.put(self.URL).mock(return_value=httpx.Response(204))
+            _, moved = await adapter.transition_state_if("TEST-1", TaskState.TRIAGED, lambda _task: True)
+
+        assert moved is True
+        assert get.call_count == 1
+        assert json.loads(put.calls.last.request.content) == {
+            "update": {"labels": [{"remove": "agent:in-progress"}, {"add": "agent:triaged"}]}
+        }
+
+    async def test_a_failing_workflow_transition_keeps_the_written_label(self) -> None:
+        adapter = _adapter()
+        failing = AsyncMock(side_effect=httpx.ConnectError("down"))
+        with respx.mock, patch.object(adapter, "_trigger_transition", failing):
+            respx.get(self.URL).mock(return_value=httpx.Response(200, json=_issue_json(key="TEST-1")))
+            put = respx.put(self.URL).mock(return_value=httpx.Response(204))
+            _, moved = await adapter.transition_state_if("TEST-1", TaskState.TRIAGED, lambda _task: True)
+
+        assert moved is True
+        assert put.called
+        failing.assert_awaited_once()
+
+
 class TestTransitionWithAutoDerivedNames:
     @respx.mock
     async def test_auto_derived_transition_from_status_mapping(self) -> None:
