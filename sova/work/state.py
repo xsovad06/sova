@@ -501,6 +501,9 @@ class PRFacts:
     sova_advisory_count: int = 0
     final_pass_used: bool = False
     final_pass_accepted: bool = False
+    # True when the project runs its full suite on ci.full_suite_label and the PR does not carry it yet: GitHub
+    # reports BLOCKED (a required check is missing) until /integrate-pr adds the label and that run passes.
+    full_suite_owed: bool = False
 
 
 @dataclass(frozen=True)
@@ -595,8 +598,19 @@ _MERGE_STATES_BLOCKED_BY_GITHUB = frozenset({"BLOCKED"})
 _MERGE_STATES_UNMERGEABLE = _MERGE_STATES_BLOCKED_BY_GITHUB | {"DIRTY", "DRAFT"}
 
 
+def _deciding_merge_state(facts: PRFacts) -> str:
+    """The PR's merge state, or "" (`mergeable` decides) for a BLOCKED while the PR still owes its full suite.
+
+    /integrate-pr supplies that itself, by adding the label that starts the run. Another reason hidden behind the
+    same BLOCKED shows once the label is on, so a wrong guess costs one Integrate, never a loop.
+    """
+    if facts.full_suite_owed and facts.merge_state in _MERGE_STATES_BLOCKED_BY_GITHUB:
+        return ""
+    return facts.merge_state
+
+
 def _github_will_merge(facts: PRFacts) -> bool:
-    """True when GitHub's own merge button would work for this PR.
+    """True when GitHub's own merge button would work for this PR, or will once Integrate ran its full suite.
 
     An unknown or unfetched merge_state ("UNKNOWN" or "") falls back to the
     older `mergeable` field: GitHub returns UNKNOWN while it is still
@@ -605,9 +619,10 @@ def _github_will_merge(facts: PRFacts) -> bool:
     blocking avoids flapping between ready/not-ready across polls during that
     recompute window.
     """
-    if facts.merge_state in _MERGE_STATES_MERGEABLE:
+    merge_state = _deciding_merge_state(facts)
+    if merge_state in _MERGE_STATES_MERGEABLE:
         return True
-    if facts.merge_state in _MERGE_STATES_UNMERGEABLE:
+    if merge_state in _MERGE_STATES_UNMERGEABLE:
         return False
     return facts.mergeable == "MERGEABLE"
 
@@ -673,7 +688,7 @@ def _unmet_merge_conditions(facts: PRFacts) -> list[str]:
     if ci_status not in ("passed", "none"):
         unmet.append(_CI_BLOCKERS.get(ci_status, f"CI checks have not passed (status: {ci_status})."))
     if not _github_will_merge(facts):
-        if facts.merge_state in _MERGE_STATES_UNMERGEABLE:
+        if _deciding_merge_state(facts) in _MERGE_STATES_UNMERGEABLE:
             unmet.append(
                 _MERGE_STATE_BLOCKERS.get(facts.merge_state, f"GitHub cannot merge this PR ({facts.merge_state}).")
             )
@@ -803,7 +818,7 @@ def resolve_next_action(facts: PRFacts) -> Resolution:
         return resolved(WorkItemState.PR_SOVA_CHANGES, "address_review")
 
     chain.append("merge_blocked_by_github")
-    if facts.merge_state in _MERGE_STATES_BLOCKED_BY_GITHUB:
+    if _deciding_merge_state(facts) in _MERGE_STATES_BLOCKED_BY_GITHUB:
         # action_id is None on purpose: a SOVA review is always posted with
         # event="COMMENT" (see ReviewerRole._post_review), so re-reviewing can
         # never satisfy a branch-protection approval requirement nor turn a
@@ -962,8 +977,10 @@ def _fact_final_fix_pass(facts: PRFacts) -> str:
 
 
 def _fact_merge_blocked_by_github(facts: PRFacts) -> str:
-    if facts.merge_state in _MERGE_STATES_BLOCKED_BY_GITHUB:
+    if _deciding_merge_state(facts) in _MERGE_STATES_BLOCKED_BY_GITHUB:
         return f"GitHub blocks merging (mergeStateStatus: {facts.merge_state})"
+    if facts.merge_state in _MERGE_STATES_BLOCKED_BY_GITHUB:
+        return "GitHub waits for the full test suite, which Integrate starts"
     return "GitHub does not block merging"
 
 
@@ -1091,6 +1108,7 @@ def build_pr_facts(
         final_pass_accepted=final_pass_accepted(
             verdict, head_sha=pr_data.get("head_sha"), max_lines=final_fix_pass_max_lines
         ),
+        full_suite_owed=bool(pr_data.get("full_suite_owed", False)),
     )
 
 

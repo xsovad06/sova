@@ -53,6 +53,19 @@ _HUMAN_CR = {"state": "CHANGES_REQUESTED", "author": {"login": "alice"}}
 _COMMENTED = {"state": "COMMENTED", "author": {"login": "reviewer"}}
 
 
+@pytest.mark.parametrize(
+    ("setting", "labels", "owed"),
+    [("", [], False), ("full-ci", [], True), ("full-ci", ["docs"], True), ("full-ci", ["docs", "Full-CI"], False)],
+)
+def test_a_pr_without_the_full_suite_label_owes_its_full_run(setting: str, labels: list[str], owed: bool) -> None:
+    raw = {"number": 10, "labels": [{"name": name} for name in labels], "_full_suite_label": setting}
+    raw |= {"mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED"}
+    raw["statusCheckRollup"] = [{"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+    row = _enrich_pr(raw, 0)
+    assert row["full_suite_owed"] is owed
+    assert (row["computed_state"] == ComputedPRState.APPROVED_CI_GREEN) is owed
+
+
 def test_pr_jira_key_comes_from_body_before_title_or_branch() -> None:
     raw = {
         "body": "JIRA: https://jira.example.test/browse/ARVAC-42",
@@ -177,6 +190,12 @@ class TestComputePrState:
                 },
                 ComputedPRState.APPROVED,
                 id="approved-ci-green-blocked-by-github-is-not-green",
+            ),
+            # BLOCKED only because the full suite waits for its label (#1703): Integrate starts that run itself.
+            pytest.param(
+                {"ci_status": "passed", "mergeable": "MERGEABLE", "merge_state": "BLOCKED", "full_suite_owed": True},
+                ComputedPRState.APPROVED_CI_GREEN,
+                id="blocked-only-by-the-full-suite-is-green",
             ),
             # merge_state DIRTY is the mergeStateStatus equivalent of mergeable CONFLICTING.
             pytest.param(

@@ -490,11 +490,13 @@ def compute_pr_state(
     all_threads_resolved: bool | None = False,
     superseded_by_new_commit: bool = False,
     sova_verdict: str | None = None,
+    full_suite_owed: bool = False,
 ) -> str:
     """Derive a single computed state from PR signals.
 
     ``sova_verdict`` is resolve_head_verdict()'s answer: a revise or block for the current head keeps
-    the PR out of every approved state.
+    the PR out of every approved state. ``full_suite_owed`` is :func:`owes_full_suite`'s answer: GitHub blocks
+    such a PR until Integrate has started its full run, so BLOCKED does not hold it back.
     """
     if is_draft:
         return ComputedPRState.DRAFT
@@ -506,7 +508,8 @@ def compute_pr_state(
         return ComputedPRState.CI_FAILED
     if sova_verdict in _BLOCKING_SOVA_VERDICTS:
         return ComputedPRState.SOVA_CHANGES
-    github_blocked = merge_state in _MERGE_STATES_UNMERGEABLE
+    waits_for_full_suite = full_suite_owed and merge_state in _MERGE_STATES_BLOCKED_BY_GITHUB
+    github_blocked = merge_state in _MERGE_STATES_UNMERGEABLE and not waits_for_full_suite
     if review_decision == "CHANGES_REQUESTED":
         if latest_reviews:
             cr_reviews = _extract_cr_reviews(latest_reviews)
@@ -583,6 +586,15 @@ def _extract_pr_labels(raw: dict) -> list[str]:
     return [lbl.get("name", "") for lbl in (raw.get("labels") or [])]
 
 
+def owes_full_suite(labels: list[str], full_suite_label: str) -> bool:
+    """True when the project runs its full suite on a label (``ci.full_suite_label``) this PR does not carry yet.
+
+    GitHub compares label names without case.
+    """
+    wanted = full_suite_label.casefold()
+    return bool(wanted) and wanted not in {label.casefold() for label in labels}
+
+
 def _extract_pr_assignees(raw: dict) -> list[str]:
     """Extract non-empty assignee logins from raw PR data."""
     return [a.get("login", "") for a in (raw.get("assignees") or []) if a.get("login")]
@@ -607,7 +619,7 @@ def _enrich_pr(raw: dict, now: float) -> dict:
     """Transform a raw gh pr list entry into a PR tracker dict.
 
     ``raw["_jira_keys"]`` (default True) says whether a Jira key may stand in for the linked issue
-    number (see :func:`extract_all_linked_issues`).
+    number (see :func:`extract_all_linked_issues`). ``raw["_full_suite_label"]`` is ``ci.full_suite_label``.
     """
     ci_status = _summarize_ci(raw.get("statusCheckRollup"))
     review_decision = raw.get("reviewDecision") or ""
@@ -617,6 +629,8 @@ def _enrich_pr(raw: dict, now: float) -> dict:
     latest_reviews = raw.get("latestReviews") or None
     thread_total, thread_resolved, all_threads_resolved = _thread_resolution(raw)
     superseded_by_new_commit = bool(raw.get("_superseded_by_new_commit", False))
+    labels = _extract_pr_labels(raw)
+    suite_owed = owes_full_suite(labels, raw.get("_full_suite_label", ""))
 
     computed = compute_pr_state(
         is_draft=is_draft,
@@ -628,10 +642,10 @@ def _enrich_pr(raw: dict, now: float) -> dict:
         all_threads_resolved=all_threads_resolved,
         superseded_by_new_commit=superseded_by_new_commit,
         sova_verdict=raw.get("_sova_verdict"),
+        full_suite_owed=suite_owed,
     )
 
     author = raw.get("author") or {}
-    labels = _extract_pr_labels(raw)
     pr_assignees = _extract_pr_assignees(raw)
     commit_count = _count_pr_commits(raw)
     linked_issues = extract_all_linked_issues(raw, jira_keys=raw.get("_jira_keys", True))
@@ -650,6 +664,7 @@ def _enrich_pr(raw: dict, now: float) -> dict:
         "ci_status": ci_status,
         "mergeable": mergeable,
         "merge_state": merge_state,
+        "full_suite_owed": suite_owed,
         "is_draft": is_draft,
         "author": author.get("login", ""),
         "author_is_bot": is_bot_author(author),
@@ -790,6 +805,7 @@ async def _fetch_open_prs_with_state(
     jira_keys = cfg.task_source.type == "jira"
     for pr in raw_prs:
         pr["_jira_keys"] = jira_keys
+        pr["_full_suite_label"] = cfg.ci.full_suite_label
         rd = review_data.get(pr["number"])
         if rd is None:
             pr["_thread_counts"] = None
