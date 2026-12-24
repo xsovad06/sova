@@ -221,9 +221,12 @@ class FeedService:
                 else:
                     self._publish_unstored(event)
         finally:
-            # A second cancel, on a write already being cancelled, would cut off the closing of its session.
-            if not write.done() and not write.cancelling():
-                write.cancel()
+            if not write.done():
+                # A second cancel, on a write already being cancelled, would cut off the closing of its session.
+                if not write.cancelling():
+                    write.cancel()
+                # Until that closing ends, a drain's caller must not go on to close_db(): the two can deadlock.
+                await asyncio.wait({write})
 
     async def _write(self, row: FeedEvent, project_dir: Path | None) -> bool:
         """``_store()`` one event at a time; False, logged, when it failed."""
