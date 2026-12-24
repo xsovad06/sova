@@ -577,6 +577,58 @@ class TestFeedIdsAcrossProcesses:
         assert live == 44
         assert databases.rows(tmp_path)[-1] == (44, "slow")
 
+    async def test_a_drain_that_times_out_leaves_no_write_running(
+        self, databases: _FeedDatabases, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Server shutdown drains with a bound, then disposes the engines: the write must be over by then."""
+        await databases.add(tmp_path)
+        committing = asyncio.Event()
+
+        async def stalled(_session: AsyncSession) -> None:
+            committing.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(AsyncSession, "commit", stalled)
+        svc = FeedService()
+        before = asyncio.all_tasks()
+        with patch("sova.config.context.get_project_dir", return_value=tmp_path):
+            svc.emit("cut off")
+        await committing.wait()
+
+        drain = asyncio.wait_for(svc.drain_persist(), timeout=0.01)
+        with pytest.raises(TimeoutError):
+            await drain
+
+        assert asyncio.all_tasks() - before == set()
+
+    async def test_a_write_cancelled_with_its_event_still_closes_its_session(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A closing loop cancels every task, in any order: a second cancel would cut off the write's own closing."""
+        storing, closed = asyncio.Event(), []
+
+        async def store(_event: FeedEvent, _project_dir: Path | None) -> None:
+            try:
+                storing.set()
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.01)
+                closed.append(True)
+
+        svc = FeedService()
+        monkeypatch.setattr(svc, "_store", store)
+        before = asyncio.all_tasks()
+        svc.emit("cut off")
+        [persist] = asyncio.all_tasks() - before
+        await storing.wait()
+        [write] = asyncio.all_tasks() - before - {persist}
+
+        write.cancel()
+        persist.cancel()
+        await asyncio.wait({write, persist})
+
+        assert closed == [True]
+
     async def test_a_failure_that_is_no_id_collision_is_not_retried(
         self, databases: _FeedDatabases, tmp_path: Path
     ) -> None:
