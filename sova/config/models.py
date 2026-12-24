@@ -454,8 +454,15 @@ class CIConfig(BaseSettings):
     # Capped at 3 to bound CI-fix spend.
     max_fix_attempts: int = Field(2, ge=0, le=3)
     exclude_checks: list[str] = Field(default_factory=list)
+    # Adding this label to a PR starts its full test suite; `sova pr wait-ci` adds it at integration. Empty: no label.
+    full_suite_label: str = ""
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_CI_")
+
+    @field_validator("full_suite_label")
+    @classmethod
+    def _strip_full_suite_label(cls, value: str) -> str:
+        return value.strip()
 
 
 class ConfidenceConfig(BaseSettings):

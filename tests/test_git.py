@@ -2076,6 +2076,7 @@ class TestGetCIChecksForSha:
                         "status": "completed",
                         "conclusion": "success",
                         "details_url": "https://github.com/runs/1",
+                        "started_at": "2026-12-24T10:00:00Z",
                     }
                 ]
             }
@@ -2083,7 +2084,12 @@ class TestGetCIChecksForSha:
         statuses = json.dumps(
             {
                 "statuses": [
-                    {"context": "sonarcloud", "state": "success", "target_url": "https://sonar/1"},
+                    {
+                        "context": "sonarcloud",
+                        "state": "success",
+                        "target_url": "https://sonar/1",
+                        "created_at": "2026-12-24T11:00:00Z",
+                    },
                 ]
             }
         )
@@ -2093,6 +2099,7 @@ class TestGetCIChecksForSha:
             checks = await get_ci_checks_for_sha("abc123", repo="user/repo")
 
             assert len(checks) == 2
+            assert [check.started_at for check in checks] == ["2026-12-24T10:00:00Z", "2026-12-24T11:00:00Z"]
             assert checks[0].name == "tests"
             assert checks[0].status == CheckStatus.COMPLETED
             assert checks[0].conclusion == CheckConclusion.SUCCESS

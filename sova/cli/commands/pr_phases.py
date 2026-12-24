@@ -98,15 +98,20 @@ def wait_ci_cmd(
     failure_logs: Annotated[
         bool, typer.Option("--failure-logs", help="Print the failing checks' evidence instead of waiting.")
     ] = False,
+    push_checks: Annotated[
+        bool,
+        typer.Option("--push-checks", help="Judge only what the push ran: never add ci.full_suite_label."),
+    ] = False,
     project: Annotated[Optional[Path], _PROJECT_OPT] = None,
 ) -> None:
     """Wait up to 540 s for the head's checks; ends with CI PASSED, CI FAILED, CI CANCELED, CI PENDING,
-    NO CI TRIGGERED or NO CHECKS. Re-run it on CI PENDING or NO CHECKS."""
-    _run(_wait_ci(pr, failure_logs, project))
+    NO CI TRIGGERED or NO CHECKS. Re-run it on CI PENDING or NO CHECKS. With ci.full_suite_label set it adds that
+    label when the PR lacks it, and only the run that starts decides."""
+    _run(_wait_ci(pr, failure_logs, project, push_checks=push_checks))
 
 
-async def _wait_ci(pr: int | None, failure_logs: bool, project: Path | None) -> None:
-    from sova.git.pr_phases import wait_ci
+async def _wait_ci(pr: int | None, failure_logs: bool, project: Path | None, *, push_checks: bool = False) -> None:
+    from sova.git.pr_phases import FullSuiteLabel, wait_ci
 
     ctx = await _context(project)
     # With --project the PR is the selected project's: the caller's own branch number could name another repo's PR.
@@ -114,9 +119,18 @@ async def _wait_ci(pr: int | None, failure_logs: bool, project: Path | None) -> 
     if failure_logs:
         await _print_failure_logs(number, ctx)
         return
+    ci = ctx.config.ci
+    full_suite = FullSuiteLabel(ci.full_suite_label, request=not push_checks, grace=ci.no_checks_grace_period)
     _finish(
         "wait-ci",
-        await wait_ci(number, repo=ctx.repo, env=ctx.env, github_user=ctx.config.github_user, emit=typer.echo),
+        await wait_ci(
+            number,
+            repo=ctx.repo,
+            env=ctx.env,
+            github_user=ctx.config.github_user,
+            full_suite=full_suite,
+            emit=typer.echo,
+        ),
     )
 
 
@@ -296,7 +310,14 @@ async def _change_requests(pr: int, head: str, project: Path | None) -> None:
     from sova.git.pr_phases import change_requests
 
     ctx = await _context(project)
-    verdict = await change_requests(pr, head=head, repo=ctx.repo, env=ctx.env, github_user=ctx.config.github_user)
+    verdict = await change_requests(
+        pr,
+        head=head,
+        repo=ctx.repo,
+        env=ctx.env,
+        github_user=ctx.config.github_user,
+        full_suite_label=ctx.config.ci.full_suite_label,
+    )
     _finish("change-requests", verdict)
 
 
