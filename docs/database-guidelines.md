@@ -34,6 +34,10 @@ async with await get_session(project_dir=project_dir) as session:
     ...
 ```
 
+A read-only report over other projects' SQLite files uses raw SQL through `read_only_db()`
+(`sova/utils/sqlite_readonly.py`), never `aiosqlite.connect()` directly: a failed or cancelled open there leaves a
+worker thread that fails once the event loop closes.
+
 ## Session Ownership
 
 Every dashboard service is one of two kinds, and a service never mixes them.
