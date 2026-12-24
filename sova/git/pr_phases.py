@@ -13,6 +13,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -33,6 +34,8 @@ from sova.utils.shell import run
 if TYPE_CHECKING:
     from sova.adapters.review_threads import DismissOutcome, ReviewFinding, ReviewSnapshot
 
+NO_CI_TRIGGERED = "NO CI TRIGGERED"
+
 # Verdict token -> exit code, per subcommand. A failed lookup exits ERROR_EXIT with an "ERROR:" line instead.
 VERDICTS: dict[str, dict[str, int]] = {
     "wait-ci": {
@@ -40,7 +43,7 @@ VERDICTS: dict[str, dict[str, int]] = {
         "CI FAILED": 10,
         "CI CANCELED": 11,
         "CI PENDING": 12,
-        "NO CI TRIGGERED": 13,
+        NO_CI_TRIGGERED: 13,
         "NO CHECKS": 14,
     },
     "mergeability": {"MERGEABLE": 0, "UPDATE_REQUIRED": 20, "CONFLICTING": 21, "MERGED": 22, "CLOSED": 23},
@@ -106,6 +109,21 @@ class Verdict:
     @property
     def line(self) -> str:
         return f"{self.token}: {self.detail}" if self.detail else self.token
+
+
+@dataclass(frozen=True)
+class FullSuiteLabel:
+    """``ci.full_suite_label`` for one wait (issue #1703). An empty name: every push already runs the full suite."""
+
+    name: str = ""
+    # False (`/pr`): never add the label, judge what the push ran. The full suite is due once, at integration.
+    request: bool = True
+    grace: float = 120.0  # ci.no_checks_grace_period
+
+
+# One poll's verdict, or None and what is still pending.
+_Judgement = tuple[Verdict | None, str]
+_PollJudge = Callable[[list[CICheck], list[str]], _Judgement]
 
 
 def exit_code(command: str, token: str) -> int:
@@ -229,12 +247,176 @@ async def _gh_required_names(pr: int, *, repo: str, env: dict[str, str] | None) 
     raise PhaseError(f"Unable to read the required checks of PR #{pr}: {err.strip() or 'no error output'}")
 
 
+def _carries(data: dict, label: str) -> bool:
+    """Whether a `pr view --json labels` answer holds *label* (GitHub compares label names without case)."""
+    return label.casefold() in {str(row.get("name", "")).casefold() for row in data.get("labels") or []}
+
+
+async def _add_label(pr: int, label: str, *, repo: str, env: dict[str, str] | None) -> None:
+    # The project's own credentials: GitHub starts no workflow for a label a workflow token added.
+    endpoint = f"repos/{repo}/issues/{pr}/labels"
+    ok, _, err = await _gh("api", endpoint, "--method", "POST", "-f", f"labels[]={label}", env=env)
+    if not ok:
+        raise PhaseError(f"Unable to add the label {label} to PR #{pr}: {err.strip() or 'no error output'}")
+
+
+async def _labeled_at(pr: int, label: str, *, repo: str, env: dict[str, str] | None) -> str:
+    """When *label* last went on the PR (ISO time on GitHub's clock), or "" while the events do not show it on."""
+    ok, out, err = await _gh("api", f"repos/{repo}/issues/{pr}/events?per_page=100", "--paginate", env=env)
+    if not ok:
+        raise PhaseError(f"Unable to read the label events of PR #{pr}: {err.strip() or 'no error output'}")
+    changes = [
+        event
+        for page in _json_documents(out)
+        if isinstance(page, list)
+        for event in page
+        if event.get("event") in ("labeled", "unlabeled")
+        and str((event.get("label") or {}).get("name", "")).casefold() == label.casefold()
+    ]
+    # The last change is a removal while GitHub does not list the new event yet: an earlier time would let a run
+    # from before the label through.
+    return str(changes[-1].get("created_at", "")) if changes and changes[-1]["event"] == "labeled" else ""
+
+
+@dataclass(frozen=True)
+class _HeadRun:
+    workflow: str
+    created_at: str  # ISO time on GitHub's clock
+    status: str  # "completed", or any of GitHub's names for a run that is not
+
+
+async def _head_runs(sha: str, *, repo: str, env: dict[str, str] | None) -> dict[str, _HeadRun]:
+    """The workflow runs of *sha*, by run id."""
+    fields = "databaseId,workflowDatabaseId,createdAt,status"
+    args = ("run", "list", "--repo", repo, "--commit", sha, "--limit", "100", "--json", fields)
+    ok, out, err = await _gh(*args, env=env)
+    try:
+        rows = json.loads(out) if ok else None
+    except json.JSONDecodeError:
+        rows = None
+    if not isinstance(rows, list):
+        raise PhaseError(f"Unable to list the workflow runs of {sha}: {err.strip() or 'unexpected output'}")
+    return {
+        str(row.get("databaseId", "")): _HeadRun(
+            str(row.get("workflowDatabaseId", "")), str(row.get("createdAt", "")), str(row.get("status", ""))
+        )
+        for row in rows
+    }
+
+
+@dataclass
+class _LabeledRun:
+    """The run ``ci.full_suite_label`` starts, as the only proof of the full suite on the PR's head."""
+
+    pr: int
+    label: str
+    repo: str
+    env: dict[str, str] | None
+    labeled_at: str = ""
+    runs: dict[str, _HeadRun] | None = None
+
+    async def snapshot(self, sha: str) -> None:
+        """Read the label time and the runs of *sha*. Call it before reading the checks.
+
+        A run that is ``completed`` here has registered every job by the time the checks are read; the other
+        order can miss a job that registers and fails in between, and pass on the jobs before it.
+        """
+        self.runs = None
+        self.labeled_at = self.labeled_at or await _labeled_at(self.pr, self.label, repo=self.repo, env=self.env)
+        if self.labeled_at:
+            self.runs = await _head_runs(sha, repo=self.repo, env=self.env)
+
+    def deciding(self, checks: list[CICheck], names: list[str]) -> tuple[list[CICheck], list[str]] | None:
+        """The checks that count and the names that decide, or None while the snapshot shows no run after the label.
+
+        Both dates come from GitHub, so a later call reaches the same answer: a run from before the label never
+        counts, however often the wait is repeated. A deciding check of a workflow that ignores the label therefore
+        reads as not registered, whatever its earlier result was.
+        """
+        runs = self.runs
+        if runs is None:
+            return None
+        started = {run for run, info in runs.items() if info.created_at >= self.labeled_at}
+        if not started:
+            return None
+        counted = [check for check in checks if self._counts(check, runs)]
+        suite, owed = self._suite(counted, names, runs, started)
+        if names:
+            return counted, sorted({*names, *suite, *owed})
+        # Every check decides: one whose workflow did not start again is owed, not dropped with its result.
+        rerun = {runs[run].workflow for run in started}
+        owed |= {check.name for check in checks if check not in counted and self._workflow(check, runs) not in rerun}
+        return counted, sorted(owed | {check.name for check in counted}) if owed else []
+
+    def _suite(
+        self, counted: list[CICheck], names: list[str], runs: dict[str, _HeadRun], started: set[str]
+    ) -> tuple[set[str], set[str]]:
+        """The checks that decide beside the required *names*, and the started runs that still owe a check.
+
+        Nothing says which started workflow is the full suite, so one that reports no required check decides in full.
+        """
+        suite: set[str] = set()
+        owed: set[str] = set()
+        for run_id in started:
+            info = runs[run_id]
+            own = [check for check in counted if self._run_of(check) == run_id]
+            reported = {check.name for check in counted if self._workflow(check, runs) == info.workflow}
+            if reported.isdisjoint(names):
+                suite |= reported
+            elif own:
+                continue
+            # A job registers only once the jobs it needs are done, so a run can be going with no check pending. A
+            # completed run without a check never started (awaiting approval, invalid workflow): that is no pass.
+            unfinished = info.status != "completed" or not reported
+            if unfinished and not any(bucket(check) == "pending" for check in own):
+                owed.add(f"workflow run {run_id} ({info.status or 'status unknown'})")
+        return suite, owed
+
+    def _workflow(self, check: CICheck, runs: dict[str, _HeadRun]) -> str:
+        run = runs.get(self._run_of(check))
+        return run.workflow if run else ""
+
+    def _counts(self, check: CICheck, runs: dict[str, _HeadRun]) -> bool:
+        run = self._run_of(check)
+        if not run:
+            return True  # another service's check: no workflow run can replace it
+        # A check a following workflow posts (a coverage scan) links to no run of the head: its own start counts.
+        return (runs[run].created_at if run in runs else check.started_at) >= self.labeled_at
+
+    def _run_of(self, check: CICheck) -> str:
+        match = re.search(rf"/{re.escape(self.repo)}/(?:actions/)?runs/(\d+)", check.details_url, re.IGNORECASE)
+        return match.group(1) if match else ""
+
+
+@dataclass(frozen=True)
+class _LabeledJudge:
+    """Judge each poll by the labelled run, which has *grace* seconds from *since* to start."""
+
+    run: _LabeledRun
+    grace: float
+    since: float
+    clock: Callable[[], float]
+    emit: Callable[[str], None]
+
+    async def judge(self, sha: str, checks: list[CICheck], names: list[str]) -> _Judgement:
+        found = self.run.deciding(checks, names)
+        if found is not None:
+            return _judge(*found, self.emit)
+        label = self.run.label
+        if self.clock() - self.since < self.grace:
+            return None, f"no workflow run has followed the label {label} yet"
+        # Phase 4 of /integrate-pr stops on NO CI TRIGGERED only after a `missing` line.
+        self.emit(f"missing\ta workflow run started by the label {label}")
+        return Verdict(NO_CI_TRIGGERED, f"no workflow run for head {sha} followed the label {label}"), ""
+
+
 async def wait_ci(
     pr: int,
     *,
     repo: str,
     env: dict[str, str] | None,
     github_user: str = "",
+    full_suite: FullSuiteLabel = FullSuiteLabel(),
     emit: Callable[[str], None] = print,
     budget: float = WAIT_CI_BUDGET_SECONDS,
     interval: float = WAIT_CI_INTERVAL_SECONDS,
@@ -246,12 +428,15 @@ async def wait_ci(
     Every required check name of the base branch must register with bucket pass or skipping. The names
     `gh pr checks --required` reports join the deciding set only when the rulesets name at least one check
     (#1321 as corrected by #1434); otherwise every check decides.
+
+    With a *full_suite* label, a PR without it gets it and only what ran since then decides (issue #1703).
     """
     state: dict[str, str] = {}
     try:
         # A lookup that starts near the deadline must not overrun it: bound the whole wait, setup included.
         return await asyncio.wait_for(
-            _poll_ci(pr, state, repo, env, github_user, emit, budget, interval, clock, sleep), timeout=budget
+            _poll_ci(pr, state, repo, env, github_user, full_suite, emit, budget, interval, clock, sleep),
+            timeout=budget,
         )
     except TimeoutError:
         head = state.get("sha", "")
@@ -264,6 +449,7 @@ async def _poll_ci(
     repo: str,
     env: dict[str, str] | None,
     github_user: str,
+    full_suite: FullSuiteLabel,
     emit: Callable[[str], None],
     budget: float,
     interval: float,
@@ -271,29 +457,117 @@ async def _poll_ci(
     sleep: Callable[[float], Awaitable[None]],
 ) -> Verdict:
     deadline = clock() + budget
-    data = await pr_view(pr, "headRefOid,baseRefName", repo=repo, env=env)
-    sha, base = str(data.get("headRefOid", "")), str(data.get("baseRefName", ""))
-    if not sha or not base:
-        raise PhaseError(f"Unable to resolve the head and base of PR #{pr}")
+    sha, base, labeled = await _wait_target(pr, full_suite.name, repo=repo, env=env)
     state["sha"] = sha
     ruleset_names = required_check_names(await read_branch_rules(repo, base, env=env))
+    judge = await _judge_for(pr, sha, full_suite, labeled, emit, clock, repo=repo, env=env)
+    label_decides = isinstance(judge, _LabeledJudge)
     no_ci_polls = 0
     while True:
+        if isinstance(judge, _LabeledJudge):
+            await judge.run.snapshot(sha)
         checks = await _read_checks(sha, repo=repo, github_user=github_user)
         decide = await _deciding_names(pr, ruleset_names, repo=repo, env=env)
         if decide and (moved := await _moved_head(pr, sha, repo=repo, env=env)):
             # `gh pr checks --required` reads the PR's current head: names from another head must not decide this one.
             return Verdict("CI PENDING", f"the PR head moved from {sha} to {moved} during the wait; run it again")
-        verdict, pending_detail = _judge(checks, decide, emit)
+        verdict, pending_detail = await _judge_poll(judge, sha, checks, decide)
         if verdict is not None:
-            # A pass names the head it checked, so a push that lands during a later step cannot ride on it.
-            return Verdict(verdict.token, f"{verdict.detail} (head {sha})") if verdict.token == "CI PASSED" else verdict
-        no_ci_polls = await _next_no_ci_polls(checks, sha, no_ci_polls, repo=repo, github_user=github_user, emit=emit)
-        if no_ci_polls >= NO_CI_POLLS:
-            return Verdict("NO CI TRIGGERED", f"no check and no workflow run for head {sha}")
+            return verdict
+        # A head without any run is what the label's grace period waits out: only that may call it NO CI TRIGGERED.
+        if not label_decides:
+            no_ci_polls = await _next_no_ci_polls(
+                checks, sha, no_ci_polls, repo=repo, github_user=github_user, emit=emit
+            )
+            if no_ci_polls >= NO_CI_POLLS:
+                return Verdict(NO_CI_TRIGGERED, f"no check and no workflow run for head {sha}")
         if clock() + interval >= deadline:
-            return _out_of_budget(checks, pending_detail)
+            return _undecided(bool(checks) or label_decides, pending_detail)
         await sleep(interval)
+
+
+async def _wait_target(pr: int, label: str, *, repo: str, env: dict[str, str] | None) -> tuple[str, str, bool]:
+    """The PR's head SHA and base branch, and whether it carries *label* (read only when one is configured)."""
+    fields = "headRefOid,baseRefName,labels" if label else "headRefOid,baseRefName"
+    data = await pr_view(pr, fields, repo=repo, env=env)
+    sha, base = str(data.get("headRefOid", "")), str(data.get("baseRefName", ""))
+    if not sha or not base:
+        raise PhaseError(f"Unable to resolve the head and base of PR #{pr}")
+    return sha, base, _carries(data, label)
+
+
+def _undecided(expected: bool, pending_detail: str) -> Verdict:
+    """The verdict when the budget ends first. *expected*: a check registered, or the label's run is still due."""
+    if expected:
+        return Verdict("CI PENDING", pending_detail)
+    return Verdict("NO CHECKS", "none reported on the PR head, though a workflow run exists or was unreadable")
+
+
+async def _judge_poll(
+    judge: _PollJudge | _LabeledJudge, sha: str, checks: list[CICheck], names: list[str]
+) -> _Judgement:
+    if isinstance(judge, _LabeledJudge):
+        verdict, detail = await judge.judge(sha, checks, names)
+    else:
+        verdict, detail = judge(checks, names)
+    if verdict is not None and verdict.token == "CI PASSED":
+        # A pass names the head it checked, so a push that lands during a later step cannot ride on it.
+        verdict = Verdict(verdict.token, f"{verdict.detail} (head {sha})")
+    return verdict, detail
+
+
+async def _judge_for(
+    pr: int,
+    sha: str,
+    full_suite: FullSuiteLabel,
+    labeled: bool,
+    emit: Callable[[str], None],
+    clock: Callable[[], float],
+    *,
+    repo: str,
+    env: dict[str, str] | None,
+) -> _PollJudge | _LabeledJudge:
+    """How each poll is judged: as the checks stand, by the labelled run, or by what the push ran (`/pr`)."""
+    label, grace = full_suite.name, full_suite.grace
+    if not label:
+        return partial(_judge, emit=emit)
+    if not labeled and not full_suite.request:
+        return _push_judge(label, grace, emit, clock)
+    if not labeled:
+        await _add_label(pr, label, repo=repo, env=env)
+        emit(f"added the label {label} to PR #{pr}: only the run it starts on head {sha} decides")
+    return _LabeledJudge(_LabeledRun(pr, label, repo, env), grace, since=clock(), clock=clock, emit=emit)
+
+
+def _push_judge(label: str, grace: float, emit: Callable[[str], None], clock: Callable[[], float]) -> _PollJudge:
+    """Judge a push before the label is on: a required check may belong to the full suite and never register.
+
+    A pass must hold for *grace* seconds, since a scan can register after the checks it follows. When no required
+    check has registered *grace* seconds into the wait, every check the push ran decides.
+    """
+    since = clock()
+    held: tuple[list[str], float] | None = None  # the required checks registered when the pass began, and when
+
+    def judge(checks: list[CICheck], names: list[str]) -> _Judgement:
+        nonlocal held
+        registered = {check.name for check in checks}
+        present = [name for name in names if name in registered]
+        waiting = [name for name in names if name not in registered]
+        unregistered = f"not registered before the label {label} is on: {', '.join(waiting)}"
+        verdict, detail = _judge(checks, present, emit)
+        if verdict is None or verdict.token != "CI PASSED":
+            held = None
+        elif held is None or held[0] != present:
+            held = (present, clock())
+        if names and not present and clock() - since < grace:
+            return None, unregistered
+        if verdict is None or held is None or not waiting:
+            return verdict, detail
+        if clock() - held[1] < grace:
+            return None, unregistered
+        return Verdict("CI PASSED", f"{verdict.detail}; {unregistered}"), detail
+
+    return judge
 
 
 async def _moved_head(pr: int, sha: str, *, repo: str, env: dict[str, str] | None) -> str:
@@ -331,13 +605,7 @@ async def _next_no_ci_polls(
     return polls + 1 if runs is False else 0
 
 
-def _out_of_budget(checks: list[CICheck], pending_detail: str) -> Verdict:
-    if not checks:
-        return Verdict("NO CHECKS", "none reported on the PR head, though a workflow run exists or was unreadable")
-    return Verdict("CI PENDING", pending_detail)
-
-
-def _judge(checks: list[CICheck], decide: list[str], emit: Callable[[str], None]) -> tuple[Verdict | None, str]:
+def _judge(checks: list[CICheck], decide: list[str], emit: Callable[[str], None]) -> _Judgement:
     """The verdict for one poll, or None and the pending detail when the checks have not decided yet."""
     for check in checks:
         emit(f"{bucket(check)}\t{check.name}\t{check.details_url}")
@@ -474,16 +742,29 @@ def change_request_hold(review: dict, head: str, findings: list[ReviewFinding]) 
     return None
 
 
-async def ci_hold(pr: int, head: str, *, repo: str, env: dict[str, str] | None, github_user: str) -> str | None:
+async def ci_hold(
+    pr: int, head: str, *, repo: str, env: dict[str, str] | None, github_user: str, full_suite_label: str = ""
+) -> str | None:
     """Why CI on *head* does not allow a dismissal, or None when it passed or never ran (no check, no workflow run).
 
     One read, judged as `wait-ci` judges a poll: the same deciding names, so a standalone call with any ``--head``
-    cannot dismiss a review while that head's CI is pending, failing or missing a required check.
+    cannot dismiss a review while that head's CI is pending, failing or missing a required check. With a
+    *full_suite_label*, a head whose labelled suite has not run did not pass.
     """
-    data = await pr_view(pr, "baseRefName", repo=repo, env=env)
+    data = await pr_view(pr, "baseRefName,labels" if full_suite_label else "baseRefName", repo=repo, env=env)
+    if full_suite_label and not _carries(data, full_suite_label):
+        return f"the full suite has not run on {head}: PR #{pr} does not carry the label {full_suite_label}"
     ruleset_names = required_check_names(await read_branch_rules(repo, str(data.get("baseRefName", "")), env=env))
+    suite = _LabeledRun(pr, full_suite_label, repo, env)
+    if full_suite_label:
+        await suite.snapshot(head)
     checks = await _read_checks(head, repo=repo, github_user=github_user)
     decide = await _deciding_names(pr, ruleset_names, repo=repo, env=env)
+    if full_suite_label:
+        found = suite.deciding(checks, decide)
+        if found is None:
+            return f"no workflow run for {head} followed the label {full_suite_label}"
+        checks, decide = found
     verdict, pending_detail = _judge(checks, decide, lambda _line: None)
     if verdict is not None:
         return None if verdict.token == "CI PASSED" else f"{verdict.token}: {verdict.detail}"
@@ -493,7 +774,13 @@ async def ci_hold(pr: int, head: str, *, repo: str, env: dict[str, str] | None, 
 
 
 async def change_requests(
-    pr: int, *, head: str, repo: str, env: dict[str, str] | None, github_user: str | None = None
+    pr: int,
+    *,
+    head: str,
+    repo: str,
+    env: dict[str, str] | None,
+    github_user: str | None = None,
+    full_suite_label: str = "",
 ) -> Verdict:
     """Phase 4 after CI passed: is a change request still in force, and is each one a stale bot review?
 
@@ -514,7 +801,9 @@ async def change_requests(
     holds = [hold for review in active if (hold := change_request_hold(review, head, snapshot.findings))]
     if holds:
         return Verdict("CHANGES_REQUESTED", "; ".join(holds))
-    if ci := await ci_hold(pr, head, repo=repo, env=env, github_user=github_user or ""):
+    if ci := await ci_hold(
+        pr, head, repo=repo, env=env, github_user=github_user or "", full_suite_label=full_suite_label
+    ):
         return Verdict("CI_NOT_PASSED", ci)
     ids = {int(review["id"]) for review in active}
     # Dismissal cannot be undone: re-read the head right before it, so a push during the reads above is caught.

@@ -87,6 +87,27 @@ class TestCommands:
         assert result.stdout.splitlines()[-1] == "CI PASSED: all 1 checks passed or were skipped (head abc)"
         assert fake_gh.called_with("pr", "view", "9", "--json", "headRefOid,baseRefName")
 
+    @pytest.mark.parametrize(("flags", "request_label"), [((), True), (("--push-checks",), False)])
+    def test_wait_ci_passes_the_full_suite_setting(
+        self, git_project: Path, fake_gh: object, flags: tuple[str, ...], request_label: bool
+    ) -> None:
+        with (
+            patch.dict("os.environ", {"SOVA_CI_FULL_SUITE_LABEL": " full-ci ", "SOVA_CI_NO_CHECKS_GRACE_PERIOD": "45"}),
+            patch.object(pr_phases, "wait_ci", AsyncMock(return_value=Verdict("CI PASSED", "ok"))) as wait,
+        ):
+            result = runner.invoke(app, ["pr", "wait-ci", "7", *flags])
+        assert result.exit_code == 0, result.stdout
+        assert wait.await_args.kwargs["full_suite"] == pr_phases.FullSuiteLabel("full-ci", request_label, 45)
+
+    def test_change_requests_passes_the_full_suite_label(self, git_project: Path, fake_gh: object) -> None:
+        change = AsyncMock(return_value=Verdict("NO_CHANGE_REQUESTS"))
+        with (
+            patch.dict("os.environ", {"SOVA_CI_FULL_SUITE_LABEL": "full-ci"}),
+            patch.object(pr_phases, "change_requests", change),
+        ):
+            assert runner.invoke(app, ["pr", "change-requests", "7", "--head", "a" * 40]).exit_code == 0
+        assert change.await_args.kwargs["full_suite_label"] == "full-ci"
+
     def test_mergeability_exits_with_the_verdict_code(self, tmp_path: Path) -> None:
         with patch.object(pr_phases, "mergeability", AsyncMock(return_value=Verdict("CONFLICTING", "moved"))):
             result = _invoke(tmp_path, "mergeability", "7")
