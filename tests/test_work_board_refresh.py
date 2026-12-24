@@ -277,6 +277,7 @@ def pr_sources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespa
         github_repo="owner/repo",
         github_user="alice",
         task_source=SimpleNamespace(type="github", jira_project_key=""),
+        ci=SimpleNamespace(full_suite_label=""),
     )
     monkeypatch.setattr(pr_state, "load_config", lambda _p: cfg)
     monkeypatch.setattr(work_item_service, "load_config", lambda _p: cfg)

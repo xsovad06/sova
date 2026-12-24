@@ -50,6 +50,7 @@ from sova.work.state import (
     Resolution,
     WorkItemState,
     WorkStage,
+    build_pr_facts,
     compute_work_item_resolution,
     compute_work_item_state,
     describe_reason_chain,
@@ -1271,6 +1272,45 @@ class TestDescribeReasonChain:
         assert "BLOCKED" in sentence
         clean = describe_reason_chain(("merge_blocked_by_github",), _facts(merge_state="CLEAN"))[0]
         assert "BLOCKED" not in clean
+
+    @pytest.mark.parametrize(
+        ("overrides", "state", "action"),
+        [
+            ({}, WorkItemState.PR_READY_TO_MERGE, "integrate"),
+            ({"full_suite_owed": False}, WorkItemState.PR_AWAITING_REVIEW, None),
+            ({"merge_state": "DIRTY"}, WorkItemState.PR_CONFLICTED, "rebase"),
+            ({"mergeable": "UNKNOWN"}, WorkItemState.PR_AWAITING_REVIEW, "review_pr"),
+        ],
+        ids=["owes-only-the-full-suite", "label-on", "real-conflict", "mergeable-unknown"],
+    )
+    def test_a_pr_that_only_owes_its_full_suite_routes_to_integrate(self, overrides, state, action) -> None:
+        """#1703: GitHub reports BLOCKED until /integrate-pr adds the label that starts the full run."""
+        resolution = resolve_next_action(_facts(**{"merge_state": "BLOCKED", "full_suite_owed": True, **overrides}))
+        assert (resolution.state, resolution.action_id) == (state, action)
+        assert bool(resolution.merge_blockers) is (state is not WorkItemState.PR_READY_TO_MERGE)
+
+    def test_the_owed_full_suite_is_named_in_the_reason_chain(self) -> None:
+        facts = _facts(merge_state="BLOCKED", full_suite_owed=True)
+        assert "full test suite" in describe_reason_chain(("merge_blocked_by_github",), facts)[0]
+
+    @pytest.mark.parametrize(("pr_data", "owed"), [({"full_suite_owed": True}, True), ({}, False)])
+    def test_build_pr_facts_reads_the_owed_full_suite(self, pr_data: dict, owed: bool) -> None:
+        assert build_pr_facts(pr_data, None, external_reviews_enabled=False).full_suite_owed is owed
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"ci_status": "failed"},
+            {"external_changes_requested": True},
+            {"thread_signal": "pending"},
+            {"sova_verdict": "revise"},
+        ],
+        ids=["failed-ci", "changes-requested", "unresolved-threads", "sova-revise"],
+    )
+    def test_an_owed_full_suite_never_hides_a_second_blocker(self, overrides: dict) -> None:
+        resolution = resolve_next_action(_facts(merge_state="BLOCKED", full_suite_owed=True, **overrides))
+        assert resolution.action_id != "integrate"
+        assert resolution.merge_blockers
 
     def test_merge_blocked_renderer_does_not_flag_unstable(self) -> None:
         """UNSTABLE means only non-required checks are failing: GitHub's merge
