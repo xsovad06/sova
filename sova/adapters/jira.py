@@ -447,6 +447,36 @@ class JiraAdapter(TaskAdapter):
 
         await self._set_state_label(issue_key, new_state)
 
+    async def transition_state_if(
+        self,
+        task_id: str,
+        new_state: TaskState,
+        eligible: Callable[[Task], bool],
+        *,
+        read_deadline: float | None = None,
+    ) -> tuple[Task, bool]:
+        """See the base method: *eligible* judges the very labels the PUT's operations are built from.
+
+        Raises AdapterError when the label write fails, so it never reads as moved. The label is written first, so a
+        refused write leaves the workflow status alone. The lock serializes this instance's writers only: a label
+        removed in Jira between the read and the PUT can still be written back.
+        """
+        issue_key = self._resolve_key(task_id)
+        # The deadline covers the wait for the label lock and the read, then is lifted for the write.
+        async with asyncio.timeout_at(read_deadline) as deadline, self._label_lock(issue_key):
+            task = await self.get_task(task_id)
+            deadline.reschedule(None)
+            if not eligible(task):
+                return task, False
+            if not await self._write_state_label(issue_key, task.labels, new_state):
+                raise AdapterError(f"Could not write the state label of {issue_key}")
+        try:
+            await self._trigger_transition(issue_key, new_state)
+        except (httpx.HTTPError, ValueError):
+            # The label, SOVA's own state record, is already written: the workflow status is best effort.
+            log.warning("transition.failed", issue=issue_key, state=str(new_state), exc_info=True)
+        return task, True
+
     async def assign(self, task_id: str, agent_role: str) -> bool:
         await self.add_label(task_id, f"role:{agent_role}")
         return True
@@ -1044,20 +1074,11 @@ class JiraAdapter(TaskAdapter):
                 walk(block, 1, 0)
         return "".join(parts).strip()
 
-    async def _set_state_label(self, issue_key: str, new_state: TaskState) -> None:
-        """Atomically swap the issue's state label via a single ``labels`` PUT.
+    async def _set_state_label(self, issue_key: str, new_state: TaskState) -> bool:
+        """Swap the issue's state label via one ``labels`` PUT. False when the read or the write was refused.
 
-        Jira's REST v3 issue-update API supports mixing ``{"add": ...}`` and
-        ``{"remove": ...}`` operations for the same field in one ``update``
-        object, so the removal of stale state labels and the addition of the
-        new one are sent as a single PUT. This closes the same non-atomic
-        window a separate clear-then-add call pair would leave open for a
-        concurrent reader.
-
-        Serialized on a per-issue lock (see ``_label_lock``): the ops list is
-        computed from a GET snapshot, so two concurrent calls racing off the
-        same stale snapshot could each remove the same old label and add a
-        different new one, leaving both new state labels stuck.
+        One PUT leaves a concurrent reader no window without a state label. The ``_label_lock`` keeps two calls
+        from building their operations off the same stale read, which would leave both new labels on the issue.
         """
         async with self._label_lock(issue_key):
             response = await self._http.get(
@@ -1066,24 +1087,30 @@ class JiraAdapter(TaskAdapter):
             )
             if response.status_code != 200:
                 log.warning("set_state_label.read_failed", issue=issue_key, status=response.status_code)
-                return
+                return False
 
             labels = response.json().get("fields", {}).get("labels", [])
-            ops = [{"remove": label} for label in labels if label in _LABEL_TO_STATE]
+            return await self._write_state_label(issue_key, labels, new_state)
 
-            new_label = _STATE_LABELS.get(new_state)
-            if new_state != TaskState.DONE and new_label:
-                ops.append({"add": new_label})
+    async def _write_state_label(self, issue_key: str, labels: list[str], new_state: TaskState) -> bool:
+        """Replace the state labels among *labels*, read under the caller's ``_label_lock``. False when refused."""
+        ops = [{"remove": label} for label in labels if label in _LABEL_TO_STATE]
 
-            if not ops:
-                return
+        new_label = _STATE_LABELS.get(new_state)
+        if new_state != TaskState.DONE and new_label:
+            ops.append({"add": new_label})
 
-            resp = await self._http.put(
-                self._issue_path(issue_key),
-                json={"update": {"labels": ops}},
-            )
-            if resp.status_code not in (200, 204):
-                log.warning("set_state_label.failed", issue=issue_key, status=resp.status_code)
+        if not ops:
+            return True
+
+        resp = await self._http.put(
+            self._issue_path(issue_key),
+            json={"update": {"labels": ops}},
+        )
+        if resp.status_code not in (200, 204):
+            log.warning("set_state_label.failed", issue=issue_key, status=resp.status_code)
+            return False
+        return True
 
     async def _do_create_issue(
         self,
