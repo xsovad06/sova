@@ -60,10 +60,13 @@ _COMMAND_CAPS: dict[str, int] = {
     "health-audit.md": 26_500,
     # Issue #1337 moved the mechanical phases (mergeability, the revert gate and audit, the dropped-file check,
     # the CI wait, the merge and the cleanup) into `sova pr` subcommands, lowering this from 69,500.
-    "integrate-pr.md": 30_000,
+    # Issue #1703 raised this by 250: Phase 4 says that the wait may add `ci.full_suite_label` and start a full run,
+    # and allows 4 calls while checks are pending, since a full run and its scan can outlast two.
+    "integrate-pr.md": 30_250,
     # Issue #1337 moved the base lookup, the step 9 text checks and the step 15 CI wait into `sova pr`
     # subcommands, lowering this from 37,800.
-    "pr.md": 23_000,
+    # Issue #1703 raised this by 150 for `--push-checks`, which keeps `/pr` from starting the full suite.
+    "pr.md": 23_150,
     # Issue #1383 took this over the default with the Test Coverage check that flags a diff adding far more
     # test lines than production lines, the main source of test-suite growth.
     # Issue #1361 added the most-repeated-rules pass, paid for by cutting the "Read related files as needed"
