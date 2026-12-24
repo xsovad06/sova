@@ -2,7 +2,7 @@
 
 On-demand service (no daemon) that aggregates live agent counts, queue depth,
 and CodeRabbit quota across all registered projects. Reads from agent_pool
-in-memory state and per-project SQLite DBs via raw aiosqlite (following the
+in-memory state and per-project SQLite DBs via read_only_db() (following the
 FleetService._query_project() pattern).
 """
 
@@ -21,6 +21,7 @@ from sova.db.session import get_session
 from sova.runs.pool import list_all_pools, read_max_parallel
 from sova.supervisor.coderabbit_quota import effective_reviews_per_hour, get_cached_stars
 from sova.utils.logging import get_logger
+from sova.utils.sqlite_readonly import read_only_db
 
 log = get_logger(component="fleet_manager")
 
@@ -211,8 +212,7 @@ class FleetManagerService:
 
         Returns dict with keys: queued (int), cr_reviews (int), cr_review_ids (set[str]).
         """
-        uri = db_path.as_uri() + "?mode=ro"
-        async with aiosqlite.connect(uri, uri=True, timeout=_QUERY_TIMEOUT) as db:
+        async with read_only_db(db_path, lock_wait_seconds=_QUERY_TIMEOUT) as db:
             db.row_factory = aiosqlite.Row
             await db.execute("PRAGMA busy_timeout = 5000")
             await db.execute("PRAGMA query_only = ON")

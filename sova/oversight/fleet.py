@@ -23,6 +23,7 @@ from sova.config.models import FleetConfig
 from sova.config.registry import list_projects
 from sova.db.session import get_session
 from sova.utils.logging import get_logger
+from sova.utils.sqlite_readonly import read_only_db
 
 log = get_logger(component="fleet")
 
@@ -241,9 +242,7 @@ class FleetService:
         that causes session.close() to hang on Python 3.12.
         """
         timeout_ms = int(self._cfg.query_timeout_seconds * 1000)
-        # Open read-only via SQLite URI; timeout= bounds lock-acquisition on connect.
-        uri = db_path.as_uri() + "?mode=ro"
-        async with aiosqlite.connect(uri, uri=True, timeout=self._cfg.query_timeout_seconds) as db:
+        async with read_only_db(db_path, lock_wait_seconds=self._cfg.query_timeout_seconds) as db:
             db.row_factory = aiosqlite.Row
             await db.execute(f"PRAGMA busy_timeout = {timeout_ms}")
             await db.execute("PRAGMA query_only = ON")

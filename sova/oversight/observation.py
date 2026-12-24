@@ -16,8 +16,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Awaitable
-from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -27,6 +25,7 @@ from sova.config.loader import load_config
 from sova.config.registry import list_projects
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
+from sova.utils.sqlite_readonly import read_only_db
 
 log = get_logger(component="oversight.observation")
 
@@ -209,71 +208,10 @@ async def _collect_project(project: ProjectSnapshot, project_path: Path) -> None
 # ---------------------------------------------------------------------------
 
 
-async def _complete_despite_cancellation(awaitable: Awaitable[object]) -> None:
-    """Await *awaitable* to the end even when this task is cancelled meanwhile, then re-raise the cancellation.
-
-    Its own failure propagates as usual, except after a cancellation, which it never replaces. A second
-    cancellation (the per-project ``wait_for`` and the outer timeout both firing) does not cut the wait short:
-    ``asyncio.wait()`` never cancels what it waits on, where ``gather()`` would.
-    """
-    task = asyncio.ensure_future(awaitable)
-    cancelled: asyncio.CancelledError | None = None
-    while not task.done():
-        try:
-            await asyncio.wait({task})
-        # Held, not swallowed: re-raised below once the awaitable has finished.
-        except asyncio.CancelledError as exc:  # NOSONAR(S7497)
-            if cancelled is None:
-                cancelled = exc
-    if cancelled is not None:
-        if not task.cancelled():
-            task.exception()  # retrieved, so a failure replaced by the cancellation is not logged as unretrieved
-        raise cancelled
-    await task
-
-
-async def _close_and_join(db: aiosqlite.Connection, *, join_worker: bool) -> None:
-    """Close *db* and, when *join_worker*, wait for its worker thread to exit."""
-    await db.close()
-    if not join_worker:
-        return
-    # After a failed open, close() is a no-op and aiosqlite has already stopped the worker without awaiting it.
-    # A second stop() would never resolve, so join the thread, off the loop it still has to post to.
-    # ``_thread`` is private to aiosqlite (0.22; 0.21 has none), so a lost wait is logged apart from a failed close.
-    try:
-        await asyncio.to_thread(db._thread.join)
-    except Exception:  # noqa: BLE001 (a failed join must not replace the error or cancellation in flight)
-        log.warning("oversight.observation.db_worker_join_failed", exc_info=True)
-
-
-@asynccontextmanager
-async def _read_only_db(uri: str) -> AsyncIterator[aiosqlite.Connection]:
-    """``aiosqlite.connect()`` that closes its raw connection and worker thread under cancellation too.
-
-    A per-project or outer timeout cancels collection at any await. Cancelled inside ``aiosqlite.connect()``,
-    the worker thread still opens a raw connection nobody closes; cancelled inside ``close()``, the thread
-    outlives the event loop and fails posting its result to it. Both the open and the close therefore run
-    to the end before the cancellation propagates. A failed open waits for the worker thread too (#1708).
-    """
-    db = aiosqlite.connect(uri, uri=True, timeout=5)
-    opened = False
-    try:
-        await _complete_despite_cancellation(db)
-        opened = True
-        yield db
-    finally:
-        try:
-            # A successful close() has already awaited the worker's last post, so only a failed open needs the join.
-            await _complete_despite_cancellation(_close_and_join(db, join_worker=not opened))
-        except Exception:  # noqa: BLE001 (a failed close must not replace the error or cancellation in flight)
-            log.debug("oversight.observation.db_close_failed", exc_info=True)
-
-
 async def _collect_db_data(project: ProjectSnapshot, db_path: Path) -> None:
     """Query task_runs from a project's SQLite database."""
-    uri = db_path.as_uri() + "?mode=ro"
     try:
-        async with _read_only_db(uri) as db:
+        async with read_only_db(db_path) as db:
             db.row_factory = aiosqlite.Row
             await db.execute("PRAGMA busy_timeout = 5000")
             await db.execute("PRAGMA query_only = ON")

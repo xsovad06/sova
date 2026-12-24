@@ -4,9 +4,8 @@ Queries TaskRun records from each registered project's SQLite database
 and surfaces them as awareness items: failures and human-handoff runs
 as NEEDS_ATTENTION, in-progress and completed runs as INFORMATIONAL.
 
-Follows the cross-project raw aiosqlite pattern from sova/oversight/fleet.py:
-read-only connections, schema guard, per-project timeout, Python-level
-aggregation.
+Follows the cross-project pattern from sova/oversight/fleet.py: read_only_db()
+connections, schema guard, per-project timeout, Python-level aggregation.
 """
 
 from __future__ import annotations
@@ -22,6 +21,7 @@ from sova.awareness import register_provider
 from sova.awareness.base import AwarenessItem, AwarenessProvider, ItemCategory
 from sova.config.registry import list_projects
 from sova.utils.logging import get_logger
+from sova.utils.sqlite_readonly import read_only_db
 
 log = get_logger(component="awareness.agent_runs")
 
@@ -122,9 +122,8 @@ async def _safe_query(
 async def _query_project(slug: str, db_path: Path, since: datetime) -> list[AwarenessItem]:
     """Open a read-only aiosqlite connection and return AwarenessItems."""
     timeout_ms = int(_QUERY_TIMEOUT_SECONDS * 1000)
-    uri = db_path.as_uri() + "?mode=ro"
 
-    async with aiosqlite.connect(uri, uri=True, timeout=_QUERY_TIMEOUT_SECONDS) as db:
+    async with read_only_db(db_path, lock_wait_seconds=_QUERY_TIMEOUT_SECONDS) as db:
         db.row_factory = aiosqlite.Row
         await db.execute(f"PRAGMA busy_timeout = {timeout_ms}")
         await db.execute("PRAGMA query_only = ON")
