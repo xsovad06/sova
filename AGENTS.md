@@ -107,13 +107,13 @@ This project uses **GitHub Issues** with a project board.
 - **After any `pyproject.toml` dependency edit, run `uv lock` and commit `uv.lock`**: CI installs the exact versions in that universal lock (`uv export --locked` fails on a stale lock); `make sync` installs it locally.
 
 ### Testing
-- **All checks**: `make check` (lint + `make test-bash` + `make test-ci`, CI's pytest run)
-- **Inner loop**: `make check-fast`: lint plus the selected tests; the whole suite runs in `make check`, the develop gate, `/pr`, CI, and on a conftest, dependency, Makefile, workflow or unmapped file
+- **All checks**: `make check` (lint + `make test-bash` + `make test-ci`)
+- **Inner loop**: `make check-fast`: lint plus the selected tests; the whole suite runs in `make check`, the develop gate, `/pr`, and on a conftest, dependency, Makefile, workflow or unmapped file
 - **Bash scripts**: `make lint-bash` + `make test-bash`; every script under `invariants/` and `.github/scripts/` must handle `--help` and stay executable (CI enforces both)
 - **Dashboard JS**: `make lint-js` (classic, module and inline template scripts; needs `node`)
 - **Python (local iteration)**: `make test-py` (deselects `runtime`/`evaluation`; `PYTEST_WORKERS`, default 2)
 - **CI test invocation**: `make test-ci` deselects neither marker (a marked test gates itself with its own `skipif`); SOVA caps its `-n auto` per agent (`testing.check_workers`); CI fails a test over `SOVA_TEST_DURATION_BUDGET` unless `@pytest.mark.slow(reason=...)`
-- **CI matrix**: 3.12 on a PR; 3.12 and 3.14 on a push to main (a 3.14 failure reaches `main-red-alert`)
+- **CI matrix**: a PR push runs selected tests; the `full-ci` label (merge gate) or a main push the whole suite. 3.12; main adds 3.14
 - **Commands**: validate markdown structure (frontmatter, sections)
 - Real-money targets, coverage artifact: full entry: docs/testing-guidelines.md, "CI Matrix and Opt-in Targets"
 

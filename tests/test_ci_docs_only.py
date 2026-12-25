@@ -1,4 +1,5 @@
-"""Tests for the documentation-only CI optimization (issues #857, #1005).
+"""Tests for what CI runs on which event: the documentation-only skip (issues #857, #1005) and the selected
+tests of a pull request push against the whole suite a label starts (issue #1746).
 
 These tests guard the contract that keeps a documentation change from
 re-running the expensive CI suite while still satisfying the required status
@@ -29,6 +30,8 @@ unexpected failure in a step above).
 
 Invariants protected:
 
+* the required check "Python Tests" is reported only by a run of the whole suite, whatever the detector or the
+  test selector answers; every other pull request run is named "Python Tests (selected)"
 * the detector classifies paths correctly and fails open on every bad input
 * ci.yml gates only its expensive steps on the detector, so required jobs
   still run and report success, and python-test runs on push to main
@@ -44,6 +47,7 @@ Invariants protected:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -96,6 +100,8 @@ UNGATED_CHECK_STEPS = (
 
 
 _NEEDS_JQ = pytest.mark.skipif(not shutil.which("jq"), reason="jq not installed")
+# The label that starts the whole suite on a pull request (`ci.full_suite_label` of this repository).
+FULL_SUITE_LABEL = "full-ci"
 
 WORKFLOW_FILES = sorted((REPO_ROOT / ".github" / "workflows").glob("*.y*ml"))
 _FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -133,6 +139,13 @@ def _action_pin_violations(workflow_text: str) -> list[str]:
             if match and not re.match(r"\s+#\s*v\d", match.group("rest")):
                 violations.append(f"pinned action missing a version comment: {line.strip()}")
     return violations
+
+
+@pytest.fixture(autouse=True)
+def _outside_the_real_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scripts these tests run must not read the CI run this suite is in, nor write to its GITHUB_ENV."""
+    for name in [name for name in os.environ if name == "FULL_SUITE" or name.startswith("GITHUB_")]:
+        monkeypatch.delenv(name)
 
 
 @pytest.fixture(scope="module")
@@ -760,6 +773,311 @@ def _step(ci_text: str, job: str, name: str) -> dict:
     return step
 
 
+_TOKEN_RE = re.compile(r"\s*(&&|\|\||==|!=|!|[(),]|'(?:[^']|'')*'|[\w.*-]+)")
+_STATUS_FUNCTION_RE = re.compile(r"\b(always|cancelled|failure|success)\(\)")
+
+
+def _as_text(value: object) -> str:
+    return str(value).lower() if isinstance(value, bool) else str(value)
+
+
+def _lookup(path: str, context: dict) -> object:
+    """A context property (`github.event.pull_request.labels.*.name`); a missing one is "", as on GitHub."""
+    assert path.split(".")[0] in context, (
+        f"{path}: not a context this job has (true, false, null and numbers are not read)"
+    )
+    value: object = context
+    for part in path.split("."):
+        if part == "*":
+            continue
+        if isinstance(value, list):
+            value = [item[part] for item in value]
+        else:
+            value = value.get(part, "") if isinstance(value, dict) else ""
+    return value
+
+
+def _evaluate(expression: str, context: dict) -> object:
+    """The value of a GitHub Actions expression, for the syntax ci.yml uses.
+
+    `&&` binds tighter than `||`, both return an operand, and text compares without case.
+    """
+    tokens: list[str] = []
+    rest = expression.strip()
+    while rest:
+        match = _TOKEN_RE.match(rest)
+        assert match, f"cannot read the expression at: {rest}"
+        tokens.append(match.group(1))
+        rest = rest[match.end() :].strip()
+
+    def contains(where: object, what: object) -> bool:
+        items = [_as_text(item).casefold() for item in where] if isinstance(where, list) else _as_text(where).casefold()
+        return _as_text(what).casefold() in items
+
+    functions: dict[str, Callable[..., object]] = {
+        "contains": contains,
+        "format": lambda template, *values: template.format(*values),
+        "fromJSON": json.loads,
+        "always": lambda: True,
+        "cancelled": lambda: False,
+        "success": lambda: not context["failed"],
+    }
+
+    def take(*wanted: str) -> bool:
+        return bool(tokens) and tokens[0] in wanted and bool(tokens.pop(0))
+
+    def either() -> object:
+        value = both()
+        while take("||"):
+            right = both()
+            value = value or right
+        return value
+
+    def both() -> object:
+        value = comparison()
+        while take("&&"):
+            right = comparison()
+            value = value and right
+        return value
+
+    def comparison() -> object:
+        left = operand()
+        operator = tokens[0] if tokens else ""
+        if not take("==", "!="):
+            return left
+        right = operand()
+        # GitHub compares a boolean with text as numbers, so `matrix.coverage == 'true'` is never true there.
+        assert isinstance(left, str), f"compares a value that is not text: {expression}"
+        assert isinstance(right, str), f"compares a value that is not text: {expression}"
+        return (left.casefold() == right.casefold()) is (operator == "==")
+
+    def operand() -> object:
+        if take("!"):
+            return not operand()
+        if take("("):
+            value = either()
+            assert take(")"), expression
+            return value
+        token = tokens.pop(0)
+        if token.startswith("'"):
+            return token[1:-1].replace("''", "'")
+        if not take("("):
+            return _lookup(token, context)
+        arguments = []
+        while not take(")"):
+            arguments.append(either())
+            take(",")
+        return functions[token](*arguments)
+
+    value = either()
+    assert not tokens, f"trailing tokens in {expression}: {tokens}"
+    return value
+
+
+def _render(template: object, context: dict) -> str:
+    """*template* with each `${{ }}` replaced by its value."""
+    return re.sub(r"\$\{\{(.*?)\}\}", lambda m: _as_text(_evaluate(m.group(1), context)), _as_text(template))
+
+
+def _condition_holds(step: dict, context: dict) -> bool:
+    condition = _as_text(step.get("if", "success()")).removeprefix("${{").removesuffix("}}")
+    if not _STATUS_FUNCTION_RE.search(condition):
+        condition = f"success() && ({condition})"
+    return bool(_evaluate(condition, context))
+
+
+HEAD_SHA = "d" * 40
+BASELINE_SHA = "e" * 40
+
+
+def _event(name: str = "pull_request", *, action: str = "synchronize", labels: tuple[str, ...] = ()) -> dict:
+    """The `github` context of one event: a push to main, or a pull request event with *labels* on the PR."""
+    github = {"event_name": name, "workflow": "CI", "repository": "o/r", "run_id": "77", "sha": HEAD_SHA}
+    if name == "push":
+        return {**github, "ref": "refs/heads/main", "event": {}}
+    pull = {
+        "number": 5,
+        "head": {"sha": HEAD_SHA},
+        "base": {"sha": "f" * 40},
+        "labels": [{"name": label} for label in labels],
+    }
+    event = {"action": action, "pull_request": pull}
+    # On a pull request github.sha is the merge commit, which no step may test.
+    return {**github, "ref": "refs/pull/5/merge", "head_ref": "feat/x", "sha": "9" * 40, "event": event}
+
+
+# What stands in for scripts/affected_tests.py in the checked-out tree.
+SELECTORS = {
+    "two-files": "print('tests/test_a.py\\ntests/test_b.py')",
+    "nothing": "",
+    "whole-suite": "print('tests/')",
+    "fails": "print('tests/test_a.py'); raise SystemExit(2)",
+}
+
+# The programs the job starts. Each records what it was asked to run; `gh` answers from files, through the real jq.
+_JOB_PROGRAMS = {
+    "gh": """
+case "$*" in
+  *"/contents/.github/scripts/detect-code-changes.sh"*) answer=detector ;;
+  *"/pulls/5/files"*) answer=files ;;
+  *"/actions/workflows/ci.yml/runs"*) answer=runs ;;
+  *"/git/trees/"*) answer="tree-$(sed -E 's|.*/git/trees/([0-9a-f]+).*|\\1|' <<<"$*")" ;;
+  *) exit 1 ;;
+esac
+[ -f "$ANSWERS/$answer" ] || exit 1
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--jq" ]; then exec jq -r "$2" "$ANSWERS/$answer"; fi
+  shift
+done
+cat "$ANSWERS/$answer"
+""",
+    "make": """
+echo "make $*" >> "$COMMANDS"
+case "$*" in *TEST_CI_COVERAGE=*) ;; *) echo full > coverage.xml ;; esac
+exit "$SUITE_STATUS"
+""",
+    "python": """
+if [ "$1 $2" = "-m pip" ]; then exit 0; fi
+shift 2
+echo "pytest $*" >> "$COMMANDS"
+case "$*" in *--cov-report=xml*) echo partial > coverage.xml ;; esac
+exit "$SELECTED_STATUS"
+""",
+    "git": """
+[ "$*" = "ls-files tests" ] && exec find tests -type f
+exit 1
+""",
+    "uv": "exit 0\n",
+    "pip": "exit 0\n",
+}
+
+
+@dataclass
+class JobRun:
+    name: str
+    conclusion: str
+    commands: list[str]  # every test command the job started, in order
+    summary: str
+    tested_ref: str  # the ref it checked out
+    coverage: str  # what the coverage-xml artifact holds: a "full" or "partial" report, and the name of each marker
+
+
+@pytest.fixture(scope="module")
+def bin_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The stubbed programs, written once: macOS scans every new executable the first time it starts."""
+    directory = tmp_path_factory.mktemp("job-programs")
+    for program, body in _JOB_PROGRAMS.items():
+        (directory / program).write_text(f"#!/usr/bin/env bash\n{body}", encoding="utf-8")
+        (directory / program).chmod(0o755)
+    return directory
+
+
+@pytest.fixture
+def run_test_job(ci_text: str, tmp_path: Path, bin_dir: Path) -> Callable[..., JobRun]:
+    """Run ci.yml's python-test job step by step: its real conditions, scripts and detector, with stubbed programs."""
+    job = yaml.safe_load(ci_text)["jobs"]["python-test"]
+    workspace, answers = tmp_path / "workspace", tmp_path / "answers"
+    for directory in (workspace, answers):
+        directory.mkdir()
+    commands, summary, output = tmp_path / "commands", tmp_path / "summary", tmp_path / "output"
+    commands.touch()
+    summary.touch()
+
+    def tree(changed: str) -> dict:
+        entries = [("sova/x.py", "1"), ("AGENTS.md", changed)]
+        blobs = [{"path": path, "mode": "100644", "type": "blob", "sha": sha} for path, sha in entries]
+        return {"truncated": False, "tree": blobs}
+
+    def run(
+        github: dict,
+        *,
+        python: str = "3.12",
+        files: list[dict] | None = None,
+        green_head: str = "",
+        detector: bool = True,
+        checkout: dict[str, str] | None = None,
+        selector: str = "two-files",
+        selected_status: int = 0,
+        suite_status: int = 0,
+    ) -> JobRun:
+        """*green_head* is the head of the branch's last green run, *files* the PR's files (None: a code change)."""
+        content = base64.b64encode(DETECTOR.read_bytes()).decode()
+        payloads = {
+            "detector": {"content": content} if detector else None,
+            "files": [{"filename": "sova/x.py"}] if files is None else files,
+            "runs": {"workflow_runs": [{"head_sha": green_head}] if green_head else []},
+            f"tree-{HEAD_SHA}": tree("new"),
+            f"tree-{BASELINE_SHA}": tree("old"),
+        }
+        for name, payload in payloads.items():
+            if payload is not None:
+                (answers / name).write_text(json.dumps(payload), encoding="utf-8")
+        legs = _evaluate(job["strategy"]["matrix"]["include"].strip("${} "), {"github": github})
+        [leg] = [leg for leg in legs if leg["python-version"] == python]
+        context: dict = {"github": github, "matrix": leg, "steps": {}, "failed": False}
+        context |= {"runner": {"temp": str(tmp_path)}, "secrets": {"GITHUB_TOKEN": "t"}}
+        context["env"] = {key: _render(value, context) for key, value in job.get("env", {}).items()}
+        environment = {
+            **os.environ,
+            **context["env"],
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "ANSWERS": str(answers),
+            "COMMANDS": str(commands),
+            "SUITE_STATUS": str(suite_status),
+            "SELECTED_STATUS": str(selected_status),
+        }
+        tested_ref = coverage = ""
+        for step in job["steps"]:
+            if not _condition_holds(step, context):
+                continue
+            ok, outputs = True, {}
+            action = step.get("uses", "").partition("@")[0]
+            if action == "actions/checkout":
+                tested_ref = _render(step["with"]["ref"], context)
+                tree_at_ref = {
+                    ".github/scripts/rerun-failed-tests.sh": f'#!/bin/sh\nexec "{bin_dir}/make" re-run "$@"\n',
+                    "scripts/affected_tests.py": SELECTORS[selector],
+                    **{f"tests/{name}": "" for name in ("conftest.py", "test_a.py", "test_b.py", "sub/test_c.py")},
+                    **(checkout or {}),
+                }
+                for name, body in tree_at_ref.items():
+                    (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+                    (workspace / name).write_text(body, encoding="utf-8")
+                    (workspace / name).chmod(0o755)
+            elif action == "actions/upload-artifact":
+                found = [workspace / name for name in step["with"]["path"].split() if (workspace / name).exists()]
+                ok = bool(found)
+                coverage = ",".join(f.name if f.suffix == ".marker" else f.read_text().strip() for f in found)
+            elif "run" in step:
+                output.write_text("", encoding="utf-8")
+                own = {key: _render(value, context) for key, value in step.get("env", {}).items()}
+                result = subprocess.run(
+                    ["bash", "-e", "-c", _render(step["run"], context)],
+                    cwd=workspace,
+                    env={**environment, **own, "GITHUB_OUTPUT": str(output)},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                ok, outputs = result.returncode == 0, _parse_output(output.read_text(encoding="utf-8"))
+            context["steps"][step.get("id", "")] = {"outputs": outputs}
+            if not ok and not step.get("continue-on-error"):
+                context["failed"] = True
+
+        return JobRun(
+            name=_render(job["name"], context),
+            conclusion="failure" if context["failed"] else "success",
+            commands=commands.read_text(encoding="utf-8").splitlines(),
+            summary=summary.read_text(encoding="utf-8"),
+            tested_ref=tested_ref,
+            coverage=coverage,
+        )
+
+    return run
+
+
 class TestCIWorkflowGate:
     def test_a_pull_request_runs_two_jobs(self, ci_text: str) -> None:
         """GitHub rounds every job up to a whole minute, so the small checks share one job (#1679).
@@ -774,13 +1092,8 @@ class TestCIWorkflowGate:
         """The main-protection ruleset requires "Static Checks" and "Python Tests" by exact string (#1679)."""
         jobs = yaml.safe_load(ci_text)["jobs"]
         assert jobs["checks"]["name"] == "Static Checks"
-        # The name references the matrix, so GitHub appends no "(<matrix values>)" to it: the 3.12 leg is named
-        # exactly "Python Tests" on every event, and the push-only 3.14 leg gets a name of its own.
-        name = jobs["python-test"]["name"]
-        assert name.startswith("${{ ")
-        assert "matrix.python-version" in name
-        assert "matrix.python-version == '3.12' && 'Python Tests'" in name
-        assert "format('Python Tests (py{0})', matrix.python-version)" in name
+        # The name references the matrix, so GitHub appends no "(<matrix values>)" to it.
+        assert "matrix.python-version" in jobs["python-test"]["name"]
 
     def test_required_jobs_have_no_job_level_condition(self, ci_text: str) -> None:
         """A required check skipped at the job level never reports, stranding every pull request."""
@@ -788,6 +1101,7 @@ class TestCIWorkflowGate:
         for job in DETECTING_CI_JOBS:
             assert "if" not in jobs[job], f"{job} must run on every event"
             assert "needs" not in jobs[job], f"{job} must not wait on, or be skipped with, another job"
+            assert "continue-on-error" not in jobs[job], f"a red {job} must fail the run"
 
     @pytest.mark.parametrize("job", DETECTING_CI_JOBS)
     def test_job_uses_the_shared_detector(self, ci_text: str, job: str) -> None:
@@ -870,11 +1184,23 @@ class TestCIWorkflowGate:
         assert "git fetch origin +main:refs/remotes/origin/main" in script
         assert "|| true" not in script
 
-    def test_push_runs_are_keyed_by_commit(self, ci_text: str) -> None:
-        """Every commit on main gets its own run: a shared group replaced a pending push run (#1679)."""
+    def test_only_a_newer_push_to_the_same_branch_cancels_a_run(self, ci_text: str) -> None:
+        """Every commit on main gets its own run: a shared group replaced a pending push run (#1679).
+
+        So does every label (#1746): in the branch's group it would cancel the push's run, or be cancelled by it,
+        and `sova pr wait-ci` would read the cancelled check on the same head.
+        """
         concurrency = yaml.safe_load(ci_text)["concurrency"]
-        assert "github.event_name == 'push' && github.sha" in concurrency["group"]
+
+        def group(github: dict, **overrides: str) -> str:
+            return _render(concurrency["group"], {"github": {**github, **overrides}})
+
         assert concurrency["cancel-in-progress"] == "${{ github.event_name != 'push' }}"
+        assert group(_event("push"), sha="1") != group(_event("push"), sha="2")
+        opened, pushed = _event(action="opened"), _event(labels=(FULL_SUITE_LABEL,))
+        assert group(opened, run_id="1") == group(pushed, run_id="2")
+        labeled = _event(action="labeled", labels=(FULL_SUITE_LABEL,))
+        assert len({group(opened), group(labeled, run_id="1"), group(labeled, run_id="2")}) == 3
 
     def test_python_test_checks_out_the_pr_head_not_the_merge_commit(self, ci_text: str) -> None:
         """Coverage must be measured on the revision SonarCloud analyzes.
@@ -898,8 +1224,7 @@ class TestCIWorkflowGate:
         """
         upload = _step(ci_text, "python-test", "Upload coverage report")
         assert upload["if"] == "matrix.coverage", "only the leg that measured coverage uploads it"
-        assert "coverage.xml" in upload["with"]["path"]
-        assert "no-coverage.marker" in upload["with"]["path"]
+        assert upload["with"]["path"].split() == ["coverage.xml", "no-coverage.marker"]
         marker = _step(ci_text, "python-test", "Write the no-coverage marker (documentation-only change)")
         # A selector failure ran the full suite (`full`), which measured coverage: no marker then.
         expected = "steps.decide.outputs.code == 'false' && steps.doc-tests.outputs.full != 'true' && matrix.coverage"
@@ -922,7 +1247,9 @@ class TestCIWorkflowGate:
         run = _step(ci_text, "python-test", "Run the tests that read the changed docs")
         assert run["if"] == "steps.doc-tests.outputs.selected == 'true'"
         assert "--cov" not in run["run"]
-        full_suite = "steps.decide.outputs.code != 'false' || steps.doc-tests.outputs.full == 'true'"
+        # Only a selection of this pull request's tests, or a docs-only verdict, may take the whole suite's place.
+        code_change = "(steps.decide.outputs.code != 'false' && steps.pr-tests.outputs.selected != 'true')"
+        full_suite = f"{code_change} || steps.doc-tests.outputs.full == 'true'"
         assert _step(ci_text, "python-test", "Run tests")["if"] == full_suite
 
     @pytest.mark.parametrize(
@@ -994,7 +1321,13 @@ class TestCIWorkflowGate:
         result = subprocess.run(
             ["bash", "-c", _step(ci_text, "python-test", "Select the tests that read the changed docs")["run"]],
             cwd=tmp_path,
-            env={**os.environ, "DOC_PATHS": str(doc_paths), "RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output)},
+            env={
+                **os.environ,
+                "DOC_PATHS": str(doc_paths),
+                "RUNNER_TEMP": str(tmp_path),
+                "GITHUB_OUTPUT": str(output),
+                "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+            },
             capture_output=True,
             text=True,
             check=False,
@@ -1014,7 +1347,13 @@ class TestCIWorkflowGate:
         result = subprocess.run(
             ["bash", "-c", _step(ci_text, "python-test", "Select the tests that read the changed docs")["run"]],
             cwd=tmp_path,
-            env={**os.environ, "DOC_PATHS": str(doc_paths), "RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output)},
+            env={
+                **os.environ,
+                "DOC_PATHS": str(doc_paths),
+                "RUNNER_TEMP": str(tmp_path),
+                "GITHUB_OUTPUT": str(output),
+                "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+            },
             capture_output=True,
             text=True,
             check=False,
@@ -1075,6 +1414,189 @@ class TestCIWorkflowGate:
         assert '|| \'[{"python-version":"3.12","coverage":true}]\'' in block
         # A failing leg on main has to reach the alert, which reads the result of every job it needs.
         assert "python-test" in yaml.safe_load(ci_text)["jobs"]["main-red-alert"]["needs"]
+
+
+FULL_RUN = "make test-ci"
+SELECTED_RUN = "pytest tests/test_a.py tests/test_b.py -n auto -q --cov=sova --cov-report=xml --timeout=60"
+DOCS_ONLY = [{"filename": "AGENTS.md"}]
+_NEEDS_MAPFILE = pytest.mark.skipif(
+    not shutil.which("bash")
+    or subprocess.run(["bash", "-c", "type mapfile"], capture_output=True, check=False).returncode != 0,
+    reason="the steps that run selected files need bash 4 (mapfile)",
+)
+
+
+class TestFullSuiteGateWiring:
+    """The gate (#1746): the ruleset requires "Python Tests", so only a run of the whole suite may carry that name.
+
+    These tests read the workflow in Python alone, so no missing program may skip them.
+    """
+
+    def test_a_label_starts_a_run(self, ci_text: str) -> None:
+        # YAML 1.1 reads the key `on` as a boolean.
+        triggers = yaml.safe_load(ci_text)[True]
+        assert set(triggers["pull_request"]["types"]) == {"opened", "synchronize", "reopened", "labeled"}
+        assert triggers["push"] == {"branches": ["main"]}
+
+    @pytest.mark.parametrize(
+        ("github", "python", "expected"),
+        [
+            pytest.param(_event("push"), "3.12", "Python Tests", id="push-3.12"),
+            pytest.param(_event("push"), "3.14", "Python Tests (py3.14)", id="push-3.14"),
+            pytest.param(_event(labels=(FULL_SUITE_LABEL,)), "3.12", "Python Tests", id="label-on"),
+            pytest.param(_event(labels=("bug", "FULL-CI")), "3.12", "Python Tests", id="label-in-another-case"),
+            pytest.param(_event(), "3.12", "Python Tests (selected)", id="no-label"),
+            pytest.param(
+                _event(action="labeled", labels=("bug", "full-ci-later")),
+                "3.12",
+                "Python Tests (selected)",
+                id="other-labels",
+            ),
+        ],
+    )
+    def test_the_required_name_goes_with_the_whole_suite(
+        self, ci_text: str, github: dict, python: str, expected: str
+    ) -> None:
+        """The name and the switch every step reads are two expressions: a run named for the suite must have it on."""
+        job = yaml.safe_load(ci_text)["jobs"]["python-test"]
+        context = {"github": github, "matrix": {"python-version": python}}
+        assert _render(job["name"], context) == expected
+        full_suite = _render(job["env"]["FULL_SUITE"], context)
+        assert full_suite == ("false" if expected == "Python Tests (selected)" else "true")
+
+    def test_the_selected_run_keeps_the_duration_budget(self, ci_text: str) -> None:
+        budget = _step(ci_text, "python-test", "Run tests")["env"]
+        assert _step(ci_text, "python-test", "Run the selected tests")["env"] == budget
+
+    def test_dependabot_adds_no_label(self) -> None:
+        """Every label on a pull request starts a run, and Dependabot adds two by default."""
+        config = yaml.safe_load((REPO_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+        labels = {update["package-ecosystem"]: update.get("labels") for update in config["updates"]}
+        assert labels == dict.fromkeys(labels, [])
+
+
+@_NEEDS_JQ
+@_NEEDS_MAPFILE
+class TestWhichTestsARunExecutes:
+    """The gate (#1746), run step by step: which tests each event executes, and what the run says about it."""
+
+    @pytest.mark.parametrize(
+        "state",
+        [
+            pytest.param({}, id="code-change"),
+            pytest.param({"action": "synchronize"}, id="a-later-push"),
+            pytest.param({"suite_status": 1}, id="red-suite"),
+            pytest.param({"green_head": HEAD_SHA}, id="head-already-green-on-selected-tests"),
+            pytest.param({"green_head": BASELINE_SHA}, id="docs-on-top-of-a-green-head"),
+            pytest.param({"files": DOCS_ONLY}, id="docs-only-pull-request"),
+            pytest.param({"files": []}, id="unreadable-file-list"),
+            pytest.param({"detector": False}, id="no-detector"),
+        ],
+    )
+    def test_with_the_label_the_whole_suite_decides(self, run_test_job: Callable[..., JobRun], state: dict) -> None:
+        """Neither the docs-only detector, whose baseline can be a green selected run, nor the selector has a say."""
+        state = {"action": "labeled", "suite_status": 0, **state}
+        run = run_test_job(_event(action=state.pop("action"), labels=(FULL_SUITE_LABEL,)), **state)
+        assert run.name == "Python Tests"
+        assert run.commands == [FULL_RUN]
+        assert run.tested_ref == HEAD_SHA
+        assert "Selected run" not in run.summary
+        expected = ("failure", "") if state["suite_status"] else ("success", "full")
+        assert (run.conclusion, run.coverage) == expected
+
+    def test_without_the_label_a_head_already_green_runs_nothing(self, run_test_job: Callable[..., JobRun]) -> None:
+        """What the label must not inherit: the detector calls this head identical to its own green selected run."""
+        run = run_test_job(_event(action="labeled", labels=("bug",)), green_head=HEAD_SHA)
+        assert (run.name, run.commands) == ("Python Tests (selected)", [])
+        assert run.summary == "Selected run: 0 test files, this tree already passed (identical).\n"
+
+    @pytest.mark.parametrize(
+        ("python", "expected", "suite_status"),
+        [("3.12", "make re-run", 0), ("3.12", "make re-run", 1), ("3.14", "make re-run TEST_CI_COVERAGE=", 0)],
+    )
+    def test_a_push_to_main_runs_the_whole_suite_on_both_versions(
+        self, run_test_job: Callable[..., JobRun], python: str, expected: str, suite_status: int
+    ) -> None:
+        run = run_test_job(_event("push"), python=python, suite_status=suite_status)
+        assert run.commands == [expected]
+        assert run.tested_ref == HEAD_SHA
+        assert run.conclusion == ("failure" if suite_status else "success")
+
+    @pytest.mark.parametrize(("selected_status", "coverage"), [(0, "partial"), (1, "")])
+    def test_without_the_label_only_the_selected_files_run(
+        self, run_test_job: Callable[..., JobRun], selected_status: int, coverage: str
+    ) -> None:
+        run = run_test_job(_event(), selected_status=selected_status)
+        assert run.name == "Python Tests (selected)"
+        assert run.commands == [SELECTED_RUN]
+        assert run.tested_ref == HEAD_SHA
+        assert run.conclusion == ("failure" if selected_status else "success")
+        assert "Selected run: 2 of 3 test files" in run.summary
+        assert run.coverage == coverage
+
+    @pytest.mark.parametrize(
+        ("state", "before"),
+        [
+            pytest.param({"selector": "fails"}, [], id="selector-fails"),
+            pytest.param({"selector": "nothing"}, [], id="selector-prints-nothing"),
+            pytest.param({"selector": "whole-suite"}, [], id="selector-prints-tests"),
+            pytest.param({"files": []}, [], id="empty-file-list"),
+            pytest.param({"selected_status": 5}, [SELECTED_RUN], id="selected-files-collect-no-test"),
+        ],
+    )
+    def test_without_a_usable_selection_the_whole_suite_runs(
+        self, run_test_job: Callable[..., JobRun], state: dict, before: list[str]
+    ) -> None:
+        run = run_test_job(_event(), **state)
+        assert run.name == "Python Tests (selected)"
+        assert run.commands == [*before, FULL_RUN]
+        # The last word of the summary, also after a selection that turned out to hold no test.
+        assert run.summary.splitlines()[-1].startswith("Selected run: the whole suite")
+        assert (run.conclusion, run.coverage) == ("success", "full")
+
+    def test_a_red_suite_after_an_empty_selection_fails_the_run(self, run_test_job: Callable[..., JobRun]) -> None:
+        assert run_test_job(_event(), selected_status=5, suite_status=1).conclusion == "failure"
+
+    def test_a_docs_only_push_without_the_label_never_reports_the_required_check(
+        self, run_test_job: Callable[..., JobRun]
+    ) -> None:
+        run = run_test_job(_event(), files=DOCS_ONLY)
+        assert run.name == "Python Tests (selected)"
+        assert run.commands == ["pytest tests/test_a.py tests/test_b.py -n auto -q --timeout=60"]
+        assert run.summary == "Selected run: 2 test files, the ones that read the changed docs.\n"
+        assert run.coverage == "no-coverage.marker"
+
+    @pytest.mark.parametrize(
+        ("selector", "commands", "summary", "coverage"),
+        [
+            ("nothing", [], "0 test files, no test reads the changed docs.", "no-coverage.marker"),
+            ("fails", [FULL_RUN], "the whole suite (no code changed, but the test selector failed).", "full"),
+            (
+                "whole-suite",
+                [FULL_RUN],
+                "the whole suite (no code changed, but the test selector chose every test).",
+                "full",
+            ),
+        ],
+    )
+    def test_a_docs_only_push_says_what_it_ran(
+        self, run_test_job: Callable[..., JobRun], selector: str, commands: list[str], summary: str, coverage: str
+    ) -> None:
+        run = run_test_job(_event(), files=DOCS_ONLY, selector=selector)
+        assert run.name == "Python Tests (selected)"
+        assert run.commands == commands
+        assert run.summary == f"Selected run: {summary}\n"
+        assert (run.conclusion, run.coverage) == ("success", coverage)
+
+    def test_a_renamed_file_selects_the_tests_of_both_names(self, run_test_job: Callable[..., JobRun]) -> None:
+        """With the real selector: a test that still reads the old path is the one a rename breaks."""
+        checkout = {
+            "scripts/affected_tests.py": (REPO_ROOT / "scripts" / "affected_tests.py").read_text(encoding="utf-8"),
+            "tests/test_a.py": "PAGE = 'old_page.html'\n",
+            "tests/test_b.py": "PAGE = 'new_page.html'\n",
+        }
+        files = [{"filename": "templates/new_page.html", "previous_filename": "templates/old_page.html"}]
+        assert run_test_job(_event(), files=files, checkout=checkout).commands == [SELECTED_RUN]
 
 
 # ---------------------------------------------------------------------------

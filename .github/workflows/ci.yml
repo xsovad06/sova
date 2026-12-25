@@ -3,14 +3,17 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches: [main]
 
 # A pull request's runs share one group per branch, and a newer push cancels the older run. A push to main is keyed
 # by its own commit instead (#1679): with one group for every push, a pending run was replaced as soon as another
 # push arrived, so some commits on main never got a run of their own and a break they carried went unreported.
+# A run a label starts has a group of its own (#1746): in the branch's group it would cancel the push's run on the same
+# head, or be cancelled by it, and `sova pr wait-ci` would read the cancelled check.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.head_ref || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.event.action == 'labeled' && github.run_id || github.head_ref || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 # Two jobs on a pull request, Static Checks and Python Tests (#1679). GitHub rounds every job up to a whole minute,
@@ -18,23 +21,29 @@ concurrency:
 # secrets scan, the invariants and a "Python Tests" aggregator) ran about 1.7 real minutes per run but counted as 7.
 # They now run as steps of one job, which also checks out and sets up Python once instead of five times.
 #
-# Both job names are REQUIRED status checks in the main-protection ruleset, which matches them by exact string, so
-# both must run and report on every event. Neither has a job-level condition that could skip it: a skipped
-# required check reads "Expected: waiting for status" forever and strands the pull request. A docs-only change still
-# runs both jobs; each skips its expensive steps and exits 0.
+# "Static Checks" and "Python Tests" are REQUIRED status checks in the main-protection ruleset, which matches them by
+# exact string. Neither job has a job-level condition that could skip it: both run on every event, and a docs-only
+# change skips their expensive steps instead.
+#
+# "Python Tests" is the gate on the whole suite (#1746), so only a run of the whole suite carries that name: a push to
+# main, or a pull request that has the `full-ci` label. Adding the label starts that run on the current head, and every
+# push while it is on runs the whole suite. Any other pull request run is "Python Tests (selected)" and runs the tests
+# its change selects; the required check is then missing, and GitHub holds the merge. `sova pr wait-ci`
+# (/integrate-pr) adds the label: it is this repository's `ci.full_suite_label`.
 #
 # Docs-only detection is DELTA-AWARE: besides asking whether the whole pull request is markdown (on a code-carrying
 # PR it never is), the detector compares the tree against the last successful run of this workflow on this branch,
 # so a markdown-only push on top of already-green code is free. See .github/scripts/detect-code-changes.sh for the
 # full contract. Every job that gates on it runs it itself (two short API calls), so neither has to wait for the
-# other and Python Tests starts as soon as the run does.
+# other and the tests start as soon as the run does. The test job of a run that owes the whole suite never asks it: the
+# last successful run may have been one of the selected tests alone, even on this very commit.
 #
 # The detector is fetched from the BASE branch via the contents API rather than read from a checkout: it only calls
 # `gh api`, so a checkout buys nothing. Under `pull_request` GitHub already resolves this whole workflow file from
 # the pull request's merge commit, so this is defense-in-depth against a fork quietly editing just the script, not
 # full immunity; no job here touches a secret beyond the read-only GITHUB_TOKEN. A fetch failure (the script's own
-# introducing PR, a rename) falls back to the full suite. Real work is skipped ONLY on an explicit 'false': a failed
-# detector leaves the output empty, so every gated step runs (fail-open).
+# introducing PR, a rename) counts as a code change. The detector skips work ONLY on an explicit 'false': when it
+# fails, the output stays empty and every step it gates runs (fail-open).
 jobs:
   checks:
     name: Static Checks
@@ -402,17 +411,20 @@ jobs:
   # and it failed on its own once in 289 pull request runs (#1695); local checks already run on 3.14. A 3.14-only
   # break therefore shows up on the push to main, where main-red-alert reports it.
   #
-  # The job name references the matrix, so GitHub uses it as written instead of appending "(<matrix values>)": the
-  # 3.12 leg is named exactly "Python Tests", the required status check, on every event, and the 3.14 leg gets a name
-  # of its own (#1679). That replaces the unmatrixed aggregator job that used to hold the required name.
+  # The job name references the matrix, so GitHub uses it as written instead of appending "(<matrix values>)" (#1679).
+  # The 3.12 leg is named exactly "Python Tests", the required status check, only when it runs the whole suite (#1746,
+  # see the top of this file); the 3.14 leg has a name of its own. The name and FULL_SUITE, which the steps read, test
+  # the same label: change them together. `contains` ignores case, as GitHub's label names do.
   #
   # Each leg's `coverage` field names the one leg that measures coverage and uploads coverage.xml (3.12); the test
   # step, the marker and the upload all read that field, so moving coverage to another leg is a one-field edit.
   # The JSON carries no space after a colon, which would end the YAML plain scalar.
   python-test:
-    name: ${{ matrix.python-version == '3.12' && 'Python Tests' || format('Python Tests (py{0})', matrix.python-version) }}
+    name: ${{ matrix.python-version != '3.12' && format('Python Tests (py{0})', matrix.python-version) || github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && 'Python Tests (selected)' || 'Python Tests' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      FULL_SUITE: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
     permissions:
       contents: read
       pull-requests: read
@@ -431,19 +443,20 @@ jobs:
           set -euo pipefail
           dest="${RUNNER_TEMP}/detect-code-changes.sh"
           # chmod sits in the condition too: under set -e a failed chmod would end the step before it publishes
-          # `path`, and the steps that read it would skip instead of running the full suite.
+          # `path`, and the steps that read it would skip instead of treating this as a code change.
           if gh api "repos/${{ github.repository }}/contents/.github/scripts/detect-code-changes.sh?ref=${BASE_SHA}" \
               --jq '.content' | base64 -d > "$dest" && chmod +x "$dest"; then
             echo "path=$dest" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::detector unavailable, running the full suite"
+            echo "::warning::detector unavailable, treating this as a code change"
             echo "path=" >> "$GITHUB_OUTPUT"
           fi
 
       # On a docs-only verdict the detector also writes the markdown paths it judged to DOC_PATHS_FILE, and the
       # step passes that file on as `doc_paths` when it is not empty: those paths select the tests that read them.
-      # A docs-only verdict with no list (the file could not be written) runs the full suite instead, since nothing
+      # A docs-only verdict with no list (the file could not be written) counts as a code change instead, since nothing
       # says which tests the docs still owe. `identical` needs no list: this tree already went green.
+      # A run that owes the whole suite (#1746) stops before the detector, whatever the change is.
       - name: Detect code changes
         id: decide
         env:
@@ -457,6 +470,10 @@ jobs:
           DETECTOR: ${{ steps.fetch-detector.outputs.path }}
         run: |
           set -euo pipefail
+          if [ "${FULL_SUITE:-}" = "true" ]; then
+            printf 'code=true\nreason=full-suite\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "$DETECTOR" ] || [ ! -x "$DETECTOR" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
             echo "reason=detector-unavailable" >> "$GITHUB_OUTPUT"
@@ -466,7 +483,7 @@ jobs:
           verdict="$("$DETECTOR" detect)" || verdict=$'code=true\nreason=detector-failed'
           if grep -qx 'code=false' <<<"$verdict" && ! grep -qx 'reason=identical' <<<"$verdict" \
               && [ ! -s "$DOC_PATHS_FILE" ]; then
-            echo "::warning::docs-only verdict without a doc list, running the full suite"
+            echo "::warning::docs-only verdict without a doc list, treating this as a code change"
             verdict=$'code=true\nreason=doc-paths-unavailable'
           fi
           printf '%s\n' "$verdict" >> "$GITHUB_OUTPUT"
@@ -474,9 +491,12 @@ jobs:
             echo "doc_paths=$DOC_PATHS_FILE" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Documentation-only change (skipping the full suite)
-        if: steps.decide.outputs.code == 'false'
-        run: echo "Documentation-only change (${{ steps.decide.outputs.reason }}). Running only the tests that read the changed docs."
+      # `identical`: a changed doc gives a doc list, and the step that selects its tests writes the summary then.
+      - name: No file changed since a green run (no test is due)
+        if: steps.decide.outputs.code == 'false' && steps.decide.outputs.doc_paths == ''
+        run: |
+          echo "Selected run: 0 test files, this tree already passed (${{ steps.decide.outputs.reason }})." \
+            | tee -a "$GITHUB_STEP_SUMMARY"
 
       # Pinned to the PR HEAD, not the default `pull_request` checkout (the synthetic merge commit), because
       # sonarcloud.yml analyzes workflow_run.head_sha, which is the PR head. Measuring coverage on the merge tree and
@@ -499,8 +519,8 @@ jobs:
       # check-fast` uses maps each changed doc to the test files that name it (#1679); most docs select none.
       # The runner's own python3 runs it (standard library only), so a doc no test names costs no Python setup.
       # The selector comes from the PR head, so a branch cut before it accepted --files has one that exits 2: any
-      # selector failure sets `full`, which runs the suite exactly as a code change does (`make test-ci`, with its
-      # duration budget, coverage floor and coverage.xml) instead of failing the required check.
+      # selector failure sets `full`, which runs the whole suite (`make test-ci`, with its duration budget, coverage
+      # floor and coverage.xml) instead of failing the job.
       - name: Select the tests that read the changed docs
         id: doc-tests
         if: steps.decide.outputs.code == 'false' && steps.decide.outputs.doc_paths != ''
@@ -508,18 +528,47 @@ jobs:
           DOC_PATHS: ${{ steps.decide.outputs.doc_paths }}
         run: |
           set -euo pipefail
-          if ! python3 scripts/affected_tests.py --files "$DOC_PATHS" > "$RUNNER_TEMP/doc-tests.txt"; then
-            echo "::warning::the test selector failed, running the full suite"
-            echo "full=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          whole_suite=""
           # `tests/` is the selector's whole-suite answer (a path it maps to everything, or a list it cannot read):
           # that is a code change's run, with the coverage floor, not a bare pytest of every file.
-          if grep -qxE 'tests/?' "$RUNNER_TEMP/doc-tests.txt"; then
-            echo "::warning::the test selector chose the whole suite, running it in full"
+          if ! python3 scripts/affected_tests.py --files "$DOC_PATHS" > "$RUNNER_TEMP/doc-tests.txt"; then
+            whole_suite="the test selector failed"
+          elif grep -qxE 'tests/?' "$RUNNER_TEMP/doc-tests.txt"; then
+            whole_suite="the test selector chose every test"
+          fi
+          # The step that runs the selected files says how many there are.
+          if [ -n "$whole_suite" ]; then
+            echo "::warning::$whole_suite, running the full suite"
+            echo "Selected run: the whole suite (no code changed, but $whole_suite)." >> "$GITHUB_STEP_SUMMARY"
             echo "full=true" >> "$GITHUB_OUTPUT"
           elif [ -s "$RUNNER_TEMP/doc-tests.txt" ]; then
             echo "selected=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Selected run: 0 test files, no test reads the changed docs." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Without the label, a code change runs the test files its changed paths select, by the rules of `make
+      # check-fast` (#1746). The paths come from the API, both names of a rename: this checkout has no history to diff.
+      # The selector misses tests that reach a change only indirectly, so it never decides a merge. A failed lookup, a
+      # failed selector, an empty answer and `tests/` all leave `selected` unset, which runs the whole suite.
+      - name: Select the tests for this pull request
+        id: pr-tests
+        if: env.FULL_SUITE != 'true' && steps.decide.outputs.code != 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          files="$RUNNER_TEMP/pr-files.txt"; out="$RUNNER_TEMP/pr-tests.txt"
+          if gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" \
+               --jq '.[] | .filename, (.previous_filename // empty)' > "$files" \
+             && [ -s "$files" ] && python3 scripts/affected_tests.py --files "$files" > "$out" \
+             && [ -s "$out" ] && ! grep -qxE 'tests/?' "$out"; then
+            echo "selected=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Selected run: the whole suite (the change selects every test, or nothing usable was selected)." \
+              >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -568,7 +617,7 @@ jobs:
       # job there may record a flake, so a pass would hide it.
       - name: Run tests
         id: tests
-        if: steps.decide.outputs.code != 'false' || steps.doc-tests.outputs.full == 'true'
+        if: (steps.decide.outputs.code != 'false' && steps.pr-tests.outputs.selected != 'true') || steps.doc-tests.outputs.full == 'true'
         env:
           SOVA_TEST_DURATION_BUDGET: "12"
         run: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '.github/scripts/rerun-failed-tests.sh' || 'make test-ci' }} ${{ !matrix.coverage && 'TEST_CI_COVERAGE=' || '' }}
@@ -584,6 +633,27 @@ jobs:
           path: ${{ runner.temp }}/flaky-tests.txt
           if-no-files-found: error
 
+      # The coverage.xml of a selected run is partial, so no floor applies. SonarCloud still scans every push with it,
+      # and scans again with the whole suite's report once the label's run is green. Exit status 5 means the selected
+      # files hold no test (a new, still empty test file).
+      - name: Run the selected tests
+        if: steps.pr-tests.outputs.selected == 'true'
+        env:
+          SOVA_TEST_DURATION_BUDGET: "12"
+        run: |
+          set -euo pipefail
+          mapfile -t targets < "$RUNNER_TEMP/pr-tests.txt"
+          total="$(git ls-files tests | grep -cE '(^|/)test_[^/]*\.py$')"
+          echo "Selected run: ${#targets[@]} of ${total} test files. The full-ci label starts the whole suite." >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          COVERAGE_CORE=sysmon python -m pytest "${targets[@]}" -n auto -q --cov=sova --cov-report=xml --timeout=60 || status=$?
+          if [ "$status" -eq 5 ]; then
+            echo "Selected run: the whole suite (the selected files hold no test)." >> "$GITHUB_STEP_SUMMARY"
+            make test-ci
+          else
+            exit "$status"
+          fi
+
       # No coverage here: a handful of test files measure nothing worth reporting, and the docs-only marker below
       # tells sonarcloud.yml to reuse the baseline verdict. Exit status 5 means the selected files collect no tests.
       - name: Run the tests that read the changed docs
@@ -591,6 +661,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t targets < "$RUNNER_TEMP/doc-tests.txt"
+          echo "Selected run: ${#targets[@]} test files, the ones that read the changed docs." >> "$GITHUB_STEP_SUMMARY"
           status=0
           python -m pytest "${targets[@]}" -n auto -q --timeout=60 || status=$?
           if [ "$status" -eq 5 ]; then
