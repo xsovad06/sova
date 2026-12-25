@@ -140,9 +140,12 @@ class FeedService:
         detail: str | None = None,
         category: str = "system",
         metadata: dict[str, Any] | None = None,
+        project_dir: Path | None = None,
     ) -> FeedEvent:
         """Record an event and return it.
 
+        *project_dir* names the project whose history keeps the event; a background task has no request context, so
+        without it a hub stores nothing. None means the active project.
         With a running event loop the event is stored first and reaches the buffer and the subscribers after that,
         so its ``id`` is provisional until ``_persist()`` has run. Without one it is published at once, unstored.
         """
@@ -154,7 +157,7 @@ class FeedService:
             category=category,
             metadata=metadata or {},
         )
-        if not self._schedule_persist(event):
+        if not self._schedule_persist(event, project_dir):
             self._publish(event)
         return event
 
@@ -172,13 +175,13 @@ class FeedService:
 
         log.debug("Feed event emitted", event_id=event.id, title=event.title)
 
-    def _schedule_persist(self, event: FeedEvent) -> bool:
+    def _schedule_persist(self, event: FeedEvent, project_dir: Path | None) -> bool:
         """Persist, then publish, the event in a non-blocking background task. True when one was scheduled.
 
         False when there is no running event loop (e.g. sync CLI contexts):
         persistence is a best-effort side effect, never fatal to emit().
-        The active project_dir is captured now because the background task
-        runs outside the request's contextvar scope.
+        Without a project_dir the active one is captured now, because the
+        background task runs outside the request's contextvar scope.
         """
         try:
             loop = asyncio.get_running_loop()
@@ -187,7 +190,8 @@ class FeedService:
 
         from sova.config.context import get_project_dir
 
-        project_dir = get_project_dir()
+        if project_dir is None:
+            project_dir = get_project_dir()
         task = loop.create_task(self._persist(event, project_dir))
         self._pending_persist.add(task)
         task.add_done_callback(self._pending_persist.discard)
@@ -381,6 +385,7 @@ def emit_safe(
     detail: str | None = None,
     category: str = "system",
     metadata: dict[str, Any] | None = None,
+    project_dir: Path | None = None,
 ) -> None:
     """Emit a feed event, swallowing exceptions (non-fatal side effect)."""
     try:
@@ -390,6 +395,7 @@ def emit_safe(
             detail=detail,
             category=category,
             metadata=metadata,
+            project_dir=project_dir,
         )
     except Exception:  # noqa: BLE001 (feed emission must never break the caller that reports the event)
         log.debug("feed.emit_safe_failed", exc_info=True)
