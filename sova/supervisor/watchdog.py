@@ -512,6 +512,7 @@ class AgentWatchdog:
                 "action": finding.action.value,
                 **finding.metadata,
             },
+            project_dir=self._project_dir,
         )
 
         if finding.action == WatchdogAction.KILL:

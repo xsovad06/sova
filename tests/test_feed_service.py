@@ -660,6 +660,26 @@ class TestFeedIdsAcrossProcesses:
         assert databases.rows(low)[1:] == [(902, "in low")]
         assert [e.id for e in hub.history()[0]] == [901, 902, 903]
 
+    @pytest.mark.parametrize("active", [None, "other"])
+    async def test_an_explicit_project_keeps_the_event_whatever_project_is_active(
+        self, databases: _FeedDatabases, tmp_path: Path, active: str | None
+    ) -> None:
+        """A background task of a hub has no active project, and never writes to another one's history."""
+        named, other = tmp_path / "named", tmp_path / "other"
+        await databases.add(named)
+        await databases.add(other)
+        hub = FeedService()
+
+        with (
+            patch("sova.work.feed.get_feed_service", return_value=hub),
+            patch("sova.config.context.get_project_dir", return_value=active and tmp_path / active),
+        ):
+            emit_safe("from the background", project_dir=named)
+        await hub.drain_persist()
+
+        assert databases.rows(named) == [(1, "from the background")]
+        assert databases.rows(other) == []
+
 
 @pytest.mark.asyncio
 async def test_feed_history_before_id_endpoint(client: AsyncClient, feed_service: FeedService) -> None:

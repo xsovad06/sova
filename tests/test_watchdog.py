@@ -432,6 +432,8 @@ class TestExecuteFinding:
         mock_emit.assert_called_once()
         call_kwargs = mock_emit.call_args
         assert "watchdog" in call_kwargs.kwargs["category"]
+        # A background task has no project context, so the event must name the project whose history keeps it.
+        assert call_kwargs.kwargs["project_dir"] == wd._project_dir
 
     @patch("sova.supervisor.watchdog.emit_safe")
     @patch("sova.supervisor.watchdog.get_session")
