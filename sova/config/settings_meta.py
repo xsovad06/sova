@@ -2216,6 +2216,7 @@ REGISTRY: list[SettingMeta] = [
         "(empty = evaluate nothing; use auto-queue to populate)",
         "supervisor",
         "list",
+        item_type="int",
     ),
     SettingMeta(
         "supervisor.decision_staleness_threshold_seconds",

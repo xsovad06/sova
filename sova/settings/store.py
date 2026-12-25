@@ -1176,6 +1176,11 @@ async def update_config(project_dir: Path | None = None, *, key: str, value: str
         return {"error": "Failed to persist setting (neither DB nor TOML available)"}
 
     result = {"status": "ok", "key": key, "value": value}
+    if not db_ok:
+        result["warning"] = (
+            "Saved to sova.toml only: the database write failed, so a value already stored there "
+            "still applies. Retry the save."
+        )
     # The loader deep-merges sova.toml's table with the DB value, so an entry this save removed stays in
     # effect while an un-updated sova.toml still lists it: say so rather than report plain success.
     if meta.json_editable and not toml_ok and _toml_sets_key(project_dir, key):

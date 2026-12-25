@@ -104,7 +104,7 @@ async function activateRuntime(id) {
     }
     var data = await res.json();
     if (data.status === 'ok') {
-      showToast(data.runtime + ' activated', 'success');
+      showToast(data.warning || data.runtime + ' activated', data.warning ? 'warning' : 'success');
       loadCatalog();
     } else {
       showResult('result-runtime-' + id, false, data.detail || 'Activation failed');

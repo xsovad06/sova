@@ -123,6 +123,7 @@ function _settingReport(key, result, opts) {
     return;
   }
   if (result.lifecycleError) showToast(result.lifecycleError, 'warning');
+  if (result.warning) showToast(result.warning, 'warning');
   if (result.restartRequired) showToast((opts.label || key) + ' saved. Restart required: restart the server to apply it.', 'warning');
   // Another control for the same key (the Settings Overview repeats rows) shows the new value too. A control no
   // longer on the page (a re-rendered row) is dropped from the registry instead.
