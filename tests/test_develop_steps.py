@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import pytest
 
 from sova.config.models import ProjectConfig
+from sova.core.context import ExecutionContext
 from tests.core_helpers import _make_ctx
 
 # Every test in this module runs against the shared per-worker in-memory DB
@@ -946,17 +947,19 @@ class TestSelfReviewTimeout:
         original = SelfReviewStep._partial_work_handoff
         calls = 0
 
-        async def _slow_first_handoff(self: SelfReviewStep, ctx_: object, *, budget_seconds: int) -> object:
+        async def _slow_first_handoff(self: SelfReviewStep, ctx_: ExecutionContext, *, budget_seconds: int) -> object:
             nonlocal calls
             calls += 1
             if calls == 1:
-                await asyncio.sleep(30)  # the inner handoff write outlives the deadline, after the commit landed
+                # The commit landed: the deadline passes now, during the handoff write, however slow the commit was.
+                assert ctx_.step_timeout_scope is not None
+                ctx_.step_timeout_scope.reschedule(asyncio.get_running_loop().time())
+                await asyncio.Event().wait()
             return await original(self, ctx_, budget_seconds=budget_seconds)
 
         step = SelfReviewStep()
         engine = WorkflowEngine(steps=[step], ctx=ctx)
         with (
-            patch.object(WorkflowEngine, "_step_timeout", return_value=1),
             patch("sova.core.steps.self_review.dispatch_command", side_effect=_review),
             patch.object(SelfReviewStep, "_partial_work_handoff", _slow_first_handoff),
         ):
