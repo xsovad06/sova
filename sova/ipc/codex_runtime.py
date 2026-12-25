@@ -24,7 +24,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
-from sova.config.models import CodexConfig
+from sova.config.models import CodexConfig, ProjectConfig
 from sova.ipc.codex import CodexStreamParser
 from sova.ipc.control import AgentProcess, FileAgentProcess
 from sova.ipc.runtime import (
@@ -728,8 +728,8 @@ class CodexRuntime(AgentRuntime):
     ``transform_prompt()`` prepends ``_HEADLESS_PREAMBLE_CODEX``, the
     provider-neutral subset of Claude Code's ``_HEADLESS_PREAMBLE`` (pipeline
     boundary, literal command execution, worktree conflict recovery,
-    no-background-waiting, pytest workers; the ``/compact``-referencing CONTEXT MANAGEMENT
-    section is Claude Code-specific and is deliberately omitted). This closes
+    no-background-waiting, pytest workers; the CONTEXT MANAGEMENT section is
+    Claude Code-specific and is deliberately omitted). This closes
     the pipeline-boundary guardrail gap that used to be tracked here against
     epic #940 (issue #946).
 
@@ -870,6 +870,8 @@ class CodexRuntime(AgentRuntime):
         run_label: str | None = None,
         read_only: bool = False,
         network_access: bool = False,
+        config: ProjectConfig | None = None,
+        pipeline_step: bool = False,
     ) -> AgentProcess | FileAgentProcess:
         if fallback_model is not None:
             log.warning(

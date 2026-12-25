@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Protocol
 from sova.config.models import RUNTIME_MODEL_PIN_ROLES, CodexConfig, ProjectConfig
 from sova.ipc.claude_stream import claude_agent_message, claude_event_blocks
 from sova.ipc.control import AgentProcess, FileAgentProcess
-from sova.llm.cli_args import build_claude_cli_args, build_claude_conversation_args
+from sova.llm.cli_args import build_claude_cli_args, build_claude_conversation_args, tool_turn_start
 from sova.llm.errors import ComponentMisconfiguredError
 from sova.llm.models import CURATED_MODELS, StreamEvent, build_claude_cli_result, claude_assistant_usage
 from sova.utils.env import (
@@ -98,13 +98,9 @@ _HEADLESS_PREAMBLE_CORE = (
     "or two lines.\n\n"
 )
 
-# Claude Code-specific: references /compact, a Claude Code CLI command with
-# no equivalent in other runtimes. Only ClaudeCodeRuntime uses this.
+# Only ClaudeCodeRuntime uses this. It names no slash command: a pipeline step's agent starts without them.
 _HEADLESS_PREAMBLE_CLAUDE_TAIL = (
-    "CONTEXT MANAGEMENT: Monitor your context window usage. When "
-    "context grows large (after reading many files or long outputs), "
-    "use /compact proactively to free space. Prefer reading specific "
-    "file sections (line ranges) over entire files.\n\n"
+    "CONTEXT MANAGEMENT: Prefer reading specific file sections (line ranges) over entire files.\n\n"
 )
 
 _HEADLESS_PREAMBLE_EXECUTE_SUFFIX = "Execute the following instruction exactly as specified:\n\n"
@@ -504,6 +500,8 @@ class AgentRuntime(ABC):
         run_label: str | None = None,
         read_only: bool = False,
         network_access: bool = False,
+        config: ProjectConfig | None = None,
+        pipeline_step: bool = False,
     ) -> AgentProcess | FileAgentProcess:
         """Spawn a coding agent process.
 
@@ -546,6 +544,13 @@ class AgentRuntime(ABC):
             network_access: Whether this run needs external services. Codex
                 enables network within its workspace-write sandbox only for
                 these runs; pipeline roles leave it disabled by default.
+            config: The project's config, which decides what the agent loads at
+                start. Passed in because the process may serve several
+                projects. Claude Code only; the others ignore it.
+            pipeline_step: Whether a pipeline step starts this agent, with a
+                prompt SOVA wrote out in full. Claude Code then starts it
+                without skills, slash commands or the tools no step uses
+                (``tool_turn_start()``); the others ignore it.
 
         Returns:
             An AgentProcess (pipe-based) or FileAgentProcess (file-based).
@@ -778,17 +783,21 @@ class ClaudeCodeRuntime(AgentRuntime):
         run_label: str | None = None,
         read_only: bool = False,
         network_access: bool = False,
+        config: ProjectConfig | None = None,
+        pipeline_step: bool = False,
     ) -> AgentProcess | FileAgentProcess:
         # Claude Code has no sandboxed read-only mode; read_only is advisory
         # only (the caller's prompt is the sole enforcement).
+        start = tool_turn_start(config, pipeline_step=pipeline_step)
         args = build_claude_cli_args(
             model=model,
             fallback_model=fallback_model,
             max_budget_usd=max_budget_usd,
             output_format="stream-json",
+            start=start,
         )
 
-        log.info("process.spawn", cwd=str(cwd), model=model, prompt_len=len(prompt))
+        log.info("process.spawn", cwd=str(cwd), model=model, prompt_len=len(prompt), pipeline_step=pipeline_step)
 
         return await _spawn_agent_process(
             args,
@@ -796,6 +805,7 @@ class ClaudeCodeRuntime(AgentRuntime):
             env,
             output_dir,
             run_label,
+            extra_env=start.env,
             stdin_payload=_HEADLESS_PREAMBLE + prompt,
         )
 
@@ -973,6 +983,8 @@ class AiderRuntime(AgentRuntime):
         run_label: str | None = None,
         read_only: bool = False,
         network_access: bool = False,
+        config: ProjectConfig | None = None,
+        pipeline_step: bool = False,
     ) -> AgentProcess | FileAgentProcess:
         # Aider has no sandboxed read-only mode; read_only is advisory only
         # (the caller's prompt is the sole enforcement).

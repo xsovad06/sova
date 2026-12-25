@@ -334,6 +334,27 @@ class TestDuplicateAgentPrevention:
         run = await _task_run(run_id)
         assert (run.role, run.status, run.pid) == ("custom", "running", fake_runtime.pid)
 
+    @pytest.mark.usefixtures("custom_role_defined")
+    @pytest.mark.parametrize("launch", ["custom role", "command"])
+    async def test_only_a_pipeline_step_starts_without_slash_commands(
+        self,
+        project_agents: ProjectAgents,
+        fake_runtime: FakeAgentRuntime,
+        monkeypatch: pytest.MonkeyPatch,
+        launch: str,
+    ) -> None:
+        """The custom-role wrapper and a dashboard command keep skills and tools, and follow the project's setting."""
+        from sova.runs.lifecycle import start_agent
+
+        monkeypatch.setenv("SOVA_AGENT_INHERIT_MCP_SERVERS", "true")
+        if launch == "custom role":
+            await start_agent("99", role="custom")
+        else:
+            await start_command("find-task", {})
+
+        assert not fake_runtime.last_spawn.get("pipeline_step", False)
+        assert fake_runtime.last_spawn["config"].agent.inherit_mcp_servers is True
+
     async def test_start_agent_uses_spawn_direct_for_reviewer(
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict]
     ) -> None:

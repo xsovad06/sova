@@ -2,7 +2,7 @@
 
 Imported by both the IPC runtime spawn path (``sova.ipc.runtime``) and the
 LLM provider invoke/stream paths (``sova.llm.providers.claude_code``). It
-has no intra-project imports of its own, so it can never be the module that
+imports only ``sova.utils`` at runtime, so it can never be the module that
 closes an import cycle between those two layers. Note this does not make the
 import free: ``import sova.llm.cli_args`` still executes ``sova/llm/__init__``,
 which pulls in ``client`` and ``provider``.
@@ -12,8 +12,15 @@ from __future__ import annotations
 
 import os
 import tempfile
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+from sova.utils.mcp_config import agent_mcp_config
+
+if TYPE_CHECKING:
+    from sova.config.models import ProjectConfig
 
 # Fixed constant, no user text: blanks the commit and PR attribution so the CLI's built-in git
 # instructions stop telling the model to end PR bodies with "Generated with Claude Code".
@@ -31,6 +38,47 @@ ISOLATED_SYSTEM_PROMPT = (
     "request asks for."
 )
 
+# The built-in tools of an agent a pipeline step starts. No tool search and no subagents: see tool_turn_start().
+PIPELINE_STEP_TOOLS: tuple[str, ...] = ("Bash", "Read", "Edit", "Write", "Monitor", "TaskStop")
+
+
+@dataclass(frozen=True)
+class ToolTurnStart:
+    """What a Claude turn with tools starts with, beyond the arguments every turn shares."""
+
+    args: tuple[str, ...] = ()
+    env: dict[str, str] = field(default_factory=dict, repr=False)  # may hold the sidecar's token
+
+
+def tool_turn_start(config: ProjectConfig | None, *, pipeline_step: bool = False) -> ToolTurnStart:
+    """Resolve what a Claude turn with tools loads, so it starts with only what it uses.
+
+    Every such turn starts without the operator's MCP servers (unless ``agent.inherit_mcp_servers``) and without
+    their auto memory. *pipeline_step* also removes skills and slash commands, since SOVA writes a step's prompt out
+    in full, and leaves only ``PIPELINE_STEP_TOOLS``. A ``/command`` prompt must not pass it.
+
+    With the operator's servers inherited the tool limit is dropped too: it removes the tool search tool, and
+    without that every MCP tool definition loads in full.
+
+    A *config* of None (it could not be loaded) gets the defaults, never the operator's whole setup.
+    """
+    args: list[str] = []
+    env = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+    inherit = config is not None and config.agent.inherit_mcp_servers
+    if not inherit:
+        args.append("--strict-mcp-config")
+        # --strict-mcp-config ignores .mcp.json too, so the one server SOVA itself configures is named here.
+        sidecar = agent_mcp_config(config.mcp.atlassian) if config is not None else None
+        if sidecar is not None:
+            mcp_config, sidecar_env = sidecar
+            args.extend(["--mcp-config", mcp_config])
+            env.update(sidecar_env)
+    if pipeline_step:
+        args.append("--disable-slash-commands")
+        if not inherit:
+            args.extend(["--tools", ",".join(PIPELINE_STEP_TOOLS)])
+    return ToolTurnStart(args=tuple(args), env=env)
+
 
 def build_claude_cli_args(
     *,
@@ -40,6 +88,7 @@ def build_claude_cli_args(
     output_format: str = "json",
     system_prompt_file: Path | str | None = None,
     isolated: bool = False,
+    start: ToolTurnStart | None = None,
 ) -> list[str]:
     """Build the ``claude -p`` argv shared by every CLI invocation path.
 
@@ -81,12 +130,18 @@ def build_claude_cli_args(
     constant holds no user text, so it does not reopen the argv-visibility
     gap described above.
 
+    *start* is what a turn with tools loads (``tool_turn_start()``); its ``env``
+    is the caller's to apply. An isolated turn has no tools, so it takes none.
+
     Every variant, ``isolated=True`` included, carries exactly one
     ``--settings`` holding a fixed attribution override. It contains no user
     text, so it does not reopen the argv-visibility gap above. Whether
     ``--safe-mode`` honours ``--settings`` is unverified (``claude --help``
     does not say), so isolated turns are not guaranteed to be covered.
     """
+    if isolated and start is not None:
+        raise ValueError("an isolated turn has no tools, so it takes no tool turn start")
+
     args = [
         "claude",
         "-p",
@@ -117,6 +172,9 @@ def build_claude_cli_args(
 
     if isolated:
         args.extend(["--safe-mode", "--tools", ""])
+
+    if start is not None:
+        args.extend(start.args)
 
     return args
 

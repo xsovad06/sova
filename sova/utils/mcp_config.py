@@ -264,7 +264,7 @@ def atlassian_token_inlined(cfg: AtlassianMCPConfig) -> bool:
     return cfg.token != os.environ.get(ATLASSIAN_TOKEN_ENV)
 
 
-def build_atlassian_mcp_server_config(cfg: AtlassianMCPConfig) -> dict[str, Any]:
+def build_atlassian_mcp_server_config(cfg: AtlassianMCPConfig, *, inline_token: bool = True) -> dict[str, Any]:
     """Build the ``.mcp.json`` entry for the mcp-atlassian sidecar (Confluence + Jira).
 
     Credentials are passed as env vars for the child process, not baked into the
@@ -274,9 +274,9 @@ def build_atlassian_mcp_server_config(cfg: AtlassianMCPConfig) -> dict[str, Any]
     When the token is unset or supplied through the environment, a
     ``${SOVA_MCP_ATLASSIAN_TOKEN}`` placeholder is emitted instead of a literal:
     the Claude CLI expands it at launch, keeping the secret out of the on-disk
-    config entirely.
+    config entirely. *inline_token* False always emits the placeholder.
     """
-    token = cfg.token if atlassian_token_inlined(cfg) else f"${{{ATLASSIAN_TOKEN_ENV}}}"
+    token = cfg.token if inline_token and atlassian_token_inlined(cfg) else f"${{{ATLASSIAN_TOKEN_ENV}}}"
     env: dict[str, str] = {"READ_ONLY_MODE": "true" if cfg.read_only else "false"}
 
     for product, url in (("JIRA", cfg.jira_url), ("CONFLUENCE", cfg.confluence_url)):
@@ -317,3 +317,22 @@ def atlassian_config_problems(cfg: AtlassianMCPConfig) -> list[str]:
         problems.append("set mcp.atlassian.email (required when auth_type is api_token)")
 
     return problems
+
+
+def agent_mcp_config(cfg: AtlassianMCPConfig) -> tuple[str, dict[str, str]] | None:
+    """The Atlassian sidecar for a spawned agent as (``--mcp-config`` JSON, environment it needs).
+
+    None when it is off or could not start.
+
+    The JSON goes on the agent's command line, which any process on the machine can read, so it names the token
+    only as a placeholder the Claude CLI expands. The token itself travels in the agent's environment.
+    """
+    if not cfg.enabled:
+        return None
+    problems = atlassian_config_problems(cfg)
+    if problems:
+        log.warning("mcp_config.agent_sidecar_skipped", server=ATLASSIAN_MCP_NAME, problems=problems)
+        return None
+    server = build_atlassian_mcp_server_config(cfg, inline_token=False)
+    token_env = {ATLASSIAN_TOKEN_ENV: cfg.token} if cfg.token else {}
+    return json.dumps({"mcpServers": {ATLASSIAN_MCP_NAME: server}}), token_env

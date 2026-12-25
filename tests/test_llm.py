@@ -2858,6 +2858,69 @@ class TestClaudeCodeProvider:
         assert not GIT_LOCATION_VARS & isolated_env.keys()
         assert plain_env["GIT_DIR"] == str(tmp_path / "repo" / ".git")
 
+    async def test_a_slash_command_starts_lean_and_keeps_its_skills(self, mock_run: AsyncMock, tmp_path: Path) -> None:
+        """``/research`` runs through invoke_command(): no operator MCP server or auto memory, but every command."""
+        from sova.llm.providers.claude_code import ClaudeCodeProvider
+        from sova.utils.shell import ShellResult
+
+        mock_run.return_value = ShellResult(returncode=0, stdout=_make_cli_json(), stderr="")
+        commands = tmp_path / ".claude" / "commands"
+        commands.mkdir(parents=True)
+        (commands / "research.md").write_text("Research it.", encoding="utf-8")
+
+        await ClaudeCodeProvider().invoke_command("/research", "42", cwd=tmp_path)
+
+        args = mock_run.call_args.args
+        assert mock_run.call_args.kwargs["stdin"] == "/research 42"
+        assert "--strict-mcp-config" in args
+        assert "--disable-slash-commands" not in args
+        assert "--tools" not in args
+        assert mock_run.call_args.kwargs["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+
+    async def test_a_turn_with_tools_follows_the_project_of_its_cwd(self, mock_run: AsyncMock, tmp_path: Path) -> None:
+        from sova.config.models import AgentConfig, ProjectConfig
+        from sova.llm.providers.claude_code import ClaudeCodeProvider
+        from sova.utils.shell import ShellResult
+
+        mock_run.return_value = ShellResult(returncode=0, stdout=_make_cli_json(), stderr="")
+        load = AsyncMock(return_value=ProjectConfig(agent=AgentConfig(inherit_mcp_servers=True)))
+        with patch("sova.llm.providers.claude_code._try_load_config_async", load):
+            await ClaudeCodeProvider().invoke("Edit it", cwd=tmp_path, tools=True)
+
+        load.assert_awaited_once_with(tmp_path)
+        assert "--strict-mcp-config" not in mock_run.call_args.args
+
+    async def test_a_tool_free_turn_starts_as_before(
+        self, mock_run: AsyncMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from sova.llm.cli_args import ISOLATED_SYSTEM_PROMPT
+        from sova.llm.providers.claude_code import ClaudeCodeProvider
+        from sova.utils.shell import ShellResult
+
+        # An agent SOVA started runs this suite with the variable set.
+        monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
+        mock_run.return_value = ShellResult(returncode=0, stdout=_make_cli_json(), stderr="")
+        await ClaudeCodeProvider().invoke("Review this diff", cwd=tmp_path)
+
+        # Spelled out, so a change in the builder cannot move both sides of the comparison.
+        assert list(mock_run.call_args.args) == [
+            "claude",
+            "-p",
+            "--output-format",
+            "json",
+            "--permission-mode",
+            "bypassPermissions",
+            "--settings",
+            '{"attribution":{"commit":"","pr":""}}',
+            "--system-prompt",
+            ISOLATED_SYSTEM_PROMPT,
+            "--safe-mode",
+            "--tools",
+            "",
+        ]
+        assert "--strict-mcp-config" not in mock_run.call_args.args
+        assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in mock_run.call_args.kwargs["env"]
+
     async def test_isolated_invoke_resolves_routing_and_fallbacks_from_the_caller_cwd(
         self, mock_run: AsyncMock, tmp_path: Path
     ) -> None:
@@ -2975,6 +3038,29 @@ class TestClaudeCodeProvider:
         assert "--verbose" in call_args
         assert "--output-format" in call_args
         assert "stream-json" in call_args
+
+    async def test_a_streaming_turn_starts_lean_too(self, tmp_path: Path) -> None:
+        """It has every built-in tool, so it follows the same rule as invoke(tools=True) (#1766)."""
+        from sova.config.models import AtlassianMCPConfig, MCPConfig, ProjectConfig
+        from sova.llm.providers.claude_code import _start_streaming_process
+
+        mock_proc = AsyncMock(stdin=MagicMock(drain=AsyncMock()))
+        sidecar = AtlassianMCPConfig(enabled=True, jira_url="https://jira.example.com", auth_type="pat", token="s3cret")
+        load = AsyncMock(return_value=ProjectConfig(mcp=MCPConfig(atlassian=sidecar)))
+        with (
+            patch("sova.llm.providers.claude_code._try_load_config_async", load),
+            patch(
+                "sova.llm.providers.claude_code.asyncio.create_subprocess_exec", AsyncMock(return_value=mock_proc)
+            ) as mock_exec,
+        ):
+            await _start_streaming_process("hello", cwd=tmp_path)
+
+        load.assert_awaited_once_with(tmp_path)
+        assert "--strict-mcp-config" in mock_exec.call_args.args
+        assert "--disable-slash-commands" not in mock_exec.call_args.args
+        assert "s3cret" not in " ".join(mock_exec.call_args.args)
+        env = mock_exec.call_args.kwargs["env"]
+        assert (env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], env["SOVA_MCP_ATLASSIAN_TOKEN"]) == ("1", "s3cret")
 
     async def test_start_streaming_process_sends_prompt_via_stdin_not_argv(self) -> None:
         """The prompt must never appear on argv; it is written to stdin and the pipe closed."""
