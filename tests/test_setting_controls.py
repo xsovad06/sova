@@ -268,6 +268,16 @@ return { afterSave, afterPoll: state(el) };
 
         assert {"message": "Config saved but supervisor reload failed", "type": "warning"} in out["toasts"]
 
+    def test_save_warning_is_reported(self, tmp_path: Path) -> None:
+        out = _run(
+            tmp_path,
+            _SWITCH,
+            post=_ok({"warning": "Saved to sova.toml only"}),
+            config={"supervisor.auto_triage": True},
+        )
+
+        assert {"message": "Saved to sova.toml only", "type": "warning"} in out["toasts"]
+
     def test_loads_its_value_when_none_is_given(self, tmp_path: Path) -> None:
         script = """
 const el = ctx.settingSwitch('oversight.enabled', { label: 'Oversight' });

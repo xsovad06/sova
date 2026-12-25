@@ -859,6 +859,24 @@ class TestConnectionsAPI:
         assert data == {"status": "ok", "runtime": "aider"}
         mock_update.assert_awaited_once_with(ANY, key="agent.runtime", value="aider")
 
+    async def test_activate_runtime_forwards_a_save_warning(self, client: AsyncClient) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        runtime = _FakeNoAuthDetailsProvider(True, "ok")
+        saved = {"status": "ok", "warning": "Saved to sova.toml only"}
+        with (
+            patch("sova.dashboard.services.setup_service.load_config", return_value=_fake_full_cfg()),
+            patch("sova.ipc.runtime.create_runtime", return_value=runtime),
+            patch("sova.settings.store.update_config", AsyncMock(return_value=saved)),
+            patch("sova.ipc.runtime.reload_runtime"),
+        ):
+            resp = await client.post(
+                "/api/connections/runtime/activate",
+                json={"runtime": "aider"},
+                headers=_csrf_request_headers(client),
+            )
+        assert resp.json() == {"status": "ok", "runtime": "aider", "warning": "Saved to sova.toml only"}
+
     async def test_activate_runtime_reloads_in_process_runtime(self, client: AsyncClient) -> None:
         """Mirrors test_activate_llm_reloads_in_process_provider: this path
         writes through update_config() directly, bypassing POST

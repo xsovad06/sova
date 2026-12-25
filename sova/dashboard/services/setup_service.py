@@ -1164,7 +1164,10 @@ async def activate_runtime_candidate(project_dir: Path, runtime: str) -> dict:
     reload_runtime(cfg)
 
     _invalidate_auth_status_cache(project_dir)
-    return {"status": "ok", "runtime": runtime}
+    response = {"status": "ok", "runtime": runtime}
+    if "warning" in result:
+        response["warning"] = result["warning"]
+    return response
 
 
 def _is_headless_environment() -> bool:

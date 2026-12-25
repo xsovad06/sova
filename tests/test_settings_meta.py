@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import types
+import typing
+from typing import Annotated
+
 import pytest
 from pydantic_settings import BaseSettings
 
@@ -10,18 +14,19 @@ from sova.config.settings_meta import GROUP_ORDER, GROUPS, REGISTRY, get_meta
 from sova.settings.store import _humanize_key, _infer_group, _infer_type, get_grouped_config
 
 
-def _optional_container(key: str, container: type) -> bool:
-    """True when the config field behind *key* is declared as an optional *container* (``list[str] | None``)."""
-    import typing
-
+def _field_annotation(key: str) -> object:
+    """The type the config field behind the dotted *key* is declared with."""
     from sova.config.models import ProjectConfig
 
-    model: type = ProjectConfig
-    parts = key.split(".")
-    for part in parts[:-1]:
-        model = model.model_fields[part].annotation
-    annotation = model.model_fields[parts[-1]].annotation
-    args = typing.get_args(annotation)
+    annotation: object = ProjectConfig
+    for part in key.split("."):
+        annotation = annotation.model_fields[part].annotation
+    return annotation
+
+
+def _optional_container(key: str, container: type) -> bool:
+    """True when the config field behind *key* is declared as an optional *container* (``list[str] | None``)."""
+    args = typing.get_args(_field_annotation(key))
     return type(None) in args and any(typing.get_origin(arg) is container for arg in args)
 
 
@@ -360,6 +365,20 @@ def _model_leaf_keys(model: BaseSettings, prefix: str = "") -> set[str]:
     return keys
 
 
+def _is_int_list(annotation: object) -> bool:
+    """True for ``list[int]``, also when constrained (``Annotated``) or optional."""
+    origin = typing.get_origin(annotation)
+    args = typing.get_args(annotation)
+    if origin is Annotated:
+        return _is_int_list(args[0])
+    if origin in (typing.Union, types.UnionType):
+        return any(_is_int_list(arg) for arg in args)
+    if origin is not list:
+        return False
+    item = args[0]
+    return (typing.get_args(item)[0] if typing.get_origin(item) is Annotated else item) is int
+
+
 class TestSettingMetaRegistryParity:
     """Every ProjectConfig leaf field has a SettingMeta entry, and vice versa (issue #1208)."""
 
@@ -379,22 +398,23 @@ class TestSettingMetaRegistryParity:
         extra = sorted(registry_keys - model_keys)
         assert not extra, f"SettingMeta entries with no matching ProjectConfig field: {extra}"
 
-    def test_json_editable_objects_are_flat_string_mappings(self) -> None:
-        """Only a flat name-to-text mapping may opt into the JSON editor, whose save replaces the whole value."""
-        from pydantic.fields import FieldInfo
-
+    def test_registered_int_lists_declare_their_item_type(self) -> None:
         from sova.config.models import ProjectConfig
 
+        model_keys = _model_leaf_keys(ProjectConfig())
+        int_lists = {key for key in model_keys if get_meta(key) and _is_int_list(_field_annotation(key))}
+
+        assert {"supervisor.task_queue", "dashboard.hidden_issues"} <= int_lists
+        untyped = sorted(key for key in int_lists if get_meta(key).item_type != "int")
+        assert not untyped, f'list[int] settings without item_type="int": {untyped}'
+
+    def test_json_editable_objects_are_flat_string_mappings(self) -> None:
+        """Only a flat name-to-text mapping may opt into the JSON editor, whose save replaces the whole value."""
         editable = [m for m in REGISTRY if m.json_editable]
         assert [m.key for m in editable] == ["task_source.jira_priority_mapping"]
         for meta in editable:
             assert meta.value_type == "object"
-            model: type = ProjectConfig
-            *parents, leaf = meta.key.split(".")
-            for part in parents:
-                model = model.model_fields[part].annotation
-            field: FieldInfo = model.model_fields[leaf]
-            assert field.annotation == dict[str, str], meta.key
+            assert _field_annotation(meta.key) == dict[str, str], meta.key
 
 
 class TestSettingsSections:
@@ -491,8 +511,6 @@ class TestSettingsSections:
 
 def test_secret_settings_are_exactly_the_fields_hidden_from_repr() -> None:
     """A credential is both masked in the settings UI (value_type "secret") and kept out of repr()."""
-    import typing
-
     from pydantic import BaseModel
 
     from sova.config.models import ProjectConfig

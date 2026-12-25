@@ -170,6 +170,7 @@ class TestUpdateConfigIntegration:
         with patch("sova.settings.store._save_setting_to_db", return_value=False):
             result = await update_config(tmp_path, key="agent.max_budget", value="25")
         assert result.get("status") == "ok"
+        assert "database write failed" in result["warning"]
         assert "25" in toml_file.read_text()
 
     async def test_toml_missing_falls_back_to_db_only(self, tmp_path) -> None:
@@ -352,24 +353,51 @@ class TestObjectSettingRoundTrip:
         assert flags == {"task_source.jira_priority_mapping": True, "task_source.jira_status_mapping": False}
 
 
+@pytest.mark.usefixtures("_dispose_project_engines")
 class TestIntListSetting:
-    """``dashboard.hidden_issues`` is a list[int]: its entries are cast, and anything else is refused up front."""
+    """A list[int] setting's entries are cast, and anything else is refused up front."""
 
-    @pytest.mark.parametrize("value", ["12, 7", "[12, 7]", '["12", "7"]'])
-    async def test_issue_numbers_round_trip_as_ints(self, tmp_path, value: str) -> None:
+    KEYS = ("dashboard.hidden_issues", "supervisor.task_queue")
+
+    @staticmethod
+    def _stored(project_dir: Path, key: str) -> list[int]:
         from sova.config.loader import load_config
+
+        section, field = key.split(".")
+        return getattr(getattr(load_config(project_dir), section), field)
+
+    @pytest.mark.parametrize("key", KEYS)
+    @pytest.mark.parametrize("value", ["12, 7", "[12, 7]", '["12", "7"]'])
+    async def test_issue_numbers_round_trip_as_ints(self, tmp_path, key: str, value: str) -> None:
         from sova.settings.store import update_config
 
-        result = await update_config(tmp_path, key="dashboard.hidden_issues", value=value)
+        result = await update_config(tmp_path, key=key, value=value)
 
         assert result.get("status") == "ok"
-        assert load_config(tmp_path).dashboard.hidden_issues == [12, 7]
+        assert self._stored(tmp_path, key) == [12, 7]
 
+    @pytest.mark.parametrize("key", KEYS)
+    async def test_an_empty_value_replaces_a_stored_list(self, tmp_path, key: str) -> None:
+        from sova.settings.store import update_config
+
+        await update_config(tmp_path, key=key, value="12, 7")
+        result = await update_config(tmp_path, key=key, value="")
+
+        assert result.get("status") == "ok"
+        assert self._stored(tmp_path, key) == []
+
+    @pytest.mark.parametrize("key", KEYS)
     @pytest.mark.parametrize(("value", "bad"), [("12, abc", "abc"), ("0", "0"), ("-3", "-3"), ("1.5", "1.5")])
-    def test_an_entry_that_is_not_a_positive_whole_number_is_rejected(self, value: str, bad: str) -> None:
-        error = _validate_value_type("dashboard.hidden_issues", value)
+    async def test_an_entry_that_is_not_a_positive_whole_number_is_rejected(
+        self, tmp_path, key: str, value: str, bad: str
+    ) -> None:
+        from sova.settings.store import update_config
 
-        assert error == f"'dashboard.hidden_issues' expects positive whole numbers, got '{bad}'"
+        await update_config(tmp_path, key=key, value="12, 7")
+        result = await update_config(tmp_path, key=key, value=value)
+
+        assert result == {"error": f"'{key}' expects positive whole numbers, got '{bad}'"}
+        assert self._stored(tmp_path, key) == [12, 7]
 
     def test_a_string_list_setting_keeps_its_entries_as_strings(self) -> None:
         assert _cast_value("12, a", "list") == ["12", "a"]

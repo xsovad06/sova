@@ -23,6 +23,9 @@ from sova.oversight.fleet import (
     FleetService,
 )
 
+# FleetService also reads TelemetryEvent rows through get_session(), so another file's leftover rows would count here.
+pytestmark = pytest.mark.usefixtures("reset_db_rows")
+
 
 @pytest.fixture(autouse=True)
 def _clear_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
