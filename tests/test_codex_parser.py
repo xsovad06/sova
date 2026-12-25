@@ -534,7 +534,10 @@ class TestTurnCompleted:
         preview = parser.parse_line(_line(type="item.completed", item={"item_type": "agent_message", "text": message}))
         event = parser.parse_line(_line(type="turn.completed", usage={}))
 
-        assert preview is None
+        assert preview is not None
+        assert preview.text == ""
+        assert preview.message is not None
+        assert preview.message.text.endswith("END")
         assert event is not None
         assert event.result is not None
         assert event.result.text == ""

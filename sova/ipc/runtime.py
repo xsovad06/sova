@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from sova.config.models import RUNTIME_MODEL_PIN_ROLES, CodexConfig, ProjectConfig
-from sova.ipc.claude_stream import claude_event_blocks
+from sova.ipc.claude_stream import claude_agent_message, claude_event_blocks
 from sova.ipc.control import AgentProcess, FileAgentProcess
 from sova.llm.cli_args import build_claude_cli_args, build_claude_conversation_args
 from sova.llm.errors import ComponentMisconfiguredError
@@ -862,6 +862,7 @@ class ClaudeCodeRuntime(AgentRuntime):
                 lines=lines,
                 kinds=[kind for _l, kind in blocks],
                 usage=usage,
+                message=claude_agent_message(data, blocks),
             )
 
         if event_type == "result":

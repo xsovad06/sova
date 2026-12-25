@@ -870,6 +870,13 @@ class TestAgentDecisions:
             },
         ]
 
+    @pytest.mark.parametrize("closing", [f'</sova-decisions id="{_NONCE}">', f'</sova-decisions id="{_NONCE}" \n>'])
+    def test_a_closing_tag_repeating_the_cycles_id_closes_the_block(self, closing: str) -> None:
+        text = _reply([{"ref": "thread:T1", "status": "fixed", "evidence": "a.py:3"}])
+        decisions, errors = parse_decisions(text.replace("</sova-decisions>", closing), _GIVEN, _NONCE)
+
+        assert ([d["ref"] for d in decisions], errors) == (["thread:T1"], [])
+
     def test_a_fenced_block_is_read(self) -> None:
         entries = [{"ref": "thread:T1", "status": "already_fixed", "evidence": "a.py:3"}]
         text = _block(f"```json\n{json.dumps(entries)}\n```")
@@ -917,6 +924,10 @@ class TestAgentDecisions:
         ("text", "error"),
         [
             ("I fixed everything.", "no <sova-decisions> block with this cycle's id"),
+            (_block("[]").removesuffix("</sova-decisions>"), "is not closed"),
+            (_block("[]").replace("</sova-decisions>", '</sova-decisions id="feedface">'), "is not closed"),
+            (f'```\n<sova-decisions id="{_NONCE}">\n', "is not closed"),
+            (f'The <sova-decisions id="{_NONCE}"> block is above.', "returned no <sova-decisions> block"),
             (_block("[{]"), "not valid JSON"),
             (_block('{"ref": "thread:T1"}'), "must hold a JSON array"),
         ],
@@ -960,6 +971,14 @@ class TestAgentDecisions:
         assert "sova-handled" not in note
         assert "[this](" not in note
 
+    def test_a_credential_never_reaches_the_public_note(self) -> None:
+        secret = "ghp_" + "a1B2" * 9
+        entries = [{"ref": "thread:T1", "status": "fixed", "evidence": "a.py:3", "reply": f"Token {secret} moved."}]
+        decisions, _ = parse_decisions(_reply(entries), _GIVEN, _NONCE)
+
+        assert secret not in decisions[0]["reply"]
+        assert "REDACTED" in decisions[0]["reply"]
+
     @pytest.mark.asyncio
     async def test_the_step_records_the_decisions_from_the_agents_reply(
         self, execution_context: ExecutionContext
@@ -995,24 +1014,136 @@ class TestAgentDecisions:
         self, execution_context: ExecutionContext
     ) -> None:
         """Codex caps ``text`` as a display preview: the decisions block at the end is only in ``full_text``."""
-        findings = [{"file": "a.py", "line": 1, "description": "bug", "severity": 8, "category": "correctness"}]
-        ref = handoff_ref(findings[0])
-        text = _reply([{"ref": ref, "status": "fixed", "evidence": "a.py:1"}])
+        text = _decided("a.py:1")
         result = LLMResult(text=text[:20], full_text=text, truncated=True, model="m", cost_usd=Decimal("0.01"))
-        with (
-            patch(
-                "sova.core.steps.address_review.run",
-                new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123")),
-            ),
-            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=findings)),
-            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
-            patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock(return_value=result)),
-            patch("sova.core.steps.address_review._decisions_nonce", return_value=_NONCE),
-        ):
-            await AddressReviewStep().execute(execution_context)
+        await _execute_with_reply(execution_context, result)
 
-        assert [d["ref"] for d in execution_context.address_decisions] == [ref]
+        assert [d["ref"] for d in execution_context.address_decisions] == [_STEP_REFS[0]]
         assert execution_context.address_decision_errors == []
+
+
+_STEP_FINDINGS = [
+    {"file": "a.py", "line": 1, "description": "bug", "severity": 8, "category": "correctness"},
+    {"file": "b.py", "line": 2, "description": "leak", "severity": 8, "category": "correctness"},
+]
+_STEP_REFS = [handoff_ref(f) for f in _STEP_FINDINGS]
+
+
+def _decided(*evidence: str, nonce: str = _NONCE) -> str:
+    """A message deciding the step's findings in order, one per evidence given."""
+    entries = [{"ref": ref, "status": "fixed", "evidence": e} for ref, e in zip(_STEP_REFS, evidence, strict=False)]
+    return _reply(entries, nonce)
+
+
+async def _execute_with_reply(ctx: ExecutionContext, result: LLMResult) -> None:
+    with (
+        patch(
+            "sova.core.steps.address_review.run", new=AsyncMock(return_value=MagicMock(success=True, stdout="abc123"))
+        ),
+        patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=_STEP_FINDINGS)),
+        patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
+        patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock(return_value=result)),
+        patch("sova.core.steps.address_review._decisions_nonce", return_value=_NONCE),
+        patch("sova.core.steps.address_review._status_or_none", new=AsyncMock(return_value=_Status([], [], []))),
+    ):
+        await AddressReviewStep().execute(ctx)
+
+
+class TestDecisionsAcrossMessages:
+    """The agent may send its block and then another message: the newest message holding a block decides."""
+
+    @pytest.mark.parametrize(
+        ("messages", "evidence", "newer"),
+        [
+            pytest.param([_decided("a.py:1", "b.py:2"), "Tests pass."], ["a.py:1", "b.py:2"], 1, id="then-no-block"),
+            pytest.param(
+                [_decided("a.py:1"), f'My <sova-decisions id="{_NONCE}"> block above stands.'],
+                ["a.py:1"],
+                1,
+                id="then-only-names-the-tag",
+            ),
+            pytest.param(
+                [_decided("a.py:1"), _decided("a.py:9", nonce="feedface"), "Done."], ["a.py:1"], 2, id="then-foreign-id"
+            ),
+            pytest.param(
+                [_decided("a.py:1"), f'My decisions stand in <sova-decisions id="{_NONCE}">'],
+                ["a.py:1"],
+                1,
+                id="then-trailing-opening-tag",
+            ),
+            pytest.param(
+                [_decided("a.py:1"), f'The tag was:\n```\n<sova-decisions id="{_NONCE}">\n```'],
+                ["a.py:1"],
+                1,
+                id="then-fenced-opening-tag",
+            ),
+            pytest.param(
+                [_decided("a.py:1"), _decided("a.py:9").replace("</sova-decisions>", "</sova-decision>")],
+                ["a.py:1"],
+                1,
+                id="then-unclosed",
+            ),
+            # The newer list replaces the older one whole: the finding it omits is not decided.
+            pytest.param([_decided("a.py:1", "b.py:2"), _decided("a.py:9")], ["a.py:9"], 0, id="newest-wins"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_the_newest_message_with_a_block_decides(
+        self, execution_context: ExecutionContext, messages: list[str], evidence: list[str], newer: int
+    ) -> None:
+        with capture_logs() as logs:
+            await _execute_with_reply(execution_context, LLMResult(text=messages[-1], model="m", messages=messages))
+
+        assert [d["evidence"] for d in execution_context.address_decisions] == evidence
+        assert execution_context.address_decision_errors == []
+        earlier = [e for e in logs if e["event"] == "step.address_review.earlier_message_used"]
+        assert [(e["log_level"], e["newer_messages"]) for e in earlier] == ([("info", newer)] if newer else [])
+
+    @pytest.mark.parametrize(
+        ("messages", "text", "error"),
+        [
+            pytest.param([_decided("a.py:1"), _block("[{]")], _block("[{]"), "not valid JSON", id="newest-is-invalid"),
+            # The CLI's final text is the last message's last part, which alone would hide the first block.
+            pytest.param(
+                [_decided("a.py:1") + "\n" + _decided("a.py:9")],
+                _decided("a.py:9"),
+                "2 decisions blocks",
+                id="two-in-one-message",
+            ),
+            pytest.param(
+                [_decided("a.py:1").removesuffix("</sova-decisions>"), "Done."], "Done.", "is not closed", id="unclosed"
+            ),
+            pytest.param(
+                [_decided("a.py:1"), _block("Updated list: [{}]")],
+                _block("Updated list: [{}]"),
+                "not valid JSON",
+                id="newest-has-lead-in-prose",
+            ),
+            pytest.param(
+                [_decided("a.py:1") + "\n" + _decided("a.py:9")],
+                _decided("a.py:9") + " \n",
+                "2 decisions blocks",
+                id="two-in-one-message-trailing-space",
+            ),
+            pytest.param([_decided("a.py:1"), _block("null")], _block("null"), "JSON array", id="newest-is-null"),
+            pytest.param(
+                [_decided("a.py:1") + "\n" + _decided("a.py:9").removesuffix("</sova-decisions>")],
+                "Done.",
+                "2 decisions blocks",
+                id="closed-then-unclosed-in-one-message",
+            ),
+            pytest.param([_decided("a.py:1", nonce="feedface"), "Done."], "Done.", "returned no", id="only-foreign"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_no_decision_is_taken_from_an_unusable_reply(
+        self, execution_context: ExecutionContext, messages: list[str], text: str, error: str
+    ) -> None:
+        await _execute_with_reply(execution_context, LLMResult(text=text, model="m", messages=messages))
+
+        assert execution_context.address_decisions == []
+        assert len(execution_context.address_decision_errors) == 1
+        assert error in execution_context.address_decision_errors[0]
 
 
 class TestDecisionBlockEdges:
@@ -1039,6 +1170,14 @@ class TestDecisionBlockEdges:
         text = f"You asked me to answer {quoted}.\n{_reply(entries)}"
 
         decisions, errors = parse_decisions(text, _GIVEN, _NONCE)
+
+        assert ([d["ref"] for d in decisions], errors) == (["thread:T1"], [])
+
+    @pytest.mark.parametrize("mention", ['<sova-decisions id="{}">', '```\n<sova-decisions id="{}">\n```'])
+    def test_naming_the_tag_after_the_block_in_one_message_keeps_it(self, mention: str) -> None:
+        entries = [{"ref": "thread:T1", "status": "already_fixed", "evidence": "a.py:3"}]
+
+        decisions, errors = parse_decisions(f"{_reply(entries)}\n{mention.format(_NONCE)}", _GIVEN, _NONCE)
 
         assert ([d["ref"] for d in decisions], errors) == (["thread:T1"], [])
 

@@ -699,6 +699,8 @@ async def _run_agent_process(
     # The latest usage each assistant message reported, by message id (the CLI repeats it as the message grows).
     # Read only when the dispatch times out before a terminal result: that result is otherwise the spend's source.
     streamed_usage: dict[str, StreamUsage] = {}
+    # The parts of each message the agent wrote, by message id in stream order (LLMResult.messages).
+    agent_messages: dict[str, list[str]] = {}
 
     async def _drain_stdout() -> None:
         nonlocal result, seen_session
@@ -715,6 +717,8 @@ async def _run_agent_process(
                 continue
             if event.usage is not None:
                 streamed_usage[event.usage.message_id] = event.usage
+            if event.message is not None:
+                agent_messages.setdefault(event.message.message_id, []).append(event.message.text)
             if event.type == "result" and event.result is not None:
                 if (
                     codex_parser is not None
@@ -724,8 +728,8 @@ async def _run_agent_process(
                     # Only a valid id (an invalid one has no entry on the step) whose result carries tokens: a
                     # failure event with no usage field leaves the session unbilled, so recovery reads its rollout.
                     sessions_with_result.add(codex_parser.session_id)
-                # accumulate, not overwrite: a thread that runs several turns
-                # (today only Codex) reports each turn's own token usage, not
+                # accumulate, not overwrite: a spawn that runs several turns
+                # (Codex or Claude Code) reports each turn's own token usage, not
                 # a thread-cumulative total, so a later turn.completed would
                 # otherwise silently drop every earlier turn's spend.
                 result = accumulate_llm_result(result, event.result)
@@ -824,6 +828,7 @@ async def _run_agent_process(
     # ended on a tool call is returned with an empty answer.
     exited_cleanly = codex_parser is None or proc.returncode is None or proc.returncode <= 0
     if result is not None and not result.is_error and exited_cleanly:
+        result.messages = ["\n".join(parts) for parts in agent_messages.values()]
         return result
 
     if result is not None:

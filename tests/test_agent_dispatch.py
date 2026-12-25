@@ -310,7 +310,7 @@ class TestDispatchToolStep:
         assert runtime.spawn_calls[0]["env"]["PYTEST_XDIST_AUTO_NUM_WORKERS"] == expected
 
     async def test_multiple_terminal_results_accumulate_usage(self, tmp_path: Path) -> None:
-        """A thread that runs several turns (today only Codex) reports each turn's own
+        """A spawn that runs several turns (Codex or Claude Code) reports each turn's own
         token usage, not a thread-cumulative total, so two terminal 'result' events in
         one spawn's stdout must sum rather than let the later one drop the earlier
         turn's spend (issue #1128 review)."""
@@ -2300,3 +2300,81 @@ class TestTimeoutBillsStreamedUsage:
         # The dispatch returns a successful result for its caller to record: it adds nothing itself.
         assert ctx.cost_usd == Decimal("0")
         assert ctx.output_tokens == 0
+
+
+class _ClaudeStreamRuntime(_StubRuntime):
+    """A runtime parsing its stdout as ClaudeCodeRuntime does."""
+
+    def parse_output(self, line: str) -> StreamEvent | None:
+        from sova.ipc.runtime import ClaudeCodeRuntime
+
+        return ClaudeCodeRuntime().parse_output(line)
+
+
+def _claude_event(message_id: str, block: dict, *, event_type: str = "assistant", parent: str | None = None) -> str:
+    message = {"id": message_id, "content": [block]}
+    return _codex_event(type=event_type, parent_tool_use_id=parent, message=message)
+
+
+def _text(text: str) -> dict:
+    return {"type": "text", "text": text}
+
+
+def _codex_message(text: str) -> str:
+    return _codex_event(type="item.completed", item={"id": "item_0", "type": "agent_message", "text": text})
+
+
+class TestResultCarriesTheAgentsMessages:
+    """``LLMResult.messages`` holds each message the agent sent in the dispatch, oldest first (issue #1774)."""
+
+    @pytest.mark.parametrize(
+        ("runtime_cls", "stdout", "expected"),
+        [
+            pytest.param(
+                _ClaudeStreamRuntime,
+                [
+                    # One message arrives as one event per content block, all under its id.
+                    _claude_event("msg_1", _text("Part one")),
+                    _claude_event("msg_1", {"type": "tool_use", "name": "Bash", "input": {"command": "make lint"}}),
+                    _claude_event("msg_1", _text("part two")),
+                    _claude_event(
+                        "msg_u", {"type": "tool_result", "is_error": True, "content": "boom"}, event_type="user"
+                    ),
+                    _claude_event("msg_s", _text("subagent text"), parent="toolu_1"),
+                    "not json",
+                    _codex_event(type="made_up_event", message=3),
+                    _claude_event("msg_2", _text("All done.")),
+                    _codex_event(type="result", subtype="success", result="All done."),
+                ],
+                ["Part one\npart two", "All done."],
+                id="claude",
+            ),
+            pytest.param(
+                _CodexStreamRuntime,
+                [
+                    _codex_event(type="thread.started", thread_id="t-1"),
+                    _codex_event(type="turn.started"),
+                    _codex_message("x " * 3000 + "end of a long message"),
+                    _codex_event(
+                        type="item.completed",
+                        item={"type": "command_execution", "command": "ls", "aggregated_output": "tool output"},
+                    ),
+                    _codex_event(type="turn.completed", usage={"input_tokens": 1, "output_tokens": 1}),
+                    _codex_event(type="turn.started"),
+                    _codex_message("Second turn."),
+                    _codex_event(type="turn.completed", usage={"input_tokens": 1, "output_tokens": 1}),
+                ],
+                ["x " * 3000 + "end of a long message", "Second turn."],
+                id="codex-across-turns",
+            ),
+            pytest.param(_StubRuntime, ["a plain line", "__RESULT__"], [], id="runtime-without-messages"),
+        ],
+    )
+    async def test_messages(
+        self, tmp_path: Path, runtime_cls: type[_StubRuntime], stdout: list[str], expected: list[str]
+    ) -> None:
+        runtime = runtime_cls(_StubProcess(stdout=stdout))
+        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime), _stub_preflight():
+            result = await dispatch_prompt(_ToolStep(), "fix it", cwd=tmp_path)
+
+        assert result.messages == expected

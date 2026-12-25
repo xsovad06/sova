@@ -6,8 +6,9 @@ import json
 
 import pytest
 
-from sova.ipc.claude_stream import claude_event_lines, summarize_tool_error, summarize_tool_use
+from sova.ipc.claude_stream import claude_agent_message, claude_event_lines, summarize_tool_error, summarize_tool_use
 from sova.ipc.runtime import ClaudeCodeRuntime
+from sova.llm.models import StreamMessage
 
 
 def _assistant(*blocks: object) -> dict:
@@ -172,3 +173,47 @@ class TestRuntimeParseOutput:
     def test_event_with_no_lines_is_dropped(self) -> None:
         line = json.dumps(_assistant({"type": "thinking", "thinking": ""}))
         assert ClaudeCodeRuntime().parse_output(line) is None
+
+
+class TestClaudeAgentMessage:
+    """Only the top-level agent's own text is its message: everything else in the stream is tool output to it."""
+
+    _TEXT = {"type": "text", "text": " Done.\n"}
+
+    def test_text_blocks_are_kept_verbatim_and_other_blocks_left_out(self) -> None:
+        content = [
+            self._TEXT,
+            _tool_use("Bash", {"command": "echo hi"}),
+            {"type": "thinking", "thinking": "hm"},
+            self._TEXT,
+        ]
+        event = {"type": "assistant", "parent_tool_use_id": None, "message": {"id": "msg_1", "content": content}}
+
+        assert claude_agent_message(event) == StreamMessage("msg_1", " Done.\n\n Done.\n")
+
+    @pytest.mark.parametrize(
+        "event",
+        [
+            pytest.param({"type": "user", "message": {"id": "m", "content": [_TEXT]}}, id="user"),
+            pytest.param(
+                {"type": "assistant", "parent_tool_use_id": "toolu_1", "message": {"id": "m", "content": [_TEXT]}},
+                id="subagent",
+            ),
+            pytest.param(
+                {"type": "assistant", "message": {"id": "m", "content": [_tool_use("Bash", {"command": "ls"})]}},
+                id="tool-call-only",
+            ),
+            pytest.param({"type": "assistant", "message": {"content": [_TEXT]}}, id="no-message-id"),
+            pytest.param({"type": "assistant", "message": {"id": 7, "content": [_TEXT]}}, id="malformed-id"),
+            pytest.param({"type": "assistant", "message": {"id": "m", "content": "text"}}, id="malformed-content"),
+            pytest.param({"type": "assistant", "message": None}, id="malformed-message"),
+            pytest.param({"type": "assistant", "message": {"id": "m", "content": [None, 7]}}, id="malformed-block"),
+            pytest.param(
+                {"type": "assistant", "message": {"id": "m", "content": [{"type": "text", "text": None}]}},
+                id="non-string-text",
+            ),
+            pytest.param({"type": "assistant", "message": {"id": "m", "content": [{"type": "text"}]}}, id="no-text"),
+        ],
+    )
+    def test_anything_else_is_no_message(self, event: dict) -> None:
+        assert claude_agent_message(event) is None
