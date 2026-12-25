@@ -1853,12 +1853,13 @@ body.feed-resizing { -webkit-user-select: none; user-select: none; cursor: col-r
   bottom: calc(100% + 0.5rem);
   right: 0;
   width: 360px;
-  /* As tall as its content, so it never scrolls at a normal window height. The Machine section is fixed in size
+  /* As tall as its content, so it rarely scrolls. The Machine section is fixed in size
      (four totals rows and at most five project rows: resource-widget.js names a hub of five projects or fewer
      and, past that, lists four busy projects and folds every other one into one row), so only the agent table grows,
-     and the agent limit bounds its rows: eight agent rows plus a full Machine section come to about 680px, under
-     this cap at an 800px window. The cap is a guard only, so a very short window (or a limit far above eight)
-     cannot push the top of the panel off screen with no way to reach it. The phone sheet's ".sova-more-sheet .resource-widget-panel" rule sets max-height: none. */
+     and the agent limit bounds its rows: with every row and a full Machine section shown, five agent rows come to
+     about 700px, under this cap at an 800px window, and eight to about 800px, which needs an 880px window. The cap
+     is a guard only, so a shorter window (or a higher limit) cannot push the top of the panel off screen with no way
+     to reach it. The phone sheet's ".sova-more-sheet .resource-widget-panel" rule sets max-height: none. */
   max-height: calc(100vh - 5rem);
   overflow-y: auto;
   background: var(--color-surface-card);

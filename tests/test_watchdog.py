@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -23,6 +24,7 @@ from sova.supervisor.watchdog import (
     WatchdogFinding,
     _wait_spans,
 )
+from sova.utils.memory import KernelPressure
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -514,7 +516,10 @@ class TestScanOnce:
         mock_session.__aexit__ = AsyncMock(return_value=None)
         mock_get_session.return_value = mock_session
 
-        findings = await wd._scan_once()
+        # Memory pressure is reported to projects with an agent running only: an idle one learns of it from the
+        # banner and from the refused start.
+        with patch("sova.utils.memory.read_kernel_pressure", return_value=KernelPressure.CRITICAL):
+            findings = await wd._scan_once()
         assert findings == []
 
     @patch("sova.supervisor.watchdog.emit_safe")
@@ -597,10 +602,9 @@ class TestScanOnce:
         mock_get_session.return_value = mock_session
 
         with (
-            patch("sova.supervisor.watchdog.psutil") as mock_psutil,
+            patch("psutil.virtual_memory", return_value=_mock_virtual_memory(0.5)),
             patch("sova.runs.lifecycle.stop_agent", new_callable=AsyncMock) as mock_stop,
         ):
-            mock_psutil.virtual_memory.return_value = _mock_virtual_memory(0.5)
             findings = await wd._scan_once()
 
         assert [f.signal for f in findings] == [AnomalySignal.MEMORY_PRESSURE]
@@ -858,23 +862,35 @@ def _mock_virtual_memory(available_gb: float) -> MagicMock:
     return mem
 
 
+@contextlib.contextmanager
+def _memory(available_gb: float | None, kernel: KernelPressure) -> Iterator[None]:
+    """The machine's reading for the block; None makes the available-memory read fail."""
+    source = (
+        {"side_effect": OSError("unreadable")}
+        if available_gb is None
+        else {"return_value": _mock_virtual_memory(available_gb)}
+    )
+    with (
+        patch("psutil.virtual_memory", **source),
+        patch("sova.utils.memory.read_kernel_pressure", return_value=kernel),
+    ):
+        yield
+
+
 class TestMemoryPressureCheck:
     def test_returns_none_when_above_block_threshold(self) -> None:
         wd = _make_watchdog_with_memory_guard(block_threshold_gb=1.5)
-        with patch("sova.supervisor.watchdog.psutil") as mock_psutil:
-            mock_psutil.virtual_memory.return_value = _mock_virtual_memory(4.0)
+        with patch("psutil.virtual_memory", return_value=_mock_virtual_memory(4.0)):
             assert wd._check_memory_pressure([]) is None
 
     def test_returns_none_when_disabled(self) -> None:
         wd = _make_watchdog_with_memory_guard(enabled=False, block_threshold_gb=1.5)
-        with patch("sova.supervisor.watchdog.psutil") as mock_psutil:
-            mock_psutil.virtual_memory.return_value = _mock_virtual_memory(0.1)
+        with patch("psutil.virtual_memory", return_value=_mock_virtual_memory(0.1)):
             assert wd._check_memory_pressure([]) is None
 
     def test_warn_action_produces_warn_finding_with_sentinel_run_id(self) -> None:
         wd = _make_watchdog_with_memory_guard(block_threshold_gb=1.5, runtime_action="warn")
-        with patch("sova.supervisor.watchdog.psutil") as mock_psutil:
-            mock_psutil.virtual_memory.return_value = _mock_virtual_memory(0.5)
+        with patch("psutil.virtual_memory", return_value=_mock_virtual_memory(0.5)):
             finding = wd._check_memory_pressure([_make_run(run_id=7)])
 
         assert finding is not None
@@ -886,8 +902,7 @@ class TestMemoryPressureCheck:
         wd = _make_watchdog_with_memory_guard(block_threshold_gb=1.5, runtime_action="stop_newest")
         older = _make_run(run_id=1, started_at=datetime.now(timezone.utc) - timedelta(minutes=10))
         newer = _make_run(run_id=2, started_at=datetime.now(timezone.utc))
-        with patch("sova.supervisor.watchdog.psutil") as mock_psutil:
-            mock_psutil.virtual_memory.return_value = _mock_virtual_memory(0.5)
+        with patch("psutil.virtual_memory", return_value=_mock_virtual_memory(0.5)):
             finding = wd._check_memory_pressure([older, newer])
 
         assert finding is not None
@@ -897,8 +912,7 @@ class TestMemoryPressureCheck:
 
     def test_stop_newest_with_no_active_runs_falls_back_to_warn(self) -> None:
         wd = _make_watchdog_with_memory_guard(block_threshold_gb=1.5, runtime_action="stop_newest")
-        with patch("sova.supervisor.watchdog.psutil") as mock_psutil:
-            mock_psutil.virtual_memory.return_value = _mock_virtual_memory(0.5)
+        with patch("psutil.virtual_memory", return_value=_mock_virtual_memory(0.5)):
             finding = wd._check_memory_pressure([])
 
         assert finding is not None
@@ -907,18 +921,61 @@ class TestMemoryPressureCheck:
 
     def test_fails_open_on_psutil_error(self) -> None:
         wd = _make_watchdog_with_memory_guard(block_threshold_gb=1.5)
-        with patch("sova.supervisor.watchdog.psutil") as mock_psutil:
-            mock_psutil.virtual_memory.side_effect = RuntimeError("boom")
+        with patch("psutil.virtual_memory", side_effect=RuntimeError("boom")):
             assert wd._check_memory_pressure([]) is None
 
     def test_kill_finding_labels_cause_memory_pressure(self) -> None:
         """The stop_agent() cause must be the constant 'memory_pressure' label."""
         wd = _make_watchdog_with_memory_guard(block_threshold_gb=1.5, runtime_action="stop_newest")
-        with patch("sova.supervisor.watchdog.psutil") as mock_psutil:
-            mock_psutil.virtual_memory.return_value = _mock_virtual_memory(0.5)
+        with patch("psutil.virtual_memory", return_value=_mock_virtual_memory(0.5)):
             finding = wd._check_memory_pressure([_make_run(run_id=9)])
 
         assert finding.signal.value == "memory_pressure"
+
+    @pytest.mark.parametrize("available", [8.0, None])
+    def test_critical_system_pressure_warns_and_stops_nothing(self, available: float | None) -> None:
+        """The kernel level alone never stops a run, not even with stop_newest (issue #1750)."""
+        wd = _make_watchdog_with_memory_guard(block_threshold_gb=1.5, runtime_action="stop_newest")
+        with _memory(available, KernelPressure.CRITICAL):
+            finding = wd._check_memory_pressure([_make_run(run_id=9)])
+
+        assert finding is not None
+        assert (finding.run_id, finding.action) == (0, WatchdogAction.WARN)
+        assert "operating system reports critical memory pressure" in finding.detail
+        assert finding.metadata["reason"] == "system_pressure"
+
+    def test_a_kernel_warning_is_no_finding(self) -> None:
+        wd = _make_watchdog_with_memory_guard()
+        with _memory(8.0, KernelPressure.WARNING):
+            assert wd._check_memory_pressure([_make_run(run_id=9)]) is None
+
+    async def test_a_reported_system_pressure_does_not_hold_back_a_later_stop(self) -> None:
+        """The event repeats only after the cooldown, yet memory falling below the threshold still stops a run."""
+        wd = _make_watchdog_with_memory_guard(block_threshold_gb=1.5, runtime_action="stop_newest")
+        run = _make_run(run_id=9)
+        session = AsyncMock()
+        session.__aenter__.return_value = session
+        scanned: list[list[tuple[int, WatchdogAction]]] = []
+        with (
+            patch("sova.supervisor.watchdog.get_session", AsyncMock(return_value=session)),
+            patch.object(wd, "_get_active_runs", AsyncMock(return_value=[run])),
+            patch.object(wd, "_get_last_output_times", AsyncMock(return_value={})),
+            patch.object(wd, "_get_waits", AsyncMock(return_value={})),
+            patch.object(wd, "_detect_anomalies", return_value=[]),
+            patch.object(wd, "_kill_agent", AsyncMock()) as kill,
+            patch("sova.supervisor.watchdog.emit_safe") as emit,
+        ):
+            for available in (8.0, 8.0, 0.5):
+                with _memory(available, KernelPressure.CRITICAL):
+                    scanned.append([(f.run_id, f.action) for f in await wd._scan_once()])
+
+        assert scanned == [[(0, WatchdogAction.WARN)], [], [(9, WatchdogAction.KILL)]]
+        assert kill.await_count == 1
+        events = [call.kwargs["metadata"] for call in emit.call_args_list]
+        assert [(e["signal"], e["action"], e["reason"]) for e in events] == [
+            ("memory_pressure", "warn", "system_pressure"),
+            ("memory_pressure", "kill", "both"),
+        ]
 
 
 class TestPruneCooldownsSentinel:

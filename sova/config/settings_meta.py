@@ -2229,7 +2229,8 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "memory_guard.enabled",
         "Memory guard",
-        "Check available system memory before spawning agents",
+        "Check system memory before spawning agents: available memory against the two thresholds below and, on macOS, "
+        "the operating system's own critical memory pressure",
         "agent_health",
         "boolean",
     ),
@@ -2243,7 +2244,8 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "memory_guard.block_threshold_gb",
         "Memory block threshold (GB)",
-        "Block agent spawning when available memory drops below this value",
+        "Block agent spawning when available memory drops below this value; "
+        "critical macOS memory pressure blocks it too",
         "agent_health",
         "number",
     ),
@@ -2251,7 +2253,8 @@ REGISTRY: list[SettingMeta] = [
         "memory_guard.runtime_action",
         "Memory pressure runtime action",
         "What the watchdog does when already-running agents push available memory below the "
-        "block threshold: warn only, or stop the most-recently-started agent (on by default: warn)",
+        "block threshold: warn only, or stop the most-recently-started agent (on by default: warn). "
+        "Critical macOS memory pressure alone only warns",
         "agent_health",
         "select",
         options=("warn", "stop_newest"),

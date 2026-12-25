@@ -1941,6 +1941,36 @@ out.sweepInterrupted = banner.innerHTML;
 process.stdout.write(JSON.stringify(out));
 """
 
+# The memory banner follows the resource widget's readings, so a cause that changes at the same level is redrawn.
+_MEMORY_BANNER_SCENARIO = r"""
+const classes = new Set(['hidden']);
+const banner = { innerHTML: '', classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c) } };
+const baseGetElementById = doc.getElementById;
+doc.getElementById = (id) => (id === 'memory-pressure-banner' ? banner : baseGetElementById(id));
+const polls = {};
+globalThis.visibilityAwarePoll = (fn) => { polls[fn.name] = fn; };
+let fetches = 0;
+const sample = (memory_pressure, memory_pressure_reason, memory_available_gb) => ({
+  available: true, system: { memory_pressure, memory_pressure_reason, memory_available_gb } });
+globalThis.__onFetch = (url) => {
+  if (!url.includes('/resources/system/metrics')) return Promise.reject(new Error('offline'));
+  fetches += 1;
+  return Promise.resolve(sample('critical', 'system_pressure', 8));
+};
+(await load('live-status')).init();
+polls.checkMemoryPressure();
+await tick();
+out.seeded = [!classes.has('hidden'), banner.innerHTML];
+out.drawn = [['critical', 'low_available', 0.5], ['critical', 'both', 0.5], ['critical', 'system_pressure', 8],
+  ['warning', 'low_available', 2], ['ok', 'none', 8]].map((args) => {
+  window._sovaSystemMetrics = { data: sample(...args), ts: Date.now() };
+  polls.checkMemoryPressure();
+  return [!classes.has('hidden'), banner.innerHTML];
+});
+out.fetches = fetches;
+process.stdout.write(JSON.stringify(out));
+"""
+
 
 # The server reports a line it dropped for a slow reader as a "gap" event. The viewer must stop trusting the stream
 # (the sequence arithmetic would be short by the dropped lines) and re-read the run from line 0 by polling.
@@ -3780,6 +3810,24 @@ class TestLogViewerResumeAfterHiddenTab:
         result = self._run(tmp_path, _INTERRUPTED_WITHOUT_SOCKET_SCENARIO)
         assert result["afterLoad"] == 1
         assert result["afterTabReturn"] == 2
+
+    def test_memory_banner_names_the_cause_of_each_reading(self, tmp_path: Path) -> None:
+        result = self._run(tmp_path, _MEMORY_BANNER_SCENARIO)
+        system = "operating system reports critical memory pressure"
+        assert result["fetches"] == 1, "the widget's shared readings feed the banner after the first one"
+        assert result["seeded"][0] is True
+        assert system in result["seeded"][1]
+        *shown, cleared = result["drawn"]
+        assert [
+            (visible, "Low available memory: 0.5 GB" in html, "Low available memory: 2.0 GB" in html, system in html)
+            for visible, html in shown
+        ] == [
+            (True, True, False, False),
+            (True, True, False, True),
+            (True, False, False, True),
+            (True, False, True, False),
+        ]
+        assert cleared[0] is False
 
     def test_interrupted_banner_names_the_validation_reason(self, tmp_path: Path) -> None:
         result = self._run(tmp_path, _INTERRUPTED_REASON_SCENARIO)

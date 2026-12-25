@@ -12,6 +12,7 @@ from sova.runs import hooks
 from sova.runs.restart_hold import RESTART_REQUIRED_CODE
 from sova.runs.validation import (
     GH_LOGIN_MISMATCH,
+    MEMORY_PRESSURE,
     OWNED_BY_OTHER,
     check_memory_pressure,
 )
@@ -370,10 +371,17 @@ def _manual_handoff(
     """A manual-only copy of *action*, keyed by the issue *handoff* was read under so it lands in that same file."""
     from sova.ipc.handoff import DashboardHandoff, HandoffAction
 
+    args = action.args
+    if action.mode == "agent":
+        # A person's start reads only the args: name the target the automatic start would have filled in.
+        target_issue, _, pr_num = _agent_action_target(action, handoff, agent)
+        args = {**args, "issue": target_issue}
+        if pr_num is not None:
+            args["pr"] = pr_num
     return DashboardHandoff(
         source=source,
         status="awaiting_action",
-        issue=_read_handoff_issue(agent, handoff) or None,
+        issue=_read_handoff_issue(agent, handoff),
         pr_number=handoff.pr_number,
         branch=handoff.branch,
         summary=summary,
@@ -383,7 +391,7 @@ def _manual_handoff(
                 label=f"{action.label} (manual)",
                 mode=action.mode,
                 command=action.command,
-                args=action.args,
+                args=args,
                 auto_execute=False,
             ),
         ],
@@ -418,6 +426,10 @@ def _replace_with_manual_handoff(
 _RESTART_HOLD_SUMMARY = (
     "Automatic start held: the server runs older code than its checkout. Restart it (sova server restart)."
 )
+_MEMORY_BLOCK_SUMMARY = "Memory pressure blocked auto-handoff"
+# What a manual copy names as the source of its block.
+_RESTART_HOLD_SOURCE = "restart_hold"
+_MEMORY_GUARD_SOURCE = "memory_guard"
 
 
 def _memory_pressure_blocked(agent: AgentState, action: HandoffAction, handoff: DashboardHandoff, data: dict) -> bool:
@@ -431,8 +443,8 @@ def _memory_pressure_blocked(agent: AgentState, action: HandoffAction, handoff: 
         issue=handoff.issue,
         error=mem_block.get("error", ""),
     )
-    summary = mem_block.get("error", "Memory pressure blocked auto-handoff")
-    _replace_with_manual_handoff(agent, action, handoff, data, summary, source="memory_guard")
+    summary = mem_block.get("error", _MEMORY_BLOCK_SUMMARY)
+    _replace_with_manual_handoff(agent, action, handoff, data, summary, source=_MEMORY_GUARD_SOURCE)
     return True
 
 
@@ -447,17 +459,19 @@ def _restart_hold_blocked(agent: AgentState, action: HandoffAction, handoff: Das
     if not automatic_starts_held():
         return False
     log.info("auto_handoff.held_restart_required", run_id=agent.run_id, issue=handoff.issue, action_id=action.id)
-    _replace_with_manual_handoff(agent, action, handoff, data, _RESTART_HOLD_SUMMARY, source="restart_hold")
+    _replace_with_manual_handoff(agent, action, handoff, data, _RESTART_HOLD_SUMMARY, source=_RESTART_HOLD_SOURCE)
     return True
 
 
-def _restore_restart_held_follow_up(agent: AgentState, action: HandoffAction, handoff: DashboardHandoff) -> None:
-    """Put a follow-up the start refused for a restart back as a manual action, unless a newer handoff took its place.
+def _restore_refused_follow_up(
+    agent: AgentState, action: HandoffAction, handoff: DashboardHandoff, summary: str, *, source: str
+) -> None:
+    """Put a follow-up its own start refused back as a manual action, unless a newer handoff took its place.
 
-    The hold can begin between ``_restart_hold_blocked()`` and the start's own check, after the handoff was
-    cleared: without this the chain would be lost. A handoff written since then for the issue the handoff was read
-    under (a legacy file naming it included) is newer and is kept; the copy is created only while its file is still
-    absent, in one step, so a handoff written between the check and the write is kept too.
+    A restart hold or memory pressure can begin between the check made here and the start's own, after the handoff
+    was cleared: without this the chain would be lost. A handoff written since then for the issue the handoff was
+    read under (a legacy file naming it included) is newer and is kept; the copy is created only while its file is
+    still absent, in one step, so a handoff written between the check and the write is kept too.
     """
     from sova.ipc.handoff import read_owned_handoff
     from sova.runs.handoff_store import write_handoff_if_absent
@@ -466,11 +480,30 @@ def _restore_restart_held_follow_up(agent: AgentState, action: HandoffAction, ha
     if read_owned_handoff(agent.project_dir, issue or None, pr_number=agent.pr_number) is None and (
         write_handoff_if_absent(
             agent.project_dir,
-            _manual_handoff(agent, action, handoff, _RESTART_HOLD_SUMMARY, source="restart_hold"),
+            _manual_handoff(agent, action, handoff, summary, source=source),
         )
     ):
         return
-    log.info("auto_handoff.restart_hold_newer_handoff_kept", run_id=agent.run_id, issue=issue, action_id=action.id)
+    log.info(
+        "auto_handoff.newer_handoff_kept", run_id=agent.run_id, issue=issue, action_id=action.id, refused_by=source
+    )
+
+
+async def _settle_refused_start(
+    agent: AgentState, action: HandoffAction, handoff: DashboardHandoff, result: object
+) -> None:
+    """Record an ownership refusal, or give back a follow-up refused for a passing condition."""
+    log.warning("auto_handoff.start_refused", run_id=agent.run_id, action_id=action.id, result=result)
+    if not isinstance(result, dict):
+        return
+    code = result.get("code")
+    if code in _OWNERSHIP_REFUSALS:
+        await _record_ownership_refusal(agent, action.id, result)
+    elif code == RESTART_REQUIRED_CODE:
+        _restore_refused_follow_up(agent, action, handoff, _RESTART_HOLD_SUMMARY, source=_RESTART_HOLD_SOURCE)
+    elif code == MEMORY_PRESSURE:
+        summary = result.get("error") or _MEMORY_BLOCK_SUMMARY
+        _restore_refused_follow_up(agent, action, handoff, summary, source=_MEMORY_GUARD_SOURCE)
 
 
 async def _run_auto_handoff(agent: AgentState, pool: ProjectAgents | None) -> None:
@@ -526,30 +559,17 @@ async def _run_auto_handoff(agent: AgentState, pool: ProjectAgents | None) -> No
     slug = _slug_for_project(agent.project_dir, pool)
     result = await _start_follow_up(action, target_issue, target_role, pr_num, slug)
     if result is not None and not start_succeeded(result):
-        log.warning("auto_handoff.start_refused", run_id=agent.run_id, action_id=action.id, result=result)
-        code = result.get("code") if isinstance(result, dict) else None
-        if code in _OWNERSHIP_REFUSALS:
-            await _record_ownership_refusal(agent, action.id, result)
-        elif code == RESTART_REQUIRED_CODE:
-            _restore_restart_held_follow_up(agent, action, handoff)
+        await _settle_refused_start(agent, action, handoff, result)
 
 
 async def _process_auto_handoff(agent: AgentState, pool: ProjectAgents | None = None) -> None:
-    """Check for auto-executable handoff actions after an agent completes.
+    """Start the first ``auto_execute`` action of the handoff a completed agent left (role chaining).
 
-    Reads the handoff file and auto-triggers the first action marked
-    with auto_execute=True. This enables role chaining (e.g., Developer
-    hands off to Reviewer automatically after CI passes). The handoff is
-    cleared before the follow-up starts: the trigger file must be gone
-    before the follow-up run reads state, and a pending auto action must
-    not show as a button a user can click into a second start. A refused
-    start therefore leaves no pending handoff (the accepted trade-off of
-    this path, which nobody retries by hand).
-
-    An issue-less (PR-only) agent reads only the handoff that names no issue
-    and carries its own PR, never the newest other issue's file or another
-    PR's handoff (``read_owned_handoff()``). *pool* is the pool the agent ran
-    in; the follow-up starts in it (``_slug_for_project()``).
+    The handoff is cleared before the start: the follow-up must not read it, and a pending auto action would show
+    as a button a user can click into a second start. A refused start therefore leaves nothing pending (accepted),
+    except one refused for a restart hold or memory pressure, which comes back as a manual action. An issue-less
+    (PR-only) agent reads only its own PR's handoff (``read_owned_handoff()``). The follow-up starts in *pool*,
+    the one the agent ran in (``_slug_for_project()``).
     """
     try:
         await _run_auto_handoff(agent, pool)

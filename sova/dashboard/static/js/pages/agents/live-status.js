@@ -184,20 +184,17 @@ async function dismissInterrupted() {
 // Memory Pressure Banner
 
 var _memPressureSeeded = false;
-// The last /resources/system/metrics response and when it arrived. Module-private: only the banner reads it.
-var _systemMetrics = null;
+// Fills the banner once, ahead of the resource widget's first poll; from then on the widget's readings feed it.
 async function _seedMemoryPressure() {
   if (_memPressureSeeded) return;
   _memPressureSeeded = true;
   try {
-    var data = await fetchAPI(apiUrl('/resources/system/metrics'));
-    _systemMetrics = { data: data, ts: Date.now() };
-    _applyMemoryPressure(data);
+    _applyMemoryPressure(await fetchAPI(apiUrl('/resources/system/metrics')));
   } catch (e) { /* best-effort */ }
 }
 
 function checkMemoryPressure() {
-  var cached = _systemMetrics;
+  var cached = window._sovaSystemMetrics;
   if (!cached || !cached.data || (Date.now() - cached.ts) > 10000) {
     _seedMemoryPressure();
     return;
@@ -205,12 +202,22 @@ function checkMemoryPressure() {
   _applyMemoryPressure(cached.data);
 }
 
+// The cause is the server's own verdict; available memory is named only when it is (part of) the cause.
+function _memoryPressureCause(system) {
+  if (system.memory_pressure_reason === 'system_pressure') {
+    return 'The operating system reports critical memory pressure';
+  }
+  var low = 'Low available memory: ' + system.memory_available_gb.toFixed(1) + ' GB';
+  return system.memory_pressure_reason === 'both'
+    ? low + ', and the operating system reports critical memory pressure'
+    : low;
+}
+
 function _applyMemoryPressure(data) {
   var banner = document.getElementById('memory-pressure-banner');
   try {
     if (!data.available || !data.system) { banner.classList.add('hidden'); return; }
     var pressure = data.system.memory_pressure;
-    var availGb = data.system.memory_available_gb;
     if (!pressure || pressure === 'ok') {
       banner.classList.add('hidden');
       sessionStorage.removeItem('sova-memory-pressure-dismissed');
@@ -227,7 +234,7 @@ function _applyMemoryPressure(data) {
 
     var colorClass = isCritical ? 'accent-red' : 'accent-yellow';
     var label = isCritical ? 'Critical: agent spawning blocked' : 'Warning: memory is low';
-    var detail = availGb != null ? availGb.toFixed(1) + ' GB available' : '';
+    var detail = _memoryPressureCause(data.system);
 
     var dismissBtn = isCritical ? '' :
       '<button type="button"' + actionAttrs('dismiss-memory-pressure') + ' class="sova-btn sova-btn-ghost sova-btn-xs">Dismiss</button>';

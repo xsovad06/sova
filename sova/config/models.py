@@ -1274,18 +1274,19 @@ class HeadroomConfig(BaseSettings):
 
 
 class MemoryGuardConfig(BaseSettings):
-    """Memory availability gate: pre-spawn (dashboard + supervisor) and runtime (watchdog)."""
+    """Memory pressure gate: pre-spawn (dashboard + supervisor) and runtime (watchdog).
+
+    ``sova.utils.memory.memory_verdict()`` applies the thresholds and macOS's critical pressure level.
+    """
 
     enabled: bool = True
     warn_threshold_gb: float = Field(3.0, ge=1.0)
     block_threshold_gb: float = Field(1.5, ge=0.5)
-    # Runtime check inside the AgentWatchdog poll loop, evaluated against
-    # already-running agents (the pre-spawn gate above only ever sees new
-    # spawns). "warn" only emits a feed event; "stop_newest" additionally
-    # stops the most-recently-started active agent, labelled with cause
-    # "memory_pressure" so the capacity reason is recorded rather than
-    # inferred. Killing a running agent discards paid work, so this defaults
-    # to "warn": an operator opts into eviction explicitly.
+    # Checked by the AgentWatchdog against agents already running, which the
+    # pre-spawn gate never sees. "stop_newest" stops the most recently started
+    # agent on low available memory only, with cause "memory_pressure" so the
+    # reason is recorded rather than inferred. Killing an agent discards paid
+    # work, so the default is "warn" (a feed event only).
     runtime_action: Literal["warn", "stop_newest"] = "warn"
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_MEMORY_GUARD_")

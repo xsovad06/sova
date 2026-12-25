@@ -12,7 +12,8 @@ import os
 import threading
 import time
 from collections import deque
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from collections.abc import Callable
+from typing import TYPE_CHECKING, NotRequired, TypedDict, TypeVar
 
 import psutil
 
@@ -24,8 +25,11 @@ from sova.config.context import get_project_slug
 from sova.config.loader import load_config
 from sova.runs.pool import ProjectAgents, get_project_agents
 from sova.utils.logging import get_logger
+from sova.utils.memory import KernelPressure, MemoryLevel, MemoryReason, MemoryVerdict, memory_verdict, read_memory
 
 log = get_logger(component="dashboard.resources")
+
+_T = TypeVar("_T")
 
 
 class SystemMetricsAgentRow(TypedDict):
@@ -45,15 +49,20 @@ class SystemMetricsAgentRow(TypedDict):
 
 
 class SystemMetricsMachine(TypedDict):
-    """The machine-wide reading in ``get_system_metrics()``."""
+    """The machine-wide reading in ``get_system_metrics()``; a part that could not be read is None."""
 
     cpu_percent: float | None
     cpu_count: int | None
-    memory_total_bytes: int
-    memory_used_bytes: int
-    memory_percent: float
-    memory_available_gb: float
-    memory_pressure: str
+    memory_total_bytes: int | None
+    memory_used_bytes: int | None
+    memory_percent: float | None
+    memory_available_gb: float | None
+    # The memory guard's verdict and its cause; both "ok"/"none" while the guard is off.
+    memory_pressure: MemoryLevel
+    memory_pressure_reason: MemoryReason
+    # The machine's own state, reported whatever the guard says.
+    kernel_pressure: KernelPressure
+    swap_used_bytes: int | None
     load_avg: list[float] | None
 
 
@@ -67,7 +76,7 @@ class SystemMetricsAgentSlots(TypedDict):
 class SystemMetricsResponse(TypedDict):
     """``get_system_metrics()``, as ``GET /resources/system/metrics`` returns it.
 
-    When psutil cannot read the machine the payload is ``{"available": false}`` alone.
+    When neither CPU, memory nor the kernel's pressure level can be read the payload is ``{"available": false}`` alone.
     """
 
     available: bool
@@ -144,8 +153,20 @@ def get_system_info() -> dict:
     }
 
 
+def _read_or_none(field: str, read: Callable[[], _T]) -> _T | None:  # noqa: UP047 (type-hints.sh misses PEP 695)
+    """One psutil reading, or None (logged) when it fails, so it never hides the others."""
+    try:
+        return read()
+    except (psutil.Error, OSError, RuntimeError) as e:
+        log.warning("system_metrics.psutil_error", field=field, error_type=type(e).__name__, exc_info=True)
+        return None
+
+
 def _sample_machine() -> dict | None:
-    """The machine-wide psutil reading every project's answer shares, or None when psutil fails.
+    """The machine-wide reading every project's answer shares, or None when nothing in it could be read.
+
+    Each part fails on its own: the memory guard refuses a start on the kernel's level alone, so a failed psutil
+    read must not hide the reason.
 
     Taken at most once per TTL however many projects poll (a hub serves several), and only a fresh reading
     appends to the history: so N open project tabs neither fill the sparkline history N times faster nor
@@ -157,12 +178,10 @@ def _sample_machine() -> dict | None:
         entry = _metrics_cache.get(_MACHINE_CACHE_KEY)
         if entry is not None and (time.monotonic() - entry[0]) < _METRICS_CACHE_TTL:
             return entry[1]
-        try:
-            cpu_percent: float | None = psutil.cpu_percent(interval=None)
-            mem = psutil.virtual_memory()
-            cpu_count = psutil.cpu_count()
-        except (psutil.Error, OSError, RuntimeError) as e:
-            log.warning("system_metrics.psutil_error", error_type=type(e).__name__, exc_info=True)
+        cpu_percent = _read_or_none("cpu_percent", lambda: psutil.cpu_percent(interval=None))
+        mem = _read_or_none("memory", psutil.virtual_memory)
+        memory = read_memory(mem.available if mem is not None else None)
+        if cpu_percent is None and memory.available_bytes is None and memory.kernel_pressure is KernelPressure.UNKNOWN:
             return None
 
         load_avg: list[float] | None = None
@@ -174,17 +193,17 @@ def _sample_machine() -> dict | None:
 
         sample = {
             "cpu_percent": cpu_percent,
-            "cpu_count": cpu_count,
-            "memory_total_bytes": mem.total,
+            "cpu_count": _read_or_none("cpu_count", psutil.cpu_count),
+            "memory_total_bytes": mem.total if mem is not None else None,
             # (total - available) matches Activity Monitor and is consistent with mem.percent.
-            "memory_used_bytes": mem.total - mem.available,
-            "memory_percent": mem.percent,
-            "memory_available_bytes": mem.available,
+            "memory_used_bytes": mem.total - mem.available if mem is not None else None,
+            "memory_percent": mem.percent if mem is not None else None,
+            "memory": memory,
             "load_avg": load_avg,
         }
         with _history_lock:
             _system_metrics_history.append(
-                {"cpu_percent": cpu_percent, "memory_percent": mem.percent, "timestamp": time.time()}
+                {"cpu_percent": cpu_percent, "memory_percent": sample["memory_percent"], "timestamp": time.time()}
             )
         _metrics_cache[_MACHINE_CACHE_KEY] = (time.monotonic(), sample)
         return sample
@@ -215,14 +234,18 @@ def get_system_metrics(slug: str | None = None) -> SystemMetricsResponse:
     agents = agent_rows(pa)
 
     # Memory pressure fields (cached config, no disk I/O per poll).
-    memory_available_gb = round(sample["memory_available_bytes"] / (1024**3), 2)
-    pressure_level = "ok"
+    memory = sample["memory"]
     guard = _get_memory_guard_config()
-    if guard is not None and guard.enabled:
-        if memory_available_gb < guard.block_threshold_gb:
-            pressure_level = "critical"
-        elif memory_available_gb < guard.warn_threshold_gb:
-            pressure_level = "warning"
+    verdict = (
+        memory_verdict(
+            memory,
+            enabled=guard.enabled,
+            warn_threshold_gb=guard.warn_threshold_gb,
+            block_threshold_gb=guard.block_threshold_gb,
+        )
+        if guard is not None
+        else MemoryVerdict()
+    )
 
     result: SystemMetricsResponse = {
         "available": True,
@@ -232,8 +255,11 @@ def get_system_metrics(slug: str | None = None) -> SystemMetricsResponse:
             "memory_total_bytes": sample["memory_total_bytes"],
             "memory_used_bytes": sample["memory_used_bytes"],
             "memory_percent": sample["memory_percent"],
-            "memory_available_gb": memory_available_gb,
-            "memory_pressure": pressure_level,
+            "memory_available_gb": memory.available_gb,
+            "memory_pressure": verdict.level,
+            "memory_pressure_reason": verdict.reason,
+            "kernel_pressure": memory.kernel_pressure,
+            "swap_used_bytes": memory.swap_used_bytes,
             "load_avg": sample["load_avg"],
         },
         "agents": agents,

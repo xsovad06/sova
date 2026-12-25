@@ -30,16 +30,10 @@ from sova.core.state import TASK_RUN_TERMINAL
 from sova.db.models import OutputLine, TaskRun
 from sova.db.session import get_session
 from sova.utils.logging import get_logger
+from sova.utils.memory import MemoryLevel, MemoryReason, memory_verdict, read_memory
 from sova.utils.process import is_process_alive
 from sova.work.feed import FeedEventSeverity, emit_safe
 from sova.work.state import COMMAND_PREFIX
-
-try:
-    import psutil
-
-    _PSUTIL_AVAILABLE = True
-except ImportError:
-    _PSUTIL_AVAILABLE = False
 
 log = get_logger(component="supervisor.watchdog")
 
@@ -420,33 +414,41 @@ class AgentWatchdog:
         return None
 
     def _check_memory_pressure(self, active_runs: list[TaskRun]) -> WatchdogFinding | None:
-        """Check system memory availability against ``[memory_guard]`` thresholds.
+        """Check the shared memory verdict against ``[memory_guard]`` while agents run.
 
         Runtime counterpart to the pre-spawn memory_pressure gate (see
         ``sova.supervisor.gates.memory_pressure``): that gate only ever
         evaluates a new spawn, so pressure that builds up while several
         agents are already running goes unnoticed until something else acts
-        on it. Fails open (returns None) on any psutil error: pressure
-        detection must never block or crash the watchdog loop.
+        on it. Fails open (returns None) when available memory cannot be read
+        and the operating system reports no critical pressure.
         """
-        if not _PSUTIL_AVAILABLE or not self._memory_guard.enabled:
+        guard = self._memory_guard
+        if not guard.enabled:
             return None
-        try:
-            available_gb = psutil.virtual_memory().available / (1024**3)
-        except Exception:  # noqa: BLE001 (runtime check fails open on any psutil error)
-            log.debug("watchdog.memory_check_failed", exc_info=True)
-            return None
-
-        if available_gb >= self._memory_guard.block_threshold_gb:
-            return None
-
-        detail = (
-            f"System memory pressure: {available_gb:.2f}GB available < "
-            f"{self._memory_guard.block_threshold_gb:.2f}GB threshold"
+        reading = read_memory()
+        if reading.available_bytes is None:
+            log.debug("watchdog.memory_check_failed")
+        verdict = memory_verdict(
+            reading,
+            enabled=guard.enabled,
+            warn_threshold_gb=guard.warn_threshold_gb,
+            block_threshold_gb=guard.block_threshold_gb,
         )
-        metadata: dict[str, Any] = {"available_gb": round(available_gb, 2), "action": self._memory_guard.runtime_action}
+        if verdict.level is not MemoryLevel.CRITICAL:
+            return None
 
-        if self._memory_guard.runtime_action != "stop_newest" or not active_runs:
+        detail = verdict.message
+        metadata: dict[str, Any] = {
+            "available_gb": reading.available_gb,
+            "reason": verdict.reason.value,
+            "runtime_action": guard.runtime_action,
+        }
+
+        # Only low available memory may stop a run: the operating system's own critical level is reported, never acted
+        # on. The sentinel's cooldown is separate from a run's, so that report never holds back a later stop.
+        low_available = verdict.reason is not MemoryReason.SYSTEM_PRESSURE
+        if guard.runtime_action != "stop_newest" or not low_available or not active_runs:
             # No specific run to blame: use the sentinel run_id 0 (never a
             # real TaskRun.id) so cooldown tracking works without a target.
             return WatchdogFinding(
