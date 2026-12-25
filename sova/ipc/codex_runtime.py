@@ -872,6 +872,7 @@ class CodexRuntime(AgentRuntime):
         network_access: bool = False,
         config: ProjectConfig | None = None,
         pipeline_step: bool = False,
+        sandboxable: bool = False,
     ) -> AgentProcess | FileAgentProcess:
         if fallback_model is not None:
             log.warning(

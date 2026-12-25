@@ -84,6 +84,7 @@ class MonitorCIStep(BaseStep):
     TASK_TYPE = "monitor_ci"
     max_retries = 0
     requires_tools = True
+    agent_outside_sandbox = True  # the agent commits
 
     # ------------------------------------------------------------------
     # Public API

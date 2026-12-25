@@ -328,6 +328,15 @@ def estimate_streamed_usage(usages: Iterable[StreamUsage]) -> list[LLMResult]:
     return results
 
 
+def _claude_result_text(data: dict) -> str:
+    """The turn's text, or its ``errors``: a CLI that failed before the first turn reports only those."""
+    text = data.get("result")
+    errors = data.get("errors")
+    if not text and isinstance(errors, list):
+        return "; ".join(str(error) for error in errors)
+    return str(text or "")
+
+
 def build_claude_cli_result(data: dict, *, stop_reason: str = "") -> LLMResult:
     """Build an ``LLMResult`` from a Claude CLI ``"result"`` event payload.
 
@@ -357,7 +366,7 @@ def build_claude_cli_result(data: dict, *, stop_reason: str = "") -> LLMResult:
     num_turns = raw_turns if isinstance(raw_turns, int) and not isinstance(raw_turns, bool) and raw_turns >= 0 else None
 
     return LLMResult(
-        text=str(data.get("result", "")),
+        text=_claude_result_text(data),
         model=model,
         cost_usd=cost_usd,
         cost_source=CostSource.PRICED,

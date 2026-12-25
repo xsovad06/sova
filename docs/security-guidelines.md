@@ -232,6 +232,32 @@ degradation call sites (skip optional steps, stop retrying, skip hooks) read.
 
 A config that cannot be loaded starts the agent with the defaults above, never with the operator's whole setup. Conversation turns and tool-free turns have their own, stricter arguments.
 
+### Sandboxed Steps (`agent.sandbox`)
+
+Off by default, Claude Code only. With it on, a step whose agent edits code but neither commits nor needs the network starts in Claude Code's own sandbox: `develop`, `check_new_code` (both passes), `address_review` and conflict resolution. `sandbox_settings()` (`sova/llm/agent_sandbox.py`) builds the settings, and they go on the command line, where a file in the worktree cannot loosen them. A run's agent starts with the config the run started with (the sandbox, the Google token path, the MCP settings), never a later read: not the worktree's own `sova.toml`, nor a read that lacks the stored settings (an unreachable database). The supervisor's auto rebase has no run, so it reads the project's config and starts no agent when that read lacks the stored settings. A sandboxed start checks and runs the same `claude`, found in an absolute `PATH` folder, both times in the agent's own folder and environment.
+
+**It lowers risk; it is not a hard boundary.** The shell commands of an agent that was talked into something can no longer reach the network, and neither they nor its file tools can read the listed credential paths or write outside the allowed folders, except as listed under "What stays open". What it writes in the worktree is still code that SOVA's own check runs outside the sandbox.
+
+| What | Rule |
+|------|------|
+| Network | Every host is refused to commands (`deniedDomains: ["*"]`, which also beats the operator's `WebFetch(domain:...)` allow rules). `WebFetch` and `WebSearch` run outside the sandbox, so they are denied by name |
+| Writes | The worktree, its Git data (not `hooks` or `config`), the temporary folders and `~/.config/sova/check-turn.lock`, without which two agents could run full suites at once (SOVA creates the file before the start: Linux grants nothing to a missing path). Same limit for the Edit and Write tools. Hooks run outside the sandbox, so `~/.claude` and the worktree's own hook sources (`.claude/settings.json`, `.claude/settings.local.json`, `.claude/hooks/`) are always refused |
+| Reads | `CREDENTIAL_PATHS` is refused to commands and to the Read tool: SSH, GPG, cloud, `gh`, Docker and package registry credentials, the macOS keychain, Claude and Codex sign-ins, SOVA's Google token and `awareness.gmail_token_path`, plus the places `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GH_CONFIG_DIR`, `GNUPGHOME`, `CLOUDSDK_CONFIG`, `AZURE_CONFIG_DIR`, `DOCKER_CONFIG`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE` and `KUBECONFIG` move them to. Everything else in the home folder stays readable, `~/.config/sova` included |
+| No sandbox available | A missing sandbox or a Claude Code older than 2.1.341 fails the step with "the sandbox could not start" and the cause. It never runs unsandboxed and no fallback model is tried |
+
+What stays open:
+
+- **The operator's own Claude Code settings still apply.** Claude Code merges lists across settings files, so an `additionalDirectories` entry, an `Edit(...)` allow rule or a `sandbox.excludedCommands` entry in `~/.claude/settings.json` widens the sandbox. The entry to look for is a project's `.claude` folder: it makes that project's `sova.db`, and so `agent.sandbox` itself, writable.
+- **The project's `.claude/sova.db` is readable**, and it holds every secret that has no keyring entry in plaintext (see "SQLite DB File Mode").
+- **Environment variables** are readable, the Atlassian token among them.
+- **A credential file outside the list**, such as a `.env` in the worktree, is readable.
+- **MCP servers run outside the sandbox**, with the network: the Atlassian sidecar, and all of the operator's with `agent.inherit_mcp_servers`.
+- **A hook script outside `.claude/hooks/`** that a settings file names (`.claude/benchmark/` in this repository) stays writable, and the hook that runs it is not sandboxed.
+
+`BaseStep.agent_outside_sandbox` marks a step that cannot work inside: its agent commits (`rearrange_commits`, `validate`, `monitor_ci`, `address_external_findings`, `address_sonarcloud_findings`), its recipe fetches from the remote (`simplify`, `self_review`), or it researches. A new step that starts an agent is sandboxed until it says otherwise. Dashboard commands and the custom-role wrapper never are.
+
+An issue whose development needs the network runs with `SOVA_AGENT_SANDBOX=false`. `sova doctor` warns when Claude Code is older than 2.1.341 (a sandboxed start refuses it) or, on Linux, when `bubblewrap` or `socat` is missing.
+
 ### Conversation Turns Are Read-Only by Runtime Enforcement
 
 A feed-panel conversation turn (`services/conversation_service.py`) is never spawned through `AgentRuntime.spawn()` and never relies on its advisory `read_only` flag (`enforces_read_only` is False for Claude Code). It goes through `spawn_conversation_turn()`, which each runtime implements with its own enforcement, and the base class refuses, so an unsupported runtime fails the turn with a visible reason instead of falling back to one that can write:

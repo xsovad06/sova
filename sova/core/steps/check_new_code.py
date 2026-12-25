@@ -61,6 +61,7 @@ from sova.core.new_code_coverage import (
 from sova.core.steps._commit_fold import _resolve_base_ref
 from sova.core.steps.address_review import _checked_tree
 from sova.core.steps.base import BaseStep, StepResult
+from sova.llm.errors import SandboxUnavailableError
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
 
@@ -336,7 +337,7 @@ class CheckNewCodeStep(BaseStep):
         passes.attempts += 1
         try:
             rechecked, failure = await self._fix_pass(ctx, base_sha, passes.report, rules, attempt=passes.attempts)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, SandboxUnavailableError):
             # The engine's step timeout commits whatever the worktree holds, so discard before it does.
             if before:
                 await _discard_edits(ctx, cwd, before)
@@ -385,6 +386,8 @@ class CheckNewCodeStep(BaseStep):
                 timeout=ctx.config.validation.fix_timeout,
             )
             ctx.add_usage(result)
+        except SandboxUnavailableError:
+            raise  # an agent that may not start (agent.sandbox) is the operator's to fix, not a shortfall
         except Exception as exc:  # noqa: BLE001 (a timeout or adapter error must not block the push either)
             # A shortfall never blocks the push: the post-CI steps still see what SonarCloud reports.
             log.warning(

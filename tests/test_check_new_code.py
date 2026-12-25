@@ -16,6 +16,7 @@ from sova.config.models import ExternalReviewsConfig, ProjectConfig, SonarCloudC
 from sova.core.context import ExecutionContext
 from sova.core.new_code_coverage import report_stamp
 from sova.core.steps.check_new_code import CheckNewCodeRulesStep, CheckNewCodeStep
+from sova.llm.errors import SandboxUnavailableError
 from tests.cobertura_helpers import cobertura_report, git, make_feature_repo
 
 _DISPATCH = "sova.core.steps.check_new_code.dispatch_prompt"
@@ -324,6 +325,16 @@ class TestFailedRulesPass:
         else:
             assert result.summary.endswith("its edits left UNVERIFIED in the worktree")
             assert result.error == result.summary
+
+    @pytest.mark.parametrize("step", [CheckNewCodeStep, CheckNewCodeRulesStep])
+    async def test_an_agent_that_may_not_start_fails_the_step(self, repo: Path, step: type) -> None:
+        """A sandbox that cannot start is the operator's to fix, never a shortfall left behind a passing step."""
+        _write_below_threshold(repo, extra=_NESTED_WITH)
+        failure = SandboxUnavailableError("sova_configuration_error: the sandbox could not start")
+        check, ctx = step(), _step_ctx(repo)
+
+        with patch(_DISPATCH, side_effect=failure), pytest.raises(SandboxUnavailableError):
+            await check.execute(ctx)
 
     async def test_a_failed_recheck_discards_the_passs_edits(self, repo: Path) -> None:
         source, before, edit = _half_edit(repo)

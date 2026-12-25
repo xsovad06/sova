@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.conftest import skip_in_agent_sandbox
+
 
 def _mock_proc(*, pid: int = 12345, returncode: int | None = None, communicate: object = None) -> AsyncMock:
     """A child whose communicate() raises ``communicate`` and whose wait() returns at once."""
@@ -323,6 +325,7 @@ class TestWriteStdinAndClose:
         mock_proc.wait.assert_awaited_once()
 
 
+@skip_in_agent_sandbox("ps")
 @pytest.mark.skipif(sys.platform == "win32", reason="process groups are POSIX-only")
 class TestShellKillsDescendants:
     """Real processes: a timeout must take the whole tree down, not only the direct child."""

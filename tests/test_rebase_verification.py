@@ -8,6 +8,9 @@ it, so a bad resolution could be committed and reported as a successful rebase.
 
 from __future__ import annotations
 
+import json
+import os
+import sys
 from collections.abc import Callable, Coroutine
 from decimal import Decimal
 from pathlib import Path
@@ -16,6 +19,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from sova.config.models import AgentConfig, AwarenessConfig, ProjectConfig
+from sova.core.context import ExecutionContext
+from sova.core.steps.rebase import RebaseStep
 from sova.git.rebase import (
     RebaseFailure,
     _get_conflicted_files,
@@ -23,6 +29,7 @@ from sova.git.rebase import (
     _unresolved_paths,
     rebase_with_conflict_resolution,
 )
+from sova.llm.cli_args import PIPELINE_STEP_TOOLS
 from sova.utils.shell import run
 
 _MARKED_FILE = "line1\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\nline3\n"
@@ -223,7 +230,7 @@ class TestAgainstRealGit:
 
         with (
             patch("sova.git.rebase._load_consensus_config", return_value=([], 0.66, {}, None)),
-            patch("sova.git.rebase.invoke_command", side_effect=stage_without_resolving),
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", side_effect=stage_without_resolving),
         ):
             result, _cost = await rebase_with_conflict_resolution("main", cwd=repo, max_attempts=1)
 
@@ -245,7 +252,7 @@ class TestAgainstRealGit:
 
         with (
             patch("sova.git.rebase._load_consensus_config", return_value=([], 0.66, {}, None)),
-            patch("sova.git.rebase.invoke_command", side_effect=resolve_properly),
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", side_effect=resolve_properly),
         ):
             result, _cost = await rebase_with_conflict_resolution("main", cwd=repo, max_attempts=1)
 
@@ -303,6 +310,45 @@ class TestAgainstRealGit:
         assert "MERGED" in head.stdout
         assert not (project / ".git").exists()
 
+    async def test_the_resolver_starts_as_a_sandboxed_step_agent_with_the_runs_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``RebaseStep`` down to the ``claude`` process, on the default provider and runtime (#1766)."""
+        repo = await self._build_conflicting_repo(tmp_path)
+        cli = tmp_path / "bin" / "claude"
+        argv_file = tmp_path / "argv.json"
+        cli.parent.mkdir()
+        event = {"type": "result", "subtype": "success", "result": "resolved", "total_cost_usd": 0.01}
+        cli.write_text(
+            f"""#!{sys.executable}
+import json, pathlib, sys
+if sys.argv[1:] == ["--version"]:
+    sys.exit(print("2.1.355 (Claude Code)"))
+sys.stdin.read()
+pathlib.Path({str(argv_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+pathlib.Path("f.txt").write_text("line1\\nMERGED\\nline3\\n", encoding="utf-8")
+print({json.dumps(event)!r})
+""",
+            encoding="utf-8",
+        )
+        cli.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{cli.parent}{os.pathsep}{os.environ['PATH']}")
+        # The project on disk has neither setting: only the run's own config can put them on the command line.
+        config = ProjectConfig(
+            agent=AgentConfig(sandbox=True), awareness=AwarenessConfig(gmail_token_path="/srv/gmail.pickle")
+        )
+        ctx = ExecutionContext(issue_number="42", project_dir=repo, config=config, adapter=MagicMock())
+
+        result = await RebaseStep().execute(ctx)
+
+        assert result.success is True, result.error
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        assert settings["sandbox"]["enabled"] is True
+        assert "Read(//srv/gmail.pickle)" in settings["permissions"]["deny"]
+        assert argv[argv.index("--tools") + 1] == ",".join(PIPELINE_STEP_TOOLS)
+        assert "--disable-slash-commands" in argv
+
 
 async def test_settings_come_from_project_dir_not_worktree(tmp_path: Path) -> None:
     """Edits happen in cwd (the worktree) but config is loaded from the parent project."""
@@ -328,7 +374,7 @@ class TestRebaseVerificationIntegration:
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
             patch("sova.git.rebase._load_consensus_config", return_value=([], 0.66, {}, None)),
-            patch("sova.git.rebase.invoke_command", new_callable=AsyncMock) as mock_llm,
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
         ):
             mock_run.side_effect = _git_side_effect(["file.py\n", ""])
             mock_llm.return_value = MagicMock(text="done", cost_usd=Decimal("0.01"))
@@ -340,6 +386,29 @@ class TestRebaseVerificationIntegration:
         assert "file.py" in result.error
         assert mock_llm.await_count == 2
 
+    @pytest.mark.parametrize("resolves", [False, True], ids=["left untouched", "resolved"])
+    async def test_a_markerless_conflict_is_staged_only_when_the_agent_changed_it(
+        self, tmp_path: Path, resolves: bool
+    ) -> None:
+        """Git leaves one side of a binary conflict in place: staging it unchanged would drop the other side."""
+        (tmp_path / "image.bin").write_bytes(b"\xff\x00upstream")
+
+        async def resolve(*_args: object, **_kwargs: object) -> MagicMock:
+            if resolves:
+                (tmp_path / "image.bin").write_bytes(b"\xff\x00merged")
+            return MagicMock(text="done", cost_usd=Decimal("0.01"))
+
+        with (
+            patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
+            patch("sova.git.rebase._load_consensus_config", return_value=([], 0.66, {}, None)),
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", side_effect=resolve),
+        ):
+            mock_run.side_effect = _git_side_effect(["image.bin\n", ""])
+            await rebase_with_conflict_resolution("main", cwd=tmp_path, max_attempts=1)
+
+        staged = [call.args for call in mock_run.await_args_list if call.args[:2] == ("git", "add")]
+        assert bool(staged) is resolves
+
     async def test_failed_conflict_check_is_not_treated_as_resolved(self, tmp_path: Path) -> None:
         """An unverifiable state aborts: a resolution pass costs real money and cannot fix it."""
         (tmp_path / "file.py").write_text("clean\n")
@@ -347,7 +416,7 @@ class TestRebaseVerificationIntegration:
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
             patch("sova.git.rebase._load_consensus_config", return_value=([], 0.66, {}, None)),
-            patch("sova.git.rebase.invoke_command", new_callable=AsyncMock) as mock_llm,
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
         ):
             mock_run.side_effect = _git_side_effect(["file.py\n", None])
             mock_llm.return_value = MagicMock(text="done", cost_usd=Decimal("0.01"))
@@ -368,7 +437,7 @@ class TestRebaseVerificationIntegration:
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
             patch("sova.git.rebase._load_consensus_config", return_value=([], 0.66, {}, None)),
-            patch("sova.git.rebase.invoke_command", new_callable=AsyncMock) as mock_llm,
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
             patch("sova.git.rebase.log") as mock_log,
         ):
             mock_run.side_effect = _git_side_effect(["file.py\n", ""], continue_ok=False)
@@ -396,7 +465,7 @@ class TestRebaseVerificationIntegration:
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
             patch("sova.git.rebase._load_consensus_config", return_value=([], 0.66, {}, None)),
-            patch("sova.git.rebase.invoke_command", new_callable=AsyncMock) as mock_llm,
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
         ):
             # conflicted, resolved, then the post-continue check fails
             mock_run.side_effect = _git_side_effect(["file.py\n", "", None], continue_ok=False)
@@ -420,7 +489,7 @@ class TestRebaseVerificationIntegration:
             patch("sova.git.rebase._create_providers", return_value={"m1": AsyncMock(), "m2": AsyncMock()}),
             patch("sova.git.rebase._configure_diff3", new_callable=AsyncMock),
             patch("sova.git.rebase._try_consensus_resolution", new_callable=AsyncMock) as mock_consensus,
-            patch("sova.git.rebase.invoke_command", new_callable=AsyncMock) as mock_llm,
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
         ):
             mock_run.side_effect = _git_side_effect(["file.py\n", None])
             mock_consensus.return_value = (True, Decimal("0.05"))
@@ -442,7 +511,7 @@ class TestRebaseVerificationIntegration:
             patch("sova.git.rebase._create_providers", return_value={"m1": AsyncMock(), "m2": AsyncMock()}),
             patch("sova.git.rebase._configure_diff3", new_callable=AsyncMock),
             patch("sova.git.rebase._try_consensus_resolution", new_callable=AsyncMock) as mock_consensus,
-            patch("sova.git.rebase.invoke_command", new_callable=AsyncMock) as mock_llm,
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
         ):
             # conflicted, consensus verifies clean, then the post-continue check fails
             mock_run.side_effect = _git_side_effect(["file.py\n", "", None], continue_ok=False)
@@ -462,7 +531,7 @@ class TestRebaseVerificationIntegration:
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
             patch("sova.git.rebase._load_consensus_config", return_value=([], 0.66, {}, None)),
-            patch("sova.git.rebase.invoke_command", new_callable=AsyncMock) as mock_llm,
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
         ):
             mock_run.side_effect = _git_side_effect(["file.py\n", ""])
             mock_llm.return_value = MagicMock(text="done", cost_usd=Decimal("0.01"))

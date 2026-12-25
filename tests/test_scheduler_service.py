@@ -15,6 +15,7 @@ import pytest
 
 from sova.scheduler import service
 from sova.utils import service_manager
+from tests.conftest import skip_in_agent_sandbox
 
 
 @pytest.fixture
@@ -29,6 +30,7 @@ def notify_socket(monkeypatch: pytest.MonkeyPatch):
 
 
 class TestSdNotify:
+    @skip_in_agent_sandbox("a Unix socket")
     def test_sends_the_state_to_the_notify_socket(self, notify_socket: socket.socket) -> None:
         assert service.sd_notify("READY=1") is True
         assert notify_socket.recv(64) == b"READY=1"
@@ -37,6 +39,7 @@ class TestSdNotify:
         monkeypatch.delenv("NOTIFY_SOCKET", raising=False)
         assert service.sd_notify("READY=1") is False
 
+    @skip_in_agent_sandbox("a folder in /tmp")
     def test_a_dead_socket_is_reported_not_raised(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # A short path: pytest's tmp_path exceeds the AF_UNIX limit on macOS, which would test "path too long".
         with tempfile.TemporaryDirectory(dir="/tmp") as short_dir:
@@ -44,6 +47,7 @@ class TestSdNotify:
             assert service.sd_notify("READY=1") is False
 
     @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="abstract-namespace sockets are Linux-only")
+    @skip_in_agent_sandbox("a Unix socket")
     def test_an_abstract_namespace_socket_receives_the_state(self, monkeypatch: pytest.MonkeyPatch) -> None:
         name = f"sova-test-{os.getpid()}"
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:

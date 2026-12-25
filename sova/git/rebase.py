@@ -14,13 +14,13 @@ from typing import TYPE_CHECKING
 from sova.config.loader import load_config
 from sova.git.artifact_exclusions import WORKTREE_STASH_EXCLUDED_PATHS, unstage_command
 from sova.git.untracked_collisions import clear_conflicting_runtime_files, runtime_stash_pathspecs
-from sova.llm.client import invoke_command
 from sova.llm.models import LLMResult
 from sova.utils.env import scrub_orchestrator_env
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
 
 if TYPE_CHECKING:
+    from sova.config.models import ProjectConfig
     from sova.llm.provider import LLMProvider
 
 log = get_logger(component="git.rebase")
@@ -276,7 +276,7 @@ def _load_consensus_config(
     Anthropic assumption this guards. If fewer than two entries survive, the
     caller's existing ``use_consensus = len(cr_models) >= 2`` check degrades
     to the single-model path, which is already provider-routed through
-    ``invoke_command``.
+    ``dispatch_runtime_prompt()``.
     """
     try:
         from sova.llm.backends import Backend, detect_backend, is_anthropic_model_id
@@ -332,10 +332,14 @@ async def _resolve_conflicts_with_llm(
     *,
     cwd: Path,
     project_dir: Path | None = None,
+    run_config: ProjectConfig | None = None,
     model: str | None = None,
     max_budget_usd: Decimal | None = None,
 ) -> LLMResult:
-    """Invoke the LLM to resolve merge conflicts in the given files."""
+    """Start an agent that resolves the merge conflicts in the given files, as ``RebaseStep`` starts one."""
+    from sova.core.agent_dispatch import dispatch_runtime_prompt
+    from sova.core.steps.rebase import RebaseStep
+
     file_list = "\n".join(f"- `{f}`" for f in conflicted_files)
     prompt = (
         "The following files have git merge conflicts (<<<<<<< / ======= / >>>>>>> markers). "
@@ -344,26 +348,34 @@ async def _resolve_conflicts_with_llm(
         f"Conflicted files:\n{file_list}\n\n"
         "After resolving, leave the files unstaged. SOVA stages verified resolutions."
     )
-    if project_dir is not None:
-        from sova.core.agent_dispatch import dispatch_runtime_prompt
-        from sova.core.steps.rebase import RebaseStep
-
-        return await dispatch_runtime_prompt(
-            RebaseStep(),
-            prompt,
-            model=model,
-            task_type="rebase",
-            cwd=cwd,
-            config_dir=project_dir,
-            max_budget_usd=max_budget_usd,
-        )
-    return await invoke_command(prompt, model=model, task_type="rebase", cwd=cwd, max_budget_usd=max_budget_usd)
+    return await dispatch_runtime_prompt(
+        RebaseStep(),
+        prompt,
+        model=model,
+        task_type="rebase",
+        cwd=cwd,
+        config_dir=project_dir if project_dir is not None else cwd,
+        run_config=run_config,
+        max_budget_usd=max_budget_usd,
+    )
 
 
-async def _stage_resolved_conflicts(files: list[str], *, cwd: Path) -> None:
-    """Stage marker-free conflict resolutions from SOVA's host process."""
+def _read_conflicted(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+async def _stage_resolved_conflicts(files: list[str], *, cwd: Path, before: dict[str, bytes | None]) -> None:
+    """Stage the resolutions the agent actually made, from SOVA's host process.
+
+    A file it left as git did (*before*) stays unmerged: a binary or modify/delete conflict carries no markers, so
+    staging it would keep one side and silently drop the other.
+    """
     for rel_path in files:
-        if _file_has_conflict(cwd / rel_path):
+        content = _read_conflicted(cwd / rel_path)
+        if _file_has_conflict(cwd / rel_path) or (content is not None and content == before.get(rel_path)):
             continue
         result = await run("git", "add", "--", rel_path, cwd=cwd)
         if not result.success:
@@ -425,6 +437,7 @@ async def rebase_with_conflict_resolution(
     *,
     cwd: Path,
     project_dir: Path | None = None,
+    run_config: ProjectConfig | None = None,
     model: str | None = None,
     max_budget_usd: Decimal | None = None,
     max_attempts: int = 3,
@@ -597,11 +610,13 @@ async def rebase_with_conflict_resolution(
             remaining_list: list[str] = []
             for attempt in range(1, max_attempts + 1):
                 log.info("git.rebase.resolving_conflicts", files=conflicted, commit=commit_idx + 1, attempt=attempt)
+                before = {rel_path: _read_conflicted(cwd / rel_path) for rel_path in conflicted}
                 try:
                     llm_result = await _resolve_conflicts_with_llm(
                         conflicted,
                         cwd=cwd,
                         project_dir=project_dir,
+                        run_config=run_config,
                         model=model,
                         max_budget_usd=max_budget_usd,
                     )
@@ -617,8 +632,7 @@ async def rebase_with_conflict_resolution(
                         cause=RebaseFailure.RESOLVER,
                     ), cost
 
-                if project_dir is not None:
-                    await _stage_resolved_conflicts(conflicted, cwd=cwd)
+                await _stage_resolved_conflicts(conflicted, cwd=cwd, before=before)
                 verified = await _unresolved_paths(conflicted, cwd=cwd)
                 if verified is None:
                     # A failed check means a structural fault (missing worktree, unreadable

@@ -25,9 +25,15 @@ from typing import TYPE_CHECKING, Protocol
 from sova.config.models import RUNTIME_MODEL_PIN_ROLES, CodexConfig, ProjectConfig
 from sova.ipc.claude_stream import claude_agent_message, claude_event_blocks
 from sova.ipc.control import AgentProcess, FileAgentProcess
+from sova.llm.agent_sandbox import MIN_SANDBOX_CLI_VERSION
 from sova.llm.cli_args import build_claude_cli_args, build_claude_conversation_args, tool_turn_start
-from sova.llm.errors import ComponentMisconfiguredError
+from sova.llm.errors import (
+    SANDBOX_START_FAILURE,
+    ComponentMisconfiguredError,
+    SandboxUnavailableError,
+)
 from sova.llm.models import CURATED_MODELS, StreamEvent, build_claude_cli_result, claude_assistant_usage
+from sova.utils.check_turn import ensure_lock_file
 from sova.utils.env import (
     configured_passthrough,
     scrub_agent_env,
@@ -157,10 +163,13 @@ def _inject_agent_marker(
     return merged
 
 
-async def _check_cli_available(cli_name: str, install_hint: str) -> tuple[bool, str]:
+async def _check_cli_available(
+    cli_name: str, install_hint: str, *, cwd: str | Path | None = None, env: dict[str, str] | None = None
+) -> tuple[bool, str]:
     """Check if a CLI tool is installed and return its version.
 
-    Shared helper for runtime ``check_available()`` implementations.
+    Shared helper for runtime ``check_available()`` implementations. *cwd* and *env* are those of the spawn the check
+    is for: a version manager's shim picks the version it runs by both.
     """
     path = shutil.which(cli_name)
     if not path:
@@ -173,6 +182,8 @@ async def _check_cli_available(cli_name: str, install_hint: str) -> tuple[bool, 
                 "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                cwd=cwd,
+                env=env,
             ),
             timeout=_VERSION_CHECK_TIMEOUT,
         )
@@ -502,6 +513,7 @@ class AgentRuntime(ABC):
         network_access: bool = False,
         config: ProjectConfig | None = None,
         pipeline_step: bool = False,
+        sandboxable: bool = False,
     ) -> AgentProcess | FileAgentProcess:
         """Spawn a coding agent process.
 
@@ -519,28 +531,13 @@ class AgentRuntime(ABC):
                 Required when output_dir is set.
             read_only: When True, the runtime must prevent the process from
                 modifying the working directory, if it has a mechanism to do
-                so. A runtime with no such mechanism (ClaudeCodeRuntime,
-                AiderRuntime today) accepts the flag and no-ops: the caller's
-                prompt-level guardrails are the only enforcement for those.
-                CodexRuntime maps this onto ``codex exec --sandbox
-                read-only``, which the process cannot be talked out of.
-
-                Caller beware: a sandbox is blunter than "do not edit source
-                files". Codex's ``read-only`` profile denies every write and
-                disables network access for the whole process tree, so a
-                prompt that runs ``sova run`` under it cannot write
-                ``.claude/sova.db``, write a handoff file, or reach the
-                GitHub API. Pass True only for a prompt that genuinely needs
-                nothing but reads.
-
-                No production caller passes this today: the reviewer role
-                (the one role that used to request it) now runs as a plain
-                trusted subprocess via ``spawn_direct()``, outside any
-                ``AgentRuntime`` entirely. The parameter and its three
-                implementations are kept available for a future non-pipeline
-                role that needs a sandboxed read-only spawn; there is
-                currently no live enforcement path exercising it outside
-                tests.
+                so. ClaudeCodeRuntime and AiderRuntime no-op (*sandboxable* is
+                separate): the caller's prompt is the only enforcement there.
+                CodexRuntime maps it onto ``codex exec --sandbox read-only``,
+                which denies every write and the network to the whole process
+                tree: a prompt that runs ``sova run`` under it cannot write
+                ``.claude/sova.db`` or a handoff file, or reach the GitHub
+                API. Pass True only for a prompt that needs nothing but reads.
             network_access: Whether this run needs external services. Codex
                 enables network within its workspace-write sandbox only for
                 these runs; pipeline roles leave it disabled by default.
@@ -551,6 +548,9 @@ class AgentRuntime(ABC):
                 prompt SOVA wrote out in full. Claude Code then starts it
                 without skills, slash commands or the tools no step uses
                 (``tool_turn_start()``); the others ignore it.
+            sandboxable: Whether this agent can work without the network and
+                without committing. ``agent.sandbox`` then starts it in
+                Claude Code's sandbox; the others ignore it.
 
         Returns:
             An AgentProcess (pipe-based) or FileAgentProcess (file-based).
@@ -650,6 +650,10 @@ class AgentRuntime(ABC):
             Tuple of (available, detail_message).
         """
         ...
+
+    def sandbox_problem(self, version: str) -> str | None:
+        """Why ``agent.sandbox`` cannot protect this runtime's agents, or None. *version* is its CLI's own text."""
+        return f"applies to Claude Code only: {self.name} agents start without it"
 
     async def list_available_models(self) -> list[str] | None:
         """Return the model IDs this runtime's CLI can reach, or ``None`` if unavailable.
@@ -758,6 +762,30 @@ def _claude_result_stop_reason(data: dict) -> str:
     return ""
 
 
+def _sandbox_start_failure(detail: str) -> str:
+    """The step's error when ``agent.sandbox`` is on and Claude Code refused to start without a sandbox.
+
+    The token classifies it as a configuration error, so no fallback model is tried. The CLI's own closing advice
+    (switch ``sandbox.failIfUnavailable`` off) is dropped: SOVA sets that on purpose.
+    """
+    cause = detail.split(" Set sandbox.failIfUnavailable", 1)[0].removeprefix("Sandbox required but unavailable: ")
+    return (
+        f"{SANDBOX_START_FAILURE} (agent.sandbox is on), so no agent ran: {cause} "
+        "To run without it, set SOVA_AGENT_SANDBOX=false."
+    )
+
+
+def _sandbox_version_problem(version: str) -> str | None:
+    """Why the Claude Code of *version* (its own ``--version`` text) cannot apply the sandbox, or None."""
+    needed = ".".join(map(str, MIN_SANDBOX_CLI_VERSION))
+    found = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    if found is None:
+        return f"needs Claude Code {needed} or newer, and the installed version is unreadable: {version}"
+    if tuple(map(int, found.groups())) < MIN_SANDBOX_CLI_VERSION:
+        return f"needs Claude Code {needed} or newer, found {found[0]}: older versions ignore part of it"
+    return None
+
+
 class ClaudeCodeRuntime(AgentRuntime):
     """Runtime that spawns Claude Code CLI processes."""
 
@@ -785,10 +813,11 @@ class ClaudeCodeRuntime(AgentRuntime):
         network_access: bool = False,
         config: ProjectConfig | None = None,
         pipeline_step: bool = False,
+        sandboxable: bool = False,
     ) -> AgentProcess | FileAgentProcess:
         # Claude Code has no sandboxed read-only mode; read_only is advisory
         # only (the caller's prompt is the sole enforcement).
-        start = tool_turn_start(config, pipeline_step=pipeline_step)
+        start = tool_turn_start(config, pipeline_step=pipeline_step, sandboxable=sandboxable)
         args = build_claude_cli_args(
             model=model,
             fallback_model=fallback_model,
@@ -797,7 +826,17 @@ class ClaudeCodeRuntime(AgentRuntime):
             start=start,
         )
 
-        log.info("process.spawn", cwd=str(cwd), model=model, prompt_len=len(prompt), pipeline_step=pipeline_step)
+        if start.settings:
+            args[0] = await self._prepare_sandbox(cwd, env)
+
+        log.info(
+            "process.spawn",
+            cwd=str(cwd),
+            model=model,
+            prompt_len=len(prompt),
+            pipeline_step=pipeline_step,
+            sandboxed=bool(start.settings),
+        )
 
         return await _spawn_agent_process(
             args,
@@ -876,7 +915,6 @@ class ClaudeCodeRuntime(AgentRuntime):
             )
 
         if event_type == "result":
-            result_text = str(data.get("result", ""))
             # build_claude_cli_result() is the shared parser with
             # _parse_result() in sova/llm/providers/claude_code.py, so the
             # two field-name sets (cache_read_input_tokens, modelUsage) and
@@ -889,12 +927,46 @@ class ClaudeCodeRuntime(AgentRuntime):
             # already sets the same way); dropping it made a failed turn
             # indistinguishable from a successful one.
             llm_result = build_claude_cli_result(data, stop_reason=_claude_result_stop_reason(data))
-            return StreamEvent(type="result", text=result_text, result=llm_result)
+            if data.get("startup_failure_reason") == "sandbox_required_unavailable":
+                llm_result.text = _sandbox_start_failure(llm_result.text)
+            return StreamEvent(type="result", text=llm_result.text, result=llm_result)
 
         return None
 
     async def check_available(self) -> tuple[bool, str]:
         return await _check_cli_available("claude", "https://docs.anthropic.com/en/docs/claude-code")
+
+    async def _prepare_sandbox(self, cwd: str | Path, env: dict[str, str] | None) -> str:
+        """The Claude Code a sandboxed start runs, refused when too old to apply the whole sandbox.
+
+        Checked and started by one absolute path, in the agent's own *cwd* and environment: a bare name resolves again
+        there, where a relative ``PATH`` entry can name a file in the worktree. Also creates what the sandbox must find.
+        """
+        search = (os.environ if env is None else env).get("PATH", os.defpath)
+        executable = shutil.which("claude", path=os.pathsep.join(filter(os.path.isabs, search.split(os.pathsep))))
+        if executable is None:
+            raise SandboxUnavailableError(
+                _sandbox_start_failure("claude is in no absolute folder of the agent's PATH.")
+            )
+        available, detail = await _check_cli_available(
+            executable, "reinstall Claude Code", cwd=cwd, env=_inject_agent_marker(env)
+        )
+        problem = _sandbox_version_problem(detail) if available else detail
+        if problem is not None:
+            raise SandboxUnavailableError(_sandbox_start_failure(f"{problem}."))
+        ensure_lock_file()
+        return executable
+
+    def sandbox_problem(self, version: str) -> str | None:
+        problem = _sandbox_version_problem(version)
+        if problem is not None:
+            return problem
+        if sys.platform.startswith("linux"):
+            tools = {"bubblewrap": "bwrap", "socat": "socat"}
+            missing = [package for package, binary in tools.items() if shutil.which(binary) is None]
+            if missing:
+                return f"not installed: {', '.join(missing)}. Every sandboxed step fails until it is"
+        return None
 
     async def _probe_models(self) -> list[str] | None:
         """Report the curated Anthropic model IDs.
@@ -985,6 +1057,7 @@ class AiderRuntime(AgentRuntime):
         network_access: bool = False,
         config: ProjectConfig | None = None,
         pipeline_step: bool = False,
+        sandboxable: bool = False,
     ) -> AgentProcess | FileAgentProcess:
         # Aider has no sandboxed read-only mode; read_only is advisory only
         # (the caller's prompt is the sole enforcement).

@@ -80,6 +80,8 @@ class BaseStep(ABC):
     # sova.llm.client.invoke_command() directly, so a text-only provider
     # fails fast instead of silently producing a no-op text response.
     requires_tools: bool = False
+    # True when this step's agent commits, or needs the network: neither works inside the sandbox agent.sandbox starts.
+    agent_outside_sandbox: bool = False
     # True when this step's agent keeps skills and the default tools instead of the lean pipeline-step start.
     agent_keeps_full_toolset: bool = False
     # True when this step leaves no artefact a gate could check (a best-effort side effect, a read, a handoff).

@@ -149,6 +149,14 @@ def _open_lock() -> int:
     return os.open(_LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
 
 
+def ensure_lock_file() -> None:
+    """Create the lock file: a Linux sandbox grants no write to a path that does not exist when it starts."""
+    try:
+        os.close(_open_lock())
+    except OSError:
+        log.warning("check_turn.lock_create_failed", exc_info=True)
+
+
 def _try_lock(fd: int) -> bool:
     """Take the lock without blocking; False when another check holds it. Any other failure raises ``OSError``."""
     try:

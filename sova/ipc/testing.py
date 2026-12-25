@@ -169,6 +169,7 @@ class MockRuntime(AgentRuntime):
         network_access: bool = False,
         config: ProjectConfig | None = None,
         pipeline_step: bool = False,
+        sandboxable: bool = False,
     ) -> MockAgentProcess:
         self._last_prompt = prompt
         self._last_read_only = read_only

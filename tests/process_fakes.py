@@ -220,12 +220,17 @@ class FakeGh:
 # while pytest removes it, or race the next git call for its lock (#1680). Every git call a fake helper or the
 # invariant tests make passes this; a helper that hands its repository to code under test also writes it into the
 # repository's own config (``disable_background_maintenance``), which that code's git calls read.
+# It replaces the count tests/conftest.py sets, so it repeats the signing settings from there.
 NO_BACKGROUND_MAINTENANCE = {
-    "GIT_CONFIG_COUNT": "2",
+    "GIT_CONFIG_COUNT": "4",
     "GIT_CONFIG_KEY_0": "gc.auto",
     "GIT_CONFIG_VALUE_0": "0",
     "GIT_CONFIG_KEY_1": "maintenance.auto",
     "GIT_CONFIG_VALUE_1": "false",
+    "GIT_CONFIG_KEY_2": "commit.gpgsign",
+    "GIT_CONFIG_VALUE_2": "false",
+    "GIT_CONFIG_KEY_3": "tag.gpgsign",
+    "GIT_CONFIG_VALUE_3": "false",
 }
 
 
