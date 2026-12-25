@@ -176,6 +176,9 @@ fetch_pr_files() {
 # inherited from a run that did not, and the tree comparison below is
 # transitive, so the chain stays anchored to real evidence.
 #
+# That evidence can be a run of the selected tests alone (issue #1746), so
+# ci.yml's test job does not ask this script when it owes the whole suite.
+#
 # Branch and query values are passed as -f/-F params, not interpolated into
 # the URL string, so a branch name containing `&`, `#`, or other characters
 # that are valid in a git ref but meaningful in a URL cannot corrupt the

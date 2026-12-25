@@ -82,7 +82,7 @@ make lint     # ShellCheck + Ruff + dashboard JS syntax check, inline template s
 make format   # Auto-format Python code
 ```
 
-All checks must pass before submitting a PR. The CI pipeline runs the same checks.
+All checks must pass before submitting a PR. CI runs the same linters on every push, with only the tests your change selects. The required `Python Tests` check stays missing until a maintainer adds the `full-ci` label, which runs the whole suite before the merge.
 
 ### Environment Health Check
 

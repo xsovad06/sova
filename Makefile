@@ -35,7 +35,7 @@ check: lint test-bash test-ci ## Run linter + tests (uses the same pytest invoca
 # for the files this branch changed against its merge base with CHECK_FAST_BASE. The selector prints `tests/`
 # when the whole suite must run (a conftest, a dependency, a file it cannot map, an unreadable base) and nothing
 # for a change no test covers (documentation). The pytest flags are test-ci's without coverage, so a test times
-# out and shares workers the same way in both. It is not the gate: `make check` and CI still run everything.
+# out and shares workers the same way in both. It is not the gate: `make check` and the CI run a merge needs run everything.
 # A selector that fails runs the whole suite rather than nothing, and selected files that collect no test (a new,
 # still-empty test file: pytest's exit code 5) pass with a note. The selector runs under the system python3 like the Makefile's other
 # scripts (it needs only Python 3.9, MIN_PYTHON) and names the interpreter when it is older than that.

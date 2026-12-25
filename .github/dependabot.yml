@@ -26,6 +26,8 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # Every label added to a pull request starts a CI run (#1746).
+    labels: []
     commit-message:
       prefix: "chore(deps)"
     groups:
@@ -52,6 +54,8 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # Every label added to a pull request starts a CI run (#1746).
+    labels: []
     commit-message:
       prefix: "ci"
     groups:

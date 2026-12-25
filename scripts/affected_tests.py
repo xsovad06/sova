@@ -31,12 +31,13 @@ this script selects it by name.
 
 This is the inner-loop check, not the gate. It does not follow a change through the modules that call the
 changed one, so the whole suite still runs once per change: in the develop step's own gate (``make check``) and
-in CI. When the change cannot be read at all (no base ref, a git failure) the whole suite is selected: a
+in CI before the merge. When the change cannot be read at all (no base ref, a git failure) the whole suite is selected: a
 failure never selects nothing.
 
 ``--files`` reads the changed paths from a file, one per line, instead of asking git. CI's test job uses it on a
-documentation-only change (#1679): the docs-only detector hands it the markdown paths it judged, and the tests
-that read those docs run while the rest of the suite is skipped. An unreadable file selects the whole suite.
+pull request without the full-suite label: with the pull request's changed paths (#1746), or, on a
+documentation-only change, with the markdown paths the docs-only detector judged (#1679). An unreadable file
+selects the whole suite.
 
 ``--backtest`` replays the commits on the base branch since ``--since`` against the current tree: for each
 commit that changed both tests and other files, it asks whether the other files alone select the test files
