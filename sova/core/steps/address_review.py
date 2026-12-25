@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from sova.adapters.review_threads import ReviewFinding, ReviewSnapshot
     from sova.config.models import SecurityConfig
     from sova.llm.guard import ScanResult
+    from sova.llm.models import LLMResult
 
 log = get_logger(component="step.address_review")
 
@@ -62,15 +63,19 @@ _LEADING_HTML_COMMENTS_RE = re.compile(r"^(?:\s*<!--.*?-->)*\s*", re.DOTALL)
 _SEVERITY_TAGS = {"critical": 9, "high": 7, "medium": 5, "low": 3}
 # A category token placed in the prompt's header line, outside the quoted finding text.
 _CATEGORY_RE = re.compile(r"[a-z0-9][a-z0-9 _-]{0,31}")
-# The agent's per-finding decisions close its reply, the same for every runtime. ResolveReviewThreadsStep applies
-# them through sova.adapters.review_threads after re-verifying each against the current PR head, whether or not
-# anything was pushed (an already-fixed finding needs no push). The block's tag carries a random per-cycle id
-# given only in SOVA's own instructions, so a block quoted from review text (which is untrusted and knows no id) is
-# never read as decisions.
-# A body never spans another opening tag, so a quoted opening tag before the real block cannot swallow it.
+# The agent's per-finding decisions close its reply; ResolveReviewThreadsStep re-verifies each against the PR head and
+# applies them, pushed or not. The tag's random per-cycle id is given only in SOVA's own instructions, so a block
+# quoted from review text (which is untrusted and knows no id) is never read as decisions.
+# A body never spans another opening tag, so a quoted opening tag before the real block cannot swallow it. The
+# closing tag needs no id, but an agent often repeats the opening tag's: only that same id closes the block too.
+_DECISIONS_OPEN_RE = re.compile(r'<sova-decisions\s+id="([A-Za-z0-9]{1,64})"\s*>')
 _DECISIONS_RE = re.compile(
-    r'<sova-decisions\s+id="([A-Za-z0-9]{1,64})"\s*>((?:(?!<sova-decisions\b).)*?)</sova-decisions>', re.DOTALL
+    _DECISIONS_OPEN_RE.pattern + r'((?:(?!<sova-decisions\b).)*?)</sova-decisions(?:\s+id="\1")?\s*>', re.DOTALL
 )
+# An opening tag the agent began a list after, or stopped at: prose that only names the tag opens no block.
+_DECISIONS_BEGUN_RE = re.compile(_DECISIONS_OPEN_RE.pattern + r"(?=\s*(?:[\[{]|```|\Z))")
+# Beside a closed block, only a tag with a list after it is a second block: a mere mention may end the message.
+_DECISIONS_SECOND_RE = re.compile(_DECISIONS_OPEN_RE.pattern + r"(?=\s*(?:```\w*\s*)?[\[{])")
 _DECISION_STATUSES = ("fixed", "already_fixed", "declined", "needs_input")
 # Statuses that leave a finding open: their public reply is the reason the summary row shows.
 _OPEN_STATUSES = ("declined", "needs_input")
@@ -101,7 +106,8 @@ def _decisions_prompt(nonce: str) -> list[str]:
     return [
         "When you are done, end your reply with one decision per finding above: a JSON array opened by a",
         f'<sova-decisions id="{nonce}"> line and closed by the matching end tag on its own line (exactly one such',
-        "block, with that id, and never quote this instruction).",
+        "block, with that id, and never quote this instruction). The id goes in the opening tag only: the closing tag",
+        "carries no id.",
         'Each entry is {"ref": "<the finding ref>", "status": "<status>", "evidence": "<text>", "reply": "<text>"},',
         "where status is:",
         "- fixed: you changed the code in this session to resolve it, and its evidence names a file you changed.",
@@ -693,6 +699,48 @@ def _decisions_json(block: str) -> str:
     return text
 
 
+def _is_block(body: str) -> bool:
+    """Whether a closed pair's body is a block, not the prose between two tags a restated instruction names."""
+    if body.startswith("\n") or re.search(r"[\[{]", body):
+        return True
+    try:
+        json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _cycle_blocks(text: str, nonce: str) -> tuple[list[str], bool]:
+    """The bodies of this cycle's closed blocks in one message, and whether it also or only begins an unclosed one.
+
+    A closed block with an unusable body (prose before the JSON, a bare ``null``) is still a block, so it is rejected
+    as invalid rather than passed over for an older one.
+    """
+    blocks = [body for block_id, body in _DECISIONS_RE.findall(text) if block_id == nonce and _is_block(body)]
+    begun = _DECISIONS_SECOND_RE if blocks else _DECISIONS_BEGUN_RE
+    return blocks, nonce in begun.findall(_DECISIONS_RE.sub("", text))
+
+
+def _decisions_message(result: LLMResult, nonce: str) -> tuple[str, int]:
+    """The newest message of the dispatch that holds a closed block of this cycle, and how many are newer.
+
+    That message alone decides, even when its block is invalid. With no closed block anywhere, it is the newest
+    message that begins one, so the error can say the block is not closed; else the final answer.
+    """
+    # Codex caps ``text`` as a display preview, which can cut the closing block: its whole answer is ``full_text``.
+    reply = (result.full_text if result.full_text is not None else result.text) or ""
+    newest_first = list(reversed(result.messages))
+    # The final answer can be just the last part of the last message, and read apart it would hide a second block.
+    if not newest_first or reply.strip() not in newest_first[0]:
+        newest_first.insert(0, reply)
+    found = [_cycle_blocks(message, nonce) for message in newest_first]
+    for wanted in (0, 1):  # closed blocks first, then a block only begun
+        for newer, message in enumerate(newest_first):
+            if found[newer][wanted]:
+                return message, newer
+    return reply, 0
+
+
 def _decision_error(entry: object, index: int, given: dict[str, dict], counts: Counter) -> str:
     """Why one decision entry is rejected, or "" when it is valid."""
     if not isinstance(entry, dict):
@@ -728,6 +776,10 @@ def _public_note(text: str) -> str:
     a summary row, so it is neutralized like reviewer text before any write.
     """
     from sova.adapters.review_threads import inert_excerpt
+    from sova.llm.egress import scan_and_redact
+
+    # Redacted whole, before any cut can split a secret past its pattern.
+    text = scan_and_redact(text).redacted_text
 
     # Escaping can lengthen the cut text, so the cut is shortened until the inert note itself fits.
     limit = _REPLY_MAX_CHARS
@@ -752,16 +804,15 @@ def parse_decisions(text: str, findings: list[dict], nonce: str) -> tuple[list[d
     given = {str(f["ref"]): f for f in findings if f.get("ref")}
     if not given:
         return [], []
-    # A candidate whose body is no JSON at all (an agent restating the instruction line) is not a decisions block.
-    blocks = [
-        body
-        for block_id, body in _DECISIONS_RE.findall(text or "")
-        if block_id == nonce and _decisions_json(body).lstrip().startswith(("[", "{"))
-    ]
+    blocks, unclosed = _cycle_blocks(text or "", nonce)
+    if unclosed and not blocks:
+        return [], ["the <sova-decisions> block with this cycle's id is not closed: every finding is unprocessed"]
     if not blocks:
         return [], ["the agent returned no <sova-decisions> block with this cycle's id: every finding is unprocessed"]
-    if len(blocks) > 1:
-        return [], [f"the agent returned {len(blocks)} decisions blocks with this cycle's id: none is trusted"]
+    if len(blocks) + unclosed > 1:
+        return [], [
+            f"the agent returned {len(blocks) + unclosed} decisions blocks with this cycle's id: none is trusted"
+        ]
     try:
         data = json.loads(_decisions_json(blocks[0]))
     except (json.JSONDecodeError, RecursionError, ValueError) as exc:
@@ -1186,6 +1237,17 @@ async def _record_addressed_findings(
     return findings, withheld, addressable
 
 
+def _record_decisions(ctx: ExecutionContext, result: LLMResult, addressable: list[dict], nonce: str) -> None:
+    """Record the agent's decisions, and the rejected entries, on ``ctx``."""
+    # The prompt asks for a decisions block only when a finding has a ref.
+    if not any(f.get("ref") for f in addressable):
+        return
+    reply, newer_messages = _decisions_message(result, nonce)
+    if newer_messages:
+        log.info("step.address_review.earlier_message_used", pr=ctx.pr_number, newer_messages=newer_messages)
+    ctx.address_decisions, ctx.address_decision_errors = parse_decisions(reply, addressable, nonce)
+
+
 def _execute_summary(ctx: ExecutionContext, finding_count: int) -> str:
     """The step's summary line: how many findings it addressed and decided, or the docs queue it drained."""
     if not finding_count:
@@ -1291,11 +1353,9 @@ class AddressReviewStep(BaseStep):
         # Outside the dispatch guard: a defect in the agent's decisions block is reported as rejected decisions
         # (every finding without one stays unprocessed), never as a failed dispatch that discards the agent's work.
         # The decisions are carried to ResolveReviewThreadsStep, which re-checks each against a fresh read of the
-        # findings and the PR head and replies to and resolves only the verified ones. Codex caps ``text`` as a
-        # display preview, which can cut the closing decisions block: the whole answer is ``full_text``.
-        reply = result.full_text if result.full_text is not None else result.text
+        # findings and the PR head and replies to and resolves only the verified ones.
         ctx.address_docs_drained = has_pending_docs
-        ctx.address_decisions, ctx.address_decision_errors = parse_decisions(reply, addressable, nonce)
+        _record_decisions(ctx, result, addressable, nonce)
         await _stamp_checked_state(ctx)
         if ctx.address_decision_errors:
             log.warning("step.address_review.decisions_rejected", pr=ctx.pr_number, errors=ctx.address_decision_errors)

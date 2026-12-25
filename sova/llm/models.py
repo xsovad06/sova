@@ -159,6 +159,10 @@ class LLMResult:
     # message. A result with `truncated` set and no `full_text` has lost the
     # end of its answer.
     full_text: str | None = None
+    # Every message the agent itself wrote in this dispatch, oldest first and uncapped, set by
+    # agent_dispatch._run_agent_process from StreamEvent.message. ``text`` is only the end of the last one.
+    # Empty for an LLMProvider call and for a runtime whose stream exposes no messages. Never persisted.
+    messages: list[str] = field(default_factory=list)
     # Name of the model-ignoring AgentRuntime that produced this result (today
     # only Codex), set by agent_dispatch._dispatch_to_runtime. None for every
     # LLMProvider call and for a runtime that runs the model SOVA chose (Claude
@@ -376,22 +380,12 @@ def _sum_optional(a: int | None, b: int | None) -> int | None:
 
 
 def accumulate_llm_result(previous: LLMResult | None, latest: LLMResult) -> LLMResult:
-    """Merge a new terminal result onto whatever was already accumulated for this spawn.
+    """Merge a turn's terminal result onto the earlier ones of its spawn.
 
-    Codex is the only source that can emit more than one terminal ``result``
-    per spawn (one thread can run several turns), and each turn reports its
-    own token usage, not a thread-cumulative total (see
-    ``CodexStreamParser._reset_for_turn``). Keeping only the first or last
-    terminal event therefore drops every other turn's spend. Descriptive
-    fields (``text``, ``model``, ``session_id``, ``stop_reason``,
-    ``truncated``, ``full_text``) come from *latest*, since those describe what just
-    happened rather than a running total; cost, token counts, elapsed
-    duration and compression counters are all summed, and ``cost_source``
-    is combined (``combine_cost_sources()``) so that a priced turn after an
-    unpriced one cannot relabel the summed cost as complete.
-    ``tokens_saved``/``pre_compression_input_tokens`` are summed too: no
-    multi-turn source populates either today, but leaving them un-summed would silently
-    under-report the moment one does (issue #1128 review, round 4).
+    A Codex thread can run several turns, and Claude Code starts another when a background command finishes. Each
+    reports its own token usage, so counters, durations and cost are summed and ``cost_source`` is combined (a priced
+    turn must not relabel an unpriced one); every other field describes *latest*. ``messages`` is set later, once
+    the stream ends. Claude Code's cost looked cumulative in one probe: the sum may overstate it.
     """
     if previous is None:
         return latest
@@ -430,6 +424,17 @@ class StreamUsage:
     cache_creation_tokens: int | None = None
 
 
+@dataclass(frozen=True)
+class StreamMessage:
+    """Text the agent itself wrote, as one stream event carried it: never tool output, a subagent's text or thinking.
+
+    The Claude CLI sends one event per content block, so a consumer joins the texts that share a ``message_id``.
+    """
+
+    message_id: str
+    text: str
+
+
 @dataclass
 class StreamEvent:
     """A streaming event from Claude Code CLI.
@@ -441,6 +446,9 @@ class StreamEvent:
 
     ``usage`` is set on a "content" or "usage" event decoded from a Claude assistant message. It is what lets a
     dispatch that times out before the "result" event still account for the spend (issue #1735).
+
+    ``message`` is set on a "content" event that carries the agent's own text, without the display cap or summary
+    lines of ``text``.
 
     ``lines`` is set when one event stands for several output lines (a Claude assistant event with a
     tool call after its text); ``text`` is then those lines joined by newlines. ``kinds``, when set, holds
@@ -455,6 +463,7 @@ class StreamEvent:
     lines: list[str] = field(default_factory=list)
     kinds: list[str] = field(default_factory=list)
     usage: StreamUsage | None = field(default=None)
+    message: StreamMessage | None = field(default=None)
 
 
 @dataclass

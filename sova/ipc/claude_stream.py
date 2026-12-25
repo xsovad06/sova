@@ -20,6 +20,7 @@ import re
 from typing import Any
 
 from sova.llm.egress import scan_and_redact
+from sova.llm.models import StreamMessage
 
 _MAX_SUMMARY_CHARS = 160
 # Only this much of a raw argument is redacted: a Bash heredoc or a serialised input can be hundreds of KB, and the
@@ -108,3 +109,22 @@ def claude_event_lines(data: dict[str, Any]) -> list[str]:
     body is the tool's raw output, too large to log), yields nothing.
     """
     return [line for line, _kind in claude_event_blocks(data)]
+
+
+def claude_agent_message(data: dict[str, Any], blocks: list[tuple[str, str]] | None = None) -> StreamMessage | None:
+    """The top-level agent's own text in one decoded event, or ``None`` when it holds none.
+
+    An event with a ``parent_tool_use_id`` is a subagent's, which is tool output to the agent that called it. One
+    with no message id cannot be joined to the rest of its message, so it is left out. *blocks* is the event's
+    ``claude_event_blocks()`` when the caller already has it.
+    """
+    message = data.get("message")
+    if data.get("type") != "assistant" or data.get("parent_tool_use_id") is not None or not isinstance(message, dict):
+        return None
+    message_id = message.get("id")
+    if blocks is None:
+        blocks = claude_event_blocks(data)
+    parts = [line for line, kind in blocks if kind == KIND_TEXT]
+    if not parts or not isinstance(message_id, str) or not message_id:
+        return None
+    return StreamMessage(message_id, "\n".join(parts))

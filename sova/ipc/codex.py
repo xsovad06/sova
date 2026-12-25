@@ -55,7 +55,7 @@ from typing import Any
 
 from sova.ipc.claude_stream import KIND_PROGRESS, KIND_TOOL
 from sova.llm.egress import scan_and_redact
-from sova.llm.models import CostSource, LLMResult, StreamEvent, estimate_openai_cost
+from sova.llm.models import CostSource, LLMResult, StreamEvent, StreamMessage, estimate_openai_cost
 from sova.utils.logging import get_logger
 
 log = get_logger(component="ipc.codex")
@@ -338,6 +338,8 @@ class CodexStreamParser:
         self._last_message_truncated = False
         # The same message redacted but not capped: see LLMResult.full_text.
         self._last_message_full_text: str | None = None
+        # Numbers the spawn's agent messages, across its turns: an item id need not be unique over them.
+        self._message_count = 0
         self._terminal_emitted = False
         # Overridable per instance: the default is a display cap for a
         # terminal stream, but a non-display consumer (e.g. the reviewer's
@@ -521,10 +523,12 @@ class CodexStreamParser:
         self._last_message_truncated = len(raw_text) > self._max_content_chars
         # Redacted as one whole string, so a secret straddling the preview cut
         # is still caught; only the display cap is skipped.
-        self._last_message_full_text = scan_and_redact(raw_text).redacted_text
-        if not rendered:
-            return None
-        return StreamEvent(type="content", text=rendered)
+        full_text = scan_and_redact(raw_text).redacted_text
+        self._last_message_full_text = full_text
+        self._message_count += 1
+        # An empty preview still yields the event: it carries the message, and no consumer prints an empty text.
+        message = StreamMessage(f"message-{self._message_count}", full_text)
+        return StreamEvent(type="content", text=rendered, message=message)
 
     def _render_command_completed(self, item: dict[str, Any]) -> StreamEvent:
         command = _redact_and_truncate(_str_field(item, "command"), _MAX_COMMAND_CHARS)
