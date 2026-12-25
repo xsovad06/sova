@@ -12,7 +12,7 @@ import json
 import re
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -304,6 +304,12 @@ async def _head_runs(sha: str, *, repo: str, env: dict[str, str] | None) -> dict
     }
 
 
+def _run_of(check: CICheck, repo: str) -> str:
+    """The id of the workflow run *check* links to, or "" for another service's check."""
+    match = re.search(rf"/{re.escape(repo)}/(?:actions/)?runs/(\d+)", check.details_url, re.IGNORECASE)
+    return match.group(1) if match else ""
+
+
 @dataclass
 class _LabeledRun:
     """The run ``ci.full_suite_label`` starts, as the only proof of the full suite on the PR's head."""
@@ -384,8 +390,7 @@ class _LabeledRun:
         return (runs[run].created_at if run in runs else check.started_at) >= self.labeled_at
 
     def _run_of(self, check: CICheck) -> str:
-        match = re.search(rf"/{re.escape(self.repo)}/(?:actions/)?runs/(\d+)", check.details_url, re.IGNORECASE)
-        return match.group(1) if match else ""
+        return _run_of(check, self.repo)
 
 
 @dataclass(frozen=True)
@@ -398,6 +403,9 @@ class _LabeledJudge:
     clock: Callable[[], float]
     emit: Callable[[str], None]
 
+    async def snapshot(self, sha: str) -> None:
+        await self.run.snapshot(sha)
+
     async def judge(self, sha: str, checks: list[CICheck], names: list[str]) -> _Judgement:
         found = self.run.deciding(checks, names)
         if found is not None:
@@ -408,6 +416,57 @@ class _LabeledJudge:
         # Phase 4 of /integrate-pr stops on NO CI TRIGGERED only after a `missing` line.
         self.emit(f"missing\ta workflow run started by the label {label}")
         return Verdict(NO_CI_TRIGGERED, f"no workflow run for head {sha} followed the label {label}"), ""
+
+
+@dataclass
+class _PushJudge:
+    """Judge a push before the label is on: a required check may belong to the full suite and never register.
+
+    Every job in the workflow run of a required check decides, since the one that stands in for the full suite has a
+    name no ruleset requires (#1746). A pass must hold for *grace* seconds, since a scan can register after the
+    checks it follows. When no required check has registered *grace* seconds into the wait, every check decides.
+    """
+
+    label: str
+    grace: float
+    since: float
+    clock: Callable[[], float]
+    emit: Callable[[str], None]
+    repo: str
+    env: dict[str, str] | None
+    unfinished: set[str] = field(default_factory=set)  # the head's runs that can still register a job
+    held: tuple[list[str], float] | None = None  # the required checks registered when the pass began, and when
+
+    async def snapshot(self, sha: str) -> None:
+        """Read the head's runs. Call it before reading the checks, as for `_LabeledRun.snapshot`."""
+        runs = await _head_runs(sha, repo=self.repo, env=self.env)
+        self.unfinished = {run for run, info in runs.items() if info.status != "completed"}
+
+    async def judge(self, sha: str, checks: list[CICheck], names: list[str]) -> _Judgement:
+        registered = {check.name for check in checks}
+        present = [name for name in names if name in registered]
+        waiting = [name for name in names if name not in registered]
+        unregistered = f"not registered before the label {self.label} is on: {', '.join(waiting)}"
+        runs = {_run_of(check, self.repo) for check in checks if check.name in present} - {""}
+        own = [check for check in checks if _run_of(check, self.repo) in runs]
+        beside = {check.name for check in own} - set(present)
+        # A job of another run can share a name with one beside a required check: only the latter decides.
+        counted = [check for check in checks if check.name not in beside or check in own]
+        verdict, detail = _judge(counted, sorted({*present, *beside}), self.emit)
+        if verdict is not None and verdict.token == "CI PASSED" and (going := sorted(runs & self.unfinished)):
+            # A job registers only once the jobs it needs are done, so a run can be going with no check pending.
+            verdict, detail = None, f"{verdict.detail}; not completed: workflow run {', '.join(going)}"
+        if verdict is None or verdict.token != "CI PASSED":
+            self.held = None
+        elif self.held is None or self.held[0] != present:
+            self.held = (present, self.clock())
+        if names and not present and self.clock() - self.since < self.grace:
+            return None, unregistered
+        if verdict is None or self.held is None or not waiting:
+            return verdict, detail
+        if self.clock() - self.held[1] < self.grace:
+            return None, unregistered
+        return Verdict("CI PASSED", f"{verdict.detail}; {unregistered}"), detail
 
 
 async def wait_ci(
@@ -464,8 +523,8 @@ async def _poll_ci(
     label_decides = isinstance(judge, _LabeledJudge)
     no_ci_polls = 0
     while True:
-        if isinstance(judge, _LabeledJudge):
-            await judge.run.snapshot(sha)
+        if isinstance(judge, _LabeledJudge | _PushJudge):
+            await judge.snapshot(sha)
         checks = await _read_checks(sha, repo=repo, github_user=github_user)
         decide = await _deciding_names(pr, ruleset_names, repo=repo, env=env)
         if decide and (moved := await _moved_head(pr, sha, repo=repo, env=env)):
@@ -504,9 +563,9 @@ def _undecided(expected: bool, pending_detail: str) -> Verdict:
 
 
 async def _judge_poll(
-    judge: _PollJudge | _LabeledJudge, sha: str, checks: list[CICheck], names: list[str]
+    judge: _PollJudge | _LabeledJudge | _PushJudge, sha: str, checks: list[CICheck], names: list[str]
 ) -> _Judgement:
-    if isinstance(judge, _LabeledJudge):
+    if isinstance(judge, _LabeledJudge | _PushJudge):
         verdict, detail = await judge.judge(sha, checks, names)
     else:
         verdict, detail = judge(checks, names)
@@ -526,48 +585,17 @@ async def _judge_for(
     *,
     repo: str,
     env: dict[str, str] | None,
-) -> _PollJudge | _LabeledJudge:
+) -> _PollJudge | _LabeledJudge | _PushJudge:
     """How each poll is judged: as the checks stand, by the labelled run, or by what the push ran (`/pr`)."""
     label, grace = full_suite.name, full_suite.grace
     if not label:
         return partial(_judge, emit=emit)
     if not labeled and not full_suite.request:
-        return _push_judge(label, grace, emit, clock)
+        return _PushJudge(label, grace, since=clock(), clock=clock, emit=emit, repo=repo, env=env)
     if not labeled:
         await _add_label(pr, label, repo=repo, env=env)
         emit(f"added the label {label} to PR #{pr}: only the run it starts on head {sha} decides")
     return _LabeledJudge(_LabeledRun(pr, label, repo, env), grace, since=clock(), clock=clock, emit=emit)
-
-
-def _push_judge(label: str, grace: float, emit: Callable[[str], None], clock: Callable[[], float]) -> _PollJudge:
-    """Judge a push before the label is on: a required check may belong to the full suite and never register.
-
-    A pass must hold for *grace* seconds, since a scan can register after the checks it follows. When no required
-    check has registered *grace* seconds into the wait, every check the push ran decides.
-    """
-    since = clock()
-    held: tuple[list[str], float] | None = None  # the required checks registered when the pass began, and when
-
-    def judge(checks: list[CICheck], names: list[str]) -> _Judgement:
-        nonlocal held
-        registered = {check.name for check in checks}
-        present = [name for name in names if name in registered]
-        waiting = [name for name in names if name not in registered]
-        unregistered = f"not registered before the label {label} is on: {', '.join(waiting)}"
-        verdict, detail = _judge(checks, present, emit)
-        if verdict is None or verdict.token != "CI PASSED":
-            held = None
-        elif held is None or held[0] != present:
-            held = (present, clock())
-        if names and not present and clock() - since < grace:
-            return None, unregistered
-        if verdict is None or held is None or not waiting:
-            return verdict, detail
-        if clock() - held[1] < grace:
-            return None, unregistered
-        return Verdict("CI PASSED", f"{verdict.detail}; {unregistered}"), detail
-
-    return judge
 
 
 async def _moved_head(pr: int, sha: str, *, repo: str, env: dict[str, str] | None) -> str:

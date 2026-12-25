@@ -253,7 +253,7 @@ These phases run after the PR is created/updated. They enable autonomous operati
     ```bash
     sova pr wait-ci --push-checks
     ```
-    It waits on the PR head's checks and returns within 540 seconds. When the base branch's rulesets name required checks, those names plus every check `gh pr checks --required` reports must register as `pass` or `skipping`, and a non-required check (a review bot) neither fails nor blocks the pass; with no ruleset names, every check decides. When the project sets `ci.full_suite_label`, `--push-checks` leaves the full suite to `/integrate-pr`, and every check decides if no required one registers. A line starting `ERROR:` is a failed lookup, never a CI result.
+    It waits on the PR head's checks and returns within 540 seconds. When the base branch's rulesets name required checks, those names plus every check `gh pr checks --required` reports must register as `pass` or `skipping`, and a non-required check (a review bot) does not decide; with no ruleset names, every check does. When the project sets `ci.full_suite_label`, `--push-checks` leaves the full suite to `/integrate-pr`, and a required check's whole run decides (every check, if none registers). A line starting `ERROR:` is a failed lookup, never a CI result.
 
     **Run each wait as a synchronous foreground call** with a Bash `timeout` of 600000 ms, never as a background task: in headless mode nothing resumes you when a background task finishes, and ending a turn without a tool call ends the run. It ends with one verdict line; on `CI PENDING` or `NO CHECKS`, run it again as a new call, until another verdict or 30 minutes in total (a full test suite routinely runs longer than 15).
 
