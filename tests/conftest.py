@@ -2419,6 +2419,22 @@ def git_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
+async def _wait_for_idle_database(timeout: float = 5.0) -> bool:
+    """Wait until no connection is checked out: cancelling a task mid-query strands its aiosqlite connection.
+
+    False when a connection is still checked out after *timeout*.
+    """
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.05)
+        pools = [engine.pool for engine, _factory in _dbs._engines.values()]
+        if _dbs._engine is not None:
+            pools.append(_dbs._engine.pool)
+        if not any(getattr(pool, "checkedout", lambda: 0)() for pool in pools):
+            return True
+    return False
+
+
 @pytest.fixture
 async def project_agents(git_project: Path, fake_runtime: Any, fake_gh: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     """A real ``ProjectAgents`` for ``git_project``, registered as the dashboard's default project pool.
@@ -2437,7 +2453,9 @@ async def project_agents(git_project: Path, fake_runtime: Any, fake_gh: Any, mon
     monkeypatch.setattr(agent_pool, "_default_project_dir", agent_pool._default_project_dir)
     agent_pool.set_project_dir(git_project)
     yield pool
+    idle = await _wait_for_idle_database()
     await cancel_background_tasks()
+    assert idle, "database still busy at teardown: cancelling background tasks may strand a connection"
 
 
 @contextmanager
