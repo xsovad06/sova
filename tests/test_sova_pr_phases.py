@@ -797,6 +797,44 @@ class TestPushChecksOnly:
         assert (await wait(gh, full_suite=self.PUSH)).token == "CI PASSED"
         assert gh.calls["checks"] == 2
 
+    async def test_a_red_job_beside_a_required_one_in_its_run_fails_the_push(self, monkeypatch) -> None:
+        """The job that stands in for the suite has a name of its own, which no ruleset requires (issue #1746)."""
+        run = [run_check("lint", "pass", 10), run_check("test (selected)", "fail", 10)]
+        assert (await wait(self._github(monkeypatch, run), full_suite=self.PUSH)).token == "CI FAILED"
+
+    async def test_a_going_job_beside_a_required_one_holds_the_pass(self, monkeypatch) -> None:
+        going, done = (
+            [run_check("lint", "pass", 10), run_check("test (selected)", bucket, 10)] for bucket in ("pending", "pass")
+        )
+        gh = self._github(monkeypatch, going, going, going, done)
+        assert (await wait(gh, full_suite=self.PUSH)).token == "CI PASSED"
+        assert gh.now == 90 + 60  # the grace for a scan starts when the last job is done
+
+    async def test_a_job_of_a_run_without_a_required_check_does_not_decide(self, monkeypatch) -> None:
+        gh = self._github(monkeypatch, [run_check("lint", "pass", 10), run_check("nightly", "fail", 11)])
+        assert (await wait(gh, full_suite=self.PUSH)).token == "CI PASSED"
+
+    @pytest.mark.parametrize("other", ["fail", "pending"])
+    async def test_a_job_of_another_run_does_not_decide_by_sharing_a_name(self, monkeypatch, other: str) -> None:
+        own = [run_check("lint", "pass", 10), run_check("test (selected)", "pass", 10)]
+        gh = self._github(monkeypatch, [*own, run_check("test (selected)", other, 11)])
+        assert (await wait(gh, full_suite=self.PUSH)).token == "CI PASSED"
+
+    @pytest.mark.parametrize(("late", "token"), [("fail", "CI FAILED"), ("pass", "CI PASSED")])
+    async def test_a_run_that_can_still_start_a_job_holds_the_pass(self, monkeypatch, late: str, token: str) -> None:
+        """A job registers only once the jobs it needs are done, so no check of a going run need be pending."""
+        lint, done = run_check("lint", "pass", 10), _runs((10, BEFORE))
+        gh = self._github(
+            monkeypatch,
+            [lint],
+            [lint],
+            [lint, run_check("package", late, 10)],
+            rules=[rules(["lint"])],
+            run_list=[_runs((10, BEFORE), going={10: "in_progress"}), _runs((10, BEFORE), going={10: "queued"}), done],
+        )
+        assert (await wait(gh, full_suite=self.PUSH)).token == token
+        assert gh.calls["checks"] == 3
+
     @pytest.mark.parametrize(("bucket", "token"), [("fail", "CI FAILED"), ("pass", "CI PASSED")])
     async def test_when_every_required_check_waits_for_the_label_the_push_decides_after_the_grace(
         self, monkeypatch, bucket: str, token: str
