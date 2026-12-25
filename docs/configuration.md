@@ -18,6 +18,7 @@ Key optional sections:
 [agent]
 model = "claude-opus-5-6"   # LLM model for agent steps (pin an explicit ID)
 max_budget = 10.0           # Max USD per run ($10 default)
+inherit_mcp_servers = false # Load your own MCP servers in every agent (Claude Code only)
 
 [ci]
 max_fix_attempts = 2        # Auto-fix CI failures (0 to disable, at most 3)
@@ -40,7 +41,7 @@ auth_type = "pat"           # "pat" for on-prem, "api_token" for Cloud (paired w
 read_only = true            # Agents read context; writes still go through the task adapter
 ```
 
-`sova install` writes enabled MCP sidecars to `<project>/.mcp.json` and approves them in `.claude/settings.json`. Leave `token` empty and export `SOVA_MCP_ATLASSIAN_TOKEN` to keep the credential out of that file. See [Integration Guidelines](integration-guidelines.md) for details.
+`sova install` writes enabled MCP sidecars to `<project>/.mcp.json` and approves them in `.claude/settings.json`, for your own Claude Code sessions. SOVA's Claude agents ignore that file: they get the Atlassian sidecar from the settings above, and every other server only with `agent.inherit_mcp_servers`. Leave `token` empty and export `SOVA_MCP_ATLASSIAN_TOKEN` to keep the credential out of that file. See [Integration Guidelines](integration-guidelines.md) for details.
 
 SOVA generates commit subjects and PR titles as conventional-commit lines, validated against
 `commit.types` and `commit.scopes`. When unset, each list is read from a `Valid types:`/`Valid scopes:` line

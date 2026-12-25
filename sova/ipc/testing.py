@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
 
+from sova.config.models import ProjectConfig
 from sova.ipc.control import ExitClassification
 from sova.ipc.runtime import AgentRuntime
 from sova.llm.models import StreamEvent
@@ -166,6 +167,8 @@ class MockRuntime(AgentRuntime):
         run_label: str | None = None,
         read_only: bool = False,
         network_access: bool = False,
+        config: ProjectConfig | None = None,
+        pipeline_step: bool = False,
     ) -> MockAgentProcess:
         self._last_prompt = prompt
         self._last_read_only = read_only

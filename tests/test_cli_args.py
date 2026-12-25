@@ -11,7 +11,13 @@ from unittest.mock import patch
 
 import pytest
 
-from sova.llm.cli_args import ISOLATED_SYSTEM_PROMPT, build_claude_cli_args, write_system_prompt_file
+from sova.config.models import AgentConfig, AtlassianMCPConfig, MCPConfig, ProjectConfig
+from sova.llm.cli_args import (
+    ISOLATED_SYSTEM_PROMPT,
+    build_claude_cli_args,
+    tool_turn_start,
+    write_system_prompt_file,
+)
 
 
 class TestBuildClaudeCliArgs:
@@ -100,6 +106,75 @@ class TestBuildClaudeCliArgs:
     def test_json_omits_verbose(self) -> None:
         args = build_claude_cli_args(output_format="json")
         assert "--verbose" not in args
+
+
+class TestToolTurnStart:
+    """What a Claude turn with tools loads at start (#1766)."""
+
+    STEP_TOOLS = "Bash,Read,Edit,Write,Monitor,TaskStop"
+
+    @staticmethod
+    def _atlassian(**kwargs: object) -> ProjectConfig:
+        values: dict[str, object] = {
+            "enabled": True,
+            "jira_url": "https://jira.example.com",
+            "auth_type": "pat",
+            "token": "secret-pat",
+        }
+        return ProjectConfig(mcp=MCPConfig(atlassian=AtlassianMCPConfig(**(values | kwargs))))
+
+    @pytest.mark.parametrize("loaded", [False, True], ids=["config not loaded", "defaults"])
+    def test_a_turn_with_tools_loads_no_mcp_server_and_no_auto_memory(self, loaded: bool) -> None:
+        """An unreadable config must not hand the agent the operator's whole setup."""
+        start = tool_turn_start(ProjectConfig() if loaded else None)
+        assert start.args == ("--strict-mcp-config",)
+        assert start.env == {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+
+    def test_a_pipeline_step_also_loses_skills_and_the_tools_no_step_uses(self) -> None:
+        start = tool_turn_start(ProjectConfig(), pipeline_step=True)
+        assert start.args == ("--strict-mcp-config", "--disable-slash-commands", "--tools", self.STEP_TOOLS)
+
+    def test_inherited_mcp_servers_drop_the_strict_flag_and_the_tool_limit(self) -> None:
+        """Without the tool search tool every inherited MCP definition would load in full."""
+        config = ProjectConfig(agent=AgentConfig(inherit_mcp_servers=True))
+        assert tool_turn_start(config).args == ()
+        step = tool_turn_start(config, pipeline_step=True)
+        assert step.args == ("--disable-slash-commands",)
+        assert step.env == {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+
+    @pytest.mark.parametrize("pipeline_step", [False, True])
+    def test_the_atlassian_sidecar_is_the_only_server(self, pipeline_step: bool) -> None:
+        start = tool_turn_start(self._atlassian(), pipeline_step=pipeline_step)
+        assert start.args[:2] == ("--strict-mcp-config", "--mcp-config")
+        servers = json.loads(start.args[2])["mcpServers"]
+        assert list(servers) == ["atlassian-mcp"]
+        assert servers["atlassian-mcp"]["env"]["JIRA_URL"] == "https://jira.example.com"
+
+    def test_the_atlassian_token_travels_in_the_environment_only(self) -> None:
+        start = tool_turn_start(self._atlassian(), pipeline_step=True)
+        assert "secret-pat" not in " ".join(build_claude_cli_args(start=start))
+        assert "secret-pat" not in repr(start)
+        server = json.loads(start.args[2])["mcpServers"]["atlassian-mcp"]
+        assert server["env"]["JIRA_PERSONAL_TOKEN"] == "${SOVA_MCP_ATLASSIAN_TOKEN}"
+        assert start.env["SOVA_MCP_ATLASSIAN_TOKEN"] == "secret-pat"
+
+    def test_a_sidecar_that_cannot_start_is_left_out(self) -> None:
+        start = tool_turn_start(self._atlassian(jira_url="http://jira.example.com"))
+        assert start.args == ("--strict-mcp-config",)
+        assert "SOVA_MCP_ATLASSIAN_TOKEN" not in start.env
+
+    def test_inherited_servers_leave_the_sidecar_to_mcp_json(self) -> None:
+        config = self._atlassian()
+        config.agent.inherit_mcp_servers = True
+        assert tool_turn_start(config).args == ()
+
+    def test_the_start_extends_the_shared_arguments(self) -> None:
+        start = tool_turn_start(ProjectConfig(), pipeline_step=True)
+        assert build_claude_cli_args(model="m", start=start) == [*build_claude_cli_args(model="m"), *start.args]
+
+    def test_a_tool_free_turn_takes_no_start(self) -> None:
+        with pytest.raises(ValueError, match="no tools"):
+            build_claude_cli_args(isolated=True, start=tool_turn_start(None))
 
 
 class TestWriteSystemPromptFile:

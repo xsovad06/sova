@@ -80,6 +80,8 @@ class BaseStep(ABC):
     # sova.llm.client.invoke_command() directly, so a text-only provider
     # fails fast instead of silently producing a no-op text response.
     requires_tools: bool = False
+    # True when this step's agent keeps skills and the default tools instead of the lean pipeline-step start.
+    agent_keeps_full_toolset: bool = False
     # True when this step leaves no artefact a gate could check (a best-effort side effect, a read, a handoff).
     # Every other step must override validate_output(): the default fails closed, so a new step cannot inherit
     # a silent pass.

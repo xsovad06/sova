@@ -38,6 +38,7 @@ import os
 import re
 import time
 import weakref
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -350,6 +351,18 @@ def _stamp_runtime_report(result: LLMResult, runtime: AgentRuntime, ctx: Executi
             ctx.runtime_model_reason = f"runtime:{runtime.name} reported no model"
 
 
+@dataclass(frozen=True)
+class _AgentStart:
+    """What ``spawn()`` is told about a step's agent besides its model, budget and environment."""
+
+    config: ProjectConfig | None = None  # decides what a Claude agent loads at start; None: the run's own
+    read_only: bool = False
+    pipeline_step: bool = True  # False for a step that declares agent_keeps_full_toolset
+
+
+_DEFAULT_START = _AgentStart()
+
+
 async def _dispatch_to_runtime(
     runtime: AgentRuntime,
     prompt: str,
@@ -364,7 +377,7 @@ async def _dispatch_to_runtime(
     pin: tuple[str, str] | None = None,
     route_honoured: bool = False,
     task_type: str | None = None,
-    read_only: bool = False,
+    start: _AgentStart = _DEFAULT_START,
 ) -> LLMResult:
     """Spawn *prompt* on *runtime*, walking the configured model fallback chain.
 
@@ -423,7 +436,7 @@ async def _dispatch_to_runtime(
                     pin=pin,
                     route_honoured=route_honoured,
                     task_type=task_type,
-                    read_only=read_only,
+                    start=start,
                     check_wait_dir=check_wait_dir,
                 )
         except Exception:
@@ -615,7 +628,7 @@ async def _run_agent_process(
     pin: tuple[str, str] | None = None,
     route_honoured: bool = False,
     task_type: str | None = None,
-    read_only: bool = False,
+    start: _AgentStart = _DEFAULT_START,
     check_wait_dir: Path | None = None,
 ) -> LLMResult:
     """Spawn *prompt* on *runtime* and wait for its terminal result.
@@ -685,7 +698,9 @@ async def _run_agent_process(
         model=model,
         fallback_model=fallback_model,
         max_budget_usd=max_budget_usd,
-        read_only=read_only,
+        read_only=start.read_only,
+        config=start.config if start.config is not None or ctx is None else ctx.config,
+        pipeline_step=start.pipeline_step,
     )
     parser = runtime.create_stream_parser()
     parse_line = parser.parse_line if parser is not None else runtime.parse_output
@@ -1064,6 +1079,7 @@ async def dispatch_command(
         pin=pin,
         route_honoured=route_honoured,
         task_type=task_type,
+        start=_AgentStart(config=cfg, pipeline_step=not step.agent_keeps_full_toolset),
     )
     _attribute_pinned_result(result, runtime, ctx, pin)
     if route_honoured:
@@ -1194,7 +1210,7 @@ async def dispatch_runtime_prompt(
         pin=pin,
         route_honoured=route_honoured,
         task_type=task_type,
-        read_only=read_only,
+        start=_AgentStart(config=cfg, read_only=read_only, pipeline_step=not step.agent_keeps_full_toolset),
     )
     _attribute_pinned_result(result, runtime, ctx, pin)
     if route_honoured:

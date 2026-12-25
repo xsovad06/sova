@@ -410,6 +410,14 @@ REGISTRY: list[SettingMeta] = [
         "list",
     ),
     SettingMeta(
+        "agent.inherit_mcp_servers",
+        "Inherit MCP servers",
+        "Load your own Claude Code MCP servers in every agent. Off, an agent gets only the Atlassian sidecar when "
+        "that is enabled, which makes its starting prompt smaller and saves memory. Applies to Claude Code only",
+        "agent",
+        "boolean",
+    ),
+    SettingMeta(
         "codex.model",
         "Codex model",
         "Model for the Codex CLI runtime (e.g. gpt-5-codex). Empty uses the Codex CLI's own "

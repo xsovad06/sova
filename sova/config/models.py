@@ -200,6 +200,8 @@ class AgentConfig(BaseSettings):
     step_timeout_normal: int = Field(1800, gt=0)
     step_timeout_complex: int = Field(2700, gt=0)
     env_passthrough: list[str] = Field(default_factory=list)
+    # Claude Code only. Off: an agent loads no MCP server but the one mcp.atlassian configures.
+    inherit_mcp_servers: bool = False
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_AGENT_")
 

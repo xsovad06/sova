@@ -452,6 +452,54 @@ class TestDispatchToolStep:
         assert "Body text only" in prompt
 
 
+class TestPipelineStepStart:
+    """Every dispatch tells the runtime that a pipeline step starts the agent, and for which project (#1766)."""
+
+    @pytest.mark.parametrize("dispatch", ["command", "prompt"])
+    async def test_a_step_says_so_and_passes_the_project_config(self, tmp_path: Path, dispatch: str) -> None:
+        commands = tmp_path / ".claude" / "commands"
+        commands.mkdir(parents=True)
+        (commands / "develop.md").write_text("Do the thing", encoding="utf-8")
+        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
+        cfg = ProjectConfig(agent=AgentConfig(inherit_mcp_servers=True))
+        with (
+            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
+            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=cfg)),
+        ):
+            if dispatch == "command":
+                await dispatch_command(_ToolStep(), "/develop", cwd=tmp_path)
+            else:
+                await dispatch_prompt(_ToolStep(), "fix the failing checks", cwd=tmp_path)
+
+        assert runtime.spawn_calls[0]["pipeline_step"] is True
+        assert runtime.spawn_calls[0]["config"] is cfg
+
+    async def test_an_unreadable_config_falls_back_to_the_runs_own(self, tmp_path: Path) -> None:
+        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
+        ctx = ExecutionContext(issue_number="42", project_dir=tmp_path, config=ProjectConfig(), adapter=MagicMock())
+        with (
+            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
+            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=None)),
+        ):
+            await dispatch_prompt(_ToolStep(), "fix the failing checks", cwd=tmp_path, ctx=ctx)
+
+        assert runtime.spawn_calls[0]["config"] is ctx.config
+
+    @pytest.mark.parametrize("keeps", [False, True], ids=["lean step", "full toolset step"])
+    async def test_a_step_that_keeps_the_full_toolset_does_not_start_lean(self, tmp_path: Path, keeps: bool) -> None:
+        """Research on a text-only provider reads the web, so it must not get the pipeline step's tool limit."""
+        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
+        step = _ToolStep()
+        step.agent_keeps_full_toolset = keeps
+        with (
+            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
+            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=ProjectConfig())),
+        ):
+            await dispatch_runtime_prompt(step, "research", cwd=tmp_path)
+
+        assert runtime.spawn_calls[0]["pipeline_step"] is not keeps
+
+
 class TestDispatchPrompt:
     """dispatch_prompt() is the raw-prompt sibling of dispatch_command().
 

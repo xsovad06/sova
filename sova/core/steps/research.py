@@ -200,6 +200,7 @@ class ResearchStep(BaseStep):
     # requires_tools stays False: research never edits the worktree, and on a
     # tool-capable provider /research runs through invoke_command() as before.
     # A text-only provider reaches the runtime explicitly in _research_via_runtime().
+    agent_keeps_full_toolset = True  # so it keeps the web tools, as /research does on a tool-capable provider
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         log.info("step.research", issue=ctx.issue_number, cwd=str(ctx.project_dir))

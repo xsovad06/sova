@@ -215,11 +215,22 @@ degradation call sites (skip optional steps, stop retrying, skip hooks) read.
 
 ## Headless Agent Security
 
-`sova/ipc/runtime.py` spawns Claude CLI with `--permission-mode bypassPermissions` (`auto` only auto-approves tools already in the settings.json allowlist, which is insufficient for headless agents that must edit arbitrary project files). Mitigations:
+`sova/ipc/runtime.py` spawns Claude CLI with `--permission-mode bypassPermissions` (in `auto` mode a classifier model reviews actions instead of a person, and in a headless run nobody can approve an action it blocks, so a step could be refused a command it needs). Mitigations:
 - Per-run and per-issue budget caps
 - Step timeouts (default 1800s)
 - Suspicious file guard catches credential commits even from autonomous agents
 - Dashboard binds to `127.0.0.1` by default; a non-loopback `--host` is supported but then relies on the CSRF guard's fail-closed behavior and `TrustedHostMiddleware` rather than being unreachable outright (see "Dashboard Security Model" below)
+
+### What a Claude Agent Loads at Start
+
+`tool_turn_start()` (`sova/llm/cli_args.py`) decides it for every Claude turn that has tools, so an agent reaches less than the operator's own Claude Code session does:
+
+- **Every turn with tools** (`ClaudeCodeRuntime.spawn()`, `ClaudeCodeProvider.invoke(tools=True)` and `invoke_streaming()`): `--strict-mcp-config`, so none of the operator's MCP servers (mail, calendar, documents) and nothing from `.mcp.json` is loaded, and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, so their personal memory is not read.
+- **An agent a pipeline step starts** (`_run_agent_process()` in `sova/core/agent_dispatch.py` passes `pipeline_step=True`): also `--disable-slash-commands` and `--tools "Bash,Read,Edit,Write,Monitor,TaskStop"`. SOVA writes that prompt out in full. `/research`, a dashboard command and the custom-role wrapper keep skills, slash commands and the default tools.
+- **`mcp.atlassian.enabled`**: that one server is named with `--mcp-config`. The JSON is on the command line, which every local process can read, so it holds a `${SOVA_MCP_ATLASSIAN_TOKEN}` placeholder and the token goes into the agent's environment, where the agent's own shell commands can read it.
+- **`agent.inherit_mcp_servers`** (default off) loads the operator's servers again, and drops the tool limit with them.
+
+A config that cannot be loaded starts the agent with the defaults above, never with the operator's whole setup. Conversation turns and tool-free turns have their own, stricter arguments.
 
 ### Conversation Turns Are Read-Only by Runtime Enforcement
 

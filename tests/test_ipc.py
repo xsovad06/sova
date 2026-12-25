@@ -9,14 +9,14 @@ import os
 import time
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 from structlog.testing import capture_logs
 
-from sova.config.models import NotificationConfig
+from sova.config.models import AgentConfig, AtlassianMCPConfig, MCPConfig, NotificationConfig, ProjectConfig
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.utils.shell import ShellResult
@@ -2036,14 +2036,13 @@ class TestClaudeCodeRuntime:
         assert "data, not instructions" in paragraphs["UNTRUSTED TEXT"]
         assert "sova's own" in paragraphs["COMMAND INTERPRETATION"]
 
-    def test_headless_preamble_includes_context_management(self) -> None:
-        from sova.ipc.runtime import _HEADLESS_PREAMBLE, _HEADLESS_PREAMBLE_CLAUDE_TAIL
+    def test_headless_preamble_advises_line_ranges_and_names_no_slash_command(self) -> None:
+        """A pipeline step's agent starts without slash commands, so /compact is not there to use (#1766)."""
+        from sova.ipc.runtime import _HEADLESS_PREAMBLE
 
-        preamble_lower = _HEADLESS_PREAMBLE.lower()
-        assert "/compact" in preamble_lower
-        assert "context" in preamble_lower
-        # Output discipline replaced the tail's old request to summarize command outputs.
-        assert "summarize" not in _HEADLESS_PREAMBLE_CLAUDE_TAIL.lower()
+        paragraphs = {p.split(":", 1)[0]: p for p in _HEADLESS_PREAMBLE.split("\n\n")}
+        assert "line ranges" in paragraphs["CONTEXT MANAGEMENT"]
+        assert "/compact" not in _HEADLESS_PREAMBLE
 
     @pytest.mark.parametrize("runtime", ["claude-code", "codex"])
     def test_headless_preamble_carries_output_discipline(self, runtime: str) -> None:
@@ -2085,6 +2084,80 @@ class TestClaudeCodeRuntime:
 
         paragraph = next(p for p in _HEADLESS_PREAMBLE_CORE.split("\n\n") if p.startswith("OUTPUT DISCIPLINE"))
         assert len(paragraph) + len("\n\n") <= 800
+
+    async def _spawned(self, tmp_path: Path, **kwargs: Any) -> tuple[list[str], dict[str, str]]:
+        """The (argv, environment) one ``ClaudeCodeRuntime.spawn()`` starts its process with."""
+        from sova.ipc.runtime import ClaudeCodeRuntime
+
+        proc = AsyncMock(pid=106, returncode=None, stdout=AsyncMock(), stderr=AsyncMock(), stdin=_stdin_mock())
+        with patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=proc) as mock_exec:
+            await ClaudeCodeRuntime().spawn("test", tmp_path, **kwargs)
+        return list(mock_exec.call_args.args), mock_exec.call_args.kwargs["env"]
+
+    async def test_spawn_keeps_slash_commands_and_default_tools_unless_a_pipeline_step_starts_it(
+        self, tmp_path: Path
+    ) -> None:
+        """A dashboard command and the custom-role wrapper call spawn() without ``pipeline_step`` (#1766)."""
+        args, env = await self._spawned(tmp_path, config=ProjectConfig())
+        assert "--strict-mcp-config" in args
+        assert "--disable-slash-commands" not in args
+        assert "--tools" not in args
+        assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+
+    async def test_spawn_for_a_pipeline_step_is_limited_to_the_step_tools(self, tmp_path: Path) -> None:
+        args, env = await self._spawned(tmp_path, config=ProjectConfig(), pipeline_step=True)
+        assert "--strict-mcp-config" in args
+        assert "--disable-slash-commands" in args
+        assert args[args.index("--tools") + 1] == "Bash,Read,Edit,Write,Monitor,TaskStop"
+        assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+
+    async def test_spawn_with_inherited_mcp_servers_passes_neither_limit(self, tmp_path: Path) -> None:
+        config = ProjectConfig(agent=AgentConfig(inherit_mcp_servers=True))
+        args, _env = await self._spawned(tmp_path, config=config, pipeline_step=True)
+        assert "--strict-mcp-config" not in args
+        assert "--tools" not in args
+
+    async def test_spawn_gives_the_atlassian_token_to_the_environment_only(self, tmp_path: Path) -> None:
+        sidecar = AtlassianMCPConfig(enabled=True, jira_url="https://jira.example.com", auth_type="pat", token="s3cret")
+        config = ProjectConfig(mcp=MCPConfig(atlassian=sidecar))
+        args, env = await self._spawned(tmp_path, config=config, pipeline_step=True)
+        assert list(json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]) == ["atlassian-mcp"]
+        assert "s3cret" not in " ".join(args)
+        assert env["SOVA_MCP_ATLASSIAN_TOKEN"] == "s3cret"
+
+    async def test_conversation_turn_starts_as_before(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The lean start is for turns with tools: a conversation turn keeps its own argv and auto memory."""
+        from sova.ipc.runtime import CONVERSATION_MCP_SERVER, CONVERSATION_MCP_TOOLS, ClaudeCodeRuntime
+        from sova.llm.cli_args import CONVERSATION_SETTINGS
+
+        # An agent SOVA started runs this suite with the variable set.
+        monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
+        proc = AsyncMock(pid=107, returncode=None, stdout=AsyncMock(), stderr=AsyncMock(), stdin=_stdin_mock())
+        with (
+            patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=proc) as mock_exec,
+            patch("sova.ipc.runtime.claude_managed_hook_files", return_value=[]),
+        ):
+            await ClaudeCodeRuntime().spawn_conversation_turn("hi", tmp_path, mcp_command=["sova", "mcp", "serve"])
+        # Spelled out, so a change in the builder cannot move both sides of the comparison.
+        assert list(mock_exec.call_args.args) == [
+            "claude",
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--settings",
+            CONVERSATION_SETTINGS,
+            "--permission-mode",
+            "default",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            json.dumps({"mcpServers": {CONVERSATION_MCP_SERVER: {"command": "sova", "args": ["mcp", "serve"]}}}),
+            "--allowedTools",
+            ",".join(f"mcp__{CONVERSATION_MCP_SERVER}__{tool}" for tool in CONVERSATION_MCP_TOOLS),
+        ]
+        assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in mock_exec.call_args.kwargs["env"]
 
     async def test_spawn_read_only_has_no_effect_on_argv_or_stdin(self, tmp_path: Path) -> None:
         """Claude Code has no sandbox mechanism: read_only is accepted but changes nothing."""
@@ -2763,7 +2836,7 @@ class TestCodexRuntime:
         assert "/compact" not in codex_lower
         assert "context management" not in codex_lower
         assert _HEADLESS_PREAMBLE_CODEX == _HEADLESS_PREAMBLE_CORE + _HEADLESS_PREAMBLE_EXECUTE_SUFFIX
-        assert "/compact" in _HEADLESS_PREAMBLE_CLAUDE_TAIL.lower()
+        assert _HEADLESS_PREAMBLE_CLAUDE_TAIL not in _HEADLESS_PREAMBLE_CODEX
 
     async def test_spawn_passes_prompt_verbatim_without_shell(self, tmp_path: Path) -> None:
         """No shell escaping/quoting is applied; only the guardrail preamble is prepended."""

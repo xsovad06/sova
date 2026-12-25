@@ -23,7 +23,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sova.commands.recipes import RecipeUnavailable
 from sova.commands.staleness import StaleCopy, StaleReason
 from sova.config.loader import load_config
-from sova.config.models import RUNTIME_MODEL_PIN_ROLES
+from sova.config.models import RUNTIME_MODEL_PIN_ROLES, ProjectConfig
 from sova.core.output import OutputWriter
 from sova.core.ownership import OPERATOR_START_ENV
 from sova.core.state import MANUAL_STOP_CAUSE, TASK_RUN_TERMINAL, TaskStatus
@@ -623,6 +623,15 @@ def _isolation_error(kind: str, pr_number: int, branch_name: str, reasons: list[
     return error
 
 
+async def _spawn_config(project_dir: Path) -> ProjectConfig | None:
+    """The project's config for ``AgentRuntime.spawn()``, or None (the runtime's defaults) when it cannot be loaded."""
+    try:
+        return await asyncio.to_thread(load_config, project_dir)
+    except Exception:  # noqa: BLE001 (a spawn must not fail on config; None starts the agent with the defaults)
+        log.warning("spawn_config.failed", exc_info=True)
+        return None
+
+
 def _resolve_config_model(project_dir: Path) -> str | None:
     """Return the agent model alias from SOVA config, or None if unset."""
     try:
@@ -1080,6 +1089,7 @@ async def start_agent(
                     fallback_model=fallback_model,
                     output_dir=output_dir,
                     run_label=str(run_id),
+                    config=await _spawn_config(project_dir),
                 )
         except Exception as exc:  # noqa: BLE001 (any spawn failure must finalize the run rather than leave it orphaned)
             log.error("agent.spawn_failed", run_id=run_id, error=str(exc), exc_info=True)
@@ -1469,6 +1479,7 @@ async def start_command(
                 output_dir=output_dir,
                 run_label=str(pre_run_id),
                 network_access=True,
+                config=await _spawn_config(project_dir),
             )
         except Exception as exc:  # noqa: BLE001 (any spawn failure must finalize the run rather than leave it orphaned)
             log.error("command.spawn_failed", command=command, issue=issue, error=str(exc), exc_info=True)

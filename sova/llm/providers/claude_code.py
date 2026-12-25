@@ -15,9 +15,9 @@ from pathlib import Path
 # Aliased to the provider's historical name: imported as `_build_args` by
 # tests/test_llm.py and tests/test_model_fallback_cli.py.
 from sova.llm.cli_args import build_claude_cli_args as _build_args
-from sova.llm.cli_args import write_system_prompt_file
+from sova.llm.cli_args import tool_turn_start, write_system_prompt_file
 from sova.llm.cli_output_parsing import extract_claude_cli_failure_detail
-from sova.llm.client import cached_enumeration, get_availability_cache
+from sova.llm.client import _try_load_config_async, cached_enumeration, get_availability_cache
 from sova.llm.egress import scan_and_redact
 from sova.llm.errors import ConfigurationError, LLMInvocationError, LLMTimeoutError, classify_error
 from sova.llm.models import CURATED_MODELS, LLMResult, ModelInfo, StreamEvent, build_claude_cli_result
@@ -96,6 +96,8 @@ class ClaudeCodeProvider(LLMProvider):
             if timeout is not None:
                 # One deadline across the directory preparation and the subprocess.
                 timeout = max(timeout - (time.monotonic() - started), 0.001)
+        # Not a pipeline step's start: a turn with tools here is a slash command (invoke_command()), which needs them.
+        start = tool_turn_start(await _try_load_config_async(cwd)) if tools else None
         system_prompt_path = write_system_prompt_file(system_prompt) if system_prompt else None
         try:
             args = _build_args(
@@ -105,6 +107,7 @@ class ClaudeCodeProvider(LLMProvider):
                 output_format="json",
                 system_prompt_file=system_prompt_path,
                 isolated=isolated,
+                start=start,
             )
 
             log.info("llm.invoke", model=model, prompt_len=len(prompt), isolated=isolated)
@@ -113,7 +116,7 @@ class ClaudeCodeProvider(LLMProvider):
                 *args,
                 cwd=spawn_cwd,
                 timeout=timeout,
-                env=_cli_env(isolated=isolated),
+                env=_cli_env(isolated=isolated) | (start.env if start is not None else {}),
                 stdin=prompt,
             )
         finally:
@@ -586,7 +589,8 @@ async def _start_streaming_process(
     cwd: Path | str | None = None,
     max_budget_usd: Decimal | None = None,
 ) -> asyncio.subprocess.Process:
-    args = _build_args(model=model, max_budget_usd=max_budget_usd, output_format="stream-json")
+    start = tool_turn_start(await _try_load_config_async(cwd))
+    args = _build_args(model=model, max_budget_usd=max_budget_usd, output_format="stream-json", start=start)
 
     log.info("llm.stream", model=model, prompt_len=len(prompt))
 
@@ -596,7 +600,7 @@ async def _start_streaming_process(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=cwd,
-        env=scrub_agent_env(passthrough=configured_passthrough()),
+        env=_cli_env(isolated=False) | start.env,
     )
     await write_stdin_and_close(proc, prompt)
     return proc
