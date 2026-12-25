@@ -26,6 +26,7 @@ from sova.runs.pool import ProjectAgents
 from sova.runs.resource import cancel_background_tasks
 from sova.utils import agent_leases
 from sova.utils.env import PYTEST_WORKERS_ENV_KEY
+from sova.utils.memory import KernelPressure
 from tests.process_fakes import FakeAgentProcess, FakeAgentRuntime, FakeGh, add_issue_worktree
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -290,7 +291,8 @@ class TestDuplicateAgentPrevention:
 
         start = asyncio.ensure_future(start_agent("99", role="developer"))
         try:
-            await asyncio.wait_for(in_write.wait(), timeout=5)
+            # Only a hang guard: the start runs the fake gh as a real process first, which took 6s on a loaded machine.
+            await asyncio.wait_for(in_write.wait(), timeout=30)
             start.cancel()
             for _ in range(5):
                 await asyncio.sleep(0)
@@ -2112,38 +2114,43 @@ class TestBuildActionCommand:
 
 @pytest.mark.usefixtures("researched_on_github")
 class TestStartAgentMemoryGate:
-    @pytest.fixture
-    def memory_short(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Configure a memory guard no machine passes: every start that checks it is refused.
+    @pytest.fixture(params=["Insufficient memory: 1.00 GB available", "The operating system reports critical"])
+    def memory_refusal(self, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+        """Put the machine under one of the guard's two critical conditions; every start that checks it is refused.
 
-        The OS reading is fixed too: the real guard fails open when ``psutil`` cannot read memory, which would let
-        a blocked-start test pass on a machine where the probe fails.
+        Returns how the refusal's message begins: low available memory, or the kernel's critical level with
+        plenty of memory available (issue #1750).
         """
         import types
 
         import psutil
 
         monkeypatch.setenv("SOVA_MEMORY_GUARD_ENABLED", "true")
-        monkeypatch.setenv("SOVA_MEMORY_GUARD_WARN_THRESHOLD_GB", "1000001")
-        monkeypatch.setenv("SOVA_MEMORY_GUARD_BLOCK_THRESHOLD_GB", "1000000")
-        monkeypatch.setattr(psutil, "virtual_memory", lambda: types.SimpleNamespace(available=1024**3))
+        if request.param.startswith("Insufficient"):
+            monkeypatch.setattr(psutil, "virtual_memory", lambda: types.SimpleNamespace(available=1024**3))
+        else:
+            monkeypatch.setattr("sova.utils.memory.read_kernel_pressure", lambda: KernelPressure.CRITICAL)
+        return request.param
 
-    @pytest.mark.usefixtures("memory_short")
     async def test_start_agent_blocked_by_memory(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict]
+        self,
+        project_agents: ProjectAgents,
+        fake_runtime: FakeAgentRuntime,
+        direct_spawn: list[dict],
+        memory_refusal: str,
     ) -> None:
         from sova.runs.lifecycle import start_agent
 
         result = await start_agent("42", role="developer")
 
         assert result["code"] == "memory_pressure"
-        assert result["error"].startswith("Insufficient memory: ")
-        assert result["block_threshold_gb"] == 1000000.0
+        assert result["error"].startswith(memory_refusal)
+        assert result["block_threshold_gb"] == 1.5
         assert direct_spawn == []
         assert project_agents.agents == {}
         assert await _task_run_count() == 0
 
-    @pytest.mark.usefixtures("memory_short")
+    @pytest.mark.usefixtures("memory_refusal")
     async def test_start_agent_bypasses_memory_with_force(
         self, project_agents: ProjectAgents, direct_spawn: list[dict]
     ) -> None:
@@ -2158,14 +2165,13 @@ class TestStartAgentMemoryGate:
         run = await _task_run(result["run_id"])
         assert (run.issue_number, run.status) == ("42", "running")
 
-    @pytest.mark.usefixtures("memory_short")
     async def test_start_command_blocked_by_memory(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, memory_refusal: str
     ) -> None:
         result = await start_command("review-pr", args={"issue": "42"})
 
         assert result["code"] == "memory_pressure"
-        assert result["error"].startswith("Insufficient memory: ")
+        assert result["error"].startswith(memory_refusal)
         assert fake_runtime.spawn_calls == []
         assert project_agents.agents == {}
         assert await _task_run_count() == 0

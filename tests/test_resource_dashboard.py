@@ -14,6 +14,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import psutil
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,7 +23,7 @@ from structlog.testing import capture_logs
 from sova.db.models import ResourceSampleRecord, ResourceSummaryRecord, StepExecution, TaskRun
 from sova.db.session import get_session
 from tests.conftest import page_source
-from tests.core_js import core_js_bundle
+from tests.core_js import core_js_bundle, require_node
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -972,6 +973,38 @@ class TestSystemMetricsService:
         assert sys["memory_used_bytes"] == 12_000_000_000  # total - available
         assert sys["memory_used_bytes"] != 5_000_000_000  # not the raw .used field
 
+    @pytest.mark.parametrize(
+        ("enabled", "available_gb", "kernel", "pressure", "reason"),
+        [
+            (True, 8.0, "critical", "critical", "system_pressure"),
+            (True, 0.5, "critical", "critical", "both"),
+            (True, 0.5, "normal", "critical", "low_available"),
+            (True, 2.0, "unknown", "warning", "low_available"),
+            (True, 8.0, "warning", "ok", "none"),
+            (False, 0.5, "critical", "ok", "none"),
+        ],
+    )
+    def test_the_verdict_its_reason_and_the_kernel_level_are_reported(
+        self, enabled: bool, available_gb: float, kernel: str, pressure: str, reason: str
+    ) -> None:
+        """The guard decides the verdict; the kernel level and the swap are reported with the guard off too."""
+        import sova.monitoring.system_metrics as rs
+        from sova.config.models import MemoryGuardConfig
+        from sova.utils.memory import KernelPressure
+
+        gb = 1024**3
+        memory = MagicMock(total=16 * gb, available=int(available_gb * gb), percent=50.0)
+        with (
+            patch("psutil.virtual_memory", return_value=memory),
+            patch("psutil.swap_memory", return_value=MagicMock(used=3 * gb)),
+            patch("sova.utils.memory.read_kernel_pressure", return_value=KernelPressure(kernel)),
+            patch.object(rs, "_get_memory_guard_config", return_value=MemoryGuardConfig(enabled=enabled)),
+        ):
+            system = rs.get_system_metrics()["system"]
+
+        assert (system["memory_pressure"], system["memory_pressure_reason"]) == (pressure, reason)
+        assert (system["kernel_pressure"], system["swap_used_bytes"]) == (kernel, 3 * gb)
+
     def test_agent_slots_empty(self) -> None:
         from sova.monitoring.system_metrics import get_system_metrics
 
@@ -1041,27 +1074,44 @@ class TestSystemMetricsService:
             assert result["system"]["load_avg"] is not None
             assert len(result["system"]["load_avg"]) == 3
 
-    def test_psutil_unavailable_returns_not_available(self) -> None:
-        from unittest.mock import patch
+    @pytest.mark.parametrize("error", [RuntimeError("no psutil"), psutil.AccessDenied(pid=1)])
+    def test_a_machine_nothing_can_be_read_from_is_not_available(self, error: Exception) -> None:
+        import sova.monitoring.system_metrics as rs
 
+        with patch("psutil.cpu_percent", side_effect=error), patch("psutil.virtual_memory", side_effect=error):
+            result = rs.get_system_metrics()
+        assert result == {"available": False}
+        assert rs._MACHINE_CACHE_KEY not in rs._metrics_cache, "the next poll reads again"
+
+    def test_a_failed_memory_read_keeps_the_kernel_verdict(self) -> None:
+        """A start is refused on the kernel level alone, so the payload must still say why (issue #1750)."""
+        import sova.monitoring.system_metrics as rs
+        from sova.config.models import MemoryGuardConfig
+        from sova.utils.memory import KernelPressure
+
+        with (
+            patch("psutil.virtual_memory", side_effect=OSError("host_statistics64")),
+            patch("sova.utils.memory.read_kernel_pressure", return_value=KernelPressure.CRITICAL),
+            patch.object(rs, "_get_memory_guard_config", return_value=MemoryGuardConfig()),
+        ):
+            result = rs.get_system_metrics()
+
+        assert result["available"] is True
+        system = result["system"]
+        assert (system["memory_pressure"], system["memory_pressure_reason"]) == ("critical", "system_pressure")
+        assert system["kernel_pressure"] == "critical"
+        unread = ("memory_total_bytes", "memory_used_bytes", "memory_percent", "memory_available_gb")
+        assert [system[key] for key in unread] == [None] * 4
+        assert system["cpu_percent"] is not None
+        assert rs.get_system_metrics_history()[-1]["memory_percent"] is None
+
+    def test_a_failed_cpu_read_keeps_the_memory_reading(self) -> None:
         from sova.monitoring.system_metrics import get_system_metrics
 
-        target = "sova.monitoring.system_metrics.psutil.cpu_percent"
-        with patch(target, side_effect=RuntimeError("no psutil")):
-            result = get_system_metrics()
-        assert result["available"] is False
-
-    def test_psutil_access_denied_returns_unavailable(self) -> None:
-        from unittest.mock import patch
-
-        import psutil
-
-        from sova.monitoring.system_metrics import get_system_metrics
-
-        target = "sova.monitoring.system_metrics.psutil.cpu_percent"
-        with patch(target, side_effect=psutil.AccessDenied(pid=1)):
-            result = get_system_metrics()
-        assert result["available"] is False
+        with patch("psutil.cpu_percent", side_effect=OSError("host_processor_info")):
+            system = get_system_metrics()["system"]
+        assert system["cpu_percent"] is None
+        assert (system["memory_pressure"], system["memory_percent"]) == ("ok", 25.0)
 
 
 class TestSystemMetricsRouter:
@@ -1072,13 +1122,16 @@ class TestSystemMetricsRouter:
 
     @pytest.mark.asyncio
     async def test_system_metrics_endpoint(self, client: AsyncClient) -> None:
-        resp = await client.get("/api/resources/system/metrics")
+        with patch("psutil.swap_memory", side_effect=OSError("vm.swapusage")):
+            resp = await client.get("/api/resources/system/metrics")
         assert resp.status_code == 200
         data = resp.json()
         assert data["available"] is True
-        assert "system" in data
         assert "agents" in data
         assert "agent_slots" in data
+        system = data["system"]
+        assert (system["memory_pressure"], system["memory_pressure_reason"]) == ("ok", "none")
+        assert (system["kernel_pressure"], system["swap_used_bytes"]) == ("unknown", None), "unreadable swap is null"
 
     @pytest.mark.asyncio
     async def test_agent_rows_carry_the_pipeline_variant(self, client: AsyncClient, session: AsyncSession) -> None:
@@ -1245,14 +1298,17 @@ class TestSystemMetricsHistory:
         import sova.monitoring.system_metrics as rs
 
         rs._system_metrics_history.clear()
-        with patch.object(rs.psutil, "cpu_percent", wraps=rs.psutil.cpu_percent) as cpu_percent:
+        with (
+            patch.object(rs.psutil, "cpu_percent", wraps=rs.psutil.cpu_percent) as cpu_percent,
+            patch.object(rs, "read_memory", wraps=rs.read_memory) as read_memory,
+        ):
             try:
                 alpha = rs.get_system_metrics("share-alpha")
                 beta = rs.get_system_metrics("share-beta")
             finally:
                 rs._metrics_cache.clear()
                 rs._system_metrics_history.clear()
-        assert cpu_percent.call_count == 1
+        assert (cpu_percent.call_count, read_memory.call_count) == (1, 1)
         assert alpha["system"] == beta["system"]
 
     def test_a_project_answer_expires_with_the_machine_reading_it_reuses(self) -> None:
@@ -1337,8 +1393,8 @@ class TestSystemMetricsHistory:
         )
 
         _system_metrics_history.clear()
-        target = "sova.monitoring.system_metrics.psutil.cpu_percent"
-        with patch(target, side_effect=RuntimeError("no psutil")):
+        error = RuntimeError("no psutil")
+        with patch("psutil.cpu_percent", side_effect=error), patch("psutil.virtual_memory", side_effect=error):
             get_system_metrics()
 
         history = get_system_metrics_history()
@@ -2032,6 +2088,93 @@ class TestCpuRenderingInTheClient:
         assert 'id="rw-load-row" class="flex items-center justify-between hidden"' in (
             self._TEMPLATES / "base.html"
         ).read_text(encoding="utf-8")
+
+    @staticmethod
+    def _memory_view(samples: list[dict]) -> list[dict]:
+        """Draw each ``system`` sample in turn into base.html's own rows, as the widget's poll does, with node."""
+        import json
+        import subprocess
+
+        require_node("node is required to draw the resource popup's memory rows")
+        static = TestCpuRenderingInTheClient._STATIC
+        base = (TestCpuRenderingInTheClient._TEMPLATES / "base.html").read_text(encoding="utf-8")
+        rows = base[base.index('<div id="rw-pressure-row"') : base.index('<div id="rw-load-row"')]
+        script = (
+            "const { Document } = require(process.argv[1]);\n"
+            "const doc = new Document();\n"
+            "doc.body.innerHTML = process.argv[3];\n"
+            "const src = require('fs').readFileSync(process.argv[2], 'utf8');\n"
+            "const body = src.slice(src.indexOf('  var DOT_CLASSES ='), src.indexOf('  function updatePanel('));\n"
+            "const setText = (id, text) => { doc.getElementById(id).textContent = text; };\n"
+            "const run = new Function('document', 'setText',\n"
+            "  body + '; return { draw: updateMemoryRows, dot: machineDotClass };')(doc, setText);\n"
+            "const row = (name) => {\n"
+            "  const val = doc.getElementById(`rw-${name}-val`);\n"
+            "  const shown = !doc.getElementById(`rw-${name}-row`).classList.contains('hidden');\n"
+            "  return [shown, val.textContent, val.className];\n"
+            "};\n"
+            "console.log(JSON.stringify(JSON.parse(process.argv[4]).map((sys) => {\n"
+            "  run.draw(sys);\n"
+            "  const dot = run.dot(sys).replace('resource-dot-', '');\n"
+            "  return { dot, pressure: row('pressure'), swap: row('swap') };\n"
+            "})));\n"
+        )
+        result = subprocess.run(
+            [
+                "node",
+                "-e",
+                script,
+                str(Path(__file__).parent / "fixtures" / "fake_dom.cjs"),
+                str(static / "js" / "components" / "resource-widget.js"),
+                rows,
+                json.dumps(samples),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    def test_the_pressure_and_swap_rows_follow_each_sample(self) -> None:
+        """A level or swap that becomes unreadable hides its row again, and a zero swap is a reading."""
+        gb = 1024**3
+        views = self._memory_view(
+            [
+                {"kernel_pressure": "normal", "swap_used_bytes": int(3.24 * gb)},
+                {"kernel_pressure": "warning", "swap_used_bytes": 0},
+                {"kernel_pressure": "critical", "swap_used_bytes": 0},
+                {"kernel_pressure": "unknown", "swap_used_bytes": None},
+            ]
+        )
+        assert [v["pressure"] for v in views] == [
+            [True, "Normal", "text-xs text-accent-green"],
+            [True, "Warning", "text-xs text-accent-yellow"],
+            [True, "Critical", "text-xs text-accent-red"],
+            [False, "--", "text-xs"],
+        ]
+        assert [v["swap"][:2] for v in views] == [[True, "3.2 GB"], [True, "0.0 GB"], [True, "0.0 GB"], [False, "--"]]
+
+    @pytest.mark.parametrize(
+        ("cpu", "verdict", "kernel", "dot"),
+        [
+            (None, "ok", "unknown", "green"),
+            (59.9, "ok", "normal", "green"),
+            (60, "ok", "normal", "yellow"),
+            (85, "ok", "normal", "red"),
+            (10, "warning", "normal", "yellow"),
+            (10, "critical", "unknown", "red"),
+            (10, "ok", "warning", "yellow"),
+            (10, "ok", "critical", "red"),
+            (90, "warning", "warning", "red"),
+        ],
+    )
+    def test_the_dot_shows_the_worst_of_cpu_load_and_memory_pressure(
+        self, cpu: float | None, verdict: str, kernel: str, dot: str
+    ) -> None:
+        sample = {"cpu_percent": cpu, "memory_pressure": verdict, "kernel_pressure": kernel}
+        assert self._memory_view([sample])[0]["dot"] == dot
 
     def test_the_popup_panel_has_a_viewport_guard_and_no_fixed_height(self) -> None:
         """The panel is as tall as its content: only the documented viewport guard may cap it."""

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterator
+from itertools import chain, repeat
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +24,9 @@ from structlog.testing import capture_logs
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.ipc.handoff import DashboardHandoff, handoff_filename, write_handoff_file
+from sova.runs.pool import ProjectAgents
+from sova.runs.validation import check_memory_pressure
+from sova.utils.memory import KernelPressure
 from sova.work.verdict import _NO_REVIEW, UNRESOLVED_KEY
 
 # agent_handoff.py imports `get_session` and `load_config` at module scope, so a test
@@ -1060,7 +1064,23 @@ class TestAutoHandoff:
 
 
 class TestAutoHandoffMemoryGate:
-    async def test_memory_block_stops_auto_handoff(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("source", "answer", "refusal"),
+        [
+            pytest.param(
+                "psutil.virtual_memory", MagicMock(available=1024**3), "Insufficient memory: 1.00 GB", id="low"
+            ),
+            pytest.param(
+                "sova.utils.memory.read_kernel_pressure",
+                KernelPressure.CRITICAL,
+                "The operating system reports critical memory pressure",
+                id="system-pressure",
+            ),
+        ],
+    )
+    async def test_memory_block_stops_auto_handoff(
+        self, tmp_path: Path, source: str, answer: object, refusal: str
+    ) -> None:
         from unittest.mock import AsyncMock
 
         from sova.ipc.handoff import HandoffAction
@@ -1091,14 +1111,11 @@ class TestAutoHandoffMemoryGate:
         write_handoff_file(tmp_path, handoff)
         bystander = _seed_bystander(tmp_path)
 
-        block_error = {"error": "Insufficient memory: 0.5 GB available"}
         mock_start = AsyncMock()
 
         with (
-            patch(
-                "sova.runs.handoff.check_memory_pressure",
-                return_value=(block_error, None),
-            ),
+            patch("sova.runs.handoff.check_memory_pressure", check_memory_pressure),
+            patch(source, return_value=answer),
             patch("sova.runs.lifecycle.start_agent", mock_start),
         ):
             await _process_auto_handoff(agent)
@@ -1114,14 +1131,14 @@ class TestAutoHandoffMemoryGate:
         assert written["status"] == "awaiting_action"
         assert written["issue"] == "42"
         assert written["pr_number"] == 10
-        assert written["summary"] == block_error["error"]
+        assert written["summary"].startswith(refusal)
         assert len(written["next_actions"]) == 1
         blocked_action = written["next_actions"][0]
         assert blocked_action["id"] == "review"
         assert blocked_action["auto_execute"] is False
         assert blocked_action["label"] == "Review (manual)"
         assert blocked_action["mode"] == "agent"
-        assert blocked_action["args"] == {"issue": "42", "role": "reviewer"}
+        assert blocked_action["args"] == {"issue": "42", "role": "reviewer", "pr": 10}
         assert _read_handoff_json(tmp_path, "999") == bystander.model_dump(), "the clear must be scoped to issue 42"
 
 
@@ -1168,8 +1185,42 @@ class TestAutoHandoffRestartHold:
         assert (action["id"], action["auto_execute"], action["args"]) == (
             "review",
             False,
-            {"issue": "42", "role": "reviewer"},
+            {"issue": "42", "role": "reviewer", "pr": 10},
         )
+
+    async def test_a_pr_only_manual_copy_names_the_automatic_target(self, tmp_path: Path) -> None:
+        """A PR-only follow-up refused late comes back with no issue and the PR its automatic start would use."""
+        from unittest.mock import AsyncMock
+
+        from sova.ipc.handoff import HandoffAction
+        from sova.runs.handoff import _process_auto_handoff
+
+        agent = type("AgentState", (), {"run_id": 1, "issue": "", "project_dir": tmp_path, "pr_number": 10})()
+        write_handoff_file(
+            tmp_path,
+            DashboardHandoff(
+                source="developer",
+                status="awaiting_action",
+                pr_number=10,
+                summary="test",
+                next_actions=[
+                    HandoffAction(
+                        id="review", label="Review", auto_execute=True, mode="agent", args={"role": "reviewer"}
+                    )
+                ],
+            ),
+        )
+
+        with patch(
+            "sova.runs.lifecycle.start_agent",
+            AsyncMock(return_value={"error": "refused", "code": "memory_pressure"}),
+        ):
+            await _process_auto_handoff(agent)
+
+        written = _read_handoff_json(tmp_path, "")
+        assert written is not None
+        assert (written["source"], written["issue"], written["pr_number"]) == ("memory_guard", "", 10)
+        assert written["next_actions"][0]["args"] == {"role": "reviewer", "issue": "", "pr": 10}
 
     @staticmethod
     def _review_handoff(tmp_path: Path) -> DashboardHandoff:
@@ -1215,14 +1266,22 @@ class TestAutoHandoffRestartHold:
         mock_start.assert_not_awaited()
         assert _read_handoff_json(tmp_path, "42") == handoff.model_dump()
 
+    @pytest.mark.parametrize(
+        ("code", "source", "summary"),
+        [
+            ("restart_required", "restart_hold", "Automatic start held"),
+            ("memory_pressure", "memory_guard", "refused by the start"),
+        ],
+    )
     @pytest.mark.parametrize("newer", [False, True], ids=["restored", "newer-kept"])
-    async def test_a_late_restart_refusal_puts_the_follow_up_back(self, tmp_path: Path, newer: bool) -> None:
-        """The hold can start after the first check, when the handoff is already cleared: the action comes back
-        as a manual one, unless a newer handoff for the issue was written meanwhile."""
+    async def test_a_late_refusal_puts_the_follow_up_back(
+        self, tmp_path: Path, newer: bool, code: str, source: str, summary: str
+    ) -> None:
+        """The hold or the pressure can start after the first check, when the handoff is already cleared: the action
+        comes back as a manual one, unless a newer handoff for the issue was written meanwhile."""
         from unittest.mock import AsyncMock
 
         from sova.runs.handoff import _process_auto_handoff
-        from sova.runs.restart_hold import RESTART_REQUIRED_CODE
 
         agent = type("AgentState", (), {"run_id": 1, "issue": "42", "project_dir": tmp_path, "pr_number": None})()
         self._review_handoff(tmp_path)
@@ -1231,7 +1290,7 @@ class TestAutoHandoffRestartHold:
         async def refuse(*_args: object, **_kwargs: object) -> dict:
             if newer:
                 write_handoff_file(tmp_path, newer_handoff)
-            return {"error": "Automatic starts are held", "code": RESTART_REQUIRED_CODE}
+            return {"error": "refused by the start", "code": code}
 
         with (
             patch("sova.runs.handoff.check_memory_pressure", return_value=(None, None)),
@@ -1245,27 +1304,53 @@ class TestAutoHandoffRestartHold:
         if newer:
             assert written == newer_handoff.model_dump()
         else:
-            assert written["source"] == "restart_hold"
+            assert written["source"] == source
+            assert written["summary"].startswith(summary)
             [action] = written["next_actions"]
             assert (action["id"], action["auto_execute"]) == ("review", False)
 
+    async def test_pressure_that_starts_after_the_first_check_keeps_the_action(
+        self, project_agents: ProjectAgents
+    ) -> None:
+        """The real start refuses on the kernel level its caller did not see yet, and the action stays available."""
+        from sova.runs.handoff import _process_auto_handoff
+
+        project_dir = project_agents.project_dir
+        agent = type("AgentState", (), {"run_id": 1, "issue": "42", "project_dir": project_dir, "pr_number": None})()
+        handoff = self._review_handoff(project_dir)
+        levels = chain([KernelPressure.NORMAL], repeat(KernelPressure.CRITICAL))
+
+        with (
+            patch("sova.runs.handoff.check_memory_pressure", check_memory_pressure),
+            patch("sova.utils.memory.read_kernel_pressure", side_effect=levels),
+            patch("sova.runs.restart_hold.automatic_starts_held", return_value=False),
+        ):
+            await _process_auto_handoff(agent)
+
+        assert project_agents.agents == {}
+        written = _read_handoff_json(project_dir, "42")
+        assert written is not None
+        assert written["id"] != handoff.id
+        assert "operating system reports critical memory pressure" in written["summary"]
+        assert [(a["id"], a["auto_execute"]) for a in written["next_actions"]] == [("review", False)]
+
     def test_restore_checks_the_issue_the_handoff_was_read_under(self, tmp_path: Path) -> None:
         """With handoff.issue unlike agent.issue, the newer handoff in handoff.issue's file is found and kept."""
-        from sova.runs.handoff import _restore_restart_held_follow_up
+        from sova.runs.handoff import _restore_refused_follow_up
 
         agent = type("AgentState", (), {"run_id": 1, "issue": None, "project_dir": tmp_path, "pr_number": None})()
         handoff = self._review_handoff(tmp_path)
         newer_handoff = DashboardHandoff(source="reviewer", status="awaiting_action", issue="42", summary="newer")
         write_handoff_file(tmp_path, newer_handoff)
 
-        _restore_restart_held_follow_up(agent, handoff.next_actions[0], handoff)
+        _restore_refused_follow_up(agent, handoff.next_actions[0], handoff, "held", source="restart_hold")
 
         assert _read_handoff_json(tmp_path, "42") == newer_handoff.model_dump()
         assert not (tmp_path / ".claude" / "agent-control" / "handoff.json").exists()
 
     def test_a_handoff_written_after_the_check_is_not_overwritten(self, tmp_path: Path) -> None:
         """The check and the write are one step: a handoff landing after the newer-handoff check still wins."""
-        from sova.runs.handoff import _restore_restart_held_follow_up
+        from sova.runs.handoff import _restore_refused_follow_up
 
         agent = type("AgentState", (), {"run_id": 1, "issue": "42", "project_dir": tmp_path, "pr_number": None})()
         handoff = self._review_handoff(tmp_path)
@@ -1274,7 +1359,7 @@ class TestAutoHandoffRestartHold:
 
         # The check reads nothing, as it would had the newer handoff landed just after it.
         with patch("sova.ipc.handoff.read_owned_handoff", return_value=None):
-            _restore_restart_held_follow_up(agent, handoff.next_actions[0], handoff)
+            _restore_refused_follow_up(agent, handoff.next_actions[0], handoff, "held", source="restart_hold")
 
         assert _read_handoff_json(tmp_path, "42") == newer_handoff.model_dump()
         cdir = tmp_path / ".claude" / "agent-control"

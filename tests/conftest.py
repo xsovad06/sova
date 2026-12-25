@@ -25,6 +25,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import types
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -33,6 +34,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import psutil
 import pytest
 import structlog
 from httpx import ASGITransport, AsyncClient
@@ -45,6 +47,7 @@ import sova.db.session as _dbs
 from sova.db.models import Base, CostRecord, StepExecution, TaskRun
 from sova.db.session import get_session, init_db
 from sova.utils.env import GIT_LOCATION_VARS, PYTEST_WORKERS_ENV_KEY
+from sova.utils.memory import KernelPressure
 
 # Enables the ``pytester`` fixture: ``tests/test_shared_db_fixture.py`` uses it to
 # drive a deterministic, isolated two-test pytest run in a subprocess.
@@ -1074,6 +1077,22 @@ def _no_real_side_effects(request: pytest.FixtureRequest) -> Iterator[list[str]]
         )
     if failures:
         pytest.fail(" | ".join(failures), pytrace=False)
+
+
+# A machine with room for every start, whatever the one running the suite has left.
+_HOST_MEMORY = types.SimpleNamespace(total=64 * 1024**3, available=48 * 1024**3, percent=25.0)
+
+
+@pytest.fixture(autouse=True)
+def _fixed_host_memory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Answer every memory reading with ``_HOST_MEMORY``, no swap and no kernel level, whatever the host has (#1750).
+
+    All three ``sova.utils.memory.read_memory()`` sources are replaced where every caller shares them. A test of the
+    memory guard patches the same names in its body.
+    """
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: _HOST_MEMORY)
+    monkeypatch.setattr(psutil, "swap_memory", lambda: types.SimpleNamespace(used=0))
+    monkeypatch.setattr("sova.utils.memory.read_kernel_pressure", lambda: KernelPressure.UNKNOWN)
 
 
 @pytest.fixture(autouse=True)

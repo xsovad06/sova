@@ -29,6 +29,7 @@ from sova.supervisor.progression import (
     ProgressionDecision,
     TaskProgressionEngine,
 )
+from sova.utils.memory import KernelPressure
 
 pytestmark = pytest.mark.usefixtures("migrated_db_from_template")
 
@@ -1566,6 +1567,17 @@ class TestMemoryPressureGate:
             warn_threshold_gb=2.0,
         )
 
+    @pytest.mark.parametrize("kernel", [KernelPressure.CRITICAL, KernelPressure.WARNING])
+    def test_only_critical_system_pressure_blocks_with_memory_to_spare(self, kernel: KernelPressure) -> None:
+        from sova.config.models import MemoryGuardConfig
+
+        with patch("sova.utils.memory.read_kernel_pressure", return_value=kernel):
+            result = check_memory_pressure_gate(MemoryGuardConfig())
+        if kernel is KernelPressure.WARNING:
+            assert result is None
+        else:
+            assert result == BlockReason(gate="memory", detail="The operating system reports critical memory pressure")
+
     def test_disabled_memory_guard_skips_check(self) -> None:
         """When memory_guard.enabled is False, the gate is skipped entirely."""
         from sova.config.models import MemoryGuardConfig
@@ -1620,14 +1632,6 @@ class TestConnectivityGate:
 
         with patch("sova.supervisor.network_health.get_connectivity_status", side_effect=RuntimeError("boom")):
             assert check_connectivity_gate(NetworkGuardConfig()) is None
-
-    def test_psutil_unavailable_fails_open(self) -> None:
-        """When psutil is not installed, the gate fails open (no block)."""
-        from sova.config.models import MemoryGuardConfig
-
-        with patch("sova.supervisor.gates.memory_pressure._PSUTIL_AVAILABLE", False):
-            result = check_memory_pressure_gate(MemoryGuardConfig())
-        assert result is None
 
     def test_psutil_exception_fails_open(self) -> None:
         """Any exception during the check fails open."""

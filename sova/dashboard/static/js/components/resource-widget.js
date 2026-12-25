@@ -110,18 +110,51 @@
     var label = document.getElementById('resource-widget-label');
     if (!dot || !label) return;
 
-    var cpu = data.system.cpu_percent;
     var agentCount = data.agent_slots.used;
 
-    // Color: green < 60%, yellow 60-85%, red > 85%
-    dot.className = 'resource-widget-dot ' + cpuDotClass(cpu);
+    dot.className = 'resource-widget-dot ' + machineDotClass(data.system);
     label.textContent = agentCount + ' agent' + (agentCount !== 1 ? 's' : '');
   }
 
-  function cpuDotClass(cpu) {
-    if (cpu == null || cpu < 60) return 'resource-dot-green';
-    if (cpu < 85) return 'resource-dot-yellow';
-    return 'resource-dot-red';
+  var DOT_CLASSES = ['resource-dot-green', 'resource-dot-yellow', 'resource-dot-red'];
+
+  // The worst of CPU load, the memory guard's verdict and the kernel's own level, which the dot shows even when the
+  // guard is off or does not act on it.
+  function machineDotClass(sys) {
+    return DOT_CLASSES[Math.max(
+      cpuSeverity(sys.cpu_percent), memorySeverity(sys.memory_pressure), memorySeverity(sys.kernel_pressure)
+    )];
+  }
+
+  // 0 below 60%, 1 from 60 to 85%, 2 from 85%
+  function cpuSeverity(cpu) {
+    if (cpu == null || cpu < 60) return 0;
+    return cpu < 85 ? 1 : 2;
+  }
+
+  function memorySeverity(level) {
+    if (level === 'critical') return 2;
+    return level === 'warning' ? 1 : 0;
+  }
+
+  // Any other level ("unknown", from every system but macOS) hides the row.
+  var KERNEL_PRESSURE = {
+    normal: { label: 'Normal', color: 'text-accent-green' },
+    warning: { label: 'Warning', color: 'text-accent-yellow' },
+    critical: { label: 'Critical', color: 'text-accent-red' },
+  };
+
+  function updateMemoryRows(sys) {
+    var pressure = KERNEL_PRESSURE[sys.kernel_pressure];
+    var pressureVal = document.getElementById('rw-pressure-val');
+    pressureVal.textContent = pressure ? pressure.label : '--';
+    pressureVal.className = 'text-xs' + (pressure ? ' ' + pressure.color : '');
+    document.getElementById('rw-pressure-row').classList.toggle('hidden', !pressure);
+
+    // No total or percentage: macOS grows the swap file as it needs to. Zero is a reading; null is not.
+    var swap = sys.swap_used_bytes;
+    setText('rw-swap-val', swap != null ? (swap / 1073741824).toFixed(1) + ' GB' : '--');
+    document.getElementById('rw-swap-row').classList.toggle('hidden', swap == null);
   }
 
   function updatePanel(data) {
@@ -137,6 +170,8 @@
       setText('rw-mem-val', '--');
       setText('rw-mem-pct', '');
     }
+
+    updateMemoryRows(sys);
 
     var loadRow = document.getElementById('rw-load-row');
     if (loadRow) {

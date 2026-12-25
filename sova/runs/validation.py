@@ -21,6 +21,7 @@ from sova.runs.pool import ProjectAgents
 from sova.supervisor.suitability import Suitability, SuitabilityMode, assess_suitability
 from sova.utils.formatting import decimal_to_json
 from sova.utils.logging import get_logger
+from sova.utils.memory import MemoryLevel, memory_verdict, read_memory
 
 if TYPE_CHECKING:
     from sova.commands.staleness import StaleCopy
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
 
 log = get_logger(component="dashboard.control.validation")
 
-# Codes of a start refused by current state: an agent already active on the issue, or too little free memory.
+# Codes of a start refused by current state: an agent already active on the issue, or memory pressure.
 ISSUE_CONFLICT = "issue_conflict"
 MEMORY_PRESSURE = "memory_pressure"
 
@@ -747,43 +748,41 @@ def suitability_blocked_detail(result: dict) -> dict:
 
 
 def check_memory_pressure(project_dir: Path) -> tuple[dict | None, str | None]:
-    """Check system memory availability before spawning an agent.
+    """Check system memory before spawning an agent.
 
-    Returns ``(block_error, warning_message)``:
-    - ``(dict, None)`` when memory is below block threshold (spawn must be rejected)
+    Returns ``(block_error, warning_message)`` from the shared ``memory_verdict()``:
+    - ``(dict, None)`` when it is critical: available memory is below the block threshold, or the operating system
+      reports critical pressure (spawn must be rejected)
     - ``(None, str)`` when memory is below warn threshold (spawn allowed, show warning)
     - ``(None, None)`` when memory is sufficient or guard is disabled
 
-    Fail-open: if psutil raises, config cannot be loaded, or threshold
-    values are invalid, returns ``(None, None)``.
+    Fail-open: if available memory cannot be read (and the operating system reports no critical pressure), config
+    cannot be loaded, or threshold values are invalid, returns ``(None, None)``.
     """
     try:
-        cfg = load_config(project_dir)
-        guard = cfg.memory_guard
+        guard = load_config(project_dir).memory_guard
         if not guard.enabled:
             return None, None
 
-        import psutil
-
-        mem = psutil.virtual_memory()
-        available_gb = mem.available / (1024**3)
-
-        if available_gb < guard.block_threshold_gb:
+        reading = read_memory()
+        if reading.available_bytes is None:
+            log.warning("memory_guard.check_failed", reason="available memory unreadable")
+        verdict = memory_verdict(
+            reading,
+            enabled=guard.enabled,
+            warn_threshold_gb=guard.warn_threshold_gb,
+            block_threshold_gb=guard.block_threshold_gb,
+        )
+        if verdict.level is MemoryLevel.CRITICAL:
             return {
                 "code": MEMORY_PRESSURE,
-                "error": (
-                    f"Insufficient memory: {available_gb:.1f} GB available, "
-                    f"{guard.block_threshold_gb:.1f} GB required. "
-                    f"Close applications or use --force to bypass."
-                ),
-                "available_gb": round(available_gb, 2),
+                "error": f"{verdict.message}. Close applications or use --force to bypass.",
+                "reason": verdict.reason.value,
+                "available_gb": reading.available_gb,
                 "block_threshold_gb": guard.block_threshold_gb,
             }, None
-
-        if available_gb < guard.warn_threshold_gb:
-            return None, (
-                f"Low memory: {available_gb:.1f} GB available (warn threshold: {guard.warn_threshold_gb:.1f} GB)"
-            )
+        if verdict.level is MemoryLevel.WARNING:
+            return None, verdict.message
     except Exception:  # noqa: BLE001 (memory guard is advisory; spawning proceeds if it cannot be evaluated)
         log.warning("memory_guard.check_failed", exc_info=True)
 
