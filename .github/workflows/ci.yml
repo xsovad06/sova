@@ -263,7 +263,7 @@ jobs:
           python -m pip install "uv==0.13.5"
           uv export --locked --extra dev --no-emit-project --no-hashes --format requirements.txt \
             -o "$RUNNER_TEMP/constraints.txt"
-          pip install -c "$RUNNER_TEMP/constraints.txt" ruff 'import-linter==2.17' 'grimp==3.20' 'build==1.6.1'
+          pip install -c "$RUNNER_TEMP/constraints.txt" ruff 'import-linter==2.18' 'grimp==3.21' 'build==1.6.1'
 
       - name: Ruff check
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
