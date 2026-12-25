@@ -2,21 +2,24 @@
 
 Imported by both the IPC runtime spawn path (``sova.ipc.runtime``) and the
 LLM provider invoke/stream paths (``sova.llm.providers.claude_code``). It
-imports only ``sova.utils`` at runtime, so it can never be the module that
-closes an import cycle between those two layers. Note this does not make the
-import free: ``import sova.llm.cli_args`` still executes ``sova/llm/__init__``,
-which pulls in ``client`` and ``provider``.
+imports only ``sova.utils`` and ``sova.llm.agent_sandbox`` (standard library
+only) at runtime, so it can never be the module that closes an import cycle
+between those two layers. Note this does not make the import free:
+``import sova.llm.cli_args`` still executes ``sova/llm/__init__``, which
+pulls in ``client`` and ``provider``.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from sova.llm.agent_sandbox import sandbox_settings
 from sova.utils.mcp_config import agent_mcp_config
 
 if TYPE_CHECKING:
@@ -48,9 +51,12 @@ class ToolTurnStart:
 
     args: tuple[str, ...] = ()
     env: dict[str, str] = field(default_factory=dict, repr=False)  # may hold the sidecar's token
+    settings: dict[str, Any] = field(default_factory=dict)  # merged into the one --settings value
 
 
-def tool_turn_start(config: ProjectConfig | None, *, pipeline_step: bool = False) -> ToolTurnStart:
+def tool_turn_start(
+    config: ProjectConfig | None, *, pipeline_step: bool = False, sandboxable: bool = False
+) -> ToolTurnStart:
     """Resolve what a Claude turn with tools loads, so it starts with only what it uses.
 
     Every such turn starts without the operator's MCP servers (unless ``agent.inherit_mcp_servers``) and without
@@ -59,6 +65,8 @@ def tool_turn_start(config: ProjectConfig | None, *, pipeline_step: bool = False
 
     With the operator's servers inherited the tool limit is dropped too: it removes the tool search tool, and
     without that every MCP tool definition loads in full.
+
+    *sandboxable* says this agent can work inside Claude Code's sandbox; ``agent.sandbox`` decides whether it does.
 
     A *config* of None (it could not be loaded) gets the defaults, never the operator's whole setup.
     """
@@ -77,7 +85,8 @@ def tool_turn_start(config: ProjectConfig | None, *, pipeline_step: bool = False
         args.append("--disable-slash-commands")
         if not inherit:
             args.extend(["--tools", ",".join(PIPELINE_STEP_TOOLS)])
-    return ToolTurnStart(args=tuple(args), env=env)
+    settings = sandbox_settings(config) if sandboxable and config is not None and config.agent.sandbox else {}
+    return ToolTurnStart(args=tuple(args), env=env, settings=settings)
 
 
 def build_claude_cli_args(
@@ -92,55 +101,40 @@ def build_claude_cli_args(
 ) -> list[str]:
     """Build the ``claude -p`` argv shared by every CLI invocation path.
 
-    The user prompt is never on this argv: ``-p`` takes no positional value
-    here, so the Claude CLI reads it from stdin instead (the default
-    ``--input-format text`` mode supports this). Callers must write the
-    prompt to the spawned process's stdin themselves; an unrelated
-    ``pkill -f <pattern>`` can no longer match on user prompt content that
-    happened to appear in a process's argv.
+    Neither prompt is ever on this argv, which every local process can read
+    and ``pkill -f`` can match: ``-p`` takes no value here, so the caller
+    writes the user prompt to stdin, and a system prompt goes in a file (see
+    ``write_system_prompt_file()``) named by ``--system-prompt-file``.
 
-    The system prompt, when present, is also kept off this argv: callers
-    pass a path (see ``write_system_prompt_file()``) rather than the text
-    itself, and ``--system-prompt-file`` is used instead of ``--system-prompt
-    <text>``. Without this, a caller passing unbounded user-authored text as
-    a system prompt (e.g. the supervisor planner's operations persona) would
-    reopen the same argv-visibility gap the user prompt was moved off of.
+    ``--verbose`` is added for ``"stream-json"``, which the CLI requires
+    alongside ``-p``.
 
-    ``--verbose`` is added automatically whenever *output_format* is
-    ``"stream-json"``: the Claude CLI requires it alongside ``-p`` plus
-    ``--output-format stream-json``, and every streaming call site wants it
-    whenever it requests that format.
-
-    ``isolated=True`` adds ``--safe-mode --tools ""``: ``--safe-mode``
-    disables CLAUDE.md auto-discovery, hooks, MCP servers, and custom
-    commands/agents for this one invocation, and ``--tools ""`` disables
-    every built-in tool. Together they keep a tool-free, advisory-only turn
-    (e.g. a model-availability probe, or a review chunk) from
-    loading whatever project hooks and MCP config sit in the inherited cwd:
-    without both, ``bypassPermissions`` mode would let that turn execute
-    commands with the authenticated user's privileges merely by running
-    against an untrusted or unexpected cwd.
+    ``isolated=True`` adds ``--safe-mode --tools ""`` for a tool-free,
+    advisory-only turn (a model-availability probe, a review chunk):
+    no CLAUDE.md, hooks, MCP servers, custom commands or built-in tools.
+    Without both, ``bypassPermissions`` would let that turn execute commands
+    with the user's privileges merely by running in an untrusted cwd.
 
     An isolated turn without a *system_prompt_file* also gets
-    ``--system-prompt`` with ``ISOLATED_SYSTEM_PROMPT``, replacing the CLI's
-    default agent system prompt: that prompt describes file and shell tools,
-    and sent with an empty tool list it made the model write tool calls as
-    plain text until the output limit (issue #1547). A caller's own system
-    prompt file already replaces the default, so it is kept as is. The
-    constant holds no user text, so it does not reopen the argv-visibility
-    gap described above.
+    ``ISOLATED_SYSTEM_PROMPT`` in place of the CLI's default agent prompt:
+    that one describes file and shell tools, and sent with an empty tool list
+    it made the model write tool calls as plain text until the output limit
+    (issue #1547). The constant holds no user text.
 
     *start* is what a turn with tools loads (``tool_turn_start()``); its ``env``
     is the caller's to apply. An isolated turn has no tools, so it takes none.
 
-    Every variant, ``isolated=True`` included, carries exactly one
-    ``--settings`` holding a fixed attribution override. It contains no user
-    text, so it does not reopen the argv-visibility gap above. Whether
-    ``--safe-mode`` honours ``--settings`` is unverified (``claude --help``
-    does not say), so isolated turns are not guaranteed to be covered.
+    Every variant carries exactly one ``--settings``: a fixed attribution
+    override, plus *start*'s settings (the sandbox's: paths, no user text).
+    Whether ``--safe-mode`` honours ``--settings`` is unverified, so isolated
+    turns are not guaranteed to be covered.
     """
     if isolated and start is not None:
         raise ValueError("an isolated turn has no tools, so it takes no tool turn start")
+
+    settings = _ATTRIBUTION_OVERRIDE_SETTINGS
+    if start is not None and start.settings:
+        settings = json.dumps({**json.loads(settings), **start.settings})
 
     args = [
         "claude",
@@ -150,7 +144,7 @@ def build_claude_cli_args(
         "--permission-mode",
         "bypassPermissions",
         "--settings",
-        _ATTRIBUTION_OVERRIDE_SETTINGS,
+        settings,
     ]
 
     if output_format == "stream-json":

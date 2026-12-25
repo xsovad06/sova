@@ -30,6 +30,18 @@ class ConfigurationError(LLMError):
     """
 
 
+# How the message of a sandbox that could not start begins (ClaudeCodeRuntime, agent.sandbox).
+SANDBOX_START_FAILURE = "sova_configuration_error: the sandbox could not start"
+
+
+class SandboxUnavailableError(ConfigurationError):
+    """``agent.sandbox`` is on and the sandbox cannot start, so no agent ran.
+
+    Its own type so a step that tolerates a failed agent call can still stop on it.
+    ``resolve_error_category()`` reports ``ConfigurationError``.
+    """
+
+
 class CredentialRejectedError(ConfigurationError):
     """Raised when the provider answered 401: the key it was built with is rejected, and may have been rotated since.
 
@@ -321,12 +333,13 @@ def _is_sdk_exception(exc: BaseException) -> bool:
 def resolve_error_category(exc: object) -> type[LLMError]:
     """Return the category *exc* belongs to.
 
-    A typed error reports its own class, except that a ``CredentialRejectedError`` reports ``ConfigurationError``.
+    A typed error reports its own class, except that a ``CredentialRejectedError`` and a ``SandboxUnavailableError``
+    report ``ConfigurationError``.
     Any other exception is classified from its message, since providers still raise a bare RuntimeError
     (sova/llm/providers/*) and type-only matching would silently disable the fallback chain. A non-exception stays
     uncategorized.
     """
-    if isinstance(exc, CredentialRejectedError):
+    if isinstance(exc, (CredentialRejectedError, SandboxUnavailableError)):
         return ConfigurationError
     if isinstance(exc, LLMError):
         return type(exc)

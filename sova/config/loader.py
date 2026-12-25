@@ -172,6 +172,8 @@ def load_config(project_dir: Path | None = None) -> ProjectConfig:
         else:
             log.warning("loader.db_unreachable_settings_not_applied", project_dir=str(project_dir))
             served = config
+        if not has_db_layer:
+            served.mark_stored_settings_missing()
         failures = (entry.failures if entry is not None else 0) + 1
         degraded = _CacheEntry(
             fingerprint,

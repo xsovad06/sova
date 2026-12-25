@@ -341,6 +341,7 @@ class AddressExternalFindingsStep(BaseStep):
     name = "address_external_findings"
     max_retries = 0
     requires_tools = True
+    agent_outside_sandbox = True  # the agent commits
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         if ctx.pr_number is None:

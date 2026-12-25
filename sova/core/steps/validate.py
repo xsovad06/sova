@@ -115,6 +115,7 @@ class ValidateStep(BaseStep):
     TASK_TYPE = "validate"
     max_retries = 0
     requires_tools = True
+    agent_outside_sandbox = True  # the agent commits
 
     # Set True only once the hook-fix loop actually runs (the hook failed at
     # least once), read back in validate_output(): a fresh instance per

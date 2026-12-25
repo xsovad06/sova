@@ -15,6 +15,7 @@ class SimplifyStep(BaseStep):
     name = "simplify"
     TASK_TYPE = "simplify"
     requires_tools = True
+    agent_outside_sandbox = True  # the recipe fetches the base branch first
 
     async def can_skip(self, ctx: ExecutionContext) -> bool:
         if self.name in ctx.completed_steps:

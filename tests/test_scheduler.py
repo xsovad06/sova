@@ -18,6 +18,7 @@ from structlog.testing import capture_logs
 from sova.adapters.base import OriginCheck, Task, TaskState
 from sova.config.models import ProjectConfig, ServerConfig, WatchConfig
 from sova.scheduler.server import StopResult
+from tests.conftest import skip_in_agent_sandbox
 
 if TYPE_CHECKING:
     from click.testing import Result
@@ -1349,6 +1350,7 @@ class TestStopServer:
 class TestIsPortListening:
     """Tests for sova.scheduler.server._is_port_listening."""
 
+    @skip_in_agent_sandbox("a local port")
     def test_is_port_listening_true_when_bound(self) -> None:
         import socket
 
@@ -1360,6 +1362,7 @@ class TestIsPortListening:
             port = sock.getsockname()[1]
             assert _is_port_listening("127.0.0.1", port) is True
 
+    @skip_in_agent_sandbox("a local port")
     def test_is_port_listening_false_when_nothing_bound(self) -> None:
         import socket
 

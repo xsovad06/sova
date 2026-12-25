@@ -19,6 +19,7 @@ Key optional sections:
 model = "claude-opus-5-6"   # LLM model for agent steps (pin an explicit ID)
 max_budget = 10.0           # Max USD per run ($10 default)
 inherit_mcp_servers = false # Load your own MCP servers in every agent (Claude Code only)
+sandbox = false             # Run code-editing steps in Claude Code's sandbox (docs/security-guidelines.md)
 
 [ci]
 max_fix_attempts = 2        # Auto-fix CI failures (0 to disable, at most 3)

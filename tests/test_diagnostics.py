@@ -498,6 +498,7 @@ class TestDiagnosticHelpers:
             patch("sova.ipc.runtime.create_runtime") as mock_create,
         ):
             mock_cfg.return_value.agent.runtime = "claude-code"
+            mock_cfg.return_value.agent.sandbox = False
             mock_rt = MagicMock()
             mock_rt.check_available = AsyncMock(return_value=(True, "1.0.0"))
             mock_create.return_value = mock_rt
@@ -508,12 +509,28 @@ class TestDiagnosticHelpers:
         assert checks[0].passed is True
         assert "claude-code" in checks[0].detail
 
+    @pytest.mark.parametrize("problem", [None, "needs Claude Code 2.1.341 or newer"])
+    async def test_agent_sandbox_is_reported_when_it_is_on(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str | None
+    ) -> None:
+        monkeypatch.setenv("SOVA_AGENT_SANDBOX", "true")
+        with patch("sova.ipc.runtime.create_runtime") as mock_create:
+            mock_create.return_value.check_available = AsyncMock(return_value=(True, "2.1.300 (Claude Code)"))
+            mock_create.return_value.sandbox_problem.return_value = problem
+
+            checks = await _check_agent_runtime(tmp_path)
+
+        mock_create.return_value.sandbox_problem.assert_called_once_with("2.1.300 (Claude Code)")
+        assert (checks[1].name, checks[1].passed, checks[1].required) == ("agent sandbox", problem is None, False)
+        assert checks[1].detail == (problem or "ready")
+
     async def test_check_agent_runtime_not_available(self, tmp_path: Path) -> None:
         with (
             patch("sova.config.loader.load_config") as mock_cfg,
             patch("sova.ipc.runtime.create_runtime") as mock_create,
         ):
             mock_cfg.return_value.agent.runtime = "aider"
+            mock_cfg.return_value.agent.sandbox = False
             mock_rt = MagicMock()
             mock_rt.check_available = AsyncMock(return_value=(False, "not found"))
             mock_create.return_value = mock_rt
@@ -529,6 +546,7 @@ class TestDiagnosticHelpers:
             patch("sova.ipc.runtime.create_runtime", side_effect=ValueError("Unknown")),
         ):
             mock_cfg.return_value.agent.runtime = "bogus"
+            mock_cfg.return_value.agent.sandbox = False
 
             checks = await _check_agent_runtime(tmp_path)
 
@@ -551,6 +569,7 @@ class TestDiagnosticHelpers:
             patch("sova.ipc.runtime.create_runtime") as mock_create,
         ):
             mock_cfg.return_value.agent.runtime = "codex"
+            mock_cfg.return_value.agent.sandbox = False
             mock_cfg.return_value.codex = codex_cfg
             mock_rt = MagicMock()
             mock_rt.check_available = AsyncMock(return_value=(True, "authenticated"))
@@ -571,6 +590,7 @@ class TestDiagnosticHelpers:
             patch("sova.ipc.runtime.create_runtime") as mock_create,
         ):
             mock_cfg.return_value.agent.runtime = "codex"
+            mock_cfg.return_value.agent.sandbox = False
             mock_cfg.return_value.codex = CodexConfig()
             mock_rt = MagicMock()
             mock_rt.check_available = AsyncMock(return_value=(True, "authenticated"))
@@ -591,6 +611,7 @@ class TestDiagnosticHelpers:
             patch("sova.ipc.runtime.create_runtime") as mock_create,
         ):
             mock_cfg.return_value.agent.runtime = "claude-code"
+            mock_cfg.return_value.agent.sandbox = False
             mock_rt = MagicMock()
             mock_rt.check_available = AsyncMock(return_value=(True, "1.0.0"))
             mock_create.return_value = mock_rt

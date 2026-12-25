@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
@@ -21,8 +22,16 @@ from sova.core.agent_dispatch import (
 )
 from sova.core.context import ExecutionContext
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
-from sova.ipc.runtime import RUN_RUNTIME_MODEL_OVERRIDE_ENV, AgentRuntime
-from sova.llm.errors import BillingError, LLMInvocationError, LLMTimeoutError, RateLimitError
+from sova.ipc.runtime import RUN_RUNTIME_MODEL_OVERRIDE_ENV, AgentRuntime, ClaudeCodeRuntime
+from sova.llm.errors import (
+    BillingError,
+    ConfigurationError,
+    LLMInvocationError,
+    LLMTimeoutError,
+    RateLimitError,
+    SandboxUnavailableError,
+    resolve_error_category,
+)
 from sova.llm.models import CostSource, LLMResult, StreamEvent, StreamUsage, compute_model_cost
 from sova.utils.check_turn import CHECK_TURN_OWNER_ENV_KEY, CHECK_WAIT_DIR_ENV_KEY, TurnOwner, announced_wait
 
@@ -472,18 +481,146 @@ class TestPipelineStepStart:
                 await dispatch_prompt(_ToolStep(), "fix the failing checks", cwd=tmp_path)
 
         assert runtime.spawn_calls[0]["pipeline_step"] is True
+        assert runtime.spawn_calls[0]["sandboxable"] is True
         assert runtime.spawn_calls[0]["config"] is cfg
 
-    async def test_an_unreadable_config_falls_back_to_the_runs_own(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("dispatch", ["command", "prompt"])
+    async def test_a_step_that_declares_it_starts_outside_the_sandbox(self, tmp_path: Path, dispatch: str) -> None:
+        class CommittingStep(_ToolStep):
+            agent_outside_sandbox = True
+
+        commands = tmp_path / ".claude" / "commands"
+        commands.mkdir(parents=True)
+        (commands / "develop.md").write_text("Do the thing", encoding="utf-8")
         runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
-        ctx = ExecutionContext(issue_number="42", project_dir=tmp_path, config=ProjectConfig(), adapter=MagicMock())
+        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime):
+            if dispatch == "command":
+                await dispatch_command(CommittingStep(), "/develop", cwd=tmp_path)
+            else:
+                await dispatch_prompt(CommittingStep(), "fix the failing checks", cwd=tmp_path)
+
+        assert runtime.spawn_calls[0]["sandboxable"] is False
+
+    async def test_a_sandbox_that_cannot_start_fails_the_step_and_says_so(self, tmp_path: Path) -> None:
+        """Claude Code 2.1.355's real start failure on Linux without bubblewrap; no fallback model is tried."""
+        event = {
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "num_turns": 0,
+            "total_cost_usd": 0,
+            "errors": [
+                "Sandbox required but unavailable: sandbox is enabled but dependencies are missing: bubblewrap (bwrap) "
+                "not installed. Set sandbox.failIfUnavailable=false to allow unsandboxed execution."
+            ],
+            "startup_failure_reason": "sandbox_required_unavailable",
+        }
+
+        class ClaudeOutput(_StubRuntime):
+            def parse_output(self, line: str) -> StreamEvent | None:
+                return ClaudeCodeRuntime().parse_output(line)
+
+        runtime = ClaudeOutput(_StubProcess(stdout=[json.dumps(event)], exit_code=1))
+        cfg = ProjectConfig(agent=AgentConfig(sandbox=True, fallback_models=["claude-sonnet-5-6"]))
+        step = _ToolStep()
         with (
             patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
-            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=None)),
+            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=cfg)),
+            pytest.raises(SandboxUnavailableError) as failure,
+        ):
+            await dispatch_prompt(step, "fix the failing checks", cwd=tmp_path)
+
+        assert resolve_error_category(failure.value) is ConfigurationError
+        assert "the sandbox could not start" in str(failure.value)
+        assert "bubblewrap (bwrap) not installed" in str(failure.value)
+        assert "failIfUnavailable" not in str(failure.value)
+        assert len(runtime.spawn_calls) == 1
+
+    @pytest.mark.parametrize(
+        "later",
+        [None, ProjectConfig(agent=AgentConfig(sandbox=False, inherit_mcp_servers=True))],
+        ids=["unreadable", "loosened"],
+    )
+    async def test_a_runs_agent_starts_with_the_runs_config_never_a_later_read(
+        self, tmp_path: Path, later: ProjectConfig | None
+    ) -> None:
+        """The later read follows cwd, so the worktree's own sova.toml or a read without the database can loosen it."""
+        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
+        run_config = ProjectConfig(agent=AgentConfig(sandbox=True))
+        ctx = ExecutionContext(issue_number="42", project_dir=tmp_path, config=run_config, adapter=MagicMock())
+        with (
+            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
+            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=later)),
         ):
             await dispatch_prompt(_ToolStep(), "fix the failing checks", cwd=tmp_path, ctx=ctx)
 
         assert runtime.spawn_calls[0]["config"] is ctx.config
+
+    async def test_a_caller_with_no_run_context_passes_the_runs_config(self, tmp_path: Path) -> None:
+        """Conflict resolution reads the project's config itself but starts with the one its run started with."""
+        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
+        run_config = ProjectConfig(agent=AgentConfig(sandbox=True))
+        with (
+            patch("sova.core.agent_dispatch.create_runtime", return_value=runtime),
+            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=ProjectConfig())),
+        ):
+            await dispatch_runtime_prompt(
+                _ToolStep(), "resolve", cwd=tmp_path, config_dir=tmp_path, run_config=run_config
+            )
+
+        assert runtime.spawn_calls[0]["config"] is run_config
+
+    @pytest.mark.parametrize("has_run_config", [False, True], ids=["no run", "a run"])
+    async def test_a_read_without_the_stored_settings_starts_no_agent_unless_a_run_has_its_own(
+        self, tmp_path: Path, has_run_config: bool
+    ) -> None:
+        """The supervisor's auto rebase has no run: that read could lack agent.sandbox or the Gmail token path."""
+        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
+        run_config = ProjectConfig(agent=AgentConfig(sandbox=True)) if has_run_config else None
+        degraded = ProjectConfig()
+        degraded.mark_stored_settings_missing()
+        with (
+            patch("sova.core.agent_dispatch.create_runtime", return_value=runtime),
+            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=degraded)),
+            contextlib.nullcontext()
+            if has_run_config
+            else pytest.raises(RuntimeError, match="Cannot load agent runtime configuration"),
+        ):
+            await dispatch_runtime_prompt(
+                _ToolStep(), "resolve", cwd=tmp_path, config_dir=tmp_path, run_config=run_config
+            )
+
+        assert len(runtime.spawn_calls) == int(has_run_config)
+
+    async def test_the_runs_config_picks_the_runtime_too(self, tmp_path: Path) -> None:
+        """A runtime chosen from a later read could ignore the run's agent.sandbox."""
+        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
+        run_config = ProjectConfig(agent=AgentConfig(sandbox=True, runtime="claude-code"))
+        later = ProjectConfig(agent=AgentConfig(runtime="aider"))
+        with (
+            patch("sova.core.agent_dispatch.create_runtime", return_value=runtime) as create,
+            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=later)),
+        ):
+            await dispatch_runtime_prompt(
+                _ToolStep(), "resolve", cwd=tmp_path, config_dir=tmp_path, run_config=run_config
+            )
+
+        assert create.call_args.args[0] == "claude-code"
+
+    async def test_a_sandboxable_step_with_no_run_starts_no_agent_on_a_read_without_the_database(
+        self, tmp_path: Path
+    ) -> None:
+        runtime = _StubRuntime(_StubProcess(stdout=["__RESULT__"]))
+        config = ProjectConfig()
+        config.mark_stored_settings_missing()
+        with (
+            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
+            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=config)),
+            pytest.raises(ConfigurationError, match="agent.sandbox is unknown"),
+        ):
+            await dispatch_prompt(_ToolStep(), "fix", cwd=tmp_path)
+
+        assert runtime.spawn_calls == []
 
     @pytest.mark.parametrize("keeps", [False, True], ids=["lean step", "full toolset step"])
     async def test_a_step_that_keeps_the_full_toolset_does_not_start_lean(self, tmp_path: Path, keeps: bool) -> None:

@@ -22,8 +22,9 @@ from tests.conftest import (
     _is_loopback,
     _is_remote_url,
     _real_program_command,
+    skip_in_agent_sandbox,
 )
-from tests.process_fakes import git, init_git_project
+from tests.process_fakes import NO_BACKGROUND_MAINTENANCE, git, init_git_project
 
 
 class TestGitLocationEnv:
@@ -47,6 +48,28 @@ class TestGitLocationEnv:
         assert git(launching, "config", "core.bare") == "false"
         assert (tmp_path / "target.git" / "HEAD").is_file()
         assert GIT_LOCATION_VARS.isdisjoint(os.environ)
+
+
+class TestCommitSigning:
+    @pytest.mark.parametrize("extra", [{}, NO_BACKGROUND_MAINTENANCE], ids=["every test", "a fake helper's call"])
+    def test_no_test_commit_asks_for_the_operators_key(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: dict[str, str]
+    ) -> None:
+        """A machine that signs globally, with a key nothing here can read (#1766)."""
+        repo = init_git_project(tmp_path / "repo")
+        operator = tmp_path / "gitconfig"
+        operator.write_text(
+            "[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n"
+            f"[user]\n\tsigningkey = {tmp_path / 'unreadable'}\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(operator))
+
+        # Not git(): that helper replaces the whole environment, the operator's config included.
+        for args in (("commit", "-q", "--allow-empty", "-m", "unsigned"), ("tag", "-a", "v1", "-m", "unsigned")):
+            subprocess.run(["git", *args], cwd=repo, check=True, env={**os.environ, **extra})
+
+        assert "gpgsig" not in git(repo, "cat-file", "-p", "HEAD")
 
 
 def _stub(directory: Path, name: str) -> Path:
@@ -256,6 +279,7 @@ class TestNetwork:
         assert len(_no_real_side_effects) == 1
         _no_real_side_effects.clear()  # the deliberate call must not fail this test at teardown
 
+    @skip_in_agent_sandbox("a local port and a Unix socket")
     def test_loopback_and_unix_sockets_connect(self) -> None:
         with (
             socket.create_server(("127.0.0.1", 0)) as server,

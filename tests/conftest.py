@@ -58,6 +58,27 @@ pytest_plugins = ["pytester", "tests.duration_budget", "tests.patch_target_guard
 # _no_real_side_effects refuses. Its bundled copy is what every test prices against anyway.
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
+# No test commit is signed: a machine that signs globally would need a key no test can read. Command-line scope, the
+# one git reads last, so it wins over the developer's global config in every git call, SOVA's own included.
+os.environ.update(
+    {
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": "commit.gpgsign",
+        "GIT_CONFIG_VALUE_0": "false",
+        "GIT_CONFIG_KEY_1": "tag.gpgsign",
+        "GIT_CONFIG_VALUE_1": "false",
+    }
+)
+
+
+def skip_in_agent_sandbox(refused: str) -> pytest.MarkDecorator:
+    """Skip a test that needs *refused* when an agent runs it inside Claude Code's sandbox (``agent.sandbox``).
+
+    CI and SOVA's own check run outside the sandbox, so the test still runs before anything is pushed.
+    """
+    return pytest.mark.skipif("SANDBOX_RUNTIME" in os.environ, reason=f"Claude Code's sandbox refuses {refused}")
+
+
 # The environment every per-worker template (a git tree, the migrated database) is built under: taken at import,
 # before any fixture or test changes os.environ, so whichever test first needs a template cannot shape it. Stripped
 # of what the autouse isolation fixtures strip from every test (the launching repository's git location, SOVA_*).

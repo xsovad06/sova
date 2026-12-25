@@ -336,7 +336,7 @@ class TestDuplicateAgentPrevention:
 
     @pytest.mark.usefixtures("custom_role_defined")
     @pytest.mark.parametrize("launch", ["custom role", "command"])
-    async def test_only_a_pipeline_step_starts_without_slash_commands(
+    async def test_only_a_pipeline_step_starts_lean_and_sandboxed(
         self,
         project_agents: ProjectAgents,
         fake_runtime: FakeAgentRuntime,
@@ -347,12 +347,14 @@ class TestDuplicateAgentPrevention:
         from sova.runs.lifecycle import start_agent
 
         monkeypatch.setenv("SOVA_AGENT_INHERIT_MCP_SERVERS", "true")
+        monkeypatch.setenv("SOVA_AGENT_SANDBOX", "true")
         if launch == "custom role":
             await start_agent("99", role="custom")
         else:
             await start_command("find-task", {})
 
         assert not fake_runtime.last_spawn.get("pipeline_step", False)
+        assert not fake_runtime.last_spawn.get("sandboxable", False)
         assert fake_runtime.last_spawn["config"].agent.inherit_mcp_servers is True
 
     async def test_start_agent_uses_spawn_direct_for_reviewer(

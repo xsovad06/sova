@@ -54,7 +54,15 @@ from sova.ipc.runtime import AgentRuntime, create_runtime, get_runtime, resolve_
 from sova.llm import client
 from sova.llm.cli_output_parsing import extract_claude_cli_failure_detail
 from sova.llm.egress import scan_and_redact
-from sova.llm.errors import BillingError, LLMInvocationError, LLMTimeoutError, classify_error
+from sova.llm.errors import (
+    SANDBOX_START_FAILURE,
+    BillingError,
+    ConfigurationError,
+    LLMInvocationError,
+    LLMTimeoutError,
+    SandboxUnavailableError,
+    classify_error,
+)
 from sova.llm.models import LLMResult, StreamUsage, accumulate_llm_result, estimate_streamed_usage
 from sova.llm.provider import _assert_command_exists
 from sova.llm.routing import task_type_model_compatible
@@ -355,12 +363,34 @@ def _stamp_runtime_report(result: LLMResult, runtime: AgentRuntime, ctx: Executi
 class _AgentStart:
     """What ``spawn()`` is told about a step's agent besides its model, budget and environment."""
 
-    config: ProjectConfig | None = None  # decides what a Claude agent loads at start; None: the run's own
+    config: ProjectConfig | None = None  # what a Claude agent loads at start, for a dispatch with no run context
     read_only: bool = False
+    sandboxable: bool = True  # False for a step that declares agent_outside_sandbox
     pipeline_step: bool = True  # False for a step that declares agent_keeps_full_toolset
 
 
 _DEFAULT_START = _AgentStart()
+
+
+def _step_start(
+    step: BaseStep, ctx: ExecutionContext | None, config: ProjectConfig | None, *, read_only: bool = False
+) -> _AgentStart:
+    """The spawn settings of *step*'s agent, refused when its config was read without the stored ``agent.sandbox``."""
+    sandboxable = not step.agent_outside_sandbox
+    if ctx is None and sandboxable:
+        if config is None:
+            log.warning("agent_dispatch.sandbox_setting_unknown", step=step.name)
+        elif config.lacks_stored_settings:
+            raise ConfigurationError(
+                f"sova_configuration_error: the stored settings could not be read, so agent.sandbox is unknown for "
+                f"step {step.name}"
+            )
+    return _AgentStart(
+        config=config,
+        read_only=read_only,
+        sandboxable=sandboxable,
+        pipeline_step=not step.agent_keeps_full_toolset,
+    )
 
 
 async def _dispatch_to_runtime(
@@ -699,8 +729,11 @@ async def _run_agent_process(
         fallback_model=fallback_model,
         max_budget_usd=max_budget_usd,
         read_only=start.read_only,
-        config=start.config if start.config is not None or ctx is None else ctx.config,
+        # Not the dispatch's own read, which follows cwd: a sova.toml the agent can write in its worktree, or a read
+        # without the database, must not decide what the next agent loads and may do.
+        config=ctx.config if ctx is not None else start.config,
         pipeline_step=start.pipeline_step,
+        sandboxable=start.sandboxable,
     )
     parser = runtime.create_stream_parser()
     parse_line = parser.parse_line if parser is not None else runtime.parse_output
@@ -876,7 +909,8 @@ async def _run_agent_process(
             detail = "agent process exited without a terminal result event"
     detail = scan_and_redact(detail).redacted_text[:500]
     message = f"Agent runtime {runtime.name!r} failed (exit {proc.returncode}): {detail}"
-    raise classify_error(detail)(message)
+    category = SandboxUnavailableError if detail.startswith(SANDBOX_START_FAILURE) else classify_error(detail)
+    raise category(message)
 
 
 def _bill_failed_result(
@@ -1065,6 +1099,7 @@ async def dispatch_command(
         resolved_model, route_honoured = _ensure_task_type_model_compatible(
             runtime, cfg, task_type, model, resolved_model
         )
+    start = _step_start(step, ctx, cfg)
     log.info("agent_dispatch.invoke", step=step.name, command=command, runtime=runtime.name)
     result = await _dispatch_to_runtime(
         runtime,
@@ -1079,7 +1114,7 @@ async def dispatch_command(
         pin=pin,
         route_honoured=route_honoured,
         task_type=task_type,
-        start=_AgentStart(config=cfg, pipeline_step=not step.agent_keeps_full_toolset),
+        start=start,
     )
     _attribute_pinned_result(result, runtime, ctx, pin)
     if route_honoured:
@@ -1151,27 +1186,34 @@ async def dispatch_runtime_prompt(
     timeout: float | None = None,
     ctx: ExecutionContext | None = None,
     read_only: bool = False,
+    run_config: ProjectConfig | None = None,
 ) -> LLMResult:
     """Run *prompt* on the configured AgentRuntime, whatever *step*.requires_tools says.
 
-    ``dispatch_prompt()``'s tool path, callable directly by a step that needs a
-    repository-aware agent only when the configured ``LLMProvider`` cannot run
-    one itself (``ResearchStep`` on a text-only provider). *read_only* asks the
+    ``dispatch_prompt()``'s tool path, callable directly: always by conflict
+    resolution (``sova/git/rebase.py``), and by ``ResearchStep`` when the
+    configured ``LLMProvider`` is text-only. *read_only* asks the
     runtime to deny writes (and, for Codex, network) to the whole process tree,
-    for an analysis whose result the calling step persists itself.
+    for an analysis whose result the calling step persists itself. *run_config* is the run's own config, from a
+    caller with no *ctx* to pass: the agent starts with it.
     """
     if config_dir is not None:
         cfg, resolved_model, resolved_timeout = await client.prepare_invocation(
             model=model, task_type=task_type, timeout=timeout, cwd=config_dir
         )
-        if cfg is None:
+        # With no run's config to start from, a read without the stored settings would drop agent.sandbox or a path the
+        # sandbox must hide.
+        if cfg is None or (run_config is None and cfg.lacks_stored_settings):
             raise RuntimeError(f"Cannot load agent runtime configuration from {config_dir}")
-        runtime = await _require_runtime(step, create_runtime(cfg.agent.runtime, codex=cfg.codex))
+        # The run's snapshot picks the runtime too: one chosen from a later read could ignore its agent.sandbox.
+        start_config = cfg if run_config is None else run_config
+        runtime = await _require_runtime(step, create_runtime(start_config.agent.runtime, codex=start_config.codex))
     else:
         runtime = await _require_runtime(step)
         cfg, resolved_model, resolved_timeout = await client.prepare_invocation(
             model=model, task_type=task_type, timeout=timeout, cwd=cwd
         )
+        start_config = cfg if run_config is None else run_config
     if read_only and not runtime.enforces_read_only:
         log.warning(
             "agent_dispatch.read_only_unenforced",
@@ -1179,6 +1221,7 @@ async def dispatch_runtime_prompt(
             runtime=runtime.name,
             message=f"{runtime.name} treats read_only as advisory: the prompt alone keeps the agent from writing",
         )
+    start = _step_start(step, ctx, start_config, read_only=read_only)
     _guard_prompt_or_raise(prompt, cfg)
     original_prompt = prompt
     prompt = client.maybe_compress(prompt, cwd, cfg=cfg)
@@ -1210,7 +1253,7 @@ async def dispatch_runtime_prompt(
         pin=pin,
         route_honoured=route_honoured,
         task_type=task_type,
-        start=_AgentStart(config=cfg, read_only=read_only, pipeline_step=not step.agent_keeps_full_toolset),
+        start=start,
     )
     _attribute_pinned_result(result, runtime, ctx, pin)
     if route_honoured:

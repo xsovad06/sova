@@ -1061,7 +1061,7 @@ class TestRebaseWithConflictResolution:
 
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.rebase.invoke_command", new_callable=AsyncMock) as mock_llm,
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
         ):
             mock_run.side_effect = [
                 MagicMock(success=True),  # fetch
@@ -1069,6 +1069,7 @@ class TestRebaseWithConflictResolution:
                 MagicMock(success=True, stdout="No local changes to save"),  # stash
                 MagicMock(success=False, stderr="CONFLICT"),  # rebase fails
                 MagicMock(success=True, stdout="file.py\n"),  # conflicted files (initial check)
+                MagicMock(success=True),  # stage the resolution
                 MagicMock(success=True, stdout=""),  # no remaining conflicts (after LLM)
                 MagicMock(success=True),  # rebase --continue
             ]
@@ -1085,7 +1086,7 @@ class TestRebaseWithConflictResolution:
 
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.rebase.invoke_command", new_callable=AsyncMock) as mock_llm,
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
         ):
             mock_run.side_effect = [
                 MagicMock(success=True),  # fetch

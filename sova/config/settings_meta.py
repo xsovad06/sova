@@ -418,6 +418,17 @@ REGISTRY: list[SettingMeta] = [
         "boolean",
     ),
     SettingMeta(
+        "agent.sandbox",
+        "Sandbox code-editing steps",
+        "Run the develop, new-code check, address-review and conflict-resolution agents in Claude Code's sandbox: no "
+        "network for their commands, writes only in the worktree and temporary folders, no reading of the listed "
+        "credential paths (a .env in the worktree stays readable). It lowers risk and is not a hard boundary: MCP "
+        "servers (the Atlassian sidecar, and your own with Inherit MCP servers) run outside it. Start a run whose "
+        "issue needs the network with SOVA_AGENT_SANDBOX=false. Applies to Claude Code only",
+        "agent",
+        "boolean",
+    ),
+    SettingMeta(
         "codex.model",
         "Codex model",
         "Model for the Codex CLI runtime (e.g. gpt-5-codex). Empty uses the Codex CLI's own "

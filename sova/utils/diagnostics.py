@@ -1250,6 +1250,10 @@ async def _check_agent_runtime(project_dir: Path) -> list[DiagnosticCheck]:
         available, detail = await runtime.check_available()
         checks.append(DiagnosticCheck(_LABEL_AGENT_RUNTIME, available, f"{runtime_type}: {detail}", True))
 
+        if available and cfg.agent.sandbox:
+            problem = runtime.sandbox_problem(detail)
+            checks.append(DiagnosticCheck("agent sandbox", problem is None, problem or "ready", False))
+
         # agent.max_budget is gt=0-validated (always positive), so every
         # pipeline step's dispatch_command()/dispatch_prompt() call passes a
         # non-None max_budget_usd. CodexRuntime.spawn() refuses that outright

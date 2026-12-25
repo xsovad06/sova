@@ -119,6 +119,7 @@ class SelfReviewStep(BaseStep):
     name = "self_review"
     TASK_TYPE = "self_review"
     requires_tools = True
+    agent_outside_sandbox = True  # the recipe fetches the base branch first
 
     def __init__(self) -> None:
         # HEAD when the current attempt began: tells a partial-work commit this attempt made from an older one.

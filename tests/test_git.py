@@ -472,7 +472,7 @@ class TestRebaseWithConflictResolution:
 
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.rebase.invoke_command", new_callable=AsyncMock) as mock_llm,
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
         ):
             mock_llm.return_value = LLMResult(text="resolved", model="test", cost_usd=Decimal("0.01"))
             mock_run.side_effect = [
@@ -481,12 +481,15 @@ class TestRebaseWithConflictResolution:
                 _shell_ok(stdout="No local changes to save"),  # stash (nothing to stash)
                 _shell_fail(stderr="CONFLICT"),  # rebase fails
                 _shell_ok(stdout="file1.py"),  # initial conflicted check (before loop)
+                _shell_ok(),  # stage the resolution
                 _shell_ok(stdout=""),  # commit 1 resolved after LLM
                 _shell_fail(stderr="could not apply"),  # continue pauses on commit 2
                 _shell_ok(stdout="file2.py"),  # update conflicted for next iteration
+                _shell_ok(),  # stage the resolution
                 _shell_ok(stdout=""),  # commit 2 resolved after LLM
                 _shell_fail(stderr="could not apply"),  # continue pauses on commit 3
                 _shell_ok(stdout="file3.py"),  # update conflicted for next iteration
+                _shell_ok(),  # stage the resolution
                 _shell_ok(stdout=""),  # commit 3 resolved after LLM
                 _shell_ok(),  # final continue succeeds (rebase done)
             ]
@@ -509,7 +512,7 @@ class TestRebaseWithConflictResolution:
 
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.rebase.invoke_command", new_callable=AsyncMock) as mock_llm,
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
         ):
             mock_llm.return_value = LLMResult(text="resolved", model="test", cost_usd=Decimal("0.01"))
             mock_run.side_effect = [
@@ -518,9 +521,11 @@ class TestRebaseWithConflictResolution:
                 _shell_ok(stdout="No local changes to save"),  # stash (nothing to stash)
                 _shell_fail(stderr="CONFLICT"),  # rebase fails
                 _shell_ok(stdout="file.py"),  # initial conflicted check (before loop)
+                _shell_ok(),  # stage the resolution
                 _shell_ok(stdout=""),  # commit 1 resolved after LLM
                 _shell_fail(stderr="could not apply"),  # continue pauses (iter 0 done)
                 _shell_ok(stdout="file.py"),  # update conflicted for iter 1
+                _shell_ok(),  # stage the resolution
                 _shell_ok(stdout=""),  # commit 2 resolved after LLM
                 _shell_fail(stderr="could not apply"),  # continue pauses (loop cap reached)
                 _shell_ok(stdout="file.py"),  # update conflicted (consumed before for...else fires)
@@ -540,7 +545,7 @@ class TestRebaseWithConflictResolution:
 
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.rebase.invoke_command", new_callable=AsyncMock) as mock_llm,
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
         ):
             mock_llm.return_value = LLMResult(text="tried", model="test", cost_usd=Decimal("0.01"))
             mock_run.side_effect = [
@@ -549,8 +554,11 @@ class TestRebaseWithConflictResolution:
                 _shell_ok(stdout="No local changes to save"),  # stash (nothing to stash)
                 _shell_fail(stderr="CONFLICT"),  # rebase fails
                 _shell_ok(stdout="file.py"),  # initial conflicted check (before loop)
+                _shell_ok(),  # stage the resolution
                 _shell_ok(stdout="file.py"),  # still conflicted after LLM attempt 1
+                _shell_ok(),  # stage the resolution
                 _shell_ok(stdout="file.py"),  # still conflicted after LLM attempt 2
+                _shell_ok(),  # stage the resolution
                 _shell_ok(stdout="file.py"),  # still conflicted after LLM attempt 3 (exhausted)
                 _shell_ok(),  # abort
             ]
@@ -568,7 +576,7 @@ class TestRebaseWithConflictResolution:
 
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
-            patch("sova.git.rebase.invoke_command", new_callable=AsyncMock) as mock_llm,
+            patch("sova.core.agent_dispatch.dispatch_runtime_prompt", new_callable=AsyncMock) as mock_llm,
         ):
             mock_llm.return_value = LLMResult(text="resolved", model="test", cost_usd=Decimal("0.01"))
             mock_run.side_effect = [
@@ -577,6 +585,7 @@ class TestRebaseWithConflictResolution:
                 _shell_ok(stdout="No local changes to save"),  # stash (nothing to stash)
                 _shell_fail(stderr="CONFLICT"),  # rebase fails
                 _shell_ok(stdout="file.py"),  # commit 1 conflicted
+                _shell_ok(),  # stage the resolution
                 _shell_ok(stdout=""),  # resolved after LLM
                 _shell_fail(stderr="could not apply"),  # continue pauses on commit 2
                 _shell_ok(stdout=""),  # no conflicts on commit 2
@@ -624,7 +633,7 @@ class TestRebaseWithConflictResolution:
         with (
             patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
             patch(
-                "sova.git.rebase.invoke_command",
+                "sova.core.agent_dispatch.dispatch_runtime_prompt",
                 new_callable=AsyncMock,
                 side_effect=RuntimeError("LLM unavailable"),
             ),

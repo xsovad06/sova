@@ -56,6 +56,7 @@ from sova.utils.check_turn import (
 )
 from sova.utils.env import PYTEST_WORKERS_ENV_KEY, WORKER_CAP_SOURCE_ENV_KEY
 from sova.utils.shell import ShellResult
+from tests.conftest import skip_in_agent_sandbox
 from tests.core_helpers import _make_ctx
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -756,6 +757,7 @@ class TestDevelopCheckLoop:
         release_check_turn(turn)
         assert not started.exists()
 
+    @skip_in_agent_sandbox("pgrep")
     async def test_cancelling_a_running_check_stops_it_before_the_turn_is_released(self, tmp_path: Path) -> None:
         ctx = _make_ctx(tmp_path)
         pid_file = tmp_path / "pid"

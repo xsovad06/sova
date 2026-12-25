@@ -19,6 +19,7 @@ from structlog.testing import capture_logs
 from sova.config.models import AgentConfig, AtlassianMCPConfig, MCPConfig, NotificationConfig, ProjectConfig
 from sova.db.models import TaskRun
 from sova.db.session import get_session
+from sova.llm.errors import ConfigurationError, SandboxUnavailableError
 from sova.utils.shell import ShellResult
 from tests.conftest import closing_stand_in
 
@@ -2085,12 +2086,19 @@ class TestClaudeCodeRuntime:
         paragraph = next(p for p in _HEADLESS_PREAMBLE_CORE.split("\n\n") if p.startswith("OUTPUT DISCIPLINE"))
         assert len(paragraph) + len("\n\n") <= 800
 
-    async def _spawned(self, tmp_path: Path, **kwargs: Any) -> tuple[list[str], dict[str, str]]:
+    async def _spawned(
+        self, tmp_path: Path, *, version: str = "2.1.355 (Claude Code)", **kwargs: Any
+    ) -> tuple[list[str], dict[str, str]]:
         """The (argv, environment) one ``ClaudeCodeRuntime.spawn()`` starts its process with."""
         from sova.ipc.runtime import ClaudeCodeRuntime
 
         proc = AsyncMock(pid=106, returncode=None, stdout=AsyncMock(), stderr=AsyncMock(), stdin=_stdin_mock())
-        with patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=proc) as mock_exec:
+        found = AsyncMock(return_value=(True, version))
+        with (
+            patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=proc) as mock_exec,
+            patch("sova.ipc.runtime.shutil.which", return_value="/opt/claude/bin/claude"),
+            patch("sova.ipc.runtime._check_cli_available", found),
+        ):
             await ClaudeCodeRuntime().spawn("test", tmp_path, **kwargs)
         return list(mock_exec.call_args.args), mock_exec.call_args.kwargs["env"]
 
@@ -2110,6 +2118,110 @@ class TestClaudeCodeRuntime:
         assert "--disable-slash-commands" in args
         assert args[args.index("--tools") + 1] == "Bash,Read,Edit,Write,Monitor,TaskStop"
         assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+
+    async def test_spawn_creates_the_check_turn_lock_a_sandbox_must_find(self, tmp_path: Path) -> None:
+        """A Linux sandbox grants no write to a path that does not exist when it starts."""
+        from sova.utils import check_turn
+
+        assert not check_turn._LOCK_PATH.exists()
+        config = ProjectConfig(agent=AgentConfig(sandbox=True))
+        await self._spawned(tmp_path, config=config, pipeline_step=True, sandboxable=True)
+        assert check_turn._LOCK_PATH.exists()
+
+    async def test_spawn_refuses_a_sandbox_the_cli_is_too_old_to_apply(self, tmp_path: Path) -> None:
+        config = ProjectConfig(agent=AgentConfig(sandbox=True))
+        with pytest.raises(SandboxUnavailableError, match="needs Claude Code 2.1.341 or newer, found 2.1.300"):
+            await self._spawned(
+                tmp_path, version="2.1.300 (Claude Code)", config=config, pipeline_step=True, sandboxable=True
+            )
+
+    async def test_a_sandboxed_spawn_starts_the_cli_it_checked(self, tmp_path: Path) -> None:
+        """A relative ``PATH`` entry resolves against the agent's cwd, where the agent can plant a ``claude``."""
+        from sova.ipc.runtime import ClaudeCodeRuntime
+
+        installed = tmp_path / "bin" / "claude"
+        for binary in (installed, tmp_path / "claude"):
+            binary.parent.mkdir(exist_ok=True)
+            binary.write_text("#!/bin/sh\n", encoding="utf-8")
+            binary.chmod(0o755)
+        proc = AsyncMock(pid=106, returncode=None, stdout=AsyncMock(), stderr=AsyncMock(), stdin=_stdin_mock())
+        probe = AsyncMock(return_value=(True, "2.1.355 (Claude Code)"))
+        config = ProjectConfig(agent=AgentConfig(sandbox=True))
+        with (
+            patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=proc) as mock_exec,
+            patch("sova.ipc.runtime._check_cli_available", probe),
+        ):
+            await ClaudeCodeRuntime().spawn(
+                "test",
+                tmp_path,
+                env={"PATH": os.pathsep.join([".", str(installed.parent)])},
+                config=config,
+                pipeline_step=True,
+                sandboxable=True,
+            )
+
+        assert probe.call_args.args[0] == str(installed)
+        assert mock_exec.call_args.args[0] == str(installed)
+
+    async def test_a_sandboxed_spawn_checks_the_version_its_own_folder_selects(self, tmp_path: Path) -> None:
+        """A version manager's shim is one path that runs another ``claude`` per folder and environment."""
+        from sova.ipc.runtime import ClaudeCodeRuntime
+
+        shim = tmp_path / "shims" / "claude"
+        shim.parent.mkdir()
+        shim.write_text('#!/bin/sh\necho "$(cat .claude-version)$PATCH (Claude Code)"\n', encoding="utf-8")
+        shim.chmod(0o755)
+        worktree = tmp_path / "worktree"
+        worktree.mkdir()
+        (worktree / ".claude-version").write_text("2.1.", encoding="utf-8")
+        with pytest.raises(ConfigurationError, match="found 2.1.300"):
+            await ClaudeCodeRuntime().spawn(
+                "test",
+                worktree,
+                env={"PATH": f"{shim.parent}{os.pathsep}/bin{os.pathsep}/usr/bin", "PATCH": "300"},
+                config=ProjectConfig(agent=AgentConfig(sandbox=True)),
+                pipeline_step=True,
+                sandboxable=True,
+            )
+
+    @pytest.mark.parametrize("sandboxable", [True, False])
+    async def test_spawn_sandboxes_only_an_agent_that_can_work_in_one(self, tmp_path: Path, sandboxable: bool) -> None:
+        config = ProjectConfig(agent=AgentConfig(sandbox=True))
+        args, _env = await self._spawned(tmp_path, config=config, pipeline_step=True, sandboxable=sandboxable)
+        settings = json.loads(args[args.index("--settings") + 1])
+        assert ("sandbox" in settings, "permissions" in settings) == (sandboxable, sandboxable)
+
+    @pytest.mark.parametrize(
+        ("version", "platform", "installed", "problem"),
+        [
+            ("2.1.341 (Claude Code)", "darwin", (), None),
+            ("2.2.0 (Claude Code)", "linux", ("bwrap", "socat"), None),
+            ("2.1.340 (Claude Code)", "darwin", (), "2.1.341 or newer, found 2.1.340"),
+            ("unknown", "darwin", (), "unreadable: unknown"),
+            ("2.1.341 (Claude Code)", "linux", ("socat",), "not installed: bubblewrap."),
+            ("2.1.341 (Claude Code)", "linux", (), "not installed: bubblewrap, socat."),
+        ],
+    )
+    def test_sandbox_problem_names_what_is_missing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        version: str,
+        platform: str,
+        installed: tuple[str, ...],
+        problem: str | None,
+    ) -> None:
+        from sova.ipc.runtime import ClaudeCodeRuntime
+
+        monkeypatch.setattr("sova.ipc.runtime.sys.platform", platform)
+        monkeypatch.setattr("sova.ipc.runtime.shutil.which", lambda tool: tool if tool in installed else None)
+        found = ClaudeCodeRuntime().sandbox_problem(version)
+        assert found is None if problem is None else problem in str(found)
+
+    @pytest.mark.parametrize("runtime", ["aider", "codex"])
+    def test_sandbox_problem_says_another_runtime_ignores_the_setting(self, runtime: str) -> None:
+        from sova.ipc.runtime import create_runtime
+
+        assert "Claude Code only" in str(create_runtime(runtime).sandbox_problem("1.0.0"))
 
     async def test_spawn_with_inherited_mcp_servers_passes_neither_limit(self, tmp_path: Path) -> None:
         config = ProjectConfig(agent=AgentConfig(inherit_mcp_servers=True))
@@ -2160,7 +2272,7 @@ class TestClaudeCodeRuntime:
         assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in mock_exec.call_args.kwargs["env"]
 
     async def test_spawn_read_only_has_no_effect_on_argv_or_stdin(self, tmp_path: Path) -> None:
-        """Claude Code has no sandbox mechanism: read_only is accepted but changes nothing."""
+        """read_only stays advisory for Claude Code: agent.sandbox and *sandboxable* control its sandbox, not this."""
         from sova.ipc.runtime import _HEADLESS_PREAMBLE, ClaudeCodeRuntime
 
         mock_proc = AsyncMock()

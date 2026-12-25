@@ -21,6 +21,7 @@ from sova.utils.memory import (
     read_kernel_pressure,
     read_memory,
 )
+from tests.conftest import skip_in_agent_sandbox
 
 _GB = 1024**3
 
@@ -74,6 +75,7 @@ class TestReadKernelPressure:
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="the sysctl exists on macOS only")
+@skip_in_agent_sandbox("the memory pressure sysctl")
 def test_the_real_macos_call_answers_a_documented_level() -> None:
     assert read_kernel_pressure() is not KernelPressure.UNKNOWN
 

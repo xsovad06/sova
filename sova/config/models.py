@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Annotated, ClassVar, Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, ValidationInfo, field_validator, model_validator
+from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # The Claude CLI's moving aliases; a setting that must name a pinned model rejects them.
@@ -202,6 +202,8 @@ class AgentConfig(BaseSettings):
     env_passthrough: list[str] = Field(default_factory=list)
     # Claude Code only. Off: an agent loads no MCP server but the one mcp.atlassian configures.
     inherit_mcp_servers: bool = False
+    # Claude Code only. On: a step that neither commits nor needs the network runs in Claude Code's sandbox.
+    sandbox: bool = False
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_AGENT_")
 
@@ -1539,6 +1541,17 @@ class ProjectConfig(BaseSettings):
     Loaded from SOVA project settings (stored in the project database),
     with env var overrides (SOVA_ prefix).
     """
+
+    # Set by load_config() on a config built without the database. It travels with the object and its copies, unlike
+    # a later look at the loader's cache, which a concurrent load or invalidation can change.
+    _lacks_stored_settings: bool = PrivateAttr(False)
+
+    @property
+    def lacks_stored_settings(self) -> bool:
+        return self._lacks_stored_settings
+
+    def mark_stored_settings_missing(self) -> None:
+        self._lacks_stored_settings = True
 
     # Project settings
     github_repo: str = ""

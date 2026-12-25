@@ -79,6 +79,7 @@ class RearrangeCommitsStep(BaseStep):
     name = "rearrange_commits"
     TASK_TYPE = "rearrange_commits"
     requires_tools = True
+    agent_outside_sandbox = True  # the agent commits
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         log.info("step.rearrange_commits", branch=ctx.branch_name, base=ctx.base_branch)
