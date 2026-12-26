@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import time
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import psutil
@@ -133,6 +135,9 @@ class TestResourceSummary:
 # ---------------------------------------------------------------------------
 # ResourceCollector tests
 # ---------------------------------------------------------------------------
+
+
+_MEMORY = SimpleNamespace(rss=1024, vms=2048)
 
 
 def _make_mock_process(
@@ -495,6 +500,90 @@ class TestResourceCollector:
             collector = ResourceCollector(pid=123)
             collector.start()
             assert collector._task is None
+            assert (await collector.stop()).sample_count == 0
+
+    @pytest.mark.parametrize(
+        ("refused", "answers", "samples"),
+        [
+            pytest.param("memory_info", [psutil.AccessDenied(123)], 0, id="first sample"),
+            pytest.param("memory_info", [_MEMORY, _MEMORY, psutil.AccessDenied(123)], 2, id="after good samples"),
+            # start() makes the first create_time() read, the loop's pid-reuse check the second.
+            pytest.param("create_time", [1000.0, psutil.AccessDenied(123)], 0, id="pid-reuse check"),
+        ],
+    )
+    async def test_access_denied_while_sampling_ends_the_loop_and_logs_why(
+        self, refused: str, answers: list[Any], samples: int
+    ) -> None:
+        mock_proc = _make_mock_process()
+        getattr(mock_proc, refused).side_effect = answers
+
+        with patch("sova.monitoring.collector.psutil.Process", return_value=mock_proc), capture_logs() as logs:
+            collector = ResourceCollector(pid=123, interval=0.001)
+            collector.start()
+            assert collector._task is not None
+            # Awaited here, so an AccessDenied escaping the loop fails the test instead of only being logged.
+            await asyncio.wait_for(collector._task, timeout=5)
+            summary = await collector.stop()
+
+        assert summary.sample_count == samples
+        assert logs == [
+            {
+                "event": "collector.sampling_stopped",
+                "log_level": "warning",
+                "component": "monitoring.collector",
+                "pid": 123,
+                "reason": "access_denied",
+                "samples": samples,
+            }
+        ]
+
+    async def test_stop_reports_an_unexpected_sampling_error_and_keeps_the_samples(self) -> None:
+        mock_proc = _make_mock_process()
+        error = RuntimeError("psutil broke")
+        mock_proc.memory_info.side_effect = [_MEMORY, error]
+        unretrieved: list[dict[str, Any]] = []
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, context: unretrieved.append(context))
+
+        with patch("sova.monitoring.collector.psutil.Process", return_value=mock_proc), capture_logs() as logs:
+            collector = ResourceCollector(pid=123, interval=0.001)
+            collector.start()
+            assert collector._task is not None
+            await asyncio.wait({collector._task}, timeout=5)
+            summary = await collector.stop()
+            assert (await collector.stop()).sample_count == 1
+        gc.collect()  # asyncio reports an unretrieved exception when the task is finalized
+
+        assert summary.sample_count == 1
+        assert [(entry["event"], entry["exc_info"]) for entry in logs] == [("collector.sampling_failed", error)]
+        assert unretrieved == []
+
+    async def test_cancelling_stop_is_raised_to_its_caller(self) -> None:
+        with patch("sova.monitoring.collector.psutil.Process", return_value=_make_mock_process()):
+            collector = ResourceCollector(pid=123, interval=60)
+            collector.start()
+            await _wait_for_samples(collector, 1)
+            stopping = asyncio.create_task(collector.stop())
+            await asyncio.sleep(0)  # stop() is now waiting for the sampler
+            stopping.cancel()
+
+            with pytest.raises(asyncio.CancelledError):
+                await stopping
+            assert (await collector.stop()).sample_count == 1
+
+    async def test_a_cancelled_sampler_is_not_logged_as_a_sampling_error(self) -> None:
+        with (
+            patch("sova.monitoring.collector.psutil.Process", return_value=_make_mock_process()),
+            capture_logs() as logs,
+        ):
+            collector = ResourceCollector(pid=123, interval=60)
+            collector.start()
+            await _wait_for_samples(collector, 1)
+            assert collector._task is not None
+            collector._task.cancel()
+            await asyncio.wait({collector._task}, timeout=5)
+
+            assert (await collector.stop()).sample_count == 1
+        assert logs == []
 
     def test_rolling_aggregates_cover_full_period(self) -> None:
         """get_summary() uses rolling aggregates, not just the sample window."""
@@ -1329,6 +1418,33 @@ class TestLifecycleResourceIntegration:
                 ).scalar_one()
         assert row.sample_count == 5
         assert row.peak_cpu_percent == 60.0
+
+    async def test_a_run_whose_sampling_failed_before_the_first_sample_stores_no_summary(
+        self, session: AsyncSession
+    ) -> None:
+        """Zero peak memory and threads on the run page would read as measurements."""
+        from unittest.mock import MagicMock
+
+        from sova.dashboard.services.resource_service import get_resource_summary
+        from sova.monitoring.writer import ResourceWriter
+        from sova.runs.pool import AgentState
+        from sova.runs.resource import _finalize_resource_monitoring
+
+        await _create_run(session, 32)
+        mock_proc = _make_mock_process()
+        mock_proc.memory_info.side_effect = psutil.AccessDenied(123)
+        agent = AgentState(run_id=32, issue="1", role="developer", process=MagicMock(pid=123))
+        agent.resource_writer = ResourceWriter(project_dir=None, run_id=32)
+
+        with patch("sova.monitoring.collector.psutil.Process", return_value=mock_proc), capture_logs() as logs:
+            agent.resource_collector = ResourceCollector(pid=123, interval=0.001)
+            agent.resource_collector.start()
+            assert agent.resource_collector._task is not None
+            await asyncio.wait({agent.resource_collector._task}, timeout=5)  # stopped earlier, it would never sample
+            await _finalize_resource_monitoring(agent)
+
+        assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["collector.sampling_stopped"]
+        assert await get_resource_summary(session, 32) == {"run_id": 32, "summary": None}
 
     @pytest.mark.asyncio
     async def test_finalize_resource_monitoring_cancels_flush_task(self) -> None:

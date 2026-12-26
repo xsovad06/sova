@@ -84,6 +84,8 @@ def _spawn_harness(pa: ProjectAgents, spawn_direct: AsyncMock, *, run_ids: list[
         # which hangs the test past the suite timeout in CI.
         patch.object(agent_lifecycle, "_transition_to_in_progress", new_callable=AsyncMock),
         patch.object(agent_lifecycle, "_wait_and_finalize", new_callable=AsyncMock),
+        # The mock pids (1, 2) name real system processes, which a real sampler would read.
+        patch.object(agent_lifecycle, "_start_resource_monitoring"),
         patch("sova.runs.lifecycle.OutputWriter"),
     ):
         yield
