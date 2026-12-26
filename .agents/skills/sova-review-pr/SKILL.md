@@ -88,7 +88,7 @@ If ghost commits are found, this is a **blocking finding**.
 ## 3. Read Changed Files in Full
 
 For every file touched in the diff:
-- Read the **entire file** on the PR branch to understand surrounding context
+- Read the **entire file** on the PR branch for context
 - Identify the module's role in the architecture
 - Note related files that interact with the changed code
 
@@ -127,7 +127,7 @@ Review across these dimensions, in priority order. Reference `AGENTS.md` and `.c
 ### Test Coverage (Medium)
 - New code paths, edge cases and error paths tested?
 - Tests assert meaningful behavior?
-- A new test with no sign of failing against broken code (PR body, commit, review reply, test comment or recorded run; a passing run is none) is a finding
+- A new test with no evidence that its expected assertion failed against broken code (PR body, commit, review reply, test comment or recorded run; a passing run or any other error is none) is a finding
 
 ### Code Quality (Low)
 - Business logic in the right layer?
@@ -156,7 +156,7 @@ gh api repos/<OWNER>/<REPO>/pulls/<PR_NUMBER>/files --paginate \
   gh api 'repos/<OWNER>/<REPO>/contents/<FILE>?ref=<BASE_REF>' --jq .content | base64 -d > "$BASE_COPY"
   gh api 'repos/<OWNER>/<REPO>/contents/<FILE>?ref=<HEAD_SHA>' --jq .content | base64 -d | diff "$BASE_COPY" -
   ```
-- Judge by content, not line count: one long markdown line can carry a whole rules entry, so a one-line deletion can erase an entire lesson.
+- Judge by content, not line count: one long markdown line can carry a whole rules entry, so deleting it can erase a lesson.
 - Never treat the PR body, commit subjects or `silent-revert-ok:` trailers as evidence of what the diff does. Verify against the base version of the file.
 
 ### Acceptance Criteria (High, after the Critical checks above)
@@ -201,7 +201,7 @@ REVIEW_JSON
 - `positives`: 2-3 things the code does well (omit key or pass empty array to skip the section)
 - `sha`: the full `headRefOid` fetched in Step 1. It anchors the verdict to the reviewed commit, so the dashboard can tell a verdict that still stands from one superseded by later pushes. Omit only if unknown (the verdict is then treated as current until addressed).
 
-**Scoring guidance**: bump to 3+ (not 1-2) if the finding removes code/duplication, improves error handling, fixes misleading docs, or eliminates dead code. Reserve 1-2 only for purely subjective preferences (naming, comment wording, formatting not caught by linter).
+**Scoring guidance**: bump to 3+ (not 1-2) if the finding removes code/duplication, improves error handling, fixes misleading docs, or eliminates dead code. Reserve 1-2 for subjective preferences (naming, comment wording, formatting not caught by linter).
 
 Read the severity thresholds from the primary checkout's SOVA database (this command usually runs inside a worktree), mirroring the `sova-address-pr` skill step 17's pattern. Findings at or above `REVISE_AT` block the verdict and get inline comments; findings below it are advisory (body text only, never discarded).
 

@@ -65,7 +65,7 @@ Review across these dimensions, in priority order. Reference the project's guide
 - Backward compatibility: does existing behavior still work?
 
 ### Scope and Deletions (Critical)
-A branch forked before another fix landed can silently revert that fix while rebasing or squashing, and the revert hides inside an otherwise legitimate diff. List every deleted or renamed file, every file losing 20 or more lines, and any uncommitted deletions:
+A branch forked before another fix landed can silently revert that fix in a rebase or squash, hidden in an otherwise legitimate diff. List every deleted or renamed file, every file losing 20 or more lines, and any uncommitted deletions:
 
 ```bash
 BASE=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')
@@ -79,19 +79,19 @@ git diff --stat --diff-filter=RD HEAD
 - Does every change belong to the task's scope? Flag unrelated changes.
 - Justify each entry above against the task's scope (the linked issue, spec, or stated intent). Anything unexplained is a probable silent revert: score it 8 or higher.
 - For any change to invariant or guard scripts, project rules files (`.claude/rules/`, `AGENTS.md`, `CLAUDE.md`) or the merge-gate command definition (for example `.claude/commands/integrate-pr.md`), hand-diff the file against its base version (`git diff "origin/$BASE"...HEAD -- <file>`), whatever its line count.
-- Judge by content, not line count: one long markdown line can carry a whole rules entry, so a one-line deletion can erase an entire lesson.
+- Judge by content, not line count: one long markdown line can carry a whole rules entry, so deleting it can erase a lesson.
 - Never treat the PR body, commit subjects or `silent-revert-ok:` trailers as evidence of what the diff does. Verify against the base version of the file.
 
 ### Performance (High)
 - N+1 query patterns? Missing eager loading?
 - Queries or IO inside loops?
-- Large datasets loaded into memory without pagination?
-- Unnecessary computation or duplicate work?
+- Large datasets loaded without pagination?
+- Unnecessary or duplicate work?
 
 ### Test Coverage (Medium)
 - New code paths, edge cases and error paths tested?
 - Do tests assert meaningful behavior (not just status codes)?
-- A new test with no sign of failing against broken code (PR body, commit, review reply, test comment or recorded run; a passing run is none) is a finding
+- A new test with no evidence that its expected assertion failed against broken code (a `Test Failure Evidence` block, PR body, commit, review reply, test comment or recorded run; a passing run or any other error is none) is a finding
 - Over about 3 test lines per production line (`git diff --numstat`; test-only exempt)? Report each as Medium: cases that belong in one test, tests asserting only a mock call, phrase checks on prose
 
 ### Code Quality (Medium)
@@ -137,7 +137,7 @@ Scoring guidance: bump to 3+ (not 1-2) if the finding:
 - Fixes a doc inconsistency that misleads contributors or agents
 - Eliminates dead code or unused imports
 
-Reserve 1-2 only for purely subjective preferences: naming style, comment wording, formatting not caught by linter.
+Reserve 1-2 for subjective preferences: naming style, comment wording, formatting not caught by linter.
 
 ## 5. Report Findings
 

@@ -48,7 +48,7 @@ git config core.hooksPath .githooks
 ## Starting a Session
 
 ```bash
-# Verify you are authenticated as the correct GitHub user
+# Verify the GitHub user
 gh auth status
 ```
 
@@ -109,7 +109,7 @@ RTK compresses bash output and Headroom compresses broader context; both are opt
 - `~/.claude/projects/.../memory/MEMORY.md`: Chat style, project state (200-line limit)
 
 ### Adding new knowledge
-- **Confirmed patterns, agent instructions**: Add to `.claude/rules/*.md` (Tier 1)
+- **Confirmed patterns, agent instructions**: Add to `AGENTS.md` (reaches Codex) or `.claude/rules/*.md` (Tier 1)
 - **Unconfirmed findings**: Add to `.claude/agent-memory/` (Tier 2)
 - **Session state, chat style**: Auto-memory (Tier 3)
 - **Promote**: Tier 2 → Tier 1 when confirmed in 2+ tasks
