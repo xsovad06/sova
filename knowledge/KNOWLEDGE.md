@@ -87,6 +87,8 @@ A pattern belongs in Tier 1 when:
 - It's stable enough that changing it would be a deliberate decision
 - It would cause bugs or inconsistency if not followed
 
+An owner instruction that governs agent work goes straight to Tier 1: it needs no confirmation across sessions.
+
 ### Commands as Knowledge
 
 `.claude/commands/*.md` files serve two purposes:

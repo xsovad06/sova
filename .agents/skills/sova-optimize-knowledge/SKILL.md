@@ -32,7 +32,7 @@ find -L .claude/agent-memory -name "*.md" 2>/dev/null
 
 **Layer 4: Auto-memory** (user preferences, feedback, project state; skip if absent):
 ```bash
-# One directory per project, named after the primary checkout's path with "-" for each "/" and "."
+# One directory per project, named after the primary checkout's path with "-" for every character that is not a letter or digit
 find ~/.claude/projects/ -maxdepth 3 -name "MEMORY.md" -path "*/memory/*" 2>/dev/null
 # Then list all files in this project's directory only
 ```
@@ -45,7 +45,7 @@ ls ~/.claude/commands/*.md 2>/dev/null
 
 **Layer 6: Project instructions**:
 ```bash
-cat CLAUDE.md 2>/dev/null | head -5
+ls CLAUDE.md .claude/CLAUDE.md 2>/dev/null
 ```
 
 Read ALL discovered files. Skip binary files and files over 500 lines (summarize those instead).
