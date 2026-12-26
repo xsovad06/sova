@@ -28,6 +28,7 @@ from sova.core.context import BUDGET_STOP_RETRY_THRESHOLD, ExecutionContext
 from sova.core.full_check import CheckQueueTimeoutError, full_check_env, full_check_turn
 from sova.core.new_code_coverage import report_stamp
 from sova.core.steps._affected_files import FILES_HEADING, fit_files_block, unmentioned_entries, withhold_flagged
+from sova.core.steps._failure_evidence import extract_failure_evidence
 from sova.core.steps._spec_helpers import issue_criteria_for_prompt
 from sova.core.steps.base import (
     BaseStep,
@@ -929,6 +930,7 @@ class DevelopStep(BaseStep):
         # A retried attempt that returns early must not carry the previous attempt's warning or pass into the handoff.
         ctx.diff_size_warning = None
         ctx.develop_checks_passed = False
+        ctx.test_failure_evidence = ""
 
         await _ensure_task(ctx)
 
@@ -961,6 +963,8 @@ class DevelopStep(BaseStep):
                 return await self._initial_call_timeout_result(ctx, exc, initial_timeout)
             ctx.add_usage(result)
             ctx.session_id = result.session_id
+            ctx.test_failure_evidence = extract_failure_evidence(result)
+            log.info("step.develop.failure_evidence", reported=bool(ctx.test_failure_evidence))
 
             if result.cost_usd < 0.50:
                 if not await _has_any_change(ctx):

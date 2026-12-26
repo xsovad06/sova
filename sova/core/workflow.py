@@ -31,6 +31,7 @@ from sova.core.context import (
     ADDRESS_CYCLE_KEY,
     COMPLEXITY_KEY,
     SELF_REVIEW_HANDOFF_KEY,
+    TEST_FAILURE_EVIDENCE_KEY,
     ExecutionContext,
     TokenUsage,
 )
@@ -1294,6 +1295,10 @@ class WorkflowEngine:
         else:
             # A consumed handoff (the resumed review succeeded) must not stay in the stored assessment.
             assessment.pop(SELF_REVIEW_HANDOFF_KEY, None)
+        if self._ctx.test_failure_evidence:
+            assessment[TEST_FAILURE_EVIDENCE_KEY] = self._ctx.test_failure_evidence
+        else:
+            assessment.pop(TEST_FAILURE_EVIDENCE_KEY, None)
         return assessment
 
     async def _finalize_task_run(self) -> None:

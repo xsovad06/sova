@@ -16,6 +16,7 @@ from sova.core.context import ExecutionContext
 from sova.core.steps._pr_body import (
     _ISSUE_BODY_EXCERPT_LIMIT,
     _UNAVAILABLE,
+    add_evidence_to_body,
     compose_run_body,
     generate_pr_body_text,
     split_title_tail,
@@ -523,11 +524,25 @@ class CreatePRStep(BaseStep):
         log.info("step.create_pr.existing_found", pr=existing.number)
         ctx.pr_number = existing.number
         ctx.pr_url = existing.url
+        await self._add_evidence_to_adopted_pr(ctx, existing.number)
         try:
             await ctx.adapter.transition_state(ctx.issue_number, TaskState.IN_REVIEW)
         except Exception:  # noqa: BLE001 (adapter raises AdapterError/ValueError too; stay fail-open)
             log.warning("step.create_pr.tracker_update_failed", exc_info=True)
         return StepResult(success=True, summary=f"Adopted existing PR #{existing.number}")
+
+    @staticmethod
+    async def _add_evidence_to_adopted_pr(ctx: ExecutionContext, pr_number: int) -> None:
+        """An adopted PR gets no composed body, so write this run's test-failure evidence into it."""
+        if not ctx.test_failure_evidence:
+            return
+        try:
+            body = await git_ops.get_pr_body(pr_number, repo=ctx.repo, github_user=ctx.config.github_user)
+            await git_ops.update_pr_body(
+                pr_number, body=add_evidence_to_body(ctx, body), repo=ctx.repo, github_user=ctx.config.github_user
+            )
+        except Exception:  # noqa: BLE001 (advisory body update; adoption must not fail on it)
+            log.warning("step.create_pr.evidence_update_failed", pr=pr_number, exc_info=True)
 
     async def _try_adopt_from_error(self, ctx: ExecutionContext, error_msg: str) -> StepResult | None:
         """Parse 'already exists' error from gh CLI and adopt the existing PR."""
