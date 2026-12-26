@@ -97,31 +97,31 @@ def _spec_ctx(tmp_path: Path) -> MagicMock:
 
 class TestSpecContextCap:
     def test_oversized_spec_trimmed_keeping_head(self, tmp_path: Path) -> None:
-        from sova.core.steps.develop import _SPEC_CONTEXT_LIMIT, _load_spec_for_develop
+        from sova.core.steps.develop import _DEVELOP_SPEC_LIMIT, _load_spec_for_develop
 
-        _write_spec(tmp_path, "START" + "s" * (_SPEC_CONTEXT_LIMIT + 5000))
+        _write_spec(tmp_path, "START" + "s" * (_DEVELOP_SPEC_LIMIT + 5000))
         content, _ = _load_spec_for_develop(_spec_ctx(tmp_path))
         assert "START" in content
         assert TRUNCATION_MARKER in content
-        assert len(content) <= _SPEC_CONTEXT_LIMIT
+        assert len(content) <= _DEVELOP_SPEC_LIMIT
 
     def test_oversized_spec_keeps_open_questions(self, tmp_path: Path) -> None:
-        from sova.core.steps.develop import _SPEC_CONTEXT_LIMIT, _load_spec_for_develop
+        from sova.core.steps.develop import _DEVELOP_SPEC_LIMIT, _load_spec_for_develop
 
-        _write_spec(tmp_path, "START" + "s" * (_SPEC_CONTEXT_LIMIT + 5000), questions="DECISION: use sqlite")
+        _write_spec(tmp_path, "START" + "s" * (_DEVELOP_SPEC_LIMIT + 5000), questions="DECISION: use sqlite")
         content, _ = _load_spec_for_develop(_spec_ctx(tmp_path))
         assert "START" in content
         assert TRUNCATION_MARKER in content
         assert content.endswith("DECISION: use sqlite")
-        assert len(content) <= _SPEC_CONTEXT_LIMIT
+        assert len(content) <= _DEVELOP_SPEC_LIMIT
 
     def test_oversized_open_questions_capped(self, tmp_path: Path) -> None:
-        from sova.core.steps.develop import _SPEC_CONTEXT_LIMIT, _load_spec_for_develop
+        from sova.core.steps.develop import _DEVELOP_SPEC_LIMIT, _load_spec_for_develop
 
-        _write_spec(tmp_path, "START plan", questions="q" * (_SPEC_CONTEXT_LIMIT * 2))
+        _write_spec(tmp_path, "START plan", questions="q" * (_DEVELOP_SPEC_LIMIT * 2))
         content, _ = _load_spec_for_develop(_spec_ctx(tmp_path))
         assert "START plan" in content
-        assert len(content) <= _SPEC_CONTEXT_LIMIT
+        assert len(content) <= _DEVELOP_SPEC_LIMIT
 
     def test_open_questions_over_own_cap_kept_whole_when_context_fits(self) -> None:
         from sova.core.steps.develop import _SPEC_QUESTIONS_LIMIT, _cap_spec_context
@@ -141,9 +141,9 @@ class TestSpecContextCap:
 
     def test_caveat_survives_trim(self, tmp_path: Path) -> None:
         from sova.core.spec_utils import SpecFreshness, spec_freshness_caveat
-        from sova.core.steps.develop import _SPEC_CONTEXT_LIMIT, _load_spec_for_develop
+        from sova.core.steps.develop import _DEVELOP_SPEC_LIMIT, _load_spec_for_develop
 
-        _write_spec(tmp_path, "s" * (_SPEC_CONTEXT_LIMIT + 5000))
+        _write_spec(tmp_path, "s" * (_DEVELOP_SPEC_LIMIT + 5000))
         ctx = _spec_ctx(tmp_path)
         ctx.task = None
         content, note = _load_spec_for_develop(ctx)

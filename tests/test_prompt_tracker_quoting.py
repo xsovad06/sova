@@ -130,6 +130,12 @@ def _research() -> str:
     return build_runtime_research_prompt("42", TITLE, BODY)
 
 
+def _develop_affected_files() -> str:
+    from sova.core.steps._affected_files import fit_files_block, unmentioned_entries
+
+    return fit_files_block(unmentioned_entries(f"## Research\n\n### Affected Files\n\n- `a.py`: {BODY}", ""), 5_000)
+
+
 BUILDERS: dict[str, Callable[[], str]] = {
     "triage_assessment": _triage_assessment,
     "triage_assess_and_enrich": _triage_assess_and_enrich,
@@ -144,6 +150,7 @@ BUILDERS: dict[str, Callable[[], str]] = {
     "review": _review,
     "panel_review": _panel_review,
     "research": _research,
+    "develop_affected_files": _develop_affected_files,
 }
 
 
@@ -183,6 +190,7 @@ COVERAGE: dict[str, tuple[str, ...] | str] = {
 # Tracker text gathered in one module and sent to a model from another, which the module scan cannot see.
 INDIRECT: dict[str, tuple[str, ...]] = {
     "sova/core/steps/scan_project.py": ("planner_scan",),  # its summary is generate_tasks.py's prompt input
+    "sova/core/steps/_affected_files.py": ("develop_affected_files",),  # part of develop.py's spec context
 }
 
 _MODEL_CALLS = frozenset(

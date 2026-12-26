@@ -27,6 +27,7 @@ from sova.core.check_cache import record_result, recorded_report_stamp, snapshot
 from sova.core.context import BUDGET_STOP_RETRY_THRESHOLD, ExecutionContext
 from sova.core.full_check import CheckQueueTimeoutError, full_check_env, full_check_turn
 from sova.core.new_code_coverage import report_stamp
+from sova.core.steps._affected_files import FILES_HEADING, fit_files_block, unmentioned_entries, withhold_flagged
 from sova.core.steps._spec_helpers import issue_criteria_for_prompt
 from sova.core.steps.base import (
     BaseStep,
@@ -47,6 +48,7 @@ from sova.llm.errors import (
     format_develop_llm_timeout,
     format_fix_llm_failure,
 )
+from sova.llm.guard import guard_hit
 from sova.llm.payload import TRUNCATION_MARKER, trim_payload
 from sova.utils.issue_criteria import DEVELOP_PURPOSE
 from sova.utils.logging import get_logger
@@ -85,33 +87,53 @@ async def _ensure_task(ctx: ExecutionContext) -> None:
         log.warning("step.develop.task_fetch_failed", issue=ctx.issue_number, exc_info=True)
 
 
-# Cap on the approved-spec context injected into the /develop arguments.
+# Cap on the issue context injected into the /develop arguments when there is no approved spec.
 _SPEC_CONTEXT_LIMIT = 12_000
-# Share of the cap an Open Questions section may claim, so a pathological one cannot crowd out the Solution.
-_SPEC_QUESTIONS_LIMIT = _SPEC_CONTEXT_LIMIT // 4
+# Cap on the approved-spec context, research file list included.
+_DEVELOP_SPEC_LIMIT = 20_000
+# The least an Open Questions section keeps when it cannot fit the cap even on its own.
+_SPEC_QUESTIONS_LIMIT = _DEVELOP_SPEC_LIMIT // 4
 # Most recent issue comments handed to /develop inline; older ones stay on the tracker.
 _MAX_INLINE_COMMENTS = 10
+_DEVELOP_COMMAND = "/develop"
 # Step summary for every failed develop run.
 _DEVELOPMENT_FAILED = "Development failed"
 
 
-def _cap_spec_context(body: str, questions: str) -> str:
-    """Join *body* and *questions* within ``_SPEC_CONTEXT_LIMIT``, trimming *body* first.
+def _join(*parts: str) -> str:
+    return "\n\n".join(part for part in parts if part)
 
-    Open Questions holds the user's recorded decisions (``write_answers()``) and the agent cannot
-    re-fetch them, so when the whole context fits nothing is trimmed. Only an oversized context caps
-    the questions at ``_SPEC_QUESTIONS_LIMIT`` and lets the head-kept *body* give way. ``trim_payload``
-    adds its marker on top of the limit, so the marker (and its newline) is reserved to keep the
-    result within the cap.
+
+def _cap_spec_context(head: str, questions: str, *, plan: str = "", tail: str = "", caveat: str = "") -> str:
+    """Join the spec parts in reading order within ``_DEVELOP_SPEC_LIMIT``.
+
+    *tail* gives way first, then *head*, then the end of *plan*. Open Questions holds the user's recorded
+    decisions (``write_answers()``), which the agent cannot re-fetch, so it is cut only when it cannot fit, and
+    then only to the room the other parts leave (``_SPEC_QUESTIONS_LIMIT`` at least).
     """
-    separator = "\n\n" if body and questions else ""
-    if len(body) + len(separator) + len(questions) <= _SPEC_CONTEXT_LIMIT:
-        return f"{body}{separator}{questions}"
-    questions = trim_payload(questions, _SPEC_QUESTIONS_LIMIT, label="develop_spec_questions", keep="head")
-    separator = "\n\n" if body and questions else ""
+    joined = _join(caveat, head, plan, tail, questions)
+    if len(joined) <= _DEVELOP_SPEC_LIMIT:
+        return joined
+    # Each trim adds a marker on a new line, and up to five parts are joined by blank lines.
     marker_overhead = len(TRUNCATION_MARKER) + 1
-    body_budget = _SPEC_CONTEXT_LIMIT - len(separator) - len(questions) - marker_overhead
-    return f"{trim_payload(body, body_budget, label='develop_spec_context', keep='head')}{separator}{questions}"
+    reserved = len(caveat) + 4 * 2 + 2 * marker_overhead
+    if len(questions) > _DEVELOP_SPEC_LIMIT - reserved:
+        spare = _DEVELOP_SPEC_LIMIT - reserved - marker_overhead - len(head) - len(plan) - len(tail)
+        kept = max(_SPEC_QUESTIONS_LIMIT, spare)
+        questions = trim_payload(questions, kept, label="develop_spec_questions", keep="head")
+    room = _DEVELOP_SPEC_LIMIT - reserved - len(questions)
+    others_room = room - len(plan)
+    if others_room <= 0:
+        if len(plan) > room:
+            log.warning("step.develop.spec_plan_truncated", plan_chars=len(plan), kept_chars=max(room, 0))
+            plan = trim_payload(plan, max(room, 0), label="develop_spec_plan", keep="head")
+        return _join(caveat, TRUNCATION_MARKER if head or tail else "", plan, questions)
+    if len(head) >= others_room:
+        head = trim_payload(head, others_room, label="develop_spec_context", keep="head")
+        tail = TRUNCATION_MARKER if tail else ""
+    else:
+        tail = trim_payload(tail, others_room - len(head), label="develop_spec_context", keep="head")
+    return _join(caveat, head, plan, tail, questions)
 
 
 def _fit_issue_body(body: str, budget: int) -> tuple[str, bool]:
@@ -209,12 +231,27 @@ def _read_approved_spec(ctx: ExecutionContext) -> dict | None:
     return spec_data
 
 
-def _load_spec_for_develop(ctx: ExecutionContext, spec_data: object = _READ_SPEC) -> tuple[str, str]:
+def _research_files_block(ctx: ExecutionContext, sections: str, budget: int) -> str:
+    """Return the research files the spec *sections* do not name, quoted within *budget* characters, or ""."""
+    body = getattr(ctx.task, "body", None)
+    if not isinstance(body, str) or not body.strip():
+        log.info("step.develop.affected_files_no_body", issue=ctx.issue_number)
+        return ""
+    try:
+        return fit_files_block(withhold_flagged(unmentioned_entries(body, sections), ctx.config.security), budget)
+    except Exception:  # noqa: BLE001 (the file list is optional: a failure here must not cost the run its spec)
+        log.warning("step.develop.affected_files_failed", issue=ctx.issue_number, exc_info=True)
+        return ""
+
+
+def _load_spec_for_develop(
+    ctx: ExecutionContext, spec_data: object = _READ_SPEC, *, research_files: bool = True
+) -> tuple[str, str]:
     """Load approved spec sections as compressed context for the develop step.
 
     ``spec_data`` is the already-read approved spec from ``_read_approved_spec`` (None when there is none);
     left at its default, the spec is read here. Passing it lets one read feed both the context and the drift
-    check, so they describe the same content.
+    check, so they describe the same content. ``research_files=False`` leaves out the optional research file list.
 
     Returns ``(content, note)``. ``content`` is the spec content string, or
     empty string if no approved spec exists. ``note`` is empty when the spec
@@ -230,7 +267,13 @@ def _load_spec_for_develop(ctx: ExecutionContext, spec_data: object = _READ_SPEC
     """
     try:
         from sova.core.spec_utils import SpecFreshness, check_spec_freshness, read_spec, spec_freshness_caveat
-        from sova.core.steps._spec_helpers import DEVELOP_SECTIONS, SECTION_OPEN_QUESTIONS, extract_sections_from_text
+        from sova.core.steps._spec_helpers import (
+            DEVELOP_SECTIONS,
+            SECTION_IMPLEMENTATION_PLAN,
+            SECTION_OPEN_QUESTIONS,
+            SECTION_SOLUTION,
+            extract_sections_from_text,
+        )
 
         if spec_data is _READ_SPEC:
             spec_data = read_spec(ctx.issue_number, ctx.project_dir)
@@ -241,13 +284,16 @@ def _load_spec_for_develop(ctx: ExecutionContext, spec_data: object = _READ_SPEC
         if not raw_content:
             return "", ""
 
-        content = extract_sections_from_text(
-            raw_content, tuple(h for h in DEVELOP_SECTIONS if h != SECTION_OPEN_QUESTIONS)
-        )
+        head = extract_sections_from_text(raw_content, (SECTION_SOLUTION,))
+        plan = extract_sections_from_text(raw_content, (SECTION_IMPLEMENTATION_PLAN,))
+        apart = (SECTION_SOLUTION, SECTION_IMPLEMENTATION_PLAN, SECTION_OPEN_QUESTIONS)
+        tail = extract_sections_from_text(raw_content, tuple(h for h in DEVELOP_SECTIONS if h not in apart))
         questions = extract_sections_from_text(raw_content, (SECTION_OPEN_QUESTIONS,))
-        if not content and not questions:
+        sections = _join(head, plan, tail, questions)
+        if not sections:
             return "", ""
         note = ""
+        caveat = ""
         freshness = check_spec_freshness(raw_content, ctx.task)
         if freshness is not SpecFreshness.CURRENT:
             log.warning(
@@ -257,12 +303,13 @@ def _load_spec_for_develop(ctx: ExecutionContext, spec_data: object = _READ_SPEC
                 freshness=freshness.value,
             )
             caveat = spec_freshness_caveat(freshness)
-            content = f"{caveat}\n\n{content}"
             note = f"spec may not reflect the current issue ({freshness.value})"
 
-        # Backstop for outlier specs, applied after the caveat so the cap covers the whole context.
-        # Keeps the head because the caveat and the Solution section come first.
-        content = _cap_spec_context(content, questions)
+        content = _cap_spec_context(head, questions, plan=plan, tail=tail, caveat=caveat)
+        if research_files:
+            # Measured on the uncut sections, so a spec that had to be cut never makes room for the file list.
+            budget = _DEVELOP_SPEC_LIMIT - len(_join(caveat, sections)) - 2
+            content = _join(content, _research_files_block(ctx, sections, budget))
 
         log.info(
             "step.develop.spec_compression",
@@ -824,6 +871,20 @@ async def _has_any_change(ctx: ExecutionContext) -> bool:
     )
 
 
+def _spec_args(ctx: ExecutionContext, spec_context: str, drift_caveat: str) -> str:
+    return (
+        f"{ctx.issue_number}\n\n"
+        "## Spec Context (use as primary task context: do NOT re-fetch the issue body)\n\n"
+        f"{_join(drift_caveat, spec_context)}"
+        f"{issue_criteria_for_prompt(ctx, purpose=DEVELOP_PURPOSE)}"
+    )
+
+
+def _trips_guard(ctx: ExecutionContext, args: str) -> bool:
+    """True when the prompt guard would reject ``/develop`` with *args*, scanned as ``dispatch_command()`` does."""
+    return guard_hit(f"{_DEVELOP_COMMAND} {args}", security=ctx.config.security) is not None
+
+
 async def _build_develop_args(ctx: ExecutionContext) -> tuple[str, str]:
     """Build the ``/develop`` arguments and return them with the spec note ("" when no spec was used).
 
@@ -835,14 +896,14 @@ async def _build_develop_args(ctx: ExecutionContext) -> tuple[str, str]:
     spec_context, spec_note = _load_spec_for_develop(ctx, spec_data)
     if spec_context:
         drift_caveat = await _spec_drift_caveat(ctx, spec_data)
-        if drift_caveat:
-            spec_context = f"{drift_caveat}\n\n{spec_context}"
-        args = (
-            f"{ctx.issue_number}\n\n"
-            "## Spec Context (use as primary task context: do NOT re-fetch the issue body)\n\n"
-            f"{spec_context}"
-            f"{issue_criteria_for_prompt(ctx, purpose=DEVELOP_PURPOSE)}"
-        )
+        args = _spec_args(ctx, spec_context, drift_caveat)
+        # Entries that pass the guard one by one can still trip it together or with the text around them.
+        if FILES_HEADING in spec_context and _trips_guard(ctx, args):
+            spec_only, _ = _load_spec_for_develop(ctx, spec_data, research_files=False)
+            spec_only_args = _spec_args(ctx, spec_only, drift_caveat)
+            if not _trips_guard(ctx, spec_only_args):
+                log.warning("step.develop.affected_files_withheld", issue=ctx.issue_number)
+                args = spec_only_args
         return args, spec_note
     issue_context = await _issue_context_for_develop(ctx)
     if issue_context:
@@ -886,7 +947,7 @@ class DevelopStep(BaseStep):
             try:
                 result = await dispatch_command(
                     self,
-                    "/develop",
+                    _DEVELOP_COMMAND,
                     args=args,
                     model=ctx.resolved_model or ctx.config.agent.model,
                     fallback_model=ctx.get_cli_fallback_model(),

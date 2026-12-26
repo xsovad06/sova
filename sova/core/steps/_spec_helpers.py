@@ -19,6 +19,7 @@ log = get_logger(component="step.spec_helpers")
 # Section heading constants: single source of truth for spec provenance threading
 SECTION_OPEN_QUESTIONS = "Open Questions"
 SECTION_SOLUTION = "Solution"
+SECTION_IMPLEMENTATION_PLAN = "Implementation Plan"
 SECTION_EDGE_CASES = "Edge Cases"
 SECTION_DESIGN_DECISIONS = "Design Decisions"
 SECTION_SCOPE_BOUNDARIES = "Scope Boundaries"
@@ -41,6 +42,7 @@ def issue_criteria_for_prompt(ctx: ExecutionContext, *, purpose: str) -> str:
 SPEC_PLAN_SECTIONS = (SECTION_SOLUTION, SECTION_DESIGN_DECISIONS)
 DEVELOP_SECTIONS = (
     SECTION_SOLUTION,
+    SECTION_IMPLEMENTATION_PLAN,
     SECTION_EDGE_CASES,
     SECTION_DESIGN_DECISIONS,
     SECTION_SCOPE_BOUNDARIES,
