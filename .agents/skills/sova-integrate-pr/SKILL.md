@@ -212,7 +212,7 @@ echo "::sova-phase::ci-wait"
 sova pr wait-ci <PR_NUMBER>
 ```
 
-It reads the checks of the PR's head SHA. With `ci.full_suite_label` set and missing on the PR, it adds that label, and only the runs this starts decide, a workflow without a required check in full. When the base branch's rulesets name required checks, those names plus the ones `gh pr checks --required` reports decide: every one must register as `pass` or `skipping`, and other checks (review bots) never block. With no ruleset names, every check decides.
+It reads the checks of the PR's head SHA. With `ci.full_suite_label` set and missing on the PR, it adds that label, and only the runs this starts decide, a workflow without a required check in full; if path filters skip every changed file, no run is due. When the base branch's rulesets name required checks, those names plus the ones `gh pr checks --required` reports decide: every one must register as `pass` or `skipping`, and other checks (review bots) never block. With no ruleset names, every check decides.
 
 - **`CI PASSED`** or **`NO CI TRIGGERED`** with no `missing` line (say so): `<GATED_SHA>` is the `GATE_PASS` head, else this line's head (gate skipped), never a fresh lookup. Run `sova pr change-requests <PR_NUMBER> --head <GATED_SHA>`; it dismisses stale bot change requests (earlier commit, that bot has no open finding) only if nothing else blocks and CI passed or never ran. `NO_CHANGE_REQUESTS`, `STALE_DISMISSED` (report): Phase 5. `CHANGES_REQUESTED`: stop, hand off to the `sova-address-pr` skill. `HEAD_CHANGED`: re-run from Phase 1. `CI_NOT_PASSED`, `DISMISS_FAILED`: stop.
 - **`NO CI TRIGGERED`** after a `missing` line: stop and report it as for `CI PENDING`.
