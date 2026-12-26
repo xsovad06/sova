@@ -8,13 +8,14 @@ routes and the boundary between proposing and executing.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from sqlalchemy import func, select
 
 from sova.dashboard.services import conversation_proposals as svc_proposals
@@ -177,19 +178,18 @@ class TestPropose:
                 await gate.wait()  # a tracker search that takes its time
             return await real_propose(kind, params, reason, ctx)
 
+        slow_post = client.post(f"/api/conversations/{first_cid}/proposals", json={**_START, "params": {"issue": 1}})
         with patch.object(svc_proposals, "propose_action", gated):
-            slow = asyncio.create_task(
-                client.post(f"/api/conversations/{first_cid}/proposals", json={**_START, "params": {"issue": 1}})
-            )
-            await asyncio.sleep(0.05)
-            other = await asyncio.wait_for(
-                client.post(f"/api/conversations/{second_cid}/proposals", json={**_START, "params": {"issue": 2}}),
-                timeout=5,
-            )
-            assert other.status_code == 200, other.text
-            assert not slow.done()
-            gate.set()
-            assert (await slow).status_code == 200
+            async with _in_background(slow_post, release=gate) as slow:
+                await asyncio.sleep(0.05)
+                other = await asyncio.wait_for(
+                    client.post(f"/api/conversations/{second_cid}/proposals", json={**_START, "params": {"issue": 2}}),
+                    timeout=5,
+                )
+                assert other.status_code == 200, other.text
+                assert not slow.done()
+                gate.set()
+                assert (await slow).status_code == 200
 
     async def test_one_turn_proposes_at_most_the_cap(self, client: AsyncClient) -> None:
         from sova.dashboard.services.conversation_proposals import MAX_PROPOSALS_PER_TURN
@@ -363,25 +363,31 @@ class TestConfirm:
         self, client: AsyncClient, started: Any, github_user_octo: None
     ) -> None:
         cid, proposal = await _proposed(client)
+        entered = asyncio.Event()
         release = asyncio.Event()
 
         async def slow_start(*_a: Any, **_kw: Any) -> dict:
+            entered.set()
             await release.wait()
             return {"status": "started", "run_id": 9}
 
         started.side_effect = slow_start
-        confirm = asyncio.create_task(_confirm(client, cid, proposal))
-        row = await _wait_for_status(proposal["id"], "executing")
-        # The claim itself records the audit, so a restart while the action runs still knows who confirmed it.
-        assert row.decided_by == "octo"
-        assert row.decided_at is not None
+        async with _in_background(_confirm(client, cid, proposal), release=release) as confirm:
+            await _wait_until_entered(entered, confirm)
+            async with await get_session() as session:
+                row = await session.get(ConversationProposal, proposal["id"])
+            assert row is not None
+            assert row.status == "executing"
+            # The claim itself records the audit, so a restart while the action runs still knows who confirmed it.
+            assert row.decided_by == "octo"
+            assert row.decided_at is not None
 
-        refused = await client.delete(f"/api/conversations/{cid}")
+            refused = await client.delete(f"/api/conversations/{cid}")
 
-        assert refused.status_code == 409
-        assert "still running" in refused.json()["detail"]
-        release.set()
-        assert (await confirm).json()["proposal"]["status"] == "executed"
+            assert refused.status_code == 409
+            assert "still running" in refused.json()["detail"]
+            release.set()
+            assert (await confirm).json()["proposal"]["status"] == "executed"
         stored = (await client.get(f"/api/conversations/{cid}")).json()["proposals"]
         assert [(p["status"], p["decided_by"]) for p in stored] == [("executed", "octo")]
         assert (await client.delete(f"/api/conversations/{cid}")).json() == {"deleted": True}
@@ -582,14 +588,42 @@ class TestRestart:
         assert "check the state" in stored["outcome"]
 
 
-async def _wait_for_status(proposal_id: int, status: str) -> ConversationProposal:
-    for _ in range(300):
-        async with await get_session() as session:
-            row = await session.get(ConversationProposal, proposal_id)
-            if row is not None and row.status == status:
-                return row
-        await asyncio.sleep(0.01)
-    raise AssertionError(f"proposal {proposal_id} never reached {status}")
+@asynccontextmanager
+async def _in_background(
+    request: Coroutine[Any, Any, Response], *, release: asyncio.Event
+) -> AsyncIterator[asyncio.Task[Response]]:
+    """Run *request*, which waits on *release*, as a task that has ended when the block is left, however it is left.
+
+    A task outliving its test would keep the worker's shared database connection busy for every later test.
+    """
+    task = asyncio.create_task(request)
+    try:
+        yield task
+    finally:
+        release.set()
+        await asyncio.wait({task}, timeout=5)
+        task.cancel()
+        # The block's own error is the one to report; whatever the task raised is collected, not raised over it.
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _wait_until_entered(entered: asyncio.Event, confirm: asyncio.Task[Response]) -> None:
+    """Return once *entered* is set; fails at once, with the reason, when *confirm* ends before that.
+
+    Waits without querying: every session shares one connection, so a read's closing rollback could undo the claim
+    *confirm* has not committed yet.
+    """
+    waiter = asyncio.create_task(entered.wait())
+    try:
+        done, _ = await asyncio.wait({waiter, confirm}, timeout=30, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        waiter.cancel()
+    if waiter in done:
+        return
+    if confirm in done:
+        answer = confirm.result()
+        raise AssertionError(f"confirm answered {answer.status_code} without starting the action: {answer.text}")
+    raise AssertionError("confirm never started the action")
 
 
 async def _settle() -> None:

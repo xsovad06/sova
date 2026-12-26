@@ -22,9 +22,12 @@ pytest invocation) while still asserting the real cross-test behavior.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
+import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import func, select
@@ -146,6 +149,114 @@ class TestSelfHealAfterEngineDisposal:
 
         await reset_shared_db_rows(engine, factory, url, monkeypatch)
 
+        assert await _task_run_count() == 0
+
+
+async def _leave_lock(lock: asyncio.Lock, *, held: bool, contended: bool) -> None:
+    """Leave *lock* as a test does when its event loop closes around a task using the connection."""
+    await lock.acquire()
+    if contended:  # what binds a lock to the running loop
+        waiter = asyncio.create_task(lock.acquire())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        await asyncio.wait({waiter})
+    if not held:
+        lock.release()
+
+
+def _future_of_a_closed_loop() -> asyncio.Future[Any]:
+    loop = asyncio.new_event_loop()
+    future = loop.create_future()
+    loop.close()
+    return future
+
+
+async def _raw_connection(engine: Any) -> Any:
+    async with engine.connect() as conn:
+        return (await conn.get_raw_connection()).dbapi_connection
+
+
+class TestRecoveryFromAnAbandonedQuery:
+    """A task that outlives its test can leave the shared connection's execute lock held or bound to a closed loop."""
+
+    @pytest.mark.parametrize(
+        ("held", "contended"),
+        [
+            pytest.param(True, False, id="held, so a query waits forever"),
+            pytest.param(True, True, id="held and bound to a closed loop"),
+            pytest.param(False, True, id="released but bound to a closed loop"),
+            pytest.param(False, False, id="healthy"),
+        ],
+    )
+    async def test_the_next_sweep_leaves_a_usable_connection_and_replaces_only_a_held_one(
+        self,
+        _shared_test_db_engine: tuple,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        held: bool,
+        contended: bool,
+    ) -> None:
+        engine, factory, url = _shared_test_db_engine
+        before = await _raw_connection(engine)
+        await asyncio.to_thread(asyncio.run, _leave_lock(before._execute_mutex, held=held, contended=contended))
+
+        await asyncio.wait_for(reset_shared_db_rows(engine, factory, url, monkeypatch), timeout=10)
+
+        assert (await _raw_connection(engine) is not before) == held
+        assert any("replacing its connection" in message for message in caplog.messages) == held
+        # Two queries at once: a lock bound to another loop fails only when it is contended.
+        assert await asyncio.gather(_task_run_count(), _task_run_count()) == [0, 0]
+
+    async def test_a_dead_worker_thread_is_replaced_though_the_lock_is_free(
+        self, _shared_test_db_engine: tuple, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine, factory, url = _shared_test_db_engine
+        driver = (await _raw_connection(engine)).driver_connection
+        monkeypatch.setattr(threading, "excepthook", lambda _args: None)  # the thread's death is the premise here
+        driver._tx.put_nowait((_future_of_a_closed_loop(), driver._connection.rollback))
+        await asyncio.to_thread(driver._thread.join, 10)
+
+        await asyncio.wait_for(reset_shared_db_rows(engine, factory, url, monkeypatch), timeout=10)
+
+        assert await _task_run_count() == 0
+
+    @pytest.mark.parametrize(
+        ("lock_held", "reports_to_a_closed_loop"),
+        [
+            pytest.param(True, False, id="query with nothing to report"),
+            pytest.param(True, True, id="query reporting to a closed loop"),
+            pytest.param(False, True, id="commit reporting to a closed loop"),
+        ],
+    )
+    async def test_a_worker_thread_that_is_still_busy_is_not_waited_for(
+        self,
+        _shared_test_db_engine: tuple,
+        monkeypatch: pytest.MonkeyPatch,
+        lock_held: bool,
+        reports_to_a_closed_loop: bool,
+    ) -> None:
+        engine, factory, url = _shared_test_db_engine
+        abandoned = await _raw_connection(engine)
+        driver = abandoned.driver_connection
+        worker_errors: list[type[BaseException]] = []
+        monkeypatch.setattr(threading, "excepthook", lambda args: worker_errors.append(args.exc_type))
+        work_done = threading.Event()
+        driver._tx.put_nowait((_future_of_a_closed_loop() if reports_to_a_closed_loop else None, work_done.wait))
+        if lock_held:
+            await abandoned._execute_mutex.acquire()
+
+        try:
+            await asyncio.wait_for(reset_shared_db_rows(engine, factory, url, monkeypatch), timeout=10)
+            assert driver._thread.is_alive()
+            assert await _raw_connection(engine) is not abandoned
+            assert await _task_run_count() == 0
+        finally:
+            work_done.set()
+        await asyncio.to_thread(driver._thread.join, 10)
+        assert not driver._thread.is_alive()
+        # With nothing to report the worker goes on to close its connection; a late report kills it before that.
+        assert worker_errors == ([RuntimeError] if reports_to_a_closed_loop else [])
+        assert (driver._connection is None) == (not reports_to_a_closed_loop)
         assert await _task_run_count() == 0
 
 

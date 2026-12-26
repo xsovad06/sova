@@ -25,6 +25,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import types
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
@@ -1686,6 +1687,7 @@ async def reset_shared_db_rows(engine: Any, factory: Any, url: str, monkeypatch:
     _dbs._engine = engine
     _dbs._session_factory = factory
     _dbs._engines[url] = (engine, factory)
+    await _free_shared_connection(engine)
 
     # No ``await drain_feed_persist()`` here: this runs as fixture *setup*, before
     # the test body, so it could only ever drain tasks left over from the
@@ -1699,23 +1701,52 @@ async def reset_shared_db_rows(engine: Any, factory: Any, url: str, monkeypatch:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
         await _delete_all_rows()
-    await _unbind_connection_mutex(engine)
 
 
-async def _unbind_connection_mutex(engine: Any) -> None:
-    """Give the shared connection a fresh ``asyncio.Lock`` so no earlier test's event loop owns it.
+# Connections given up on. Kept referenced: one whose worker thread died never closes, and collecting it would raise a
+# ResourceWarning in whichever test is running.
+_abandoned_connections: list[Any] = []
 
-    SQLAlchemy's asyncio adapter serializes statements on one connection through
-    ``_execute_mutex``, and an ``asyncio.Lock`` binds to the running loop the first time
-    two coroutines contend for it. Every test runs on its own loop but this engine keeps
-    one connection for the whole worker, so a test that runs queries concurrently
-    (``retrieve_relevant()`` gathers its tier searches) binds the lock to its loop, and the
-    next test that contends fails with "is bound to a different event loop". No coroutine
-    holds the lock during fixture setup, so replacing it here is safe.
+
+async def _serves_its_queue(driver: Any) -> bool:
+    """Whether *driver*'s worker thread gets through what is queued: a live one may be about to die on its report."""
+    if not driver._thread.is_alive():
+        return False
+    reached = threading.Event()
+    driver._tx.put_nowait((None, reached.set))
+    return await asyncio.to_thread(reached.wait, 1)
+
+
+async def _free_shared_connection(engine: Any) -> None:
+    """Make the shared connection usable from this test's event loop, replacing it when an earlier test holds it.
+
+    SQLAlchemy's asyncio adapter serializes statements on one connection through ``_execute_mutex``, and an
+    ``asyncio.Lock`` binds to the running loop the first time two coroutines contend for it. Every test runs on its
+    own loop but this engine keeps one connection for the whole worker, so a test that runs queries concurrently
+    (``retrieve_relevant()`` gathers its tier searches) binds the lock to its loop, and the next test that contends
+    fails with "is bound to a different event loop". A lock nobody holds is therefore replaced on every test.
+
+    A lock still held belongs to a task the previous test abandoned with a statement in flight (issue #1760). Its
+    loop is closed, so it can be neither awaited nor cancelled, and the connection goes with it: ``close=False``
+    drops the pool without waiting for the old worker thread, and the sweep recreates the lost in-memory schema.
+    A commit or rollback takes no lock, so one abandoned in flight shows only as a worker thread that dies reporting
+    to the closed loop, maybe not before this check; a query on that connection would wait forever.
     """
-    async with engine.connect() as conn:
-        raw = await conn.get_raw_connection()
-        raw.dbapi_connection._execute_mutex = asyncio.Lock()
+    record = engine.pool.__dict__.get("connection")  # reading StaticPool.connection would open one
+    connection = record.dbapi_connection if record is not None else None
+    if connection is None:
+        return
+    driver = connection.driver_connection
+    if not connection._execute_mutex.locked() and await _serves_its_queue(driver):
+        connection._execute_mutex = asyncio.Lock()
+        return
+    logging.getLogger(__name__).warning(
+        "An earlier test left a query running on the shared test database; replacing its connection"
+    )
+    _abandoned_connections.append(driver)
+    await engine.dispose(close=False)
+    # stop() reports to the calling thread's event loop if it has one; a late report to a closed loop raises.
+    await asyncio.to_thread(driver.stop)
 
 
 _DB_URL_VAR = "SOVA_DATABASE_URL"
