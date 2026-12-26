@@ -284,7 +284,7 @@ Before promoting a pattern from Tier 2 to Tier 1:
 
 ### Cross-Project Promotion
 
-A pattern that applies to several projects goes into each project's Tier 1. On Claude Code it may instead go into the user-level rules in `~/.claude/rules/`, which Claude Code loads in every project, headless runs included. Codex loads only `AGENTS.md`, so a rule Codex must follow goes there.
+A pattern that applies to several projects goes into each project's Tier 1. On Claude Code it may instead go into the user-level rules in `~/.claude/rules/`, which Claude Code loads in every project. Codex loads only `AGENTS.md`, so a rule Codex must follow goes there.
 
 Before copying a pattern to other projects, check:
 - [ ] Pattern applies in 2+ different projects

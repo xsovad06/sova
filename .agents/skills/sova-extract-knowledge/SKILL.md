@@ -12,7 +12,7 @@ Review this session's work and extract reusable knowledge into the project's kno
 This project uses a three-tier knowledge system:
 
 ### Tier 1: `AGENTS.md` and `.claude/rules/*.md` (project rules, always loaded)
-Stable patterns loaded into every session via CLAUDE.md. Primary destination for confirmed conventions that apply to all contributors (human and agent).
+Stable patterns loaded into every session: Codex reads `AGENTS.md`; Claude Code reads `.claude/rules/` and an `AGENTS.md` imported by `CLAUDE.md`. Primary destination for confirmed conventions that apply to all contributors (human and agent).
 
 ### Tier 2: `.claude/agent-memory/` (agent learnings)
 Lessons learned from development and review cycles. Destination for agent-specific patterns not yet promoted to Tier 1.
@@ -41,11 +41,11 @@ For each finding, determine the right destination:
 | Domain-specific patterns (security, performance, etc.) | `.claude/rules/<domain>.md` |
 | ORM/framework gotchas, review lessons | the matching `.claude/agent-memory/cookbook/<domain>.md` (or the section of `cookbook.md`) |
 | Recurring mistakes | `.claude/agent-memory/common-mistakes.md` |
-| Agent workflow or project pattern changes | `.claude/agent-memory/MEMORY.md` |
+| Agent workflow or project pattern changes the agent observed (not an owner instruction) | `.claude/agent-memory/MEMORY.md` |
 | Owner instruction governing agent work (code, tests, commits, pull requests, issues), even if phrased as a user preference | Tier 1 (`AGENTS.md` or `.claude/rules/`): SOVA agents start with auto-memory off |
 | How to work with the person in a live session (collaboration style) | User auto-memory |
 
-If the project has no `.claude/rules/`, or the rule must reach Codex (which loads only `AGENTS.md`), use `AGENTS.md`. A pattern that applies to several projects goes into each project's Tier 1. On Claude Code it may instead go into the user-level rules in `~/.claude/rules/`, which Claude Code loads in every project, headless runs included.
+If the project has no `.claude/rules/`, or the rule must reach Codex (which loads only `AGENTS.md`), use `AGENTS.md`. Claude Code ignores `AGENTS.md` in a project whose `CLAUDE.md` does not import it: add an `@AGENTS.md` line to that `CLAUDE.md` first. A pattern that applies to several projects goes into each project's Tier 1. On Claude Code it may instead go into the user-level rules in `~/.claude/rules/`, which Claude Code loads in every project.
 
 ### 3. Check for Duplicates
 

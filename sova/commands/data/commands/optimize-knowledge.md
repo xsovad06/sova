@@ -38,9 +38,10 @@ find -L .claude/agent-memory -name "*.md" 2>/dev/null
 
 **Layer 4: Auto-memory** (user preferences, feedback, project state; skip if absent):
 ```bash
-# One directory per project, named after the primary checkout's path with "-" for every character that is not a letter or digit
-find ~/.claude/projects/ -maxdepth 3 -name "MEMORY.md" -path "*/memory/*" 2>/dev/null
-# Then list all files in this project's directory only
+# This project's directory only: named after the primary checkout's path, with "-" for every character that is not a letter or digit
+GIT_DIR_PATH=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+PRIMARY_ROOT=$([ -n "$GIT_DIR_PATH" ] && dirname "$GIT_DIR_PATH" || pwd)
+find -L "$HOME/.claude/projects/$(printf '%s' "$PRIMARY_ROOT" | sed 's/[^A-Za-z0-9]/-/g')/memory" -name "*.md" 2>/dev/null
 ```
 
 **Layer 5: Skills/commands**:
@@ -69,7 +70,7 @@ For each skill:
 - **Does it reference outdated things?** Old branch names, deprecated tools, removed workflows.
 - **Does it have error recovery gaps?** What happens when a step fails?
 
-**Feedback memories governing agent work** (code, tests, commits, pull requests, issues): SOVA agents start with auto-memory off, so report each one that appears in no rules file (`AGENTS.md`, `CLAUDE.md`, `.claude/rules/`, `~/.claude/rules/`), with a proposed Tier 1 destination (`AGENTS.md` or `.claude/rules/`). If a memory also holds collaboration style, only the agent-governing part moves.
+**Feedback memories governing agent work** (code, tests, commits, pull requests, issues): SOVA agents start with auto-memory off, so report each one missing from the rules files of a runtime the project uses, with a proposed Tier 1 destination. Compare by meaning, not wording. A path-scoped rule counts only when its scope covers the files the memory concerns. Count Codex as used only when the project has `.agents/skills/`, a `.codex/` directory or a configured Codex runtime; otherwise a rule in any file Claude Code loads counts as present. Claude Code loads `CLAUDE.md` with its imports, `.claude/rules/` and `~/.claude/rules/` (and `AGENTS.md` only when `CLAUDE.md` imports it or does not exist); Codex loads only `AGENTS.md`. Propose `AGENTS.md` for a rule that must reach Codex, even when a Claude Code file already has it, and `AGENTS.md` or `.claude/rules/` otherwise. If a memory also holds collaboration style, only the agent-governing part moves.
 
 #### 2b. Staleness check
 
