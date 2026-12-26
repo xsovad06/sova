@@ -117,6 +117,10 @@ class FakeGitHub:
             return self._next("events", (True, "[]", ""))  # type: ignore[return-value]
         if args[:2] == ("run", "list"):
             return self._next("run_list", (True, "[]", ""))  # type: ignore[return-value]
+        if args[:2] == ("api", "graphql"):
+            return self._next("workflows", _workflows())  # type: ignore[return-value]
+        if args[0] == "api" and "/files" in args[1]:
+            return self._next("files", _files("src/app.py"))  # type: ignore[return-value]
         if args[0] == "api" and "/protection/" in args[1]:
             return self._next("classic", (False, "", "gh: Branch not protected (HTTP 404)"))  # type: ignore[return-value]
         if args[0] == "api":
@@ -418,6 +422,29 @@ def scan_check(bucket: str, started: str) -> CICheck:
     return check
 
 
+SUITE = """
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths-ignore: ['*.md', 'docs/**', '!docs/runbooks.md']
+"""
+
+
+def _workflows(*texts: str, **named: str) -> tuple[bool, str, str]:
+    """The base branch's workflow files: ci.yml (SUITE unless *texts* replaces it) and each *named* one."""
+    files = {"ci": "\n".join(texts) or SUITE, **named}
+    entries = [{"name": f"{name}.yml", "object": {"text": text}} for name, text in files.items()]
+    return True, json.dumps({"data": {"repository": {"object": {"entries": entries}}}}), ""
+
+
+def _files(*paths: str, renamed_from: str = "") -> tuple[bool, str, str]:
+    """The PR's changed files, one page per path; *renamed_from* is the last one's old name."""
+    rows = [{"filename": path} for path in paths]
+    if renamed_from:
+        rows[-1]["previous_filename"] = renamed_from
+    return True, "".join(json.dumps([row]) for row in rows) or "[]", ""
+
+
 def label_scenario(**overrides: object) -> dict[str, object]:
     """The label goes on during the wait; run 10 is the cheap run before it, run 20 the full run it starts."""
     return {
@@ -664,6 +691,100 @@ class TestFullSuiteLabel:
         assert LABEL in verdict.detail
         assert lines[-1].startswith("missing\t")
         assert LABEL in lines[-1]
+
+    @staticmethod
+    def _docs_only(**overrides: object) -> dict[str, object]:
+        """A docs-only PR on a project whose rulesets require nothing: neither the push nor the label starts a run."""
+        return label_scenario(
+            **{
+                "rules": [(True, "[]", "")],
+                "required": [NO_REQUIRED],
+                "run_list": [_runs()],
+                "checks": [[]],
+                "runs": [False],
+                "files": [_files("README.md", "docs/guide/a.md")],
+                **overrides,
+            }
+        )
+
+    async def test_a_pr_whose_files_start_no_workflow_is_not_held(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, **self._docs_only())
+        lines: list[str] = []
+        verdict = await wait(gh, lines, self.WANTED)
+        assert verdict == Verdict("NO CI TRIGGERED", f"no check and no workflow run for head {SHA}")
+        # Phase 4 of /integrate-pr goes on after NO CI TRIGGERED only without a `missing` line.
+        assert not [line for line in lines if line.startswith("missing\t")]
+        assert [line for line in lines if "path filters" in line and LABEL in line]
+        assert gh.now == 120
+
+    @pytest.mark.parametrize(
+        ("overrides", "reason"),
+        [
+            ({"files": [_files("README.md", "src/app.py")]}, "src/app.py"),
+            ({"files": [_files("docs/runbooks.md")]}, "docs/runbooks.md"),
+            ({"files": [_files("docs/app.md", renamed_from="src/app.py")]}, "src/app.py"),
+            ({"files": [_files()]}, "no changed file"),
+            ({"run_list": [_runs((10, BEFORE))]}, "earlier run"),
+            ({"events": [_events()]}, "when the label went on"),
+            ({"workflows": [_workflows(lint="on: {pull_request: {types: [labeled]}}")]}, "lint.yml"),
+            ({"workflows": [_workflows("on: {pull_request: {paths-ignore: ['**']}}")]}, "no workflow of the base"),
+            ({"workflows": [_workflows("on: [")]}, "ci.yml"),
+        ],
+        ids=[
+            "code-file",
+            "re-included-file",
+            "renamed-from-code",
+            "no-file-listed",
+            "a-run-before-the-label",
+            "label-time-unknown",
+            "unfiltered-workflow",
+            "no-workflow-reacts-to-a-label",
+            "unreadable-workflow",
+        ],
+    )
+    async def test_a_pr_that_owes_its_suite_still_stops(self, monkeypatch, overrides, reason: str) -> None:
+        gh = FakeGitHub(monkeypatch, **self._docs_only(**overrides))
+        lines: list[str] = []
+        verdict = await wait(gh, lines, self.WANTED)
+        assert verdict.token == "NO CI TRIGGERED"
+        assert reason in verdict.detail
+        assert lines[-1].startswith("missing\t")
+
+    @pytest.mark.parametrize(
+        ("bucket", "token"), [("pass", "CI PASSED"), ("fail", "CI FAILED"), ("pending", "CI PENDING")]
+    )
+    async def test_another_services_check_decides_when_no_run_is_due(self, monkeypatch, bucket: str, token) -> None:
+        gh = FakeGitHub(monkeypatch, **self._docs_only(checks=[checks(bucket, names=["jenkins"])]))
+        lines: list[str] = []
+        assert (await wait(gh, lines, self.WANTED)).token == token
+        assert (gh.calls["files"], gh.calls["workflows"]) == (1, 1)
+        assert len([line for line in lines if "path filters" in line]) == 1
+
+    async def test_the_workflows_come_from_the_base_branch_not_a_tag_of_its_name(self, monkeypatch) -> None:
+        gh = FakeGitHub(monkeypatch, **self._docs_only())
+        await wait(gh, full_suite=self.WANTED)
+        [query] = [args for args in gh.gh_args if args[:2] == ("api", "graphql")]
+        assert "tree=refs/heads/main:.github/workflows" in query
+
+    async def test_a_required_check_still_holds_a_pr_that_starts_no_workflow(self, monkeypatch) -> None:
+        """GitHub would block that merge too: the `missing` line stops /integrate-pr before it tries."""
+        gh = FakeGitHub(monkeypatch, **self._docs_only(rules=[rules(["test"])], required=[required("test")]))
+        lines: list[str] = []
+        assert (await wait(gh, lines, self.WANTED)).token == "NO CI TRIGGERED"
+        assert "missing\ttest" in lines
+
+    async def test_a_file_list_github_may_have_cut_is_an_error(self, monkeypatch) -> None:
+        paths = [f"docs/{i}.md" for i in range(pr_phases._MAX_LISTED_FILES)]
+        gh = FakeGitHub(monkeypatch, **self._docs_only(files=[_files(*paths)]))
+        with pytest.raises(PhaseError, match="more files than GitHub lists"):
+            await wait(gh, full_suite=self.WANTED)
+
+    @pytest.mark.parametrize("broken", ["files", "workflows"])
+    @pytest.mark.parametrize("answer", [GH_ERROR, (True, "not json", ""), (True, '{"data": null}', "")])
+    async def test_an_unreadable_file_or_workflow_list_is_an_error(self, monkeypatch, broken: str, answer) -> None:
+        gh = FakeGitHub(monkeypatch, **self._docs_only(**{broken: [answer]}))
+        with pytest.raises(PhaseError):
+            await wait(gh, full_suite=self.WANTED)
 
     @pytest.mark.parametrize("names", [["jenkins"], ["gate"], []], ids=["external-required", "gate-required", "none"])
     @pytest.mark.parametrize("status", ["queued", "completed"])
@@ -1338,6 +1459,17 @@ class TestChangeRequests:
     async def test_only_the_labelled_suite_allows_a_dismissal(self, monkeypatch, overrides, token: str) -> None:
         green = [[run_check("test", "pass", 10), run_check("test", "pass", 20)]]
         scenario = label_scenario(**{"view": [_pr(LABEL)], "checks": green, **overrides})
+        calls = self.setup(monkeypatch, [_review(1, "coderabbitai", "CHANGES_REQUESTED", "old")], **scenario)
+        assert (await self.check(full_suite_label=LABEL)).token == token
+        assert len(calls) == (token == "STALE_DISMISSED")
+
+    @pytest.mark.parametrize(
+        ("path", "token"), [("docs/a.md", "STALE_DISMISSED"), ("src/app.py", "CI_NOT_PASSED")], ids=["docs", "code"]
+    )
+    async def test_a_labelled_pr_without_a_run_may_dismiss_only_when_none_is_due(
+        self, monkeypatch, path: str, token: str
+    ) -> None:
+        scenario = TestFullSuiteLabel._docs_only(view=[_pr(LABEL)], files=[_files(path)])
         calls = self.setup(monkeypatch, [_review(1, "coderabbitai", "CHANGES_REQUESTED", "old")], **scenario)
         assert (await self.check(full_suite_label=LABEL)).token == token
         assert len(calls) == (token == "STALE_DISMISSED")

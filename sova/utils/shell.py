@@ -122,6 +122,17 @@ async def _kill_process_group(proc: asyncio.subprocess.Process, cmd: str, *, gra
         log.warning(event, cmd=cmd, pid=proc.pid)
 
 
+async def _kill_cancelled_spawn(spawn: asyncio.Future[asyncio.subprocess.Process], cmd: str) -> None:
+    """Let the *spawn* of a cancelled caller finish, however often it is cancelled again, then kill the group."""
+    # asyncio cleans up a cancelled spawn by killing the child alone, though the child can already have children
+    # of its own. Loop teardown cancels the spawn task itself, and then grandchildren can still survive.
+    while not spawn.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait([spawn])
+    if not spawn.cancelled() and spawn.exception() is None:
+        await _kill_process_group(spawn.result(), cmd, grace=0, event="shell.kill_timeout_on_cancel")
+
+
 def run_sync(
     *args: str,
     cwd: Path | str | None = None,
@@ -181,17 +192,24 @@ async def run(
     # (e.g. a git pre-push hook) block until the step timeout kills it.
     stdin_pipe = asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL
 
-    proc = await asyncio.create_subprocess_exec(
-        *args,
-        stdin=stdin_pipe,
-        stdout=stdout_pipe,
-        stderr=stderr_pipe,
-        cwd=cwd,
-        env=env,
-        # Own session, so the child leads a process group holding all its
-        # descendants and a timeout can kill the whole tree, not only the child.
-        start_new_session=True,
+    spawn = asyncio.ensure_future(
+        asyncio.create_subprocess_exec(
+            *args,
+            stdin=stdin_pipe,
+            stdout=stdout_pipe,
+            stderr=stderr_pipe,
+            cwd=cwd,
+            env=env,
+            # Own session, so the child leads a process group holding all its
+            # descendants and a timeout can kill the whole tree, not only the child.
+            start_new_session=True,
+        )
     )
+    try:
+        proc = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        await _kill_cancelled_spawn(spawn, args[0])
+        raise
 
     stdin_bytes = stdin.encode("utf-8") if stdin is not None else None
     try:

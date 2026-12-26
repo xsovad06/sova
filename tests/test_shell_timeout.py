@@ -124,6 +124,38 @@ class TestShellKillTimeout:
         assert [c.args for c in mock_killpg.call_args_list] == [(12345, signal.SIGKILL)]
         mock_proc.wait.assert_awaited_once()
 
+    @pytest.mark.parametrize("spawn_error", [None, FileNotFoundError("test_command")], ids=["started", "failed"])
+    @pytest.mark.parametrize("cancels", [1, 2], ids=["once", "twice"])
+    async def test_cancel_while_the_command_starts_still_kills_the_group(
+        self, spawn_error: OSError | None, cancels: int
+    ) -> None:
+        """The child can already have children when the spawn call returns, so a cancel in between kills the group."""
+        from sova.utils.shell import run
+
+        mock_proc = _mock_proc()
+        starting, release = asyncio.Event(), asyncio.Event()
+
+        async def spawn(*_args: object, **_kwargs: object) -> AsyncMock:
+            starting.set()
+            await release.wait()
+            if spawn_error is not None:
+                raise spawn_error
+            return mock_proc
+
+        with patch("asyncio.create_subprocess_exec", side_effect=spawn), patch("os.killpg") as mock_killpg:
+            task = asyncio.create_task(run("test_command"))
+            await starting.wait()
+            for _ in range(cancels):
+                task.cancel()
+                await asyncio.sleep(0)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        killed = [] if spawn_error else [(12345, signal.SIGKILL)]
+        assert [c.args for c in mock_killpg.call_args_list] == killed
+        mock_proc.communicate.assert_not_called()
+
     async def test_cancel_during_grace_wait_still_kills_the_group(self) -> None:
         """A cancellation while waiting for the leader after SIGTERM must not leave the group alive."""
         from sova.utils.shell import _kill_process_group
