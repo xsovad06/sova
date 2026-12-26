@@ -11,6 +11,7 @@ from sova.core.context import ExecutionContext
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult, trigger_coderabbit_review
 from sova.core.steps.commit_convention import format_type_scope, resolve_default_scope, resolve_default_type
 from sova.git.artifact_exclusions import EXCLUDED_PATHSPECS, IGNORABLE_UNTRACKED_RE
+from sova.git.untracked_collisions import untracked_note_excludes
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
 
@@ -469,6 +470,7 @@ class AddressExternalFindingsStep(BaseStep):
         diff pathspecs and the untracked-file scan: none of it is the agent's
         own work, so churn there must never be read as "uncommitted changes"
         (issue #1090's failure mode, reopened here without the exclusion).
+        Agent note names (``.agent-*``) are excluded from the untracked scan only.
 
         Returns ``checked=False`` when any of the three underlying git
         queries itself fails, so a caller never mistakes "could not verify"
@@ -634,10 +636,10 @@ class AddressExternalFindingsStep(BaseStep):
             try:
                 await git_ops.commit(
                     message,
-                    # Excludes mirrored agent infrastructure the pipeline
-                    # itself writes into the worktree: a bare `git add -A`
-                    # would otherwise stage and commit it onto the PR branch.
-                    files=[".", *EXCLUDED_PATHSPECS],
+                    # Excludes agent files (mirrored directories and an
+                    # agent's own untracked notes): a bare `git add -A` would
+                    # otherwise stage and commit them onto the PR branch.
+                    files=[".", *EXCLUDED_PATHSPECS, *await untracked_note_excludes(ctx.working_dir)],
                     cwd=ctx.working_dir,
                     config=ctx.config,
                 )

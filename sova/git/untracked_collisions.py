@@ -27,6 +27,8 @@ import os
 from pathlib import Path
 
 from sova.git.artifact_exclusions import (
+    AGENT_NOTE_PREFIXES,
+    MIRRORED_PREFIXES,
     RUNTIME_STATE_PATHS,
     SOVA_STATE_DIR,
     exclude_pathspecs,
@@ -255,6 +257,76 @@ async def stage_all_except(
         if isinstance(exc, RuntimeError):
             raise
         raise RuntimeError(f"Cannot stage the work: git could not run: {exc}") from exc
+
+
+async def staged_removals(cwd: Path | None) -> frozenset[str]:
+    """Paths staged for removal: an untracked file at one of them replaces a tracked file, so it is no agent note.
+
+    Relative to *cwd*, like the ``git ls-files`` listings they are compared with.
+    """
+    result = await run_checked(
+        "git", "diff", "--cached", "--relative", "--no-renames", "--diff-filter=D", "--name-only", "-z", cwd=cwd
+    )
+    return frozenset(path for path in result.stdout.split("\0") if path)
+
+
+async def untracked_note_excludes(cwd: Path | None) -> tuple[str, ...]:
+    """Literal exclude pathspecs for the untracked agent notes, so a whole-tree ``git add`` leaves them out."""
+    listed = await run_checked("git", "ls-files", "--others", "--exclude-standard", "-z", cwd=cwd)
+    notes = [path for path in listed.stdout.split("\0") if path.startswith(tuple(AGENT_NOTE_PREFIXES))]
+    if not notes:
+        return ()
+    replaced = await staged_removals(cwd)
+    return tuple(f":(exclude,literal){path}" for path in notes if path not in replaced)
+
+
+def _is_note_only_path(path: str) -> bool:
+    return path.startswith(tuple(AGENT_NOTE_PREFIXES)) and not path.startswith(tuple(MIRRORED_PREFIXES))
+
+
+async def staged_moves_into_note_paths(cwd: Path | None, excludes: tuple[str, ...]) -> tuple[str, ...]:
+    """Destinations of staged moves into an agent note prefix, read before ``stage_all_except()`` unstages them."""
+    result = await run_checked(
+        "git",
+        "diff",
+        "--cached",
+        "--find-renames",
+        "--diff-filter=R",
+        "--name-status",
+        "-z",
+        "--",
+        ":/",
+        *excludes,
+        cwd=cwd,
+    )
+    # One status, source and destination field per move.
+    return tuple(path for path in result.stdout.split("\0")[2::3] if _is_note_only_path(path))
+
+
+async def stage_tracked_note_edits(cwd: Path, moved: tuple[str, ...], excludes: tuple[str, ...]) -> None:
+    """Stage what ``stage_all_except()`` left out under an agent note prefix although it is work.
+
+    That is the edits to tracked files and the *moved* destinations. *excludes* keeps suspicious files out. Compares
+    with the index, which ``stage_all_except()`` reset to ``HEAD`` for these paths, so an unborn ``HEAD`` works too.
+    """
+    result = await run_checked(
+        "git",
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        "--",
+        *(pathspec_include(prefix) for prefix in sorted(AGENT_NOTE_PREFIXES)),
+        *excludes,
+        cwd=cwd,
+    )
+    edited = [path for path in result.stdout.split("\0") if path and _is_note_only_path(path)]
+    if edited:
+        await run_checked("git", "add", "-u", "--", *(f":(literal){path}" for path in edited), cwd=cwd)
+    present = [path for path in moved if os.path.lexists(cwd / path)]
+    if present:
+        # -f: the move was staged already, so an ignore rule must not drop its destination now.
+        await run_checked("git", "add", "-f", "--", *(f":(literal){path}" for path in present), cwd=cwd)
 
 
 async def _unstage_after_failure(excluded: tuple[str, ...], cwd: Path | None, timeout: float) -> None:

@@ -21,6 +21,7 @@ from sova.core.steps.commit_convention import (
     truncate_commit_line,
 )
 from sova.git import operations as git_ops
+from sova.git.artifact_exclusions import IGNORABLE_UNTRACKED_RE
 from sova.llm.client import invoke
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import quote_untrusted as _quote_untrusted
@@ -28,21 +29,17 @@ from sova.utils.shell import run
 
 log = get_logger(component="step.commit")
 
-_AGENT_ARTIFACT_PREFIXES = (".claude/", ".agent-", ".agents/", ".sova-", ".sova/")
 _SPEC_PREFIX = ".claude/specs/"
 
 
 def is_agent_artifact(path: str) -> bool:
     """Check if a path is an agent/tool artifact that shouldn't be committed.
 
-    Public (not step-local): ``ValidateStep.validate_output()`` filters the
-    same artifact paths out of its own untracked-file gate check, so both
-    steps agree on what counts as "the agent's own work" versus tooling
-    noise, rather than keeping two independently-maintained prefix lists.
+    The rule the leftover-work gates use, except that specs are committed.
     """
     if path.startswith(_SPEC_PREFIX):
         return False  # Specs are provenance records, commit them
-    return any(path.startswith(p) for p in _AGENT_ARTIFACT_PREFIXES)
+    return IGNORABLE_UNTRACKED_RE.search(path) is not None
 
 
 def _normalize_commit_subject(

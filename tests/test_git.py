@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
@@ -2941,11 +2942,11 @@ class TestPreservePartialWork:
         committed = await run("git", "diff", "--name-only", "HEAD~1", "HEAD", cwd=tmp_path)
         assert "new_file.py" in committed.stdout
 
-    async def test_excludes_mirrored_agent_artifacts(self, tmp_path: Path) -> None:
-        """`.claude/commands/` is agent infrastructure the pipeline mirrors
-        into every worktree, never the agent's own work: it must not be
-        swept into `git add -A` and reported as preserved partial work
-        (issue #1260)."""
+    @pytest.mark.parametrize("agent_file", [".claude/commands/develop.md", ".agent-summary.md"])
+    async def test_excludes_agent_artifacts(self, tmp_path: Path, agent_file: str) -> None:
+        """Mirrored agent infrastructure and an agent's own notes are never
+        the task's work: neither may be swept into `git add -A` and reported
+        as preserved partial work (issues #1260, #1763)."""
         from sova.git.worktree import preserve_partial_work
         from sova.utils.shell import run
 
@@ -2956,15 +2957,99 @@ class TestPreservePartialWork:
         await run("git", "add", "test.txt", cwd=tmp_path)
         await run("git", "commit", "-m", "initial", cwd=tmp_path)
 
-        commands_dir = tmp_path / ".claude" / "commands"
-        commands_dir.mkdir(parents=True)
-        (commands_dir / "develop.md").write_text("mirrored command")
+        await run("git", "config", "core.excludesFile", os.devnull, cwd=tmp_path)
+        (tmp_path / agent_file).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / agent_file).write_text("agent file")
 
         result = await preserve_partial_work(tmp_path, "sigterm")
 
         assert result is False
         status = await run("git", "status", "--porcelain", "--untracked-files=all", cwd=tmp_path)
-        assert ".claude/commands/develop.md" in status.stdout
+        assert agent_file in status.stdout
+
+    async def test_commits_an_edit_to_a_tracked_file_under_a_note_prefix(self, tmp_path: Path) -> None:
+        """A project may track `.agent-*` or `.agents/` files: an edit to one is work, a new note is not (#1763)."""
+        from sova.git.worktree import preserve_partial_work
+        from sova.utils.shell import run_checked
+
+        await run_checked("git", "init", cwd=tmp_path)
+        await run_checked("git", "config", "user.name", "Test", cwd=tmp_path)
+        await run_checked("git", "config", "user.email", "test@example.com", cwd=tmp_path)
+        await run_checked("git", "config", "core.excludesFile", os.devnull, cwd=tmp_path)
+        tracked = [".agent-rules.md", ".agents/plugins/x.json"]
+        for path in tracked:
+            (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / path).write_text("tracked\n")
+        await run_checked("git", "add", "-A", cwd=tmp_path)
+        await run_checked("git", "commit", "-m", "initial", cwd=tmp_path)
+        for path in [*tracked, ".agent-summary.md"]:
+            (tmp_path / path).write_text("new\n")
+        await run_checked("git", "add", ".agent-summary.md", cwd=tmp_path)
+
+        assert await preserve_partial_work(tmp_path, "sigterm") is True
+
+        committed = await run_checked("git", "show", "--name-only", "--format=", "HEAD", cwd=tmp_path)
+        assert committed.stdout.split() == tracked
+        status = await run_checked("git", "status", "--porcelain", cwd=tmp_path)
+        assert status.stdout.split() == ["??", ".agent-summary.md"]
+
+    async def test_leaves_a_suspicious_tracked_file_under_a_note_prefix_unstaged(self, tmp_path: Path) -> None:
+        """A non-ASCII directory, which git quotes in the output the final suspicious-file scan reads (#1763)."""
+        from sova.git.worktree import preserve_partial_work
+        from sova.utils.shell import run_checked
+
+        await run_checked("git", "init", cwd=tmp_path)
+        await run_checked("git", "config", "user.name", "Test", cwd=tmp_path)
+        await run_checked("git", "config", "user.email", "test@example.com", cwd=tmp_path)
+        await run_checked("git", "config", "core.excludesFile", os.devnull, cwd=tmp_path)
+        secret = tmp_path / ".agents" / "caf\u00e9" / ".env"
+        secret.parent.mkdir(parents=True)
+        secret.write_text("OLD=1\n")
+        await run_checked("git", "add", "-A", cwd=tmp_path)
+        await run_checked("git", "commit", "-m", "initial", cwd=tmp_path)
+        secret.write_text("NEW=2\n")
+        (tmp_path / "src.py").write_text("work\n")
+
+        assert await preserve_partial_work(tmp_path, "sigterm") is True
+
+        committed = await run_checked("git", "show", "--name-only", "--format=", "HEAD", cwd=tmp_path)
+        assert committed.stdout.split() == ["src.py"]
+
+    async def test_keeps_the_destination_of_a_staged_move_under_a_note_prefix(self, tmp_path: Path) -> None:
+        """Without it the commit would record the deletion alone (#1763)."""
+        from sova.git.worktree import preserve_partial_work
+        from sova.utils.shell import run_checked
+
+        await run_checked("git", "init", cwd=tmp_path)
+        await run_checked("git", "config", "user.name", "Test", cwd=tmp_path)
+        await run_checked("git", "config", "user.email", "test@example.com", cwd=tmp_path)
+        await run_checked("git", "config", "core.excludesFile", os.devnull, cwd=tmp_path)
+        (tmp_path / "plugin.json").write_text("{}\n")
+        await run_checked("git", "add", "-A", cwd=tmp_path)
+        await run_checked("git", "commit", "-m", "initial", cwd=tmp_path)
+        (tmp_path / ".agents").mkdir()
+        await run_checked("git", "mv", "plugin.json", ".agents/plugin.json", cwd=tmp_path)
+
+        assert await preserve_partial_work(tmp_path, "sigterm") is True
+
+        tracked = await run_checked("git", "ls-tree", "-r", "--name-only", "HEAD", cwd=tmp_path)
+        assert tracked.stdout.split() == [".agents/plugin.json"]
+
+    async def test_commits_the_first_work_of_a_repository_without_commits(self, tmp_path: Path) -> None:
+        from sova.git.worktree import preserve_partial_work
+        from sova.utils.shell import run_checked
+
+        await run_checked("git", "init", cwd=tmp_path)
+        await run_checked("git", "config", "user.name", "Test", cwd=tmp_path)
+        await run_checked("git", "config", "user.email", "test@example.com", cwd=tmp_path)
+        await run_checked("git", "config", "core.excludesFile", os.devnull, cwd=tmp_path)
+        (tmp_path / "src.py").write_text("work\n")
+        (tmp_path / ".agent-summary.md").write_text("note\n")
+
+        assert await preserve_partial_work(tmp_path, "sigterm") is True
+
+        committed = await run_checked("git", "show", "--name-only", "--format=", "HEAD", cwd=tmp_path)
+        assert committed.stdout.split() == ["src.py"]
 
     async def test_excludes_large_dependency_tree_from_add(self, tmp_path: Path) -> None:
         """A suspicious directory (e.g. `node_modules`) must never be staged
