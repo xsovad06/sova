@@ -85,11 +85,15 @@ class ResourceCollector:
         self._task = asyncio.create_task(self._sample_loop(proc))
 
     async def stop(self) -> ResourceSummary:
-        """Stop sampling and return the summary."""
-        if self._task is not None and not self._task.done():
-            if self._stop_event is not None:
-                self._stop_event.set()
-            await self._task
+        """Stop sampling and return the summary of the samples taken, also when sampling failed."""
+        task = self._task
+        if task is not None:
+            if not task.done():
+                if self._stop_event is not None:
+                    self._stop_event.set()
+                await asyncio.wait({task})
+            if not task.cancelled() and (error := task.exception()) is not None:
+                log.warning("collector.sampling_failed", pid=self.pid, exc_info=error)
         self._task = None
         self._stop_event = None
         return self.get_summary()
@@ -144,6 +148,12 @@ class ResourceCollector:
                 self._update_aggregates(sample)
             except psutil.NoSuchProcess:
                 log.info("collector.process_exited", pid=self.pid, samples=len(self.samples))
+                return
+            except psutil.AccessDenied:
+                # A refusal for one pid does not clear, so sampling on would log it again every interval.
+                log.warning(
+                    "collector.sampling_stopped", pid=self.pid, reason="access_denied", samples=self._total_samples
+                )
                 return
 
             try:

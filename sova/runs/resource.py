@@ -117,7 +117,9 @@ async def _finalize_resource_monitoring(agent: AgentState) -> None:
         while collector.samples:
             writer.add_sample(collector.samples.popleft())
 
-        await writer.write_summary(summary)
+        # Without a sample (sampling failed, or the process ended first) the summary's zeros are not measurements.
+        if summary.sample_count > 0:
+            await writer.write_summary(summary)
         await writer.close()
 
         # Compute energy estimate and update the summary record
