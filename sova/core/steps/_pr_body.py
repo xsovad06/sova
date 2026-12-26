@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
+from sova.core.steps._failure_evidence import FAILURE_EVIDENCE_HEADING, FAILURE_EVIDENCE_NOTE
 from sova.core.steps.commit_convention import describe_line_form, describe_scope_choice
 from sova.llm.errors import LLMTimeoutError
 from sova.llm.payload import trim_payload
@@ -353,8 +354,24 @@ def compose_body(sections_markdown: str, issue_number: str, *, is_jira: bool, ji
     return upsert_section(body, _ISSUE_SECTION_HEADING, closing_block)
 
 
+def evidence_section(ctx: ExecutionContext) -> str:
+    """The PR body's test-failure evidence section content, with its limits stated."""
+    return f"{FAILURE_EVIDENCE_NOTE}\n\n{ctx.test_failure_evidence}"
+
+
+def add_evidence_to_body(ctx: ExecutionContext, body: str) -> str:
+    """Upsert the evidence into an existing PR body, leaving its closing links as they are."""
+    content = evidence_section(ctx)
+    if ctx.has_issue:
+        content = _quote_foreign_closing_keywords(content, ctx.issue_number)
+    return upsert_section(close_unterminated_fence(body), FAILURE_EVIDENCE_HEADING, content)
+
+
 def compose_run_body(ctx: ExecutionContext, sections_markdown: str) -> str:
-    """Apply :func:`compose_body` for the run's issue; an issue-less run keeps *sections_markdown* as is."""
+    """Add the develop step's test-failure evidence, then :func:`compose_body` when the run has an issue."""
+    if ctx.test_failure_evidence:
+        body = close_unterminated_fence(sections_markdown)
+        sections_markdown = upsert_section(body, FAILURE_EVIDENCE_HEADING, evidence_section(ctx))
     if not ctx.has_issue:
         return sections_markdown
     ts = ctx.config.task_source

@@ -183,6 +183,8 @@ COMPLEXITY_KEY = "complexity"
 # Key in TaskRun.assessment_json holding the HEAD a timed-out self-review's partial-work handoff left
 # ({"head": <sha>}), so a resume of that handoff knows the work it reviews again was green before the review.
 SELF_REVIEW_HANDOFF_KEY = "self_review_handoff"
+# Key in TaskRun.assessment_json holding ExecutionContext.test_failure_evidence: a resumed run skips develop.
+TEST_FAILURE_EVIDENCE_KEY = "test_failure_evidence"
 
 
 @dataclass
@@ -282,6 +284,11 @@ class ExecutionContext:
     # cycle, or the agent's own recorded pass for the same worktree state). SelfReviewStep reads it to tell a
     # timed-out review of green work, whose edits it hands off as partial work, from one with nothing validated.
     develop_checks_passed: bool = False
+
+    # Set by DevelopStep from its /develop report (check-fix rounds are told to change only source): how each
+    # test it added or changed was seen failing. SelfReviewStep and CreatePRStep pass it on, since a reviewer
+    # reports a new test without such evidence.
+    test_failure_evidence: str = ""
 
     # Set by SelfReviewStep when a timed-out review handed its edits off as partial work: the HEAD that commit
     # left. Persisted under SELF_REVIEW_HANDOFF_KEY, so the resumed run (which skips develop) takes the green

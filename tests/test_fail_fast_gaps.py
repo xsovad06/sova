@@ -33,6 +33,7 @@ class MockLLMResult:
     cache_creation_tokens: int = 0
     duration_ms: int = 0
     stop_reason: str = ""
+    full_text: str | None = None
 
     @property
     def total_tokens(self) -> int:

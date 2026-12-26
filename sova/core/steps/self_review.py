@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from sova.core.agent_dispatch import dispatch_command
 from sova.core.context import BUDGET_SKIP_OPTIONAL_THRESHOLD, ExecutionContext
+from sova.core.steps._failure_evidence import failure_evidence_for_prompt
 from sova.core.steps._handoff_helpers import HandoffSpec, persist_step_handoff
 from sova.core.steps._spec_helpers import issue_criteria_for_prompt
 from sova.core.steps.base import (
@@ -15,6 +16,7 @@ from sova.core.steps.base import (
 )
 from sova.llm.complexity import tier_timeout
 from sova.llm.errors import LLMTimeoutError
+from sova.llm.guard import guard_hit
 from sova.utils.issue_criteria import REVIEW_PURPOSE
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
@@ -115,6 +117,15 @@ async def _restore_handoff_checks(ctx: ExecutionContext) -> None:
     ctx.develop_checks_passed = trusted
 
 
+def _review_failure_evidence(ctx: ExecutionContext) -> str:
+    """The evidence block for ``/review``, or "" when the prompt guard would reject the review because of it."""
+    block = failure_evidence_for_prompt(ctx.test_failure_evidence)
+    if block and guard_hit(block, security=ctx.config.security) is not None:
+        log.warning("step.self_review.evidence_withheld", reason="prompt_guard")
+        return ""
+    return block
+
+
 class SelfReviewStep(BaseStep):
     name = "self_review"
     TASK_TYPE = "self_review"
@@ -135,8 +146,9 @@ class SelfReviewStep(BaseStep):
         # without them /review still reviews the whole branch, as the limits block does not narrow its scope.
         try:
             criteria = issue_criteria_for_prompt(ctx, purpose=REVIEW_PURPOSE).strip()
+            evidence = _review_failure_evidence(ctx)
             limits = autonomous_run_limits(time_left, _fast_check_cmd(ctx))
-            args = "\n\n".join(part for part in (criteria, limits) if part)
+            args = "\n\n".join(part for part in (criteria, evidence, limits) if part)
             result = await dispatch_command(
                 self,
                 "/review",
