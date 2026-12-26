@@ -1,16 +1,14 @@
 # Knowledge Management System
 
-Standardized knowledge architecture for AI-assisted development. This system ensures agents learn from every session, retain knowledge across conversations,.
+Standardized knowledge architecture for AI-assisted development. This system ensures agents learn from every session and retain knowledge across conversations.
 
 ---
 
 ## Architecture Overview
 
-Knowledge is organized in **four tiers**, from most permanent and broadly shared to most ephemeral and session-specific:
+Knowledge is organized in **three tiers**, from most permanent and broadly shared to most ephemeral and session-specific:
 
 ```
-Tier 0: (removed, see below)
-        |
 Tier 1: Project Rules (AGENTS.md, CLAUDE.md, .claude/rules/*.md)
         Canonical conventions, loaded every session, never truncated
         |
@@ -18,14 +16,14 @@ Tier 2: Agent Memory (.claude/agent-memory/)
         Lessons learned from development and reviews, gitignored
         |
 Tier 3: Session Memory (~/.claude/projects/.../memory/)
-        User preferences and project state, auto-managed by Claude Code
+        Collaboration style and project state, auto-managed by Claude Code
 ```
 
 ### How Tiers Interact
 
 - Knowledge starts at **Tier 2** (agent learns a pattern from a review or debugging session)
 - Once confirmed across multiple sessions, it gets **promoted to Tier 1** (added to `.claude/rules/` or `AGENTS.md`)
-- A pattern that applies to multiple projects is copied into each project's Tier 1 by hand (Tier 0 is removed)
+- A pattern that applies to several projects follows [Cross-Project Promotion](#cross-project-promotion)
 - **Tier 3** is auto-managed by Claude Code: agents don't write here directly
 
 ---
@@ -33,9 +31,8 @@ Tier 3: Session Memory (~/.claude/projects/.../memory/)
 ## Tier 0: Shared Knowledge (removed)
 
 SOVA no longer manages cross-project shared knowledge (removed in #1464): nothing writes or reads
-`~/.claude/shared-knowledge/`, and the `shared_knowledge_*` settings and `sova memory export` are gone. A pattern that
-applies to several projects is copied into each project's Tier 1 rules by hand. The tier numbering below is kept so
-existing references to Tiers 1 to 3 stay valid.
+`~/.claude/shared-knowledge/`, and the `shared_knowledge_*` settings and `sova memory export` are gone. The folder
+is not loaded. The tier numbering below is kept so existing references to Tiers 1 to 3 stay valid.
 
 ---
 
@@ -133,7 +130,7 @@ One line per pattern, bold label, then the lesson:
 
 ### Knowledge Lifecycle in Tier 2
 
-1. **Capture**: Agent learns a pattern during `/develop`, `/review`, or `/ingest-review`
+1. **Capture**: A pattern surfaces during `/develop`, `/review`, or `/ingest-review`
 2. **Record**: Pattern is written to the appropriate agent-memory file
 3. **Deduplicate**: Before writing, check if the pattern already exists
 4. **Promote**: Once confirmed stable (appears in 2+ tasks), promote to Tier 1 (`.claude/rules/` or `AGENTS.md`)
@@ -141,31 +138,32 @@ One line per pattern, bold label, then the lesson:
 
 ### Commands That Write to Tier 2
 
+A person runs these; no workflow calls them automatically.
+
 | Command | What It Writes | Target File |
 |---------|---------------|-------------|
 | `/extract-knowledge` | Session findings, patterns, gotchas | `cookbook.md` |
 | `/ingest-review` | PR review lessons | `cookbook.md` |
-| `/after-merge` | Task completion + calls `/ingest-review` | `cookbook.md` |
-| `/develop-full` | Calls `/review` which calls `/extract-knowledge` | Via chain |
 
 ---
 
 ## Tier 3: Session Memory (Auto-Memory)
 
 **Location**: `~/.claude/projects/<project-hash>/memory/`
-**Scope**: User preferences, project state, workflow conventions
+**Scope**: Collaboration style and project state
 **Tracked in git**: No (outside repo, managed by Claude Code)
-**Loaded by**: Claude Code automatically (`MEMORY.md` loaded each session, 200-line limit with truncation)
+**Loaded by**: Claude Code automatically in a live session (`MEMORY.md`, 200-line limit with truncation); SOVA agents start with auto-memory off
 
 ### What Belongs Here
 
 - Current project phase and next steps
-- User preferences (workflow, tools, communication style)
+- How to work with the person in a live session (communication style)
 - Links to `.claude/rules/` files for quick reference
 - High-level project state that changes between sessions
 
 ### What Does NOT Belong Here
 
+- Instructions governing agent work (code, tests, commits, pull requests, issues), even if phrased as a preference: they go in Tier 1, since no SOVA agent reads this tier
 - Detailed patterns (those go in Tier 1 or Tier 2)
 - Task-specific context (ephemeral, lost after session)
 - Anything that contradicts `AGENTS.md` or `CLAUDE.md`
@@ -174,10 +172,10 @@ One line per pattern, bold label, then the lesson:
 
 ## Knowledge Flow
 
-### During Development (`/develop`, `/develop-full`)
+### After a Session (`/extract-knowledge`, run by a person)
 
 ```
-Session work --> /review --> findings scored 3+
+Session work --> /review --> reusable lessons
                                |
                                v
                          /extract-knowledge
@@ -188,7 +186,7 @@ Session work --> /review --> findings scored 3+
          if stable, cross-cutting        if new, needs confirmation
 ```
 
-### After PR Merge (`/after-merge`)
+### After PR Merge (`/ingest-review`, run by a person)
 
 ```
 PR merged --> /ingest-review --> analyze review comments
@@ -209,8 +207,6 @@ PR merged --> /ingest-review --> analyze review comments
 Tier 2 (agent-memory)
   -- pattern confirmed in 2+ tasks -->
 Tier 1 (.claude/rules/ or AGENTS.md)
-  -- pattern applies to 2+ projects -->
-Tier 0 (~/.claude/shared-knowledge/)
 ```
 
 ---
@@ -235,7 +231,7 @@ mkdir -p /path/to/project/.claude/agent-memory
 cat > /path/to/project/.claude/agent-memory/MEMORY.md << 'EOF'
 # Agent Memory
 
-4-tier architecture: Tier 0 (~/.claude/shared-knowledge/), Tier 1 (.claude/rules/),
+3-tier architecture: Tier 1 (AGENTS.md, .claude/rules/),
 Tier 2 (this dir), Tier 3 (auto-memory). New learnings go here, promoted to rules
 after confirmation.
 
@@ -263,13 +259,6 @@ Add to `.gitignore`:
 .claude/agent-memory/
 ```
 
-### 4. Initialize Tier 0 (once, globally)
-
-```bash
-mkdir -p ~/.claude/shared-knowledge
-touch ~/.claude/shared-knowledge/{patterns,git-workflows,proactive-experimentation,scout-rule}.md
-```
-
 ---
 
 ## Maintenance
@@ -293,7 +282,9 @@ Before promoting a pattern from Tier 2 to Tier 1:
 
 ### Cross-Project Promotion
 
-Before promoting a pattern from Tier 1 to Tier 0:
+A pattern that applies to several projects goes into each project's Tier 1. On Claude Code it may instead go into the user-level rules in `~/.claude/rules/`, which Claude Code loads in every project, headless runs included. Codex loads only `AGENTS.md`, so a rule Codex must follow goes there.
+
+Before copying a pattern to other projects, check:
 - [ ] Pattern applies in 2+ different projects
 - [ ] Pattern is tech-stack-agnostic (or clearly labeled when it isn't)
 - [ ] No contradiction with other projects' conventions

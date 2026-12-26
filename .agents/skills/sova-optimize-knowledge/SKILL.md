@@ -15,26 +15,26 @@ Focus: the arguments provided when this skill is invoked
 
 Auto-discover all knowledge layers. Read every file found.
 
-**Layer 1: Shared knowledge** (cross-project):
+**Layer 1: User-level rules** (Claude Code, loaded in every project; skip if absent):
 ```bash
-ls ~/.claude/shared-knowledge/*.md 2>/dev/null
+find -L ~/.claude/rules -name "*.md" 2>/dev/null
 ```
 
 **Layer 2: Project rules** (stable patterns):
 ```bash
-ls .claude/rules/*.md 2>/dev/null
+find -L AGENTS.md .claude/rules -name "*.md" 2>/dev/null
 ```
 
 **Layer 3: Agent memory** (accumulated learnings):
 ```bash
-ls .claude/agent-memory/*.md 2>/dev/null
+find -L .claude/agent-memory -name "*.md" 2>/dev/null
 ```
 
-**Layer 4: Auto-memory** (user preferences, feedback, project state):
+**Layer 4: Auto-memory** (user preferences, feedback, project state; skip if absent):
 ```bash
-# Find the project memory directory
-find ~/.claude/projects/ -maxdepth 2 -name "MEMORY.md" -path "*/memory/*" 2>/dev/null
-# Then list all files in that directory
+# One directory per project, named after the primary checkout's path with "-" for each "/" and "."
+find ~/.claude/projects/ -maxdepth 3 -name "MEMORY.md" -path "*/memory/*" 2>/dev/null
+# Then list all files in this project's directory only
 ```
 
 **Layer 5: Skills/commands**:
@@ -62,6 +62,8 @@ For each skill:
 - **Does it miss patterns from the knowledge system?** Cookbook says "check X before Y" but the skill doesn't.
 - **Does it reference outdated things?** Old branch names, deprecated tools, removed workflows.
 - **Does it have error recovery gaps?** What happens when a step fails?
+
+**Feedback memories governing agent work** (code, tests, commits, pull requests, issues): SOVA agents start with auto-memory off, so report each one that appears in no rules file (`AGENTS.md`, `CLAUDE.md`, `.claude/rules/`, `~/.claude/rules/`), with a proposed Tier 1 destination (`AGENTS.md` or `.claude/rules/`). If a memory also holds collaboration style, only the agent-governing part moves.
 
 #### 2b. Staleness check
 
@@ -94,7 +96,7 @@ Prioritize by impact: bug prevention > consistency > ergonomics.
 #### B. Knowledge Cleanup
 
 - **Merge**: files covering the same topic across layers
-- **Promote**: cookbook entries confirmed 2+ times that should move to rules
+- **Promote**: cookbook entries confirmed 2+ times that should move to rules, and the feedback memories found in 2a
 - **Prune**: stale, too-specific, or duplicated entries
 - **Delete**: empty stubs and orphaned files
 

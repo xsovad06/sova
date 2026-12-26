@@ -34,7 +34,7 @@
       "managed": true
     },
     "sova-develop/SKILL.md": {
-      "hash": "a3e7f523524c05ac",
+      "hash": "3a448b2734be4cfd",
       "managed": true
     },
     "sova-develop-explain/SKILL.md": {
@@ -46,7 +46,7 @@
       "managed": true
     },
     "sova-extract-knowledge/SKILL.md": {
-      "hash": "1d3319db20f6aaf6",
+      "hash": "c1e12e0e71febe61",
       "managed": true
     },
     "sova-find-task/SKILL.md": {
@@ -74,7 +74,7 @@
       "managed": true
     },
     "sova-optimize-knowledge/SKILL.md": {
-      "hash": "f00a2f1c6c37fb8a",
+      "hash": "20f48deff9da4f39",
       "managed": true
     },
     "sova-pr/SKILL.md": {
@@ -90,7 +90,7 @@
       "managed": true
     },
     "sova-review/SKILL.md": {
-      "hash": "2a923da35b7dfb65",
+      "hash": "43eb303b11005dd8",
       "managed": true
     },
     "sova-review-full/SKILL.md": {
@@ -98,7 +98,7 @@
       "managed": true
     },
     "sova-review-pr/SKILL.md": {
-      "hash": "b6009fbe82d765dd",
+      "hash": "723bf5e0a5a620a7",
       "managed": true
     },
     "sova-simplify/SKILL.md": {

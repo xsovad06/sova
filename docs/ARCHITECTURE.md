@@ -77,7 +77,7 @@ sova/
   .github/scripts/                 # CI gate scripts (bash, plus the stdlib-Python inline template JS check; unit-tested from tests/)
   invariants/                      # Pre-push constraint check scripts (bash)
   knowledge/
-    KNOWLEDGE.md                   # 4-tier knowledge management system
+    KNOWLEDGE.md                   # 3-tier knowledge management system
   templates/                       # Project scaffolding templates
   deploy/                          # systemd + launchd service files
   tests/                           # pytest suite (13000+ tests)

@@ -45,7 +45,7 @@ sova/
     utils/                         # Logging, shell, formatting
   invariants/                      # Pluggable pre-push constraint checks (bash)
   knowledge/
-    KNOWLEDGE.md                   # 4-tier knowledge management system
+    KNOWLEDGE.md                   # 3-tier knowledge management system
   templates/
     CLAUDE.md                      # Starter config for Claude Code
     AGENTS.md                      # Cross-AI-tool guidance
@@ -112,10 +112,9 @@ The wizard (CLI or UI) walks the user through these decisions:
 - **Lint requirement**: Auto-fix or just report?
 
 ### Knowledge Management
-- **Knowledge tier setup**: Initialize the standardized 4-tier system (see KNOWLEDGE.md)
+- **Knowledge tier setup**: Initialize the standardized 3-tier system (see KNOWLEDGE.md)
 - **Rules files**: Which `.claude/rules/*.md` to seed? (architecture, patterns, testing, ui, models)
 - **Agent memory**: Initialize `.claude/agent-memory/` with template files?
-- **Shared knowledge**: Enable cross-project knowledge at `~/.claude/shared-knowledge/`?
 
 ### PR Standards
 - **PR template**: What sections? (Summary, Test Plan, Screenshots, Breaking Changes?)
