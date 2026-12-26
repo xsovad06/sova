@@ -135,6 +135,7 @@ class _ChangeSurvey:
     staged_stat: str = ""
     untracked: tuple[str, ...] = ()
     changed_files: tuple[str, ...] = ()
+    agent_notes: tuple[str, ...] = ()
 
     @property
     def has_changes(self) -> bool:
@@ -185,7 +186,13 @@ class CommitStep(BaseStep):
             log.warning("step.commit.budget_skip_hooks", fraction=ctx.resource_remaining_fraction)
 
         try:
-            await git_ops.commit(message, cwd=ctx.working_dir, no_verify=no_verify, config=ctx.config)
+            await git_ops.commit(
+                message,
+                cwd=ctx.working_dir,
+                no_verify=no_verify,
+                config=ctx.config,
+                leave_untracked=survey.agent_notes,
+            )
             return StepResult(success=True, summary=f"Committed: {message}")
         except RuntimeError as exc:
             return StepResult(success=False, summary="Commit failed", error=str(exc))
@@ -233,6 +240,8 @@ class CommitStep(BaseStep):
             staged_stat=staged_stat,
             untracked=meaningful_untracked,
             changed_files=changed_files,
+            # Root files only: a project may track the agent directories, and a new file there belongs in the commit.
+            agent_notes=tuple(f for f in untracked_files if "/" not in f and is_agent_artifact(f)),
         )
 
     async def _handle_no_changes(self, ctx: ExecutionContext) -> StepResult:

@@ -744,7 +744,7 @@ class TestCommit:
                 await commit("chore: update", cwd=Path("/repo"))
 
             # The runtime-path excludes are probed against the repo (tests/test_untracked_collisions.py).
-            stub_stage_all.assert_awaited_once_with(RUNTIME_STATE_PATHS, Path("/repo"))
+            stub_stage_all.assert_awaited_once_with(RUNTIME_STATE_PATHS, Path("/repo"), extra=())
             assert not [c for c in mock_run.call_args_list if "add" in c[0]]
 
     async def test_commits_with_no_verify(self) -> None:

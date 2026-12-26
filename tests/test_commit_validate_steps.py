@@ -5,6 +5,7 @@ Split from tests/test_core.py; see docs/testing-guidelines.md, "Test File Layout
 
 from __future__ import annotations
 
+import os
 import shlex
 from collections.abc import Callable
 from decimal import Decimal
@@ -2819,6 +2820,57 @@ class TestCommitStepAgentArtifacts:
 
         assert result.success
         mock_commit.assert_awaited_once()
+
+    async def test_leaves_an_agents_untracked_note_out_of_the_commit(self, tmp_path: Path) -> None:
+        """Against a real repo: only the note stays behind. A spec, a new `.claude/` file and an edit to a file the
+        project tracks under the same name prefix are still committed (#1763)."""
+        import subprocess
+
+        from sova.core.steps.commit import CommitStep
+
+        def git(*args: str) -> str:
+            return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
+
+        git("init", "-q")
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "t")
+        git("config", "core.excludesFile", os.devnull)
+        (tmp_path / ".agent-rules.md").write_text("tracked\n")
+        git("add", "-A")
+        git("commit", "-qm", "base")
+        committed = [".agent-rules.md", ".claude/commands/new.md", ".claude/specs/42-x.md", "src.py"]
+        for path in [*committed, ".agent-summary.md"]:
+            (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / path).write_text("new\n")
+
+        result = await CommitStep().execute(_make_ctx(tmp_path / "project", worktree_dir=tmp_path))
+
+        assert result.success, result.error
+        assert git("show", "--name-only", "--format=", "HEAD").split() == committed
+        assert git("status", "--porcelain").split() == ["??", ".agent-summary.md"]
+
+    @pytest.mark.parametrize("subdir", ["", "sub"])
+    async def test_commits_a_replacement_at_a_path_head_tracks(self, tmp_path: Path, subdir: str) -> None:
+        """A new file at a staged removal is not a note: leaving it out would commit the deletion alone."""
+        from sova.git.operations import commit
+        from sova.utils.shell import run_checked
+
+        await run_checked("git", "init", "-q", cwd=tmp_path)
+        await run_checked("git", "config", "user.email", "t@example.com", cwd=tmp_path)
+        await run_checked("git", "config", "user.name", "t", cwd=tmp_path)
+        await run_checked("git", "config", "core.excludesFile", os.devnull, cwd=tmp_path)
+        work = tmp_path / subdir
+        work.mkdir(exist_ok=True)
+        (work / ".agent-rules.md").write_text("tracked\n")
+        await run_checked("git", "add", "-A", cwd=tmp_path)
+        await run_checked("git", "commit", "-qm", "base", cwd=tmp_path)
+        await run_checked("git", "rm", "-q", "--cached", ".agent-rules.md", cwd=work)
+        (work / ".agent-rules.md").write_text("replaced\n")
+
+        await commit("fix(core): replace", cwd=work, leave_untracked=(".agent-rules.md",))
+
+        shown = await run_checked("git", "show", "HEAD:./.agent-rules.md", cwd=work)
+        assert shown.stdout.strip() == "replaced"
 
 
 # ---------------------------------------------------------------------------

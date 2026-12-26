@@ -100,8 +100,8 @@ def exclude_pathspecs(
     A dropped name-prefix exclude whose directory is not itself ignored (``.claude/sova.db`` ignored, ``.claude/``
     not) also gets ``<prefix>-*`` and ``<prefix>.*`` glob excludes, which git accepts (neither matches the ignored
     path itself) and which cover a sidecar (``sova.db-wal``, ``sova.db.settings-stamp``) created after *keep* was
-    listed. *extra* is appended as is (pathspecs with no literal part, which git never refuses, such as
-    ``:(exclude,glob)**/.env``).
+    listed. *extra* is appended as is, so it holds only pathspecs git never refuses: no literal part
+    (``:(exclude,glob)**/.env``), or a path that is not ignored.
 
     A name prefix that another name prefix in *excluded* already covers through a sidecar separator
     (``.claude/sova.db.settings-stamp`` under ``.claude/sova.db``) gets no pathspec: the covering prefix's exclude or
