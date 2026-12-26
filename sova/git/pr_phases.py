@@ -27,6 +27,7 @@ from sova.git.pr import (
     sha_has_workflow_runs,
     update_pr_body,
 )
+from sova.git.workflow_paths import owed_run
 from sova.utils.files import read_text_or_none
 from sova.utils.gh import TRUSTED_AUTHOR_ASSOCIATIONS, closing_issue_refs, parse_issue_links
 from sova.utils.shell import run
@@ -95,6 +96,12 @@ MERGEABILITY_RETRY_SECONDS = 5.0
 # gh's answer for the rulesets endpoint on a plan that has none: no ruleset can require anything there.
 _NO_RULESETS_PLAN = "Upgrade to GitHub Pro"
 _NO_REQUIRED = ("no required checks reported", "no checks reported")
+# GitHub's files endpoint ends its list here without saying so.
+_MAX_LISTED_FILES = 3000
+_WORKFLOWS_QUERY = (
+    "query($owner:String!,$name:String!,$tree:String!){repository(owner:$owner,name:$name)"
+    "{object(expression:$tree){... on Tree{entries{name object{... on Blob{text}}}}}}}"
+)
 
 
 class PhaseError(RuntimeError):
@@ -304,6 +311,43 @@ async def _head_runs(sha: str, *, repo: str, env: dict[str, str] | None) -> dict
     }
 
 
+async def _changed_files(pr: int, *, repo: str, env: dict[str, str] | None) -> list[str]:
+    """Every path the PR changes, a renamed file's old one included."""
+    ok, out, err = await _gh("api", f"repos/{repo}/pulls/{pr}/files?per_page=100", "--paginate", env=env)
+    try:
+        pages = _json_documents(out) if ok else []
+    except json.JSONDecodeError:
+        pages = []
+    if not pages or any(not isinstance(page, list) for page in pages):
+        raise PhaseError(f"Unable to list the changed files of PR #{pr}: {err.strip() or 'unexpected output'}")
+    rows = [row for page in pages for row in page]
+    if len(rows) >= _MAX_LISTED_FILES:
+        raise PhaseError(f"PR #{pr} changes more files than GitHub lists ({_MAX_LISTED_FILES})")
+    return [str(row[key]) for row in rows for key in ("filename", "previous_filename") if row.get(key)]
+
+
+async def _base_workflows(base: str, *, repo: str, env: dict[str, str] | None) -> dict[str, str]:
+    """The text of each workflow file on *base*, by name: a PR's own copy must not say whether its suite is due."""
+    owner, _, name = repo.partition("/")
+    # The full ref: git reads a short name as the tag when a tag and the branch share it.
+    tree_at = f"refs/heads/{base}:.github/workflows"
+    fields = {"query": _WORKFLOWS_QUERY, "owner": owner, "name": name, "tree": tree_at}
+    args = [arg for key, value in fields.items() for arg in ("-f", f"{key}={value}")]
+    ok, out, err = await _gh("api", "graphql", *args, env=env)
+    try:
+        tree = json.loads(out)["data"]["repository"]["object"] if ok else None
+        entries = tree["entries"] if tree else []
+    except (ValueError, KeyError, TypeError):
+        ok, entries = False, []
+    if not ok:
+        raise PhaseError(f"Unable to read the workflows of {base}: {err.strip() or 'unexpected output'}")
+    return {
+        entry["name"]: (entry.get("object") or {}).get("text") or ""
+        for entry in entries
+        if entry["name"].endswith((".yml", ".yaml"))
+    }
+
+
 def _run_of(check: CICheck, repo: str) -> str:
     """The id of the workflow run *check* links to, or "" for another service's check."""
     match = re.search(rf"/{re.escape(repo)}/(?:actions/)?runs/(\d+)", check.details_url, re.IGNORECASE)
@@ -318,8 +362,10 @@ class _LabeledRun:
     label: str
     repo: str
     env: dict[str, str] | None
+    base: str
     labeled_at: str = ""
     runs: dict[str, _HeadRun] | None = None
+    none_due: bool = False  # `owed` found that path filters skip every changed file
 
     async def snapshot(self, sha: str) -> None:
         """Read the label time and the runs of *sha*. Call it before reading the checks.
@@ -353,6 +399,22 @@ class _LabeledRun:
         rerun = {runs[run].workflow for run in started}
         owed |= {check.name for check in checks if check not in counted and self._workflow(check, runs) not in rerun}
         return counted, sorted(owed | {check.name for check in counted}) if owed else []
+
+    async def owed(self) -> str | None:
+        """Why the label should have started a run, or None when path filters keep every workflow from starting.
+
+        Call it once `deciding` found no run. Any run on the head leaves one owed: its files do start workflows.
+        """
+        if self.runs is None:
+            return "GitHub does not show when the label went on"
+        if self.runs:
+            return "the head has an earlier run"
+        if self.none_due:
+            return None
+        files = await _changed_files(self.pr, repo=self.repo, env=self.env)
+        reason = owed_run(files, await _base_workflows(self.base, repo=self.repo, env=self.env), self.base)
+        self.none_due = reason is None
+        return reason
 
     def _suite(
         self, counted: list[CICheck], names: list[str], runs: dict[str, _HeadRun], started: set[str]
@@ -395,7 +457,10 @@ class _LabeledRun:
 
 @dataclass(frozen=True)
 class _LabeledJudge:
-    """Judge each poll by the labelled run, which has *grace* seconds from *since* to start."""
+    """Judge each poll by the labelled run, which has *grace* seconds from *since* to start.
+
+    When path filters keep it from starting, the checks decide as on a project without the label.
+    """
 
     run: _LabeledRun
     grace: float
@@ -413,9 +478,19 @@ class _LabeledJudge:
         label = self.run.label
         if self.clock() - self.since < self.grace:
             return None, f"no workflow run has followed the label {label} yet"
-        # Phase 4 of /integrate-pr stops on NO CI TRIGGERED only after a `missing` line.
-        self.emit(f"missing\ta workflow run started by the label {label}")
-        return Verdict(NO_CI_TRIGGERED, f"no workflow run for head {sha} followed the label {label}"), ""
+        first = not self.run.none_due
+        if owed := await self.run.owed():
+            # Phase 4 of /integrate-pr stops on NO CI TRIGGERED only after a `missing` line.
+            self.emit(f"missing\ta workflow run started by the label {label}")
+            return Verdict(NO_CI_TRIGGERED, f"no workflow run for head {sha} followed the label {label}: {owed}"), ""
+        if first:
+            self.emit(f"path filters skip every changed file, so the label {label} starts no workflow run")
+        judgement = _judge(checks, names, self.emit)
+        return judgement if checks else (_never_ran(sha), "")
+
+
+def _never_ran(sha: str) -> Verdict:
+    return Verdict(NO_CI_TRIGGERED, f"no check and no workflow run for head {sha}")
 
 
 @dataclass
@@ -488,7 +563,8 @@ async def wait_ci(
     `gh pr checks --required` reports join the deciding set only when the rulesets name at least one check
     (#1321 as corrected by #1434); otherwise every check decides.
 
-    With a *full_suite* label, a PR without it gets it and only what ran since then decides (issue #1703).
+    With a *full_suite* label, a PR without it gets it and only what ran since then decides (issue #1703), unless
+    path filters keep the label from starting anything (issue #1792).
     """
     state: dict[str, str] = {}
     try:
@@ -519,7 +595,7 @@ async def _poll_ci(
     sha, base, labeled = await _wait_target(pr, full_suite.name, repo=repo, env=env)
     state["sha"] = sha
     ruleset_names = required_check_names(await read_branch_rules(repo, base, env=env))
-    judge = await _judge_for(pr, sha, full_suite, labeled, emit, clock, repo=repo, env=env)
+    judge = await _judge_for(pr, sha, base, full_suite, labeled, emit, clock, repo=repo, env=env)
     label_decides = isinstance(judge, _LabeledJudge)
     no_ci_polls = 0
     while True:
@@ -539,7 +615,7 @@ async def _poll_ci(
                 checks, sha, no_ci_polls, repo=repo, github_user=github_user, emit=emit
             )
             if no_ci_polls >= NO_CI_POLLS:
-                return Verdict(NO_CI_TRIGGERED, f"no check and no workflow run for head {sha}")
+                return _never_ran(sha)
         if clock() + interval >= deadline:
             return _undecided(bool(checks) or label_decides, pending_detail)
         await sleep(interval)
@@ -578,6 +654,7 @@ async def _judge_poll(
 async def _judge_for(
     pr: int,
     sha: str,
+    base: str,
     full_suite: FullSuiteLabel,
     labeled: bool,
     emit: Callable[[str], None],
@@ -595,7 +672,7 @@ async def _judge_for(
     if not labeled:
         await _add_label(pr, label, repo=repo, env=env)
         emit(f"added the label {label} to PR #{pr}: only the run it starts on head {sha} decides")
-    return _LabeledJudge(_LabeledRun(pr, label, repo, env), grace, since=clock(), clock=clock, emit=emit)
+    return _LabeledJudge(_LabeledRun(pr, label, repo, env, base), grace, since=clock(), clock=clock, emit=emit)
 
 
 async def _moved_head(pr: int, sha: str, *, repo: str, env: dict[str, str] | None) -> str:
@@ -777,22 +854,24 @@ async def ci_hold(
 
     One read, judged as `wait-ci` judges a poll: the same deciding names, so a standalone call with any ``--head``
     cannot dismiss a review while that head's CI is pending, failing or missing a required check. With a
-    *full_suite_label*, a head whose labelled suite has not run did not pass.
+    *full_suite_label*, a head whose labelled suite has not run did not pass, unless path filters skip it.
     """
     data = await pr_view(pr, "baseRefName,labels" if full_suite_label else "baseRefName", repo=repo, env=env)
     if full_suite_label and not _carries(data, full_suite_label):
         return f"the full suite has not run on {head}: PR #{pr} does not carry the label {full_suite_label}"
-    ruleset_names = required_check_names(await read_branch_rules(repo, str(data.get("baseRefName", "")), env=env))
-    suite = _LabeledRun(pr, full_suite_label, repo, env)
+    base = str(data.get("baseRefName", ""))
+    ruleset_names = required_check_names(await read_branch_rules(repo, base, env=env))
+    suite = _LabeledRun(pr, full_suite_label, repo, env, base)
     if full_suite_label:
         await suite.snapshot(head)
     checks = await _read_checks(head, repo=repo, github_user=github_user)
     decide = await _deciding_names(pr, ruleset_names, repo=repo, env=env)
     if full_suite_label:
         found = suite.deciding(checks, decide)
-        if found is None:
-            return f"no workflow run for {head} followed the label {full_suite_label}"
-        checks, decide = found
+        if found is not None:
+            checks, decide = found
+        elif owed := await suite.owed():
+            return f"no workflow run for {head} followed the label {full_suite_label}: {owed}"
     verdict, pending_detail = _judge(checks, decide, lambda _line: None)
     if verdict is not None:
         return None if verdict.token == "CI PASSED" else f"{verdict.token}: {verdict.detail}"

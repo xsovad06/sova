@@ -106,7 +106,7 @@ def wait_ci_cmd(
 ) -> None:
     """Wait up to 540 s for the head's checks; ends with CI PASSED, CI FAILED, CI CANCELED, CI PENDING,
     NO CI TRIGGERED or NO CHECKS. Re-run it on CI PENDING or NO CHECKS. With ci.full_suite_label set it adds that
-    label when the PR lacks it, and only the run that starts decides."""
+    label when the PR lacks it, and only the run that starts decides, unless path filters skip every changed file."""
     _run(_wait_ci(pr, failure_logs, project, push_checks=push_checks))
 
 
