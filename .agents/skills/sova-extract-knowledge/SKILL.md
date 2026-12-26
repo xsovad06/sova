@@ -101,7 +101,7 @@ List what was extracted and where it was saved. Flag any patterns promoted from 
 
 ## Rules
 
-- Only save **confirmed, stable patterns**, not one-off debugging notes
+- Only save **confirmed, stable patterns**, not one-off debugging notes; an owner instruction needs no further confirmation
 - Update existing entries when the pattern evolved
 - Keep entries actionable: someone reading them should know exactly what to do
 - No session-specific context (task details, in-progress work)
