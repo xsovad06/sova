@@ -37,7 +37,7 @@ def owed_run(files: list[str], workflows: dict[str, str], base: str) -> str | No
             return f"the filters of {name} could not be read"
         if passing:
             return f"{name} runs for {passing}"
-        reacting = reacting or any(targeted)
+        reacting = reacting or True in targeted
     return None if reacting else "no workflow of the base branch runs when a label is added"
 
 
