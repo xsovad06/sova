@@ -11,7 +11,8 @@ import re
 from sova.config.models import ProjectConfig
 
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
-_DOUBLE_DASH_RE = re.compile(r" -{2} ")
+# An inline code span (kept as written) or a prose separator.
+_CODE_SPAN_OR_DASH_RE = re.compile(r"(?P<code>(?<!`)(?P<tick>`+)(?!`).+?(?<!`)(?P=tick)(?!`))| -{2} ")
 
 
 def split_fenced_lines(text: str) -> list[tuple[bool, str]]:
@@ -53,13 +54,16 @@ def split_fenced_lines(text: str) -> list[tuple[bool, str]]:
 def dedash_prose(text: str) -> str:
     """Replace space-dash-dash-space prose separators (AGENTS.md forbids them, see invariants/no-double-dash.sh).
 
-    Fenced code blocks are left untouched, mirroring the invariant's own exemption for them: a
+    Fenced code blocks and inline code spans are left untouched, mirroring the invariant's own exemption for them: a
     real shell ``--`` flag or example inside a fence must not be rewritten. Shared by every
     renderer that derives distributable text from canonical ``sova/commands/data/commands/*.md`` bodies (today:
     ``sova.commands.marketplace_export``, ``sova.commands.skill_render``), since those bodies
     predate the invariant and still use `` -- `` themselves.
     """
-    return "\n".join(line if fenced else _DOUBLE_DASH_RE.sub(": ", line) for fenced, line in split_fenced_lines(text))
+    return "\n".join(
+        line if fenced else _CODE_SPAN_OR_DASH_RE.sub(lambda m: m["code"] or ": ", line)
+        for fenced, line in split_fenced_lines(text)
+    )
 
 
 def workflow_reference_re(name: str) -> re.Pattern[str]:

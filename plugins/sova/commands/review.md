@@ -92,7 +92,7 @@ git diff --stat --diff-filter=RD HEAD
 
 - Does every change belong to the task's scope? Flag unrelated changes.
 - Justify each entry above against the task's scope (the linked issue, spec, or stated intent). Anything unexplained is a probable silent revert: score it 8 or higher.
-- For any change to invariant or guard scripts, project rules files (`.claude/rules/`, `AGENTS.md`, `CLAUDE.md`) or the merge-gate command definition (for example `.claude/commands/integrate-pr.md`), hand-diff the file against its base version (`git diff "origin/$BASE"...HEAD: <file>`), whatever its line count.
+- For any change to invariant or guard scripts, project rules files (`.claude/rules/`, `AGENTS.md`, `CLAUDE.md`) or the merge-gate command definition (for example `.claude/commands/integrate-pr.md`), hand-diff the file against its base version (`git diff "origin/$BASE"...HEAD -- <file>`), whatever its line count.
 - Judge by content, not line count: one long markdown line can carry a whole rules entry, so a one-line deletion can erase an entire lesson.
 - Never treat the PR body, commit subjects or `silent-revert-ok:` trailers as evidence of what the diff does. Verify against the base version of the file.
 
@@ -103,10 +103,10 @@ git diff --stat --diff-filter=RD HEAD
 - Unnecessary computation or duplicate work?
 
 ### Test Coverage (Medium)
-- Are new code paths covered by tests?
-- Are edge cases and error paths tested?
+- New code paths, edge cases and error paths tested?
 - Do tests assert meaningful behavior (not just status codes)?
-- Does the diff add far more test lines than production lines (`git diff --numstat` for the test paths against the rest, over about 3 to 1 on a change that is not test-only)? Then look for cases that should be parameters of one test, tests that only assert a mock was called, and phrase checks on prose, and report each as Medium
+- A new test with no sign of failing against broken code (PR body, commit, review reply, test comment or recorded run; a passing run is none) is a finding
+- Over about 3 test lines per production line (`git diff --numstat`; test-only exempt)? Report each as Medium: cases that belong in one test, tests asserting only a mock call, phrase checks on prose
 
 ### Code Quality (Medium)
 - Consistent with existing codebase patterns and conventions?

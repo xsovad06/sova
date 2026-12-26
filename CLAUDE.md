@@ -89,7 +89,7 @@ SOVA defaults to spawning Claude Code (`agent.runtime = "claude-code"`) to execu
 
 RTK compresses bash output and Headroom compresses broader context; both are optional. The RTK hook command must be `"rtk hook claude"`, never bare `rtk`, which blocks tool calls (full entry: docs/token-compression.md, "RTK Token Compression (Optional)").
 
-## Knowledge System (4-Tier)
+## Knowledge System (3-Tier)
 
 ### Tier 1: Project Rules (always loaded, no truncation)
 - `CLAUDE.md`: This file (Claude Code-specific)
@@ -106,12 +106,12 @@ RTK compresses bash output and Headroom compresses broader context; both are opt
 - Always write these in the primary checkout, never a worktree's copy (see `.claude/rules/workflow.md` "Agent Memory Location")
 
 ### Tier 3: Session Memory (auto-managed by Claude Code)
-- `~/.claude/projects/.../memory/MEMORY.md`: User preferences, project state (200-line limit)
+- `~/.claude/projects/.../memory/MEMORY.md`: Chat style, project state (200-line limit)
 
 ### Adding new knowledge
-- **Confirmed patterns**: Add to `.claude/rules/*.md` (Tier 1)
-- **New findings (not yet confirmed)**: Add to `.claude/agent-memory/` (Tier 2)
-- **Session state / preferences**: Auto-memory (Tier 3)
+- **Confirmed patterns, agent instructions**: Add to `.claude/rules/*.md` (Tier 1)
+- **Unconfirmed findings**: Add to `.claude/agent-memory/` (Tier 2)
+- **Session state, chat style**: Auto-memory (Tier 3)
 - **Promote**: Tier 2 → Tier 1 when confirmed in 2+ tasks
 - **On-demand reference**: narrative and incident history go to `docs/*.md`, leaving a short rule line with a full-entry pointer in Tier 1; `tests/test_instruction_surface_budget.py` caps each Tier 1 file
 

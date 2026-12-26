@@ -43,16 +43,17 @@
 
 ## Knowledge System
 
-This project uses a four-tier knowledge management system. See [KNOWLEDGE.md](KNOWLEDGE.md) for full architecture.
+This project uses a three-tier knowledge management system. See [KNOWLEDGE.md](KNOWLEDGE.md) for full architecture.
 
 | Tier | Location | Scope | In Git? |
 |------|----------|-------|---------|
-| 0 | `~/.claude/shared-knowledge/` | Cross-project patterns | No |
 | 1 | `AGENTS.md`, `CLAUDE.md`, `.claude/rules/*.md` | Project conventions (always loaded) | Yes |
 | 2 | `.claude/agent-memory/` | Agent learnings (loaded at task start) | No |
 | 3 | `~/.claude/projects/.../memory/` | User session memory (auto-managed) | No |
 
-**Promotion flow**: Tier 2 (confirmed in 2+ tasks) → Tier 1 (confirmed in 2+ projects) → Tier 0.
+**Promotion flow**: Tier 2 (confirmed in 2+ tasks) → Tier 1.
+
+A pattern that applies to several projects goes into each project's Tier 1. On Claude Code it may instead go into the user-level rules in `~/.claude/rules/`, which Claude Code loads in every project, headless runs included. Codex loads only `AGENTS.md`, so a rule Codex must follow goes there.
 
 ### Rules Files
 

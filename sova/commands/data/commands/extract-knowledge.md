@@ -15,12 +15,9 @@ Review this session's work and extract reusable knowledge into the project's kno
 
 ## Knowledge Architecture
 
-This project uses a four-tier knowledge system:
+This project uses a three-tier knowledge system:
 
-### Tier 0: `~/.claude/shared-knowledge/` (cross-project patterns)
-Reusable patterns that apply across multiple repositories. Loaded by agent startup scripts.
-
-### Tier 1: `.claude/rules/*.md` (project rules, always loaded)
+### Tier 1: `AGENTS.md` and `.claude/rules/*.md` (project rules, always loaded)
 Stable patterns loaded into every session via CLAUDE.md. Primary destination for confirmed conventions that apply to all contributors (human and agent).
 
 ### Tier 2: `.claude/agent-memory/` (agent learnings)
@@ -33,7 +30,7 @@ Lessons learned from development and review cycles. Destination for agent-specif
 Always write Tier 2 files in the PRIMARY checkout (`git rev-parse --git-common-dir` resolves it from a worktree): `.claude/agent-memory/` may be gitignored, and a worktree's copy is deleted with the worktree.
 
 ### Tier 3: User auto-memory (`~/.claude/projects/.../memory/`)
-User preferences, workflow conventions, and project state.
+How to work with the person in a live session, and project state. SOVA agents start with auto-memory off.
 
 ## Steps
 
@@ -51,7 +48,10 @@ For each finding, determine the right destination:
 | ORM/framework gotchas, review lessons | the matching `.claude/agent-memory/cookbook/<domain>.md` (or the section of `cookbook.md`) |
 | Recurring mistakes | `.claude/agent-memory/common-mistakes.md` |
 | Agent workflow or project pattern changes | `.claude/agent-memory/MEMORY.md` |
-| User preferences, workflow, collaboration style | User auto-memory |
+| Owner instruction governing agent work (code, tests, commits, pull requests, issues), even if phrased as a user preference | Tier 1 (`AGENTS.md` or `.claude/rules/`): SOVA agents start with auto-memory off |
+| How to work with the person in a live session (collaboration style) | User auto-memory |
+
+If the project has no `.claude/rules/`, or the rule must reach Codex (which loads only `AGENTS.md`), use `AGENTS.md`. A pattern that applies to several projects goes into each project's Tier 1. On Claude Code it may instead go into the user-level rules in `~/.claude/rules/`, which Claude Code loads in every project, headless runs included.
 
 ### 3. Check for Duplicates
 
@@ -63,7 +63,7 @@ Before writing anything:
 
 ### 4. Write Knowledge
 
-**For `.claude/rules/*.md` (Tier 1):**
+**For `AGENTS.md` and `.claude/rules/*.md` (Tier 1):**
 - Follow the existing structure and formatting of the target file
 - Write concise entries with bold labels, then the lesson
 - These are always loaded, so keep entries actionable and specific to this project
@@ -75,7 +75,7 @@ Before writing anything:
 
 **For user auto-memory (Tier 3):**
 - Follow the two-step process: write topic file, then update `MEMORY.md` index
-- Only for genuinely new user preferences or workflow changes
+- Only for a genuinely new collaboration preference or project state, never an instruction governing agent work (Tier 1)
 
 ### 5. Verify Sizes
 

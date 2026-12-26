@@ -310,6 +310,12 @@ class TestTemplates:
 class TestFenceAwareProse:
     """split_fenced_lines()/dedash_prose(): the shared code-vs-prose split both renderers rely on."""
 
+    def test_dedash_keeps_inline_code_spans(self) -> None:
+        from sova.commands.templates import dedash_prose
+
+        sep = " -" + "- "
+        assert dedash_prose(f"run `git diff{sep}<file>`{sep}then") == f"run `git diff{sep}<file>`: then"
+
     def test_split_marks_fenced_and_delimiter_lines(self) -> None:
         from sova.commands.templates import split_fenced_lines
 
