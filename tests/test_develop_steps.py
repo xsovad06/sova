@@ -233,7 +233,7 @@ class TestDevelopStep:
         assert "no substantive" in gate.reason.lower()
 
     async def test_gate_check_fails_with_only_untracked_metadata(self, tmp_path: Path) -> None:
-        """Gate must fail when only untracked .sova/ or .claude/ metadata exists."""
+        """Gate must fail when only untracked agent files (metadata, the agent's own notes) exist."""
         from sova.core.steps.develop import DevelopStep
 
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
@@ -244,7 +244,9 @@ class TestDevelopStep:
                 MagicMock(success=True, stdout=""),  # git diff --stat HEAD
                 MagicMock(success=True, stdout=""),  # git diff --cached --stat
                 MagicMock(success=True, stdout=""),  # git log base..HEAD
-                MagicMock(success=True, stdout="?? .sova/test-baseline.json\n?? .claude/memory.md\n"),
+                MagicMock(
+                    success=True, stdout="?? .sova/test-baseline.json\n?? .claude/memory.md\n?? .agent-summary.md\n"
+                ),
             ]
             gate = await step.validate_output(ctx)
 

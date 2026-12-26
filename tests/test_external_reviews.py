@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from decimal import Decimal
@@ -59,6 +60,15 @@ def _sova_commit_config(**kwargs: Any) -> ProjectConfig:
     """A config with SOVA's own commit lists (the loader gives them only to the SOVA repository)."""
     commit = CommitConfig(types=list(DEFAULT_COMMIT_TYPES), scopes=list(DEFAULT_COMMIT_SCOPES))
     return ProjectConfig(commit=commit, **kwargs)
+
+
+@pytest.fixture(autouse=True)
+def _no_untracked_notes() -> Iterator[None]:
+    """The contexts here point at no repository, so the fallback commit's untracked-note listing is stubbed."""
+    with patch(
+        "sova.core.steps.address_external_findings.untracked_note_excludes", new_callable=AsyncMock, return_value=()
+    ):
+        yield
 
 
 def _make_ctx(**kwargs: Any) -> ExecutionContext:
@@ -1368,8 +1378,9 @@ class TestAddressExternalFindingsStep:
             assert has_changes is expected_changes
             assert new_commits is expected_new_commits
 
-    async def test_validate_output_passes_when_only_mirrored_infrastructure_is_untracked(self) -> None:
-        """The gate must not fail on pure mirror churn, no commit or push involved."""
+    @pytest.mark.parametrize("path", [".claude/skills/design-taste/", ".agent-summary.md"])
+    async def test_validate_output_passes_when_only_agent_files_are_untracked(self, path: str) -> None:
+        """The gate must not fail on mirror churn or an agent's own notes, no commit or push involved."""
         from sova.core.steps.address_external_findings import AddressExternalFindingsStep
 
         cfg = ProjectConfig(external_reviews=_ext_config())
@@ -1382,7 +1393,7 @@ class TestAddressExternalFindingsStep:
             mock_run.side_effect = [
                 _shell_result(stdout=""),  # git diff --stat HEAD
                 _shell_result(stdout=""),  # git diff --cached --stat
-                _shell_result(stdout="?? .claude/skills/design-taste/\n"),  # git status --porcelain
+                _shell_result(stdout=f"?? {path}\n"),  # git status --porcelain
                 _shell_result(stdout="abc123"),  # git log base..HEAD --oneline
             ]
 
@@ -1486,6 +1497,37 @@ class TestAddressExternalFindingsStep:
         assert pushed is True
         mock_commit.assert_awaited_once()
         mock_push.assert_awaited_once()
+
+    async def test_persist_changes_commits_an_edit_to_a_tracked_file_under_a_note_prefix(self, tmp_path: Path) -> None:
+        """Against a real repo: the edit reaches the commit its thread is resolved on, the new note does not."""
+        from sova.core.steps.address_external_findings import AddressExternalFindingsStep
+        from sova.git.untracked_collisions import untracked_note_excludes
+        from sova.utils.shell import run_checked
+
+        async def git(*args: str) -> str:
+            return (await run_checked("git", *args, cwd=tmp_path)).stdout
+
+        await git("init", "-q", "-b", "main")
+        await git("config", "user.email", "t@example.com")
+        await git("config", "user.name", "t")
+        await git("config", "core.excludesFile", os.devnull)
+        (tmp_path / ".agent-rules.md").write_text("tracked\n")
+        await git("add", "-A")
+        await git("commit", "-qm", "base")
+        await git("checkout", "-qb", "feat/test")
+        (tmp_path / ".agent-rules.md").write_text("fixed\n")
+        (tmp_path / ".agent-summary.md").write_text("note\n")
+        ctx = _make_ctx(branch_name="feat/test", worktree_dir=tmp_path)
+
+        with (
+            patch("sova.core.steps.address_external_findings.untracked_note_excludes", untracked_note_excludes),
+            patch("sova.git.operations.push", new_callable=AsyncMock),
+        ):
+            result = await AddressExternalFindingsStep()._persist_changes(ctx, 0, message="fix(core): test")
+
+        assert result == (True, False, True)
+        assert (await git("show", "--name-only", "--format=", "HEAD")).split() == [".agent-rules.md"]
+        assert (await git("status", "--porcelain")).split() == ["??", ".agent-summary.md"]
 
     async def test_persist_changes_skips_push_when_commit_fails(self) -> None:
         """A failed commit leaves HEAD where it was, so there is nothing to publish."""

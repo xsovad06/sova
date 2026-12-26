@@ -1,9 +1,9 @@
-"""Shared git pathspec/regex helpers for excluding mirrored agent infrastructure.
+"""Shared git pathspec/regex helpers for excluding agent files.
 
 Leaf module (only depends on ``sova.agents.registry``) so every step and git
-helper that needs to tell "the agent's own work" apart from inherited
-``.claude/``/``.sova/``/runtime-skills mirror churn shares one definition
-instead of drifting. Hoisted out of three near-identical copies in
+helper that needs to tell the task's work apart from inherited
+``.claude/``/``.sova/``/runtime-skills mirror churn and an agent's own notes
+shares one definition instead of drifting. Hoisted out of three near-identical copies in
 ``sova/core/steps/develop.py``, ``sova/core/steps/rearrange_commits.py`` and
 ``sova/git/worktree.py`` (issue #1090 review), each of which independently
 derived the same prefixes from ``artifact_exclusion_prefixes()``.
@@ -15,15 +15,20 @@ import re
 
 from sova.agents.registry import artifact_exclusion_prefixes
 
-# `.claude/` and `.sova/` hold agent infrastructure the pipeline itself mirrors
-# into every worktree (ensure_claude_artifacts); `artifact_exclusion_prefixes()`
-# adds every registered RuntimeAdapter's own mirrored skills directory on top
-# (e.g. Codex's `.agents/skills/`). None of it is the agent's own work, so
-# churn there must never count as "uncommitted changes" or "untracked work".
 # SOVA's per-project state dir (the test baseline lives here).
 SOVA_STATE_DIR = ".sova/"
 
-RUNTIME_ARTIFACT_PREFIXES = frozenset({".claude/", SOVA_STATE_DIR}) | artifact_exclusion_prefixes()
+# Mirrored into every worktree, so even an edit to a tracked file there is not the task's work: `.claude/` and `.sova/`
+# (ensure_claude_artifacts), plus each registered runtime's own directories.
+MIRRORED_PREFIXES = frozenset({".claude/", SOVA_STATE_DIR}) | artifact_exclusion_prefixes()
+
+# These name an agent's file only while it is untracked (`.agent-summary.md`): a project may track files under them.
+AGENT_NOTE_PREFIXES = frozenset({".agents/", ".agent-", ".sova-"})
+
+# The one list of agent files, read by the commit steps (`is_agent_artifact()`) and by the gates, so a file one of them
+# leaves behind is never "untracked work" to the other. One intended difference: `is_agent_artifact()` lets
+# `.claude/specs/` through, so specs are committed.
+RUNTIME_ARTIFACT_PREFIXES = MIRRORED_PREFIXES | AGENT_NOTE_PREFIXES
 
 IGNORABLE_UNTRACKED_RE = re.compile("|".join(rf"^{re.escape(prefix)}" for prefix in sorted(RUNTIME_ARTIFACT_PREFIXES)))
 
@@ -45,10 +50,9 @@ def pathspec_exclude(prefix: str) -> str:
     return f":(exclude){pathspec_include(prefix)}"
 
 
-# Pathspecs excluded from "did the agent leave work uncommitted?" checks.
-# IGNORABLE_UNTRACKED_RE above already applies the same rule to untracked
-# files.
-EXCLUDED_PATHSPECS = tuple(pathspec_exclude(prefix) for prefix in sorted(RUNTIME_ARTIFACT_PREFIXES))
+# Pathspecs excluded from the tracked half of "did the agent leave work uncommitted?" checks;
+# IGNORABLE_UNTRACKED_RE above covers untracked files.
+EXCLUDED_PATHSPECS = tuple(pathspec_exclude(prefix) for prefix in sorted(MIRRORED_PREFIXES))
 
 
 # SOVA's own runtime files: the database (and its -wal/-shm/-journal and .settings-stamp siblings), its log, the

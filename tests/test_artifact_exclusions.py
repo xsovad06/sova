@@ -6,9 +6,14 @@ real repository in ``tests/test_untracked_collisions.py``; these pin the pathspe
 
 from __future__ import annotations
 
+import pytest
+
 from sova.config.db_loader import SETTINGS_STAMP_SUFFIX
+from sova.core.steps.commit import is_agent_artifact
 from sova.git.artifact_exclusions import (
+    IGNORABLE_UNTRACKED_RE,
     INFO_EXCLUDE_ENTRIES,
+    RUNTIME_ARTIFACT_PREFIXES,
     RUNTIME_STATE_PATHS,
     _covered_by_sidecar_prefix,
     _needs_sidecar_exclude,
@@ -17,6 +22,34 @@ from sova.git.artifact_exclusions import (
 
 DB = ".claude/sova.db"
 STAMP = ".claude/sova.db.settings-stamp"
+
+
+class TestAgentFileListsAgree:
+    """The commit steps and the leftover-work gates must agree on what an agent file is (#1763)."""
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            *(f"{prefix}x" for prefix in sorted(RUNTIME_ARTIFACT_PREFIXES)),
+            ".agent-summary.md",
+            ".agents/plugins/x.json",
+            ".sova-notes.md",
+        ],
+    )
+    def test_an_agent_file_is_ignored_by_both(self, path: str) -> None:
+        assert is_agent_artifact(path)
+        assert IGNORABLE_UNTRACKED_RE.search(path)
+
+    def test_specs_are_the_one_intended_difference(self) -> None:
+        spec = ".claude/specs/42-x.md"
+
+        assert not is_agent_artifact(spec)
+        assert IGNORABLE_UNTRACKED_RE.search(spec)
+
+    @pytest.mark.parametrize("path", ["src/new.py", "docs/.agent-summary.md", ".agentrc", ".sovarc"])
+    def test_an_ordinary_file_is_ignored_by_neither(self, path: str) -> None:
+        assert not is_agent_artifact(path)
+        assert not IGNORABLE_UNTRACKED_RE.search(path)
 
 
 class TestSettingsStampIsRuntimeState:

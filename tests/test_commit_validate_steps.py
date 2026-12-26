@@ -2445,7 +2445,10 @@ class TestRearrangeCommitsStep:
         assert not gate.passed
         assert "git status failed" in gate.reason
 
-    async def test_validate_ignores_claude_and_sova_untracked(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "untracked", ["?? .claude/commands/foo.md\n?? .sova/state.json\n", "?? .agent-summary.md\n"]
+    )
+    async def test_validate_ignores_agent_files_untracked(self, tmp_path: Path, untracked: str) -> None:
         from sova.core.steps.rearrange_commits import RearrangeCommitsStep
 
         ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
@@ -2456,10 +2459,7 @@ class TestRearrangeCommitsStep:
                 MagicMock(success=True, stdout="abc123 feat(core): something\n"),  # log
                 MagicMock(success=True, stdout=""),  # diff --stat (clean)
                 MagicMock(success=True, stdout=""),  # staged (clean)
-                MagicMock(
-                    success=True,
-                    stdout="?? .claude/commands/foo.md\n?? .sova/state.json\n",
-                ),
+                MagicMock(success=True, stdout=untracked),
             ]
             gate = await step.validate_output(ctx)
 
@@ -2505,13 +2505,14 @@ class TestRearrangeCommitsStep:
                 MagicMock(success=True, stdout="abc123 feat(core): something\n"),  # log
                 MagicMock(success=True, stdout=""),  # diff --stat (clean)
                 MagicMock(success=True, stdout=""),  # staged (clean)
-                MagicMock(success=True, stdout="?? leftover.py\n?? extra.txt\n"),
+                MagicMock(success=True, stdout="?? .agent-summary.md\n?? leftover.py\n?? extra.txt\n"),
             ]
             gate = await step.validate_output(ctx)
 
         assert not gate.passed
         assert "leftover.py" in gate.reason
         assert "extra.txt" in gate.reason
+        assert ".agent-summary.md" not in gate.reason
 
     async def test_can_skip_when_already_completed(self, tmp_path: Path) -> None:
         from sova.core.steps.rearrange_commits import RearrangeCommitsStep

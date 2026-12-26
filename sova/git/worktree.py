@@ -19,7 +19,11 @@ from sova.config.loader import load_config
 from sova.db.session import get_session
 from sova.git.artifact_exclusions import RUNTIME_ARTIFACT_PREFIXES
 from sova.git.safety import SUSPICIOUS_PATHS, unstage_suspicious_files
-from sova.git.untracked_collisions import stage_all_except
+from sova.git.untracked_collisions import (
+    stage_all_except,
+    stage_tracked_note_edits,
+    staged_moves_into_note_paths,
+)
 from sova.utils.env import scrub_check_env
 from sova.utils.gh import resolve_gh_env
 from sova.utils.logging import get_logger
@@ -43,13 +47,11 @@ def _exclude_anywhere(name: str) -> str:
     return f":(exclude,glob)**/{name}"
 
 
-# Keep `git add -A` from ever staging a suspicious path or mirrored agent
-# artifact in the first place, rather than staging the whole tree (including
-# arbitrarily large `.venv`/`node_modules` trees in a project that doesn't
-# gitignore them) and cleaning up one path at a time afterward. None of
-# RUNTIME_ARTIFACT_PREFIXES's entries is the agent's own work, so a
-# timeout/SIGTERM must not stage it as "partial work" (issue #1260). The prefixes go
-# through stage_all_except(), which drops the excludes git refuses for an ignored path.
+# Keep `git add -A` from ever staging a suspicious path or an agent file, rather than staging the whole tree
+# (including a large `.venv`/`node_modules` the project does not gitignore) and cleaning up afterward. None of
+# RUNTIME_ARTIFACT_PREFIXES is the task's work, so a timeout/SIGTERM must not commit it as "partial work" (#1260).
+# The prefixes go through stage_all_except(), which drops the excludes git refuses for an ignored path;
+# stage_tracked_note_edits() then adds back edits to tracked files and staged moves under a note name.
 _PRESERVE_EXCLUDED_PREFIXES: tuple[str, ...] = tuple(sorted(RUNTIME_ARTIFACT_PREFIXES))
 _PRESERVE_SUSPICIOUS_PATHSPECS: tuple[str, ...] = tuple(
     pattern
@@ -115,7 +117,9 @@ async def preserve_partial_work(
 
     try:
         try:
+            moved = await staged_moves_into_note_paths(work_dir, _PRESERVE_SUSPICIOUS_PATHSPECS)
             await stage_all_except(_PRESERVE_EXCLUDED_PREFIXES, work_dir, extra=_PRESERVE_SUSPICIOUS_PATHSPECS)
+            await stage_tracked_note_edits(work_dir, moved, _PRESERVE_SUSPICIOUS_PATHSPECS)
         except RuntimeError as exc:
             log.warning("worktree.partial_work.add_failed", reason=reason, error=str(exc)[:500])
             await _reset_index(work_dir, reason)
