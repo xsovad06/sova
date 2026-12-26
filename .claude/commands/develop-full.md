@@ -91,13 +91,11 @@ Follow the `/rearrange-commits` command approach:
 
 ### Phase 4: Summary
 
-Write a file at `.agent-summary.md` in the working directory with:
+End with a short summary in the chat, for someone who has not read the ticket. Do not write it to a file: `/pr` builds the PR body from the commits.
 
-- **Big picture**: 3-5 sentence narrative explaining the problem, why it matters, and why this approach. Written for someone unfamiliar with the ticket.
-- **What changed**: Brief description of all changes.
-- **How it worked before / How it works now**: Behavior delta.
-- **Manual test instructions**: Exact commands, expected outputs, edge cases, what success/failure looks like.
-- **Files changed**: List with one-line descriptions.
+- **What changed and why**: 2-4 sentences on the problem and the approach.
+- **Before / after**: how the behavior differs.
+- **Manual test steps**: exact commands or clicks, what success looks like, and the edge cases worth trying.
 
 ## Workflow Chain
 
