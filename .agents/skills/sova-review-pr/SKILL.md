@@ -125,9 +125,9 @@ Review across these dimensions, in priority order. Reference `AGENTS.md` and `.c
 - Large datasets without pagination?
 
 ### Test Coverage (Medium)
-- New code paths covered?
-- Edge cases and error paths tested?
+- New code paths, edge cases and error paths tested?
 - Tests assert meaningful behavior?
+- A new test with no sign of failing against broken code (PR body, commit, review reply, test comment or recorded run; a passing run is none) is a finding
 
 ### Code Quality (Low)
 - Business logic in the right layer?
@@ -137,12 +137,12 @@ Review across these dimensions, in priority order. Reference `AGENTS.md` and `.c
 ## 5. Check Scope
 
 - Does the PR include unrelated changes? Flag them.
-- Is the PR too large? Suggest splitting if >500 lines of non-spec/non-test changes.
+- PR too large? Suggest splitting if >500 lines of non-spec/non-test changes.
 - Are all changes covered by the ticket scope?
 
 ### Deletions and Renames (Critical)
 
-A branch forked before another fix landed can silently revert that fix while rebasing or squashing, and the revert hides inside an otherwise legitimate diff. List every removed or renamed file and every file losing 20 or more lines, straight from the API (this command does not assume a local checkout of the PR):
+A branch forked before another fix landed can silently revert that fix in a rebase or squash, hidden in an otherwise legitimate diff. List every removed or renamed file and every file losing 20 or more lines, straight from the API (no local checkout of the PR is assumed):
 
 ```bash
 gh api repos/<OWNER>/<REPO>/pulls/<PR_NUMBER>/files --paginate \
@@ -161,7 +161,7 @@ gh api repos/<OWNER>/<REPO>/pulls/<PR_NUMBER>/files --paginate \
 
 ### Acceptance Criteria (High, after the Critical checks above)
 
-Every PR closes its issue, so completeness is checked here. Resolve `<ISSUE_NUMBER>` with `sova linked-issues <PR_NUMBER>`: the first `closes` entry, else the first `part_of` entry, as the `sova-integrate-pr` skill does. Read the issue's body (`gh issue view <ISSUE_NUMBER> --json body`) and its `## Acceptance Criteria` section, then list each criterion in the summary as a table row (`met`, `not met` or `needs owner`) with the evidence. A criterion only CI settles (such as `make check` passing) is judged from `gh pr checks <PR_NUMBER>` and is not met only when that evidence contradicts it (a failing check does; pending or absent checks count as met).
+Resolve `<ISSUE_NUMBER>` with `sova linked-issues <PR_NUMBER>`: the first `closes` entry, else the first `part_of` entry, as the `sova-integrate-pr` skill does. Read the issue's body (`gh issue view <ISSUE_NUMBER> --json body`) and its `## Acceptance Criteria` section, then list each criterion in the summary as a table row (`met`, `not met` or `needs owner`) with the evidence. A criterion only CI settles (such as `make check` passing) is judged from `gh pr checks <PR_NUMBER>` and is not met only when that evidence contradicts it (a failing check does; pending or absent checks count as met).
 
 - **Not met**: a criterion the diff could satisfy but does not. Score each at or above `REVISE_AT` and below `BLOCK_AT` (Step 6 resolves both; when equal, score it at `REVISE_AT`), so the address-review cycle fixes it.
 - **Needs owner**: a criterion no code change can satisfy (an owner-only, manual or interactive step). Mark it `needs owner` and record a finding below `REVISE_AT` saying address-review should escalate it to the issue owner, not retry it; at `REVISE_AT` 1 record no finding and say so in the summary. It must not block.

@@ -246,7 +246,7 @@ case "$COMMON_DIR" in /*) cd "${COMMON_DIR%/.git}" ;; esac
 sova pr revert-audit <PR_NUMBER>
 ```
 
-**Unless it printed `AUDIT_PASS` or `AUDIT_SKIPPED`, stop here.** Do not delete branches, remove worktrees or close the issue: they may be needed to investigate. For `AUDIT_UNRESOLVED` and `GUARD_NOT_LIVE`, report that the merge was not audited and must be checked by hand. For `AUDIT_FAIL`, never auto-revert (a last known-good SHA per flagged file is a judgment call): report the guard's output verbatim and hand the operator the restore recipe, for a fresh branch and PR: `git log --oneline: <file>` to find the last good commit, `git show <good-sha>:<file> > <file>` to restore it.
+**Unless it printed `AUDIT_PASS` or `AUDIT_SKIPPED`, stop here.** Do not delete branches, remove worktrees or close the issue: they may be needed to investigate. For `AUDIT_UNRESOLVED` and `GUARD_NOT_LIVE`, report that the merge was not audited and must be checked by hand. For `AUDIT_FAIL`, never auto-revert (a last known-good SHA per flagged file is a judgment call): report the guard's output verbatim and hand the operator the restore recipe, for a fresh branch and PR: `git log --oneline -- <file>` to find the last good commit, `git show <good-sha>:<file> > <file>` to restore it.
 
 **If the audit passed or was skipped**, clean up:
 

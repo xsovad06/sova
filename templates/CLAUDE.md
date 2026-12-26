@@ -47,7 +47,7 @@
 ```
 {{/COMMON_COMMANDS}}
 
-## Knowledge System (4-Tier)
+## Knowledge System (3-Tier)
 
 ### Tier 1: Always-loaded context (no truncation)
 - `CLAUDE.md` — This file (Claude Code-specific)
@@ -62,13 +62,14 @@
 - `.claude/agent-memory/cookbook.md` — Topical knowledge by domain, common mistakes with occurrence counts
 
 ### Tier 3: Session memory (auto-managed by Claude Code)
-- `~/.claude/projects/.../memory/MEMORY.md` — User preferences, project state
+- `~/.claude/projects/.../memory/MEMORY.md` — Collaboration style, project state (SOVA agents start with auto-memory off)
 
 ### Adding new knowledge
 - **Confirmed patterns**: Add to `.claude/rules/*.md` (Tier 1)
 - **Deep domain knowledge**: Create a command in `.claude/commands/<topic>.md` (Tier 1)
 - **New findings (not yet confirmed)**: Add to `.claude/agent-memory/` (Tier 2)
-- **User preferences**: Auto-memory handles this (Tier 3)
+- **Owner instructions governing agent work**: Add to `AGENTS.md` or `.claude/rules/*.md` (Tier 1), even if phrased as a preference
+- **Collaboration style in a live session**: Auto-memory handles this (Tier 3)
 - **Promote**: Tier 2 → Tier 1 when confirmed in 2+ tasks
 
 ## Agent Configuration
