@@ -19,6 +19,7 @@ from sova.git.untracked_collisions import (
     runtime_stash_pathspecs,
     set_aside_conflicting_specs,
     stage_all_except,
+    staged_removals,
 )
 from sova.utils.env import scrub_check_env
 from sova.utils.gh import resolve_gh_env
@@ -169,10 +170,12 @@ async def commit(
     cwd: Path | None = None,
     no_verify: bool = False,
     config: ProjectConfig | None = None,
+    leave_untracked: tuple[str, ...] = (),
 ) -> None:
     """Stage files and create a commit.
 
     *config* is the caller's project config, which the pre-commit hook's pytest worker cap is read from.
+    *leave_untracked* names untracked, non-ignored files (relative to *cwd*) a whole-tree commit leaves out.
     """
     log.info("git.commit", message=message[:80])
 
@@ -181,7 +184,9 @@ async def commit(
     else:
         # Never SOVA's runtime state (the live database can hold credentials, and `mcp_secret` is one), whether or
         # not `sova install` wrote ignore rules for it. The rest of `.claude/` (specs) is staged.
-        await stage_all_except(RUNTIME_STATE_PATHS, cwd)
+        replaced = await staged_removals(cwd) if leave_untracked else frozenset()
+        extra = tuple(f":(exclude,literal){path}" for path in leave_untracked if path not in replaced)
+        await stage_all_except(RUNTIME_STATE_PATHS, cwd, extra=extra)
 
     scan = await unstage_suspicious_files(cwd)
     if not scan.checked:
