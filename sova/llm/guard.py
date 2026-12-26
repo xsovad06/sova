@@ -364,6 +364,17 @@ def guard_prompt(prompt: str, *, config: ProjectConfig | None, untrusted_segment
         )
 
 
+def guard_hit(text: str, *, security: SecurityConfig) -> ScanResult | None:
+    """Return the scan that would make ``guard_prompt()`` reject *text* under *security*, or None.
+
+    For a caller that can leave an optional part out of a prompt before the guard rejects the whole of it.
+    """
+    if not security.prompt_guard:
+        return None
+    result = scan_prompt(text, custom_deny_patterns=security.custom_deny_patterns or None)
+    return result if result.risk_score >= security.prompt_guard_threshold else None
+
+
 def sanitize_external_input(text: str, *, source: str = "unknown") -> str:
     """Scan untrusted external text for injection patterns.
 
