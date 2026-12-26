@@ -920,8 +920,8 @@ REGISTRY: list[SettingMeta] = [
         "Full suite label",
         "PR label that starts the project's full test suite. Integrate adds it when it is missing and merges only "
         "after the runs it starts are green, so every workflow with a required check (or every workflow that reports "
-        "on the PR, when the rulesets require none) must run when the label is added. Empty: every push already runs "
-        "the full suite",
+        "on the PR, when the rulesets require none) must run when the label is added. A PR whose changed files the "
+        "workflows' path filters all skip needs no run. Empty: every push already runs the full suite",
         "ci",
         "string",
     ),
