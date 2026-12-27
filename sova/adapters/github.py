@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from sova.adapters.base import (
     AdapterError,
+    AssigneeUnavailableError,
     Milestone,
     NativeRelationships,
     OriginCheck,
@@ -126,6 +127,12 @@ _PRIORITY_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
 
 def _priority_lock(repo: str, task_id: str) -> asyncio.Lock:
     return _PRIORITY_LOCKS.setdefault((repo, task_id), asyncio.Lock())
+
+
+def _is_permission_refusal(error: str) -> bool:
+    """Whether gh's error text says the account may not do this. A rate limit is a 403 too, and is not that."""
+    text = error.lower()
+    return "rate limit" not in text and ("http 403" in text or "does not have the correct permissions" in text)
 
 
 class GitHubAdapter(TaskAdapter):
@@ -521,6 +528,46 @@ class GitHubAdapter(TaskAdapter):
         )
         if not result.success:
             log.warning("assign_to_user.failed", issue=task_id, user=username, stderr=result.stderr[:200])
+
+    async def set_assignee(self, task_id: str, name: str) -> None:
+        """See the base method. One PATCH replaces the whole set, so the issue is never left between two people.
+
+        GitHub drops an assignee it does not accept without an error (no push access), so the answer is checked.
+        """
+        wanted = [name] if name else []
+        result = await self._gh(
+            "api",
+            f"repos/{self.repo}/issues/{task_id}",
+            "--method",
+            "PATCH",
+            "--input",
+            "-",
+            stdin=json.dumps({"assignees": wanted}),
+        )
+        refused = (
+            f"GitHub did not assign #{task_id} to {name}: they, or this project's GitHub account, "
+            f"may lack access to {self.repo}"
+        )
+        unchanged = (
+            f"GitHub did not change the assignees of #{task_id}: this project's GitHub account "
+            f"may lack write access to {self.repo}"
+        )
+        if not result.success:
+            if _is_permission_refusal(result.stderr):
+                raise AssigneeUnavailableError(unchanged)
+            if name and "http 422" in result.stderr.lower():
+                raise AssigneeUnavailableError(refused)
+            raise RuntimeError(f"Failed to set the assignee of issue #{task_id}: {result.stderr[:200]}")
+        try:
+            assigned = [a["login"] for a in json.loads(result.stdout)["assignees"]]
+        except (json.JSONDecodeError, KeyError, TypeError) as e:
+            raise RuntimeError(f"Failed to parse the assignees of issue #{task_id}: {e}") from e
+        if name and not any(same_login(login, name) for login in assigned):
+            raise AssigneeUnavailableError(refused)
+        if len(assigned) != len(wanted):
+            log.warning("set_assignee.not_changed", issue=task_id, assigned=assigned, repo=self.repo)
+            raise AssigneeUnavailableError(unchanged)
+        log.info("set_assignee", issue=task_id, user=name, repo=self.repo)
 
     async def add_reviewer(self, task_id: str, pr_number: int, username: str) -> None:
         log.info("add_reviewer", issue=task_id, pr=pr_number, user=username, repo=self.repo)

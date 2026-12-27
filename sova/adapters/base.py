@@ -26,16 +26,24 @@ class AdapterError(Exception):
     """
 
 
-class PriorityUnavailableError(AdapterError):
-    """Raised when the tracker has no equivalent of a requested priority level; nothing was changed.
+class IssueChangeRefusedError(AdapterError):
+    """Raised when the tracker cannot take a requested value for an issue; the issue does not have it.
 
-    The message is written by the adapter (the issue key, the level and the names the tracker allows), never taken
-    from a tracker response body, so ``user_message`` is what a route may show a client as a 400.
+    The message is written by the adapter (the issue, the value and what the tracker allows), never taken from a
+    tracker response body, so ``user_message`` is what a route may show a client as a 400.
     """
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
         self.user_message = message
+
+
+class PriorityUnavailableError(IssueChangeRefusedError):
+    """Raised when the tracker has no equivalent of a requested priority level; nothing was changed."""
+
+
+class AssigneeUnavailableError(IssueChangeRefusedError):
+    """Raised when the tracker has no such person, or does not let them be assigned to the issue."""
 
 
 class TaskState(StrEnum):
@@ -250,6 +258,15 @@ class TaskAdapter(ABC):
     @abstractmethod
     async def assign_to_user(self, task_id: str, username: str) -> None:
         """Assign the task to a specific person (distinct from role-labeling via ``assign``)."""
+
+    @abstractmethod
+    async def set_assignee(self, task_id: str, name: str) -> None:
+        """Make *name* the task's only assignee, or clear the assignees when it is empty.
+
+        *name* is spelled as ``Task.assignees`` spells it (a GitHub login, a Jira display name). Unlike
+        ``assign_to_user`` this always replaces who is assigned, and raises when the tracker does not do it:
+        ``AssigneeUnavailableError`` for a person it cannot assign.
+        """
 
     @abstractmethod
     async def add_reviewer(self, task_id: str, pr_number: int, username: str) -> None:
