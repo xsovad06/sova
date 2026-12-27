@@ -763,6 +763,7 @@ function real(name, prefix = 'function ') {
 real('escapeHtml');
 real('getErrorDetail', 'async function ');
 real('pageUrl');
+real('githubAvatarUrl');
 globalThis.apiUrl = (p) => '/api' + p;
 globalThis.runActivityFacts = () => [];
 globalThis.jsonCsrfHeaders = () => ({ 'Content-Type': 'application/json' });

@@ -255,7 +255,7 @@ function renderPrRow(pr) {
   var authorAvatar = '';
   if (pr.author) {
     authorAvatar = '<div class="flex items-center gap-1.5 shrink-0 w-28 max-md:w-auto">' +
-      '<img src="https://avatars.githubusercontent.com/' + encodeURIComponent(pr.author) + '?size=32" ' +
+      '<img src="' + githubAvatarUrl(pr.author) + '" ' +
         'alt="" width="20" height="20" loading="lazy" ' +
         'class="rounded-full shrink-0" ' +
         'data-hide-on-error>' +

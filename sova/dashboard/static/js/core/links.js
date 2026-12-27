@@ -1,7 +1,7 @@
-/* PR and issue links (GitHub or Jira) from the project's tracker settings.
+/* PR and issue links (GitHub or Jira) from the project's tracker settings, and GitHub avatar addresses.
 
-   Exports: prLink, issueLink, issueOrPrLink, issueOrPrLabel, window.SOVA_GITHUB_REPO, window.SOVA_JIRA_BASE_URL,
-   window.SOVA_JIRA_PROJECT_KEY
+   Exports: prLink, issueLink, issueOrPrLink, issueOrPrLabel, githubAvatarUrl, window.SOVA_GITHUB_REPO,
+   window.SOVA_JIRA_BASE_URL, window.SOVA_JIRA_PROJECT_KEY
    Read by other code: _initGithubRepo (init.js) */
 
 window.SOVA_GITHUB_REPO = null;
@@ -15,6 +15,10 @@ function _initGithubRepo() {
     window.SOVA_JIRA_BASE_URL = cfg['task_source.jira_base_url'] || null;
     window.SOVA_JIRA_PROJECT_KEY = cfg['task_source.jira_project_key'] || null;
   }).catch(function() {});
+}
+
+function githubAvatarUrl(login) {
+  return 'https://avatars.githubusercontent.com/' + encodeURIComponent(login) + '?size=32';
 }
 
 // opts.bare drops the "PR " prefix, for a column whose header already says PR.
