@@ -429,7 +429,7 @@ function _contributors(entry) {
     '<span class="sova-work-people inline-flex items-center gap-1 ml-auto shrink-0" aria-label="GitHub contributors">' +
     people.slice(0, 3).map(function(p) {
       return '<span tabindex="0" data-tooltip="' + escapeHtml(p.role + ': ' + p.login) + '">' +
-        '<img src="https://avatars.githubusercontent.com/' + encodeURIComponent(p.login) + '?size=32"' +
+        '<img src="' + githubAvatarUrl(p.login) + '"' +
         ' alt="' + escapeHtml(p.role + ': ' + p.login) + '" width="20" height="20" loading="lazy"' +
         ' class="w-5 h-5 rounded-full" data-hide-on-error></span>';
     }).join('') + (people.length > 3 ? '<span class="text-xs text-gray-500">+' + (people.length - 3) + '</span>' : '') +
