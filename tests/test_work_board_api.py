@@ -1,8 +1,8 @@
-"""Work board routes: GET /api/work/board, the hide and unhide routes, and PUT /api/issues/{n}/priority."""
+"""Work board routes: GET /api/work/board, the hide and unhide routes, PUT /api/issues/{n}/priority and /assignee."""
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -10,7 +10,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.exc import OperationalError
 
-from sova.adapters.base import PriorityUnavailableError, Task, TaskState
+from sova.adapters.base import AdapterError, AssigneeUnavailableError, PriorityUnavailableError, Task, TaskState
 from sova.adapters.priority import Priority
 from sova.dashboard.services import work_board_service, work_item_service
 from sova.dashboard.services.work_item_service import GraphConfigError
@@ -192,6 +192,7 @@ class TestMutatingRoutesRequireCsrf:
             ("POST", "/api/work/hidden/5", None),
             ("DELETE", "/api/work/hidden/5", None),
             ("PUT", "/api/issues/5/priority", {"priority": "high"}),
+            ("PUT", "/api/issues/5/assignee", {"assignee": "octo"}),
         ],
     )
     async def test_a_request_without_the_csrf_pair_is_rejected(
@@ -204,12 +205,13 @@ class TestMutatingRoutesRequireCsrf:
 
 
 class _FakeTracker:
-    """An adapter whose priority labels live in a dict, standing in for the tracker."""
+    """An adapter whose priority labels and assignees live in dicts, standing in for the tracker."""
 
     repo = "owner/repo"
 
     def __init__(self, priorities: dict[int, Priority]) -> None:
         self.priorities = priorities
+        self.assignees: dict[int, str] = {}
         self.fail: Exception | None = None
         self.closed = 0
         self.close_fail: Exception | None = None
@@ -224,6 +226,11 @@ class _FakeTracker:
             raise self.fail
         self.priorities[int(task_id)] = priority
 
+    async def set_assignee(self, task_id: str, name: str) -> None:
+        if self.fail is not None:
+            raise self.fail
+        self.assignees[int(task_id)] = name
+
     async def list_tasks(self, _filters: object = None) -> list[Task]:
         return [
             Task(
@@ -232,22 +239,80 @@ class _FakeTracker:
                 state=TaskState.RESEARCHED,
                 labels=["agent:ready", p.github_label],
                 priority=p,
+                assignees=[name] if (name := self.assignees.get(n)) else [],
             )
             for n, p in sorted(self.priorities.items())
         ]
 
 
-class TestPriorityRoute:
-    @pytest.fixture
-    def tracker(self) -> _FakeTracker:
-        tracker = _FakeTracker({1: Priority.LOW, 2: Priority.MEDIUM})
-        with (
-            patch("sova.adapters.create_adapter", return_value=tracker),
-            patch("sova.dashboard.routers.issues.load_config", return_value=SimpleNamespace()),
-            patch("sova.dashboard.services.work_item_service.load_config", return_value=SimpleNamespace()),
-        ):
-            yield tracker
+@pytest.fixture
+def tracker() -> Iterator[_FakeTracker]:
+    tracker = _FakeTracker({1: Priority.LOW, 2: Priority.MEDIUM})
+    with (
+        patch("sova.adapters.create_adapter", return_value=tracker),
+        patch("sova.dashboard.routers.issues.load_config", return_value=SimpleNamespace()),
+        patch("sova.dashboard.services.work_item_service.load_config", return_value=SimpleNamespace()),
+    ):
+        yield tracker
 
+
+class TestAssigneeRoute:
+    async def test_the_next_board_shows_the_new_assignee_and_lists_them(
+        self, client: AsyncClient, tracker: _FakeTracker
+    ) -> None:
+        with (
+            patch.object(work_board_service, "get_work_items", AsyncMock(return_value={"items": []})),
+            patch.object(work_board_service, "board_exclusions", AsyncMock(return_value=(set(), set(), {}))),
+            patch.object(work_board_service, "load_task_queue", AsyncMock(return_value=[])),
+            patch.object(work_board_service, "load_hidden_issues", AsyncMock(return_value=[])),
+            patch.object(work_board_service, "_active_runs", AsyncMock(return_value={})),
+            patch.object(work_board_service, "_done_today", AsyncMock(return_value=[])),
+        ):
+            before = (await client.get("/api/work/board")).json()
+            resp = await client.put("/api/issues/1/assignee", json={"assignee": " octo "})
+            after = (await client.get("/api/work/board")).json()
+
+        assert before["people"] == []
+        assert (resp.status_code, resp.json()) == (200, {"issue": 1, "assignee": "octo"})
+        assert {e["number"]: e["assignees"] for e in after["up_next"]} == {1: ["octo"], 2: []}
+        assert after["people"] == ["octo"]
+        assert tracker.closed == 1
+
+    async def test_a_finished_issues_cached_assignee_is_dropped(
+        self, client: AsyncClient, tracker: _FakeTracker
+    ) -> None:
+        cache = work_board_service._done_assignees_cache
+        cache[("/project", "PROJ-1")] = (0.0, ["before"])
+
+        await client.put("/api/issues/1/assignee", json={"assignee": "octo"})
+
+        assert cache == {}
+
+    async def test_an_empty_name_clears_the_assignee(self, client: AsyncClient, tracker: _FakeTracker) -> None:
+        tracker.assignees[1] = "octo"
+
+        assert (await client.put("/api/issues/1/assignee", json={"assignee": ""})).status_code == 200
+        assert tracker.assignees[1] == ""
+
+    @pytest.mark.parametrize(
+        ("fail", "status", "detail"),
+        [
+            pytest.param(AssigneeUnavailableError("no such person"), 400, "no such person", id="refused"),
+            pytest.param(RuntimeError("gh exploded"), 502, "Failed to update the issue assignee", id="tracker"),
+            pytest.param(AdapterError("down"), 502, "Failed to update the issue assignee", id="adapter"),
+        ],
+    )
+    async def test_a_failure_says_what_happened_without_the_trackers_own_text(
+        self, client: AsyncClient, tracker: _FakeTracker, fail: Exception, status: int, detail: str
+    ) -> None:
+        tracker.fail = fail
+
+        resp = await client.put("/api/issues/1/assignee", json={"assignee": "octo"})
+
+        assert (resp.status_code, resp.json()) == (status, {"detail": detail})
+
+
+class TestPriorityRoute:
     async def test_success_sets_the_priority(self, client: AsyncClient, tracker: _FakeTracker) -> None:
         resp = await client.put("/api/issues/1/priority", json={"priority": "blocker"})
 
