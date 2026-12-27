@@ -577,10 +577,12 @@ class TestUpNext:
         mine["jira_key"] = "ARVAC-1"
         other = _item(3, "pr_ci_failed", pr_number=30)
         tasks = [_task(1), _task(2, body="## Dependencies\n- #1\n"), _task(3), _task(4, body="## Dependencies\n- #3\n")]
+        tasks[3].assignees = ["Someone Else"]
         with _sources(items=[mine, other], tasks=tasks, jira_display_name="Damian Sova"):
             result = await board.build_board(PROJECT, owner="mine")
 
         assert [[entry["number"] for entry in chain["issues"]] for chain in result["chains"]] == [[1, 2]]
+        assert result["people"] == ["Someone Else"], "the assignee choices ignore the Mine filter"
 
     def _pool(self, count: int) -> tuple[list[dict], list[Task]]:
         return [_item(n) for n in range(1, count + 1)], [_task(n) for n in range(1, count + 1)]
@@ -1279,6 +1281,7 @@ class TestChains:
         assert [i["number"] for i in chain] == [1, 2, 3]  # dependencies first
         assert chain[0]["stage"] == "next"
         assert chain[2]["depends_on"] == [2]
+        assert chain[2]["assignees"] == []
         # 11 waits on the open 10 and is on no chain shown; 21's only dependency is closed; 2 and 3 are shown
         assert result["other_blocked"] == 1
 
@@ -1750,6 +1753,7 @@ class TestSearchIssues:
         assert "stage" not in entry, "the state alone cannot place an issue the way the board does"
         assert entry["depends_on"] == []
         assert entry["dependents"] == []
+        assert entry["assignees"] == [], "the drawer reads a missing list as unknown and shows no assignee"
 
     @pytest.mark.parametrize(
         "labels",
