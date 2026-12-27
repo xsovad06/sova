@@ -343,6 +343,7 @@ class TestColumns:
             _item(7, "triaged", run_status="failed"),
             _item(8, "human_only", mode="human", reasons=[{"source": "label", "value": "agent:human-only"}]),
         ]
+        items[2]["assignees"], items[3]["assignees"] = None, []
         runs = {
             "run:7": {
                 "role": "developer",
@@ -371,6 +372,7 @@ class TestColumns:
             3,
         )
         assert [(e["number"], e["kind"]) for e in result["needs"]] == [(5, "merge"), (6, "spec"), (7, "failed_run")]
+        assert [e["assignees"] for e in result["needs"][:2]] == [None, []], "unknown must not read as unassigned"
         assert result["human"][0]["reason"] == "agent:human-only"
         assert result["human"][0]["reason_source"] == "label"
 
