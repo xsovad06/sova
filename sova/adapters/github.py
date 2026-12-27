@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from sova.adapters.base import (
     AdapterError,
+    AssigneeUnavailableError,
     Milestone,
     NativeRelationships,
     OriginCheck,
@@ -521,6 +522,39 @@ class GitHubAdapter(TaskAdapter):
         )
         if not result.success:
             log.warning("assign_to_user.failed", issue=task_id, user=username, stderr=result.stderr[:200])
+
+    async def set_assignee(self, task_id: str, name: str) -> None:
+        """See the base method. One PATCH replaces the whole set, so the issue is never left between two people.
+
+        GitHub drops an assignee it does not accept without an error (no push access), so the answer is checked.
+        """
+        wanted = [name] if name else []
+        result = await self._gh(
+            "api",
+            f"repos/{self.repo}/issues/{task_id}",
+            "--method",
+            "PATCH",
+            "--input",
+            "-",
+            stdin=json.dumps({"assignees": wanted}),
+        )
+        refused = (
+            f"GitHub did not assign #{task_id} to {name}: they, or this project's GitHub account, "
+            f"may lack access to {self.repo}"
+        )
+        if not result.success:
+            if name and "http 422" in result.stderr.lower():
+                raise AssigneeUnavailableError(refused)
+            raise RuntimeError(f"Failed to set the assignee of issue #{task_id}: {result.stderr[:200]}")
+        try:
+            assigned = [a["login"] for a in json.loads(result.stdout)["assignees"]]
+        except (json.JSONDecodeError, KeyError, TypeError) as e:
+            raise RuntimeError(f"Failed to parse the assignees of issue #{task_id}: {e}") from e
+        if name and not any(same_login(login, name) for login in assigned):
+            raise AssigneeUnavailableError(refused)
+        if len(assigned) != len(wanted):
+            raise RuntimeError(f"GitHub left issue #{task_id} assigned to {', '.join(assigned)}")
+        log.info("set_assignee", issue=task_id, user=name, repo=self.repo)
 
     async def add_reviewer(self, task_id: str, pr_number: int, username: str) -> None:
         log.info("add_reviewer", issue=task_id, pr=pr_number, user=username, repo=self.repo)

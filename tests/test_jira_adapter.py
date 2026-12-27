@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -12,7 +13,7 @@ import respx
 from httpx import Response
 from structlog.testing import capture_logs
 
-from sova.adapters.base import AdapterError, PriorityUnavailableError, TaskFilters, TaskState
+from sova.adapters.base import AdapterError, AssigneeUnavailableError, PriorityUnavailableError, TaskFilters, TaskState
 from sova.adapters.jira import (
     _DEFAULT_TRANSITIONS,
     _JIRA_STATUS_TO_STATE,
@@ -1203,6 +1204,18 @@ class TestAssignToUser:
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["assign_to_user.failed"]
 
     @respx.mock
+    @pytest.mark.parametrize("answer", [{"return_value": Response(503)}, {"side_effect": httpx.ConnectError("down")}])
+    async def test_assign_to_user_failed_people_search_is_non_fatal(self, answer: dict) -> None:
+        respx.get("https://test.atlassian.net/rest/api/3/user/search").mock(**answer)
+        route = respx.put("https://test.atlassian.net/rest/api/3/issue/TEST-1")
+
+        with capture_logs() as logs:
+            await _adapter().assign_to_user("1", "jdoe")
+
+        assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["assign_to_user.lookup_failed"]
+        assert not route.called
+
+    @respx.mock
     async def test_assign_to_user_unresolvable_account_is_non_fatal(self) -> None:
         adapter = _adapter()
         respx.get("https://test.atlassian.net/rest/api/3/user/search").mock(
@@ -1249,6 +1262,72 @@ class TestAssignToUser:
         route = respx.put("https://test.atlassian.net/rest/api/3/issue/TEST-1")
         await adapter.assign_to_user("1", "jdoe")  # should not raise
         assert not route.called
+
+
+class TestSetAssignee:
+    _SEARCH = "https://test.atlassian.net/rest/api/3/user/search"
+    _ISSUE = "https://test.atlassian.net/rest/api/3/issue/TEST-1"
+
+    @respx.mock
+    async def test_a_display_name_is_sent_as_its_account_and_an_empty_one_clears_the_field(self) -> None:
+        respx.get(self._SEARCH).mock(
+            return_value=Response(200, json=[{"accountId": "acc-123", "displayName": "Jane Doe"}])
+        )
+        route = respx.put(self._ISSUE).mock(return_value=Response(204))
+        adapter = _adapter()
+
+        await adapter.set_assignee("1", "Jane Doe")
+        await adapter.set_assignee("1", "")
+
+        assert [json.loads(call.request.content) for call in route.calls] == [
+            {"fields": {"assignee": {"accountId": "acc-123"}}},
+            {"fields": {"assignee": None}},
+        ]
+
+    @respx.mock
+    async def test_an_unknown_person_raises_and_changes_nothing(self) -> None:
+        respx.get(self._SEARCH).mock(return_value=Response(200, json=[]))
+        route = respx.put(self._ISSUE)
+
+        with pytest.raises(AssigneeUnavailableError, match="ghost"):
+            await _adapter().set_assignee("1", "ghost")
+
+        assert not route.called
+
+    @respx.mock
+    @pytest.mark.parametrize("answer", [Response(503), Response(200, text="not json")])
+    async def test_a_failed_people_search_is_not_reported_as_an_unknown_person(self, answer: Response) -> None:
+        respx.get(self._SEARCH).mock(return_value=answer)
+        route = respx.put(self._ISSUE)
+
+        with pytest.raises(RuntimeError, match="user search"):
+            await _adapter().set_assignee("1", "Jane Doe")
+
+        assert not route.called
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        "change",
+        [
+            pytest.param(lambda adapter: adapter.set_assignee("1", ""), id="assignee"),
+            pytest.param(lambda adapter: adapter.set_assignee("1", "Jane Doe"), id="people search"),
+            pytest.param(lambda adapter: adapter.set_priority("1", Priority.HIGH), id="priority"),
+        ],
+    )
+    async def test_a_lost_connection_is_an_adapter_error(
+        self, change: Callable[[JiraAdapter], Awaitable[None]]
+    ) -> None:
+        respx.route(host="test.atlassian.net").mock(side_effect=httpx.ConnectError("down"))
+
+        with pytest.raises(AdapterError, match="TEST-1"):
+            await change(_adapter())
+
+    @respx.mock
+    async def test_a_rejected_update_raises(self) -> None:
+        respx.put(self._ISSUE).mock(return_value=Response(400, text="Bad request"))
+
+        with pytest.raises(RuntimeError, match="TEST-1"):
+            await _adapter().set_assignee("1", "")
 
 
 class TestAddReviewer:

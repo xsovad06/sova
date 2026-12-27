@@ -10,7 +10,7 @@ from urllib.parse import unquote
 import pytest
 from structlog.testing import capture_logs
 
-from sova.adapters.base import Milestone, Task, TaskAdapter, TaskFilters, TaskState
+from sova.adapters.base import AssigneeUnavailableError, Milestone, Task, TaskAdapter, TaskFilters, TaskState
 from sova.adapters.github import _STATE_LABELS, _STATE_TO_BOARD_NAMES, GitHubAdapter, _parse_issue
 from sova.adapters.priority import Priority
 from sova.config.models import _VALID_TASK_STATES
@@ -148,6 +148,7 @@ class TestTaskAdapterInterface:
             "transition_state",
             "assign",
             "assign_to_user",
+            "set_assignee",
             "add_reviewer",
             "add_label",
             "remove_label",
@@ -734,6 +735,39 @@ class TestGitHubAdapter:
             await self.adapter.assign_to_user("42", "jdoe")
 
         assert [e["event"] for e in logs if e["log_level"] == "warning"] == ["assign_to_user.failed"]
+
+    @pytest.mark.parametrize(("name", "sent"), [("jdoe", ["jdoe"]), ("", [])])
+    async def test_set_assignee_replaces_the_whole_set_in_one_call(
+        self, mock_run: AsyncMock, name: str, sent: list[str]
+    ) -> None:
+        mock_run.return_value = _shell_result(stdout=json.dumps({"assignees": [{"login": n.title()} for n in sent]}))
+
+        await self.adapter.set_assignee("42", name)
+
+        [call] = mock_run.await_args_list
+        assert "repos/user/repo/issues/42" in call.args
+        assert "PATCH" in call.args
+        assert json.loads(call.kwargs["stdin"]) == {"assignees": sent}
+
+    @pytest.mark.parametrize(
+        ("name", "result", "error"),
+        [
+            pytest.param("jdoe", {"stdout": '{"assignees": []}'}, AssigneeUnavailableError, id="silently dropped"),
+            pytest.param(
+                "jdoe", {"returncode": 1, "stderr": "gh: Invalid (HTTP 422)"}, AssigneeUnavailableError, id="rejected"
+            ),
+            pytest.param("jdoe", {"returncode": 1, "stderr": "gh: (HTTP 500)"}, RuntimeError, id="failed"),
+            pytest.param("jdoe", {"stdout": "not json"}, RuntimeError, id="unreadable answer"),
+            pytest.param("", {"stdout": '{"assignees": [{"login": "old"}]}'}, RuntimeError, id="not cleared"),
+        ],
+    )
+    async def test_set_assignee_raises_when_github_did_not_do_it(
+        self, mock_run: AsyncMock, name: str, result: dict, error: type[Exception]
+    ) -> None:
+        mock_run.return_value = _shell_result(**result)
+
+        with pytest.raises(error):
+            await self.adapter.set_assignee("42", name)
 
     async def test_add_reviewer(self, mock_run: AsyncMock) -> None:
         mock_run.return_value = _shell_result()
