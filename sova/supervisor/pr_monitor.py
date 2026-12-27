@@ -2,7 +2,8 @@
 
 Detects state transitions (CI pass/fail, approval, changes requested, ready
 to merge), sends desktop notifications, and auto-retries rate-limited
-CodeRabbit reviews when quota is available.
+CodeRabbit reviews when quota is available. Notifications cover every PR; the
+retry skips one another login opened (``supervisor.respect_ownership``).
 
 Integrated into the dashboard lifespan alongside the liveness sweep and
 PR throttle loops.
@@ -18,6 +19,7 @@ from typing import TYPE_CHECKING
 
 from sova.config.loader import load_config
 from sova.config.models import PRMonitorConfig
+from sova.core.ownership import pr_owned_by_other
 from sova.utils.logging import get_logger
 from sova.work.pr_state import ComputedPRState
 from sova.work.state import state_label
@@ -139,27 +141,15 @@ class PRMonitor:
         slug = self.repo.replace("/", "-")
         set_project_context(self.project_dir, slug)
         try:
-            prs = await list_open_prs_with_state(self.project_dir)
+            # Raises on failure: an empty list would clear _last_state, so the next cycle would notify every PR again.
+            prs = await list_open_prs_with_state(self.project_dir, raise_on_error=True)
         finally:
             clear_project_context()
         current: dict[int, PRSnapshot] = {}
 
-        # Parallelize rate limit checks across all PRs
         rate_limits: dict[int, bool] = {}
         if self.monitor_config.auto_retry_coderabbit and prs:
-            tasks = {
-                pr["number"]: asyncio.ensure_future(
-                    _is_coderabbit_rate_limited(pr["number"], repo=self.repo, github_user=self.github_user)
-                )
-                for pr in prs
-            }
-            results = await asyncio.gather(*tasks.values(), return_exceptions=True)
-            for number, result in zip(tasks.keys(), results):
-                if isinstance(result, BaseException):
-                    log.debug("pr_monitor.rate_limit_check_failed", pr=number, exc_info=result)
-                    rate_limits[number] = False
-                else:
-                    rate_limits[number] = result
+            rate_limits = await self._read_rate_limits(prs)
 
         # Recheck: _is_coderabbit_rate_limited calls above may have
         # triggered a rate limit hit during the gather.
@@ -190,6 +180,47 @@ class PRMonitor:
         if not self._initialized:
             self._initialized = True
             log.info("pr_monitor.initialized", pr_count=len(current))
+
+    async def _read_rate_limits(self, prs: list[dict]) -> dict[int, bool]:
+        """Whether CodeRabbit is rate limited, for each PR this login may retry.
+
+        An unknown answer keeps the PR's last flag: read as "not limited", it would post a retry nobody confirmed.
+        """
+        limits = {number: snapshot.rate_limited for number, snapshot in self._last_state.items()}
+        others = {pr["number"] for pr in prs if pr_owned_by_other(pr.get("author") or "", self.github_user)}
+        respected = await self._respects_ownership() if others else False
+        if respected is False:
+            others = set()
+        elif respected:
+            log.debug("pr_monitor.retry_left_to_owner", prs=sorted(others))
+            # A PR tracked as limited before it was skipped would otherwise read as "limit cleared" and be retried.
+            for number in others & self._last_state.keys():
+                self._last_state[number].rate_limited = False
+                limits[number] = False
+
+        numbers = [pr["number"] for pr in prs if pr["number"] not in others]
+        results = await asyncio.gather(
+            *(_is_coderabbit_rate_limited(n, repo=self.repo, github_user=self.github_user) for n in numbers),
+            return_exceptions=True,
+        )
+        for number, result in zip(numbers, results):
+            if isinstance(result, BaseException):
+                log.debug("pr_monitor.rate_limit_check_failed", pr=number, exc_info=result)
+            elif result is not None:
+                limits[number] = result
+        return limits
+
+    async def _respects_ownership(self) -> bool | None:
+        """``supervisor.respect_ownership``, None while the stored settings cannot be read.
+
+        Reads the setting on every call, so a change needs no restart. A config that cannot be loaded raises:
+        the cycle ends with ``_last_state`` kept, and the next one sees the same transitions.
+        """
+        cfg = await asyncio.to_thread(load_config, self.project_dir)
+        if cfg.lacks_stored_settings:
+            log.debug("pr_monitor.ownership_setting_unknown")
+            return None
+        return cfg.supervisor.respect_ownership
 
     async def _handle_transition(
         self,
@@ -303,8 +334,8 @@ async def _is_coderabbit_rate_limited(
     *,
     repo: str,
     github_user: str = "",
-) -> bool:
-    """Check if CodeRabbit's most recent comment on the PR indicates rate limiting.
+) -> bool | None:
+    """Check if CodeRabbit's most recent comment on the PR indicates rate limiting, None when it cannot be read.
 
     Results are cached per-PR for ``_RATE_CHECK_CACHE_TTL`` seconds to avoid
     fetching all comments on every poll cycle. A rate-limited result is
@@ -338,12 +369,14 @@ async def _is_coderabbit_rate_limited(
     )
     _track_gh_rate_limit_pr_monitor(result, github_user)
     if not result.success:
-        return False
+        log.debug("pr_monitor.rate_limit_lookup_failed", pr=pr_number, stderr=result.stderr[:200])
+        return None
 
     try:
         data = json.loads(result.stdout)
     except ValueError:
-        return False
+        log.debug("pr_monitor.rate_limit_lookup_unreadable", pr=pr_number)
+        return None
 
     comments = data.get("comments") or []
     is_limited = False

@@ -3,7 +3,8 @@
 A PR is owned by its author and an issue by its assignees, both read from the tracker. A write (start, resume,
 review, address, integrate, handoff execute, auto-chain) on a PR or issue owned by another login than
 ``github_user`` is refused; ``supervisor.respect_ownership = false`` turns the check off everywhere. An
-unreadable author or assignee list is unknown and never refuses (logged with ``exc_info``).
+unreadable author or assignee list is unknown and never refuses (logged with ``exc_info``). The PR monitor's
+CodeRabbit retry follows the same rule and setting through ``pr_owned_by_other()``.
 
 Lives in ``sova.core`` so ``sova.supervisor`` and ``sova.dashboard`` both import it downward.
 """
