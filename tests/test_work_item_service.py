@@ -2349,6 +2349,27 @@ class TestAppendStandalonePrItems:
         assert (items[0]["title"], items[0]["url"], items[0]["jira_key"]) == (task.title, task.url, "ARVAC-42")
         assert items[0]["assignees"] == ["Damian Sova"]
 
+    @pytest.mark.parametrize(
+        ("linked", "known", "expected"),
+        [
+            pytest.param({"linked_issue": 42}, True, ["issue-owner"], id="the issue's own"),
+            pytest.param({"linked_issue": 42}, False, None, id="issue not known"),
+            pytest.param({"linked_issue": None, "linked_jira_key": "ARVAC-42"}, False, None, id="ticket not known"),
+            pytest.param({"linked_issue": None}, False, ["pr-owner"], id="no issue"),
+        ],
+    )
+    def test_a_row_for_an_issue_never_shows_the_prs_assignees_as_the_issues(
+        self, linked: dict, known: bool, expected: list[str] | None
+    ) -> None:
+        items: list[dict] = []
+        pr = {"number": 100, "computed_state": "ci_failed", "state": "OPEN", "assignees": ["pr-owner"], **linked}
+        task = Task(id="42", title="Issue", state=TaskState.ON_QA, assignees=["issue-owner"])
+
+        _append_standalone_pr_items(items, [pr], set(), {}, {}, graph=DependencyGraph([task] if known else []))
+
+        assert items[0]["assignees"] == expected
+        assert items[0]["pr_details"]["assignees"] == ["pr-owner"]
+
     def test_adds_unlinked_pr(self) -> None:
         items: list[dict] = []
         prs = [{"number": 100, "linked_issue": None, "computed_state": "awaiting_review", "state": "OPEN"}]

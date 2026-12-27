@@ -849,7 +849,8 @@ def _append_standalone_pr_items(
 
     On a Jira project a linked ticket outside the queue fills the row from the tracker: the dependency
     graph's copy, else ``jira_tickets`` (looked up by key, see ``jira_ticket_service``). Only a row neither
-    resolves keeps its PR-label priority.
+    resolves keeps its PR-label priority. A row for an issue carries the issue's own assignees, or None when they
+    are not known: the PR's are in ``pr_details``.
     """
     settings = settings if settings is not None else _ItemSettings()
     for pr in prs:
@@ -884,11 +885,12 @@ def _append_standalone_pr_items(
         jira_key = str(item.get("jira_key") or "").strip().upper()
         if task is None and is_jira and jira_tickets and jira_key:
             task = jira_tickets.get(jira_key)
+        if issue_num or jira_key:
+            item["assignees"] = list(task.assignees) if task is not None else None
         if task is not None and is_jira:
             item.update(
                 title=task.title,
                 url=task.url,
-                assignees=list(task.assignees),
                 issue_priority=task.priority.value,
                 jira_key=task.metadata.get("key", ""),
                 jira_status=task.metadata.get("status", ""),

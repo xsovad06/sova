@@ -343,7 +343,7 @@ def _item_extras(item: dict) -> dict:
         "pr": _pr_summary(item),
         "last_run": _last_run_summary(item),
         "actions": _item_actions(item),
-        "assignees": item.get("assignees") or [],
+        "assignees": item.get("assignees"),
         "jira_key": item.get("jira_key") or "",
         "owner": item.get("owner") or "",
     }
