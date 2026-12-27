@@ -102,6 +102,11 @@ def reset_board_cache() -> None:
     _board_requests.clear()
 
 
+def forget_done_assignees() -> None:
+    """Drop the finished issues' cached assignees, after a write that may have changed one."""
+    _done_assignees_cache.clear()
+
+
 def _merged_generation_key(project_dir: Path | None) -> str:
     return str(project_dir.resolve()) if project_dir is not None else ""
 
@@ -1074,6 +1079,8 @@ def _chain_issue(issue: int, group: set[int], graph: DependencyGraph, stages: di
         "state_color": state_color(state) if state else "",
         "priority": task.priority.value if task is not None else "",
         "stage": stages[issue].value if issue in stages else None,
+        "assignees": list(task.assignees) if task is not None else [],
+        "jira_key": task.metadata.get("key", "") if task is not None else "",
         "depends_on": sorted(graph.get_dependencies(issue) & group),
     }
 
@@ -1124,6 +1131,12 @@ def _milestones(graph: DependencyGraph, *, running: set[int], open_prs: set[int]
     return sorted(
         {entry["milestone"] for entry in rank_graph_entries(graph, running=running, open_prs=open_prs)} - {""}
     )
+
+
+def _people(graph: DependencyGraph) -> list[str]:
+    """Everyone assigned to an issue of the project, whatever the board's filters: the assignee picker's choices."""
+    tasks = (graph.get_task(number) for number in graph.nodes)
+    return sorted({name for task in tasks if task is not None for name in task.assignees}, key=str.casefold)
 
 
 # Columns ---------------------------------------------------------------------
@@ -1409,7 +1422,7 @@ async def search_issues(project_dir: Path | None, query: str, limit: int = SEARC
         # The state alone cannot place an issue the way the board does (queue, hidden list, suitability mode and
         # run status all count), so a search result carries no stage: the board's own columns are the authority.
         entry.pop("stage", None)
-        entry["jira_key"] = task.metadata.get("key", "")
+        entry.update(assignees=list(task.assignees), jira_key=task.metadata.get("key", ""))
         if assess_suitability(task, graph).mode.value in _NO_START_MODES:
             entry["start"] = None
         entry["actions"] = [entry["start"]] if entry["start"] else []
@@ -1421,8 +1434,9 @@ async def search_issues(project_dir: Path | None, query: str, limit: int = SEARC
 async def build_board(
     project_dir: Path | None, milestone: str = "", *, owner: str = "all", now: datetime | None = None
 ) -> dict:
-    """The Work board: ``{stages, columns, agents, api_health, milestones, up_next, more_ready, queued, queue_order,
-    running, other_runs, review, needs, yours, blocked, done_today, chains, other_blocked, hidden, unavailable}``.
+    """The Work board: ``{stages, columns, agents, api_health, milestones, people, up_next, more_ready, queued,
+    queue_order, running, other_runs, review, needs, yours, blocked, done_today, chains, other_blocked, hidden,
+    unavailable}``.
 
     Every entry carries ``depends_on`` and ``dependents`` (open, non-epic issue numbers) and its ``milestone``;
     work-item entries add ``mode``, ``pr`` and ``last_run``. Running and needs entries carry the ``run_id`` their
@@ -1558,6 +1572,7 @@ async def build_board(
         "github_user": items_data.get("github_user") or "",
         "jira_display_name": items_data.get("jira_display_name") or "",
         "milestones": _milestones(graph, running=running, open_prs=open_prs),
+        "people": _people(graph),
         "up_next": up_next,
         "more_ready": more_ready,
         "queued": queued,
