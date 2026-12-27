@@ -66,6 +66,16 @@ class Element {
   set type(v) { this.setAttribute('type', v); }
   get checked() { return this.hasAttribute('checked'); }
   set checked(v) { if (v) this.setAttribute('checked', ''); else this.removeAttribute('checked'); }
+  get tabIndex() { return Number(this.getAttribute('tabindex') || 0); }
+  set tabIndex(v) { this.setAttribute('tabindex', v); }
+  // data-* attributes by their one-word name (dataset.open is data-open).
+  get dataset() {
+    return new Proxy(this, {
+      get: (el, name) => (el.hasAttribute('data-' + name) ? el.getAttribute('data-' + name) : undefined),
+      set: (el, name, value) => { el.setAttribute('data-' + name, value); return true; },
+      deleteProperty: (el, name) => { el.removeAttribute('data-' + name); return true; },
+    });
+  }
   get classList() {
     const el = this;
     const list = () => el.className.split(/\s+/).filter(Boolean);

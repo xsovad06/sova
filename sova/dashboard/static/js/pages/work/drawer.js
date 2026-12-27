@@ -4,13 +4,13 @@ import {
   actionSignature, cardParts, ciHtml, entryKey, getBoard, holdBoardScroll, iconHtml, lastRunHtml, loadBoard, onBoard, onBoardRendered, prFlags, prPill,
   queuePosition, sizeHtml, statePill, threadsHtml,
 } from './board.js';
-import { createPriorityPicker } from './priority-picker.js';
+import { createAssigneePicker, createPriorityPicker } from './issue-pickers.js';
 import { clearSelection, downstreamOf, getSelected, onSelectionChange, selectionKey } from './selection.js';
 
 // The issue drawer (the ticket detail): why an issue is where it is, what it waits for, what it unblocks, its PR and
 // last run, its buttons (the same as on its card, then the work item's other actions from the server) and the
-// priority picker. It is a shared side panel (components/side-panel.js), open while a card or chain node is
-// selected. It closes with Escape, its close button, a click outside it (a card, the search and the log viewer are
+// priority and assignee pickers. It is a shared side panel (components/side-panel.js), open while a card or chain node
+// is selected. It closes with Escape, its close button, a click outside it (a card, the search and the log viewer are
 // not outside it), a second click on the selected card, or the activity feed opening, and each of these also clears
 // the highlight.
 
@@ -60,11 +60,10 @@ async function _refreshOffBoard() {
 export function showOffBoard(entry) { _offBoard = entry || null; }
 
 // An issue the board does not show is drawn from the search's entry, which a board reload never refreshes, so a
-// saved priority is written into it. Returns that entry, or null when the saved issue is not the searched one.
-export function applySavedPriority(number, saved) {
-  if (!_offBoard || _offBoard.number !== number) return null;
-  _offBoard.priority = saved;
-  return _offBoard;
+// saved priority or assignee is written into it. Returns that entry, or null when the saved issue is not the searched
+// one.
+export function applySaved(number, saved) {
+  return _offBoard && _offBoard.number === number ? Object.assign(_offBoard, saved) : null;
 }
 
 // What the drawer draws for an issue: a board entry (a column or Hidden) first. A chain entry carries no `start` or
@@ -271,7 +270,11 @@ function _render() {
       _section('Why it is here', '<p class="flex items-start gap-2 text-sm text-gray-300">' +
         '<span class="w-2 h-2 mt-1.5 rounded-full shrink-0" style="background:' + stateHex(col ? col.color : 'gray') + '"></span>' +
         '<span>' + escapeHtml(_why(entry, stage)) + '</span></p>') +
-      (prOnly ? '' : _section('Priority', '<div id="work-drawer-priority"></div>') +
+      (prOnly ? '' : '<div class="grid grid-cols-2 gap-4">' +
+          _section('Priority', '<div id="work-drawer-priority"></div>') +
+          // No list means the board does not know the assignees, which must not read as nobody.
+          (entry.assignees ? _section('Assignee', '<div id="work-drawer-assignee"></div>') : '') +
+        '</div>' +
         _section('Waits for',
           waits.map(function(n) { return _depRow(board, index, n); }).join('') || '<p class="text-xs text-gray-500">Nothing open.</p>',
           _count(waits.length, 'sova-work-chip-up')) +
@@ -291,35 +294,51 @@ function _render() {
   el.innerHTML = html;
   _focusKey = number;
   if (_panel) _panel.open();
-  var host = document.getElementById('work-drawer-priority');
-  if (host) {
-    host.appendChild(createPriorityPicker({
-      issue: number,
-      value: entry.priority,
-      iconHtml: iconHtml,
-      error: _priorityError && _priorityError.issue === number ? _priorityError.message : '',
-      onSaved: function(saved) {
-        _priorityError = null;
-        applySavedPriority(number, saved);
-        loadBoard();
-      },
-      onFailed: function(message) { _priorityError = { issue: number, message: message }; },
-      onIdle: _replayRedraw,
-    }));
+  var priorityHost = document.getElementById('work-drawer-priority');
+  if (priorityHost) {
+    priorityHost.appendChild(createPriorityPicker(entry.priority, _pickerOpts(number, 'priority', function(saved) {
+      return { priority: saved };
+    })));
+  }
+  var assigneeHost = document.getElementById('work-drawer-assignee');
+  if (assigneeHost) {
+    var isLogin = !entry.jira_key;
+    assigneeHost.appendChild(createAssigneePicker(entry.assignees, {
+      me: (isLogin ? board.github_user : board.jira_display_name) || '',
+      people: board.people || [],
+      isLogin: isLogin,
+    }, _pickerOpts(number, 'assignee', function(saved) { return { assignees: saved ? [saved] : [] }; })));
   }
 }
 
-// A redraw replaces the picker, so a board refresh must not land while its menu is open or its save runs. The
+// What both pickers do around a save; asSaved(value) is the entry's fields a saved value changes.
+function _pickerOpts(number, field, asSaved) {
+  var failed = _saveErrors[field];
+  return {
+    issue: number,
+    iconHtml: iconHtml,
+    error: failed && failed.issue === number ? failed.message : '',
+    onSaved: function(saved) {
+      delete _saveErrors[field];
+      applySaved(number, asSaved(saved));
+      loadBoard();
+    },
+    onFailed: function(message) { _saveErrors[field] = { issue: number, message: message }; },
+    onIdle: _replayRedraw,
+  };
+}
+
+// A redraw replaces the pickers, so a board refresh must not land while a menu is open or a save runs. The
 // redraw is held (_redrawPending) and applied when the picker reports idle, so the drawer never keeps old state.
 var _redrawPending = false;
-// The last failed priority save, drawn into the next picker: a redraw after the failure must not hide it.
-var _priorityError = null;
+// The last failed save of each picker, drawn into the next one: a redraw after the failure must not hide it.
+var _saveErrors = {};
 
 function _isOpen() { return !!(_panel && _panel.isOpen()); }
 
 function _renderUnlessBusy() {
   var el = document.getElementById('work-drawer');
-  if (el && _isOpen() && el.querySelector('.sova-priority-picker[data-open], .sova-priority-picker[data-saving]')) {
+  if (el && _isOpen() && el.querySelector('.sova-option-picker[data-open], .sova-option-picker[data-saving]')) {
     _redrawPending = true;
     return;
   }

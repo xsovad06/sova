@@ -1622,8 +1622,95 @@ if (scenario === 'start-no-slot') {
   out.droppedWhenSearchNoLongerReturnsIt = !html.includes('Develop');
   out.chainShownAfterSearchDrops = html.includes('Chain two');
   drawer.showOffBoard(searched('Research'));
-  out.savedPriorityReachesTheEntry = drawer.applySavedPriority(2, 'low').priority;
-  out.savedPriorityOfAnotherIssueIgnored = drawer.applySavedPriority(9, 'low');
+  out.savedPriorityReachesTheEntry = drawer.applySaved(2, { priority: 'low' }).priority;
+  out.savedPriorityOfAnotherIssueIgnored = drawer.applySaved(9, { priority: 'low' });
+} else if (scenario === 'drawer-assignee') {
+  // The real drawer and pickers in a parsed DOM: open the menu, pick a person, and see what is sent and shown.
+  const { createRequire } = await import('node:module');
+  const { Document, clickOn } = createRequire(import.meta.url)(
+    path.join(staticDir, '..', '..', '..', 'tests', 'fixtures', 'fake_dom.cjs'));
+  const doc = new Document();
+  doc.documentElement = { clientWidth: 1506 };
+  globalThis.document = doc;
+  doc.body.innerHTML = '<aside id="work-drawer"></aside>';
+  const entry = (n, extra) => ({ number: n, title: 'Issue ' + n, state: 'researched', priority: 'high', ...extra });
+  const serve = (entries) => {
+    routes['GET /api/work/board'] = [200, {
+      columns: [{ stage: 'next', label: 'Next', color: 'gray', entries: 'up_next', column: 'next' }],
+      github_user: 'octo-me', jira_display_name: 'Damian Sova', people: ['octo-other', 'Octo-Me'],
+      up_next: entries, chains: [{ issues: [{ number: 4, title: 'Unknown assignee' }] }], hidden: [],
+    }];
+  };
+  const selection = await work('selection');
+  const board = await work('board');
+  const drawer = await work('drawer');
+  drawer.init();
+  const picker = () => doc.getElementById('work-drawer-assignee');
+  const button = () => picker().querySelector('.sova-option-picker-btn');
+  const options = () => picker().querySelectorAll('[role="option"]');
+  // An option's name and note, without the avatar's fallback letter.
+  const name = (o) => [...o.querySelectorAll('.break-words'), ...o.querySelectorAll('.text-xs')]
+    .map((s) => s.textContent).join(' ');
+  const buttonText = () => button().querySelector('.truncate').textContent;
+  const pick = async (text) => {
+    clickOn(button());
+    clickOn(options().find((o) => name(o) === text));
+    for (let i = 0; i < 5; i++) await tick();
+  };
+  const shown = () => ({
+    text: buttonText(),
+    avatars: button().querySelectorAll('img').map((i) => i.getAttribute('src') || i.src),
+    error: picker().querySelector('[role="alert"]').textContent,
+  });
+  const show = (n) => { selection.select(null); selection.select(n); };
+
+  serve([entry(1, { assignees: [] })]);
+  await board.loadBoard();
+  show(1);
+  out.unassigned = shown();
+  clickOn(button());
+  out.choices = options().map(name);
+  clickOn(button());
+  routes['PUT /api/issues/1/assignee'] = [200, { issue: 1, assignee: 'Octo-Me' }];
+  serve([entry(1, { assignees: ['Octo-Me'] })]);
+  clickOn(button());
+  clickOn(options()[0]);
+  out.saving = { text: buttonText(), disabled: button().disabled };
+  for (let i = 0; i < 5; i++) await tick();
+  out.sent = requests.filter((r) => r.key.startsWith('PUT')).map((r) => [r.key, r.body]);
+  out.assigned = shown();
+
+  routes['PUT /api/issues/1/assignee'] = [400, { detail: 'GitHub did not assign #1' }];
+  await pick('octo-other');
+  out.refused = shown();
+  await board.loadBoard();
+  out.refusedAfterReload = shown();
+  routes['PUT /api/issues/1/assignee'] = [200, { issue: 1, assignee: '' }];
+  serve([entry(1, { assignees: [] })]);
+  await pick('Unassigned');
+  out.clearedBody = requests.filter((r) => r.key.startsWith('PUT')).at(-1).body;
+  out.cleared = shown();
+
+  serve([entry(2, { assignees: ['octo-other', 'third'] }), entry(3, { assignees: [], jira_key: 'PROJ-3' })]);
+  await board.loadBoard();
+  show(2);
+  out.several = shown();
+  clickOn(button());
+  out.severalChoices = options().map((o) => [name(o), o.getAttribute('aria-selected')]);
+  clickOn(button());
+  show(3);
+  routes['PUT /api/issues/3/assignee'] = [200, { issue: 3, assignee: 'Damian Sova' }];
+  serve([entry(3, { assignees: ['Damian Sova'], jira_key: 'PROJ-3' })]);
+  await pick('Damian Sova you');
+  out.jira = shown();
+  const priority = doc.getElementById('work-drawer-priority');
+  routes['PUT /api/issues/3/priority'] = [200, { issue: 3, priority: 'low' }];
+  clickOn(priority.querySelector('.sova-option-picker-btn'));
+  clickOn(priority.querySelectorAll('[role="option"]').find((o) => o.getAttribute('data-value') === 'low'));
+  for (let i = 0; i < 5; i++) await tick();
+  out.prioritySent = requests.filter((r) => r.key.startsWith('PUT')).map((r) => [r.key, r.body]).at(-1);
+  show(4);
+  out.unknownHasPicker = !!picker();
 } else if (scenario === 'drawer-entry') {
   const drawer = await work('drawer');
   const board = { entry: { number: 1, start: 'board' }, stage: 'next' };
@@ -2749,6 +2836,51 @@ class TestDrawerOffBoardEntryStaysCurrent:
         assert out["savedPriorityOfAnotherIssueIgnored"] is None
 
 
+@pytest.fixture(scope="module")
+def assignee_out(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    return _run_node(tmp_path_factory.mktemp("assignee"), "drawer-assignee")
+
+
+class TestDrawerAssignee:
+    def test_the_menu_offers_me_first_then_nobody_then_the_projects_people(self, assignee_out: dict) -> None:
+        assert assignee_out["unassigned"] == {"text": "Unassigned", "avatars": [], "error": ""}
+        assert assignee_out["choices"] == ["Octo-Me you", "Unassigned", "octo-other"], (
+            "one entry per login, whatever its case"
+        )
+
+    def test_picking_me_saves_it_and_shows_my_avatar(self, assignee_out: dict) -> None:
+        assert assignee_out["sent"] == [["PUT /api/issues/1/assignee", {"assignee": "Octo-Me"}]]
+        assert assignee_out["saving"] == {"text": "Saving...", "disabled": True}
+        assert assignee_out["assigned"]["text"] == "Octo-Me"
+        assert assignee_out["assigned"]["avatars"] == ["https://avatars.githubusercontent.com/Octo-Me?size=32"]
+
+    def test_a_refused_change_returns_to_the_stored_person_and_its_reason_survives_a_redraw(
+        self, assignee_out: dict
+    ) -> None:
+        for state in (assignee_out["refused"], assignee_out["refusedAfterReload"]):
+            assert state["text"] == "Octo-Me"
+            assert state["error"] == "GitHub did not assign #1"
+
+    def test_unassigned_clears_the_assignee(self, assignee_out: dict) -> None:
+        assert assignee_out["clearedBody"] == {"assignee": ""}
+        assert assignee_out["cleared"] == {"text": "Unassigned", "avatars": [], "error": ""}
+
+    def test_several_assignees_show_together_as_the_current_choice(self, assignee_out: dict) -> None:
+        assert len(assignee_out["several"]["avatars"]) == 2
+        assert assignee_out["severalChoices"][0] == ["octo-other, third", "true"]
+        assert [selected for _text, selected in assignee_out["severalChoices"]].count("true") == 1
+
+    def test_a_jira_issue_offers_the_jira_name_and_no_github_avatar(self, assignee_out: dict) -> None:
+        assert assignee_out["jira"]["text"] == "Damian Sova"
+        assert assignee_out["jira"]["avatars"] == []
+
+    def test_the_priority_beside_it_saves_through_the_same_picker(self, assignee_out: dict) -> None:
+        assert assignee_out["prioritySent"] == ["PUT /api/issues/3/priority", {"priority": "low"}]
+
+    def test_an_issue_with_no_known_assignee_shows_no_picker(self, assignee_out: dict) -> None:
+        assert assignee_out["unknownHasPicker"] is False, "unknown must not read as unassigned"
+
+
 class TestSearchIndexesTheBoardOnce:
     def test_the_results_share_one_board_lookup(self, tmp_path: Path) -> None:
         out = _run_node(tmp_path, "search-index-once")
@@ -3340,24 +3472,24 @@ class TestStopARunTheDashboardDidNotStart:
         assert resp.json()["detail"] == "Run 3 has already ended (done)"
 
 
-# The priority picker holds nothing page-specific ------------------------------
+# The option picker holds nothing page-specific --------------------------------
 
 
-class TestPriorityPicker:
+class TestOptionPicker:
     def test_the_picker_module_holds_no_page_specific_code(self) -> None:
-        source = (_WORK_JS / "priority-picker.js").read_text(encoding="utf-8")
+        source = (_STATIC / "js" / "components" / "option-picker.js").read_text(encoding="utf-8")
 
         assert "import " not in source, "it depends on no page module"
         assert "work-" not in source, "it names no Work page element or action"
-        assert "/issues/' + encodeURIComponent(issue) + '/priority'" in source
         assert "getErrorDetail(" in source, "a failed save shows the API's own message"
 
     def test_each_level_shows_its_priority_icon_not_a_native_select(self) -> None:
-        source = (_WORK_JS / "priority-picker.js").read_text(encoding="utf-8")
+        source = (_STATIC / "js" / "components" / "option-picker.js").read_text(encoding="utf-8")
+        pickers = (_WORK_JS / "issue-pickers.js").read_text(encoding="utf-8")
         drawer = (_WORK_JS / "drawer.js").read_text(encoding="utf-8")
 
         assert "createElement('select')" not in source, "a native select cannot show the icons"
-        assert "priorityIconUrl(level)" in source
+        assert "priorityIconUrl(level)" in pickers
         assert "role', 'listbox'" in source
         assert "role', 'option'" in source
         assert "'Escape'" in source, "Escape closes the menu"

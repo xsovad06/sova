@@ -641,7 +641,7 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "task_source.jira_display_name",
         "JIRA display name",
-        "Your JIRA display name for Mine filter matching (e.g. Damian Sova)",
+        "Your JIRA display name, for the Mine filter and for assigning an issue to yourself (e.g. Damian Sova)",
         "task_source",
     ),
     # Review
