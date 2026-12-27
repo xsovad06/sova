@@ -9,13 +9,15 @@ import itertools
 import json
 import math
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from urllib.parse import quote
 
 import httpx
 
 from sova.adapters.base import (
     AdapterError,
+    AssigneeUnavailableError,
     Milestone,
     OriginCheck,
     PriorityUnavailableError,
@@ -135,6 +137,15 @@ def _coerce_heading_level(value: object) -> int:
     if isinstance(value, int) and not isinstance(value, bool):
         return max(_ADF_MIN_HEADING_LEVEL, min(_ADF_MAX_HEADING_LEVEL, value))
     return _ADF_MIN_HEADING_LEVEL
+
+
+@contextmanager
+def _lost_connection_as_adapter_error(action: str) -> Iterator[None]:
+    """A caller of the adapter handles ``AdapterError`` and does not know the HTTP client behind it."""
+    try:
+        yield
+    except httpx.HTTPError as e:
+        raise AdapterError(f"Failed to {action}: {e}") from e
 
 
 def _is_exact_identity_match(query: str, result: dict) -> bool:
@@ -483,7 +494,11 @@ class JiraAdapter(TaskAdapter):
 
     async def assign_to_user(self, task_id: str, username: str) -> None:
         issue_key = self._resolve_key(task_id)
-        account_id = await self._resolve_account_id(username)
+        try:
+            account_id = await self._resolve_account_id(username)
+        except (httpx.HTTPError, RuntimeError):
+            log.warning("assign_to_user.lookup_failed", issue=issue_key, user=username, exc_info=True)
+            return
         if account_id is None:
             log.warning("assign_to_user.user_not_found", issue=issue_key, user=username)
             return
@@ -493,6 +508,27 @@ class JiraAdapter(TaskAdapter):
         )
         if response.status_code not in (200, 204):
             log.warning("assign_to_user.failed", issue=issue_key, user=username, status=response.status_code)
+
+    async def set_assignee(self, task_id: str, name: str) -> None:
+        issue_key = self._resolve_key(task_id)
+        with _lost_connection_as_adapter_error(f"set the assignee of issue {issue_key}"):
+            account_id = await self._resolve_account_id(name) if name else None
+            if name and account_id is None:
+                raise AssigneeUnavailableError(f"Could not find exactly one Jira user named '{name}'")
+            response = await self._http.put(
+                self._issue_path(issue_key),
+                json={"fields": {"assignee": {"accountId": account_id} if account_id else None}},
+            )
+        if name and response.status_code == 400:
+            raise AssigneeUnavailableError(
+                f"Jira did not assign {issue_key} to {name}: they may not be assignable in this project"
+            )
+        if response.status_code == 403:
+            raise AssigneeUnavailableError(
+                f"Jira did not change the assignee of {issue_key}: this account may not edit the issue"
+            )
+        if response.status_code not in (200, 204):
+            raise RuntimeError(f"Failed to set the assignee of issue {issue_key}: {response.text[:200]}")
 
     async def _resolve_account_id(self, query: str) -> str | None:
         """Resolve a Jira Cloud accountId from a username, display name, or email.
@@ -507,21 +543,16 @@ class JiraAdapter(TaskAdapter):
         keeping only exact matches (against email local-part, full email, or
         display name) rejects an ambiguous result instead of silently
         assigning the first prefix match.
+
+        None means the search found no single match; a search that failed raises.
         """
-        try:
-            response = await self._http.get(
-                "/user/search", params={"query": query, "maxResults": _MAX_USER_SEARCH_RESULTS}
-            )
-        except httpx.HTTPError:
-            log.warning("resolve_account_id.request_failed", query=query, exc_info=True)
-            return None
+        response = await self._http.get("/user/search", params={"query": query, "maxResults": _MAX_USER_SEARCH_RESULTS})
         if response.status_code != 200:
-            log.warning("resolve_account_id.failed", query=query, status=response.status_code)
-            return None
+            raise RuntimeError(f"Jira user search failed (HTTP {response.status_code})")
         try:
             results = response.json()
-        except ValueError:
-            return None
+        except ValueError as e:
+            raise RuntimeError("Jira user search returned an unreadable answer") from e
         exact_matches = [r for r in results if _is_exact_identity_match(query, r)]
         if len(exact_matches) != 1:
             log.warning(
@@ -726,9 +757,11 @@ class JiraAdapter(TaskAdapter):
 
     async def set_priority(self, task_id: str, priority: Priority) -> None:
         issue_key = self._resolve_key(task_id)
-        name = await self._priority_name_for(issue_key, priority)
-
-        update_resp = await self._http.put(self._issue_path(issue_key), json={"fields": {"priority": {"name": name}}})
+        with _lost_connection_as_adapter_error(f"set the priority of issue {issue_key}"):
+            name = await self._priority_name_for(issue_key, priority)
+            update_resp = await self._http.put(
+                self._issue_path(issue_key), json={"fields": {"priority": {"name": name}}}
+            )
         if update_resp.status_code not in (200, 204):
             raise RuntimeError(f"Failed to set priority '{name}' on issue {issue_key}: {update_resp.text[:200]}")
 

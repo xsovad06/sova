@@ -386,12 +386,12 @@ result = await self._gh("api", "graphql", "-f", f"query={mutation}", "-f", f"pro
 
 ## Adapter ABC Contract
 
-`TaskAdapter` in `sova/adapters/base.py` defines 22 abstract methods (`set_priority` takes a `Priority` level and raises `PriorityUnavailableError` when the tracker has no equivalent):
+`TaskAdapter` in `sova/adapters/base.py` defines 24 abstract methods (`set_priority` takes a `Priority` level and raises `PriorityUnavailableError` when the tracker has no equivalent; `set_assignee` replaces who is assigned and raises `AssigneeUnavailableError`, where `assign_to_user` only logs a failure; `change_labels` adds and removes labels for a person and raises `LabelUnavailableError`, where `remove_label` only logs a failure):
 
 | Category | Methods |
 |----------|---------|
 | Read | `list_tasks`, `get_task`, `get_state`, `get_pr_reviews` |
-| State | `transition_state`, `assign`, `add_label`, `remove_label`, `get_available_transitions` |
+| State | `transition_state`, `assign`, `add_label`, `remove_label`, `change_labels`, `set_assignee`, `get_available_transitions` |
 | Content | `post_comment`, `post_pr_comment`, `post_pr_review`, `edit_body`, `link_pr` |
 | Create | `create_issue` |
 | Priority | `set_priority` |
