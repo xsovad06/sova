@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from sova.config.models import NotificationConfig, PRMonitorConfig
+from sova.config.models import NotificationConfig, PRMonitorConfig, ProjectConfig, SupervisorConfig
 from sova.supervisor.pr_monitor import PRMonitor, PRSnapshot, _is_coderabbit_rate_limited
 from sova.utils.shell import ShellResult
 from sova.work.pr_state import ComputedPRState
@@ -36,7 +37,7 @@ def _make_monitor(tmp_path: Path, **overrides: object) -> PRMonitor:
     return PRMonitor(**defaults)
 
 
-def _make_pr(number: int, state: str = "awaiting_review", title: str = "Test PR") -> dict:
+def _make_pr(number: int, state: str = "awaiting_review", title: str = "Test PR", **fields: object) -> dict:
     return {
         "number": number,
         "computed_state": state,
@@ -44,6 +45,7 @@ def _make_pr(number: int, state: str = "awaiting_review", title: str = "Test PR"
         "branch": "feat/test",
         "url": f"https://github.com/owner/repo/pull/{number}",
         "state": "OPEN",
+        **fields,
     }
 
 
@@ -588,6 +590,161 @@ class TestCodeRabbitAutoRetry:
 
 
 # ---------------------------------------------------------------------------
+# Another login's PR (supervisor.respect_ownership)
+# ---------------------------------------------------------------------------
+
+
+def _set_respect_ownership(project_dir: Path, value: bool) -> None:
+    (project_dir / "sova.toml").write_text(
+        f"[supervisor]\nrespect_ownership = {str(value).lower()}\n", encoding="utf-8"
+    )
+
+
+async def _poll_with_gh(monitor: PRMonitor, prs: list[dict], *, limited: bool) -> list[tuple[str, str]]:
+    """Run one poll cycle and return its ``gh pr`` calls as (subcommand, PR number)."""
+    from sova.supervisor.pr_monitor import _rate_check_cache
+
+    _rate_check_cache.clear()
+    body = "You hit the rate limit." if limited else "Here is my review."
+    comments = json.dumps({"comments": [{"author": {"login": "coderabbitai"}, "body": body}]})
+    calls: list[tuple[str, str]] = []
+
+    async def _run(*args: str, **_kwargs: object) -> ShellResult:
+        calls.append((args[2], args[3]))
+        return ShellResult(returncode=0, stdout=comments if args[2] == "view" else "", stderr="")
+
+    with (
+        patch("sova.work.pr_state.list_open_prs_with_state", new_callable=AsyncMock, return_value=prs),
+        patch("sova.utils.shell.run", side_effect=_run),
+        patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
+    ):
+        await monitor._poll_cycle()
+    return calls
+
+
+class TestAnotherLoginsPR:
+    @pytest.mark.parametrize(
+        ("fields", "github_user", "respect", "retried"),
+        [
+            pytest.param({"author": "bob"}, "alice", True, False, id="another-login"),
+            pytest.param({"author": "app/dependabot"}, "alice", True, False, id="bot"),
+            pytest.param({"author": "alice"}, "alice", True, True, id="own"),
+            pytest.param({"author": "Alice"}, "aLICE", True, True, id="own-other-case"),
+            pytest.param({"author": ""}, "alice", True, True, id="empty-author"),
+            pytest.param({"author": None}, "alice", True, True, id="null-author"),
+            pytest.param({"author": "bob"}, "", True, True, id="no-github-user"),
+            pytest.param({"author": "bob"}, "alice", False, True, id="ownership-off"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_lookup_and_retry_follow_the_owner(
+        self, tmp_path: Path, fields: dict, github_user: str, respect: bool, retried: bool
+    ) -> None:
+        _set_respect_ownership(tmp_path, respect)
+        monitor = _make_monitor(tmp_path, github_user=github_user)
+        prs = [_make_pr(1, **fields)]
+
+        while_limited = await _poll_with_gh(monitor, prs, limited=True)
+        once_cleared = await _poll_with_gh(monitor, prs, limited=False)
+
+        assert while_limited == ([("view", "1")] if retried else [])
+        assert once_cleared == ([("view", "1"), ("comment", "1")] if retried else [])
+
+    @pytest.mark.asyncio
+    async def test_a_setting_change_applies_on_the_next_cycle(self, tmp_path: Path) -> None:
+        """A PR tracked as limited before the setting went on must not read as cleared."""
+        monitor = _make_monitor(tmp_path, github_user="alice")
+        prs = [_make_pr(1, author="bob")]
+
+        _set_respect_ownership(tmp_path, False)
+        assert await _poll_with_gh(monitor, prs, limited=True) == [("view", "1")]
+
+        _set_respect_ownership(tmp_path, True)
+        assert await _poll_with_gh(monitor, prs, limited=False) == []
+        assert await _poll_with_gh(monitor, prs, limited=False) == []
+
+        _set_respect_ownership(tmp_path, False)
+        assert await _poll_with_gh(monitor, prs, limited=True) == [("view", "1")]
+        assert await _poll_with_gh(monitor, prs, limited=False) == [("view", "1"), ("comment", "1")]
+
+    @pytest.mark.asyncio
+    async def test_state_notifications_go_out_for_every_owner(self, tmp_path: Path) -> None:
+        """One cycle with both owners: each PR notifies, and only the own PR is looked up and retried."""
+        monitor = _make_monitor(tmp_path, github_user="alice")
+        monitor._initialized = True
+        monitor._last_state = {
+            number: PRSnapshot(number, ComputedPRState.AWAITING_REVIEW, "Test PR", rate_limited=True)
+            for number in (1, 2)
+        }
+        prs = [
+            _make_pr(1, ComputedPRState.CI_FAILED, author="bob"),
+            _make_pr(2, ComputedPRState.CI_FAILED, author="alice"),
+        ]
+
+        with patch("sova.ipc.notifications.notify") as mock_notify:
+            calls = await _poll_with_gh(monitor, prs, limited=False)
+
+        assert [call.kwargs["subtitle"] for call in mock_notify.call_args_list] == [
+            "PR #1 CI Failed",
+            "PR #2 CI Failed",
+        ]
+        assert calls == [("view", "2"), ("comment", "2")]
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_setting_posts_nothing_and_keeps_the_last_state(self, tmp_path: Path) -> None:
+        monitor = _make_monitor(tmp_path, github_user="alice")
+        monitor._initialized = True
+        tracked = PRSnapshot(1, ComputedPRState.AWAITING_REVIEW, "Test PR", rate_limited=True)
+        monitor._last_state = {1: tracked}
+        prs = [_make_pr(1, author="bob")]
+
+        with (
+            patch("sova.supervisor.pr_monitor.load_config", side_effect=ValueError("bad config")),
+            patch.object(monitor, "_retry_coderabbit_review", new_callable=AsyncMock) as mock_retry,
+            pytest.raises(ValueError, match="bad config"),
+        ):
+            await _poll_with_gh(monitor, prs, limited=False)
+
+        mock_retry.assert_not_called()
+        assert monitor._last_state == {1: tracked}
+        assert tracked.rate_limited is True
+
+    @pytest.mark.parametrize("fallback", [True, False])
+    @pytest.mark.asyncio
+    async def test_missing_stored_settings_hold_only_another_logins_retry(self, tmp_path: Path, fallback: bool) -> None:
+        """Without the database, the setting is a fallback, not the operator's value: PR 1 waits, PR 2 does not."""
+        _set_respect_ownership(tmp_path, False)
+        monitor = _make_monitor(tmp_path, github_user="alice")
+        prs = [_make_pr(1, author="bob"), _make_pr(2, author="alice")]
+        assert await _poll_with_gh(monitor, prs, limited=True) == [("view", "1"), ("view", "2")]
+
+        degraded = ProjectConfig(supervisor=SupervisorConfig(respect_ownership=fallback))
+        degraded.mark_stored_settings_missing()
+        with patch("sova.supervisor.pr_monitor.load_config", return_value=degraded):
+            assert await _poll_with_gh(monitor, prs, limited=False) == [("view", "2"), ("comment", "2")]
+        assert {number: pr.rate_limited for number, pr in monitor._last_state.items()} == {1: True, 2: False}
+
+        calls = await _poll_with_gh(monitor, prs, limited=False)
+        assert calls == [("view", "1"), ("view", "2"), ("comment", "1")]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_listing_keeps_the_last_state(self, tmp_path: Path) -> None:
+        """Read as "no open PRs", a failed listing would notify every PR again and drop its tracked limit."""
+        monitor = _make_monitor(tmp_path)
+        monitor._initialized = True
+        tracked = PRSnapshot(1, ComputedPRState.CI_FAILED, "Test PR", rate_limited=True)
+        monitor._last_state = {1: tracked}
+
+        with (
+            patch("sova.work.pr_state.load_config", side_effect=ValueError("bad config")),
+            pytest.raises(ValueError, match="bad config"),
+        ):
+            await monitor._poll_cycle()
+
+        assert monitor._last_state == {1: tracked}
+
+
+# ---------------------------------------------------------------------------
 # run_loop
 # ---------------------------------------------------------------------------
 
@@ -646,8 +803,6 @@ class TestRunLoop:
 class TestRateLimitDetection:
     @pytest.mark.asyncio
     async def test_detects_rate_limit_comment(self) -> None:
-        import json
-
         gh_output = json.dumps(
             {
                 "comments": [
@@ -668,8 +823,6 @@ class TestRateLimitDetection:
 
     @pytest.mark.asyncio
     async def test_no_rate_limit_normal_comment(self) -> None:
-        import json
-
         gh_output = json.dumps(
             {
                 "comments": [
@@ -690,8 +843,6 @@ class TestRateLimitDetection:
 
     @pytest.mark.asyncio
     async def test_ignores_non_coderabbit_rate_limit_comment(self) -> None:
-        import json
-
         gh_output = json.dumps(
             {
                 "comments": [
@@ -712,8 +863,6 @@ class TestRateLimitDetection:
 
     @pytest.mark.asyncio
     async def test_no_comments(self) -> None:
-        import json
-
         result = ShellResult(returncode=0, stdout=json.dumps({"comments": []}), stderr="")
 
         with (
@@ -723,24 +872,75 @@ class TestRateLimitDetection:
             assert await _is_coderabbit_rate_limited(1, repo="o/r") is False
 
     @pytest.mark.asyncio
-    async def test_gh_command_failure(self) -> None:
+    async def test_gh_command_failure_is_unknown(self) -> None:
         result = ShellResult(returncode=1, stdout="", stderr="error")
 
         with (
             patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=result),
             patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
         ):
-            assert await _is_coderabbit_rate_limited(1, repo="o/r") is False
+            assert await _is_coderabbit_rate_limited(1, repo="o/r") is None
 
     @pytest.mark.asyncio
-    async def test_malformed_json_returns_false(self) -> None:
+    async def test_malformed_json_is_unknown(self) -> None:
         result = ShellResult(returncode=0, stdout="not valid json{", stderr="")
 
         with (
             patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=result),
             patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
         ):
-            assert await _is_coderabbit_rate_limited(1, repo="o/r") is False
+            assert await _is_coderabbit_rate_limited(1, repo="o/r") is None
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param({"return_value": ShellResult(returncode=1, stdout="", stderr="error")}, id="gh-exit"),
+            pytest.param({"return_value": ShellResult(returncode=0, stdout="not json{", stderr="")}, id="bad-json"),
+            pytest.param({"side_effect": OSError("no gh")}, id="raised"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_failed_lookup_is_not_a_cleared_limit(self, tmp_path: Path, failure: dict) -> None:
+        """The flag survives the failure, so the retry goes out once a lookup confirms the limit cleared."""
+        monitor = _make_monitor(tmp_path)
+        prs = [_make_pr(1), _make_pr(2)]
+        monitor._initialized = True
+        monitor._last_state = {1: PRSnapshot(1, ComputedPRState.AWAITING_REVIEW, "Test PR", rate_limited=True)}
+
+        with (
+            patch("sova.work.pr_state.list_open_prs_with_state", new_callable=AsyncMock, return_value=prs),
+            patch("sova.utils.shell.run", new_callable=AsyncMock, **failure),
+            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
+            patch.object(monitor, "_retry_coderabbit_review", new_callable=AsyncMock) as mock_retry,
+        ):
+            await monitor._poll_cycle()
+
+        mock_retry.assert_not_called()
+        assert {number: pr.rate_limited for number, pr in monitor._last_state.items()} == {1: True, 2: False}
+        assert await _poll_with_gh(monitor, prs, limited=False) == [("view", "1"), ("view", "2"), ("comment", "1")]
+
+    @pytest.mark.asyncio
+    async def test_a_quota_hit_during_the_lookups_ends_the_cycle(self, tmp_path: Path) -> None:
+        """The cycle stops before any transition, so the next one still sees the state change and the limit."""
+        monitor = _make_monitor(tmp_path)
+        monitor._initialized = True
+        tracked = PRSnapshot(1, ComputedPRState.AWAITING_REVIEW, "Test PR", rate_limited=True)
+        monitor._last_state = {1: tracked}
+        prs = [_make_pr(1, ComputedPRState.CI_FAILED)]
+        quota_hit = ShellResult(returncode=1, stdout="", stderr="API rate limit exceeded")
+
+        with (
+            patch("sova.work.pr_state.list_open_prs_with_state", new_callable=AsyncMock, return_value=prs),
+            patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=quota_hit) as mock_run,
+            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
+            patch("sova.ipc.notifications.notify") as mock_notify,
+        ):
+            await monitor._poll_cycle()
+
+        mock_run.assert_awaited_once()
+        mock_notify.assert_not_called()
+        assert monitor._last_state == {1: tracked}
+        assert tracked.rate_limited is True
 
 
 # ---------------------------------------------------------------------------
@@ -1055,14 +1255,12 @@ class TestRateCheckCache:
     @pytest.mark.asyncio
     async def test_cached_result_skips_api(self) -> None:
         """Second call within TTL should return cached result without API call."""
-        import json as _json
-
         rate_limited_comment = {
             "author": {"login": "coderabbitai"},
             "body": "rate limit exceeded",
         }
         gh_result = ShellResult(
-            stdout='{"comments": [' + _json.dumps(rate_limited_comment) + "]}",
+            stdout='{"comments": [' + json.dumps(rate_limited_comment) + "]}",
             stderr="",
             returncode=0,
         )
