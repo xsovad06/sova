@@ -66,7 +66,7 @@ _DISPATCHER_JS = _STATIC / "js" / "components" / "actions.js"
 _WORK_TEMPLATE = _TEMPLATES / "work.html"
 _WORK_ENTRY = _PAGES_JS / "work" / "index.js"
 # The Work page's modules after actions.js, in index.js's init order: (label in its init list, path under
-# static/js/pages/). work/priority-picker.js is a helper with no init, like agents/render-utils.js.
+# static/js/pages/). work/issue-pickers.js is a helper with no init, like agents/render-utils.js.
 _PAGE_MODULE_ENTRIES = [
     ("launch-modal", "agents/launch-modal"),
     ("pr-tracker", "agents/pr-tracker"),
