@@ -257,6 +257,23 @@ class TestPartialWorkPreservation:
         committed = await run("git", "show", "--name-only", "--format=", "HEAD", cwd=tmp_path)
         assert "feature.py" in committed.stdout.split()
 
+    async def test_two_timeouts_in_one_step_leave_one_commit(self, ctx: ExecutionContext, tmp_path: Path) -> None:
+        from sova.utils.shell import run
+
+        ctx.task_run_id = 7
+        engine = WorkflowEngine(steps=[], ctx=ctx)
+        (tmp_path / "scratch.py").write_text("tmp\n", encoding="utf-8")
+        assert await engine._preserve_partial_work_on_timeout("develop") is True
+
+        (tmp_path / "scratch.py").unlink()
+        (tmp_path / "feature.py").write_text("x = 1\n", encoding="utf-8")
+        assert await engine._preserve_partial_work_on_timeout("develop") is True
+
+        log_result = await run("git", "log", "--format=%s", "--name-status", cwd=tmp_path)
+        assert log_result.stdout.count("preserve partial work") == 1
+        assert "A\tfeature.py" in log_result.stdout
+        assert "scratch.py" not in log_result.stdout
+
     async def test_preserve_partial_work_no_changes(self, ctx: ExecutionContext, tmp_path: Path) -> None:
         """When there are no changes, nothing is committed."""
         from sova.utils.shell import run

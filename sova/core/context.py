@@ -486,6 +486,9 @@ class ExecutionContext:
     # constraint.
     run_started_at: float = 0.0
 
+    # Name of the step being executed, set by WorkflowEngine before each attempt. "" means no engine step has run.
+    current_step: str = ""
+
     # Wall-clock start of the current step attempt and its own effective hard
     # timeout in seconds, both mirrored by WorkflowEngine._run_step_with_timeout
     # immediately before step.execute() runs (from the same

@@ -293,9 +293,10 @@ async def run_checked(
     cwd: Path | str | None = None,
     timeout: float | None = 300,
     env: dict[str, str] | None = None,
+    stdin: str | None = None,
 ) -> ShellResult:
     """Run a command and raise on failure."""
-    result = await run(*args, cwd=cwd, timeout=timeout, env=env)
+    result = await run(*args, cwd=cwd, timeout=timeout, env=env, stdin=stdin)
     if not result.success:
         raise subprocess_error(args, result)
     return result

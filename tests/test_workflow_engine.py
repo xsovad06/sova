@@ -2700,6 +2700,8 @@ class TestHandleSigtermShutdown:
         ctx.partial_work_blocked = ""
         ctx.worktree_dir = tmp_path / "does-not-matter"
         ctx.project_dir = None
+        ctx.task_run_id = run_id
+        ctx.current_step = "develop"
         ctx.own_cost_usd = Decimal("1.23")
         ctx.config = _sova_commit_config()
 
@@ -2707,7 +2709,13 @@ class TestHandleSigtermShutdown:
             await _handle_sigterm_shutdown(ctx, run_id)
 
         mock_preserve.assert_awaited_once_with(
-            ctx.worktree_dir, "sigterm", commit_type="chore", scope="core", config=ctx.config
+            ctx.worktree_dir,
+            "sigterm",
+            run_id=run_id,
+            step_name="develop",
+            commit_type="chore",
+            scope="core",
+            config=ctx.config,
         )
 
         async with await get_session() as session:

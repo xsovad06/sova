@@ -39,8 +39,10 @@ from sova.core.steps.base import (
 )
 from sova.core.steps.research import split_research_section
 from sova.git.artifact_exclusions import RUNTIME_ARTIFACT_PREFIXES
+from sova.git.worktree import drop_vanished_preserved_files
 from sova.llm.client import invoke
 from sova.llm.complexity import score_diff, tier_gap
+from sova.llm.egress import scan_and_redact
 from sova.llm.errors import (
     CHECK_QUEUE_TIMEOUT_PREFIX,
     CHECK_TIMEOUT_PREFIX,
@@ -50,7 +52,8 @@ from sova.llm.errors import (
     format_fix_llm_failure,
 )
 from sova.llm.guard import guard_hit
-from sova.llm.payload import TRUNCATION_MARKER, trim_payload
+from sova.llm.payload import TRUNCATION_MARKER, trim_check_output, trim_payload
+from sova.utils.formatting import strip_ansi
 from sova.utils.issue_criteria import DEVELOP_PURPOSE
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import quote_untrusted
@@ -490,8 +493,17 @@ def _resolve_check_cmd(ctx: ExecutionContext) -> str | None:
 # last.
 _CHECK_OUTPUT_TAIL_CHARS = 500
 
-# Check output kept for the fix prompt, and for the duplicate-failure comparison between cycles.
+# Check output kept for the fix prompt.
 _CHECK_OUTPUT_PROMPT_CHARS = 3000
+
+
+def _fix_payload(result: ShellResult) -> str:
+    """What the fix agent sees of a failed check: its streams are cut separately, so neither hides the other.
+
+    Colour codes go first, since one inside a secret would hide it from the redaction.
+    """
+    stdout, stderr = (scan_and_redact(strip_ansi(text)).redacted_text for text in (result.stdout, result.stderr))
+    return trim_check_output(stdout, stderr, _CHECK_OUTPUT_PROMPT_CHARS, label="develop_check_output")
 
 
 def _is_check_timeout_summary(summary: str) -> bool:
@@ -554,8 +566,6 @@ def _with_check_output_tail(summary: str, check_output: str) -> str:
     the reason paragraph, not a target project's own output, as a billing or
     rate-limit failure (issue #1260 review).
     """
-    from sova.llm.egress import scan_and_redact
-
     redacted = scan_and_redact(check_output).redacted_text
     tail = redacted[-_CHECK_OUTPUT_TAIL_CHARS:].strip()
     if not tail:
@@ -1042,6 +1052,9 @@ class DevelopStep(BaseStep):
         # A stamp from an earlier attempt names a report this attempt's own runs may have replaced, and an empty
         # one reads as "provenance unknown" to check_new_code, so no path below leaves a stale one behind.
         ctx.coverage_report_stamp = ""
+        # Before every early return below: a skipped or reused check is followed by the commit step, whose commit
+        # would record the deletion of a file the preserve commit added.
+        await self._drop_vanished_preserved_files(ctx)
         develop_cfg = ctx.config.develop
         max_cycles = develop_cfg.max_fix_cycles
         if max_cycles == 0:
@@ -1082,7 +1095,7 @@ class DevelopStep(BaseStep):
         check_output = (check_result.stdout + "\n" + check_result.stderr).strip()
         log.warning("step.develop.checks_failed", output=check_output[-_CHECK_OUTPUT_TAIL_CHARS:])
 
-        last_check_output_tail: str = check_output[-_CHECK_OUTPUT_PROMPT_CHARS:]
+        payload = _fix_payload(check_result)
 
         for cycle in range(1, max_cycles + 1):
             # Every wait for the check turn is left out of max_fix_time: this loop's checks' and the fix agent's own.
@@ -1106,13 +1119,14 @@ class DevelopStep(BaseStep):
 
             log.info("step.develop.fix_cycle", cycle=cycle, max=max_cycles)
 
-            result = await self._try_fix_cycle(ctx, check_cmd, check_output, cycle, max_cycles)
+            result = await self._try_fix_cycle(ctx, check_cmd, payload, cycle, max_cycles)
             if result is not None:
                 if result == "":
                     continue  # no-op or test weakening; skip re-run
                 return False, _with_check_output_tail(result, check_output)
 
             # Re-run checks
+            await self._drop_vanished_preserved_files(ctx)
             pre_untracked = await self._snapshot_untracked(ctx)
             check_run = await self._run_check(ctx, check_cmd, cycles_done=cycle)
             max_check_duration = max(max_check_duration, check_run.duration)
@@ -1124,17 +1138,23 @@ class DevelopStep(BaseStep):
                 await self._record_full_pass(ctx, check_cmd, pre_untracked)
                 return True, f"checks passed after {cycle} fix cycle(s)"
 
+            previous_output = check_output
             check_output = (check_result.stdout + "\n" + check_result.stderr).strip()
-            duplicate_check = self._check_duplicate_failure(check_output, last_check_output_tail, cycle)
+            duplicate_check = self._check_duplicate_failure(check_output, previous_output, cycle)
             if duplicate_check is not None:
                 return False, _with_check_output_tail(duplicate_check, check_output)
+            payload = _fix_payload(check_result)
 
-            last_check_output_tail = check_output[-_CHECK_OUTPUT_PROMPT_CHARS:]
             log.warning(
                 "step.develop.checks_still_failing", cycle=cycle, output=check_output[-_CHECK_OUTPUT_TAIL_CHARS:]
             )
 
         return False, _with_check_output_tail(f"checks still failing after {max_cycles} fix cycle(s)", check_output)
+
+    async def _drop_vanished_preserved_files(self, ctx: ExecutionContext) -> None:
+        """Take files a later pass deleted out of the commit an earlier timeout of this step preserved them in."""
+        if ctx.worktree_dir is not None:
+            await drop_vanished_preserved_files(ctx.worktree_dir, run_id=ctx.task_run_id, step_name=self.name)
 
     async def _run_check(self, ctx: ExecutionContext, check_cmd: str, *, cycles_done: int) -> _CheckRun:
         """Run the full check once in the machine-wide turn (full_check_turn()), given back before this returns.
@@ -1240,15 +1260,15 @@ class DevelopStep(BaseStep):
     def _check_duplicate_failure(
         self,
         check_output: str,
-        last_check_output_tail: str,
+        previous_output: str,
         cycle: int,
     ) -> str | None:
-        """Check if the failure output is identical to the previous cycle.
+        """Check if the whole failure output is identical to the previous cycle's.
 
+        Never compare what the fix prompt shows of it: a change can sit in the part that is cut.
         Returns error summary if duplicate detected, None otherwise.
         """
-        check_output_tail = check_output[-_CHECK_OUTPUT_PROMPT_CHARS:]
-        if check_output_tail == last_check_output_tail:
+        if check_output == previous_output:
             log.warning("step.develop.duplicate_failure_detected", cycle=cycle)
             return f"checks still failing after {cycle} fix cycle(s) (duplicate failure)"
         return None
@@ -1339,7 +1359,7 @@ class DevelopStep(BaseStep):
         self,
         ctx: ExecutionContext,
         check_cmd: str,
-        check_output: str,
+        payload: str,
         cycle: int,
         max_cycles: int,
     ) -> str | None:
@@ -1352,7 +1372,7 @@ class DevelopStep(BaseStep):
         pre_dirty = await _get_dirty_test_files(ctx.working_dir) if develop_cfg.guard_test_weakening else set()
 
         pre_hash = await self._get_head_hash(ctx)
-        fix_error = await self._invoke_fix_llm(ctx, check_cmd, check_output, cycle)
+        fix_error = await self._invoke_fix_llm(ctx, check_cmd, payload, cycle)
         if fix_error is not None:
             return fix_error
 
@@ -1394,13 +1414,13 @@ class DevelopStep(BaseStep):
         self,
         ctx: ExecutionContext,
         check_cmd: str,
-        check_output: str,
+        payload: str,
         cycle: int,
     ) -> str | None:
-        """Invoke the LLM to fix check failures. Returns error summary or None on success."""
+        """Invoke the LLM to fix the check failures in *payload*. Returns error summary or None on success."""
         prompt = (
             f"The project's check command (`{check_cmd}`) failed with the following output:\n\n"
-            f"```\n{trim_payload(check_output, _CHECK_OUTPUT_PROMPT_CHARS, label='develop_check_output')}\n```\n\n"
+            f"```\n{payload}\n```\n\n"
             f"Fix ALL issues causing the check failures. Modify only the source code: "
             f"do NOT weaken, delete, or skip tests. Do NOT commit: just fix and stage the changes."
         )
