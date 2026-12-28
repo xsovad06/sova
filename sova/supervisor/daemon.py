@@ -19,6 +19,7 @@ from sova.adapters.base import TaskAdapter
 from sova.config.loader import load_config
 from sova.config.models import ProjectConfig
 from sova.db.models import SupervisorDecision
+from sova.utils import daemon_health
 from sova.utils.logging import get_logger
 
 log = get_logger(component="supervisor.daemon")
@@ -67,6 +68,7 @@ class SupervisorDaemon:
 
     async def stop(self) -> None:
         """Stop the daemon."""
+        daemon_health.mark_off(self._project_dir, daemon_health.SUPERVISOR)
         self._running = False
         if self._task is not None:
             self._task.cancel()
@@ -101,12 +103,17 @@ class SupervisorDaemon:
     async def _run_loop(self) -> None:
         """Main daemon loop: purge old logs on start, then poll periodically.
 
-        Applies exponential backoff on consecutive failures (capped at 600s).
+        Applies exponential backoff on consecutive failures (capped at 600s). The first retry comes after one plain
+        interval, so a single failed cycle stays within the three intervals daemon_health allows.
         """
+        daemon_health.loop_started(
+            self._project_dir, daemon_health.SUPERVISOR, interval_s=self._config.supervisor.poll_interval_seconds
+        )
         await self._purge_old_logs()
         consecutive_failures = 0
         max_backoff = 600
         while self._running:
+            cycle_ok = False
             try:
                 result = await self.poll_once()
                 has_error = any(isinstance(v, dict) and "error" in v for v in result.values())
@@ -115,14 +122,23 @@ class SupervisorDaemon:
                     log.warning("daemon.poll_partial_error", consecutive=consecutive_failures, result=result)
                 else:
                     consecutive_failures = 0
+                    # An unreachable database is only reported in the result, and does not trigger the backoff.
+                    cycle_ok = result.get("health", {}).get("db", "ok") == "ok"
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 (daemon loop must survive any single-cycle error)
                 consecutive_failures += 1
                 log.warning("daemon.poll_error", consecutive=consecutive_failures, exc_info=True)
             base_interval = self._config.supervisor.poll_interval_seconds
+            daemon_health.record_cycle(
+                self._project_dir,
+                daemon_health.SUPERVISOR,
+                ok=cycle_ok,
+                interval_s=base_interval,
+                enabled=self._config.supervisor.enabled,
+            )
             if consecutive_failures > 0:
-                backoff = min(base_interval * (2**consecutive_failures), max_backoff)
+                backoff = min(base_interval * 2 ** (consecutive_failures - 1), max_backoff)
                 log.info("daemon.backoff", sleep_s=backoff, consecutive=consecutive_failures)
                 await self._interruptible_sleep(backoff)
             else:
@@ -199,7 +215,7 @@ class SupervisorDaemon:
         existing auto-execute behaviour is preserved.
         """
         try:
-            from sova.supervisor.progression import NON_ACTIONABLE_ACTIONS, TaskProgressionEngine
+            from sova.supervisor.progression import NON_ACTIONABLE_ACTIONS, ProgressionAction, TaskProgressionEngine
 
             plan = None
             engine = TaskProgressionEngine(
@@ -225,6 +241,11 @@ class SupervisorDaemon:
                 candidates = [
                     (d.action.value, d.issue_number) for d in decisions if d.action not in NON_ACTIONABLE_ACTIONS
                 ]
+                daemon_health.allow_long_cycle(
+                    self._project_dir,
+                    daemon_health.SUPERVISOR,
+                    seconds=cfg.supervisor.planner_timeout_seconds * cfg.supervisor.planner_max_attempts,
+                )
                 plan = await planner.plan(adapter, candidates=candidates)
 
                 if plan is not None:
@@ -263,6 +284,17 @@ class SupervisorDaemon:
                 result = self._defer_to_pending_plan(decisions, actionable, plan, cfg)
                 return result, engine
 
+            # A rebase runs inside this pass; every other action only starts an agent.
+            rebases = sum(d.action is ProgressionAction.SPAWN_REBASE for d in decisions)
+            if rebases:
+                from sova.supervisor.rebase import running_rebase_stale_after
+
+                daemon_health.allow_long_cycle(
+                    self._project_dir,
+                    daemon_health.SUPERVISOR,
+                    seconds=min(rebases, cfg.supervisor.max_spawns_per_cycle)
+                    * running_rebase_stale_after(cfg).total_seconds(),
+                )
             executed = await engine.execute_decisions(decisions)
             return {"decisions": len(decisions), "executed": executed, "pending": 0}, engine
         except Exception as exc:  # noqa: BLE001 (one component failure must not abort the poll cycle)

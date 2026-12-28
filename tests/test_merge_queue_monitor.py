@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
 from structlog.testing import capture_logs
 
 from sova.adapters.github import GitHubAdapter
@@ -138,7 +139,7 @@ class TestLoadAndUpdateEntries:
         )
         assert entry_id is not None
 
-        await _update_entry_status(entry_id, "merged", project_dir)
+        assert await _update_entry_status(entry_id, "merged", project_dir) is True
 
         entries = await _load_queued_entries(project_dir)
         assert len(entries) == 0
@@ -154,7 +155,7 @@ class TestLoadAndUpdateEntries:
 
     @pytest.mark.asyncio
     async def test_update_nonexistent_entry_is_noop(self, project_dir: Path) -> None:
-        await _update_entry_status(9999, "merged", project_dir)
+        assert await _update_entry_status(9999, "merged", project_dir) is True
 
         async with await get_session(project_dir=project_dir) as session:
             from sqlalchemy import select
@@ -179,7 +180,7 @@ class TestPollCycle:
             "sova.supervisor.github_quota.get_github_quota_tracker",
             return_value=tracker,
         ):
-            await monitor._poll_cycle()
+            assert await monitor._poll_cycle() is True
 
         tracker.should_skip.assert_called_once()
 
@@ -196,10 +197,27 @@ class TestPollCycle:
             ),
             patch.object(monitor, "_check_entry", new_callable=AsyncMock) as mock_check,
         ):
-            await monitor._poll_cycle()
+            assert await monitor._poll_cycle() is True
 
         tracker.should_skip.assert_called_once()
         mock_check.assert_not_awaited()
+
+    @pytest.mark.parametrize("failing", ["read", "check"])
+    async def test_a_failed_read_or_check_fails_the_pass(self, project_dir: Path, failing: str) -> None:
+        """Both are swallowed so the loop goes on; the pass must not read as a good one with nothing to do."""
+        monitor = _make_monitor(project_dir)
+        entries = [{"id": 1, "pr_number": 1}, {"id": 2, "pr_number": 2}]
+        load = AsyncMock(return_value=None if failing == "read" else entries)
+        check = AsyncMock(side_effect=[RuntimeError("boom"), True])
+        with (
+            patch("sova.supervisor.github_quota.get_github_quota_tracker") as tracker,
+            patch("sova.dashboard.services.merge_queue_monitor._load_queued_entries", load),
+            patch.object(monitor, "_check_entry", check),
+        ):
+            tracker.return_value.should_skip.return_value = False
+            assert await monitor._poll_cycle() is False
+
+        assert check.await_count == (0 if failing == "read" else 2)
 
     @pytest.mark.asyncio
     async def test_calls_check_entry_for_each(self, project_dir: Path) -> None:
@@ -321,11 +339,75 @@ class TestCheckEntry:
             patch.object(monitor, "_handle_ejected", new_callable=AsyncMock) as mock_ejected,
             patch.object(monitor, "_handle_timeout", new_callable=AsyncMock) as mock_timeout,
         ):
-            await monitor._check_entry(entry)
+            assert await monitor._check_entry(entry) is True
 
         mock_merged.assert_not_called()
         mock_ejected.assert_not_called()
         mock_timeout.assert_not_called()
+
+    @pytest.mark.parametrize(("waited_s", "timed_out"), [(5, False), (20, True)])
+    async def test_a_naive_enqueue_time_is_read_as_utc(self, project_dir: Path, waited_s: int, timed_out: bool) -> None:
+        """SQLite returns the column without a timezone; the wait must still count from UTC."""
+        monitor = _make_monitor(project_dir, integration_config=IntegrationConfig(merge_queue_timeout=10))
+        enqueued_at = (datetime.now(timezone.utc) - timedelta(seconds=waited_s)).replace(tzinfo=None)
+        entry = _make_entry(enqueued_at=enqueued_at)
+        queued = MergeQueueStatus(in_queue=True, state="QUEUED", position=None, estimated_time="")
+        with (
+            patch("sova.git.merge.get_merge_queue_status", new_callable=AsyncMock, return_value=queued),
+            patch.object(monitor, "_handle_timeout", new_callable=AsyncMock) as mock_timeout,
+        ):
+            assert await monitor._check_entry(entry) is True
+
+        assert mock_timeout.await_count == int(timed_out)
+
+    async def test_an_unreadable_queue_status_fails_the_pass(self, project_dir: Path) -> None:
+        """GitHub not answering reads as "still queued", so nothing is ejected, but the entry was not checked."""
+        monitor = _make_monitor(project_dir, integration_config=IntegrationConfig(merge_queue_timeout=3600))
+        load = AsyncMock(return_value=[_make_entry(id=1), _make_entry(id=2)])
+        failed = ShellResult(returncode=1, stdout="", stderr="HTTP 401")
+        answered = ShellResult(
+            returncode=0,
+            stdout=json.dumps({"data": {"repository": {"pullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}}}),
+            stderr="",
+        )
+        with (
+            patch("sova.supervisor.github_quota.get_github_quota_tracker") as tracker,
+            patch("sova.dashboard.services.merge_queue_monitor._load_queued_entries", load),
+            patch("sova.git.merge.resolve_gh_env", new=AsyncMock(return_value={})),
+            patch("sova.git.merge.run", new=AsyncMock(side_effect=[failed, answered, answered, answered])),
+        ):
+            tracker.return_value.should_skip.return_value = False
+            assert await monitor._poll_cycle() is False
+            assert await monitor._poll_cycle() is True
+
+    @pytest.mark.parametrize(
+        ("state", "waited_s"),
+        [("MERGED", 0), ("UNMERGEABLE", 0), ("NOT_QUEUED", 0), ("QUEUED", 20)],
+        ids=["merged", "ejected", "left-the-queue", "timeout"],
+    )
+    async def test_an_outcome_that_cannot_be_saved_fails_the_pass(
+        self, project_dir: Path, state: str, waited_s: int
+    ) -> None:
+        """The entry stays queued and is handled again, so the pass must not count as a good one."""
+        monitor = _make_monitor(project_dir, integration_config=IntegrationConfig(merge_queue_timeout=10))
+        entry = _make_entry(enqueued_at=datetime.now(timezone.utc) - timedelta(seconds=waited_s))
+        status = MergeQueueStatus(in_queue=state == "QUEUED", state=state, position=None, estimated_time="")
+        module = "sova.dashboard.services.merge_queue_monitor"
+        with (
+            patch("sova.supervisor.github_quota.get_github_quota_tracker") as tracker,
+            patch(f"{module}._load_queued_entries", AsyncMock(return_value=[entry])),
+            patch(f"{module}.get_session", AsyncMock(side_effect=SQLAlchemyError("database is locked"))) as write,
+            patch("sova.git.merge.get_merge_queue_status", AsyncMock(return_value=status)),
+            patch("sova.git.merge.delete_remote_branch", AsyncMock()),
+            patch("sova.work.feed.emit_safe"),
+            patch.object(monitor, "_check_pr_merged_directly", AsyncMock(return_value=False)),
+            patch.object(monitor, "_transition_issue_state", AsyncMock(return_value=[])),
+            patch.object(monitor, "_notify"),
+        ):
+            tracker.return_value.should_skip.return_value = False
+            assert await monitor._poll_cycle() is False
+
+        write.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_not_queued_merged_directly(self, project_dir: Path) -> None:

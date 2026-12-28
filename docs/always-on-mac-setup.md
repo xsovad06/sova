@@ -236,11 +236,11 @@ From code; not yet tested on the test Macs:
 - **It replaces the single-project service.** Both use the label `com.sova.server` and the same file. Run `launchctl bootout gui/$(id -u)/com.sova.server` first, add `--force` to `install-service`, then load the new plist. Restart and stop it with the commands in [Start the Server at Login](#start-the-server-at-login). A restart also picks up projects registered since the last start.
 - **One database per project.** Each project keeps its own `.claude/sova.db`. While `SOVA_DATABASE_URL` is set (an empty value counts as unset) and more than one project is registered, the hub exits at startup with a message saying so, and the dashboard refuses to register another project.
 - **Linux.** `--type systemd --multi` writes the matching user unit: `WorkingDirectory=` instead of `--project`, and every registered project in `ReadWritePaths=`, since agents commit there. A project registered later is not writable until you re-run `install-service --multi --force` and restart. A registered project path with whitespace, a backslash or a percent sign is refused, as the single-project unit refuses its project path.
-- **Health.** `/api/health` on the hub probes every registered project's database and lists the results under `databases`. One unreachable database, or a registered directory that no longer exists or has no `.claude/` (reported without opening a database there, and logged once), makes it `degraded` (HTTP 503), as does a registry file that cannot be read (`registry: "unreadable"`). A hub with no registered project probes nothing and reports `database: "ok"`.
+- **Health.** `/api/health` on the hub probes every registered project's database and lists the results under `databases`. One unreachable database, or a registered directory that no longer exists or has no `.claude/` (reported without opening a database there, and logged once), makes it `degraded` (HTTP 503), as does a registry file that cannot be read (`registry: "unreadable"`). So does a background daemon (supervisor, PR monitor, watchdog, recovery and the others) that should run but has died or has not completed a cycle in time: each project's daemons are listed under `projects`, the hub's own under `hub_daemons`, with their last cycle time, and one you turned off reads `off` and does not count (the states and the rule: [Server Management guide](server-operations.md), "Hub daemons"). A hub with no registered project probes no database and reports `database: "ok"`.
 
 ### Check the Server from Outside
 
-A server that has crashed, or stays up but `degraded`, sends no push about itself. A second launchd job can poll `/api/health` every five minutes and publish to ntfy when the answer is not 200 (`curl --fail-with-body` treats the 503 that `degraded` returns as a failure, as it does no answer at all, and keeps the JSON body, so the push says which check failed: a database, a dead scheduler, a stale scan, or on the hub an unreadable registry). It pushes once when the check starts failing and once when it recovers. Save it as `~/.local/bin/sova-health-check.sh` and make it executable:
+A server that has crashed, or stays up but `degraded`, sends no push about itself. A second launchd job can poll `/api/health` every five minutes and publish to ntfy when the answer is not 200 (`curl --fail-with-body` treats the 503 that `degraded` returns as a failure, as it does no answer at all, and keeps the JSON body, so the push says which check failed: a database, a dead scheduler, a stale scan, or on the hub an unreadable registry or a stalled daemon; it carries the first 3,500 characters, under ntfy's 4,096-byte default limit, which is room for the daemons of about six projects). It pushes once when the check starts failing and once when it recovers. Save it as `~/.local/bin/sova-health-check.sh` and make it executable:
 
 ```bash
 #!/usr/bin/env bash
@@ -272,7 +272,7 @@ if body="$(curl --silent --show-error --fail-with-body --max-time 10 "$health_ur
 fi
 
 if [[ ! -f "$state_file" ]]; then
-  publish "SOVA health check failed" "$health_url: ${body:0:500}"
+  publish "SOVA health check failed" "$health_url: ${body:0:3500}"
   touch "$state_file"
 fi
 ```

@@ -23,6 +23,7 @@ from sova.config.loader import load_config
 from sova.config.models import CodeRabbitQuotaConfig
 from sova.core.state import TASK_RUN_TERMINAL
 from sova.db.models import PRCreationQueue, PRQueueStatus, TaskRun
+from sova.utils import daemon_health
 from sova.utils.files import read_text_or_none
 from sova.utils.logging import get_logger
 from sova.utils.process import is_process_alive
@@ -669,10 +670,15 @@ class PRThrottleLoop:
         loop stops reading as alive and ``CreatePRStep`` falls back to direct creation immediately, unless
         a sibling process serving the same project still beats its own file (see ``clear_heartbeat``).
         """
+        if self._project_dir is not None:
+            daemon_health.loop_started(
+                self._project_dir, daemon_health.PR_THROTTLE, interval_s=_PROCESS_INTERVAL_SECONDS
+            )
         try:
             while True:
                 if self._stop_event and self._stop_event.is_set():
                     break
+                processed = False
                 beater = asyncio.create_task(self._beat_while_processing())
                 try:
                     async with await self._session_factory() as session:
@@ -682,6 +688,7 @@ class PRThrottleLoop:
                             project_slug=self._project_slug,
                             project_dir=self._project_dir,
                         )
+                    processed = True
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 (background loop must survive any single-cycle error)
@@ -689,6 +696,13 @@ class PRThrottleLoop:
                 finally:
                     beater.cancel()
                 self._beat()
+                if self._project_dir is not None:
+                    daemon_health.record_cycle(
+                        self._project_dir,
+                        daemon_health.PR_THROTTLE,
+                        ok=processed,
+                        interval_s=_PROCESS_INTERVAL_SECONDS,
+                    )
                 await self._interruptible_sleep(_PROCESS_INTERVAL_SECONDS)
         finally:
             if self._project_dir is not None:

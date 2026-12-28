@@ -935,7 +935,7 @@ class TestRateLimitDetection:
             patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
             patch("sova.ipc.notifications.notify") as mock_notify,
         ):
-            await monitor._poll_cycle()
+            assert await monitor._poll_cycle() is True
 
         mock_run.assert_awaited_once()
         mock_notify.assert_not_called()
@@ -1025,7 +1025,7 @@ class TestExceptionIsolation:
             patch.object(monitor, "_handle_transition", side_effect=_failing_handle),
             patch("sova.ipc.notifications.notify"),
         ):
-            await monitor._poll_cycle()
+            assert await monitor._poll_cycle() is False
 
         assert 1 in monitor._last_state
         assert 2 in monitor._last_state
@@ -1227,7 +1227,7 @@ class TestPRMonitorRateLimitGate:
             "sova.work.pr_state.list_open_prs_with_state",
             new_callable=AsyncMock,
         ) as mock_list:
-            await monitor._poll_cycle()
+            assert await monitor._poll_cycle() is True
 
         mock_list.assert_not_called()
 
@@ -1243,7 +1243,7 @@ class TestPRMonitorRateLimitGate:
                 return_value=[],
             ) as mock_list,
         ):
-            await monitor._poll_cycle()
+            assert await monitor._poll_cycle() is True
 
         mock_list.assert_called_once()
         assert monitor._initialized is True

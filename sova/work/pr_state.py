@@ -130,7 +130,8 @@ _pr_inflight: dict[tuple[str, str], tuple[int, asyncio.Task[list[dict]]]] = {}
 _logged_closing_ties: set[tuple[int | None, str, tuple[int, ...], int, str]] = set()
 _LOGGED_CLOSING_TIES_MAX = 1000
 
-_last_known_states: dict[int, str] = {}
+# Keyed by (repository identity, PR number): on the hub, two repositories can have a PR with the same number.
+_last_known_states: dict[tuple[str, int], str] = {}
 _bg_tasks: set[asyncio.Task[None]] = set()
 
 _COMPUTED_TO_EVENT: dict[str, str] = {
@@ -891,16 +892,22 @@ async def confirm_open_pr_numbers(
     return open_numbers | confirmed
 
 
+def _repo_identity(repo: str, project_dir: Path) -> str:
+    """The repository's name as GitHub compares it, or the project directory when no repository is configured."""
+    return repo.lower() if repo else str(project_dir.resolve())
+
+
 async def _record_state_transitions(prs: list[dict], *, repo: str, project_dir: Path) -> None:
     """Detect state changes and write PREvent rows (fire-and-forget)."""
     from sova.db.models import PREvent
 
+    identity = _repo_identity(repo, project_dir)
     events_to_write: list[dict] = []
     for pr in prs:
         pr_num = pr["number"]
         state = pr["computed_state"]
-        prev = _last_known_states.get(pr_num)
-        _last_known_states[pr_num] = state
+        prev = _last_known_states.get((identity, pr_num))
+        _last_known_states[(identity, pr_num)] = state
 
         if prev is None:
             continue

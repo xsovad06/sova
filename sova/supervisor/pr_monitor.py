@@ -20,12 +20,13 @@ from typing import TYPE_CHECKING
 from sova.config.loader import load_config
 from sova.config.models import PRMonitorConfig
 from sova.core.ownership import pr_owned_by_other
+from sova.utils import daemon_health
 from sova.utils.logging import get_logger
 from sova.work.pr_state import ComputedPRState
 from sova.work.state import state_label
 
 if TYPE_CHECKING:
-    from sova.config.models import NotificationConfig
+    from sova.config.models import NotificationConfig, ProjectConfig
     from sova.utils.shell import ShellResult
 
 log = get_logger(component="supervisor.pr_monitor")
@@ -115,17 +116,27 @@ class PRMonitor:
     async def run_loop(self) -> None:
         """Main polling loop. Runs until cancelled."""
         log.info("pr_monitor.started", poll_interval=self.monitor_config.poll_interval)
+        daemon_health.loop_started(
+            self.project_dir, daemon_health.PR_MONITOR, interval_s=self.monitor_config.poll_interval
+        )
         while True:
+            cycle_ok = False
             try:
-                await self._poll_cycle()
+                cycle_ok = await self._poll_cycle()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 (monitor loop must survive any single-cycle error)
                 log.warning("pr_monitor.cycle_error", exc_info=True)
+            daemon_health.record_cycle(
+                self.project_dir,
+                daemon_health.PR_MONITOR,
+                ok=cycle_ok,
+                interval_s=self.monitor_config.poll_interval,
+            )
             await self._interruptible_sleep(self.monitor_config.poll_interval)
 
-    async def _poll_cycle(self) -> None:
-        """Single poll cycle: fetch PRs, detect transitions, act."""
+    async def _poll_cycle(self) -> bool:
+        """Single poll cycle: fetch PRs, detect transitions, act. False when handling a PR's transition failed."""
         from sova.config.context import clear_project_context, set_project_context
         from sova.supervisor.github_quota import get_github_quota_tracker
         from sova.work.pr_state import list_open_prs_with_state
@@ -133,7 +144,7 @@ class PRMonitor:
         tracker = get_github_quota_tracker(self.github_user)
         if tracker.should_skip():
             log.info("pr_monitor.skipped_rate_limited")
-            return
+            return True
 
         # Background tasks have no request middleware to set the project
         # ContextVar, so set it for anything below that reads it, and pass the
@@ -155,8 +166,9 @@ class PRMonitor:
         # triggered a rate limit hit during the gather.
         if tracker.should_skip():
             log.info("pr_monitor.skipped_rate_limited_mid_cycle")
-            return
+            return True
 
+        handled_all = True
         for pr in prs:
             number = pr["number"]
             snapshot = PRSnapshot(
@@ -175,11 +187,13 @@ class PRMonitor:
                 await self._handle_transition(prev, snapshot)
             except Exception:  # noqa: BLE001 (monitor loop must survive any single-cycle error)
                 log.warning("pr_monitor.transition_error", pr=number, exc_info=True)
+                handled_all = False
 
         self._last_state = current
         if not self._initialized:
             self._initialized = True
             log.info("pr_monitor.initialized", pr_count=len(current))
+        return handled_all
 
     async def _read_rate_limits(self, prs: list[dict]) -> dict[int, bool]:
         """Whether CodeRabbit is rate limited, for each PR this login may retry.
@@ -296,6 +310,11 @@ class PRMonitor:
             )
 
 
+def pr_monitor_enabled(cfg: ProjectConfig) -> bool:
+    """Whether a project gets a PR monitor at startup."""
+    return cfg.pr_monitor.enabled and bool(cfg.github_repo)
+
+
 def create_monitors_for_projects() -> list[PRMonitor]:
     """Create PRMonitor instances for all registered projects with monitoring enabled.
 
@@ -315,7 +334,7 @@ def create_monitors_for_projects() -> list[PRMonitor]:
         except Exception:  # noqa: BLE001 (one unloadable project must not abort monitor startup)
             log.warning("pr_monitor.config_load_failed", project=str(p), exc_info=True)
             continue
-        if not pcfg.pr_monitor.enabled or not pcfg.github_repo:
+        if not pr_monitor_enabled(pcfg):
             continue
         monitors.append(
             PRMonitor(

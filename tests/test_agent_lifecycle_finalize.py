@@ -1986,11 +1986,93 @@ class TestLivenessSweepMergeCheck:
         with self._patch_sweep_deps():
             from sova.dashboard.app import _liveness_sweep_once
 
-            await _liveness_sweep_once(None, is_multi=False)
+            assert await _liveness_sweep_once(None, is_multi=False) is True
 
         async with await get_session() as session:
             refreshed = await session.get(TaskRun, run_id)
             assert refreshed.status == "awaiting_approval", "dead-PID awaiting_approval run should not be touched"
+
+    @staticmethod
+    async def _add_dead_merge_run() -> int:
+        """A running integrate-pr run on PR 100 whose process is gone."""
+        async with await get_session() as session:
+            async with session.begin():
+                run = TaskRun(
+                    issue_number="42",
+                    role="command:integrate-pr",
+                    status="running",
+                    pid=_dead_pid(),
+                    pr_number=100,
+                    project_slug="test",
+                )
+                session.add(run)
+                await session.flush()
+                return run.id
+
+    @pytest.mark.parametrize("error", [RuntimeError("gh failed"), OSError("no gh")])
+    async def test_sweep_marks_run_interrupted_when_the_merge_check_fails(self, error: Exception) -> None:
+        """An unanswered merge check is not a merge, and must not keep the dead run alive."""
+        from unittest.mock import AsyncMock
+
+        run_id = await self._add_dead_merge_run()
+
+        with self._patch_sweep_deps(
+            **{"sova.runs.validation._check_pr_merged_on_failure": {"new": AsyncMock(side_effect=error)}}
+        ):
+            from sova.dashboard.app import _liveness_sweep_once
+
+            assert await _liveness_sweep_once(None, is_multi=False) is True
+
+        async with await get_session() as session:
+            refreshed = await session.get(TaskRun, run_id)
+            assert refreshed.status == "interrupted"
+
+    async def test_sweep_marks_run_interrupted_when_the_merge_checks_time_out(self) -> None:
+        """A GitHub that never answers holds the sweep for its total timeout only."""
+
+        async def _never_answers(_pr_number: int, _project_dir: Path) -> bool:
+            await asyncio.Event().wait()
+            return True
+
+        run_id = await self._add_dead_merge_run()
+
+        with self._patch_sweep_deps(
+            **{
+                "sova.runs.validation._check_pr_merged_on_failure": {"new": _never_answers},
+                "sova.runs.recovery._RECOVERY_TOTAL_TIMEOUT": {"new": 0.01},
+            }
+        ):
+            from sova.dashboard.app import _liveness_sweep_once
+
+            assert await _liveness_sweep_once(None, is_multi=False) is True
+
+        async with await get_session() as session:
+            refreshed = await session.get(TaskRun, run_id)
+            assert refreshed.status == "interrupted"
+
+    @pytest.mark.parametrize("change", ["finalized", "deleted"])
+    async def test_sweep_leaves_a_run_another_writer_changed_during_the_merge_check(self, change: str) -> None:
+        """The row is re-read in the write transaction, so a finalizer that got there first wins."""
+        run_id = await self._add_dead_merge_run()
+
+        async def _changes_the_row(_pr_number: int, _project_dir: Path) -> bool:
+            async with await get_session() as session:
+                async with session.begin():
+                    run = await session.get(TaskRun, run_id)
+                    if change == "deleted":
+                        await session.delete(run)
+                    else:
+                        run.status = "failed"
+            return True
+
+        with self._patch_sweep_deps(**{"sova.runs.validation._check_pr_merged_on_failure": {"new": _changes_the_row}}):
+            from sova.dashboard.app import _liveness_sweep_once
+
+            assert await _liveness_sweep_once(None, is_multi=False) is True
+
+        async with await get_session() as session:
+            refreshed = await session.get(TaskRun, run_id)
+            assert (refreshed.status if refreshed is not None else None) == (None if change == "deleted" else "failed")
 
     async def test_sweep_write_retry_exhaustion_does_not_raise(self) -> None:
         """Phase 3 write retries exhausting on a locked DB must log and move on.
@@ -2050,7 +2132,7 @@ class TestLivenessSweepMergeCheck:
         ):
             from sova.dashboard.app import _SWEEP_WRITE_RETRY_ATTEMPTS, _liveness_sweep_once
 
-            await _liveness_sweep_once(None, is_multi=False)
+            assert await _liveness_sweep_once(None, is_multi=False) is False
 
         # Phase 1 (real session) + one call per retry attempt.
         assert call_count == 1 + _SWEEP_WRITE_RETRY_ATTEMPTS

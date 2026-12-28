@@ -364,7 +364,7 @@ class TestGuards:
             new_callable=AsyncMock,
             side_effect=RuntimeError("db down"),
         ):
-            assert await attempt_network_self_heal(tmp_path / "project") == []
+            assert await attempt_network_self_heal(tmp_path / "project") is None
 
 
 class TestMultiProjectSlugResolution:

@@ -407,7 +407,7 @@ async def _retry_codex_recovery(project_dir: Path | None, finalized_ids: list[in
     await reconcile_runs_safely(project_dir, [*finalized_ids, *retry_ids])
 
 
-async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
+async def recover_stale_runs(project_dir: Path | None = None) -> list[dict] | None:
     """Detect and mark stale non-terminal TaskRuns, on dashboard startup and in the periodic sweep.
 
     A live run this dashboard instance does not manage is adopted (``adopt_orphaned_run``) and left
@@ -434,6 +434,8 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
       4. Also outside it, each with its own writes: an attempt to register a MergeQueueEntry for each recovered
          run whose PR is still queued (best effort: a failed write is logged, and the run, already terminal, is not
          swept again), then the issue-state rollback for every interrupted run except triage.
+
+    Returns the interrupted runs, None when the recovery itself failed (logged).
     """
     import asyncio
 
@@ -689,7 +691,7 @@ async def recover_stale_runs(project_dir: Path | None = None) -> list[dict]:
         return interrupted
     except (OSError, RuntimeError, SQLAlchemyError):
         log.warning("recovery.failed", exc_info=True)
-        return []
+        return None
 
 
 def _parse_task_state(raw: object) -> TaskState | None:
@@ -1386,7 +1388,7 @@ _SELF_HEAL_ROLES = frozenset({"developer", "researcher", "planner"})
 _SELF_HEAL_STATUSES = frozenset({TaskStatus.FAILED, TaskStatus.INTERRUPTED})
 
 
-async def attempt_network_self_heal(project_dir: Path | None = None) -> list[dict]:
+async def attempt_network_self_heal(project_dir: Path | None = None) -> list[dict] | None:
     """Resume runs that failed because of a network outage, once it has cleared.
 
     Deliberately narrow. The general-purpose auto-retry this codebase used to
@@ -1403,7 +1405,7 @@ async def attempt_network_self_heal(project_dir: Path | None = None) -> list[dic
     that completed no steps degenerates to a fresh spawn on its own, so there is
     one code path and no classifier deciding between them.
 
-    Returns the resumes it started, for logging and tests.
+    Returns the resumes it started, None when the attempt itself failed (logged).
     """
     try:
         from sova.supervisor.network_health import get_connectivity_tracker
@@ -1440,7 +1442,7 @@ async def attempt_network_self_heal(project_dir: Path | None = None) -> list[dic
         return await _resume_one(candidates[0], project_dir)
     except (OSError, RuntimeError, SQLAlchemyError):
         log.warning("self_heal.failed", exc_info=True)
-        return []
+        return None
 
 
 async def _find_self_heal_candidates(project_dir: Path | None, window_minutes: int) -> list[dict]:

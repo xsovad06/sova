@@ -18,6 +18,7 @@ from structlog.testing import capture_logs
 from sova.adapters.base import OriginCheck, Task, TaskState
 from sova.config.models import ProjectConfig, ServerConfig, WatchConfig
 from sova.scheduler.server import StopResult
+from sova.utils import daemon_health
 from tests.conftest import skip_in_agent_sandbox
 
 if TYPE_CHECKING:
@@ -83,6 +84,19 @@ def _server_with_watch_health(**health: object) -> SOVAServer:
     server._watch_loop = MagicMock()
     server._watch_loop.health.return_value = health
     return server
+
+
+@pytest.fixture
+def hub_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """The one project ("alpha") registered on the hub under test, its database probe answering "ok"."""
+    from sova.config import registry
+
+    monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
+    project = tmp_path / "alpha"
+    (project / ".claude").mkdir(parents=True)
+    registry.register_project(project, slug="alpha")
+    with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")):
+        yield project
 
 
 def _scan_age_iso(seconds_ago: float) -> str:
@@ -1577,6 +1591,7 @@ class TestSOVAServerEdgeCases:
         assert body["status"] == "degraded"
         assert body["registry"] == "unreadable"
         assert body["push"] == {"projects": {}}
+        assert body["projects"] == {}
 
     async def test_a_stalled_push_report_is_bounded(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A locked project database must not stall the health endpoint a service manager polls."""
@@ -1884,6 +1899,105 @@ class TestSOVAServerEdgeCases:
         # Each unprobeable slug is logged once, not on every poll.
         warned = [entry["slug"] for entry in logs if entry["event"] == "server.project_unprobeable"]
         assert sorted(warned) == ["bare", "gone"]
+
+    @pytest.mark.parametrize(
+        ("enabled", "ending", "elapsed", "state", "status"),
+        [
+            pytest.param(True, None, 299, "starting", "ok", id="startup-grace"),
+            pytest.param(True, None, 301, "stalled", "degraded", id="no-cycle-in-time"),
+            pytest.param(True, "exited", 0, "stalled", "degraded", id="task-exited"),
+            pytest.param(True, "start_failed", 0, "stalled", "degraded", id="start-failed"),
+            pytest.param(False, None, 9999, "off", "ok", id="turned-off"),
+        ],
+    )
+    @pytest.mark.parametrize("hub_wide", [False, True])
+    async def test_hub_health_grades_a_daemon_that_should_run(
+        self,
+        hub_project: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        hub_wide: bool,
+        enabled: bool,
+        ending: str | None,
+        elapsed: float,
+        state: str,
+        status: str,
+    ) -> None:
+        from sova.scheduler.server import SOVAServer
+
+        now = [1000.0]
+        monkeypatch.setattr(daemon_health, "_clock", lambda: now[0])
+        owner = None if hub_wide else hub_project
+
+        async def loop() -> None:
+            daemon_health.loop_started(owner, "d", interval_s=60)
+
+        daemon_health.register(owner, "d", enabled=enabled, interval_s=60)
+        if ending == "exited":
+            await asyncio.create_task(loop())
+        elif ending == "start_failed":
+            daemon_health.start_failed(owner, "d")
+        now[0] += elapsed
+
+        body = await SOVAServer(config=_make_config(), multi_project=True)._get_health_check()
+
+        daemons = {"d": {"state": state, "last_cycle_at": None, "interval_s": 60}}
+        assert body["projects"] == {"alpha": {"daemons": {} if hub_wide else daemons}}
+        assert body["hub_daemons"] == (daemons if hub_wide else {})
+        assert body["status"] == status
+
+    async def test_hub_health_stays_degraded_while_a_stalled_daemon_tries_again(
+        self, hub_project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from sova.scheduler.server import SOVAServer
+
+        now = [1000.0]
+        monkeypatch.setattr(daemon_health, "_clock", lambda: now[0])
+        server = SOVAServer(config=_make_config(), multi_project=True)
+        daemon_health.register(hub_project, "supervisor", enabled=True, interval_s=60)
+        daemon_health.record_cycle(hub_project, "supervisor", ok=True, interval_s=60)
+        now[0] += 301
+
+        daemon_health.allow_long_cycle(hub_project, "supervisor", seconds=400)
+        body = await server._get_health_check()
+        assert body["projects"]["alpha"]["daemons"]["supervisor"]["state"] == "stalled"
+        assert body["status"] == "degraded"
+
+        daemon_health.record_cycle(hub_project, "supervisor", ok=True, interval_s=60)
+        assert (await server._get_health_check())["status"] == "ok"
+
+    async def test_hub_health_lists_the_daemons_of_registered_projects_only(
+        self, hub_project: Path, tmp_path: Path
+    ) -> None:
+        """An unregistered project's leftover daemons are ignored, and an unreachable database hides no daemon."""
+        from sova.scheduler.server import SOVAServer
+
+        daemon_health.register(hub_project, "supervisor", enabled=True, interval_s=60)
+        daemon_health.record_cycle(hub_project, "supervisor", ok=True, interval_s=60)
+        daemon_health.register(tmp_path / "unregistered", "supervisor", enabled=True, interval_s=60)
+        daemon_health.start_failed(tmp_path / "unregistered", "supervisor")
+        server = SOVAServer(config=_make_config(), multi_project=True)
+
+        assert (await server._get_health_check())["status"] == "ok"
+        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="fail")):
+            body = await server._get_health_check()
+
+        assert body["databases"] == {"alpha": "unreachable"}
+        assert list(body["projects"]) == ["alpha"]
+        report = body["projects"]["alpha"]["daemons"]["supervisor"]
+        assert report["state"] == "ok"
+        assert datetime.fromisoformat(report["last_cycle_at"]).tzinfo is not None
+
+    async def test_single_project_health_ignores_the_daemon_record(self, tmp_path: Path) -> None:
+        from sova.scheduler.server import SOVAServer
+
+        for owner in (tmp_path, None):
+            daemon_health.register(owner, "supervisor", enabled=True, interval_s=60)
+            daemon_health.start_failed(owner, "supervisor")
+        with patch("sova.db.health.check_db_health", new=AsyncMock(return_value="ok")):
+            body = await SOVAServer(config=_make_config(), project_dir=tmp_path)._get_health_check()
+
+        assert body["status"] == "ok"
+        assert not {"projects", "hub_daemons", "databases"} & set(body)
 
     async def test_hub_health_with_no_registered_project_probes_nothing(self) -> None:
         """The hub's start directory (home by default) is not a project: probing it would create a database there."""

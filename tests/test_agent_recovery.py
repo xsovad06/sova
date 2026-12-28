@@ -6,6 +6,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from structlog.testing import capture_logs
@@ -25,6 +26,13 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 
 @pytest.mark.usefixtures("no_tracker_rollback")
 class TestControlServiceRecovery:
+    async def test_a_failed_recovery_is_none_not_an_empty_list(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sova.runs.recovery import recover_stale_runs
+
+        monkeypatch.setattr("sova.runs.recovery.get_session", AsyncMock(side_effect=RuntimeError("db down")))
+
+        assert await recover_stale_runs() is None
+
     async def test_recover_stale_runs_marks_dead_processes(self) -> None:
         """Runs with dead PIDs should be marked as interrupted."""
         from sova.runs.recovery import recover_stale_runs

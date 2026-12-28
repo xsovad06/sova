@@ -2198,7 +2198,7 @@ class TestRecordStateTransitions:
         await _record_state_transitions(prs, repo="owner/repo", project_dir=tmp_path)
 
         sessions.assert_not_called()
-        assert pr_state._last_known_states[10] == "approved"
+        assert pr_state._last_known_states[("owner/repo", 10)] == "approved"
 
     @pytest.mark.asyncio
     async def test_skips_prs_with_same_state(self, monkeypatch, tmp_path: Path) -> None:
@@ -2207,7 +2207,7 @@ class TestRecordStateTransitions:
         from sova.work.pr_state import _record_state_transitions
 
         # Set previous state
-        pr_state._last_known_states[10] = "approved"
+        pr_state._last_known_states[("owner/repo", 10)] = "approved"
 
         prs = [{"number": 10, "computed_state": "approved", "updated_at": "2026-08-01T12:00:00Z"}]
         sessions = AsyncMock()
@@ -2223,7 +2223,7 @@ class TestRecordStateTransitions:
         from sova.work.pr_state import _record_state_transitions
 
         # Set previous state
-        pr_state._last_known_states[10] = "some_old_state"
+        pr_state._last_known_states[("owner/repo", 10)] = "some_old_state"
 
         prs = [{"number": 10, "computed_state": "unknown_state", "updated_at": "2026-08-01T12:00:00Z"}]
         sessions = AsyncMock()
@@ -2231,7 +2231,7 @@ class TestRecordStateTransitions:
         await _record_state_transitions(prs, repo="owner/repo", project_dir=tmp_path)
 
         sessions.assert_not_called()
-        assert pr_state._last_known_states[10] == "unknown_state"
+        assert pr_state._last_known_states[("owner/repo", 10)] == "unknown_state"
 
     @pytest.mark.asyncio
     async def test_handles_event_write_exception_gracefully(self, monkeypatch, tmp_path) -> None:
@@ -2259,7 +2259,7 @@ class TestRecordStateTransitions:
         monkeypatch.setattr("sova.work.pr_state.get_session", mock_session)
 
         # Set previous state so transition happens
-        pr_state._last_known_states[10] = "draft"
+        pr_state._last_known_states[("owner/repo", 10)] = "draft"
 
         prs = [
             {
@@ -2286,7 +2286,7 @@ class TestRecordStateTransitions:
 
         monkeypatch.setattr("sova.work.pr_state.get_session", _raise_session)
 
-        pr_state._last_known_states[10] = "draft"
+        pr_state._last_known_states[("owner/repo", 10)] = "draft"
         prs = [{"number": 10, "computed_state": "approved_ci_green", "updated_at": "2026-08-01T12:00:00Z"}]
 
         with capture_logs() as logs:

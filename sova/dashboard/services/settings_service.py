@@ -20,6 +20,7 @@ from sova.config.settings_meta import key_requires_restart, match_reload_target
 from sova.dashboard.services import daemon_registry
 from sova.runs.pool import get_default_project_dir
 from sova.settings.store import reload_key
+from sova.utils import daemon_health
 from sova.utils.files import read_text_or_none
 from sova.utils.logging import get_logger
 
@@ -417,10 +418,13 @@ async def reload_oversight_config_with_cfg(cfg: ProjectConfig) -> None:
         agent = get_oversight_agent()
         if agent is not None:
             agent.reload_config(cfg)
-            if not agent.enabled and agent.running:
-                await agent.stop()
-                log.info("settings.oversight_stopped_on_disable")
-            elif agent.enabled and not agent.running:
+            if not agent.enabled:
+                # Also when it is not running: a loop that died must stop reading as stalled.
+                daemon_health.mark_off(None, daemon_health.OVERSIGHT)
+                if agent.running:
+                    await agent.stop()
+                    log.info("settings.oversight_stopped_on_disable")
+            elif not agent.running:
                 agent.start()
 
 

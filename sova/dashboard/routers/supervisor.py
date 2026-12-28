@@ -103,9 +103,6 @@ async def start_supervisor(project_dir: ActiveProject) -> dict[str, Any]:
     Safe to call after enabling supervisor.enabled in settings without a server restart.
     Returns the daemon status after starting (or the existing status if already running).
     """
-    from sova.db.session import get_session_factory
-    from sova.supervisor.daemon import SupervisorDaemon
-
     async with daemon_registry.get_lifecycle_lock(project_dir):
         daemon = daemon_registry.get_daemon(project_dir)
         if daemon is not None and daemon.running:
@@ -115,10 +112,7 @@ async def start_supervisor(project_dir: ActiveProject) -> dict[str, Any]:
         if not cfg.supervisor.enabled:
             raise HTTPException(status_code=409, detail="supervisor.enabled is false in config, enable it first")
 
-        session_factory = await get_session_factory(project_dir)
-        new_daemon = SupervisorDaemon(config=cfg, project_dir=project_dir, session_factory=session_factory)
-        new_daemon.start()
-        daemon_registry.register_daemon(project_dir, new_daemon)
+        new_daemon = await daemon_registry.start_daemon(project_dir, cfg)
         log.info("supervisor.started_via_api", project_dir=str(project_dir))
         return {"started": True, **new_daemon.get_status()}
 

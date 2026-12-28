@@ -119,6 +119,7 @@ from sova.runs import handoff_store
 from sova.runs import pool as agent_pool
 from sova.runs.recovery import recover_stale_runs
 from sova.runs.restart_hold import notify_restart_required_once
+from sova.utils import daemon_health
 from sova.utils.logging import get_logger
 from sova.utils.origin import is_loopback_host
 from sova.utils.process import is_process_alive
@@ -228,6 +229,46 @@ _HUB_SKIPPED_COMPONENTS = (
 )
 
 
+def _register_hub_daemons(cfg: ProjectConfig) -> None:
+    """Record every periodic daemon this hub should run, for ``/api/health``, before any of them starts.
+
+    Each switch is the one that decides the daemon's start. A project whose settings cannot be read has every daemon
+    recorded as on: nothing may start for it, and that has to show as stalled rather than off.
+    """
+    from sova.config.models import ProjectConfig
+    from sova.dashboard.services.merge_queue_monitor import merge_queue_monitor_enabled
+    from sova.supervisor.pr_monitor import pr_monitor_enabled
+    from sova.supervisor.pr_throttle import _PROCESS_INTERVAL_SECONDS
+
+    for path_str in list_projects().values():
+        p = Path(path_str)
+        loaded = _try_load_config(p) if p.is_dir() else None
+        unknown = loaded is None or loaded.lacks_stored_settings
+        pcfg = loaded if loaded is not None else ProjectConfig()
+        for name, enabled, interval_s in (
+            (daemon_health.SUPERVISOR, pcfg.supervisor.enabled, pcfg.supervisor.poll_interval_seconds),
+            (daemon_health.PR_MONITOR, pr_monitor_enabled(pcfg), pcfg.pr_monitor.poll_interval),
+            (
+                daemon_health.MERGE_QUEUE_MONITOR,
+                merge_queue_monitor_enabled(pcfg),
+                pcfg.integration.merge_queue_poll_interval,
+            ),
+            (daemon_health.PR_THROTTLE, pcfg.coderabbit_quota.enabled, _PROCESS_INTERVAL_SECONDS),
+            (daemon_health.WATCHDOG, pcfg.watchdog.enabled, pcfg.watchdog.check_interval_seconds),
+        ):
+            daemon_health.register(p, name, enabled=enabled or unknown, interval_s=interval_s)
+
+    # One of each for the whole hub; oversight is the start directory's.
+    daemon_health.register(None, daemon_health.LIVENESS_SWEEP, enabled=True, interval_s=_SWEEP_INTERVAL)
+    daemon_health.register(None, daemon_health.RECOVERY, enabled=True, interval_s=_RECOVERY_INTERVAL)
+    daemon_health.register(
+        None,
+        daemon_health.OVERSIGHT,
+        enabled=cfg.oversight.enabled,
+        interval_s=cfg.oversight.wake_interval_minutes * 60,
+    )
+
+
 def _start_watchdogs(resolved: Path, cfg: ProjectConfig, *, is_multi: bool) -> list[AgentWatchdog]:
     """Start one agent watchdog per project, each from that project's own ``watchdog`` and ``memory_guard``.
 
@@ -249,6 +290,7 @@ def _start_watchdogs(resolved: Path, cfg: ProjectConfig, *, is_multi: bool) -> l
             watchdog.start()
         except Exception:  # noqa: BLE001 (one project's watchdog failure must not abort the other projects or the lifespan)
             log.warning("hub.watchdog_start_failed", slug=slug, project=str(project_dir), exc_info=True)
+            daemon_health.start_failed(project_dir, daemon_health.WATCHDOG)
             continue
         watchdogs.append(watchdog)
         get_daemon_components().setdefault(str(project_dir.resolve()), {})["watchdog"] = watchdog
@@ -336,167 +378,173 @@ class _DeadRunRecord(TypedDict):
     was_status: str
 
 
-async def _liveness_sweep_once(project_dir: Path | None, *, is_multi: bool) -> None:
-    """Single pass: check for dead agent processes and mark their TaskRuns.
+async def _find_dead_runs(d: Path, managed: set[int]) -> list[_DeadRunRecord]:
+    """Phase 1 of the sweep: *d*'s non-terminal runs whose process is gone, read without a write lock.
 
-    Three-phase approach to prevent GitHub API calls from blocking DB write locks:
+    "awaiting_approval" counts as terminal here: a researcher exits right after writing its spec, so a dead PID
+    there is the expected state, not a crash.
+    """
+    from sqlalchemy import select
 
-      1. Read-only query per directory (no write lock) for ordinary non-terminal
-         runs with a PID. "awaiting_approval" is deliberately excluded (it is a
-         member of TASK_RUN_TERMINAL): a researcher legitimately exits after
-         writing its spec and setting this status, so a dead PID there is the
-         expected steady state, not a crash. check_already_running() already
-         blocks re-research on awaiting_approval unconditionally regardless of
-         PID liveness, and the slot gate (get_alive_count) already excludes it
-         from occupancy: neither needs this sweep to touch it. A prior version
-         of this sweep also reclassified dead-PID awaiting_approval rows to
-         "interrupted", but since the researcher's ephemeral process always
-         exits within moments of reaching that status, it mislabeled every
-         successful spec completion as a crash.
-      2. Concurrent GitHub merge checks outside any session, bounded by a total timeout.
-         Mirrors the pattern used in recover_stale_runs() in agent_recovery.py.
-      3. Write transaction per directory with a was_status re-check to handle
-         concurrent finalizations (e.g. _wait_and_finalize completing between phases).
+    from sova.db.models import TaskRun
+    from sova.runs.finalize import _MERGE_ROLES
+    from sova.runs.recovery import _is_process_alive
+
+    async with await get_session(project_dir=d) as session:
+        stmt = select(TaskRun).where(
+            TaskRun.status.notin_(_TERMINAL),
+            TaskRun.pid.isnot(None),
+        )
+        result = await session.execute(stmt)
+        runs = result.scalars().all()
+
+    dead_runs: list[_DeadRunRecord] = []
+    for run in runs:
+        if run.id in managed or _is_process_alive(run.pid):
+            continue
+        cmd_parts = (run.role or "").removeprefix("command:").removeprefix("/").split()
+        needs_merge_check = run.pr_number is not None and bool(cmd_parts) and cmd_parts[0] in _MERGE_ROLES
+        dead_runs.append(
+            {
+                "run_id": run.id,
+                "issue": run.issue_number,
+                "pr_number": run.pr_number,
+                "pid": run.pid,
+                "final_status": "interrupted",
+                "error_msg": "Agent process died unexpectedly",
+                "needs_merge_check": needs_merge_check,
+                "was_status": run.status,
+            }
+        )
+    return dead_runs
+
+
+async def _dead_run_pr_merged(rec: _DeadRunRecord, d: Path) -> bool:
+    """Whether a dead merge-role run's PR was merged; False when GitHub could not be asked."""
+    from sova.runs.recovery import _MERGE_CHECK_TIMEOUT
+    from sova.runs.validation import _check_pr_merged_on_failure
+
+    try:
+        return await asyncio.wait_for(
+            _check_pr_merged_on_failure(rec["pr_number"], d),
+            timeout=_MERGE_CHECK_TIMEOUT,
+        )
+    except (RuntimeError, OSError):
+        log.debug("sweep.merge_check_skipped", run_id=rec["run_id"], exc_info=True)
+        return False
+
+
+async def _apply_merge_checks(dead_runs: list[_DeadRunRecord], d: Path) -> None:
+    """Phase 2 of the sweep: turn each dead run whose PR was merged into "done", in place, outside any session."""
+    from sova.runs.recovery import _RECOVERY_TOTAL_TIMEOUT
+
+    candidates = [r for r in dead_runs if r["needs_merge_check"]]
+    if not candidates:
+        return
+    try:
+        merge_results = await asyncio.wait_for(
+            asyncio.gather(*(_dead_run_pr_merged(r, d) for r in candidates)),
+            timeout=_RECOVERY_TOTAL_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        log.warning("sweep.merge_checks_timed_out", total_timeout=_RECOVERY_TOTAL_TIMEOUT, exc_info=True)
+        return
+    for rec, merged in zip(candidates, merge_results, strict=True):
+        if merged:
+            rec["final_status"] = "done"
+            rec["error_msg"] = f"Agent process died but PR #{rec['pr_number']} was merged successfully"
+            log.info("sweep.merged_despite_crash", run_id=rec["run_id"], pr=rec["pr_number"])
+
+
+async def _write_dead_runs(dead_runs: list[_DeadRunRecord], d: Path) -> list[tuple[_DeadRunRecord, str]]:
+    """Phase 3 of the sweep: one write transaction; returns each run it overwrote with the status the row held.
+
+    Re-reading inside the transaction shows any status _wait_and_finalize committed since phase 1, and makes
+    a retry idempotent.
     """
     from datetime import datetime, timezone
 
     from sqlalchemy import select
-    from sqlalchemy.exc import OperationalError
 
     from sova.db.models import TaskRun
-    from sova.runs.finalize import _MERGE_ROLES
+
+    now = datetime.now(timezone.utc)
+    marked: list[tuple[_DeadRunRecord, str]] = []
+    async with await get_session(project_dir=d) as session:
+        async with session.begin():
+            stmt = select(TaskRun).where(TaskRun.id.in_([r["run_id"] for r in dead_runs]))
+            result = await session.execute(stmt)
+            runs_by_id = {r.id: r for r in result.scalars().all()}
+
+            for rec in dead_runs:
+                run = runs_by_id.get(rec["run_id"])
+                if run is None or run.status != rec["was_status"]:
+                    continue  # deleted, or changed by a concurrent writer since phase 1
+                marked.append((rec, run.status))
+                run.status = rec["final_status"]
+                run.error_message = rec["error_msg"]
+                run.ended_at = now
+    return marked
+
+
+async def _mark_dead_runs(dead_runs: list[_DeadRunRecord], d: Path) -> bool:
+    """Write *dead_runs* and log each one marked, retrying a locked database. False when it could not be written."""
+    from sqlalchemy.exc import OperationalError
+
+    def _log_locked_retry(attempt: int, _exc: BaseException, _delay: float) -> None:
+        log.debug("sweep.write_locked_retry", attempt=attempt, directory=str(d))
+
+    try:
+        # "database is locked" is transient: another writer held the lock past the 30s busy timeout.
+        marked = await retry_async(
+            lambda: _write_dead_runs(dead_runs, d),
+            attempts=_SWEEP_WRITE_RETRY_ATTEMPTS,
+            base_delay=_SWEEP_WRITE_RETRY_DELAY,
+            retry_on=OperationalError,
+            retry_if=lambda exc: "database is locked" in str(exc).lower(),
+            on_retry=_log_locked_retry,
+        )
+    except OperationalError as exc:
+        # Log and move on: raising here would abandon every project
+        # after this one, so a single locked database would stop
+        # dead-run reclamation fleet-wide. The next tick retries.
+        log.warning("sweep.write_failed", directory=str(d), error=str(exc), exc_info=True)
+        return False
+    # Logged once committed: a status this sweep writes must be traceable, and an unexplained
+    # "interrupted" was hard to find when it struck a run an approval had claimed (#1663).
+    for rec, was_status in marked:
+        log.warning(
+            "sweep.dead_run_marked",
+            run_id=rec["run_id"],
+            issue=rec["issue"],
+            pid=rec["pid"],
+            was_status=was_status,
+            status=rec["final_status"],
+        )
+    return True
+
+
+async def _liveness_sweep_once(project_dir: Path | None, *, is_multi: bool) -> bool:
+    """Single pass: check for dead agent processes and mark their TaskRuns.
+
+    Three phases, one helper each, so no GitHub call runs while a database write lock is held: find the dead
+    runs, check their PRs for a merge, write the outcome. False when a directory's dead runs could not be written.
+    """
     from sova.runs.pool import _projects
-    from sova.runs.recovery import _MERGE_CHECK_TIMEOUT, _RECOVERY_TOTAL_TIMEOUT, _is_process_alive
-    from sova.runs.validation import _check_pr_merged_on_failure
 
     managed_run_ids_by_dir: dict[Path, set[int]] = {}
     for pa in _projects.values():
         managed_run_ids_by_dir.setdefault(pa.project_dir.resolve(), set()).update(pa.agents.keys())
 
+    swept_all = True
     for d in _collect_sweep_dirs(project_dir, is_multi=is_multi):
-        managed = managed_run_ids_by_dir.get(d, set())
-
-        # Phase 1: read-only query, no write lock held.
-        async with await get_session(project_dir=d) as session:
-            stmt = select(TaskRun).where(
-                TaskRun.status.notin_(_TERMINAL),
-                TaskRun.pid.isnot(None),
-            )
-            result = await session.execute(stmt)
-            runs = result.scalars().all()
-
-        dead_runs: list[_DeadRunRecord] = []
-        for run in runs:
-            if run.id in managed or _is_process_alive(run.pid):
-                continue
-            cmd_parts = (run.role or "").removeprefix("command:").removeprefix("/").split()
-            needs_merge_check = run.pr_number is not None and bool(cmd_parts) and cmd_parts[0] in _MERGE_ROLES
-            dead_runs.append(
-                {
-                    "run_id": run.id,
-                    "issue": run.issue_number,
-                    "pr_number": run.pr_number,
-                    "pid": run.pid,
-                    "final_status": "interrupted",
-                    "error_msg": "Agent process died unexpectedly",
-                    "needs_merge_check": needs_merge_check,
-                    "was_status": run.status,
-                }
-            )
-
+        dead_runs = await _find_dead_runs(d, managed_run_ids_by_dir.get(d, set()))
         if not dead_runs:
             continue
-
-        # Phase 2: concurrent GitHub merge checks, outside any session.
-        # _d is bound via default argument so each closure captures the correct
-        # directory even if the loop advances before the gather completes.
-        merge_candidates = [r for r in dead_runs if r["needs_merge_check"]]
-        if merge_candidates:
-
-            async def _check_one(rec: _DeadRunRecord, _d: Path = d) -> tuple[int, bool]:
-                try:
-                    merged = await asyncio.wait_for(
-                        _check_pr_merged_on_failure(rec["pr_number"], _d),
-                        timeout=_MERGE_CHECK_TIMEOUT,
-                    )
-                    return rec["run_id"], merged
-                except (RuntimeError, OSError):
-                    log.debug("sweep.merge_check_skipped", run_id=rec["run_id"], exc_info=True)
-                    return rec["run_id"], False
-
-            dead_by_id = {r["run_id"]: r for r in dead_runs}
-            try:
-                merge_results = await asyncio.wait_for(
-                    asyncio.gather(*(_check_one(r) for r in merge_candidates)),
-                    timeout=_RECOVERY_TOTAL_TIMEOUT,
-                )
-                for rid, merged in merge_results:
-                    if merged:
-                        rec = dead_by_id[rid]
-                        rec["final_status"] = "done"
-                        rec["error_msg"] = f"Agent process died but PR #{rec['pr_number']} was merged successfully"
-                        log.info("sweep.merged_despite_crash", run_id=rid, pr=rec["pr_number"])
-            except asyncio.TimeoutError:
-                log.warning("sweep.merge_checks_timed_out", total_timeout=_RECOVERY_TOTAL_TIMEOUT, exc_info=True)
-
-        # Phase 3: write transaction with retry on transient SQLite lock contention.
-        # Re-reading inside the transaction ensures we see any status change
-        # committed by _wait_and_finalize between Phase 1 and now.
-        # "database is locked" is a transient error: another writer held the lock past
-        # the 30s busy timeout. Retrying is safe because the was_status re-check
-        # inside the transaction is idempotent.
-        now = datetime.now(timezone.utc)
-
-        async def _mark_dead_runs() -> list[tuple[_DeadRunRecord, str]]:
-            # Each run this transaction overwrote, with the status the row held when it did.
-            marked: list[tuple[_DeadRunRecord, str]] = []
-            async with await get_session(project_dir=d) as session:
-                async with session.begin():
-                    stmt = select(TaskRun).where(TaskRun.id.in_([r["run_id"] for r in dead_runs]))
-                    result = await session.execute(stmt)
-                    runs_by_id = {r.id: r for r in result.scalars().all()}
-
-                    for rec in dead_runs:
-                        run = runs_by_id.get(rec["run_id"])
-                        if run is None:
-                            continue
-                        if run.status != rec["was_status"]:
-                            continue  # changed by a concurrent writer between Phase 1 and Phase 3
-                        marked.append((rec, run.status))
-                        run.status = rec["final_status"]
-                        run.error_message = rec["error_msg"]
-                        run.ended_at = now
-            return marked
-
-        def _log_locked_retry(attempt: int, _exc: BaseException, _delay: float) -> None:
-            log.debug("sweep.write_locked_retry", attempt=attempt, directory=str(d))
-
-        try:
-            marked = await retry_async(
-                _mark_dead_runs,
-                attempts=_SWEEP_WRITE_RETRY_ATTEMPTS,
-                base_delay=_SWEEP_WRITE_RETRY_DELAY,
-                retry_on=OperationalError,
-                retry_if=lambda exc: "database is locked" in str(exc).lower(),
-                on_retry=_log_locked_retry,
-            )
-        except OperationalError as exc:
-            # Log and move on: raising here would abandon every project
-            # after this one, so a single locked database would stop
-            # dead-run reclamation fleet-wide. The next tick retries.
-            log.warning("sweep.write_failed", directory=str(d), error=str(exc), exc_info=True)
-            continue
-        # Logged once committed: a status this sweep writes must be traceable, and an unexplained
-        # "interrupted" was hard to find when it struck a run an approval had claimed (#1663).
-        for rec, was_status in marked:
-            log.warning(
-                "sweep.dead_run_marked",
-                run_id=rec["run_id"],
-                issue=rec["issue"],
-                pid=rec["pid"],
-                was_status=was_status,
-                status=rec["final_status"],
-            )
+        await _apply_merge_checks(dead_runs, d)
+        if not await _mark_dead_runs(dead_runs, d):
+            swept_all = False
+    return swept_all
 
 
 _last_connectivity_probe_at: float = 0.0
@@ -524,14 +572,17 @@ async def _maybe_probe_connectivity() -> None:
 
 async def _liveness_sweep_loop(project_dir: Path | None, is_multi: bool) -> None:
     """Periodically check for dead agent processes and mark their TaskRuns."""
+    daemon_health.loop_started(None, daemon_health.LIVENESS_SWEEP, interval_s=_SWEEP_INTERVAL)
     while True:
         await asyncio.sleep(_SWEEP_INTERVAL)
+        swept = False
         try:
-            await _liveness_sweep_once(project_dir, is_multi=is_multi)
+            swept = await _liveness_sweep_once(project_dir, is_multi=is_multi)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 (background sweep must survive any single-cycle error)
             log.warning("sweep.error", exc_info=True)
+        daemon_health.record_cycle(None, daemon_health.LIVENESS_SWEEP, ok=swept, interval_s=_SWEEP_INTERVAL)
         try:
             await _maybe_probe_connectivity()
         except asyncio.CancelledError:
@@ -549,30 +600,41 @@ async def _periodic_recovery_loop(project_dir: Path | None, is_multi: bool) -> N
     project its once-a-day upkeep (``maintenance_service.run_daily_upkeep``: the daily
     database backup and the retention cleanups), each project with its own config.
     """
+    daemon_health.loop_started(None, daemon_health.RECOVERY, interval_s=_RECOVERY_INTERVAL)
     while True:
         await asyncio.sleep(_RECOVERY_INTERVAL)
+        recovered_all = False
         try:
+            failed = 0
             for d in _collect_sweep_dirs(project_dir, is_multi=is_multi):
-                await _periodic_recovery_pass(d)
+                if not await _periodic_recovery_pass(d):
+                    failed += 1
+            recovered_all = failed == 0
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 (background recovery must survive any single-cycle error)
             log.warning("periodic_recovery.error", exc_info=True)
+        daemon_health.record_cycle(None, daemon_health.RECOVERY, ok=recovered_all, interval_s=_RECOVERY_INTERVAL)
 
 
-async def _periodic_recovery_pass(d: Path) -> None:
-    """One project's share of ``_periodic_recovery_loop``: recover stale runs, self-heal, then daily upkeep."""
+async def _periodic_recovery_pass(d: Path) -> bool:
+    """One project's share of ``_periodic_recovery_loop``: recover stale runs, self-heal, then daily upkeep.
+
+    False when any of the three failed (each is still attempted).
+    """
     from sova.runs.recovery import attempt_network_self_heal
 
+    recovered = kept_up = False
     try:
-        await recover_stale_runs(d)
+        interrupted = await recover_stale_runs(d)
         # Strictly after recover_stale_runs: that is what moves a
         # zombie row into a terminal status, and self-heal eligibility
         # is evaluated on terminal status. Riding this loop rather than
         # taking a lifespan task of its own also gets multi-project
         # iteration and shutdown cancellation for free, and works for
         # dashboard-only users who run no supervisor daemon.
-        await attempt_network_self_heal(d)
+        resumed = await attempt_network_self_heal(d)
+        recovered = interrupted is not None and resumed is not None
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 (one project's failure must not stop recovery for the rest)
@@ -585,11 +647,12 @@ async def _periodic_recovery_pass(d: Path) -> None:
         if pcfg is not None:
             # Once per process: the hub's first project with a config carries the one notification for all.
             notify_restart_required_once(pcfg, d)
-            await maintenance_service.run_daily_upkeep(d, pcfg)
+            kept_up = await maintenance_service.run_daily_upkeep(d, pcfg)
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 (one project's upkeep failure must not stop upkeep for the rest)
         log.warning("periodic_upkeep.project_failed", directory=str(d), exc_info=True)
+    return recovered and kept_up
 
 
 async def _startup_gc(project_dir: Path) -> None:
@@ -926,6 +989,9 @@ def create_app(
             if cfg.dashboard.gc_on_startup:
                 gc_task = asyncio.create_task(_startup_gc(resolved))
 
+        if is_multi:
+            _register_hub_daemons(cfg)
+
         # Start each project's PR throttle loop from its own config
         await _start_pr_throttle_loops(resolved, cfg, is_multi=is_multi)
 
@@ -936,16 +1002,16 @@ def create_app(
         # PR monitor background loop
         pr_monitor_tasks: list[asyncio.Task] = []
         pr_monitor_instances: list[PRMonitor] = []
-        if is_multi:
-            from sova.supervisor.pr_monitor import create_monitors_for_projects
+        from sova.supervisor.pr_monitor import create_monitors_for_projects, pr_monitor_enabled
 
+        if is_multi:
             for monitor in create_monitors_for_projects():
                 pr_monitor_instances.append(monitor)
                 pr_monitor_tasks.append(asyncio.create_task(monitor.run_loop()))
                 _key = str(monitor.project_dir.resolve())
                 get_daemon_components().setdefault(_key, {})
                 get_daemon_components()[_key].setdefault("pr_monitors", []).append(monitor)
-        elif cfg.pr_monitor.enabled and cfg.github_repo:
+        elif pr_monitor_enabled(cfg):
             from sova.supervisor.pr_monitor import PRMonitor as _PRMonitor
 
             monitor = _PRMonitor(
@@ -963,16 +1029,19 @@ def create_app(
         # Merge queue monitor background loop
         merge_queue_tasks: list[asyncio.Task] = []
         merge_queue_instances: list[MergeQueueMonitor] = []
-        if is_multi:
-            from sova.dashboard.services.merge_queue_monitor import create_monitors_for_merge_queue
+        from sova.dashboard.services.merge_queue_monitor import (
+            create_monitors_for_merge_queue,
+            merge_queue_monitor_enabled,
+        )
 
+        if is_multi:
             for mq_monitor in create_monitors_for_merge_queue():
                 merge_queue_instances.append(mq_monitor)
                 merge_queue_tasks.append(asyncio.create_task(mq_monitor.run_loop()))
                 _key = str(mq_monitor.project_dir.resolve())
                 get_daemon_components().setdefault(_key, {})
                 get_daemon_components()[_key].setdefault("merge_queue_monitors", []).append(mq_monitor)
-        elif cfg.integration.merge_queue_enabled != "false" and cfg.github_repo:
+        elif merge_queue_monitor_enabled(cfg):
             from sova.dashboard.services.merge_queue_monitor import MergeQueueMonitor as _MergeQueueMonitor
 
             mq_monitor = _MergeQueueMonitor(
@@ -1024,9 +1093,14 @@ def create_app(
             from sova.db.session import get_session_factory
 
             for p, sv_cfg in _collect_supervisor_configs(dict(list_projects())):
-                sf = await get_session_factory(p)
-                daemon = _SupervisorDaemon(config=sv_cfg, project_dir=p, session_factory=sf)
-                daemon.start()
+                try:
+                    sf = await get_session_factory(p)
+                    daemon = _SupervisorDaemon(config=sv_cfg, project_dir=p, session_factory=sf)
+                    daemon.start()
+                except Exception:  # noqa: BLE001 (one project's supervisor failure must not abort the other projects or the lifespan)
+                    log.warning("hub.supervisor_start_failed", project=str(p), exc_info=True)
+                    daemon_health.start_failed(p, daemon_health.SUPERVISOR)
+                    continue
                 supervisor_daemons.append(daemon)
                 daemon_registry[str(p.resolve())] = daemon
         elif cfg.supervisor.enabled:

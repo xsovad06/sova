@@ -28,6 +28,7 @@ from sova.config.loader import load_config
 from sova.config.models import ProjectConfig
 from sova.db.session import get_session
 from sova.scheduler import service
+from sova.utils import daemon_health
 from sova.utils.logging import get_logger
 from sova.utils.process import is_process_alive
 from sova.utils.service_manager import is_service_managed
@@ -396,6 +397,21 @@ class SOVAServer:
         results = await asyncio.gather(*(probe(slug, Path(path)) for slug, path in projects.items()))
         return dict(zip(projects, results, strict=True))
 
+    def _project_daemons(self) -> dict[str, dict]:
+        """Hub only: each registered project's daemons, keyed by slug.
+
+        A project registered since the hub started has none yet, and one unregistered since is left out. An
+        unreadable registry reports no project (``registry`` already says so).
+        """
+        from sova.config.registry import list_projects
+
+        try:
+            registered = list_projects()
+        except Exception:  # noqa: BLE001 (an unreadable registry is reported by the registry key and never raised)
+            log.debug("server.daemons_registry_unreadable", exc_info=True)
+            return {}
+        return {slug: {"daemons": daemon_health.snapshot(Path(path_str))} for slug, path_str in registered.items()}
+
     async def _get_health_check(self) -> dict:
         """Get general health check status.
 
@@ -405,20 +421,31 @@ class SOVAServer:
         its own to probe, so it reports "ok" without opening one: the start directory (the home directory by
         default) is not a project, and probing it would create a database there. A hub whose registry file exists
         but cannot be read reports ``registry: "unreadable"`` and "degraded", since it cannot know its projects.
+        The hub also reports its background daemons, per project under ``projects`` and its own under
+        ``hub_daemons``, and is "degraded" while one of them is stalled.
         """
         from sova.config.registry import registry_readable
 
         uptime = time.monotonic() - self._start_time
         agents_active = self._count_active_agents()
         registry_ok = True
+        daemon_stalled = False
         if self._multi_project:
             registry_ok = registry_readable()
             databases = await self._probe_project_databases()
             database_ok = all(result == "ok" for result in databases.values())
+            projects = self._project_daemons()
+            hub_daemons = daemon_health.snapshot(None)
+            daemon_stalled = any(
+                daemon["state"] == daemon_health.DaemonState.STALLED
+                for daemons in (hub_daemons, *(project["daemons"] for project in projects.values()))
+                for daemon in daemons.values()
+            )
         else:
             databases = {}
             database_ok = await self._probe_database()
-        status = self._compute_health_status() if database_ok and registry_ok else "degraded"
+        healthy = database_ok and registry_ok
+        status = self._compute_health_status(daemon_stalled=daemon_stalled) if healthy else "degraded"
         # Informational only: a stale-but-working server must not trip an external probe, so this never
         # feeds ``status``.
         staleness = get_code_staleness()
@@ -437,6 +464,8 @@ class SOVAServer:
         if self._multi_project:
             body["databases"] = databases
             body["registry"] = "ok" if registry_ok else "unreadable"
+            body["projects"] = projects
+            body["hub_daemons"] = hub_daemons
         body["push"] = await self._bounded_push_report()
         return body
 
@@ -519,8 +548,8 @@ class SOVAServer:
             return False
         return time.monotonic() - self._scheduler_started_at > _SCHEDULER_START_GRACE_SECONDS
 
-    def _compute_health_status(self) -> str:
-        """Report "degraded" once the watch loop has died or its last scan has gone stale.
+    def _compute_health_status(self, *, daemon_stalled: bool = False) -> str:
+        """Report "degraded" once the watch loop has died or its last scan has gone stale, or a hub daemon has stalled.
 
         A dead loop (``_scheduler_dead()``) is "degraded" whatever its last scan said.
 
@@ -542,7 +571,7 @@ class SOVAServer:
         naive timestamp reaching the subtraction) are caught, so a health
         probe never turns into a 500.
         """
-        if self._scheduler_dead():
+        if daemon_stalled or self._scheduler_dead():
             return "degraded"
         if not self._watch_loop:
             return "ok"

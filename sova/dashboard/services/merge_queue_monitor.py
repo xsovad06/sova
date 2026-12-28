@@ -18,15 +18,19 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.config.loader import load_config
-from sova.config.models import IntegrationConfig
+from sova.config.models import IntegrationConfig, ProjectConfig
 from sova.db.session import get_session
 from sova.ipc.notifications import NotificationKind
+from sova.utils import daemon_health
 from sova.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    from sova.git.merge import MergeQueueStatus
 
 log = get_logger(component="merge_queue_monitor")
 
@@ -81,14 +85,19 @@ class MergeQueueMonitor:
         """Main polling loop. Runs until cancelled or stopped."""
         interval = self.integration_config.merge_queue_poll_interval
         log.info("merge_queue_monitor.started", poll_interval=interval, repo=self.repo)
+        daemon_health.loop_started(self.project_dir, daemon_health.MERGE_QUEUE_MONITOR, interval_s=interval)
         while not self._stop_event.is_set():
+            cycle_ok = False
             try:
-                await self._poll_cycle()
+                cycle_ok = await self._poll_cycle()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 (monitor loop must survive any single-cycle error)
                 log.warning("merge_queue_monitor.cycle_error", exc_info=True)
             interval = self.integration_config.merge_queue_poll_interval
+            daemon_health.record_cycle(
+                self.project_dir, daemon_health.MERGE_QUEUE_MONITOR, ok=cycle_ok, interval_s=interval
+            )
             should_stop = await self._interruptible_sleep(interval)
             if should_stop:
                 break
@@ -96,22 +105,24 @@ class MergeQueueMonitor:
     def stop(self) -> None:
         self._stop_event.set()
 
-    async def _poll_cycle(self) -> None:
-        """Single poll cycle: check all queued entries."""
+    async def _poll_cycle(self) -> bool:
+        """Single poll cycle: check all queued entries. False when they could not be read or one check failed."""
         from sova.supervisor.github_quota import get_github_quota_tracker
 
         tracker = get_github_quota_tracker(self.github_user)
         if tracker.should_skip():
             log.info("merge_queue_monitor.skipped_rate_limited")
-            return
+            return True
 
         entries = await _load_queued_entries(self.project_dir)
-        if not entries:
-            return
+        if entries is None:
+            return False
 
+        checked_all = True
         for entry in entries:
             try:
-                await self._check_entry(entry)
+                if not await self._check_entry(entry):
+                    checked_all = False
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 (one bad entry must not abort the poll cycle)
@@ -121,9 +132,11 @@ class MergeQueueMonitor:
                     pr=entry["pr_number"],
                     exc_info=True,
                 )
+                checked_all = False
+        return checked_all
 
-    async def _check_entry(self, entry: dict) -> None:
-        """Check a single merge queue entry and act on its status."""
+    async def _check_entry(self, entry: dict) -> bool:
+        """Check one entry and act on its status. False when GitHub gave no status or the outcome was not saved."""
         from sova.git.merge import get_merge_queue_status
 
         pr_number = entry["pr_number"]
@@ -133,35 +146,39 @@ class MergeQueueMonitor:
         status = await get_merge_queue_status(pr_number, repo=repo, github_user=github_user)
 
         if status.is_merged:
-            await self._handle_merged(entry)
+            saved = await self._handle_merged(entry)
         elif status.is_failed:
-            await self._handle_ejected(entry, status.state)
+            saved = await self._handle_ejected(entry, status.state)
         elif not status.in_queue and status.state == "NOT_QUEUED":
             merged = await self._check_pr_merged_directly(pr_number, repo, github_user)
             if merged:
-                await self._handle_merged(entry)
+                saved = await self._handle_merged(entry)
             else:
-                await self._handle_ejected(entry, "NOT_QUEUED")
+                saved = await self._handle_ejected(entry, "NOT_QUEUED")
         else:
-            timeout = self.integration_config.merge_queue_timeout
-            enqueued_at = entry["enqueued_at"]
-            if enqueued_at.tzinfo is None:
-                enqueued_at = enqueued_at.replace(tzinfo=timezone.utc)
-            elapsed = (datetime.now(timezone.utc) - enqueued_at).total_seconds()
-            if elapsed > timeout:
-                await self._handle_timeout(entry)
-            else:
-                position_info = f" (position {status.position})" if status.position is not None else ""
-                log.info(
-                    "merge_queue_monitor.still_queued",
-                    pr=pr_number,
-                    state=status.state,
-                    position=position_info,
-                    elapsed_s=int(elapsed),
-                )
+            saved = await self._check_still_queued(entry, status)
+        return saved and status.state != "UNKNOWN"
 
-    async def _handle_merged(self, entry: dict) -> None:
-        """PR merged: run post-merge cleanup and update entry."""
+    async def _check_still_queued(self, entry: dict, status: MergeQueueStatus) -> bool:
+        """Time out an entry past ``merge_queue_timeout``, else log its position. False when a timeout was not saved."""
+        enqueued_at = entry["enqueued_at"]
+        if enqueued_at.tzinfo is None:
+            enqueued_at = enqueued_at.replace(tzinfo=timezone.utc)
+        elapsed = (datetime.now(timezone.utc) - enqueued_at).total_seconds()
+        if elapsed > self.integration_config.merge_queue_timeout:
+            return await self._handle_timeout(entry)
+        position_info = f" (position {status.position})" if status.position is not None else ""
+        log.info(
+            "merge_queue_monitor.still_queued",
+            pr=entry["pr_number"],
+            state=status.state,
+            position=position_info,
+            elapsed_s=int(elapsed),
+        )
+        return True
+
+    async def _handle_merged(self, entry: dict) -> bool:
+        """PR merged: run post-merge cleanup and update entry. False when the entry could not be updated."""
         from sova.work.feed import FeedEventSeverity, emit_safe
 
         pr_number = entry["pr_number"]
@@ -192,7 +209,7 @@ class MergeQueueMonitor:
 
         await self._cleanup_local_worktree(entry)
 
-        await _update_entry_status(entry["id"], "merged", self.project_dir)
+        saved = await _update_entry_status(entry["id"], "merged", self.project_dir)
 
         detail = ", ".join(cleanup_actions) if cleanup_actions else None
         emit_safe(
@@ -209,9 +226,10 @@ class MergeQueueMonitor:
             subtitle=f"PR #{pr_number} merged",
             message=f"{repo}: post-merge cleanup complete",
         )
+        return saved
 
-    async def _handle_ejected(self, entry: dict, state: str) -> None:
-        """PR ejected from queue: update entry, notify."""
+    async def _handle_ejected(self, entry: dict, state: str) -> bool:
+        """PR ejected from queue: update entry, notify. False when the entry could not be updated."""
         from sova.work.feed import FeedEventSeverity, emit_safe
 
         pr_number = entry["pr_number"]
@@ -219,7 +237,7 @@ class MergeQueueMonitor:
 
         log.warning("merge_queue_monitor.ejected", pr=pr_number, state=state, repo=repo)
 
-        await _update_entry_status(entry["id"], "ejected", self.project_dir)
+        saved = await _update_entry_status(entry["id"], "ejected", self.project_dir)
 
         emit_safe(
             f"PR #{pr_number} ejected from merge queue: {state}",
@@ -235,9 +253,10 @@ class MergeQueueMonitor:
             subtitle=f"PR #{pr_number} ejected",
             message=f"{repo}: {state}",
         )
+        return saved
 
-    async def _handle_timeout(self, entry: dict) -> None:
-        """Queue timeout: update entry, notify."""
+    async def _handle_timeout(self, entry: dict) -> bool:
+        """Queue timeout: update entry, notify. False when the entry could not be updated."""
         from sova.work.feed import FeedEventSeverity, emit_safe
 
         pr_number = entry["pr_number"]
@@ -246,7 +265,7 @@ class MergeQueueMonitor:
 
         log.warning("merge_queue_monitor.timeout", pr=pr_number, timeout=timeout, repo=repo)
 
-        await _update_entry_status(entry["id"], "timeout", self.project_dir)
+        saved = await _update_entry_status(entry["id"], "timeout", self.project_dir)
 
         emit_safe(
             f"PR #{pr_number} merge queue timed out after {timeout}s",
@@ -262,6 +281,7 @@ class MergeQueueMonitor:
             subtitle=f"PR #{pr_number} queue timeout",
             message=f"{repo}: exceeded {timeout}s",
         )
+        return saved
 
     async def _transition_issue_state(
         self, pr_number: int, issue_number: str | None, repo: str, github_user: str
@@ -354,8 +374,8 @@ class MergeQueueMonitor:
             log.debug("merge_queue_monitor.notify_failed", exc_info=True)
 
 
-async def _load_queued_entries(project_dir: Path) -> list[dict]:
-    """Load all queued entries from the DB."""
+async def _load_queued_entries(project_dir: Path) -> list[dict] | None:
+    """Load all queued entries from the DB, None when they cannot be read."""
     from sqlalchemy import select
 
     from sova.db.models import MergeQueueEntry
@@ -385,11 +405,11 @@ async def _load_queued_entries(project_dir: Path) -> list[dict]:
             ]
     except (OSError, RuntimeError, SQLAlchemyError):
         log.warning("merge_queue.load_failed", exc_info=True)
-        return []
+        return None
 
 
-async def _update_entry_status(entry_id: int, status: str, project_dir: Path) -> None:
-    """Update a merge queue entry's status."""
+async def _update_entry_status(entry_id: int, status: str, project_dir: Path) -> bool:
+    """Update a merge queue entry's status. False when the write failed; an entry that is gone needs none."""
     from sqlalchemy import select
 
     from sova.db.models import MergeQueueEntry
@@ -399,12 +419,18 @@ async def _update_entry_status(entry_id: int, status: str, project_dir: Path) ->
             async with session.begin():
                 result = await session.execute(select(MergeQueueEntry).where(MergeQueueEntry.id == entry_id))
                 entry = result.scalars().first()
-                if entry is None:
-                    return
-                entry.status = status
-                entry.resolved_at = datetime.now(timezone.utc)
+                if entry is not None:
+                    entry.status = status
+                    entry.resolved_at = datetime.now(timezone.utc)
+        return True
     except (OSError, RuntimeError, SQLAlchemyError):
         log.warning("merge_queue.update_failed", entry_id=entry_id, status=status, exc_info=True)
+        return False
+
+
+def merge_queue_monitor_enabled(cfg: ProjectConfig) -> bool:
+    """Whether a project gets a merge queue monitor at startup."""
+    return cfg.integration.merge_queue_enabled != "false" and bool(cfg.github_repo)
 
 
 def create_monitors_for_merge_queue() -> list[MergeQueueMonitor]:
@@ -421,9 +447,7 @@ def create_monitors_for_merge_queue() -> list[MergeQueueMonitor]:
         except Exception:  # noqa: BLE001 (one unloadable project must not abort monitor startup)
             log.warning("merge_queue_monitor.config_load_failed", project=str(p), exc_info=True)
             continue
-        if pcfg.integration.merge_queue_enabled == "false":
-            continue
-        if not pcfg.github_repo:
+        if not merge_queue_monitor_enabled(pcfg):
             continue
         monitors.append(
             MergeQueueMonitor(

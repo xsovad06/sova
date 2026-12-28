@@ -67,25 +67,31 @@ def _retention_due(project_dir: Path) -> bool:
     return last is None or time.monotonic() - last >= RETENTION_INTERVAL_SECONDS
 
 
-async def run_daily_upkeep(project_dir: Path, config: ProjectConfig) -> None:
-    """One periodic pass for *project_dir*: back up its database and prune old rows, each when a day is due."""
+async def run_daily_upkeep(project_dir: Path, config: ProjectConfig) -> bool:
+    """One periodic pass for *project_dir*: back up its database and prune old rows, each when a day is due.
+
+    False when either failed (logged).
+    """
+    backed_up = False
     try:
         await run_daily_backup(project_dir, config.server.db_backup_generations)
+        backed_up = True
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 (a disk-full or locked backup must not stop retention or the other projects)
         log.warning("daily_backup.failed", project=str(project_dir), exc_info=True)
 
     if not _retention_due(project_dir):
-        return
+        return backed_up
     try:
         completed = await run_retention_cleanups(project_dir, config)
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 (a failed prune is retried on the next pass and is never fatal to the loop)
         log.warning("daily_retention.failed", project=str(project_dir), exc_info=True)
-        return
+        return False
     if completed:
         log.info("daily_retention.done", project=str(project_dir))
     else:
         log.warning("daily_retention.incomplete", project=str(project_dir))
+    return backed_up and completed

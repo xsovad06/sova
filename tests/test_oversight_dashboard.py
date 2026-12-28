@@ -522,7 +522,7 @@ class TestRunCycleOnce:
             patch.object(agent, "_observe", new_callable=AsyncMock, return_value={"test": True}),
             patch.object(agent, "_analyze", new_callable=AsyncMock, return_value=([], None)),
         ):
-            await agent.run_cycle_once()
+            assert await agent.run_cycle_once() is True
 
         assert agent._cycle_number == 1
 
@@ -546,7 +546,7 @@ class TestRunCycleOnce:
             patch.object(agent, "_reload_config", return_value=cfg),
             patch.object(agent, "_observe", new_callable=AsyncMock, return_value=None),
         ):
-            await agent.run_cycle_once()
+            assert await agent.run_cycle_once() is False
 
         async with await get_session() as session:
             from sqlalchemy import select
@@ -568,7 +568,7 @@ class TestRunCycleOnce:
             patch.object(agent, "_observe", new_callable=AsyncMock, return_value={"data": True}),
             patch.object(agent, "_analyze", new_callable=AsyncMock, return_value=([], "llm_timeout")),
         ):
-            await agent.run_cycle_once()
+            assert await agent.run_cycle_once() is False
 
         async with await get_session() as session:
             from sqlalchemy import select
@@ -589,7 +589,7 @@ class TestRunCycleOnce:
             patch.object(agent, "_reload_config", return_value=cfg),
             patch.object(agent, "_observe", new_callable=AsyncMock, side_effect=ValueError("boom")),
         ):
-            await agent.run_cycle_once()
+            assert await agent.run_cycle_once() is False
 
         async with await get_session() as session:
             from sqlalchemy import select
