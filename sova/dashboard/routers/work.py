@@ -129,14 +129,13 @@ async def get_issue_runs(issue_number: str) -> dict:
     },
 )
 async def get_board(project_dir: ActiveProject, milestone: str = "", owner: Literal["all", "mine"] = "all") -> dict:
-    """Every issue in exactly one column: up next, queued, running, review, needs, yours, blocked, done today.
+    """Every issue in exactly one of the payload's ``columns`` (``work_board_service.build_board()``).
 
     Declared before ``/work/{run_id}`` so ``board`` is not parsed as a run id. ``milestone`` limits the
-    ranking behind ``up_next`` only. A failure is an error status, never an empty board.
-
-    Answered from the last board built for this project, milestone and owner (``snapshot`` gives its age and
-    whether its latest rebuild failed); only the first request for a key waits for a build. A rebuild runs in the
-    background and a changed board reaches the sockets as ``work_items_changed``.
+    ranking behind ``up_next`` only. A failure is an error status, never an empty board. Answered from the last
+    board built for this project, milestone and owner (``snapshot`` gives its age and whether its latest rebuild
+    failed); only the first request for a key waits for a build. A rebuild runs in the background and a changed
+    board reaches the sockets as ``work_items_changed``.
     """
     try:
         snapshot = await work_board_service.get_board_snapshot(project_dir, milestone, owner=owner)

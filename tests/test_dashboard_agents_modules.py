@@ -381,7 +381,7 @@ function click(action, args) {
   for (const [type, fn] of clickListeners) if (type === 'click') fn(event);
 }
 const clicks = [['toggle-pr-tracker'], ['set-pr-filter', ['mine']], ['switch-tab', ['failed']], ['work-toggle-hidden'],
-  ['work-toggle-group', ['yours']], ['work-select', [42]], ['history-next'], ['stop'], ['hide-launch-modal'],
+  ['work-toggle-group', ['human']], ['work-select', [42]], ['history-next'], ['stop'], ['hide-launch-modal'],
   ['toggle-pr-group', ['open']]];
 for (const [action, args] of clicks) {
   try { click(action, args); } catch (e) { failures.push(`click ${action}: ${e.stack}`); }
@@ -3063,6 +3063,18 @@ class TestSupervisorGraphLegend:
             f"[_computeGraphKey({json.dumps(a)}) === _computeGraphKey({json.dumps(b)})]",
         ) == [False]
 
+    def test_graph_key_changes_when_only_the_lane_changes(self) -> None:
+        """A blocked issue that gains `agent:ready` keeps its mode, its reasons and both label flags."""
+        blocker = Task(id="1", title="Blocker", state=TaskState.BACKLOG)
+        graphs = []
+        for labels in ([], ["agent:ready"]):
+            waiting = Task(id="2", title="W", state=TaskState.TRIAGED, labels=labels, body="## Dependencies\n- #1\n")
+            graphs.append(json.dumps(DependencyGraph([blocker, waiting]).to_dict()))
+        assert self._run_template_functions(
+            ["_suitabilityKey", "_computeGraphKey"],
+            f"[_computeGraphKey({graphs[0]}) === _computeGraphKey({graphs[1]})]",
+        ) == [False]
+
     def test_node_without_a_verdict_falls_back_to_the_legacy_flags(self) -> None:
         nodes = [{"is_human_only": True}, {"is_interactive_recommended": True}, {}]
         modes = self._run_template_functions(["nodeMode"], f"{json.dumps(nodes)}.map(nodeMode)")
@@ -3110,6 +3122,38 @@ class TestSupervisorGraphLegend:
         badges = self._run_template_functions(self._DRAWER_FUNCTIONS, f"drawerModeBadges({json.dumps(node)})")
         assert re.search(r'class="sova-badge [^"]*dep-reason-chip">agent:on-hold</span>', badges)
         assert re.search(r'class="sova-badge [^"]*dep-reason-chip">Waiting on #1</span>', badges)
+
+    @pytest.mark.parametrize(
+        ("labels", "shown"),
+        [
+            pytest.param(["agent:ready"], "Lane: SOVA work", id="autonomous"),
+            pytest.param(["agent:interactive-recommended"], "Lane: Interactive", id="interactive"),
+            pytest.param(["agent:human-only"], "Lane: Human only", id="human"),
+            pytest.param(["agent:on-hold", "agent:ready"], None, id="on-hold"),
+        ],
+    )
+    def test_the_drawer_shows_a_blocked_nodes_lane_and_nothing_without_one(
+        self, labels: list[str], shown: str | None
+    ) -> None:
+        blocker = Task(id="1", title="Blocker", state=TaskState.BACKLOG)
+        waiting = Task(id="2", title="W", state=TaskState.TRIAGED, labels=labels, body="## Dependencies\n- #1\n")
+        node = {n["id"]: n for n in DependencyGraph([blocker, waiting]).to_dict()["nodes"]}[2]
+
+        badges = self._run_template_functions(
+            [*self._DRAWER_FUNCTIONS, "drawerLaneBadge", "showDrawer"],
+            """(() => {
+              let badges = '';
+              const element = () => ({ style: {}, classList: { add() {}, remove() {} }, scrollIntoView() {},
+                insertAdjacentHTML(_where, html) { badges = html; } });
+              Object.assign(globalThis, { stateHex: () => '', githubRepo: '', pageUrl: path => path,
+                document: { getElementById: id => (id === 'drawer-status-badges' ? null : element()) } });
+              showDrawer(%s);
+              return badges;
+            })()"""
+            % json.dumps(node),
+        )
+
+        assert re.findall(r">(Lane: [^<]*)</span>", badges) == ([shown] if shown else [])
 
     def test_next_up_live_region_is_the_stale_status_only(self) -> None:
         """loadNextUp() rebuilds the chips on every refresh, so the container must not announce them."""

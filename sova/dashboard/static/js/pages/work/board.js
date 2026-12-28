@@ -5,10 +5,11 @@ import { renderHeader } from './header.js';
 import { clearSelection, getSelected, onSelectionChange, relationChip, relationClass, select, selectionKey, setSelectionBoard } from './selection.js';
 
 // The Work board: GET /api/work/board, drawn in the order of the payload's `columns`, with each column's
-// label and color token and the payload key holding its entries. A stage whose `column` names another stage
-// is a collapsed group inside that column ("Your own work" in Needs you); one with no column (blocked) shows
-// only in the chains. The page keeps no stage table of its own: which stage an issue is in, what a stage is
-// called, its color and where it shows all come from the server (work/display.py, work_board_service.py).
+// label and color token and the payload key holding its entries. A stage whose `column` names another stage is
+// drawn inside that column as its `group` says, an open section ("Interactive" in Needs you) or a collapsed group
+// ("Human only"); one with no column (blocked) shows only in the chains. The page keeps no stage table of its own:
+// which stage an issue is in, what a stage is called, its color and where it shows all come from the server
+// (work/display.py, work_board_service.py).
 //
 // Refreshes come from the shared socket only (#1459): work_items_changed, agent_finished and
 // graph_invalidated reload the board, a handoff whose content changed reloads it (the first one after a socket
@@ -285,10 +286,17 @@ export function statePill(entry) {
     escapeHtml(entry.state_label) + '</span>';
 }
 
-// A sentence-long note (why an issue needs you, why it is yours) as a pill that wraps inside the card instead of
+// A sentence-long note (why an issue needs you, why agents skip it) as a pill that wraps inside the card instead of
 // running past its edge: an 11rem column cannot fit "PR no longer open, issue still labeled in review" on one line.
 function _notePill(text, cls) {
   return '<span class="px-1.5 rounded-md text-xs leading-snug break-words min-w-0 ' + cls + '">' + escapeHtml(text) + '</span>';
+}
+
+// What an issue's own work waits for, '' for one nothing open blocks. The server names the blockers only on the
+// Interactive and Not sorted entries, so no other card gets the note.
+export function blockerNote(entry) {
+  var open = (entry.blocked_by || []).map(function(n) { return '#' + n; }).concat(entry.external_blockers || []).join(', ');
+  return open ? 'Work waits for ' + open : '';
 }
 
 // `end` marks a pill that sits at the right of its row: inside the drawer's body its tooltip grows leftward from the
@@ -619,12 +627,16 @@ export function cardParts(entry, stage) {
       }
       if (entry.run_id) buttons += _btn('', 'View log', 'work-view-log', [entry.run_id, 'failed'], {});
     }
-  } else if (stage === 'yours') {
+  } else if (stage === 'interactive' || stage === 'human' || stage === 'unsorted') {
     var source = entry.reason_source && entry.reason_source !== 'label' ? entry.reason_source + ': ' : '';
     covers = ['start_agent:triage'];
-    body = _chips([entry.reason ? _notePill(source + entry.reason, 'bg-accent-purple/15 text-accent-purple') : '', statePill(entry), _age(entry)]) +
+    var waits = blockerNote(entry);
+    body = _chips([entry.reason ? _notePill(source + entry.reason, 'bg-accent-purple/15 text-accent-purple') : '',
+      waits ? _notePill(waits, 'bg-accent-yellow/15 text-accent-yellow') : '', statePill(entry), _age(entry)]) +
       _prStrip(entry);
-    if (!entry.session_command && entry.mode === 'unclassified') {
+    // Not sorted holds epics and unlabeled issues only, and the mode of an unlabeled one an open issue blocks is
+    // 'blocked', so there everything but an epic offers Triage.
+    if (!entry.session_command && (entry.mode === 'unclassified' || (stage === 'unsorted' && entry.mode !== 'epic'))) {
       buttons = _btn('primary', 'Triage', 'work-triage', [n], Object.assign({ icon: 'play' }, off));
     }
   } else if (stage === 'done') {
@@ -700,6 +712,7 @@ var _EMPTY = {
   running: 'No agent is running. Press Start on an Up next card, or drop one here.',
   review: 'No open PR waits on CI or review.',
   needs: 'Nothing waits for you.',
+  interactive: 'No issue needs a session with you.',
   done: 'Nothing merged yet today.',
 };
 

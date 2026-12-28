@@ -1,7 +1,7 @@
 import { createSidePanel } from '../../components/side-panel.js';
 import { actionAttrs } from '../../components/actions.js';
 import {
-  actionSignature, cardParts, ciHtml, entryKey, getBoard, holdBoardScroll, iconHtml, lastRunHtml, loadBoard, onBoard, onBoardRendered, prFlags, prPill,
+  actionSignature, blockerNote, cardParts, ciHtml, entryKey, getBoard, holdBoardScroll, iconHtml, lastRunHtml, loadBoard, onBoard, onBoardRendered, prFlags, prPill,
   queuePosition, sizeHtml, statePill, threadsHtml,
 } from './board.js';
 import { createPriorityPicker } from './priority-picker.js';
@@ -136,7 +136,10 @@ function _why(entry, stage) {
     ? 'PR #' + entry.pr_number + ' is open and waits on CI or a review.'
     : 'The tracker marks this issue in review, but no open PR is linked.';
   if (stage === 'needs') return (entry.reason || 'It needs you') + (entry.pr_number ? ' (PR #' + entry.pr_number + ').' : '.');
-  if (stage === 'yours') return 'Agents skip it: ' + (entry.reason || 'no agent label yet') + '.';
+  if (stage === 'interactive' || stage === 'human' || stage === 'unsorted') {
+    var note = blockerNote(entry);
+    return 'Agents skip it: ' + (entry.reason || 'no agent label yet') + '.' + (note ? ' ' + note + '.' : '');
+  }
   if (stage === 'blocked') {
     var open = (entry.depends_on || []).map(function(n) { return '#' + n; }).join(', ');
     return open ? 'It waits for ' + open + ' to close.' : 'It is on hold, or it waits for something this board cannot show.';
@@ -231,6 +234,7 @@ function _render() {
   var stage = known ? known.stage : '';
   var parts = known ? cardParts(entry, stage) : { buttons: '' };
   var waits = entry.depends_on || [];
+  var external = entry.external_blockers || [];
   var direct = entry.dependents || [];
   var total = downstreamOf().size;
   var pr = entry.pr;
@@ -245,6 +249,7 @@ function _render() {
   // Empty for a PR with no issue and no run yet, which then shows no Context heading at all.
   var context = _kv([
     ['Milestone', prOnly ? '' : (entry.milestone ? _tag(entry.milestone) : '<span class="text-gray-500">None</span>')],
+    ['Lane', entry.lane_label ? _tag(entry.lane_label) : ''],
     ['Agent fit', entry.mode ? _tag(entry.mode.replace(/_/g, ' ')) : ''],
     // Another login owns it (#1594): a note only, its actions run as this install's own account.
     ['Owned by', entry.owner ? '<span class="break-words">' + escapeHtml(entry.owner) + _actsAs() + '</span>' : ''],
@@ -276,8 +281,10 @@ function _render() {
         '<span>' + escapeHtml(_why(entry, stage)) + '</span></p>') +
       (prOnly ? '' : _section('Priority', '<div id="work-drawer-priority"></div>') +
         _section('Waits for',
-          waits.map(function(n) { return _depRow(board, index, n); }).join('') || '<p class="text-xs text-gray-500">Nothing open.</p>',
-          _count(waits.length, 'sova-work-chip-up')) +
+          waits.map(function(n) { return _depRow(board, index, n); }).concat(external.map(function(ref) {
+            return '<p class="text-sm text-gray-300 px-1.5 py-1 break-words">' + escapeHtml(ref) + '</p>';
+          })).join('') || '<p class="text-xs text-gray-500">Nothing open.</p>',
+          _count(waits.length + external.length, 'sova-work-chip-up')) +
         _section('Unblocks',
           direct.map(function(n) { return _depRow(board, index, n); }).join('') || '<p class="text-xs text-gray-500">Nothing waits for it.</p>',
           _count(direct.length, 'sova-work-chip-unblocks') +

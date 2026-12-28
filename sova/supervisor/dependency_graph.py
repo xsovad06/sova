@@ -26,6 +26,8 @@ from sova.supervisor.suitability import (
     Suitability,
     SuitabilityMode,
     assess_suitability,
+    issue_lane,
+    lane_payload,
     unsatisfied_dependencies,
 )
 from sova.utils.log_dedup import warn_once
@@ -434,6 +436,9 @@ class DependencyGraph:
         ``{source: "dependency", value: N}`` reason per open blocker appended to the serialized
         ``suitability.reasons`` (the classifier reports only the hold), so the drawer shows both.
 
+        ``lane`` and ``lane_label`` come from ``issue_lane()``, which leaves dependencies out: a ``blocked`` node can
+        have a lane, and both are ``None`` on a node without one.
+
         Recomputes validate(), get_ready_tasks(), and get_parallel_groups()
         on every call.  Avoid calling repeatedly on the same graph instance;
         cache the result if multiple reads are needed.
@@ -517,6 +522,7 @@ class DependencyGraph:
                 "is_human_only": task_is_human_only,
                 "is_interactive_recommended": task_is_interactive and not task_is_human_only,
                 "suitability": suitability_payload,
+                **lane_payload(issue_lane(task)),
             }
             if pr_info:
                 node["pr_number"] = pr_info.get("pr_number")

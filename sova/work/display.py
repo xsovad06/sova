@@ -116,6 +116,14 @@ TASK_ONLY_STATES: dict[str, Display] = {
     "on_qa": Display("On QA", "peach"),
 }
 
+# The lane an open issue belongs in, by its SuitabilityMode value (sova.supervisor.suitability.issue_lane): who finishes
+# it. A mode with no entry is no lane.
+LANE_LABELS: dict[str, str] = {
+    "autonomous": "SOVA work",
+    "interactive": "Interactive",
+    "human": "Human only",
+}
+
 # WorkStage values: the Work board's columns.
 WORK_STAGES: dict[str, Display] = {
     "next": Display("Up next", "blue"),
@@ -123,7 +131,9 @@ WORK_STAGES: dict[str, Display] = {
     "running": Display("Running", "yellow"),
     "review": Display("In review", "purple"),
     "needs": Display("Needs you", "peach"),
-    "yours": Display("Your own work", "gray"),
+    "interactive": Display(LANE_LABELS["interactive"], "teal"),
+    "human": Display(LANE_LABELS["human"], "gray-dim"),
+    "unsorted": Display("Not sorted", "gray"),
     "blocked": Display("Blocked", "gray-dim"),
     "done": Display("Done today", "green"),
 }

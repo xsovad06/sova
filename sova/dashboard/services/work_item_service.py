@@ -23,7 +23,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
-from sova.adapters.base import Task
+from sova.adapters.base import Task, TaskState
 from sova.adapters.priority import Priority
 from sova.config.loader import load_config
 from sova.core.ownership import assignees_are_logins, issue_owned_by_other, pr_owned_by_other
@@ -33,6 +33,8 @@ from sova.git.pr import PROpenState, pr_open_state_from_list
 from sova.supervisor.suitability import (
     RankedTask,
     assess_suitability,
+    issue_lane,
+    lane_payload,
     rank_and_count_next_tasks,
     rank_next_tasks,
     suitability_payload,
@@ -535,14 +537,32 @@ async def load_ranking_graph(project_dir: Path | None, milestone: str = "") -> D
     return await asyncio.shield(_shared_graph_build(key))
 
 
-def _classify_queue_item(task: dict, graph: DependencyGraph | None) -> dict:
-    """Classify a queue task from the dependency graph's own snapshot of it.
+def _classified_task(task: dict, graph: DependencyGraph | None) -> Task:
+    """The ``Task`` a queue task is classified from: the dependency graph's own, else one with the queue's labels.
 
-    The graph's ``Task`` is preferred so labels, state and dependencies come from
-    one snapshot with the graph node, even while the queue cache (120s) and the
-    graph cache (180s) briefly disagree. Without a graph, or for an issue the graph
-    lacks, the classifier fails closed to ``blocked`` rather than guessing ``autonomous``;
-    label-driven modes (epic, human, on-hold) still take precedence.
+    The graph's is preferred so labels, state and dependencies come from one snapshot with the graph node, even
+    while the queue cache (120s) and the graph cache (180s) briefly disagree.
+    """
+    issue = str(task["issue"])
+    number = _parse_issue_number(issue)
+    known = graph.get_task(number) if graph is not None and number is not None else None
+    if known is not None:
+        return known
+    state = task.get("state")
+    return Task(
+        # The parsed number, so "#4" reads as the issue it names rather than as a non-numeric id.
+        id=str(number) if number is not None else issue,
+        title=task.get("title", ""),
+        state=TaskState(state) if state in list(TaskState) else TaskState.BACKLOG,
+        labels=list(task.get("labels", [])),
+    )
+
+
+def _classify_queue_item(task: dict, graph: DependencyGraph | None, classified: Task | None = None) -> dict:
+    """Classify a queue task from the dependency graph's own snapshot of it (``_classified_task()``).
+
+    Without a graph, or for an issue the graph lacks, the classifier fails closed to ``blocked``
+    rather than guessing ``autonomous``; label-driven modes (epic, human, on-hold) still take precedence.
 
     The classifier reports both gaps as ``{"source": "graph", "value": "unavailable"}``. This
     function, which alone knows whether a graph exists, refines the case of a graph that was
@@ -551,17 +571,10 @@ def _classify_queue_item(task: dict, graph: DependencyGraph | None) -> dict:
     from a gap in a healthy graph. The build lists every open issue on its own, so an open
     issue is normally a node and ``missing`` clears on the next rebuild.
     """
-    issue = str(task["issue"])
-    number = _parse_issue_number(issue)
-    classified = graph.get_task(number) if graph is not None and number is not None else None
-    graph_lacks_issue = classified is None and graph is not None and number is not None
+    number = _parse_issue_number(str(task["issue"]))
+    graph_lacks_issue = graph is not None and number is not None and not graph.has_task(number)
     if classified is None:
-        # The parsed number, so "#4" reads as the issue it names rather than as a non-numeric id.
-        classified = Task(
-            id=str(number) if number is not None else issue,
-            title=task.get("title", ""),
-            labels=list(task.get("labels", [])),
-        )
+        classified = _classified_task(task, graph)
     payload = suitability_payload(assess_suitability(classified, graph))
     if graph_lacks_issue and payload["reasons"] == [{"source": "graph", "value": "unavailable"}]:
         payload["reasons"] = [{"source": "graph", "value": "missing"}]
@@ -884,6 +897,8 @@ def _append_standalone_pr_items(
         jira_key = str(item.get("jira_key") or "").strip().upper()
         if task is None and is_jira and jira_tickets and jira_key:
             task = jira_tickets.get(jira_key)
+        if task is not None:
+            item.update(lane_payload(issue_lane(task)))
         if task is not None and is_jira:
             item.update(
                 title=task.title,
@@ -1079,26 +1094,31 @@ async def get_work_items(project_dir: Path | None = None) -> WorkItemsPayload:
     linked_issue_numbers: set[str] = set()
     for task in queue:
         issue_num = str(task["issue"])
+        classified = _classified_task(task, graph)
         pr_data = prs_by_issue.get(issue_num)
         if pr_data:
             linked_issue_numbers.add(issue_num)
-        items.append(
-            _build_task_item(
-                task,
-                pr_data,
-                running_by_issue.get(issue_num),
-                handoffs_by_issue.get(issue_num),
-                sova_verdict=verdicts_by_issue.get(issue_num) if pr_data else None,
-                external_reviews_enabled=settings.external_reviews_enabled,
-                max_address_cycles=settings.max_address_cycles,
-                final_fix_pass_max_lines=settings.final_fix_pass_max_lines,
-                suitability=_classify_queue_item(task, graph),
-                open_pr_numbers=open_pr_numbers,
-                github_user=settings.owner_check_user,
-                compare_assignees=settings.compare_assignees,
-                linked_by_open_pr=issue_num in issues_with_open_pr,
-            )
+        item = _build_task_item(
+            task,
+            pr_data,
+            running_by_issue.get(issue_num),
+            handoffs_by_issue.get(issue_num),
+            sova_verdict=verdicts_by_issue.get(issue_num) if pr_data else None,
+            external_reviews_enabled=settings.external_reviews_enabled,
+            max_address_cycles=settings.max_address_cycles,
+            final_fix_pass_max_lines=settings.final_fix_pass_max_lines,
+            suitability=_classify_queue_item(task, graph, classified),
+            open_pr_numbers=open_pr_numbers,
+            github_user=settings.owner_check_user,
+            compare_assignees=settings.compare_assignees,
+            linked_by_open_pr=issue_num in issues_with_open_pr,
         )
+        by_label = assess_suitability(classified, consider_dependencies=False)
+        item.update(
+            label_suitability=suitability_payload(by_label),
+            **lane_payload(issue_lane(classified, by_label)),
+        )
+        items.append(item)
 
     jira_tickets = await _lookup_outside_queue_tickets(cfg, prs, queue, graph)
     _append_standalone_pr_items(
@@ -1609,6 +1629,10 @@ def _build_item(**kwargs: object) -> dict:
         "updated_at": kwargs.get("updated_at", ""),
         # None for a standalone PR item: there is no issue to classify.
         "suitability": kwargs.get("suitability"),
+        # Both set by the caller that knows the issue's Task. `label_suitability` (the classification with dependencies
+        # left out) is set for queue items only: a PR item outside the queue gets a lane and keeps None here.
+        "label_suitability": None,
+        **lane_payload(None),
         # The other login(s) owning the item, "" when it is writable: the page shows it read-only (#1594).
         "owner": owner,
     }

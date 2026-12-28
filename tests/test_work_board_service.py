@@ -17,7 +17,8 @@ from sova.dashboard.services import work_board_service as board
 from sova.dashboard.services.work_item_service import rank_graph_entries
 from sova.runs.validation import check_developer_state
 from sova.supervisor.dependency_graph import DependencyGraph
-from sova.supervisor.suitability import SuitabilityMode, assess_suitability
+from sova.supervisor.suitability import CROSS_REPO_BLOCKER, SuitabilityMode, assess_suitability
+from sova.work.display import LANE_LABELS
 from sova.work.state import WorkItemState, get_actions
 
 PROJECT = Path("/tmp/board-test-project")
@@ -65,7 +66,12 @@ def _item(
     pr_details: dict | None = None,
     running_agent: dict | None = None,
     blocked_by: list[int] | None = None,
+    label_mode: str | None = None,
+    label_reasons: list[dict] | None = None,
 ) -> dict:
+    """A work item. ``label_mode`` and ``label_reasons`` (default: the same) are its classification without
+    dependencies, for an issue whose ``mode`` an open dependency makes ``blocked``."""
+    label_mode = label_mode or mode
     return {
         "issue_number": str(number) if number is not None else None,
         "pr_number": pr_number,
@@ -77,6 +83,10 @@ def _item(
         "suitability": None
         if mode is None
         else {"mode": mode, "reasons": reasons or [], "blocked_by": blocked_by or []},
+        "label_suitability": None
+        if mode is None
+        else {"mode": label_mode, "reasons": (reasons or []) if label_reasons is None else label_reasons},
+        "lane": label_mode if label_mode in LANE_LABELS else None,
         "pr_details": pr_details,
         "running_agent": running_agent,
     }
@@ -177,7 +187,18 @@ def _numbers(entries: list[dict]) -> list[int | None]:
     return [e["number"] for e in entries]
 
 
-COLUMNS = ("up_next", "queued", "running", "review", "needs", "yours", "blocked", "done_today")
+COLUMNS = (
+    "up_next",
+    "queued",
+    "running",
+    "review",
+    "needs",
+    "interactive",
+    "human",
+    "unsorted",
+    "blocked",
+    "done_today",
+)
 
 
 class TestColumns:
@@ -266,35 +287,41 @@ class TestColumns:
             _item(7, "triaged", mode="blocked", blocked_by=[1]),
             _item(8, "triaged", mode="unclassified"),
             _item(9, "triaged", mode="blocked", run_status="failed"),
+            _item(10, "triaged", mode="human"),
+            _item(11, "triaged", mode="interactive"),
+            _item(12, "triaged", mode="blocked", label_mode="interactive", blocked_by=[1]),
+            _item(13, "triaged", mode="blocked", label_mode="unclassified", blocked_by=[1]),
         ]
-        tasks = [_task(n) for n in range(1, 10)]
+        tasks = [_task(n) for n in range(1, 14)]
         with _sources(items=items, tasks=tasks, queue=[2]):
             result = await board.build_board(PROJECT)
 
         placed = [n for column in COLUMNS for n in _numbers(result[column])]
-        assert sorted(placed) == list(range(1, 10))
+        assert sorted(placed) == list(range(1, 14))
         assert len(placed) == len(set(placed))
         assert _numbers(result["up_next"]) == [1]
         assert _numbers(result["queued"]) == [2]
         assert _numbers(result["running"]) == [3]
         assert _numbers(result["review"]) == [4]
         assert _numbers(result["needs"]) == [5, 9]
-        assert _numbers(result["yours"]) == [6, 8]
+        assert _numbers(result["interactive"]) == [11, 12]
+        assert _numbers(result["human"]) == [10]
+        assert _numbers(result["unsorted"]) == [6, 8, 13]
         assert _numbers(result["blocked"]) == [7]
         for column in COLUMNS[:-1]:
             for entry in result[column]:
                 assert entry["stage"] == ("next" if column == "up_next" else column)
                 assert entry["state_label"]
                 assert entry["state_color"]
-        assert result["stages"] == ["next", "queued", "running", "review", "needs", "yours", "blocked", "done"]
+        assert result["stages"] == ["next", *COLUMNS[1:-1], "done"]
 
-    async def test_unclassified_and_blocked_appears_once_as_yours(self) -> None:
+    async def test_unclassified_and_blocked_appears_once_as_unsorted(self) -> None:
         items = [_item(1, "triaged", mode="unclassified", blocked_by=[2])]
         with _sources(items=items, tasks=[_task(1, labels=()), _task(2, state=TaskState.DONE)], queue=[1]):
             result = await board.build_board(PROJECT)
 
         assert [n for c in COLUMNS for n in _numbers(result[c])] == [1]
-        assert _numbers(result["yours"]) == [1]
+        assert _numbers(result["unsorted"]) == [1]
 
     async def test_running_review_and_needs_entries_carry_their_details(self) -> None:
         items = [
@@ -343,8 +370,8 @@ class TestColumns:
             3,
         )
         assert [(e["number"], e["kind"]) for e in result["needs"]] == [(5, "merge"), (6, "spec"), (7, "failed_run")]
-        assert result["yours"][0]["reason"] == "agent:human-only"
-        assert result["yours"][0]["reason_source"] == "label"
+        assert result["human"][0]["reason"] == "agent:human-only"
+        assert result["human"][0]["reason_source"] == "label"
 
     async def test_running_entries_carry_the_runs_pipeline_variant(self) -> None:
         items = [
@@ -369,6 +396,158 @@ class TestColumns:
 
         assert result["needs"][0]["number"] is None
         assert result["needs"][0]["pr_number"] == 77
+
+
+class TestLanes:
+    """The three lane groups inside Needs you (#1798)."""
+
+    async def test_a_blocked_interactive_issue_names_its_open_blockers_and_keeps_its_command(self) -> None:
+        item = _item(
+            1,
+            "triaged",
+            mode="blocked",
+            label_mode="interactive",
+            reasons=[{"source": "dependency", "value": 12}, {"source": "dependency", "value": 15}],
+            label_reasons=[{"source": "local_assessment", "value": "interactive_recommended"}],
+            blocked_by=[12, 15],
+        )
+        with _sources(items=[item], tasks=[_task(1)]):
+            [entry] = (await board.build_board(PROJECT))["interactive"]
+
+        assert entry["blocked_by"] == [12, 15]
+        assert (entry["reason"], entry["reason_source"]) == ("interactive_recommended", "local_assessment"), (
+            "what the classifier found, never the blockers nor an assumed label"
+        )
+        assert entry["session_command"] == 'claude "/develop-full 1"'
+
+    async def test_an_interactive_issue_names_a_blocker_in_another_repository(self) -> None:
+        reasons = [{"source": "graph", "value": f"{CROSS_REPO_BLOCKER} other/repo#2"}]
+        item = _item(1, "triaged", mode="blocked", label_mode="interactive", reasons=reasons)
+        with _sources(items=[item], tasks=[_task(1)]):
+            [entry] = (await board.build_board(PROJECT))["interactive"]
+
+        assert (entry["blocked_by"], entry["external_blockers"]) == ([], ["other/repo#2"])
+
+    async def test_a_human_lane_wins_over_a_lagging_queue_state(self) -> None:
+        item = {**_item(1, "triaged", mode="interactive"), "lane": "human"}
+        with _sources(items=[item], tasks=[_task(1, state=TaskState.HUMAN_ONLY)]):
+            result = await board.build_board(PROJECT)
+
+        assert result["interactive"] == []
+        assert [entry["number"] for entry in result["human"]] == [1]
+
+    async def test_a_blocked_unlabeled_issue_is_not_sorted_and_names_its_open_blockers(self) -> None:
+        item = _item(
+            1,
+            "triaged",
+            mode="blocked",
+            label_mode="unclassified",
+            reasons=[{"source": "dependency", "value": 12}],
+            label_reasons=[],
+            blocked_by=[12],
+        )
+        with _sources(items=[item], tasks=[_task(1, labels=())]):
+            result = await board.build_board(PROJECT)
+
+        [entry] = result["unsorted"]
+        assert result["blocked"] == []
+        assert (entry["reason"], entry["reason_source"], entry["blocked_by"]) == ("unclassified", "suitability", [12])
+        assert entry["start"] is None, "the researcher stays withheld while it waits"
+        assert "session_command" not in entry
+
+    async def test_the_human_only_state_alone_names_the_state(self) -> None:
+        item = _item(1, "human_only", mode="blocked", label_mode="unclassified", blocked_by=[12])
+        with _sources(items=[item], tasks=[_task(1, state=TaskState.HUMAN_ONLY, labels=())]):
+            [entry] = (await board.build_board(PROJECT))["human"]
+
+        assert (entry["reason"], entry["reason_source"]) == ("human_only", "state")
+
+    @pytest.mark.parametrize(
+        ("column", "overrides"),
+        [
+            pytest.param("needs", {"state": "triaged", "run_status": "failed"}, id="failed-run"),
+            pytest.param("needs", {"state": "spec_review"}, id="spec"),
+            pytest.param("running", {"state": "in_progress"}, id="in-progress-with-no-run"),
+        ],
+    )
+    async def test_a_blocked_interactive_issue_keeps_its_command_in_another_column(
+        self, column: str, overrides: dict
+    ) -> None:
+        item = _item(1, **overrides, mode="blocked", label_mode="interactive", blocked_by=[12])
+        with _sources(items=[item], tasks=[_task(1)]):
+            [entry] = (await board.build_board(PROJECT))[column]
+
+        assert (entry["start"], entry["session_command"]) == (None, 'claude "/develop-full 1"')
+
+    async def test_a_blocked_interactive_issue_keeps_its_command_hidden_and_in_the_search(self) -> None:
+        tasks = [
+            _task(1, labels=("agent:interactive-recommended",), body="## Dependencies\n- #2\n"),
+            _task(2),
+        ]
+        with _sources(tasks=tasks, hidden=[1]):
+            [hidden] = (await board.build_board(PROJECT))["hidden"]
+            [found] = (await board.search_issues(PROJECT, "1"))["results"]
+
+        for entry in (hidden, found):
+            assert (entry["mode"], entry["session_command"]) == ("blocked", 'claude "/develop-full 1"')
+
+    @pytest.mark.parametrize(
+        ("column", "overrides"),
+        [
+            pytest.param("running", {"state": "agent_running", "running_agent": {"run_id": 7}}, id="running-agent"),
+            pytest.param("review", {"state": "pr_ci_running", "pr_number": 40}, id="open-pr"),
+            pytest.param("needs", {"state": "triaged", "run_status": "failed"}, id="failed-run"),
+        ],
+    )
+    async def test_an_interactive_issue_in_another_column_gets_no_blocker_note(
+        self, column: str, overrides: dict
+    ) -> None:
+        item = _item(1, **overrides, mode="blocked", label_mode="interactive", blocked_by=[12])
+        with _sources(items=[item], tasks=[_task(1)]):
+            [entry] = (await board.build_board(PROJECT))[column]
+
+        assert "blocked_by" not in entry
+
+    @pytest.mark.parametrize(
+        ("labels", "column", "blocked_by"),
+        [
+            pytest.param(("agent:interactive-recommended",), "interactive", [2], id="interactive"),
+            pytest.param(("agent:ready",), "queued", None, id="autonomous-stays-queued"),
+            pytest.param(("agent:interactive-recommended", "agent:on-hold"), "queued", None, id="on-hold-stays-queued"),
+            pytest.param(("type: epic",), "unsorted", [], id="epic"),
+            pytest.param((), "unsorted", [2], id="unlabeled"),
+        ],
+    )
+    async def test_a_queued_issue_the_work_items_lack_follows_its_lane_while_it_waits(
+        self, labels: tuple[str, ...], column: str, blocked_by: list[int] | None
+    ) -> None:
+        tasks = [_task(1, labels=labels, body="## Dependencies\n- #2\n"), _task(2)]
+        with _sources(tasks=tasks, queue=[1]):
+            result = await board.build_board(PROJECT)
+
+        [entry] = result[column]
+        assert entry["number"] == 1
+        assert entry.get("blocked_by") == blocked_by
+        assert ("session_command" in entry) is (column == "interactive")
+
+    @pytest.mark.parametrize(
+        ("owner", "assignee", "expected"),
+        [
+            ("all", "someone", ("needs", "collapsed")),
+            ("mine", "me", ("needs", "collapsed")),
+            ("mine", "someone", (None, None)),
+        ],
+    )
+    async def test_not_sorted_has_a_place_only_while_the_view_has_a_card_for_it(
+        self, owner: str, assignee: str, expected: tuple[str | None, str | None]
+    ) -> None:
+        item = {**_item(1, "backlog", mode="unclassified"), "assignees": [assignee]}
+        with _sources(items=[item], tasks=[_task(1, labels=())], github_user="me"):
+            result = await board.build_board(PROJECT, owner=owner)
+
+        row = next(c for c in result["columns"] if c["stage"] == "unsorted")
+        placement = row["column"], row["group"]
+        assert placement == expected
 
 
 class TestUpNext:
@@ -608,7 +787,7 @@ class TestQueue:
 
         assert result["queued"] == []
         assert _numbers(result["running"]) == [7]
-        assert _numbers(result["yours"]) == [8]
+        assert _numbers(result["human"]) == [8]
         assert result["running"][0]["stage"] == "running"
 
     async def test_the_adapter_of_a_queue_lookup_is_closed_after_a_failed_lookup(self) -> None:
@@ -907,7 +1086,7 @@ class TestPartOfMerges:
         assert [(e["number"], e["pr_number"], e["url"]) for e in result["done_today"]] == [
             (None, 50, "https://example.test/pull/50")
         ]
-        assert _numbers(result["needs"] + result["review"] + result["yours"]) == [5]
+        assert _numbers(result["needs"] + result["review"]) == [5]
 
     async def test_an_open_issue_with_no_open_pr_is_not_claimed_by_done(self) -> None:
         with _sources(items=[_item(5)], tasks=[_task(5)], done_today=[_merged_entry(5, 50)]):
@@ -1207,9 +1386,12 @@ class TestEntryDetails:
     def test_a_stale_in_review_label_needs_the_user(self, state: str) -> None:
         assert board._reason_for_needs(state)[0] == "stale_label"
 
-    def test_a_human_only_state_is_yours_even_with_an_autonomous_mode(self) -> None:
+    def test_a_human_only_state_is_the_reason_when_the_mode_is_another(self) -> None:
         item = _item(1, "human_only", mode="autonomous")
-        assert board._reason_for_yours(item) == {"reason": "human_only", "reason_source": "state"}
+        assert board._reason_no_agent(item, board.WorkStage.HUMAN) == {
+            "reason": "human_only",
+            "reason_source": "state",
+        }
 
     @pytest.mark.parametrize("raw", [None, "", "not a time"])
     def test_an_unreadable_merge_time_is_none(self, raw: str | None) -> None:
@@ -1418,7 +1600,7 @@ class TestLaunchesByMode:
 
         assert (entry["start"], entry["session_command"]) == (None, 'claude "/develop-full 1"')
 
-    async def test_a_launch_that_stays_brings_no_session_command(self) -> None:
+    async def test_a_launch_that_stays_brings_no_session_command_of_its_own(self) -> None:
         tasks = [_task(1, state=TaskState.BACKLOG, labels=("agent:interactive-recommended",))]
         with _sources(tasks=tasks, queue=[1]):
             queued = _entry(await board.build_board(PROJECT), 1)
@@ -1426,7 +1608,17 @@ class TestLaunchesByMode:
 
         for entry in (queued, found):
             assert entry["start"]["handler_args"]["role"] == "triage"
-            assert "session_command" not in entry
+        assert "session_command" not in found
+        assert queued["session_command"] == 'claude "/develop-full 1"', "every card in Interactive has the command"
+
+    async def test_an_unlabeled_issue_gets_no_session_command(self) -> None:
+        tasks = [_task(1, state=TaskState.BACKLOG, labels=())]
+        with _sources(tasks=tasks, queue=[1]):
+            queued = _entry(await board.build_board(PROJECT), 1)
+            [found] = (await board.search_issues(PROJECT, "1"))["results"]
+
+        for entry in (queued, found):
+            assert not entry.get("session_command")
 
     async def test_a_hidden_interactive_work_item_gets_the_session_command(self) -> None:
         items = [_action_item(1, "triaged", "interactive")]
@@ -1435,19 +1627,19 @@ class TestLaunchesByMode:
 
         assert (entry["start"], entry["session_command"]) == (None, 'claude "/develop-full 1"')
 
-    async def test_a_queued_interactive_work_item_is_yours_with_the_session_command(self) -> None:
+    async def test_a_queued_interactive_work_item_keeps_the_session_command(self) -> None:
         items = [_action_item(1, "triaged", "interactive")]
         with _sources(items=items, tasks=[_task(1)], queue=[1]):
             result = await board.build_board(PROJECT)
 
         assert result["queued"] == []
-        assert result["yours"][0]["session_command"] == 'claude "/develop-full 1"'
+        assert result["interactive"][0]["session_command"] == 'claude "/develop-full 1"'
 
     async def test_a_jira_work_item_is_named_by_its_full_key(self) -> None:
         item = _action_item(1, "triaged", "interactive")
         item["jira_key"] = "ARVAC-1"
         with _sources(items=[item], tasks=[_task(1, jira_key="ARVAC-1")]):
-            [entry] = (await board.build_board(PROJECT))["yours"]
+            [entry] = (await board.build_board(PROJECT))["interactive"]
 
         assert entry["session_command"] == 'claude "/develop-full ARVAC-1"'
 

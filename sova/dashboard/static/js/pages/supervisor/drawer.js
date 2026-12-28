@@ -4,7 +4,7 @@
 import { registerActions } from '../../components/actions.js';
 import { githubRepo } from './context.js';
 import { loadGraph } from './graph.js';
-import { drawerModeBadges, drawerQueueHtml } from './graph-model.js';
+import { drawerLaneBadge, drawerModeBadges, drawerQueueHtml } from './graph-model.js';
 
 function _fmtElapsed(secs) {
   if (secs < 60) return secs + 's';
@@ -43,7 +43,7 @@ export function showDrawer(node) {
   }
 
   // Agent/handoff/last-run status badges (priority: agent > handoff > last-run)
-  let statusBadges = drawerModeBadges(node);
+  let statusBadges = drawerLaneBadge(node) + drawerModeBadges(node);
   if (node.agent_running) {
     const agentLink = node.agent_run_id != null ? `<a href="${esc(pageUrl(`/work/${encodeURIComponent(node.agent_run_id)}`))}" class="hover:underline">` : '';
     const agentLinkEnd = node.agent_run_id != null ? '</a>' : '';
