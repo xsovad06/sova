@@ -474,6 +474,8 @@ class PRFacts:
     external_reviews_enabled: bool
     address_cycles: int  # completed address-review runs for this PR (0 when no PR exists yet)
     max_address_cycles: int  # pipeline.max_address_review_cycles; 0 means unlimited
+    # Those of address_cycles that are the pre-push review's own while no review is on the PR yet (else 0).
+    pre_push_cycles: int = 0
     # True when resolve_sova_verdict() could not fetch the review history at all (GitHub
     # unreachable), distinct from "no review yet": address_cycles is meaningless (defaults
     # to 0) in this case, so review_budget_exhausted must fail closed on this flag the same
@@ -514,6 +516,16 @@ class Resolution:
     # unmet merge preconditions at resolution time (empty when none, or when there's no PR);
     # attached to the secondary Integrate action so the dashboard's confirm dialog can list them
     merge_blockers: tuple[str, ...] = ()
+
+
+def _budget_exhausted(facts: PRFacts) -> bool:
+    """True when the PR's address cycles used the budget up. The pre-push review's own cycle counts only once a
+    review is on the PR: Integrate would otherwise merge code no review on the PR approved."""
+    if facts.max_address_cycles <= 0:
+        return False
+    if facts.review_history_truncated:
+        return True
+    return facts.address_cycles - facts.pre_push_cycles >= facts.max_address_cycles
 
 
 def _verdict_is_stale(facts: PRFacts) -> bool:
@@ -758,9 +770,7 @@ def resolve_next_action(facts: PRFacts) -> Resolution:
         return resolved(WorkItemState.PR_AWAITING_REVIEW, None)
 
     chain.append("review_budget_exhausted")
-    if facts.max_address_cycles > 0 and (
-        facts.review_history_truncated or facts.address_cycles >= facts.max_address_cycles
-    ):
+    if _budget_exhausted(facts):
         # #1358 outranks the budget's Integrate: /integrate-pr refuses while a bot's change request stands, so
         # an exhausted PR waits for the bot's re-review first and offers Integrate once it lands.
         if facts.bot_rereview_pending:
@@ -903,8 +913,10 @@ def _fact_review_budget_exhausted(facts: PRFacts) -> str:
         return "address-review budget is unlimited"
     if facts.review_history_truncated:
         return "address-review history is longer than the 100-review window: budget treated as exhausted"
-    if facts.address_cycles >= facts.max_address_cycles:
+    if _budget_exhausted(facts):
         return f"address-review budget exhausted ({facts.address_cycles}/{facts.max_address_cycles} cycles)"
+    if facts.pre_push_cycles and facts.address_cycles >= facts.max_address_cycles:
+        return "the pre-push review's cycle does not count before the first PR review, which still runs"
     return f"address-review budget not exhausted ({facts.address_cycles}/{facts.max_address_cycles} cycles)"
 
 
@@ -1097,6 +1109,7 @@ def build_pr_facts(
         # is not obliged to carry one.
         address_cycles=verdict.get("address_cycles", 0),
         max_address_cycles=max_address_cycles,
+        pre_push_cycles=verdict.get("pre_push_cycles", 0),
         review_history_unresolved=bool(verdict.get(UNRESOLVED_KEY, False)),
         review_history_truncated=bool(verdict.get(TRUNCATED_KEY, False)),
         sova_review_incomplete=bool(verdict.get("review_incomplete", False)) if has_review else False,

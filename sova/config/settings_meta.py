@@ -381,7 +381,7 @@ REGISTRY: list[SettingMeta] = [
         "Step timeout, legacy (s)",
         "Legacy flat step timeout. Superseded by the per-tier fields below for pipeline step hard "
         "timeouts; still used by steps that invoke the LLM outside the engine timeout (research, "
-        "spec, self-review). Independent of the per-tier fields; not inherited by them (must be > 0)",
+        "spec, address-review). Independent of the per-tier fields; not inherited by them (must be > 0)",
         "agent",
         "number",
     ),
@@ -1182,7 +1182,7 @@ REGISTRY: list[SettingMeta] = [
         "roles.developer_runtime_model",
         "Developer runtime model",
         "Model the coding agent runs for every developer step that edits code (develop, "
-        "simplify, review, fix loops), picked from the active runtime's own catalog. Overrides "
+        "address-review, fix loops), picked from the active runtime's own catalog. Overrides "
         "Developer model and per-step routing for those steps only; summaries and other text "
         "calls keep their routing. Empty means no pin. Hidden for a runtime that does not "
         "support choosing a model (e.g. Codex)",

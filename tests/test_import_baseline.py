@@ -27,7 +27,6 @@ EXPECTED_BASELINE = frozenset(
         "sova.config.loader -> sova.llm.keyring_store",
         "sova.config.root -> sova.llm.provider",
         "sova.core.dag -> sova.runs.lifecycle",
-        "sova.core.steps.address_review -> sova.roles.reviewer",
         "sova.core.steps.create_pr -> sova.supervisor.coderabbit_quota",
         "sova.core.steps.create_pr -> sova.supervisor.pr_throttle",
         "sova.dashboard.app -> sova.cli.commands.project",

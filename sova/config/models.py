@@ -6,14 +6,22 @@ import ipaddress
 import json
 import re
 from decimal import Decimal
+from functools import lru_cache
 from typing import Annotated, ClassVar, Literal
 from urllib.parse import urlparse
 
 from pydantic import Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from sova.utils.logging import get_logger
+
+log = get_logger(component="config.models")
+
 # The Claude CLI's moving aliases; a setting that must name a pinned model rejects them.
 _BARE_CLAUDE_ALIASES = frozenset({"opus", "sonnet", "haiku"})
+
+# ``llm.routing`` keys of pipeline steps SOVA no longer has: a stored one is dropped, not an error.
+_RETIRED_ROUTES = frozenset({"simplify", "self_review"})
 
 # Shipped model defaults are explicit IDs, never one of the aliases above: an alias resolves to whatever the CLI
 # picks next, which a backend such as Vertex may not serve (.claude/rules/architecture.md, "Model Selection System").
@@ -21,6 +29,13 @@ _BARE_CLAUDE_ALIASES = frozenset({"opus", "sonnet", "haiku"})
 # maps each to the tier it replaced, so a project that never set the key keeps its Vertex or Bedrock candidate.
 DEFAULT_OPUS_MODEL = "claude-opus-5-6"
 DEFAULT_SONNET_MODEL = "claude-sonnet-5-6"
+
+
+@lru_cache(maxsize=None)
+def _warn_retired_routes(routes: tuple[str, ...]) -> None:
+    """Warn once per process: config is loaded many times in one run."""
+    log.warning("config.retired_routes_ignored", routes=list(routes))
+
 
 _VALID_TASK_STATES = frozenset(
     {
@@ -157,6 +172,14 @@ class LLMConfig(BaseSettings):
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_LLM_")
 
+    @field_validator("routing", mode="after")
+    @classmethod
+    def _drop_retired_routes(cls, value: dict[str, str]) -> dict[str, str]:
+        retired = sorted(value.keys() & _RETIRED_ROUTES)
+        if retired:
+            _warn_retired_routes(tuple(retired))
+        return {step: model for step, model in value.items() if step not in _RETIRED_ROUTES}
+
     @model_validator(mode="after")
     def _default_model_for_litellm(self) -> LLMConfig:
         """Ensure litellm provider always has an explicit model."""
@@ -187,9 +210,8 @@ class AgentConfig(BaseSettings):
     # Legacy flat timeout. No longer read by WorkflowEngine._step_timeout (see
     # step_timeout_normal/_complex below); still read directly by steps that
     # invoke the LLM outside the engine's hard timeout (research, spec,
-    # simplify, rearrange_commits, confidence_score, address_review) and by
-    # sova/mcp/tools.py. self_review sizes its /review call from the per-tier
-    # step deadline instead (issue #1716).
+    # rearrange_commits, confidence_score, address_review) and by
+    # sova/mcp/tools.py.
     step_timeout: int = Field(1800, gt=0)
     # Per-tier bases read by WorkflowEngine._step_timeout() for every step
     # except develop (see DevelopConfig.step_timeout_normal/_complex) and
@@ -315,7 +337,7 @@ class ReviewConfig(BaseSettings):
     # Findings at or above this severity block the verdict and start a fix
     # round; findings below it are advisory (recorded, never discarded, but
     # do not block approval). Default matches the existing _SEVERITY_MEDIUM
-    # boundary in _review_format.py, so only LOW (1-2) becomes advisory.
+    # boundary in core/review/formatting.py, so only LOW (1-2) becomes advisory.
     revise_severity: int = Field(3, ge=1, le=10)
     # Findings at or above this severity verdict as BLOCK rather than REVISE.
     # Default matches the existing _SEVERITY_CRITICAL boundary.
@@ -809,7 +831,8 @@ class PipelineConfig(BaseSettings):
 class PipelineDefinitions(BaseSettings):
     """User-overridable step pipeline definitions.
 
-    Step names must match sova.core.steps.STEP_REGISTRY keys. An empty list
+    Step names must match sova.core.steps.STEP_REGISTRY keys; a step an older
+    version had (RETIRED_STEPS) is dropped with a warning. An empty list
     falls back to the built-in hardcoded pipeline (defaults below mirror
     sova/core/steps/__init__.py; this module cannot import from sova.core to
     avoid a circular import, since sova.core.context imports this module).
@@ -832,19 +855,20 @@ class PipelineDefinitions(BaseSettings):
             "capture_baseline",
             "develop",
             "check_new_code",
-            "simplify",
-            "self_review",
             "check_new_code_rules",
             "commit",
             "validate",
+            "review",
+            "address_review",
+            "revalidate",
             "push",
             "create_pr",
+            "post_review_summary",
             "wait_for_external_reviews",
             "address_external_findings",
             "monitor_ci",
             "address_sonarcloud_findings",
             "confidence_score",
-            "extract_memory",
             "handoff_to_reviewer",
         ]
     )
@@ -861,11 +885,10 @@ class PipelineDefinitions(BaseSettings):
             "monitor_ci",
             "address_sonarcloud_findings",
             "resolve_external_reviews",
-            "extract_memory",
             "handoff_to_reviewer",
         ]
     )
-    researcher: list[str] = Field(default_factory=lambda: ["fetch_task", "research", "spec", "extract_memory"])
+    researcher: list[str] = Field(default_factory=lambda: ["fetch_task", "research", "spec"])
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="SOVA_PIPELINES_")
 

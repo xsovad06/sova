@@ -207,7 +207,7 @@ class TestNoStragglerPriorityTables:
     table instead of reading Priority. Excludes this module's own fixtures
     (the patterns above) and the registry itself, which legitimately defines
     the level names; review-finding severity ratings (reviewer.py,
-    _review_format.py, address_review.py) are a distinct 'severity' domain,
+    formatting.py, address_review.py) are a distinct 'severity' domain,
     not issue priority, and use their own int-scored shapes rather than
     this pattern.
     """

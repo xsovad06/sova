@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from sova.adapters.base import Task, TaskAdapter, TaskState
 from sova.config.models import ProjectConfig
 from sova.core.planning import PlanResult
+from sova.core.pre_push_review import PrePushReview
 from sova.llm.complexity import ComplexityTier
 from sova.llm.models import CostSource, combine_cost_sources
 
@@ -180,9 +181,6 @@ _PERSISTED_FINDING_KEYS = ("ref", "thread_id", "action", "needs_assessment", "as
 # Key in TaskRun.assessment_json holding the run's tier and its source ({"tier": ..., "source": ...}), for analysis;
 # a resume never reads it back, because AssessStep re-runs whenever the routing state is missing.
 COMPLEXITY_KEY = "complexity"
-# Key in TaskRun.assessment_json holding the HEAD a timed-out self-review's partial-work handoff left
-# ({"head": <sha>}), so a resume of that handoff knows the work it reviews again was green before the review.
-SELF_REVIEW_HANDOFF_KEY = "self_review_handoff"
 # Key in TaskRun.assessment_json holding ExecutionContext.test_failure_evidence: a resumed run skips develop.
 TEST_FAILURE_EVIDENCE_KEY = "test_failure_evidence"
 
@@ -261,6 +259,8 @@ class ExecutionContext:
     # Resume checkpoint (populated when --resume is used)
     resume_run_id: int | None = None
     completed_steps: frozenset[str] = field(default_factory=frozenset)
+    # The step the resumed run stopped at, which may be one this version no longer has (``resumed_steps()``).
+    resume_step: str = ""
 
     # Which step pipeline this run executes ("developer", "address_review",
     # "researcher", "planner"). Set by the role before the WorkflowEngine
@@ -280,20 +280,16 @@ class ExecutionContext:
     # MonitorCIStep uses this to check existing CI status instead of polling.
     no_new_commits: bool = False
 
-    # Set by DevelopStep when its check loop saw the project's check command pass (first try, after a fix
-    # cycle, or the agent's own recorded pass for the same worktree state). SelfReviewStep reads it to tell a
-    # timed-out review of green work, whose edits it hands off as partial work, from one with nothing validated.
-    develop_checks_passed: bool = False
-
     # Set by DevelopStep from its /develop report (check-fix rounds are told to change only source): how each
-    # test it added or changed was seen failing. SelfReviewStep and CreatePRStep pass it on, since a reviewer
+    # test it added or changed was seen failing. CreatePRStep writes it into the PR body, since a reviewer
     # reports a new test without such evidence.
     test_failure_evidence: str = ""
 
-    # Set by SelfReviewStep when a timed-out review handed its edits off as partial work: the HEAD that commit
-    # left. Persisted under SELF_REVIEW_HANDOFF_KEY, so the resumed run (which skips develop) takes the green
-    # check back only while the worktree is still at that HEAD, the state the operator checked and resumed.
-    self_review_handoff_head: str = ""
+    # The review ReviewStep made before the first push, with AddressReviewStep's decisions on it; None before the
+    # step ran and in every pipeline without it.
+    pre_push_review: PrePushReview | None = None
+    # HEAD when the pre-push hook last passed (ValidateStep), so RevalidateStep runs only when a fix moved it.
+    validated_head: str = ""
 
     # Set by a step cancelled by the engine's hard timeout that could not put the branch back where it found
     # it (RearrangeCommitsStep): the reason, which _preserve_partial_work_on_timeout() must not commit over.
@@ -345,6 +341,9 @@ class ExecutionContext:
     # Set by AddressReviewStep when the cycle drained the pending-docs queue, so the summary states a push that
     # carried deferred documentation only when it knows that.
     address_docs_drained: bool = False
+    # Set once the address cycle's own fix step finished: a developer run also completes an ``address_review`` step
+    # before its first push, and a resume must tell the two apart.
+    address_fix_done: bool = False
     # The agent's decision on each finding it was given ({ref, status, evidence, reply, fingerprint, followup,
     # checked_head, checked_tree}), validated by AddressReviewStep, and the entries it rejected (an unknown or
     # repeated ref, a bad status). ``checked_tree`` is the tree the agent's checked worktree became, so a later
@@ -763,6 +762,7 @@ class ExecutionContext:
             "decision_errors": list(self.address_decision_errors),
             "tree_changes": dict(self.address_tree_changes),
             "outcome": dict(self.address_outcome),
+            **({"fix_done": True} if self.address_fix_done else {}),
             **({"operator_refs": list(self.operator_assessed_refs)} if self.operator_assessed_refs is not None else {}),
             "findings": [
                 {
@@ -787,6 +787,7 @@ class ExecutionContext:
         self.address_summary_posted = state.get("summary_posted") is True
         self.address_cycle_id = str(state.get("cycle_id") or "")
         self.address_docs_drained = state.get("docs_drained") is True
+        self.address_fix_done = state.get("fix_done") is True
         self.addressed_review_thread_ids = (
             [t for t in thread_ids if isinstance(t, str)] if isinstance(thread_ids, list) else []
         )
@@ -807,6 +808,20 @@ class ExecutionContext:
         if isinstance(operator_refs, list):
             self.operator_assessed_refs = [r for r in operator_refs if isinstance(r, str)]
         self.address_cycle_recorded = True
+
+    def pre_push_state(self) -> dict | None:
+        """The pre-push review and the validated commit as ``TaskRun.assessment_json`` stores them, or None."""
+        if self.pre_push_review is None and not self.validated_head:
+            return None
+        review = self.pre_push_review.to_dict() if self.pre_push_review is not None else None
+        return {"review": review, "validated_head": self.validated_head}
+
+    def restore_pre_push(self, state: object) -> None:
+        """Load what ``pre_push_state()`` stored; a missing or malformed record leaves the context unset."""
+        if not isinstance(state, dict):
+            return
+        self.pre_push_review = PrePushReview.from_dict(state.get("review"))
+        self.validated_head = str(state.get("validated_head") or "")
 
     @property
     def working_dir(self) -> Path:

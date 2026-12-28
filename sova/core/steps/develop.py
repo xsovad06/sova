@@ -927,9 +927,8 @@ class DevelopStep(BaseStep):
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         log.info("step.develop", issue=ctx.issue_number, cwd=str(ctx.working_dir))
 
-        # A retried attempt that returns early must not carry the previous attempt's warning or pass into the handoff.
+        # A retried attempt that returns early must not carry the previous attempt's warning into the handoff.
         ctx.diff_size_warning = None
-        ctx.develop_checks_passed = False
         ctx.test_failure_evidence = ""
 
         await _ensure_task(ctx)
@@ -1066,7 +1065,6 @@ class DevelopStep(BaseStep):
             # trusted rather than re-verified. `reused` marks it in the log, and the summary below
             # carries the same wording into the StepResult, so this path can be audited.
             log.info("step.develop.checks_reused", check_cmd=check_cmd, reused=True)
-            ctx.develop_checks_passed = True
             return True, "checks passed (reused the recorded run)"
 
         # Initial check run
@@ -1078,7 +1076,6 @@ class DevelopStep(BaseStep):
             return False, check_run.stop_summary
         if check_result.success:
             log.info("step.develop.checks_passed_first_try")
-            ctx.develop_checks_passed = True
             await self._record_full_pass(ctx, check_cmd, pre_untracked)
             return True, "checks passed"
 
@@ -1124,7 +1121,6 @@ class DevelopStep(BaseStep):
                 return False, check_run.stop_summary
             if check_result.success:
                 log.info("step.develop.checks_passed_after_fix", cycles=cycle)
-                ctx.develop_checks_passed = True
                 await self._record_full_pass(ctx, check_cmd, pre_untracked)
                 return True, f"checks passed after {cycle} fix cycle(s)"
 

@@ -17,8 +17,23 @@ from sqlalchemy.exc import SQLAlchemyError
 from sova.core.agent_dispatch import dispatch_prompt
 from sova.core.context import ExecutionContext
 from sova.core.ownership import operator_started
+from sova.core.pre_push_review import PrePushReview
+from sova.core.review.comments import _VERDICT_TO_LABEL
 from sova.core.state import TaskStatus
-from sova.core.steps._commit_fold import _status_or_none, force_add_paths
+from sova.core.steps._commit_fold import (
+    _head_sha,
+    _resolve_base_ref,
+    _status_or_none,
+    force_add_paths,
+    has_unresolved_marker_commits,
+)
+from sova.core.steps._pre_push import (
+    abort_interrupted_operation,
+    has_tracked_changes,
+    own_agent_files,
+    settle_branch,
+    unwind_to,
+)
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.core.steps.commit import is_agent_artifact
 from sova.db.session import get_session
@@ -188,7 +203,7 @@ async def _load_review_findings_by_issue(issue_number: str) -> list[dict] | None
     return []
 
 
-# Matches a finding entry of SOVA's own review body, as sova.roles._review_format._format_finding_line() emits it:
+# Matches a finding entry of SOVA's own review body, as sova.core.review.formatting._format_finding_line() emits it:
 #   - **[HIGH 7/10]** [bug] `path/to/file.py:42`: Description text Fix: suggestion
 # or, for a file-level finding with no line number:
 #   - **[HIGH 7/10]** [bug] `path/to/file.py`: Description text
@@ -236,7 +251,7 @@ def _split_location(location: str) -> tuple[str, int | None]:
     return location, None
 
 
-# Matches the inline-comment shape sova.roles._review_comments._format_inline_comment()
+# Matches the inline-comment shape sova.core.review.comments._format_inline_comment()
 # emits: "**[HIGH] bug**: description" then an optional "**Suggestion**: ..." block.
 _INLINE_COMMENT_HEAD_RE = re.compile(r"^\*\*\[\w+\][^*]*\*\*:\s*", re.DOTALL)
 _INLINE_SUGGESTION_RE = re.compile(r"(?>\n+)\*\*Suggestion\*\*:\s*", re.DOTALL)
@@ -845,14 +860,14 @@ def parse_decisions(text: str, findings: list[dict], nonce: str) -> tuple[list[d
 _CHECKED_TREE_FAILED_EVENT = "step.address_review.checked_tree_failed"
 
 
-async def _checked_tree(cwd: Path) -> str:
+async def _checked_tree(cwd: Path, own_paths: frozenset[str] = frozenset()) -> str:
     """The tree the worktree's content becomes once SOVA folds it into the branch, or "" when it cannot be read.
 
-    HEAD plus every staged, unstaged and untracked change except agent artifacts (what the fold step commits),
-    written through a throwaway index so neither the real index nor the stash stack is touched. A decision is
-    bound to it: a later change to the code (a hook fix, an autofix) gives the branch another tree and so
-    invalidates the decision, and the step that made it is named (``note_address_tree_change()``). Never raises:
-    any error yields "", which leaves every decision open.
+    HEAD plus every staged, unstaged and untracked change except agent artifacts (what the fold step commits; the
+    pre-push fold also takes the artifacts in *own_paths*), written through a throwaway index so neither the real
+    index nor the stash stack is touched. A decision is bound to it: a later change to the code (a hook fix, an
+    autofix) gives the branch another tree and so invalidates the decision, and the step that made it is named
+    (``note_address_tree_change()``). Never raises: any error yields "", which leaves every decision open.
     """
     try:
         with tempfile.TemporaryDirectory(prefix="sova-checked-") as scratch:
@@ -865,8 +880,8 @@ async def _checked_tree(cwd: Path) -> str:
             if status is None:
                 log.warning(_CHECKED_TREE_FAILED_EVENT, stderr="git status failed")
                 return ""
-            adds = [path for path in status.adds if not is_agent_artifact(path)]
-            removed = [path for path in status.removed if not is_agent_artifact(path)]
+            adds = [path for path in status.adds if path in own_paths or not is_agent_artifact(path)]
+            removed = [path for path in status.removed if path in own_paths or not is_agent_artifact(path)]
             if adds or removed:
                 # Forced, literal and bounded to what each path names: see `force_add_paths()`. A rename's old
                 # path and a staged deletion are removed, never added back, since this index starts from HEAD and
@@ -1257,6 +1272,17 @@ def _execute_summary(ctx: ExecutionContext, finding_count: int) -> str:
     return summary + (f", {rejected} decision entries rejected)" if rejected else ")")
 
 
+def _is_pre_push(ctx: ExecutionContext) -> bool:
+    """True in a pipeline that reviews its own diff before the first push, where this step fixes that review only."""
+    return ctx.pipeline_variant != "address_review" and "review" in ctx.pipeline_step_names
+
+
+def _pre_push_review_to_fix(ctx: ExecutionContext) -> PrePushReview | None:
+    """The pre-push review whose findings this step fixes, or None when it left nothing to fix."""
+    review = ctx.pre_push_review
+    return review if _is_pre_push(ctx) and review is not None and review.has_findings else None
+
+
 class AddressReviewStep(BaseStep):
     name = "address_review"
     TASK_TYPE = "address_review"
@@ -1268,6 +1294,9 @@ class AddressReviewStep(BaseStep):
         self._had_findings: bool = False
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
+        review = _pre_push_review_to_fix(ctx)
+        if review is not None:
+            return await self._address_pre_push(ctx, review)
         log.info("step.address_review", pr=ctx.pr_number)
 
         # Capture HEAD before LLM invocation for gate check
@@ -1286,6 +1315,7 @@ class AddressReviewStep(BaseStep):
             ctx.address_cycle_id = secrets.token_hex(8)
         ctx.address_cycle_recorded = True
         ctx.address_docs_drained = False
+        ctx.address_fix_done = False
         # This attempt's decisions replace any an earlier attempt recorded, which were made on older findings.
         ctx.address_decisions = []
         ctx.address_decision_errors = []
@@ -1309,6 +1339,7 @@ class AddressReviewStep(BaseStep):
 
         if not findings and not has_pending_docs:
             log.info("step.address_review.no_findings")
+            ctx.address_fix_done = True
             return StepResult(success=True, summary="No review findings to address")
 
         log.info(
@@ -1317,36 +1348,11 @@ class AddressReviewStep(BaseStep):
             has_pending_docs=has_pending_docs,
         )
 
-        spec_context = _load_spec_for_context(ctx)
-        if spec_context:
-            log.info(
-                "step.address_review.spec_compression",
-                spec_context_chars=len(spec_context),
-                findings_count=len(findings),
-            )
-        # A withheld finding's text never reaches the agent, so it is not asked for a decision on it: its ref is
-        # left out of the prompt (its row stays open for the operator's assessment).
         nonce = _decisions_nonce()
-        prompt = _format_findings_prompt(
-            [{k: v for k, v in f.items() if k != "ref"} if id(f) in withheld_ids else f for f in findings],
-            spec_context=spec_context,
-            pending_docs_path=pending_docs if has_pending_docs else None,
-            security=ctx.config.security,
-            decisions_nonce=nonce,
-        )
         try:
-            result = await dispatch_prompt(
-                self,
-                prompt,
-                model=ctx.resolved_model or ctx.config.agent.model,
-                fallback_model=ctx.get_cli_fallback_model(),
-                task_type=ctx.routing_task_type(self.TASK_TYPE),
-                cwd=ctx.working_dir,
-                max_budget_usd=ctx.config.agent.max_budget - ctx.cost_usd,
-                timeout=ctx.config.agent.step_timeout,
-                ctx=ctx,
+            result = await self._dispatch_fix(
+                ctx, findings, withheld_ids, nonce, pending_docs=pending_docs if has_pending_docs else None
             )
-            ctx.add_usage(result)
         except RuntimeError as exc:
             return StepResult(success=False, summary="Failed to address review findings", error=str(exc))
         self._had_findings = bool(findings)
@@ -1355,6 +1361,7 @@ class AddressReviewStep(BaseStep):
         # The decisions are carried to ResolveReviewThreadsStep, which re-checks each against a fresh read of the
         # findings and the PR head and replies to and resolves only the verified ones.
         ctx.address_docs_drained = has_pending_docs
+        ctx.address_fix_done = True
         _record_decisions(ctx, result, addressable, nonce)
         await _stamp_checked_state(ctx)
         if ctx.address_decision_errors:
@@ -1365,19 +1372,129 @@ class AddressReviewStep(BaseStep):
             cost_usd=result.cost_usd,
         )
 
+    async def _dispatch_fix(
+        self,
+        ctx: ExecutionContext,
+        findings: list[dict],
+        withheld_ids: set[int],
+        nonce: str,
+        *,
+        pending_docs: Path | None = None,
+    ) -> LLMResult:
+        """Have the agent fix *findings* in the worktree and return its reply. Raises RuntimeError when it fails."""
+        spec_context = _load_spec_for_context(ctx)
+        if spec_context:
+            log.info(
+                "step.address_review.spec_compression",
+                spec_context_chars=len(spec_context),
+                findings_count=len(findings),
+            )
+        # A withheld finding's text never reaches the agent, so it is not asked for a decision on it: its ref is
+        # left out of the prompt (its row stays open for the operator's assessment).
+        prompt = _format_findings_prompt(
+            [{k: v for k, v in f.items() if k != "ref"} if id(f) in withheld_ids else f for f in findings],
+            spec_context=spec_context,
+            pending_docs_path=pending_docs,
+            security=ctx.config.security,
+            decisions_nonce=nonce,
+        )
+        result = await dispatch_prompt(
+            self,
+            prompt,
+            model=ctx.resolved_model or ctx.config.agent.model,
+            fallback_model=ctx.get_cli_fallback_model(),
+            task_type=ctx.routing_task_type(self.TASK_TYPE),
+            cwd=ctx.working_dir,
+            max_budget_usd=ctx.config.agent.max_budget - ctx.cost_usd,
+            timeout=ctx.config.agent.step_timeout,
+            ctx=ctx,
+        )
+        ctx.add_usage(result)
+        return result
+
+    async def _address_pre_push(self, ctx: ExecutionContext, review: PrePushReview) -> StepResult:
+        """Fix what the ``review`` step found and fold the fixes into the branch's own commits.
+
+        There is no PR yet, so nothing is replied to, resolved or posted: the decisions stay on the record for
+        ``post_review_summary``. An earlier attempt's edits and partial-work commit are picked up as uncommitted work.
+        """
+        findings = review.findings
+        log.info("step.address_review.pre_push", findings=len(findings), reviewed=review.reviewed_sha[:12])
+        if reason := await abort_interrupted_operation(ctx) or await unwind_to(
+            ctx, review.settled_sha or review.reviewed_sha
+        ):
+            return StepResult(success=False, summary="Could not prepare the branch for the review fixes", error=reason)
+
+        withheld = _withheld_findings(findings, screen=_GuardScreen.of(ctx.config.security))
+        withheld_ids = {id(f) for f in withheld}
+        review.withheld = [f["ref"] for f in withheld]
+        if len(withheld) == len(findings):
+            review.decided = True
+            return StepResult(success=True, summary="Every pre-push finding was withheld by the prompt guard")
+        # What the agent commits sits on this tip, not on the reviewed commit once an earlier fold rewrote that.
+        tip = await _head_sha(ctx.working_dir)
+        if not tip:
+            error = "HEAD could not be read"
+            return StepResult(success=False, summary="Could not prepare the branch for the review fixes", error=error)
+        review.settled_sha = tip
+        nonce = _decisions_nonce()
+        try:
+            result = await self._dispatch_fix(ctx, findings, withheld_ids, nonce)
+        except RuntimeError as exc:
+            return StepResult(success=False, summary="Failed to address the pre-push review", error=str(exc))
+        reply, _ = _decisions_message(result, nonce)
+        review.decisions, review.decision_errors = parse_decisions(
+            reply, [f for f in findings if id(f) not in withheld_ids], nonce
+        )
+        if review.decision_errors:
+            log.warning("step.address_review.decisions_rejected", pr=None, errors=review.decision_errors)
+        # A tree, not a commit: the fold below gives the same content another commit. Unreadable files leave it "",
+        # which reports every claimed fix as open.
+        own_files = await own_agent_files(ctx)
+        checked_tree = "" if own_files is None else await _checked_tree(ctx.working_dir, own_files)
+        for decision in review.decisions:
+            decision["checked_tree"] = checked_tree
+
+        if reason := await unwind_to(ctx, tip) or await settle_branch(ctx):
+            return StepResult(
+                success=False,
+                summary="The review fixes could not be folded into the branch",
+                error=reason,
+                cost_usd=result.cost_usd,
+            )
+        review.settled_sha = await _head_sha(ctx.working_dir) or ""
+        review.decided = True
+        return StepResult(
+            success=True,
+            summary=f"Addressed {len(findings)} pre-push review findings ({len(review.decisions)} decided)",
+            cost_usd=result.cost_usd,
+        )
+
+    @staticmethod
+    async def _validate_pre_push(ctx: ExecutionContext) -> GateCheckResult:
+        """Gate before the first push: the branch still has its commits and every fix is inside one of them."""
+        base_ref = await _resolve_base_ref(ctx.working_dir, ctx.base_branch)
+        if base_ref is None:
+            return GateCheckResult(passed=False, reason=f"The base branch {ctx.base_branch} could not be resolved")
+        ahead = await run("git", "log", f"{base_ref}..HEAD", "--oneline", cwd=ctx.working_dir)
+        if not (ahead.success and ahead.stdout.strip()):
+            return GateCheckResult(passed=False, reason="No commits ahead of base after addressing the review")
+        if await has_tracked_changes(ctx):
+            return GateCheckResult(passed=False, reason="Uncommitted changes remain after addressing the review")
+        if await has_unresolved_marker_commits(ctx.working_dir, ctx.base_branch):
+            return GateCheckResult(passed=False, reason="A fixup commit remains after addressing the review")
+        return GateCheckResult(passed=True)
+
     async def _clear_stale_verdict_label(self, ctx: ExecutionContext) -> None:
         """Remove a stale sova:revise/sova:block label after findings are addressed.
 
         Non-fatal: a label API failure must not fail the step. Never writes a
         replacement label; only ReviewerRole._write_verdict_label() may assert
-        approval. Imported lazily to avoid a circular import (sova.roles imports
-        sova.core.steps at package init time).
+        approval.
         """
         issue = ctx.issue_number
         if not issue or ctx.adapter is None:
             return
-        from sova.roles.reviewer import _VERDICT_TO_LABEL
-
         for label in (_VERDICT_TO_LABEL["REVISE"], _VERDICT_TO_LABEL["BLOCK"]):
             try:
                 await ctx.adapter.remove_label(issue, label)
@@ -1392,6 +1509,8 @@ class AddressReviewStep(BaseStep):
         2. HEAD moved (LLM committed directly)
         3. Branch is already ahead of base (findings were fixed in prior runs)
         """
+        if _pre_push_review_to_fix(ctx) is not None:
+            return await self._validate_pre_push(ctx)
         diff_result = await run("git", "diff", "--stat", "HEAD", cwd=ctx.working_dir)
         staged = await run("git", "diff", "--cached", "--stat", cwd=ctx.working_dir)
         has_uncommitted = bool(
@@ -1422,4 +1541,6 @@ class AddressReviewStep(BaseStep):
         return GateCheckResult(passed=False, reason="No changes after addressing review findings")
 
     async def can_skip(self, ctx: ExecutionContext) -> bool:
-        return self.name in ctx.completed_steps
+        if self.name in ctx.completed_steps:
+            return True
+        return _is_pre_push(ctx) and _pre_push_review_to_fix(ctx) is None

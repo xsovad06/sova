@@ -84,8 +84,6 @@ class TestFirstCheckReusesTheAgentsPass:
 
         assert passed is True
         assert summary == "checks passed (reused the recorded run)"
-        # A reused pass is a pass: a timed-out self-review after it hands its fix off as partial work (#1716).
-        assert ctx.develop_checks_passed is True
         assert _check_runs(mock_run) == 0
 
     async def test_a_reused_pass_carries_the_report_stamp_recorded_with_it(self, invariant_repo: InvariantRepo) -> None:

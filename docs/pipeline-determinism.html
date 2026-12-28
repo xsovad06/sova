@@ -329,18 +329,18 @@
 <div class="summary-grid">
   <div class="summary-card">
     <h4>Deterministic (code)</h4>
-    <div class="number num-code">32</div>
+    <div class="number num-code">33</div>
     <div class="detail">Git ops, state transitions, polling, routing, handoffs, branch naming, orchestration</div>
   </div>
   <div class="summary-card">
     <h4>LLM calls (targeted)</h4>
     <div class="number num-llm">9</div>
-    <div class="detail">PR body, commit validation, CI fix, rebase conflicts, memory extraction, findings</div>
+    <div class="detail">PR body, commit validation, CI fix, rebase conflicts, review, findings</div>
   </div>
   <div class="summary-card">
     <h4>Agent (autonomous)</h4>
-    <div class="number num-agent">7</div>
-    <div class="detail">Develop, simplify, self-review, address review, research, spec, triage</div>
+    <div class="number num-agent">5</div>
+    <div class="detail">Develop, address review, research, spec, triage</div>
   </div>
 </div>
 
@@ -434,7 +434,7 @@
 <h2>Phase 2: Research & Spec</h2>
 
 <div class="phase">
-  <div class="phase-header"><span class="phase-number">2</span> Researcher Role (4 steps)</div>
+  <div class="phase-header"><span class="phase-number">2</span> Researcher Role (3 steps)</div>
   <div class="step-row">
     <span class="step-indicator ind-code"></span>
     <span class="step-name">fetch_task</span>
@@ -454,12 +454,6 @@
     <span class="step-tag tag-agent">agent</span>
   </div>
   <div class="step-row">
-    <span class="step-indicator ind-llm"></span>
-    <span class="step-name">extract_memory</span>
-    <span class="step-desc">Haiku call (~$0.01): extract 0-5 reusable learnings from research context</span>
-    <span class="step-tag tag-llm">llm call</span>
-  </div>
-  <div class="step-row">
     <span class="step-indicator ind-human"></span>
     <span class="step-name">spec approval</span>
     <span class="step-desc">Human reviews spec, approves or requests revision via dashboard button</span>
@@ -471,7 +465,7 @@
 <!-- SECTION 5: Developer pipeline                                -->
 <!-- ============================================================ -->
 
-<h2>Phase 3: Development (Developer Pipeline: 15 steps)</h2>
+<h2>Phase 3: Development (Developer Pipeline: 16 steps)</h2>
 
 <div class="phase">
   <div class="phase-header"><span class="phase-number">3</span> Developer Role</div>
@@ -501,68 +495,74 @@
     <span class="step-tag tag-agent">agent</span>
   </div>
   <div class="step-row">
-    <span class="step-indicator ind-agent"></span>
-    <span class="step-name">5. simplify</span>
-    <span class="step-desc">Full Claude CLI: code quality pass via <code>/simplify</code> command</span>
-    <span class="step-tag tag-agent">agent</span>
-  </div>
-  <div class="step-row">
-    <span class="step-indicator ind-agent"></span>
-    <span class="step-name">6. self_review</span>
-    <span class="step-desc">Full Claude CLI: review own changes via <code>/review</code> command</span>
-    <span class="step-tag tag-agent">agent</span>
-  </div>
-  <div class="step-row">
     <span class="step-indicator ind-code"></span>
-    <span class="step-name">7. commit</span>
+    <span class="step-name">5. commit</span>
     <span class="step-desc">Detect changes, build conventional commit message from context, <code>git add + commit</code></span>
     <span class="step-tag tag-code">deterministic</span>
   </div>
   <div class="step-row">
     <span class="step-indicator ind-llm"></span>
-    <span class="step-name">8. validate</span>
+    <span class="step-name">6. validate</span>
     <span class="step-desc">Run pre-push hooks. On failure: LLM reads error output, fixes code (up to 2 retries)</span>
     <span class="step-tag tag-llm">llm on failure</span>
   </div>
   <div class="step-row">
+    <span class="step-indicator ind-llm"></span>
+    <span class="step-name">7. review</span>
+    <span class="step-desc">The reviewer role's own review of the local diff, before the first push. Posts nothing; a failed review never counts as clean.</span>
+    <span class="step-tag tag-llm">llm call</span>
+  </div>
+  <div class="step-row">
+    <span class="step-indicator ind-agent"></span>
+    <span class="step-name">8. address_review</span>
+    <span class="step-desc">If the review found anything: Full Claude CLI fixes it, and the fixes fold into the branch's own commits</span>
+    <span class="step-tag tag-agent">agent if findings</span>
+  </div>
+  <div class="step-row">
+    <span class="step-indicator ind-llm"></span>
+    <span class="step-name">9. revalidate</span>
+    <span class="step-desc">Run pre-push hooks again when the fixes moved the branch. Same bounded fix loop as validate.</span>
+    <span class="step-tag tag-llm">llm on failure</span>
+  </div>
+  <div class="step-row">
     <span class="step-indicator ind-code"></span>
-    <span class="step-name">9. push</span>
+    <span class="step-name">10. push</span>
     <span class="step-desc"><code>git push</code> (force-with-lease if PR exists)</span>
     <span class="step-tag tag-code">deterministic</span>
   </div>
   <div class="step-row">
     <span class="step-indicator ind-llm"></span>
-    <span class="step-name">10. create_pr</span>
+    <span class="step-name">11. create_pr</span>
     <span class="step-desc">Title: deterministic from task title. Body: Sonnet LLM call (~$0.01) with structured fallback.</span>
     <span class="step-tag tag-llm">llm call</span>
   </div>
   <div class="step-row">
     <span class="step-indicator ind-code"></span>
-    <span class="step-name">11. wait_external</span>
+    <span class="step-name">12. post_summary</span>
+    <span class="step-desc">Post the review and its decisions once on the new PR, so the reviewer after CI re-reviews only what changed</span>
+    <span class="step-tag tag-code">deterministic</span>
+  </div>
+  <div class="step-row">
+    <span class="step-indicator ind-code"></span>
+    <span class="step-name">13. wait_external</span>
     <span class="step-desc">Poll CodeRabbit/SonarCloud status with configurable timeout. Pure polling loop.</span>
     <span class="step-tag tag-code">deterministic</span>
   </div>
   <div class="step-row">
     <span class="step-indicator ind-llm"></span>
-    <span class="step-name">12. address_findings</span>
+    <span class="step-name">14. address_findings</span>
     <span class="step-desc">If external findings exist: LLM reads SonarCloud + CodeRabbit issues, fixes code</span>
     <span class="step-tag tag-llm">llm if findings</span>
   </div>
   <div class="step-row">
     <span class="step-indicator ind-llm"></span>
-    <span class="step-name">13. monitor_ci</span>
+    <span class="step-name">15. monitor_ci</span>
     <span class="step-desc">Poll CI checks. On failure: LLM reads failure logs, fixes code (up to 3 retries)</span>
     <span class="step-tag tag-llm">llm on failure</span>
   </div>
   <div class="step-row">
-    <span class="step-indicator ind-llm"></span>
-    <span class="step-name">14. extract_memory</span>
-    <span class="step-desc">Haiku call (~$0.01): extract reusable learnings from run context</span>
-    <span class="step-tag tag-llm">llm call</span>
-  </div>
-  <div class="step-row">
     <span class="step-indicator ind-code"></span>
-    <span class="step-name">15. handoff_reviewer</span>
+    <span class="step-name">16. handoff_reviewer</span>
     <span class="step-desc">Write structured handoff JSON with <code>auto_execute=true</code> for reviewer</span>
     <span class="step-tag tag-code">deterministic</span>
   </div>
@@ -595,12 +595,6 @@
     <span class="step-tag tag-code">deterministic</span>
   </div>
   <div class="step-row">
-    <span class="step-indicator ind-llm"></span>
-    <span class="step-name">extract_memory</span>
-    <span class="step-desc">Haiku call: extract learnings from review findings</span>
-    <span class="step-tag tag-llm">llm call</span>
-  </div>
-  <div class="step-row">
     <span class="step-indicator ind-code"></span>
     <span class="step-name">handoff</span>
     <span class="step-desc">Write handoff: to developer if findings, to user if clean. Deterministic routing.</span>
@@ -612,7 +606,7 @@
 <!-- SECTION 7: Address review pipeline                           -->
 <!-- ============================================================ -->
 
-<h2>Phase 5: Address Review (9 steps)</h2>
+<h2>Phase 5: Address Review (8 steps)</h2>
 
 <div class="phase">
   <div class="phase-header"><span class="phase-number">5</span> Developer Role (address-review variant)</div>
@@ -659,14 +653,8 @@
     <span class="step-tag tag-code">deterministic</span>
   </div>
   <div class="step-row">
-    <span class="step-indicator ind-llm"></span>
-    <span class="step-name">8. extract_memory</span>
-    <span class="step-desc">Haiku call: extract learnings from address-review context</span>
-    <span class="step-tag tag-llm">llm call</span>
-  </div>
-  <div class="step-row">
     <span class="step-indicator ind-code"></span>
-    <span class="step-name">9. handoff_user</span>
+    <span class="step-name">8. handoff_user</span>
     <span class="step-desc">Write handoff with "Integrate PR" action for human</span>
     <span class="step-tag tag-code">deterministic</span>
   </div>
@@ -722,7 +710,7 @@
 <!-- SECTION 9: Planner pipeline                                  -->
 <!-- ============================================================ -->
 
-<h2>Phase 0: Planning (Planner Pipeline: 4 steps)</h2>
+<h2>Phase 0: Planning (Planner Pipeline: 3 steps)</h2>
 
 <div class="phase">
   <div class="phase-header"><span class="phase-number">P</span> Planner Role (issueless)</div>
@@ -743,12 +731,6 @@
     <span class="step-name">3. validate_tasks</span>
     <span class="step-desc">Specificity checks, testability heuristics, duplicate detection, no LLM</span>
     <span class="step-tag tag-code">deterministic</span>
-  </div>
-  <div class="step-row">
-    <span class="step-indicator ind-llm"></span>
-    <span class="step-name">4. extract_memory</span>
-    <span class="step-desc">Haiku call: extract learnings from planning context</span>
-    <span class="step-tag tag-llm">llm call</span>
   </div>
 </div>
 
@@ -788,18 +770,11 @@
         <td>Deterministic template via <code>_build_pr_body()</code>: commits + diff stats + issue body excerpt (500 char limit). Done.</td>
       </tr>
       <tr>
-        <td>Commit message (step 7)</td>
+        <td>Commit message (step 5)</td>
         <td><span class="step-tag tag-code" style="display:inline">code</span></td>
         <td></td>
         <td><span class="step-tag tag-code" style="display:inline">code</span></td>
         <td>Already deterministic. Verify no agent override path exists.</td>
-      </tr>
-      <tr>
-        <td>Memory extraction</td>
-        <td><span class="step-tag tag-llm" style="display:inline">llm</span></td>
-        <td class="arrow">--></td>
-        <td><span class="step-tag tag-code" style="display:inline">code</span></td>
-        <td>Rule-based: extract file paths, error patterns, test failures. Low value vs cost. Consider removing entirely or running only on failure.</td>
       </tr>
       <tr>
         <td>Review feedback ingestion</td>
@@ -829,9 +804,7 @@
   <strong>Core value, agents exist for these:</strong>
   <ul>
     <li><strong>develop</strong> (step 4): TDD implementation is the product's core value proposition</li>
-    <li><strong>simplify</strong> (step 5): requires understanding code semantics to identify improvements</li>
-    <li><strong>self_review</strong> (step 6): needs to reason about correctness, security, design</li>
-    <li><strong>address_review</strong> (AR step 2): must understand reviewer intent and fix accordingly</li>
+    <li><strong>address_review</strong> (step 8, AR step 2): must understand reviewer intent and fix accordingly</li>
     <li><strong>research</strong> (phase 2): exploratory codebase navigation, can't be templated</li>
     <li><strong>spec</strong> (phase 2): synthesis of research into structured specification</li>
     <li><strong>reviewer</strong> (phase 4): structured LLM call already (Sonnet + JSON schema), not a full agent</li>
@@ -840,10 +813,10 @@
   <br>
   <strong>Acceptable LLM usage (conditional, bounded):</strong>
   <ul>
-    <li><strong>validate fix</strong> (step 8): only fires on hook failure, bounded to 2 retries</li>
-    <li><strong>CI fix loop</strong> (step 13): only fires on CI failure, bounded to 3 retries + budget check</li>
+    <li><strong>validate fix</strong> (steps 6 and 9): only fires on hook failure, bounded to 2 retries</li>
+    <li><strong>CI fix loop</strong> (step 15): only fires on CI failure, bounded to 3 retries + budget check</li>
     <li><strong>rebase conflicts</strong> (AR step 1): only fires on conflict, bounded to 3 attempts</li>
-    <li><strong>address_findings</strong> (step 12): only fires when external tools report issues</li>
+    <li><strong>address_findings</strong> (step 14): only fires when external tools report issues</li>
   </ul>
 
   <br>
@@ -880,32 +853,32 @@
         <td><strong style="color:var(--green)">100%</strong></td>
       </tr>
       <tr>
-        <td>Developer (15 steps)</td>
-        <td style="text-align:center">7</td>
-        <td style="text-align:center">5</td>
-        <td style="text-align:center">3</td>
-        <td><strong>47%</strong> (80% if conditional LLM counted as code)</td>
-      </tr>
-      <tr>
-        <td>Address-Review (9 steps)</td>
-        <td style="text-align:center">4</td>
-        <td style="text-align:center">4</td>
-        <td style="text-align:center">1</td>
-        <td><strong>44%</strong> (78% if conditional LLM counted as code)</td>
-      </tr>
-      <tr>
-        <td>Researcher (4+1 steps)</td>
-        <td style="text-align:center">1</td>
-        <td style="text-align:center">1</td>
+        <td>Developer (16 steps)</td>
+        <td style="text-align:center">8</td>
+        <td style="text-align:center">6</td>
         <td style="text-align:center">2</td>
-        <td><strong>25%</strong></td>
+        <td><strong>50%</strong> (75% if conditional LLM counted as code)</td>
       </tr>
       <tr>
-        <td>Reviewer (5 actions)</td>
+        <td>Address-Review (8 steps)</td>
+        <td style="text-align:center">4</td>
         <td style="text-align:center">3</td>
-        <td style="text-align:center">2</td>
+        <td style="text-align:center">1</td>
+        <td><strong>50%</strong> (88% if conditional LLM counted as code)</td>
+      </tr>
+      <tr>
+        <td>Researcher (3+1 steps)</td>
+        <td style="text-align:center">1</td>
         <td style="text-align:center">0</td>
-        <td><strong>60%</strong></td>
+        <td style="text-align:center">2</td>
+        <td><strong>33%</strong></td>
+      </tr>
+      <tr>
+        <td>Reviewer (4 actions)</td>
+        <td style="text-align:center">3</td>
+        <td style="text-align:center">1</td>
+        <td style="text-align:center">0</td>
+        <td><strong>75%</strong></td>
       </tr>
       <tr>
         <td>Integration (6 actions)</td>
@@ -915,18 +888,18 @@
         <td><strong>83%</strong></td>
       </tr>
       <tr>
-        <td>Planner (4 steps)</td>
+        <td>Planner (3 steps)</td>
         <td style="text-align:center">2</td>
-        <td style="text-align:center">2</td>
+        <td style="text-align:center">1</td>
         <td style="text-align:center">0</td>
-        <td><strong>50%</strong></td>
+        <td><strong>67%</strong></td>
       </tr>
       <tr style="border-top: 2px solid var(--border);">
         <td><strong>Total</strong></td>
-        <td style="text-align:center"><strong>28</strong></td>
-        <td style="text-align:center"><strong>15</strong></td>
-        <td style="text-align:center"><strong>6</strong></td>
-        <td><strong>57%</strong> strict / <strong>76%</strong> counting conditional LLM as code</td>
+        <td style="text-align:center"><strong>29</strong></td>
+        <td style="text-align:center"><strong>12</strong></td>
+        <td style="text-align:center"><strong>5</strong></td>
+        <td><strong>63%</strong> strict / <strong>80%</strong> counting conditional LLM as code</td>
       </tr>
     </tbody>
   </table>

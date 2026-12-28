@@ -1629,7 +1629,7 @@ async def invoke_command(
     """Run a slash command via the active LLM provider.
 
     Args:
-        task_type: Routing category (e.g. "develop", "self_review"). A routing
+        task_type: Routing category (e.g. "develop", "review"). A routing
             key only, never part of the payload: it is neither appended to
             *command*/*args* nor compressed.
     """

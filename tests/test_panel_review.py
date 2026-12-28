@@ -1,4 +1,4 @@
-"""Tests for sova.roles.panel_review: combined and per-dimension review panel."""
+"""Tests for sova.core.review.panel: combined and per-dimension review panel."""
 
 from __future__ import annotations
 
@@ -12,8 +12,7 @@ import pytest
 from sova.adapters.base import Task, TaskState
 from sova.config.models import DEFAULT_SONNET_MODEL, ProjectConfig, ReviewPanelConfig
 from sova.core.context import ExecutionContext
-from sova.llm.models import LLMResult
-from sova.roles.panel_review import (
+from sova.core.review.panel import (
     _DIMENSION_PROMPTS,
     _build_combined_prompt,
     _build_dimension_prompt,
@@ -22,6 +21,7 @@ from sova.roles.panel_review import (
     deduplicate_findings,
     run_panel_review,
 )
+from sova.llm.models import LLMResult
 from sova.roles.reviewer import ReviewFinding, ReviewResult
 
 # Uses the shared per-worker in-memory DB, emptied before each test
@@ -229,7 +229,7 @@ class TestRunPanelReview:
             calls.append((model, task_type))
             return LLMResult(text=response, model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config, files=["a.py", "b.py"])
 
         assert calls == [(DEFAULT_SONNET_MODEL, "review_panel")]
@@ -256,7 +256,7 @@ class TestRunPanelReview:
                 return LLMResult(text=_llm_response(findings_a), model="sonnet", cost_usd=Decimal("0.01"))
             return LLMResult(text=_llm_response(findings_b), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config, files=["a.py", "b.py"])
 
         assert task_types == ["review_correctness", "review_security"]
@@ -279,7 +279,7 @@ class TestRunPanelReview:
             text = _combined_response() if task_type == "review_panel" else _llm_response()
             return LLMResult(text=text, model=model or "sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             await _run(panel_config)
 
         assert [model for model, _ in calls] == [DEFAULT_SONNET_MODEL, "opus"]
@@ -300,7 +300,7 @@ class TestRunPanelReview:
             calls.append((task_type, prompt))
             return LLMResult(text=_llm_response([], "Clean"), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config)
 
         assert [task_type for task_type, _ in calls] == ["review_security"]
@@ -321,7 +321,7 @@ class TestRunPanelReview:
                 return LLMResult(text="I could not review this diff.", model="sonnet", cost_usd=Decimal("0.01"))
             return LLMResult(text=_llm_response(findings), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config)
 
         assert task_types == ["review_panel", "review_correctness", "review_security"]
@@ -334,7 +334,7 @@ class TestRunPanelReview:
         panel_config = ReviewPanelConfig(enabled=True, dimensions=["correctness", "security"])
         llm_result = LLMResult(text=_combined_response(), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, return_value=llm_result) as mock_invoke:
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, return_value=llm_result) as mock_invoke:
             result = await _run(panel_config)
 
         mock_invoke.assert_awaited_once()
@@ -355,7 +355,7 @@ class TestRunPanelReview:
                 raise RuntimeError("LLM unavailable")
             return LLMResult(text=_combined_response(findings), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config)
 
         assert len(result.findings) == 1
@@ -376,7 +376,7 @@ class TestRunPanelReview:
             task_types.append(task_type or "")
             return LLMResult(text=_llm_response(critical), model="opus", cost_usd=Decimal("0.05"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config)
 
         assert task_types == ["review_correctness"]
@@ -388,7 +388,7 @@ class TestRunPanelReview:
         findings = [{"file": "a.py", "line": 5, "severity": 6, "category": "performance", "description": "Slow"}]
         llm_result = LLMResult(text=_combined_response(findings), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, return_value=llm_result):
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, return_value=llm_result):
             result = await _run(panel_config)
 
         assert [f.category for f in result.findings] == ["performance"]
@@ -402,7 +402,7 @@ class TestRunPanelReview:
         )
         llm_result = LLMResult(text=response, model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, return_value=llm_result):
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, return_value=llm_result):
             result = await _run(panel_config)
 
         assert result.summary == "correctness: Logic fine | design: Design fine"
@@ -412,7 +412,7 @@ class TestRunPanelReview:
         panel_config = ReviewPanelConfig(enabled=True, dimensions=["correctness", "security"])
         llm_result = LLMResult(text=_llm_response([], "Looks clean"), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, return_value=llm_result):
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, return_value=llm_result):
             result = await _run(panel_config)
 
         assert result.summary == "correctness+security: Looks clean"
@@ -422,7 +422,7 @@ class TestRunPanelReview:
         panel_config = ReviewPanelConfig(enabled=True, dimensions=["correctness", "security"])
         llm_result = LLMResult(text=_combined_response(), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, return_value=llm_result) as mock_invoke:
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, return_value=llm_result) as mock_invoke:
             result = await _run(panel_config, budget_remaining=Decimal("0.003"))
 
         mock_invoke.assert_not_awaited()
@@ -433,7 +433,7 @@ class TestRunPanelReview:
         panel_config = ReviewPanelConfig(enabled=True, dimensions=["correctness", "security", "design"])
         llm_result = LLMResult(text=_combined_response(), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, return_value=llm_result) as mock_invoke:
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, return_value=llm_result) as mock_invoke:
             # Enough for the unscaled single-dimension floor (0.01) but not for
             # three dimensions bundled into one call (0.03).
             result = await _run(panel_config, budget_remaining=Decimal("0.02"))
@@ -445,7 +445,7 @@ class TestRunPanelReview:
         """An empty dimension list produces no groups and no LLM calls."""
         panel_config = ReviewPanelConfig(enabled=True, dimensions=[])
 
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock) as mock_invoke:
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock) as mock_invoke:
             result = await _run(panel_config)
 
         mock_invoke.assert_not_awaited()
@@ -459,7 +459,7 @@ class TestRunPanelReview:
         )
         llm_result = LLMResult(text=_llm_response([], "Clean"), model="sonnet", cost_usd=Decimal("0.005"))
 
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, return_value=llm_result):
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, return_value=llm_result):
             result = await _run(panel_config)
 
         assert len(result.findings) == 0
@@ -478,7 +478,7 @@ class TestRunPanelReview:
                 raise RuntimeError("LLM unavailable")
             return LLMResult(text=_llm_response(findings_a), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config)
 
         # Should still have findings from successful dimension
@@ -491,7 +491,7 @@ class TestRunPanelReview:
 
         panel_config = ReviewPanelConfig(enabled=True, combined=False, dimensions=["correctness", "security"])
 
-        with patch("sova.roles.panel_review.invoke", side_effect=RuntimeError("LLM unavailable")):
+        with patch("sova.core.review.panel.invoke", side_effect=RuntimeError("LLM unavailable")):
             result = await _run(panel_config)
 
         assert result.unreviewed_files
@@ -507,7 +507,7 @@ class TestRunPanelReview:
                 raise RuntimeError("LLM unavailable")
             return LLMResult(text=_llm_response([], ""), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config)
 
         assert result.unreviewed_files
@@ -528,7 +528,7 @@ class TestRunPanelReview:
                 return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
             raise RuntimeError("LLM unavailable")
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config)
 
         assert len(calls) > 1
@@ -547,7 +547,7 @@ class TestRunPanelReview:
                 return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
             raise RuntimeError("LLM unavailable")
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config, diff=_chunked_diff(), files=["a.py", "b.py"])
 
         assert reviewed_nothing(result.summary) is True
@@ -568,7 +568,7 @@ class TestRunPanelReview:
             called_models.append(model)
             return llm_result
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(
                 panel_config,
                 # Covers the sonnet group (0.01) but not the opus group (0.05).
@@ -592,7 +592,7 @@ class TestRunPanelReview:
         ]
         llm_result = LLMResult(text=_combined_response(findings), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, return_value=llm_result):
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, return_value=llm_result):
             result = await _run(panel_config)
 
         # Same file, nearby lines, same category; dedup keeps higher severity
@@ -614,7 +614,7 @@ class TestRunPanelReview:
             called_models.append(model)
             return LLMResult(text=_combined_response(critical), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config)
 
         assert len(result.findings) >= 1
@@ -633,7 +633,7 @@ class TestRunPanelReview:
             task_types.append(task_type or "")
             return LLMResult(text=_llm_response(critical), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config)
 
         assert task_types == ["review_correctness"]
@@ -652,7 +652,7 @@ class TestRunPanelReview:
             call_count += 1
             return llm_result
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config, diff=_chunked_diff())
 
         # Chunk 1 alone: the second chunk is never reviewed.
@@ -680,7 +680,7 @@ class TestRunPanelReview:
             )
             return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config, diff=_chunked_diff(), files=["a.py", "b.py"])
 
         calls_per_part = 1 if combined else 2
@@ -701,7 +701,7 @@ class TestRunPanelReview:
                 raise RuntimeError("LLM unavailable")
             return LLMResult(text=_llm_response([], "ok"), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config, diff=_chunked_diff(), files=["a.py", "b.py"])
 
         assert result.unreviewed_files == ["a.py"]
@@ -745,7 +745,7 @@ class TestRunPanelReview:
                 text = _combined_response([], {"correctness": "B ok", "security": "B ok"})
             return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config, diff=_chunked_diff(), files=["a.py", "b.py"])
 
         fallback_calls = ["review_security"] * (2 if fallback_fails else 1)
@@ -773,7 +773,7 @@ class TestRunPanelReview:
             )
             return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config, diff=_chunked_diff(), files=["a.py", "b.py"])
 
         assert result.summary.split("\n\n") == [
@@ -791,7 +791,7 @@ class TestRunPanelReview:
         async def mock_invoke(prompt: str, **kwargs: object) -> LLMResult:
             return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config, diff=_chunked_diff(), files=["a.py", "b.py"])
 
         assert result.summary.split("\n\n") == [
@@ -817,12 +817,29 @@ class TestRunPanelReview:
                 return LLMResult(text="I could not review this diff.", model="sonnet", cost_usd=Decimal("0.01"))
             return LLMResult(text=_llm_response(critical), model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config)
 
         # Fallback runs correctness, hits the critical finding, and the haiku group never runs.
         assert task_types == ["review_panel", "review_correctness"]
         assert result.findings[0].severity == 10
+
+    @pytest.mark.parametrize("findings", [None, ["not a finding"]])
+    async def test_combined_response_with_malformed_findings_is_reviewed_again(self, findings: object) -> None:
+        panel_config = ReviewPanelConfig(enabled=True, dimensions=["correctness", "security"])
+        task_types: list[str] = []
+
+        async def mock_invoke(prompt, *, model=None, task_type=None, cwd=None, **kwargs):
+            task_types.append(task_type or "")
+            if task_type == "review_panel":
+                text = json.dumps({"findings": findings, "summary": "I could not perform this review."})
+                return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
+            return LLMResult(text=_llm_response([]), model="sonnet", cost_usd=Decimal("0.01"))
+
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
+            await _run(panel_config)
+
+        assert task_types == ["review_panel", "review_correctness", "review_security"]
 
     async def test_combined_response_missing_a_dimension_reviews_it_separately(self) -> None:
         """A combined response summarising only some dimensions leaves the rest to a per-dimension call."""
@@ -839,7 +856,7 @@ class TestRunPanelReview:
                 text = _llm_response([], "security clean")
             return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config)
 
         assert task_types == ["review_panel", "review_security"]
@@ -860,7 +877,7 @@ class TestRunPanelReview:
                 text = _llm_response([], "security clean")
             return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config)
 
         assert task_types == ["review_panel", "review_security"]
@@ -875,7 +892,7 @@ class TestRunPanelReview:
             text = _combined_response([], {"correctness": "clean"}) if task_type == "review_panel" else "no review"
             return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config)
 
         assert result.unreviewed_files == ["a.py"]
@@ -893,7 +910,7 @@ class TestRunPanelReview:
             return llm_result
 
         # Budget covers one call; correctness spends it in chunk 1.
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             await _run(panel_config, diff=_chunked_diff(), budget_remaining=Decimal("0.015"))
 
         # Security is skipped in chunk 1 and never retried in chunk 2.
@@ -914,7 +931,7 @@ class TestRunPanelReview:
 
         # The 2-dimension group's estimated floor is 0.01 * 2 = 0.02; budget covers
         # chunk 1's call but not a second one after the actual 0.01 cost is charged.
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             result = await _run(panel_config, diff=_chunked_diff(), budget_remaining=Decimal("0.025"))
 
         # Once skipped for budget the group stays skipped, so chunk 2 makes no call.
@@ -935,7 +952,7 @@ class TestRunPanelReview:
             captured_prompts.append(prompt)
             return llm_result
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             await _run(panel_config, diff=_chunked_diff(), addressed_findings=addressed)
 
         assert len(captured_prompts) >= 2
@@ -960,7 +977,7 @@ class TestRunPanelReview:
             captured_model = model
             return llm_result
 
-        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+        with patch("sova.core.review.panel.invoke", side_effect=mock_invoke):
             await _run(panel_config, diff="diff")
 
         assert captured_model == "opus"
@@ -1192,7 +1209,7 @@ class TestReviewerPanelIntegration:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.panel.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file"),
         ):
@@ -1230,7 +1247,7 @@ class TestReviewerPanelIntegration:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result) as mock_invoke,
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result) as mock_invoke,
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file"),
         ):
@@ -1238,7 +1255,7 @@ class TestReviewerPanelIntegration:
             result = await role.execute(ctx)
 
         assert result.success
-        # Single reviewer path uses sova.roles.reviewer.invoke, not panel_review.invoke
+        # Single reviewer path uses sova.core.review.run.invoke, not sova.core.review.panel.invoke
         mock_invoke.assert_awaited_once()
 
 

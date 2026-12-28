@@ -52,6 +52,8 @@ htmlcov/
 .claude/assets/
 .claude/specs/
 .claude/mcp_secret
+# What a run leaves in its worktree, such as the test baseline (sova/core/test_baseline.py)
+/.sova/
 .agent-summary.md
 
 # Environment secrets

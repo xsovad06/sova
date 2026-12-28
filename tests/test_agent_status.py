@@ -278,19 +278,20 @@ async def test_estimation_with_history(session: AsyncSession):
             ("capture_baseline", 1000),
             ("develop", 300000),
             ("check_new_code", 20000),
-            ("simplify", 60000),
-            ("self_review", 40000),
             ("check_new_code_rules", 5000),
             ("commit", 10000),
             ("validate", 20000),
+            ("review", 60000),
+            ("address_review", 40000),
+            ("revalidate", 5000),
             ("push", 5000),
             ("create_pr", 15000),
+            ("post_review_summary", 3000),
             ("wait_for_external_reviews", 30000),
             ("address_external_findings", 25000),
             ("monitor_ci", 120000),
             ("address_sonarcloud_findings", 60000),
             ("confidence_score", 4000),
-            ("extract_memory", 8000),
             ("handoff_to_reviewer", 2000),
         ]:
             session.add(
@@ -651,7 +652,7 @@ async def test_researcher_pipeline(session: AsyncSession):
     status = await _status_for(run.id)
     assert status is not None
     assert status.pipeline_variant == "researcher"
-    assert status.total_steps == 4
+    assert status.total_steps == 3
     assert len(status.completed_steps) == 1
 
 
@@ -672,7 +673,7 @@ async def test_address_review_pipeline(session: AsyncSession):
     status = await _status_for(run.id)
     assert status is not None
     assert status.pipeline_variant == "address_review"
-    assert status.total_steps == 13
+    assert status.total_steps == 12
 
 
 @pytest.mark.asyncio
@@ -1391,14 +1392,14 @@ async def test_fetch_step_averages_no_positive_duration_rows(session: AsyncSessi
     """Enough qualifying historical runs exist, but all matching durations are 0."""
     from sova.runs.status import _fetch_step_averages
 
-    pipeline_steps = ["fetch_task", "research", "spec", "extract_memory"]
+    pipeline_steps = ["fetch_task", "research", "spec"]
 
     for i in range(2):
         hist_run = TaskRun(
             issue_number=str(300 + i),
             role="researcher",
             status="done",
-            current_step="extract_memory",
+            current_step="spec",
             started_at=NOW - timedelta(hours=1 + i),
             ended_at=NOW - timedelta(minutes=30 + i),
         )

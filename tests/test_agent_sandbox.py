@@ -132,9 +132,8 @@ class TestWhichStepsAreSandboxed:
         sandboxed = {cls.name for cls in dispatching if not cls.agent_outside_sandbox}
         assert sandboxed == {"develop", "check_new_code", "check_new_code_rules", "address_review"}
         assert {cls.name for cls in dispatching if cls.agent_outside_sandbox} == {
-            "simplify",
-            "self_review",
             "validate",
+            "revalidate",
             "rearrange_commits",
             "monitor_ci",
             "address_external_findings",

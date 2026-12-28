@@ -758,15 +758,15 @@ class TestPlannerPipeline:
         from sova.core.steps import get_planner_steps
 
         steps = get_planner_steps()
-        assert len(steps) == 4
+        assert len(steps) == 3
         names = [s.name for s in steps]
-        assert names == ["scan_project", "generate_tasks", "validate_tasks", "extract_memory"]
+        assert names == ["scan_project", "generate_tasks", "validate_tasks"]
 
     def test_get_planner_step_names(self) -> None:
         from sova.core.steps import get_planner_step_names
 
         names = get_planner_step_names()
-        assert names == ["scan_project", "generate_tasks", "validate_tasks", "extract_memory"]
+        assert names == ["scan_project", "generate_tasks", "validate_tasks"]
 
 
 # ---------------------------------------------------------------------------

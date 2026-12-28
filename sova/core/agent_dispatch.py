@@ -102,12 +102,10 @@ _LITELLM_FOREIGN_VENDOR_PREFIXES = ("openai/", "ollama/", "gemini/", "mistral/",
 
 # Task types _ensure_task_type_model_compatible() applies to: only the fix
 # loops that have a dev-model escalation path to fall back to (issue #780).
-# Every other tool-using task type (develop, self_review, simplify, ...)
-# stays on the pre-existing fail-loud _sanitize_model_for_runtime() check
-# inside _dispatch_to_runtime(): an operator who misroutes one of those to a
-# model the runtime cannot serve gets an immediate, actionable
-# AgentRuntimeUnavailableError naming the config keys to fix, rather than a
-# silent downgrade to the dev model buried in a log line.
+# Every other tool-using task type (develop, address_review, ...) keeps the fail-loud
+# _sanitize_model_for_runtime() check in _dispatch_to_runtime(): a model the runtime cannot
+# serve raises AgentRuntimeUnavailableError naming the config keys to fix, never a silent
+# downgrade to the dev model.
 _TASK_TYPE_MODEL_COMPATIBILITY_SCOPE: frozenset[str] = frozenset({"validate", "monitor_ci"})
 
 

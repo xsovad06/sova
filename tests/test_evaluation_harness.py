@@ -86,7 +86,7 @@ class TestAcceptOnMarker:
     def test_marker_present_but_required_content_missing_is_rejected(self) -> None:
         fixture = EvalFixture(
             role="reviewer",
-            step="self_review",
+            step="review",
             prompt="x",
             accept_marker="## Findings",
             required_content=("ZeroDivisionError",),

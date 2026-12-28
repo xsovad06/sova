@@ -353,9 +353,9 @@ async def get_spend_by_outcome(session: AsyncSession, days: int = 30) -> dict:
 
 
 # Step names that tell a developer run's pipeline apart (STEP_REGISTRY names in
-# sova/core/steps/): the initial pipeline runs "develop", the address-review
-# pipeline runs "address_review". The step is the only durable record of which
-# pipeline ran; run_label and current_step are not.
+# sova/core/steps/): only the initial pipeline runs "develop", and an
+# address-review run is one that ran "address_review" without it. The step is
+# the only durable record of which pipeline ran; run_label and current_step are not.
 _DEVELOP_STEP = "develop"
 _ADDRESS_REVIEW_STEP = "address_review"
 
@@ -400,8 +400,8 @@ def _display_role(role: str | None, step_names: Collection[str]) -> str:
     - "command:/integrate-pr 123" and "command:/integrate-pr" -> "command:integrate-pr" (the
       legacy strings carry a slash and an argument); a bare "command:" -> "unknown".
     - "developer" -> "developer:develop" or "developer:address-review", decided by which step
-      the run executed. A run with both steps (resumed or merged) is "developer:develop":
-      develop takes precedence, since it means the run started the PR. A run with neither
+      the run executed. A run with both steps is "developer:develop": the initial pipeline
+      fixes its own review before the first push in a step of the same name. A run with neither
       (no StepExecution rows) stays plain "developer" rather than being dropped.
     - anything else is returned as stored.
     """

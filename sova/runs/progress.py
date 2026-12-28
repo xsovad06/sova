@@ -16,6 +16,7 @@ from sova.core.steps import (
     get_developer_step_names,
     get_planner_step_names,
     get_researcher_step_names,
+    without_retired_steps,
 )
 from sova.utils.logging import get_logger
 
@@ -62,7 +63,7 @@ async def _resolve_pipelines(project_dir: Path | None) -> dict[str, list[str]]:
         for variant in ("developer", "address_review", "researcher"):
             configured = getattr(pipelines, variant, None)
             if configured:
-                resolved[variant] = list(configured)
+                resolved[variant] = without_retired_steps(configured)
     except Exception:  # noqa: BLE001 (config may fail for many reasons (missing file, bad TOML, import errors))
         log.warning("agent_progress.pipeline_config_load_failed", project_dir=cache_key, exc_info=True)
 
@@ -72,16 +73,13 @@ async def _resolve_pipelines(project_dir: Path | None) -> dict[str, list[str]]:
 
 # Steps that appear only in the address-review pipeline, used to recognise that
 # variant from a step name alone. handoff_to_user is kept because a project can
-# still configure it as the address pipeline's terminal step. The steps both
-# pipelines share (validate, push, monitor_ci, address_sonarcloud_findings,
-# extract_memory, handoff_to_reviewer) are ambiguous by name alone, so a caller
-# that has the run's step history passes it as ``executed_steps``: an earlier
-# address-only step settles the variant for the rest of the run.
+# still configure it as the address pipeline's terminal step. A step both pipelines
+# share (address_review, validate, push, ...) names neither, so a caller that has
+# the run's step history passes it as ``executed_steps``.
 _ADDRESS_REVIEW_ONLY = frozenset(
     {
         "ensure_worktree",
         "rebase",
-        "address_review",
         "rearrange_commits",
         "resolve_review_threads",
         "refresh_pr_body",
@@ -89,6 +87,27 @@ _ADDRESS_REVIEW_ONLY = frozenset(
         "handoff_to_user",
     }
 )
+
+
+def ran_address_review(executed_steps: Collection[str]) -> bool:
+    """True when a run's step history is the address-review pipeline's.
+
+    ``address_review`` alone decides only in a run that never developed: before its first push a developer run fixes
+    its own review in a step of the same name.
+    """
+    return not _ADDRESS_REVIEW_ONLY.isdisjoint(executed_steps) or (
+        "address_review" in executed_steps and "develop" not in executed_steps
+    )
+
+
+def on_address_review(current_step: str | None, pr_number: int | None) -> bool:
+    """True when a run with no known history sits on a step of the address-review pipeline.
+
+    A developer run has no PR yet when it reaches its own ``address_review``.
+    """
+    return current_step in _ADDRESS_REVIEW_ONLY or (current_step == "address_review" and pr_number is not None)
+
+
 _STANDALONE_ROLES = frozenset({"reviewer"})
 _RESEARCHER_ONLY = frozenset({"fetch_task", "research"})
 _PLANNER_ONLY = frozenset({"scan_project", "generate_tasks", "validate_tasks"})
@@ -118,14 +137,14 @@ def _detect_pipeline(
         (current_step in (None, "agent") and role == "developer" and pr_number is not None)
         or (current_step is not None and current_step in address_markers)
         or not address_markers.isdisjoint(executed_steps)
+        or ("address_review" in executed_steps and "develop" not in executed_steps)
         # A developer run cannot hold a PR before it has run a step, so a PR with no history, sitting on an
         # address-review step the project's developer pipeline also names, is the address-review run just started.
         or (
             role == "developer"
             and pr_number is not None
             and not executed_steps
-            and current_step is not None
-            and current_step in _ADDRESS_REVIEW_ONLY
+            and on_address_review(current_step, pr_number)
         )
     )
     if is_address_review:

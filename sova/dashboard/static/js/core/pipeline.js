@@ -3,10 +3,10 @@
    Exports: renderStepPipeline, initInteractivePipeline, PIPELINE_STEPS */
 
 var PIPELINE_STEPS = [
-  'sync', 'assess', 'create_worktree', 'capture_baseline', 'develop', 'simplify',
-  'self_review', 'commit', 'validate', 'push', 'create_pr',
+  'sync', 'assess', 'create_worktree', 'capture_baseline', 'develop', 'check_new_code', 'check_new_code_rules',
+  'commit', 'validate', 'review', 'address_review', 'revalidate', 'push', 'create_pr', 'post_review_summary',
   'wait_for_external_reviews', 'address_external_findings',
-  'monitor_ci', 'address_sonarcloud_findings', 'confidence_score', 'extract_memory', 'handoff_to_reviewer'
+  'monitor_ci', 'address_sonarcloud_findings', 'confidence_score', 'handoff_to_reviewer'
 ];
 
 // A step execution's colour on the bar, from the display registry (SOVA_DISPLAY.step_statuses). A status it has no
@@ -42,11 +42,11 @@ function renderStepPipeline(currentStep, role, compact, pipelineVariant, opts) {
 
   var steps = PIPELINE_STEPS;
   if (pipelineVariant === 'address_review') {
-    steps = ['ensure_worktree', 'rebase', 'address_review', 'rearrange_commits', 'validate', 'push', 'resolve_review_threads', 'refresh_pr_body', 'monitor_ci', 'address_sonarcloud_findings', 'resolve_external_reviews', 'extract_memory', 'handoff_to_reviewer'];
+    steps = ['ensure_worktree', 'rebase', 'address_review', 'rearrange_commits', 'validate', 'push', 'resolve_review_threads', 'refresh_pr_body', 'monitor_ci', 'address_sonarcloud_findings', 'resolve_external_reviews', 'handoff_to_reviewer'];
   } else if (pipelineVariant === 'researcher') {
-    steps = ['fetch_task', 'research', 'spec', 'extract_memory'];
+    steps = ['fetch_task', 'research', 'spec'];
   } else if (pipelineVariant === 'planner') {
-    steps = ['scan_project', 'generate_tasks', 'validate_tasks', 'extract_memory'];
+    steps = ['scan_project', 'generate_tasks', 'validate_tasks'];
   }
 
   // Build lookup from step execution data

@@ -21,9 +21,11 @@ from sova.utils.logging import get_logger
 from sova.utils.review_markers import (
     SOVA_ADDRESSED_MARKER_RE,
     SOVA_INCOMPLETE_REVIEW_MARKER_RE,
+    is_pre_push_summary,
     leaves_diff_unread,
     parse_addressed_lines,
     parse_advisory_count,
+    parse_pre_push_sha,
     parse_summary_rows,
     parse_verdict_marker,
 )
@@ -92,6 +94,9 @@ _NO_REVIEW: dict = {
     "final_pass_used": False,
     # True when a final pass was already spent before the current verdict: no later cycle skips its re-review.
     "final_pass_repeat": False,
+    # The address cycles that are pre-push review summaries while no review is on the PR yet: the budget they count
+    # against must not keep the PR from its first review.
+    "pre_push_cycles": 0,
 }
 
 # A verdict that could not be looked up at all (GitHub unreachable, or no
@@ -151,6 +156,9 @@ def parse_review_history(reviews: list[dict], *, trusted_login: str = "") -> dic
     reviewer claims it reviewed, which is the only thing a staleness check can
     act on.
 
+    A pre-push review's summary counts as a cycle but addresses no verdict: no review on the PR preceded that
+    review, so one older than the summary means the summary was only posted late.
+
     ``review_incomplete`` is True when the verdict review also carries the
     ``sova-review-incomplete`` marker: its only blocking finding is that part
     of the diff went unreviewed, which resolve_next_action() routes to a
@@ -171,10 +179,14 @@ def parse_review_history(reviews: list[dict], *, trusted_login: str = "") -> dic
     final_pass_used = _final_pass_used(ordered)
 
     addressed_since: list[str] = []
+    pre_push_cycles = 0
     for position, r in enumerate(ordered):
         body = r.get("body") or ""
         if SOVA_ADDRESSED_MARKER_RE.search(body):
-            addressed_since.append(body)
+            if is_pre_push_summary(body):
+                pre_push_cycles += 1
+            else:
+                addressed_since.append(body)
             continue
 
         found = parse_verdict_marker(body)
@@ -198,23 +210,33 @@ def parse_review_history(reviews: list[dict], *, trusted_login: str = "") -> dic
             "addressed_sha": _addressed_sha(addressed_since[0]) if addressed else None,
             "final_pass_used": final_pass_used,
             "final_pass_repeat": _final_pass_used(ordered[position + 1 :]),
+            "pre_push_cycles": 0,
         }
 
-    return {**_NO_REVIEW, "address_cycles": address_cycles, "final_pass_used": final_pass_used}
+    return {
+        **_NO_REVIEW,
+        "address_cycles": address_cycles,
+        "final_pass_used": final_pass_used,
+        "last_review_sha": _last_review_sha(ordered),
+        "pre_push_cycles": pre_push_cycles,
+    }
 
 
 def _last_review_sha(newest_first: list[dict]) -> str | None:
-    """The commit the newest finished review round reviewed, by its verdict marker, or None.
+    """The commit the newest finished review round reviewed, by its verdict or pre-push marker, or None.
 
     A complete review ends its round when it approved or an address cycle followed it. A REVISE or BLOCK that no
     cycle addressed still stands: compared against its own commit, its findings would all sit on unchanged code and
     a re-run of the review would lower them into an approval.
     """
     addressed = False
-    for r in newest_first:
+    for position, r in enumerate(newest_first):
         body = r.get("body") or ""
         if SOVA_ADDRESSED_MARKER_RE.search(body):
-            addressed = True
+            if not is_pre_push_summary(body):
+                addressed = True
+            elif not any(parse_verdict_marker(older.get("body") or "") for older in newest_first[position + 1 :]):
+                return parse_pre_push_sha(body)
             continue
         found = parse_verdict_marker(body)
         if found is None or leaves_diff_unread(body):
@@ -243,7 +265,7 @@ def _final_pass_used(newest_first: list[dict]) -> bool:
     for r in reversed(newest_first):
         body = r.get("body") or ""
         if SOVA_ADDRESSED_MARKER_RE.search(body):
-            if pass_due:
+            if pass_due and not is_pre_push_summary(body):
                 return True
             continue
         found = parse_verdict_marker(body)

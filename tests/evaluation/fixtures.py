@@ -13,10 +13,10 @@ rather than borrowing ``validate``'s.
 Most fixtures check more than the marker heading: ``required_content`` names
 substrings a genuinely correct answer must contain (not merely a
 correctly-formatted one), and ``accept`` lets a fixture supply a stricter
-custom check in place of the default substring test. Three fixtures
-(``generate_tasks``, ``extract_memory``, ``oversight/analysis``) stay
+custom check in place of the default substring test. Two fixtures
+(``generate_tasks``, ``oversight/analysis``) stay
 heading-only, because the prompt has no single correct answer to check a
-response against; for those three, the harness measures format compliance
+response against; for those two, the harness measures format compliance
 (did the model follow the heading instruction), not answer quality, and
 ``cost_per_accepted_result()`` for those rows should be read accordingly, not
 as a capability signal.
@@ -192,7 +192,7 @@ FIXTURES: tuple[EvalFixture, ...] = (
     ),
     EvalFixture(
         role="reviewer",
-        step="self_review",
+        step="review",
         prompt=(
             "Review this diff for correctness bugs only. List each finding under "
             "a '## Findings' heading; if there are none, write '## Findings' "
@@ -221,16 +221,6 @@ FIXTURES: tuple[EvalFixture, ...] = (
             "implementation tasks, one per line under a '## Tasks' heading."
         ),
         accept_marker="## Tasks",
-    ),
-    EvalFixture(
-        role="developer",
-        step="extract_memory",
-        prompt=(
-            "Extract the reusable lesson from this fix and state it under a "
-            "'## Lesson' heading: a helper returned 0 on failure, which the "
-            "caller could not tell apart from a real count of zero."
-        ),
-        accept_marker="## Lesson",
     ),
     EvalFixture(
         role="developer",

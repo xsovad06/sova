@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sova.roles._review_comments import ReviewFinding, ReviewResult
+from sova.core.review.comments import ReviewFinding, ReviewResult
 from sova.roles.reviewer import _build_finding_summary
 
 

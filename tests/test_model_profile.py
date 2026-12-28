@@ -126,7 +126,7 @@ class TestSetRoutingObject:
         result = await update_config(tmp_path, key="llm.routing", value='{"deploy": "x-model"}')
 
         assert "'deploy'" in result["error"]
-        assert "self_review" in result["error"]
+        assert "address_review" in result["error"]
         assert "moderate" in result["error"]
 
     async def test_a_complexity_tier_is_a_valid_key(self, tmp_path: Path) -> None:
@@ -285,7 +285,7 @@ class TestSetRoutingStep:
         result = await update_config(tmp_path, key="llm.routing.deploy", value="x-model")
 
         assert result["unknown"] is True
-        assert "self_review" in result["error"]
+        assert "address_review" in result["error"]
         assert _routes(await _stored(tmp_path)) == {}
 
     async def test_a_model_id_with_whitespace_is_refused(self, tmp_path: Path) -> None:

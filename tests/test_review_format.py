@@ -1,4 +1,4 @@
-"""Tests for sova.roles._review_format (shared review formatting)."""
+"""Tests for sova.core.review.formatting (shared review formatting)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from sova.roles._review_format import (
+from sova.core.review.formatting import (
     _format_finding_line,
     _verdict_action,
     _verdict_rationale,
@@ -100,7 +100,7 @@ class TestVerdictFromFindings:
 
     def test_explicit_thresholds(self) -> None:
         """Acceptance criteria: verdict_from_severities(..., revise_at=3, block_at=7)."""
-        from sova.roles._review_format import verdict_from_severities
+        from sova.core.review.formatting import verdict_from_severities
 
         assert verdict_from_severities([2], revise_at=3, block_at=7) == "APPROVE"
         assert verdict_from_severities([3], revise_at=3, block_at=7) == "REVISE"
@@ -108,7 +108,7 @@ class TestVerdictFromFindings:
         assert verdict_from_severities([], revise_at=3, block_at=7) == "APPROVE"
 
     def test_custom_thresholds_override_defaults(self) -> None:
-        from sova.roles._review_format import verdict_from_severities
+        from sova.core.review.formatting import verdict_from_severities
 
         # A project that raises revise_severity treats a severity-5 finding as advisory.
         assert verdict_from_severities([5], revise_at=6, block_at=9) == "APPROVE"
@@ -451,3 +451,14 @@ class TestFormatFromJsonSha:
     def test_marker(self, extra: dict[str, str], marker: str) -> None:
         body = format_from_json(json.dumps({"findings": [], "summary": "s", **extra}))
         assert body.splitlines()[0] == marker
+
+
+class TestMarkersInModelProse:
+    def test_no_part_of_a_finding_can_open_a_marker(self) -> None:
+        marker = "<!-- sova-addressed -->"
+        finding = _fd(file=marker, category=marker, description=marker, suggestion=marker)
+
+        body = format_review_body([finding], summary=marker, positives=[marker])
+
+        assert marker not in body
+        assert body.count("&lt;!-- sova-addressed -->") == 6

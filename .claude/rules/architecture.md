@@ -11,14 +11,14 @@ SOVA has four main components:
 
 ### 2. Agent Core (`sova/core/`, `sova/roles/`)
 - `core/workflow.py` (WorkflowEngine): executes step pipelines with DB persistence (TaskRun, StepExecution, FailureRecord)
-- `core/state.py`: 21-state TaskStatus StrEnum, source of `TASK_RUN_TERMINAL` (no transition validation: many paths write `TaskRun.status`)
+- `core/state.py`: 20-state TaskStatus StrEnum, source of `TASK_RUN_TERMINAL` (no transition validation)
 - `core/context.py`: ExecutionContext dataclass threading state through steps
 - `core/output.py`: OutputWriter for per-run DB-backed output (timed flush), read_lines, retention cleanup
 - `core/steps/`: 34 BaseStep implementations with execute/validate_output/verify_output/can_skip. Four pipeline variants:
-  - **Developer pipeline** (20 steps): sync -> assess -> create_worktree -> capture_baseline -> develop -> check_new_code -> simplify -> self_review -> check_new_code_rules -> commit -> validate -> push -> create_pr -> wait_for_external_reviews -> address_external_findings -> monitor_ci -> address_sonarcloud_findings -> confidence_score -> extract_memory -> handoff_to_reviewer
-  - **Address-review pipeline** (13 steps): ensure_worktree -> rebase -> address_review -> rearrange_commits -> validate -> push -> resolve_review_threads -> refresh_pr_body -> monitor_ci -> address_sonarcloud_findings -> resolve_external_reviews -> extract_memory -> handoff_to_reviewer. With Codex, dashboard `/address-pr` runs it and SOVA owns Git and validation (`docs/codex-runtime-setup.md`).
-  - **Researcher pipeline** (4 steps): fetch_task -> research -> spec -> extract_memory
-  - **Planner pipeline** (4 steps): scan_project -> generate_tasks -> validate_tasks -> extract_memory
+  - **Developer pipeline** (21 steps): sync -> assess -> create_worktree -> capture_baseline -> develop -> check_new_code -> check_new_code_rules -> commit -> validate -> review -> address_review -> revalidate -> push -> create_pr -> post_review_summary -> wait_for_external_reviews -> address_external_findings -> monitor_ci -> address_sonarcloud_findings -> confidence_score -> handoff_to_reviewer. (full entry: docs/architecture-deep-dive.md, "The first review runs before the first push")
+  - **Address-review pipeline** (12 steps): ensure_worktree -> rebase -> address_review -> rearrange_commits -> validate -> push -> resolve_review_threads -> refresh_pr_body -> monitor_ci -> address_sonarcloud_findings -> resolve_external_reviews -> handoff_to_reviewer. With Codex, dashboard `/address-pr` runs it and SOVA owns Git and validation (`docs/codex-runtime-setup.md`).
+  - **Researcher pipeline** (3 steps): fetch_task -> research -> spec
+  - **Planner pipeline** (3 steps): scan_project -> generate_tasks -> validate_tasks
 - `core/dag.py` (DAGExecutor): runs command-based workflow graphs with topological sort, condition evaluation, and cycle detection
 - `core/agent_dispatch.py`: dispatch boundary between the text-only LLMProvider path and AgentRuntime. A step declaring `requires_tools = True` dispatches through `get_runtime()` and fails fast when that runtime is unusable, never degrading to a provider that cannot edit files. Every step that edits the worktree sets the flag; `ResearchStep` does not, and on a text-only provider runs a read-only agent through `dispatch_runtime_prompt()` and writes the section itself (full entry: docs/architecture-deep-dive.md, "Agent dispatch boundary").
 - `roles/`: AgentRole ABC with 6 implementations: triage, researcher, developer, reviewer, custom, planner

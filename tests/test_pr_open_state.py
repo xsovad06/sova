@@ -962,7 +962,7 @@ class TestDeveloperResumeWithClosedCheckpointPr:
         lookup.assert_awaited_once()
         assert lookup.await_args.args == (88,)
         assert "create_worktree" in seen["steps"]
-        assert "address_review" not in seen["steps"]
+        assert "rearrange_commits" not in seen["steps"]
         assert seen["at_run"] == (None, "feat/issue-42-after-pr-88", None, frozenset())
 
 
@@ -1174,7 +1174,7 @@ class TestDeveloperRoutesOnPrState:
         address.assert_not_awaited()
         assert result.success
         assert "create_worktree" in seen["steps"]
-        assert "address_review" not in seen["steps"]
+        assert "rearrange_commits" not in seen["steps"]
         assert seen["at_run"] == (None, "feat/issue-42-after-pr-88", None, frozenset())
 
     async def test_no_pr_number_makes_no_check(self, tmp_path: Path) -> None:

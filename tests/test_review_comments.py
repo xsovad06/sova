@@ -1,4 +1,4 @@
-"""Tests for sova.roles._review_comments (direct imports, no facade)."""
+"""Tests for sova.core.review.comments (direct imports, no facade)."""
 
 from __future__ import annotations
 
@@ -14,8 +14,7 @@ import pytest
 
 from sova.adapters.base import Task
 from sova.commands.catalog import get_canonical_dir
-from sova.dashboard.services.run_outcome import run_outcome
-from sova.roles._review_comments import (
+from sova.core.review.comments import (
     DiffPart,
     PartReport,
     ReviewFinding,
@@ -42,6 +41,7 @@ from sova.roles._review_comments import (
     _try_parse_findings,
     _verdict_label,
 )
+from sova.dashboard.services.run_outcome import run_outcome
 from sova.work.state import run_action
 
 
@@ -119,7 +119,7 @@ class TestReviewResult:
         assert r.blocking(3) == [exactly_at_threshold]
 
     def test_blocking_excludes_protected_path(self) -> None:
-        from sova.roles._review_comments import _make_protected_path_finding
+        from sova.core.review.comments import _make_protected_path_finding
 
         protected = _make_protected_path_finding(["a.py"])
         r = ReviewResult(findings=[protected])
@@ -1064,7 +1064,7 @@ class TestBuildReviewPayloadFromJson:
     DIFF = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@\n context\n+added two\n+added three\n"
 
     def _payload(self, findings: list[dict], event: str = "REQUEST_CHANGES", diff: str | None = None) -> dict:
-        from sova.roles._review_comments import build_review_payload_from_json
+        from sova.core.review.comments import build_review_payload_from_json
 
         raw = json.dumps({"findings": findings, "summary": "sum", "sha": "b" * 40})
         return json.loads(build_review_payload_from_json(raw, diff if diff is not None else self.DIFF, event))
@@ -1098,7 +1098,7 @@ class TestBuildReviewPayloadFromJson:
         assert "far" in payload["body"]
 
     def test_body_matches_the_shared_formatter_and_collapses_inline_findings(self) -> None:
-        from sova.roles._review_format import format_from_json
+        from sova.core.review.formatting import format_from_json
 
         findings = [
             {"file": "a.py", "line": 2, "severity": 6, "category": "bug", "description": "inline", "suggestion": ""},
@@ -1139,7 +1139,7 @@ class TestBuildReviewPayloadFromJson:
     def test_non_dict_findings_are_dropped_from_both_halves(self) -> None:
         """A stray non-dict entry must not reach either half. Dropping it only from
         the comments would leave the body describing a finding with no thread."""
-        from sova.roles._review_comments import build_review_payload_from_json
+        from sova.core.review.comments import build_review_payload_from_json
 
         raw = json.dumps(
             {
@@ -1182,7 +1182,7 @@ class TestBuildReviewPayloadFromJson:
         )
         assert len(payload["comments"]) == 1
 
-        from sova.roles._review_comments import build_review_payload_from_json
+        from sova.core.review.comments import build_review_payload_from_json
 
         raw = json.dumps(
             {
@@ -1217,7 +1217,7 @@ class TestBuildReviewPayloadFromJson:
         """At revise_at=1 every finding blocks, including one with a missing severity
         (coerced to 0, clamped to 1). The posted inline comment's severity label must
         reflect that same coerced severity (LOW), not a separately-defaulted value."""
-        from sova.roles._review_comments import build_review_payload_from_json
+        from sova.core.review.comments import build_review_payload_from_json
 
         raw = json.dumps(
             {
@@ -1231,7 +1231,7 @@ class TestBuildReviewPayloadFromJson:
 
     def test_malformed_sha_leaves_the_marker_unanchored(self) -> None:
         """Matches format_from_json: an unusable anchor must not be embedded."""
-        from sova.roles._review_comments import build_review_payload_from_json
+        from sova.core.review.comments import build_review_payload_from_json
 
         raw = json.dumps({"findings": [], "summary": "s", "sha": "not-a-sha"})
         payload = json.loads(build_review_payload_from_json(raw, self.DIFF, "COMMENT"))
@@ -1363,7 +1363,7 @@ class TestReviewPrPostBlocks:
 
     @staticmethod
     def _stub_helper(tmp_path: Path, source: str) -> None:
-        """Shadow sova.roles._review_comments with ``source`` (used with ``importable=False``)."""
+        """Shadow sova.roles._review_comments (the path ``/review-pr`` imports) with ``source``."""
         stub = tmp_path / "sova" / "roles"
         stub.mkdir(parents=True)
         for init in (tmp_path / "sova" / "__init__.py", stub / "__init__.py"):

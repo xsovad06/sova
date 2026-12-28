@@ -134,7 +134,8 @@ deletes only the steps of a run that ended before the window with a status in `S
 batch, so one sweep never holds a long SQLite write lock and no batch re-reads the runs an earlier one finished.
 Before a run's steps go, the names of its completed ones are added to its `assessment_json` under
 `PRUNED_COMPLETED_STEPS_KEY`, and `_load_checkpoint()` (`sova/cli/commands/run.py`) reads them with the remaining
-rows, so resuming a pruned failed or stopped run still skips the steps it finished. `assessment_json` already
+rows, so resuming a pruned failed or stopped run still skips the steps it finished. A running resume writes the
+same key with the steps it skips as completed, which get no completed row of their own. `assessment_json` already
 holds the run's other resume and pipeline state under named keys (the address cycle, the tier, the suitability
 check, the approval markers), and every reader picks the keys it needs by name, so the extra key reaches no
 consumer of the confidence score. Unlike the other two, the step sweep is not awaited by the lifespan: it runs as

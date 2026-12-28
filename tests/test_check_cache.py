@@ -127,8 +127,8 @@ class TestShouldSkip:
         assert await should_skip(tmp_path, CHECK_CMD) is False
 
     async def test_false_after_untracked_file_edited_in_place(self, tmp_path: Path, monkeypatch) -> None:
-        """A new file an agent creates stays untracked across develop -> simplify ->
-        self_review, so editing it changes nothing about the path listing: the
+        """A new file an agent creates stays untracked across develop ->
+        check_new_code, so editing it changes nothing about the path listing: the
         fingerprint has to cover untracked content, not just untracked names."""
         await _init_repo(tmp_path)
         monkeypatch.setenv(PIPELINE_STAGE_ENV_KEY, "1")

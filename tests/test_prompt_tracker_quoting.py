@@ -106,13 +106,13 @@ def _ci_fix() -> str:
 
 
 def _review() -> str:
-    from sova.roles._review_comments import _build_review_prompt
+    from sova.core.review.comments import _build_review_prompt
 
     return _build_review_prompt(_task(), "diff", ["a.py"])
 
 
 def _panel_review() -> str:
-    from sova.roles.panel_review import _context_block
+    from sova.core.review.panel import _context_block
 
     return _context_block(_task(), "diff", ["a.py"], None, None)
 
@@ -177,8 +177,8 @@ COVERAGE: dict[str, tuple[str, ...] | str] = {
     "sova/core/steps/refresh_pr_body.py": ("pr_body_github",),
     "sova/core/steps/confidence_score.py": ("confidence",),
     "sova/core/steps/monitor_ci.py": ("ci_fix",),
-    "sova/roles/reviewer.py": ("review",),
-    "sova/roles/panel_review.py": ("panel_review",),
+    "sova/core/review/run.py": ("review",),
+    "sova/core/review/panel.py": ("panel_review",),
     "sova/core/steps/research.py": ("research",),
     "sova/core/steps/commit.py": "quotes the task title inline (_propose_commit_subject), tested in test_commit_step",
     "sova/core/steps/address_review.py": "reads finding.body, review text it quotes per finding, not issue text",

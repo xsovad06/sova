@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from sova.roles._review_comments import (
+from sova.core.review.comments import (
     ReviewFinding,
     ReviewResult,
     _make_protected_path_finding,

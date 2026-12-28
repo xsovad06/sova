@@ -42,6 +42,9 @@ def start_fresh_after_closed_pr(ctx: ExecutionContext, closed_pr: int) -> None:
     ctx.pr_number = None
     ctx.worktree_dir = None
     ctx.completed_steps = frozenset()
+    ctx.resume_step = ""
+    ctx.pre_push_review = None
+    ctx.validated_head = ""
     ctx.branch_name = f"{default_branch_name(ctx)}-after-pr-{closed_pr}"
 
 

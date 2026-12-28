@@ -428,6 +428,12 @@ async def compare_pr_patches(cwd: Path, base_ref: str, old_sha: str, new_sha: st
         return PatchUnreadable(str(exc))
 
 
+async def pr_patch(cwd: Path, base_ref: str, head_sha: str) -> str | None:
+    """The branch's patch at ``head_sha`` against its merge base, renames detected, or None when unreadable."""
+    merge_base = await _merge_base(cwd, base_ref, head_sha)
+    return await _pr_patch(cwd, merge_base, head_sha, "--find-renames")
+
+
 async def function_context_diff(cwd: Path, base_ref: str, head_sha: str) -> str | None:
     """The PR's patch at ``head_sha`` with whole-function context (``git diff -W``), or None when unreadable.
 

@@ -18,7 +18,7 @@ import pytest
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
-from sova.roles._review_comments import _build_criteria_prompt, _format_addressed_findings
+from sova.core.review.comments import _build_criteria_prompt, _format_addressed_findings
 from sova.utils.review_markers import format_address_summary, parse_summary_rows
 from sova.work.verdict import declined_findings
 
@@ -248,7 +248,7 @@ class TestReviewerLoadsDeclines:
             patch("sova.roles.reviewer.get_pr_files", new=AsyncMock(return_value=["a.py"])),
             patch("sova.roles.reviewer.get_pr_head_sha", new=AsyncMock(return_value="abc1234")),
             patch("sova.roles.reviewer.get_pr_branch_and_head_sha", new=AsyncMock(side_effect=RuntimeError("no gh"))),
-            patch("sova.roles.reviewer.invoke", new=llm),
+            patch("sova.core.review.run.invoke", new=llm),
             patch("sova.roles.reviewer.write_handoff", new=AsyncMock()),
             patch("sova.roles.reviewer.write_handoff_file", new=MagicMock()),
         ):

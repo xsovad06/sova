@@ -12,14 +12,7 @@ from sova.adapters.review_threads import ReviewFinding as ThreadFinding
 from sova.adapters.review_threads import claim_fingerprint, claim_pending_reason, followup_fingerprint
 from sova.config.models import ProjectConfig
 from sova.core.context import ExecutionContext
-from sova.git.diff import (
-    PatchChanges,
-    PatchUnreadable,
-    changed_diff_lines,
-    compare_pr_patches,
-    function_context_diff,
-)
-from sova.roles._review_comments import (
+from sova.core.review.comments import (
     CRITERIA_CATEGORY,
     UNCHANGED_CODE_PREFIX,
     UNVERIFIED_EVIDENCE_PREFIX,
@@ -27,7 +20,15 @@ from sova.roles._review_comments import (
     ReviewResult,
     lower_unchanged_findings,
 )
-from sova.roles._review_format import format_review_body
+from sova.core.review.formatting import format_review_body
+from sova.core.review.run import prompt_diff
+from sova.git.diff import (
+    PatchChanges,
+    PatchUnreadable,
+    changed_diff_lines,
+    compare_pr_patches,
+    function_context_diff,
+)
 from sova.roles.reviewer import ReviewerRole, _review_next_action
 from sova.utils.review_markers import (
     INCOMPLETE_REVIEW_CATEGORY,
@@ -380,7 +381,7 @@ class TestLowerUnchangedFindings:
 
 
 def _verdict(review: ReviewResult) -> str:
-    from sova.roles._review_comments import _verdict_label
+    from sova.core.review.comments import _verdict_label
 
     return _verdict_label(review.verdict_findings, revise_at=5, block_at=7)
 
@@ -427,16 +428,15 @@ class TestReviewerRereviewScope:
         head = _commit(repo, "change f")
         ctx = _ctx(repo)
         gh_diff = git(repo, "diff", "main", head) + "\n"
-        role = ReviewerRole()
 
-        wide = await role._prompt_diff(ctx, gh_diff, head)
+        wide = await prompt_diff(ctx, gh_diff, head)
         assert "     v2 = 2\n" in wide
         assert "     v2 = 2\n" not in gh_diff
-        assert await role._prompt_diff(ctx, gh_diff, "f" * 40) == gh_diff
+        assert await prompt_diff(ctx, gh_diff, "f" * 40) == gh_diff
         for other in (gh_diff.replace("func.py", "elsewhere.py"), gh_diff.replace("v30 = 31", "v30 = 32")):
-            assert await role._prompt_diff(ctx, other, head) == other
-        with patch("sova.roles.reviewer._chunk_diff", side_effect=lambda d: [d] * (1 if d is gh_diff else 2)):
-            assert await role._prompt_diff(ctx, gh_diff, head) is gh_diff
+            assert await prompt_diff(ctx, other, head) == other
+        with patch("sova.core.review.run._chunk_diff", side_effect=lambda d: [d] * (1 if d is gh_diff else 2)):
+            assert await prompt_diff(ctx, gh_diff, head) is gh_diff
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -461,7 +461,7 @@ class TestReviewerRereviewScope:
         with (
             patch.object(ReviewerRole, "_is_rereview", AsyncMock(return_value=kind != "first")),
             patch.object(ReviewerRole, "_review_history", history),
-            patch.object(ReviewerRole, "_prompt_diff", AsyncMock(return_value="wide diff")),
+            patch("sova.roles.reviewer.prompt_diff", AsyncMock(return_value="wide diff")),
             patch.object(ReviewerRole, "_load_declined_findings", AsyncMock(return_value=[])),
             patch.object(ReviewerRole, "_load_addressed_findings", AsyncMock(return_value=[])),
             patch.object(ReviewerRole, "_resolve_task", AsyncMock(return_value=AsyncMock())),
