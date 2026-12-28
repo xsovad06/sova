@@ -78,10 +78,6 @@ class TestRunDbSessionFailures:
         with patch("sova.runs.db.get_session", _broken_session()):
             assert await agent_db._fetch_run_states([1, 2]) == {}
 
-    async def test_dequeue_pr_entry_swallows_db_error(self) -> None:
-        with patch("sova.supervisor.pr_throttle.dequeue", side_effect=SQLAlchemyError("locked")):
-            assert await agent_db._dequeue_pr_entry(MagicMock(), 1) is None
-
     async def test_finalize_orphaned_steps_swallows_db_error(self) -> None:
         session = MagicMock()
         session.execute = AsyncMock(side_effect=SQLAlchemyError("locked"))

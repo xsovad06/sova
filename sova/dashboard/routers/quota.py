@@ -1,4 +1,4 @@
-"""CodeRabbit quota API: rate-limit status, sync, and PR queue."""
+"""CodeRabbit quota API: rate-limit status and sync."""
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ async def coderabbit_quota(project_dir: ActiveProject) -> dict:
         "refreshing": refreshing,
         "reviews_in_window": status.reviews_in_window,
         "reviews_per_hour": status.reviews_per_hour,
-        "can_create_pr": status.can_create_pr,
+        "slot_free": status.slot_free,
         "next_available_minutes": status.next_available_minutes,
         "window_minutes": status.window_minutes,
         "synced_at": status.synced_at,
@@ -91,50 +91,3 @@ async def sync_coderabbit_quota(project_dir: ActiveProject) -> dict:
             force=True,
         )
     return {"enabled": True, "synced": new_count}
-
-
-@router.get("/pr-queue", responses={500: {"description": "Internal error"}})
-async def pr_queue_status(project_dir: ActiveProject) -> dict:
-    """Get the current PR creation queue status."""
-    from sqlalchemy import func, select
-
-    from sova.db.models import PRCreationQueue, PRQueueStatus
-
-    cfg = load_config(project_dir)
-    if not cfg.coderabbit_quota.enabled:
-        return {"enabled": False, "pending": 0, "entries": []}
-
-    async with await get_session() as session:
-        # Count pending
-        count_stmt = select(func.count()).where(
-            PRCreationQueue.status == PRQueueStatus.PENDING,
-            PRCreationQueue.project_slug == cfg.github_repo,
-        )
-        count_result = await session.execute(count_stmt)
-        pending_count = count_result.scalar() or 0
-
-        # Get recent entries (all non-cancelled)
-        entries_stmt = (
-            select(PRCreationQueue)
-            .where(
-                PRCreationQueue.project_slug == cfg.github_repo,
-                PRCreationQueue.status != PRQueueStatus.CANCELLED,
-            )
-            .order_by(PRCreationQueue.enqueued_at.desc())
-            .limit(20)
-        )
-        entries_result = await session.execute(entries_stmt)
-        entries = [
-            {
-                "id": e.id,
-                "issue_number": e.issue_number,
-                "title": e.title,
-                "status": e.status,
-                "pr_number": e.pr_number,
-                "enqueued_at": e.enqueued_at.isoformat() if e.enqueued_at else None,
-                "processed_at": e.processed_at.isoformat() if e.processed_at else None,
-            }
-            for e in entries_result.scalars().all()
-        ]
-
-    return {"enabled": True, "pending": pending_count, "entries": entries}

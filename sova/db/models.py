@@ -521,7 +521,7 @@ class OversightFinding(Base):
 
 
 class PRQueueStatus(StrEnum):
-    """Status values for PR creation queue entries."""
+    """Status values of ``PRCreationQueue`` rows."""
 
     PENDING = "pending"
     CREATING = "creating"
@@ -531,7 +531,7 @@ class PRQueueStatus(StrEnum):
 
 
 class PRCreationQueue(Base):
-    """Queue for throttled PR creation behind CodeRabbit quota."""
+    """Old rows only: nothing writes this table since PRs stopped waiting for CodeRabbit (issue #1811)."""
 
     __tablename__ = "pr_creation_queue"
 

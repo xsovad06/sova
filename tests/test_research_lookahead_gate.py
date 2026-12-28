@@ -238,7 +238,7 @@ def _engine(tasks: list[Task], queue: list[int], **supervisor: object) -> TaskPr
 
 def _patched_gates(stack: ExitStack, holders: list[LookaheadHolder] | None) -> AsyncMock:
     """Neutralise every gate except the lookahead one; return the mock standing in for the holder query."""
-    for name in ("check_already_running", "check_human_involvement_gate", "check_quota_gate", "check_budget_gate"):
+    for name in ("check_already_running", "check_human_involvement_gate", "check_budget_gate"):
         stack.enter_context(patch(f"sova.supervisor.progression.{name}", new_callable=AsyncMock, return_value=None))
     stack.enter_context(
         patch("sova.supervisor.progression.check_repeated_failures_gate", new_callable=AsyncMock, return_value=None)

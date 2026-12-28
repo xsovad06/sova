@@ -486,7 +486,7 @@ NOT NULL after backfilling each NULL with the model's default for the column (`'
 `'moderate'`, `'developer'`), `'unknown'` for `cost_records.model`, `''` for `task_assessments.reasoning`, the fixed
 epoch `1970-01-01` for a missing creation time (never the upgrade time, which would sort an old feed event as the newest
 and send an old queued PR to the back of the queue; on SQLite the epoch sorts where the NULL did) and the row's
-`created_at` for a missing `updated_at`. Readers that age rows by these columns were checked: `budget_overrides.created_at` is audit only, and the feed retention prune (`work/feed.py`) and the 24 hour pending-PR sweep (`supervisor/pr_throttle.py`) treat an undated row as old, which is intended, since the ORM always writes the time and a NULL can only be a legacy or raw-SQL row. `output_lines.created_at` stays nullable, in the model too: a line stored
+`created_at` for a missing `updated_at`. Readers that age rows by these columns were checked: `budget_overrides.created_at` is audit only, and the feed retention prune (`work/feed.py`) treats an undated row as old, which is intended, since the ORM always writes the time and a NULL can only be a legacy or raw-SQL row. `output_lines.created_at` stays nullable, in the model too: a line stored
 before write times were recorded has none, and the output renderer shows such a row by its log line's own clock rather
 than marking it a replayed log. Each repair is
 logged at WARNING with its row count (`db.migration_050.orphans_cleared`, `db.migration_050.nulls_backfilled`). It

@@ -91,7 +91,7 @@ class TestCreatePRStep:
         step = CreatePRStep()
         step._post_create_side_effects = AsyncMock()
 
-        result = await step._create_pr_immediate(ctx, "title", "body")
+        result = await step._create_pr(ctx, "title", "body")
 
         assert result.success
         assert mock_create_pr.call_args.kwargs["github_user"] == configured_user

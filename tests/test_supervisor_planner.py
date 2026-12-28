@@ -12,6 +12,7 @@ import pytest
 from sova.config.models import ProjectConfig, SupervisorConfig
 from sova.llm.errors import ContentFilteredError, LLMInvocationError, LLMTimeoutError, note_content_filtered_models
 from sova.llm.models import LLMResult
+from sova.supervisor.coderabbit_quota import QuotaStatus
 from sova.supervisor.decisions import get_planner_health
 from sova.supervisor.planner import (
     _DEFAULT_MODEL,
@@ -705,7 +706,14 @@ class TestGetResourceSnapshot:
         mock_tracker = MagicMock()
         mock_tracker.get_status.return_value = mock_status
 
-        mock_quota = MagicMock(reviews_in_window=2, reviews_per_hour=4, can_create_pr=True, next_available_minutes=None)
+        quota = QuotaStatus(
+            enabled=True,
+            reviews_in_window=2,
+            reviews_per_hour=4,
+            slot_free=True,
+            next_available_minutes=None,
+            window_minutes=60,
+        )
 
         mock_budget = MagicMock(used=100, total=2000, pct_used=5.0, remaining=1900)
         mock_ci_tracker = MagicMock()
@@ -718,7 +726,7 @@ class TestGetResourceSnapshot:
 
         with (
             patch("sova.supervisor.github_quota.get_github_quota_tracker", return_value=mock_tracker),
-            patch("sova.supervisor.coderabbit_quota.get_quota_status", new_callable=AsyncMock, return_value=mock_quota),
+            patch("sova.supervisor.coderabbit_quota.get_quota_status", new_callable=AsyncMock, return_value=quota),
             patch("sova.supervisor.ci_budget.get_ci_budget_tracker", return_value=mock_ci_tracker),
         ):
             result = await planner._get_resource_snapshot()
@@ -728,6 +736,27 @@ class TestGetResourceSnapshot:
         assert "CodeRabbit" in result
         assert "CI Budget" in result
         assert "Agent Slots" in result
+
+    async def test_a_used_up_review_limit_does_not_read_as_blocking_a_pr(self, planner: SupervisorPlanner) -> None:
+        quota = QuotaStatus(
+            enabled=True,
+            reviews_in_window=4,
+            reviews_per_hour=4,
+            slot_free=False,
+            next_available_minutes=12.0,
+            window_minutes=60,
+        )
+        session = AsyncMock()
+        session.__aenter__ = AsyncMock(return_value=session)
+        session.__aexit__ = AsyncMock(return_value=False)
+        planner._session_factory = MagicMock(return_value=session)
+        with patch("sova.supervisor.coderabbit_quota.get_quota_status", AsyncMock(return_value=quota)):
+            result = await planner._get_resource_snapshot()
+
+        line = next(line for line in result.splitlines() if "CodeRabbit" in line)
+        assert "slot_free=False (only a review waits for a slot" in line
+        assert "next_available_in=12m" in line
+        assert "PR" not in line
 
     async def test_reports_slot_occupancy_not_just_the_ceiling(self, planner: SupervisorPlanner) -> None:
         """The snapshot must say how many slots are in use.

@@ -133,7 +133,7 @@ def track_rate_limit(result: object, identity: str = "") -> None:
     Connectivity is folded in here rather than given its own call because every
     ``gh`` invocation in the codebase already routes through this one function
     (sova/utils/gh.py, sova/adapters/github.py, sova/git/pr.py,
-    sova/supervisor/pr_monitor.py, sova/supervisor/pr_throttle.py), so the
+    sova/supervisor/pr_monitor.py, sova/supervisor/review_requests.py), so the
     reachability tracker gets the same coverage for free. The two states are
     distinct and must not alias: a throttled call reached GitHub, an
     unreachable one never left the machine.

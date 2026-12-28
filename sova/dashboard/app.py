@@ -107,9 +107,9 @@ from sova.dashboard.services import awareness_service, feed_narration, maintenan
 from sova.dashboard.services.conversation_service import mark_interrupted_turns
 from sova.dashboard.services.daemon_registry import (
     clear_registries,
-    ensure_pr_throttle_loop,
+    ensure_review_request_loop,
     get_daemon_components,
-    get_pr_throttle_tasks,
+    get_review_request_tasks,
 )
 from sova.dashboard.services.editor_service import EditorUnavailableError
 from sova.dashboard.services.work_service import _TERMINAL
@@ -236,9 +236,9 @@ def _register_hub_daemons(cfg: ProjectConfig) -> None:
     recorded as on: nothing may start for it, and that has to show as stalled rather than off.
     """
     from sova.config.models import ProjectConfig
+    from sova.core.coderabbit_requests import LOOP_INTERVAL_SECONDS
     from sova.dashboard.services.merge_queue_monitor import merge_queue_monitor_enabled
     from sova.supervisor.pr_monitor import pr_monitor_enabled
-    from sova.supervisor.pr_throttle import _PROCESS_INTERVAL_SECONDS
 
     for path_str in list_projects().values():
         p = Path(path_str)
@@ -253,7 +253,7 @@ def _register_hub_daemons(cfg: ProjectConfig) -> None:
                 merge_queue_monitor_enabled(pcfg),
                 pcfg.integration.merge_queue_poll_interval,
             ),
-            (daemon_health.PR_THROTTLE, pcfg.coderabbit_quota.enabled, _PROCESS_INTERVAL_SECONDS),
+            (daemon_health.REVIEW_REQUESTS, pcfg.coderabbit_quota.enabled, LOOP_INTERVAL_SECONDS),
             (daemon_health.WATCHDOG, pcfg.watchdog.enabled, pcfg.watchdog.check_interval_seconds),
         ):
             daemon_health.register(p, name, enabled=enabled or unknown, interval_s=interval_s)
@@ -297,18 +297,14 @@ def _start_watchdogs(resolved: Path, cfg: ProjectConfig, *, is_multi: bool) -> l
     return watchdogs
 
 
-async def _start_pr_throttle_loops(resolved: Path, cfg: ProjectConfig, *, is_multi: bool) -> None:
-    """Start a throttle loop for every project whose own config enables the quota.
+def _start_review_request_loops(resolved: Path, cfg: ProjectConfig, *, is_multi: bool) -> None:
+    """Start a review request loop for every project whose own config tracks the CodeRabbit quota.
 
-    The root config decides nothing in multi-project mode: each registered project is judged on its own
-    ``coderabbit_quota``. One project failing to load or start must not stop the others, or the lifespan.
+    The root config decides nothing in multi-project mode: each registered project is judged on its own.
     """
     targets = _registered_project_configs() if is_multi else [(None, resolved, cfg)]
     for _slug, project_dir, project_cfg in targets:
-        try:
-            await ensure_pr_throttle_loop(project_dir, project_cfg)
-        except Exception:  # noqa: BLE001 (one project's DB or loop failure must not abort the other projects or the lifespan)
-            log.warning("pr_throttle.loop_start_failed", project=str(project_dir), exc_info=True)
+        ensure_review_request_loop(project_dir, project_cfg)
 
 
 def _load_config_or_fail(project_path: Path) -> ProjectConfig:
@@ -687,7 +683,7 @@ async def _step_retention_sweep(targets: list[tuple[Path, int]]) -> None:
 
 async def _shutdown_tasks(
     sweep_task: asyncio.Task,
-    pr_throttle_tasks: list[asyncio.Task],
+    review_request_tasks: list[asyncio.Task],
     pr_monitor_tasks: list[asyncio.Task],
     metrics_writer: MetricsSnapshotWriter | None,
     watchdogs: list[AgentWatchdog] | None = None,
@@ -723,7 +719,7 @@ async def _shutdown_tasks(
             log.warning("lifespan.watchdog_stop_failed", exc_info=True)
     for daemon in supervisor_daemons or []:
         await daemon.stop()
-    bg_tasks = pr_throttle_tasks + pr_monitor_tasks + (merge_queue_tasks or [])
+    bg_tasks = review_request_tasks + pr_monitor_tasks + (merge_queue_tasks or [])
     for t in bg_tasks:
         t.cancel()
     if bg_tasks:
@@ -992,8 +988,8 @@ def create_app(
         if is_multi:
             _register_hub_daemons(cfg)
 
-        # Start each project's PR throttle loop from its own config
-        await _start_pr_throttle_loops(resolved, cfg, is_multi=is_multi)
+        # Start each project's review request loop from its own config
+        _start_review_request_loops(resolved, cfg, is_multi=is_multi)
 
         step_sweep_task = asyncio.create_task(_step_retention_sweep(step_retention_targets))
         sweep_task = asyncio.create_task(_liveness_sweep_loop(project_dir, is_multi))
@@ -1121,7 +1117,7 @@ def create_app(
                 await asyncio.wait_for(
                     _shutdown_tasks(
                         sweep_task,
-                        get_pr_throttle_tasks(),
+                        get_review_request_tasks(),
                         pr_monitor_tasks,
                         metrics_writer,
                         watchdogs,

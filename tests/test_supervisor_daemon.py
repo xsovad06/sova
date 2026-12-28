@@ -516,7 +516,7 @@ class TestSupervisorDaemon:
         daemon._config.coderabbit_quota = CodeRabbitQuotaConfig(enabled=True, reviews_per_hour=4)
 
         mock_status = MagicMock()
-        mock_status.can_create_pr = True
+        mock_status.slot_free = True
         mock_status.reviews_in_window = 2
         mock_status.reviews_per_hour = 4
         mock_status.next_available_minutes = 0
@@ -529,7 +529,7 @@ class TestSupervisorDaemon:
             ):
                 result = await daemon._poll_quota(daemon._config)
 
-        assert result["can_create_pr"] is True
+        assert result["slot_free"] is True
         assert result["reviews_in_window"] == 2
 
     async def test_poll_quota_enabled_error(
@@ -579,7 +579,7 @@ class TestSupervisorDaemon:
 
         async def mock_quota(_cfg):
             call_order.append("quota")
-            return {"enabled": True, "can_create_pr": True, "reviews_in_window": 0}
+            return {"enabled": True, "slot_free": True, "reviews_in_window": 0}
 
         async def mock_queue(_adapter, _cfg):
             call_order.append("queue_maintenance")

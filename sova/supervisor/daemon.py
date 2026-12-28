@@ -1,7 +1,7 @@
 """Supervisor daemon: unified polling loop orchestrating all sub-components.
 
-Coordinates TaskProgressionEngine, PR throttle, CodeRabbit quota, and health
-checks in a single ordered poll cycle. Every decision is logged to the
+Coordinates TaskProgressionEngine, CodeRabbit quota and health checks
+in a single ordered poll cycle. Every decision is logged to the
 SupervisorDecision DB table for diagnostics.
 """
 
@@ -386,17 +386,17 @@ class SupervisorDaemon:
             await self._log_decision(
                 component="quota",
                 event_type="status",
-                action="ok" if status.can_create_pr else "throttled",
+                action="ok" if status.slot_free else "throttled",
                 detail=(f"{status.reviews_in_window}/{status.reviews_per_hour} reviews in window"),
                 metadata={
                     "reviews_in_window": status.reviews_in_window,
-                    "can_create_pr": status.can_create_pr,
+                    "slot_free": status.slot_free,
                     "next_available_minutes": status.next_available_minutes,
                 },
             )
             return {
                 "reviews_in_window": status.reviews_in_window,
-                "can_create_pr": status.can_create_pr,
+                "slot_free": status.slot_free,
             }
         except Exception as exc:  # noqa: BLE001 (one component failure must not abort the poll cycle)
             await self._log_decision(

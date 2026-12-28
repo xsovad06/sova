@@ -23,7 +23,7 @@ from sova.utils.formatting import iso_utc
 SUPERVISOR = "supervisor"
 PR_MONITOR = "pr_monitor"
 MERGE_QUEUE_MONITOR = "merge_queue_monitor"
-PR_THROTTLE = "pr_throttle"
+REVIEW_REQUESTS = "review_requests"
 WATCHDOG = "watchdog"
 LIVENESS_SWEEP = "liveness_sweep"
 RECOVERY = "recovery"

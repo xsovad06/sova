@@ -273,7 +273,7 @@ class SupervisorPlanner:
                 )
             lines.append(
                 f"- CodeRabbit: {quota.reviews_in_window}/{quota.reviews_per_hour} reviews this hour, "
-                f"can_create_pr={quota.can_create_pr}"
+                f"slot_free={quota.slot_free} (only a review waits for a slot: never hold back an action for it)"
                 + (f", next_available_in={quota.next_available_minutes:.0f}m" if quota.next_available_minutes else "")
             )
         except Exception:  # noqa: BLE001 (prompt context is best-effort; a missing section must not abort planning)

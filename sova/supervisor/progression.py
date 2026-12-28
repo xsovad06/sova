@@ -42,7 +42,6 @@ from sova.supervisor.gates.file_conflict import check_file_overlap_gate
 from sova.supervisor.gates.human_involvement import check_human_involvement_gate
 from sova.supervisor.gates.memory_pressure import check_memory_pressure_gate
 from sova.supervisor.gates.ownership import check_ownership_gate
-from sova.supervisor.gates.quota import check_quota_gate
 from sova.supervisor.gates.rate_limit import check_github_rate_limit_gate
 from sova.supervisor.gates.repeated_failure import check_repeated_failures_gate
 from sova.supervisor.gates.research_lookahead import (
@@ -233,19 +232,15 @@ class TaskProgressionEngine:
     def _update_remaining_capacity(
         decision: ProgressionDecision,
         remaining_slots: int,
-        remaining_quota: bool,
-    ) -> tuple[int, bool]:
-        """Decrement capacity counters for actionable decisions."""
+    ) -> int:
+        """The slots left after an actionable decision takes one."""
         if decision.action in NON_ACTIONABLE_ACTIONS or decision.action in (
             ProgressionAction.SPAWN_REBASE,
             ProgressionAction.RESET_STALE_STATE,
             ProgressionAction.REPAIR_TO_IN_REVIEW,
         ):
-            return remaining_slots, remaining_quota
-        remaining_slots -= 1
-        if decision.action == ProgressionAction.SPAWN_DEVELOPER:
-            remaining_quota = False
-        return remaining_slots, remaining_quota
+            return remaining_slots
+        return remaining_slots - 1
 
     async def _lookahead_holders(self, graph: DependencyGraph, task_ids: list[int]) -> list[LookaheadHolder] | None:
         """Queued issues ahead of development, or ``None`` when unavailable or the gate cannot apply.
@@ -289,13 +284,6 @@ class TaskProgressionEngine:
         cfg = self._config
 
         global_memory = check_memory_pressure_gate(cfg.memory_guard)
-        global_quota = await check_quota_gate(
-            is_developer=True,
-            quota_config=cfg.coderabbit_quota,
-            session_factory=self._session_factory,
-            repo=cfg.github_repo,
-            github_user=cfg.github_user,
-        )
         global_ci_budget = await check_ci_budget_gate(
             is_developer=True,
             github_user=self._adapter.github_user,
@@ -323,7 +311,6 @@ class TaskProgressionEngine:
         async def run_pass(plan_approved: set[tuple[str, int]] | None) -> list[ProgressionDecision]:
             """One walk over the queue. A researcher spawn that *plan_approved* excludes is not offered."""
             remaining_slots = cfg.max_parallel_agents - alive_count
-            remaining_quota = not bool(global_quota)
             # Running copy: each researcher spawn emitted here takes a place, like remaining_slots.
             reserved = list(lookahead_holders) if lookahead_holders is not None else None
             decisions: list[ProgressionDecision] = []
@@ -342,12 +329,6 @@ class TaskProgressionEngine:
                     "slots",
                     "All agent slots would be occupied",
                 )
-                effective_quota = self._effective_gate(
-                    global_quota,
-                    not remaining_quota,
-                    "quota",
-                    "CodeRabbit quota would be exhausted",
-                )
 
                 decision = await self._evaluate_single(
                     int(task.id),
@@ -355,7 +336,6 @@ class TaskProgressionEngine:
                     graph,
                     precomputed_memory=global_memory,
                     precomputed_rate_limit=global_rate_limit,
-                    precomputed_quota=effective_quota,
                     precomputed_slots=effective_slots,
                     precomputed_ci_budget=global_ci_budget,
                     precomputed_file_sets=precomputed_file_sets,
@@ -371,11 +351,7 @@ class TaskProgressionEngine:
                 if is_researcher and not offered:
                     continue  # apply_plan turns it into WAIT: it takes neither a slot nor a lookahead place
 
-                remaining_slots, remaining_quota = self._update_remaining_capacity(
-                    decision,
-                    remaining_slots,
-                    remaining_quota,
-                )
+                remaining_slots = self._update_remaining_capacity(decision, remaining_slots)
                 if is_researcher and reserved is not None:
                     reserved.append(LookaheadHolder(issue=decision.issue_number, kind=RESEARCHING))
             return decisions
@@ -963,7 +939,6 @@ class TaskProgressionEngine:
         *,
         precomputed_memory: BlockReason | None | object = _NOT_COMPUTED,
         precomputed_rate_limit: BlockReason | object | None = _NOT_COMPUTED,
-        precomputed_quota: BlockReason | None | object = _NOT_COMPUTED,
         precomputed_slots: BlockReason | None | object = _NOT_COMPUTED,
         precomputed_ci_budget: BlockReason | None | object = _NOT_COMPUTED,
         precomputed_file_sets: list[BranchFileSet] | None = None,
@@ -1077,7 +1052,6 @@ class TaskProgressionEngine:
             graph,
             precomputed_memory=precomputed_memory,
             precomputed_rate_limit=precomputed_rate_limit,
-            precomputed_quota=precomputed_quota,
             precomputed_slots=precomputed_slots,
             precomputed_ci_budget=precomputed_ci_budget,
             precomputed_file_sets=precomputed_file_sets,
@@ -1131,7 +1105,6 @@ class TaskProgressionEngine:
         *,
         precomputed_memory: BlockReason | None | object = _NOT_COMPUTED,
         precomputed_rate_limit: BlockReason | object | None = _NOT_COMPUTED,
-        precomputed_quota: BlockReason | None | object = _NOT_COMPUTED,
         precomputed_slots: BlockReason | None | object = _NOT_COMPUTED,
         precomputed_ci_budget: BlockReason | None | object = _NOT_COMPUTED,
         precomputed_file_sets: list[BranchFileSet] | None = None,
@@ -1230,7 +1203,6 @@ class TaskProgressionEngine:
 
         global_blocks = await self._resolve_global_gates(
             candidate,
-            precomputed_quota=precomputed_quota,
             precomputed_slots=precomputed_slots,
             precomputed_memory=precomputed_memory,
             precomputed_rate_limit=rate_limit_block,
@@ -1259,7 +1231,6 @@ class TaskProgressionEngine:
         self,
         candidate: ProgressionAction,
         *,
-        precomputed_quota: BlockReason | None | object,
         precomputed_slots: BlockReason | None | object,
         precomputed_memory: BlockReason | None | object,
         precomputed_rate_limit: BlockReason | object | None = _NOT_COMPUTED,
@@ -1277,21 +1248,6 @@ class TaskProgressionEngine:
 
         cfg = self._config
         is_developer = candidate == ProgressionAction.SPAWN_DEVELOPER
-        if precomputed_quota is _NOT_COMPUTED:
-            quota_block = await check_quota_gate(
-                is_developer=is_developer,
-                quota_config=cfg.coderabbit_quota,
-                session_factory=self._session_factory,
-                repo=cfg.github_repo,
-                github_user=cfg.github_user,
-            )
-        elif is_developer:
-            quota_block = precomputed_quota
-        else:
-            quota_block = None
-        if quota_block:
-            blocks.append(quota_block)
-
         if precomputed_ci_budget is _NOT_COMPUTED:
             ci_budget_block = await check_ci_budget_gate(
                 is_developer=is_developer,

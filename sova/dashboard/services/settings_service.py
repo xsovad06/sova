@@ -294,25 +294,6 @@ def build_installation_diff(project_dir: Path, cfg: ProjectConfig) -> Installati
 # Config reload dispatch: what a saved setting does to the running components.
 
 
-async def _start_pr_throttle_if_enabled(cfg: ProjectConfig, project_dir: Path | None) -> None:
-    """Start the PR throttle loop for *project_dir* once the quota is enabled at runtime.
-
-    Enabling the quota after the server started leaves no loop to reload; without one, create_pr's
-    heartbeat check sends every PR down the direct path. *project_dir* and *cfg* are the ones
-    ``reload_all_configs`` resolved (a request scope, else the single-project default ``create_app()``
-    was given, which need not be the working directory), so the start, the reload and the daemon
-    components lookup all act on the same project. ``None`` is multi-project mode with no request scope:
-    the root config decides nothing there, so nothing starts (a loop already registered under the working
-    directory is still reloaded by the caller, since that is the config the request just wrote).
-    """
-    from sova.dashboard.services.daemon_registry import ensure_pr_throttle_loop
-
-    if project_dir is None:
-        log.debug("settings.pr_throttle_start_skipped", reason="no project in scope")
-        return
-    await ensure_pr_throttle_loop(project_dir, cfg)
-
-
 async def dispatch_config_reload(
     target: str,
     cfg: ProjectConfig,
@@ -332,12 +313,12 @@ async def dispatch_config_reload(
         for mon in components.get("pr_monitors", []):
             mon.reload_config(cfg.pr_monitor, cfg.notification)
     elif target == "coderabbit_quota":
-        # Reloading acts on whatever loop *components* holds, which the caller looked up under the resolved
-        # project (the working directory when no project is in scope, as for every other target). Starting
-        # a new loop is a decision about a named project, so it needs one.
-        for throttle in components.get("pr_throttles", []):
-            throttle.reload_config(cfg.coderabbit_quota)
-        await _start_pr_throttle_if_enabled(cfg, project_dir)
+        loop = components.get("review_requests")
+        if loop is not None:
+            loop.wake()
+        elif project_dir is not None:
+            # None is multi-project mode with no project in scope: the root config decides nothing there.
+            daemon_registry.ensure_review_request_loop(project_dir, cfg)
     elif target == "integration":
         for mqm in components.get("merge_queue_monitors", []):
             mqm.reload_config(cfg.integration, cfg.notification)

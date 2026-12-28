@@ -299,8 +299,8 @@ async def resolve_addressed_threads(
         "step.address_external_findings.threads_resolved", step=step, count=resolved_count, requested=len(thread_ids)
     )
     # Resolving threads does not dismiss CodeRabbit's CHANGES_REQUESTED review: only its re-review of the
-    # pushed head does, and the PR waits in awaiting_bot_rereview until then. Posted once per step run
-    # (CodeRabbit allows one manual review an hour), never retried. A failed mutation is logged and not
+    # pushed head does, and the PR waits in awaiting_bot_rereview until then. Asked for once per step
+    # run (CodeRabbit allows one manual review an hour). A failed mutation is logged and not
     # counted, so a run that resolved no thread has nothing to ask a re-review for.
     if resolved_count:
         await trigger_coderabbit_review(ctx, ctx.pr_number, step=step)

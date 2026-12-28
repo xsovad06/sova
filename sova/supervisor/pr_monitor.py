@@ -1,17 +1,18 @@
 """PR monitor: background loop that polls open PRs for state changes.
 
 Detects state transitions (CI pass/fail, approval, changes requested, ready
-to merge), sends desktop notifications, and auto-retries rate-limited
-CodeRabbit reviews when quota is available. Notifications cover every PR; the
-retry skips one another login opened (``supervisor.respect_ownership``).
+to merge), sends desktop notifications, and asks CodeRabbit again for a review
+it refused over its limit. Notifications cover every PR; the retry skips one
+another login opened (``supervisor.respect_ownership``).
 
 Integrated into the dashboard lifespan alongside the liveness sweep and
-PR throttle loops.
+review request loops.
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from sova.config.loader import load_config
 from sova.config.models import PRMonitorConfig
+from sova.core.coderabbit_requests import REVIEW_COMMENT, forget_request, queue_after_refusal, request_loop_alive
 from sova.core.ownership import pr_owned_by_other
 from sova.utils import daemon_health
 from sova.utils.logging import get_logger
@@ -31,7 +33,11 @@ if TYPE_CHECKING:
 
 log = get_logger(component="supervisor.pr_monitor")
 
-_RATE_LIMIT_KEYWORDS = frozenset({"rate limit", "hourly quota", "usage limit"})
+# CodeRabbit's own marker and heading: a walkthrough of a delivered review may merely mention rate limits.
+_REFUSAL_RE = re.compile(
+    r"<!-- This is an auto-generated comment: rate limited by coderabbit\.ai -->|^[> \t]*#{1,6} +Review limit reached",
+    re.IGNORECASE | re.MULTILINE,
+)
 _RATE_CHECK_CACHE_TTL = 300.0  # 5 minutes
 _rate_check_cache: dict[tuple[str, int], tuple[float, bool]] = {}  # (repo, pr_number) -> (monotonic_ts, is_limited)
 
@@ -248,8 +254,9 @@ class PRMonitor:
             self._maybe_notify(curr)
 
         was_rate_limited = prev.rate_limited if prev else False
-        if was_rate_limited and not curr.rate_limited and self.monitor_config.auto_retry_coderabbit:
-            await self._retry_coderabbit_review(curr.number)
+        # Level-triggered while refused: a request that could not be stored, or a repeated refusal, has no new edge.
+        if (was_rate_limited or curr.rate_limited) and self.monitor_config.auto_retry_coderabbit:
+            await self._follow_up_refusal(curr.number, refused=curr.rate_limited, was_refused=was_rate_limited)
 
     def _maybe_notify(self, snapshot: PRSnapshot) -> None:
         """Send a notification if the new state is one we care about."""
@@ -279,8 +286,23 @@ class PRMonitor:
             state=snapshot.computed_state,
         )
 
-    async def _retry_coderabbit_review(self, pr_number: int) -> None:
-        """Post @coderabbitai review comment to trigger a re-review."""
+    async def _follow_up_refusal(self, pr_number: int, *, refused: bool, was_refused: bool) -> None:
+        """Ask again for a review CodeRabbit refused over its limit (*refused*), or whose refusal is gone.
+
+        With the quota tracked, a refusal queues a request once the window holds none, which waits for a free slot:
+        CodeRabbit leaves its refusal on the PR after the limit has ended, so that text going away is a poor signal.
+        It is the only one left without the queue (the quota or ``trigger_review`` off, or no request loop running).
+        """
+        cfg = await asyncio.to_thread(load_config, self.project_dir)
+        queued = cfg.coderabbit_quota.enabled and cfg.external_reviews.coderabbit.trigger_review
+        if not (queued and request_loop_alive(self.project_dir)):
+            if was_refused and not refused and await self._retry_coderabbit_review(pr_number):
+                await forget_request(cfg, pr_number, project_dir=self.project_dir)
+        elif refused and not await queue_after_refusal(cfg, pr_number, project_dir=self.project_dir):
+            log.warning("pr_monitor.retry_not_queued", pr=pr_number)
+
+    async def _retry_coderabbit_review(self, pr_number: int) -> bool:
+        """Post @coderabbitai review comment to trigger a re-review. True when it was posted."""
         from sova.utils.gh import resolve_gh_env
         from sova.utils.shell import run
 
@@ -289,7 +311,7 @@ class PRMonitor:
             env = await resolve_gh_env(self.github_user) if self.github_user else None
         except (RuntimeError, OSError):
             log.warning("pr_monitor.gh_env_failed", pr=pr_number, exc_info=True)
-            return
+            return False
         result = await run(
             "gh",
             "pr",
@@ -298,7 +320,7 @@ class PRMonitor:
             "--repo",
             self.repo,
             "--body",
-            "@coderabbitai review",
+            REVIEW_COMMENT,
             env=env,
         )
         _track_gh_rate_limit_pr_monitor(result, self.github_user)
@@ -308,6 +330,7 @@ class PRMonitor:
                 pr=pr_number,
                 stderr=result.stderr[:200],
             )
+        return result.success
 
 
 def pr_monitor_enabled(cfg: ProjectConfig) -> bool:
@@ -403,9 +426,7 @@ async def _is_coderabbit_rate_limited(
         author = (comment.get("author") or {}).get("login", "").lower()
         if author not in _CODERABBIT_LOGINS:
             continue
-        body = (comment.get("body") or "").lower()
-        if any(kw in body for kw in _RATE_LIMIT_KEYWORDS):
-            is_limited = True
+        is_limited = _REFUSAL_RE.search(comment.get("body") or "") is not None
         break
 
     _rate_check_cache[cache_key] = (now, is_limited)
