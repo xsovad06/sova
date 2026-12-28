@@ -149,16 +149,14 @@ _TIMEOUT_PATTERNS: tuple[str, ...] = (
     "deadline exceeded",
 )
 
-# Provider wording for a safety-classifier block, kept to the exact error text:
-# classify_error() also reads a coding agent's failure detail, which can quote
-# the target project's own code and output, so a bare "usage policy",
-# "safeguards" or "content_filter" (a plausible identifier) would misfile an
-# unrelated failure. "safeguards flagged" is the Claude CLI/API text ("Opus
-# 5.5's safeguards flagged this message") and "violating our usage policy" the
-# OpenAI moderation rejection ("flagged as potentially violating our usage
-# policy"). LiteLLM's own block is matched by class name in _EXCEPTION_NAMES.
+# Provider wording for a safety-classifier block, kept to the exact error text: classify_error() also reads a coding
+# agent's failure detail, which can quote the target project's own code, so a bare "usage policy", "safeguards" or
+# "content_filter" would misfile an unrelated failure. The first two are the Claude CLI's ("Opus 5.5's safeguards
+# flagged this message", "Haiku 5.5 can't help with this. Start a new session to continue."), the third is OpenAI
+# moderation's. LiteLLM's own block is matched by class name in _EXCEPTION_NAMES.
 _CONTENT_FILTER_PATTERNS: tuple[str, ...] = (
     "safeguards flagged",
+    "help with this. start a new session to continue",
     "violating our usage policy",
 )
 

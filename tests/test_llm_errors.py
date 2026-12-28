@@ -41,6 +41,11 @@ _SAFEGUARDS_DETAIL = (
     "terminal_reason=api_error; is_error=true; API Error: Opus 5.5's safeguards flagged this message "
     "(https://www.anthropic.com/legal/aup). This sometimes happens with safe, normal conversations."
 )
+# The CLI's other wording for the same block (Haiku 5.5, 2026-12-28), cut at 200 characters as the provider does.
+_CANNOT_HELP_DETAIL = (
+    "terminal_reason=api_error; is_error=true; API Error: Haiku 5.5 can't help with this. Start a new session to "
+    "continue.\n\nIt looked like a request for Claude's internal reasoning. Asking for its thinking"
+)
 
 
 class TestHierarchy:
@@ -107,6 +112,7 @@ class TestClassifyError:
         "detail",
         [
             _SAFEGUARDS_DETAIL,
+            _CANNOT_HELP_DETAIL,
             "Your request was flagged as potentially violating our usage policy",
         ],
     )
@@ -123,6 +129,7 @@ class TestClassifyError:
             "the safeguards in this module flag nothing",
             "see our usage policy",
             "content filter settings page",
+            "I can't help with this. The session store needs a schema change first",
             "FAILED tests/test_views.py::test_content_filter_rejects_empty_query",
         ],
     )
