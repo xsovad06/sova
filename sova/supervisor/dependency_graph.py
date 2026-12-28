@@ -92,6 +92,11 @@ def _launch_role(action: dict) -> str | None:
     return role if role in _INTERACTIVE_COMMANDS else None
 
 
+def withholds_launch(mode: str | None, role: str | None) -> bool:
+    """Whether an issue in suitability *mode* offers no first-start launch of *role*, on the graph or the board."""
+    return role in _INTERACTIVE_COMMANDS and (mode in _NO_LAUNCH_MODES or mode == SuitabilityMode.INTERACTIVE)
+
+
 def _actions_for_mode(actions: list[dict], mode: SuitabilityMode, issue_id: int) -> list[dict]:
     """Filter a node's drawer actions by its suitability mode, so the API is the one place that decides.
 
@@ -100,13 +105,9 @@ def _actions_for_mode(actions: list[dict], mode: SuitabilityMode, issue_id: int)
     `copy` action carrying a command to run in an interactive session, which starts no agent run.
     Other actions (triage, PR actions, the spec link) and the remaining modes are left as they are.
     """
-    if mode in _NO_LAUNCH_MODES:
-        return [a for a in actions if _launch_role(a) is None]
-    if mode != SuitabilityMode.INTERACTIVE:
-        return actions
+    kept = [a for a in actions if not withholds_launch(mode, _launch_role(a))]
     launch_roles = [role for a in actions if (role := _launch_role(a)) is not None]
-    kept = [a for a in actions if _launch_role(a) is None]
-    if not launch_roles:
+    if mode != SuitabilityMode.INTERACTIVE or not launch_roles:
         return kept
     command = f"{_INTERACTIVE_COMMANDS[launch_roles[0]]} {issue_id}"
     return [{"id": "copy-command", "label": "Copy command", "type": "copy", "command": command}, *kept]

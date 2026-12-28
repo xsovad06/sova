@@ -4,8 +4,9 @@
 // the developer on a researched one), sent through the Work page's own start (work/actions.js startOrQueue(), which
 // queues the issue when no slot is free). The server's refusal (unsuitable, duplicate, over budget) is shown as it is.
 //
-// Each result names the run a tap starts; an issue whose state runs no agent (in review, done) says so, and choosing
-// it sends nothing. A start is confirmed first: a stray tap in the list must not spend an agent run.
+// Each result names the run a tap starts; an issue offered none (in review, or an agent fit such as blocked or
+// interactive that withholds it) says so, and choosing it sends nothing. A start is confirmed first: a stray tap in
+// the list must not spend an agent run.
 
 import { startOrQueue } from '../work/actions.js';
 import { init as initSearch } from '../work/search.js';
@@ -34,7 +35,7 @@ function _render() {
 function _describe() {
   return function(entry) {
     var role = _role(entry);
-    if (!role) return '<span class="text-xs text-gray-500 whitespace-nowrap">no run in its state</span>';
+    if (!role) return '<span class="text-xs text-gray-500 whitespace-nowrap">no run offered</span>';
     var rc = roleColor(role);
     return '<span class="sova-badge ' + rc.bg + ' ' + rc.text + '">' + escapeHtml(_label(entry)) + '</span>';
   };
@@ -43,7 +44,8 @@ function _describe() {
 export async function startFromSearch(entry) {
   var role = _role(entry);
   if (!role) {
-    _notice = 'No agent runs on #' + entry.number + ' in its current state.';
+    var facts = [entry.state_label && 'state: ' + entry.state_label, entry.mode && 'agent fit: ' + entry.mode].filter(Boolean);
+    _notice = 'No agent run is offered on #' + entry.number + (facts.length ? ' (' + facts.join(', ') + ')' : '') + '.';
     _render();
     return;
   }

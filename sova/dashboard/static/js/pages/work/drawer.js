@@ -137,7 +137,10 @@ function _why(entry, stage) {
     : 'The tracker marks this issue in review, but no open PR is linked.';
   if (stage === 'needs') return (entry.reason || 'It needs you') + (entry.pr_number ? ' (PR #' + entry.pr_number + ').' : '.');
   if (stage === 'yours') return 'Agents skip it: ' + (entry.reason || 'no agent label yet') + '.';
-  if (stage === 'blocked') return 'It waits for ' + (entry.depends_on || []).map(function(n) { return '#' + n; }).join(', ') + ' to close.';
+  if (stage === 'blocked') {
+    var open = (entry.depends_on || []).map(function(n) { return '#' + n; }).join(', ');
+    return open ? 'It waits for ' + open + ' to close.' : 'It is on hold, or it waits for something this board cannot show.';
+  }
   if (stage === 'done') return 'Merged today' + (entry.pr_number ? ' with PR #' + entry.pr_number : '') + '.';
   if (stage === 'hidden') return 'Hidden from Up next. Unhide brings it back.';
   return entry.state_label ? 'Its state is ' + entry.state_label + '. It is not on the board.' : 'It is not on the board.';
