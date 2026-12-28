@@ -399,17 +399,17 @@ class TestMergeQueueMonitorFailurePaths:
             )
         assert entry_id is None
 
-    async def test_load_queued_entries_returns_empty_list_on_db_error(self, tmp_path: Path) -> None:
+    async def test_load_queued_entries_returns_none_on_db_error(self, tmp_path: Path) -> None:
         from sova.dashboard.services.merge_queue_monitor import _load_queued_entries
 
         with patch("sova.dashboard.services.merge_queue_monitor.get_session", _broken_session()):
-            assert await _load_queued_entries(tmp_path) == []
+            assert await _load_queued_entries(tmp_path) is None
 
     async def test_update_entry_status_swallows_db_error(self, tmp_path: Path) -> None:
         from sova.dashboard.services.merge_queue_monitor import _update_entry_status
 
         with patch("sova.dashboard.services.merge_queue_monitor.get_session", _broken_session()):
-            assert await _update_entry_status(1, "merged", tmp_path) is None
+            assert await _update_entry_status(1, "merged", tmp_path) is False
 
     def test_monitor_creation_skips_projects_with_unloadable_config(self, tmp_path: Path) -> None:
         from sova.dashboard.services.merge_queue_monitor import create_monitors_for_merge_queue

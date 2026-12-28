@@ -29,6 +29,7 @@ from sova.core.output import FULL_CHECK_LINE_PREFIX
 from sova.core.state import TASK_RUN_TERMINAL
 from sova.db.models import OutputLine, TaskRun
 from sova.db.session import get_session
+from sova.utils import daemon_health
 from sova.utils.logging import get_logger
 from sova.utils.memory import MemoryLevel, MemoryReason, memory_verdict, read_memory
 from sova.utils.process import is_process_alive
@@ -156,23 +157,26 @@ class AgentWatchdog:
             log.info("watchdog.stopped")
 
     async def _run_loop(self) -> None:
-        """Main loop: scan immediately, then sleep between scans."""
-        try:
-            # Initial scan to catch runs stuck before the watchdog started
-            await self._scan_once()
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001 (watchdog loop must survive any single-scan error)
-            log.warning("watchdog.scan_error", exc_info=True)
-
+        """Main loop: scan immediately (to catch runs stuck before the watchdog started), then sleep between scans."""
+        daemon_health.loop_started(
+            self._project_dir, daemon_health.WATCHDOG, interval_s=self._config.check_interval_seconds
+        )
         while True:
-            await self._interruptible_sleep(self._config.check_interval_seconds)
+            scanned = False
             try:
                 await self._scan_once()
+                scanned = True
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 (watchdog loop must survive any single-scan error)
                 log.warning("watchdog.scan_error", exc_info=True)
+            daemon_health.record_cycle(
+                self._project_dir,
+                daemon_health.WATCHDOG,
+                ok=scanned,
+                interval_s=self._config.check_interval_seconds,
+            )
+            await self._interruptible_sleep(self._config.check_interval_seconds)
 
     async def _scan_once(self) -> list[WatchdogFinding]:
         """Single scan pass: query active runs, detect anomalies, execute actions."""

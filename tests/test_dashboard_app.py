@@ -18,6 +18,7 @@ from httpx import ASGITransport, AsyncClient
 from sova.dashboard.app import create_app
 from sova.dashboard.security import require_same_origin_csrf
 from sova.dashboard.services import maintenance_service
+from sova.utils import daemon_health
 from sova.utils.origin import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
 from sova.work.display import STEPS
 from tests.conftest import agents_page_source, closing_stand_in, page_source
@@ -1363,13 +1364,111 @@ class TestHubWatchdogs:
                 patch.object(AgentWatchdog, "__init__", _init),
                 patch("sova.supervisor.watchdog.AgentWatchdog._run_loop", new=AsyncMock()),
             ):
+                app_module._register_hub_daemons(cfg)
                 watchdogs = app_module._start_watchdogs(tmp_path, cfg, is_multi=True)
 
             assert [w._slug for w in watchdogs] == ["good"]
+            states = {name: daemon_health.snapshot(Path(path))["watchdog"]["state"] for name, path in projects.items()}
+            assert states == {"bad": "stalled", "good": "starting"}
         finally:
             for watchdog in watchdogs:
                 await watchdog.stop()
             daemon_registry.set_daemon_components(previous)
+
+
+class TestHubDaemonRegistration:
+    """The hub records what it should run before it starts anything, for /api/health."""
+
+    def test_every_daemon_is_recorded_from_each_projects_own_switches(self, tmp_path: Path) -> None:
+        import sova.dashboard.app as app_module
+        from sova.config.models import (
+            OversightConfig,
+            PRMonitorConfig,
+            ProjectConfig,
+            SupervisorConfig,
+            WatchdogConfig,
+        )
+
+        projects = {name: str(tmp_path / name) for name in ("on", "off", "broken", "no_database")}
+        for path in projects.values():
+            Path(path).mkdir()
+        projects["gone"] = str(tmp_path / "gone")
+        on = {
+            "supervisor": SupervisorConfig(enabled=True, poll_interval_seconds=77),
+            "watchdog": WatchdogConfig(enabled=True),
+        }
+        monitor = PRMonitorConfig(enabled=True)
+        no_database = ProjectConfig(pr_monitor=monitor)
+        no_database.mark_stored_settings_missing()
+        configs = {
+            projects["on"]: ProjectConfig(github_repo="o/r", pr_monitor=monitor, **on),
+            projects["off"]: ProjectConfig(pr_monitor=monitor),  # on, but with no repository to monitor
+            projects["broken"]: None,
+            projects["no_database"]: no_database,
+        }
+
+        with (
+            patch.object(app_module, "list_projects", return_value=projects),
+            patch.object(app_module, "_try_load_config", side_effect=lambda p: configs[str(p)]),
+        ):
+            app_module._register_hub_daemons(ProjectConfig(oversight=OversightConfig(enabled=False)))
+
+        def states(name: str) -> dict[str, str]:
+            return {d: report["state"] for d, report in daemon_health.snapshot(Path(projects[name])).items()}
+
+        assert states("on") == {
+            "supervisor": "starting",
+            "pr_monitor": "starting",
+            "merge_queue_monitor": "starting",
+            "pr_throttle": "off",
+            "watchdog": "starting",
+        }
+        assert daemon_health.snapshot(Path(projects["on"]))["supervisor"]["interval_s"] == 77
+        assert states("off") == dict.fromkeys(states("on"), "off")
+        # Settings nobody could read: whether the daemons should run is unknown, so none of them may read as off.
+        for name in ("broken", "no_database", "gone"):
+            assert states(name) == dict.fromkeys(states("on"), "starting")
+        assert {name: report["state"] for name, report in daemon_health.snapshot(None).items()} == {
+            "liveness_sweep": "starting",
+            "recovery": "starting",
+            "oversight": "off",
+        }
+
+    @pytest.mark.usefixtures("_dispose_project_engines")
+    async def test_a_supervisor_that_cannot_start_is_reported_and_leaves_the_hub_running(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sova.config.registry as reg_mod
+        from sova.supervisor.daemon import SupervisorDaemon
+
+        monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
+        monkeypatch.setattr(reg_mod, "_REGISTRY_DIR", tmp_path / "registry")
+        monkeypatch.setattr(reg_mod, "_REGISTRY_FILE", tmp_path / "registry" / "projects.json")
+        good, bad = tmp_path / "good", tmp_path / "bad"
+        for project in (bad, good):
+            (project / ".claude").mkdir(parents=True)
+            (project / "sova.toml").write_text("[supervisor]\nenabled = true\n", encoding="utf-8")
+            reg_mod.register_project(project, slug=project.name)
+        real_start = SupervisorDaemon.start
+
+        def start(self: SupervisorDaemon) -> object:
+            if self._project_dir == bad:
+                raise RuntimeError("cannot start")
+            return real_start(self)
+
+        app = create_app(multi_project=True)
+        with (
+            patch("sova.utils.logging.setup_logging"),
+            patch.object(SupervisorDaemon, "start", start),
+            patch.object(SupervisorDaemon, "_poll_once", AsyncMock(return_value={})),
+        ):
+            async with app.router.lifespan_context(app):
+                assert daemon_health.snapshot(bad)["supervisor"]["state"] == "stalled"
+                assert daemon_health.snapshot(good)["supervisor"]["state"] in ("starting", "ok")
+                assert daemon_health.snapshot(good)["pr_monitor"]["state"] == "off"  # no repository configured
+        # Cleared at shutdown: the tasks it cancelled are not daemons that died.
+        assert daemon_health.snapshot(good) == {}
+        assert daemon_health.snapshot(None) == {}
 
 
 class TestWebSocketAgentStatus:

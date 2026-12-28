@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from sova.config.context import get_project_dir, resolve_project_dir_or_none
 from sova.config.loader import load_config
 from sova.db.session import get_session
+from sova.utils import daemon_health
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from sova.config.models import ProjectConfig
     from sova.dashboard.services.merge_queue_monitor import MergeQueueMonitor
     from sova.oversight.agent import OversightAgent
+    from sova.supervisor.daemon import SupervisorDaemon
     from sova.supervisor.pr_monitor import PRMonitor
     from sova.supervisor.pr_throttle import PRThrottleLoop
     from sova.supervisor.watchdog import AgentWatchdog
@@ -105,6 +107,25 @@ def get_oversight_lifecycle_lock() -> asyncio.Lock:
     return _oversight_lifecycle_lock
 
 
+async def start_daemon(project_dir: Path, cfg: ProjectConfig) -> SupervisorDaemon:
+    """Start and register *project_dir*'s supervisor daemon. The caller holds the project's lifecycle lock."""
+    from sova.db.session import get_session_factory
+    from sova.supervisor.daemon import SupervisorDaemon as _SupervisorDaemon
+
+    daemon_health.register(
+        project_dir, daemon_health.SUPERVISOR, enabled=True, interval_s=cfg.supervisor.poll_interval_seconds
+    )
+    try:
+        session_factory = await get_session_factory(project_dir)
+        daemon = _SupervisorDaemon(config=cfg, project_dir=project_dir, session_factory=session_factory)
+        daemon.start()
+    except BaseException:
+        daemon_health.start_failed(project_dir, daemon_health.SUPERVISOR)
+        raise
+    register_daemon(project_dir, daemon)
+    return daemon
+
+
 async def reload_daemon_config(project_dir: Path | None) -> None:
     """Hot-reload supervisor daemon config after settings update.
 
@@ -132,23 +153,17 @@ async def reload_daemon_config(project_dir: Path | None) -> None:
         daemon = get_daemon(project_dir)
 
         if not cfg.supervisor.enabled:
-            if daemon is not None and daemon.running:
-                await daemon.stop()
+            # Also when no daemon is registered: one that failed to start must stop reading as stalled.
+            daemon_health.mark_off(project_dir, daemon_health.SUPERVISOR)
+            if daemon is not None:
+                if daemon.running:
+                    await daemon.stop()
                 unregister_daemon(project_dir)
                 log.info("settings.daemon_stopped_on_disable")
-            elif daemon is not None:
-                daemon.reload_config(cfg)
-        elif daemon is not None:
+        elif daemon is not None and daemon.running:
             daemon.reload_config(cfg)
         else:
-            from sova.db.session import get_session_factory
-            from sova.supervisor.daemon import SupervisorDaemon
-
-            resolved = project_dir
-            session_factory = await get_session_factory(resolved)
-            new_daemon = SupervisorDaemon(config=cfg, project_dir=resolved, session_factory=session_factory)
-            new_daemon.start()
-            register_daemon(resolved, new_daemon)
+            await start_daemon(project_dir, cfg)
             log.info("settings.daemon_started_on_enable")
 
 
@@ -177,12 +192,14 @@ def get_daemon_components() -> dict[str, _DaemonComponents]:
 def clear_registries() -> None:
     """Forget the component registry, the PR throttle tasks and the lifecycle locks (app shutdown, tests).
 
-    Mutates in place, so a holder of one of these containers never keeps a stale one.
+    Mutates in place, so a holder of one of these containers never keeps a stale one. Clears the daemon health record
+    too, once the lifespan has cancelled its tasks: none of them is a daemon that died.
     """
     global _oversight_lifecycle_lock  # noqa: PLW0603
     _daemon_components.clear()
     _pr_throttle_tasks.clear()
     _daemon_lifecycle_locks.clear()
+    daemon_health.clear()
     _oversight_lifecycle_lock = None
 
 
@@ -224,8 +241,8 @@ async def ensure_pr_throttle_loop(project_dir: Path, cfg: ProjectConfig) -> bool
     if not cfg.coderabbit_quota.enabled:
         return False
 
+    from sova.supervisor.pr_throttle import _PROCESS_INTERVAL_SECONDS, recover_creating_entries, sibling_loop_alive
     from sova.supervisor.pr_throttle import PRThrottleLoop as _PRThrottleLoop
-    from sova.supervisor.pr_throttle import recover_creating_entries, sibling_loop_alive
 
     key = str(project_dir.resolve())
     if _daemon_components.get(key, {}).get("pr_throttles"):
@@ -244,6 +261,7 @@ async def ensure_pr_throttle_loop(project_dir: Path, cfg: ProjectConfig) -> bool
     sibling_alive = sibling_loop_alive(project_dir)
     registered = _daemon_components.setdefault(key, {}).setdefault("pr_throttles", [])
     registered.append(throttle)
+    daemon_health.register(project_dir, daemon_health.PR_THROTTLE, enabled=True, interval_s=_PROCESS_INTERVAL_SECONDS)
     try:
         if sibling_alive:
             log.info("pr_throttle.recovery_skipped_sibling_alive", project=key)
@@ -252,6 +270,7 @@ async def ensure_pr_throttle_loop(project_dir: Path, cfg: ProjectConfig) -> bool
                 await recover_creating_entries(session)
     except BaseException:
         registered.remove(throttle)
+        daemon_health.start_failed(project_dir, daemon_health.PR_THROTTLE)
         raise
     _pr_throttle_tasks.append(asyncio.create_task(throttle.run()))
     log.info("pr_throttle.loop_started", project=key)

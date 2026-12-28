@@ -606,40 +606,75 @@ class TestStateTransitionRecording:
         ]
         from sova.work.pr_state import _last_known_states
 
-        _last_known_states[500] = "awaiting_review"
+        _last_known_states[("o/r", 500)] = "awaiting_review"
         await _record_state_transitions(prs, repo="o/r", project_dir=tmp_path)
-        _last_known_states.pop(500, None)
+        _last_known_states.pop(("o/r", 500), None)
 
         events = await _events_for(tmp_path, 500)
         assert [(e.event_type, e.actor) for e in events] == [("approved", "testuser")]
         assert events[0].metadata_json == {"computed_state": "approved", "prev_state": "awaiting_review"}
 
+    @pytest.mark.parametrize("repos", [("o/one", "o/two"), ("", "")], ids=["two-repositories", "no-repository"])
+    async def test_one_pr_number_in_two_projects_is_two_prs(self, tmp_path: Path, repos: tuple[str, str]) -> None:
+        """On a hub the projects' refreshes alternate: each must compare with its own repository's last state."""
+        from sova.work.pr_state import _last_known_states, _record_state_transitions
+
+        async def refresh(project: int, state: str) -> None:
+            prs = [{"number": 504, "computed_state": state, "updated_at": "", "author": "u"}]
+            await _record_state_transitions(prs, repo=repos[project], project_dir=tmp_path / str(project))
+
+        _last_known_states.clear()
+        for _ in range(3):
+            await refresh(0, "approved")
+            await refresh(1, "ci_failed")
+        assert await _events_for(tmp_path, 504) == []
+
+        await refresh(1, "changes_requested")
+        await refresh(0, "approved")
+        _last_known_states.clear()
+
+        events = await _events_for(tmp_path, 504)
+        assert [(e.repo, e.event_type) for e in events] == [(repos[1], "reviewed")]
+        assert events[0].metadata_json == {"computed_state": "changes_requested", "prev_state": "ci_failed"}
+
+    async def test_two_projects_on_one_repository_record_a_transition_once(self, tmp_path: Path) -> None:
+        from sova.work.pr_state import _last_known_states, _record_state_transitions
+
+        _last_known_states.clear()
+        for state in ("draft", "approved"):
+            prs = [{"number": 505, "computed_state": state, "updated_at": "", "author": "u"}]
+            for repo in ("Owner/Repo", "owner/repo"):
+                await _record_state_transitions(prs, repo=repo, project_dir=tmp_path / repo)
+        _last_known_states.clear()
+
+        assert [e.event_type for e in await _events_for(tmp_path, 505)] == ["approved"]
+
     async def test_record_state_no_transition(self, tmp_path: Path) -> None:
         from sova.work.pr_state import _last_known_states, _record_state_transitions
 
-        _last_known_states[501] = "approved"
+        _last_known_states[("o/r", 501)] = "approved"
         prs = [{"number": 501, "computed_state": "approved", "updated_at": "", "author": "u"}]
         await _record_state_transitions(prs, repo="o/r", project_dir=tmp_path)
-        _last_known_states.pop(501, None)
+        _last_known_states.pop(("o/r", 501), None)
 
         assert await _events_for(tmp_path, 501) == []
 
     async def test_record_state_first_seen(self, tmp_path: Path) -> None:
         from sova.work.pr_state import _last_known_states, _record_state_transitions
 
-        _last_known_states.pop(502, None)
+        _last_known_states.pop(("o/r", 502), None)
         prs = [{"number": 502, "computed_state": "approved", "updated_at": "", "author": "u"}]
         await _record_state_transitions(prs, repo="o/r", project_dir=tmp_path)
-        assert _last_known_states[502] == "approved"
-        _last_known_states.pop(502, None)
+        assert _last_known_states[("o/r", 502)] == "approved"
+        _last_known_states.pop(("o/r", 502), None)
 
     async def test_record_state_unmapped_transition(self, tmp_path: Path) -> None:
         from sova.work.pr_state import _last_known_states, _record_state_transitions
 
-        _last_known_states[503] = "approved"
+        _last_known_states[("o/r", 503)] = "approved"
         prs = [{"number": 503, "computed_state": "draft", "updated_at": "", "author": "u"}]
         await _record_state_transitions(prs, repo="o/r", project_dir=tmp_path)
 
         # The state is still tracked, but "draft" has no event mapping, so nothing is written.
-        assert _last_known_states.pop(503, None) == "draft"
+        assert _last_known_states.pop(("o/r", 503), None) == "draft"
         assert await _events_for(tmp_path, 503) == []

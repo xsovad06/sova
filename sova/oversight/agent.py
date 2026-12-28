@@ -26,6 +26,7 @@ from sova.config.models import OversightConfig, ProjectConfig
 from sova.db.models import OversightFinding, OversightRun, OversightRunStatus
 from sova.db.session import get_session
 from sova.oversight.persona import load_persona
+from sova.utils import daemon_health
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -103,6 +104,7 @@ class OversightAgent:
 
     async def stop(self) -> None:
         """Cancel the oversight background task."""
+        daemon_health.mark_off(None, daemon_health.OVERSIGHT)
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
@@ -180,18 +182,18 @@ class OversightAgent:
                     await asyncio.shield(write)
             raise
 
-    async def run_cycle_once(self) -> None:
+    async def run_cycle_once(self) -> bool:
         """Execute a single wake cycle (open the run row, observe, analyze, propose, finish the row).
 
         Extracted from the loop body so the dashboard "Run Now" button can
         trigger an immediate cycle without waiting for the sleep interval.
         Serialized via ``_cycle_lock`` so a "Run Now" call waits for any
-        in-progress scheduled cycle (and vice versa).
+        in-progress scheduled cycle (and vice versa). False when the cycle ended in an error.
         """
         self._reload_config()
         if not self._config.enabled:
             log.debug("oversight.cycle_skip_disabled")
-            return
+            return True
 
         async with self._cycle_lock:
             run_id = str(uuid.uuid4())
@@ -225,6 +227,7 @@ class OversightAgent:
                     )
                 )
                 log.debug("oversight.cycle_done", cycle=cycle, run_id=run_id, duration_ms=duration_ms)
+                return status is OversightRunStatus.DONE
             except asyncio.CancelledError:
                 duration_ms = int((time.monotonic() - t0) * 1000)
                 await self._shielded(
@@ -237,6 +240,7 @@ class OversightAgent:
                 await self._shielded(
                     self._record_error_safe(run_id, cycle, duration_ms, started_at, str(exc), snapshot)
                 )
+                return False
 
     async def _run_loop(self) -> None:
         """Main loop: execute a wake cycle, then sleep for the configured interval.
@@ -244,14 +248,23 @@ class OversightAgent:
         Exits when ``enabled`` becomes False so ``running`` returns False and
         the settings router can re-start the agent if re-enabled.
         """
+        daemon_health.loop_started(None, daemon_health.OVERSIGHT, interval_s=self._config.wake_interval_minutes * 60)
         while True:
             self._reload_config()
             if not self._config.enabled:
+                daemon_health.mark_off(None, daemon_health.OVERSIGHT)
                 log.info("oversight.loop_exit_disabled")
                 self._task = None
                 return
-            await self.run_cycle_once()
+            cycle_ok = await self.run_cycle_once()
             interval_seconds = self._config.wake_interval_minutes * 60
+            daemon_health.record_cycle(
+                None,
+                daemon_health.OVERSIGHT,
+                ok=cycle_ok,
+                interval_s=interval_seconds,
+                enabled=self._config.enabled,
+            )
             await self._interruptible_sleep(interval_seconds)
 
     async def _analyze(self, snapshot: dict, run_id: str) -> tuple[list[OversightFinding], str | None]:

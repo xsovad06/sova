@@ -1194,6 +1194,16 @@ def _reset_push_states() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
+def _reset_daemon_health() -> Iterator[None]:
+    """Forget every daemon a loop under test recorded, so a hub health test never reads another test's dead task."""
+    from sova.utils import daemon_health
+
+    daemon_health.clear()
+    yield
+    daemon_health.clear()
+
+
+@pytest.fixture(autouse=True)
 def _reset_retention_clock() -> Iterator[None]:
     """Clear the dashboard's per-project retention clock before and after every test.
 

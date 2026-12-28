@@ -711,7 +711,7 @@ class TestDailyUpkeep:
             patch.object(maintenance_service, "run_retention_cleanups", new_callable=AsyncMock) as cleanups,
             patch.object(maintenance_service, "log") as log,
         ):
-            await maintenance_service.run_daily_upkeep(tmp_path, ProjectConfig())
+            assert await maintenance_service.run_daily_upkeep(tmp_path, ProjectConfig()) is False
 
         assert log.warning.call_args.args[0] == "daily_backup.failed"
         assert log.warning.call_args.kwargs["exc_info"] is True
@@ -765,8 +765,8 @@ class TestDailyUpkeep:
             patch.object(maintenance_service, "cleanup_old_output", side_effect=RuntimeError("database is locked")),
             patch.object(maintenance_service, "log") as log,
         ):
-            await maintenance_service.run_daily_upkeep(tmp_path, ProjectConfig())
-            await maintenance_service.run_daily_upkeep(tmp_path, ProjectConfig())
+            assert await maintenance_service.run_daily_upkeep(tmp_path, ProjectConfig()) is False
+            assert await maintenance_service.run_daily_upkeep(tmp_path, ProjectConfig()) is False
 
         failures = [c for c in log.warning.call_args_list if c.args[0] == "daily_retention.failed"]
         assert len(failures) == 2
@@ -788,12 +788,12 @@ class TestDailyUpkeep:
             patch.object(maintenance_service, "log") as log,
         ):
             feed.return_value.prune_old_events = AsyncMock(return_value=0)
-            await maintenance_service.run_daily_upkeep(tmp_path, ProjectConfig())
+            assert await maintenance_service.run_daily_upkeep(tmp_path, ProjectConfig()) is False
             assert resources.await_count == 1
             assert log.warning.call_args.args[0] == "daily_retention.incomplete"
             log.info.assert_not_called()
-            await maintenance_service.run_daily_upkeep(tmp_path, ProjectConfig())
-            await maintenance_service.run_daily_upkeep(tmp_path, ProjectConfig())
+            assert await maintenance_service.run_daily_upkeep(tmp_path, ProjectConfig()) is True  # prunes
+            assert await maintenance_service.run_daily_upkeep(tmp_path, ProjectConfig()) is True  # nothing due
 
         assert output.await_count == 2
         assert log.info.call_args.args[0] == "daily_retention.done"
