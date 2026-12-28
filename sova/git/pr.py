@@ -123,6 +123,7 @@ class CICheck:
     conclusion: CheckConclusion | None
     details_url: str
     started_at: str = ""  # ISO time on GitHub's clock, "" when the lookup that built it does not report one
+    completed_at: str = ""  # the same, for the time it finished
 
     @property
     def is_completed(self) -> bool:
@@ -1476,8 +1477,9 @@ async def get_ci_checks_for_sha(sha: str, *, repo: str, github_user: str = "") -
                 name=item.get("name", ""),
                 status=status,
                 conclusion=conclusion,
-                details_url=item.get("details_url", ""),
+                details_url=item.get("details_url") or "",
                 started_at=item.get("started_at") or "",
+                completed_at=item.get("completed_at") or "",
             )
         )
 
@@ -1493,6 +1495,7 @@ async def get_ci_checks_for_sha(sha: str, *, repo: str, github_user: str = "") -
                 conclusion=conclusion,
                 details_url=item.get("target_url", "") or "",
                 started_at=item.get("created_at") or "",
+                completed_at=(item.get("updated_at") or "") if status == CheckStatus.COMPLETED else "",
             )
         )
 

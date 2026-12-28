@@ -2087,6 +2087,7 @@ class TestGetCIChecksForSha:
                         "conclusion": "success",
                         "details_url": "https://github.com/runs/1",
                         "started_at": "2026-12-24T10:00:00Z",
+                        "completed_at": "2026-12-24T10:05:00Z",
                     }
                 ]
             }
@@ -2099,6 +2100,7 @@ class TestGetCIChecksForSha:
                         "state": "success",
                         "target_url": "https://sonar/1",
                         "created_at": "2026-12-24T11:00:00Z",
+                        "updated_at": "2026-12-24T11:05:00Z",
                     },
                 ]
             }
@@ -2110,6 +2112,7 @@ class TestGetCIChecksForSha:
 
             assert len(checks) == 2
             assert [check.started_at for check in checks] == ["2026-12-24T10:00:00Z", "2026-12-24T11:00:00Z"]
+            assert [check.completed_at for check in checks] == ["2026-12-24T10:05:00Z", "2026-12-24T11:05:00Z"]
             assert checks[0].name == "tests"
             assert checks[0].status == CheckStatus.COMPLETED
             assert checks[0].conclusion == CheckConclusion.SUCCESS
@@ -2132,7 +2135,7 @@ class TestGetCIChecksForSha:
         check_runs = json.dumps(
             {
                 "check_runs": [
-                    {"name": "build", "status": "queued", "conclusion": None, "details_url": ""},
+                    {"name": "build", "status": "queued", "conclusion": None, "details_url": None},
                     {"name": "deploy", "status": "in_progress", "conclusion": None, "details_url": ""},
                 ]
             }
@@ -2144,6 +2147,7 @@ class TestGetCIChecksForSha:
 
             assert checks[0].status == CheckStatus.QUEUED
             assert checks[0].conclusion is None
+            assert checks[0].details_url == ""
             assert checks[1].status == CheckStatus.IN_PROGRESS
             assert checks[1].conclusion is None
 

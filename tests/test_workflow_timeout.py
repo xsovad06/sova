@@ -10,6 +10,7 @@ import pytest
 
 from sova.core.context import ExecutionContext
 from sova.core.workflow import WorkflowEngine
+from sova.git.head_ci import CI_POLL_INTERVAL_SECONDS
 from sova.llm.complexity import ComplexityTier
 
 
@@ -117,6 +118,17 @@ class TestComplexityTierTimeouts:
 
         ctx.complexity = ComplexityTier.EPIC
         assert engine._step_timeout("monitor_ci") == expected
+
+    def test_resolve_external_reviews_timeout_covers_its_ci_wait(self, ctx: ExecutionContext) -> None:
+        """The step waits out the grace period only with ci.full_suite_label set, so only then is it extended."""
+        engine = WorkflowEngine(steps=[], ctx=ctx)
+        ctx.config.ci.no_checks_grace_period = 3600
+        base = ctx.config.agent.step_timeout_normal
+        assert engine._step_timeout("resolve_external_reviews") == base
+
+        ctx.config.ci.full_suite_label = "full-ci"
+        two_polls = 2 * CI_POLL_INTERVAL_SECONDS
+        assert engine._step_timeout("resolve_external_reviews") == base + 3600 + two_polls
 
     def test_generic_step_timeout_complex_tier(self, ctx: ExecutionContext) -> None:
         """Generic steps (validate, commit, etc.) resolve to agent.step_timeout_complex."""

@@ -19,29 +19,96 @@ marker and escape ``pipeline.max_address_review_cycles``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import partial
+
 from sova.adapters.review_threads import (
     DismissOutcome,
+    ReviewSnapshot,
     dismiss_bot_reviews,
     fetch_review_snapshot,
     head_summary_handled_refs,
     resolved_thread_evidence,
     verified_for_dismissal,
 )
+from sova.config.models import CIConfig
 from sova.core.context import ExecutionContext
 from sova.core.steps.base import BaseStep, StepResult
 from sova.core.steps.resolve_review_threads import finish_cycle_for_context
-from sova.git.head_ci import read_head_ci_state
+from sova.git.head_ci import CI_POLL_INTERVAL_SECONDS, UNKNOWN, HeadCiState, confirm_head_ci, wait_for_head_ci
 from sova.git.pr import get_pr_head_sha
+from sova.git.required_checks import RequiredChecks
 from sova.utils.logging import get_logger
 
 log = get_logger(component="step.resolve_external_reviews")
+
+
+def ci_wait_budget(ci: CIConfig) -> int:
+    """How long the step may wait for the head's CI, on top of its other work: 0 is a single read.
+
+    Only a project whose full suite waits for a label waits. Until its checks have held for the grace period, a
+    required check the push has yet to register cannot be told from one the label starts, and ``monitor_ci`` can end
+    earlier. The engine adds this to the step's deadline, so a long grace period cannot fail the run.
+    """
+    return ci.no_checks_grace_period + 2 * CI_POLL_INTERVAL_SECONDS if ci.full_suite_label else 0
+
+
+async def _wait_for_ci(
+    head_sha: str, required: RequiredChecks, heartbeat: Callable[[str], None] | None
+) -> HeadCiState | None:
+    """The state the step's wait ended with, or None when the project needs no wait (:func:`ci_wait_budget`)."""
+    budget = ci_wait_budget(required.ci)
+    if not budget:
+        return None
+
+    async def still_head() -> bool:
+        # An unreadable head does not say it moved: the wait goes on, and the read before the dismissal decides.
+        current = await get_pr_head_sha(required.pr, repo=required.repo, github_user=required.github_user)
+        return not current or current == head_sha
+
+    def on_poll(state: HeadCiState) -> None:
+        if heartbeat is not None:
+            heartbeat(f"Waiting for CI on {head_sha[:7]}: {state.state}, {len(state.pending)} checks pending")
+
+    return await wait_for_head_ci(head_sha, required, wait_seconds=budget, still_head=still_head, on_poll=on_poll)
+
+
+def _is_bot_change_request(review: dict) -> bool:
+    return review.get("state") == "CHANGES_REQUESTED" and (review.get("user") or {}).get("type") == "Bot"
+
+
+async def _ci_for_dismissal(
+    head_sha: str,
+    required: RequiredChecks,
+    snapshot: ReviewSnapshot,
+    heartbeat: Callable[[str], None] | None,
+) -> tuple[ReviewSnapshot, HeadCiState] | None:
+    """The head's CI and the reviews to judge it against, or None when nothing may be dismissed."""
+    pr, repo, github_user = required.pr, required.repo, required.github_user
+    waited = await _wait_for_ci(head_sha, required, heartbeat)
+    if waited is not None:
+        # A thread reopened during the wait must keep its review.
+        fresh = await fetch_review_snapshot(repo, pr, github_user=github_user, head_sha=head_sha)
+        if fresh is None:
+            log.warning("resolve_reviews.fetch_failed", pr=pr)
+            return None
+        snapshot = fresh
+    ci = await confirm_head_ci(head_sha, required) if waited is None or waited.passing else waited
+    # GitHub has no head precondition on a dismissal: re-reading the head right before it narrows the window
+    # in which a new push could ride on the previous commit's green checks.
+    if ci.head_moved or await get_pr_head_sha(pr, repo=repo, github_user=github_user) != head_sha:
+        log.warning("resolve_reviews.head_moved", pr=pr, head=head_sha[:7])
+        return None
+    return snapshot, ci
 
 
 async def _dismiss_bot_reviews(
     pr_number: int,
     *,
     repo: str,
+    ci_config: CIConfig,
     github_user: str = "",
+    heartbeat: Callable[[str], None] | None = None,
 ) -> DismissOutcome | None:
     """Dismiss the bot CHANGES_REQUESTED reviews the shared gate allows. Returns what was dismissed and kept.
 
@@ -61,14 +128,16 @@ async def _dismiss_bot_reviews(
         log.warning("resolve_reviews.head_unknown", pr=pr_number)
         return None
     snapshot = await fetch_review_snapshot(repo, pr_number, github_user=github_user, head_sha=head_sha)
+    ci = HeadCiState(UNKNOWN)
+    # CI matters only to a bot's change request, and reading it can take the whole grace period.
+    if snapshot is not None and any(_is_bot_change_request(review) for review in snapshot.reviews):
+        required = RequiredChecks(pr_number, repo=repo, ci=ci_config, github_user=github_user)
+        judged = await _ci_for_dismissal(head_sha, required, snapshot, heartbeat)
+        if judged is None:
+            return None
+        snapshot, ci = judged
     if snapshot is None:
         log.warning("resolve_reviews.fetch_failed", pr=pr_number)
-        return None
-    ci = await read_head_ci_state(head_sha, repo=repo, github_user=github_user)
-    # GitHub has no head precondition on a dismissal: re-reading the head right before it narrows the window
-    # in which a new push could ride on the previous commit's green checks.
-    if await get_pr_head_sha(pr_number, repo=repo, github_user=github_user) != head_sha:
-        log.warning("resolve_reviews.head_moved", pr=pr_number, head=head_sha[:7])
         return None
     resolved, closed_by_sova = resolved_thread_evidence(snapshot.threads.values(), snapshot.sova_login)
     handled = head_summary_handled_refs(snapshot.reviews, head_sha, snapshot.sova_login)
@@ -120,7 +189,9 @@ class ResolveExternalReviewsStep(BaseStep):
             outcome = await _dismiss_bot_reviews(
                 ctx.pr_number,
                 repo=ctx.repo,
+                ci_config=ctx.config.ci,
                 github_user=ctx.config.github_user,
+                heartbeat=partial(self._write_heartbeat, ctx),
             )
             if outcome is not None and outcome.dismissed:
                 log.info("step.resolve_external_reviews.reviews_dismissed", count=len(outcome.dismissed))

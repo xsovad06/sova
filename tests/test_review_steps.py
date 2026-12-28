@@ -6,14 +6,19 @@ Split from tests/test_core.py; see docs/testing-guidelines.md, "Test File Layout
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from sova.adapters.review_threads import REPLY_MARKER, DismissOutcome, ReviewFinding, ReviewSnapshot, build_findings
-from sova.git.head_ci import FAILING, PASSING, PENDING, HeadCiState
+from sova.config.models import CIConfig
+from sova.git.head_ci import FAILING, PASSING, PENDING, HeadCiState, wait_for_head_ci
+from sova.git.pr import CheckConclusion, CheckStatus, CICheck
+from sova.git.required_checks import RequiredChecks
 from tests.core_helpers import _make_ctx, empty_review_snapshot
 
 _AR = "sova.core.steps.address_review"
@@ -670,12 +675,12 @@ class TestDismissBotReviews:
         with (
             patch(f"{self._MOD}.get_pr_head_sha", new=AsyncMock(return_value=head)),
             patch(f"{self._MOD}.fetch_review_snapshot", new=AsyncMock(return_value=snapshot)),
-            patch(f"{self._MOD}.read_head_ci_state", new=AsyncMock(return_value=ci)),
+            patch(f"{self._MOD}.confirm_head_ci", new=AsyncMock(return_value=ci)),
             patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value=None)),
             patch("sova.adapters.review_threads.run", new_callable=AsyncMock) as mock_run,
         ):
             mock_run.return_value = MagicMock(success=True, stdout="", stderr="")
-            outcome = await _dismiss_bot_reviews(42, repo="user/repo")
+            outcome = await _dismiss_bot_reviews(42, repo="user/repo", ci_config=CIConfig())
         return (None if outcome is None else len(outcome.dismissed)), mock_run
 
     async def test_dismisses_once_every_thread_is_resolved_on_green_ci(self) -> None:
@@ -696,6 +701,124 @@ class TestDismissBotReviews:
         count, mock_run = await self._call(head="a" * 40, snapshot=self._snapshot(thread_resolved=resolved), ci=ci)
         assert count == 0
         mock_run.assert_not_awaited()
+
+    async def _dismissed_with(
+        self,
+        name: str,
+        conclusion: CheckConclusion,
+        *,
+        label: str = "",
+        reopened_after: float = float("inf"),
+        moved_after: float = float("inf"),
+        labeled_after_wait: bool = False,
+    ) -> tuple[list[int] | None, float]:
+        """The reviews dismissed when the head shows one check, just done, and the base branch requires ``test``.
+
+        Only GitHub's answers and the time are faked: the reviewer reopens the thread *reopened_after* seconds in,
+        a push moves the head *moved_after* seconds in, and *labeled_after_wait* puts *label* on once the wait is
+        over. None when nothing could be checked. Also returns the seconds waited.
+        """
+        from sova.core.steps.resolve_external_reviews import _dismiss_bot_reviews
+
+        started = now = 1_800_000_000.0
+        finished = datetime.fromtimestamp(started, UTC).isoformat()
+        checks = [CICheck(name, CheckStatus.COMPLETED, conclusion, "", completed_at=finished)]
+        rule = {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "test"}]}}
+        labels: list[dict] = []
+        fetches = 0
+
+        async def head_sha(*_args: object, **_kwargs: object) -> str:
+            return ("a" if now - started < moved_after else "b") * 40
+
+        async def run_gh(*args: str, **_kwargs: object) -> tuple[bool, str, str]:
+            answers = {
+                "api --paginate": [rule],
+                "api repos/user/repo/branches/main": {"protection": {"required_status_checks": {"contexts": []}}},
+                "pr view": {"baseRefName": "main", "labels": labels},
+                "pr checks": [],
+                "run list": [],
+                "api repos/user/repo/issues/42/events?per_page=100": [],
+            }
+            return True, json.dumps(answers[" ".join(args[:2])]), ""
+
+        async def sleep(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        async def fetch(*_args: object, **_kwargs: object) -> ReviewSnapshot:
+            nonlocal fetches
+            fetches += 1
+            if labeled_after_wait and fetches == 2:  # the read that follows the wait
+                labels.append({"name": label})
+            return self._snapshot(thread_resolved=now - started < reopened_after)
+
+        with (
+            patch(f"{self._MOD}.get_pr_head_sha", new=head_sha),
+            patch(f"{self._MOD}.fetch_review_snapshot", new=fetch),
+            patch(f"{self._MOD}.wait_for_head_ci", new=partial(wait_for_head_ci, sleep=sleep)),
+            patch(f"{self._MOD}.RequiredChecks", new=partial(RequiredChecks, clock=lambda: now)),
+            patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=checks)),
+            patch("sova.git.required_checks.run_gh", new=run_gh),
+            patch("sova.git.pr_phases.run_gh", new=run_gh),
+            patch("sova.adapters.review_threads.run", new_callable=AsyncMock) as mock_run,
+        ):
+            mock_run.return_value = MagicMock(success=True, stdout="", stderr="")
+            outcome = await _dismiss_bot_reviews(42, repo="user/repo", ci_config=CIConfig(full_suite_label=label))
+        dismissed = None if outcome is None else outcome.dismissed
+        assert mock_run.await_count == len(dismissed or [])
+        return dismissed, now - started
+
+    @pytest.mark.parametrize(
+        ("name", "conclusion", "dismissed"),
+        [
+            ("docs", CheckConclusion.SKIPPED, []),  # the required check has not registered yet (#1777)
+            ("lint", CheckConclusion.SUCCESS, []),
+            ("test", CheckConclusion.SUCCESS, [1001]),
+        ],
+    )
+    async def test_nothing_is_dismissed_until_the_required_check_registers(
+        self, name: str, conclusion: CheckConclusion, dismissed: list[int]
+    ) -> None:
+        assert await self._dismissed_with(name, conclusion) == (dismissed, 0)
+
+    async def test_a_suite_that_waits_for_its_label_holds_a_dismissal_for_the_grace_period_only(self) -> None:
+        """``monitor_ci`` ends right after the last check, when ``test`` could still be one the push registers."""
+        assert await self._dismissed_with("lint", CheckConclusion.SUCCESS, label="full-ci") == ([1001], 120)
+
+    async def test_a_thread_reopened_during_the_grace_period_keeps_the_review(self) -> None:
+        dismissed = await self._dismissed_with("lint", CheckConclusion.SUCCESS, label="full-ci", reopened_after=60)
+        assert dismissed == ([], 120)
+
+    async def test_a_push_during_the_wait_ends_it(self) -> None:
+        dismissed = await self._dismissed_with("lint", CheckConclusion.SUCCESS, label="full-ci", moved_after=45)
+        assert dismissed == (None, 60)
+
+    async def test_a_label_added_after_the_wait_keeps_the_review(self) -> None:
+        """The label starts the suite on the same commit, so the head read before the dismissal cannot tell."""
+        dismissed = await self._dismissed_with(
+            "lint", CheckConclusion.SUCCESS, label="full-ci", labeled_after_wait=True
+        )
+        assert dismissed == ([], 120)
+
+    @pytest.mark.parametrize("state", ["DISMISSED", "COMMENTED"])
+    async def test_ci_is_not_read_without_a_bot_review_to_dismiss(self, state: str) -> None:
+        from sova.core.steps.resolve_external_reviews import _dismiss_bot_reviews
+
+        human = {"id": 2002, "state": "CHANGES_REQUESTED", "user": {"login": "maintainer", "type": "User"}, "body": ""}
+        snapshot = self._snapshot(thread_resolved=True, extra_reviews=(human,))
+        snapshot.reviews[0]["state"] = state
+        with (
+            patch(f"{self._MOD}.get_pr_head_sha", new=AsyncMock(return_value="a" * 40)),
+            patch(f"{self._MOD}.fetch_review_snapshot", new=AsyncMock(return_value=snapshot)),
+            patch(f"{self._MOD}.wait_for_head_ci", new=AsyncMock()) as wait,
+            patch(f"{self._MOD}.confirm_head_ci", new=AsyncMock()) as confirm,
+        ):
+            outcome = await _dismiss_bot_reviews(42, repo="user/repo", ci_config=CIConfig(full_suite_label="full-ci"))
+
+        assert outcome is not None
+        assert outcome.kept == [{"review_id": 2002, "reason": "human review: left to its author"}]
+        wait.assert_not_awaited()
+        confirm.assert_not_awaited()
 
     async def test_the_pipeline_policy_authorizes_bot_reviews_only(self) -> None:
         """Every condition met for both, yet only the bot's review is dismissed: a human one is never authorized."""
@@ -814,10 +937,10 @@ class TestDismissBotReviews:
             patch(
                 f"{self._MOD}.fetch_review_snapshot", new=AsyncMock(return_value=self._snapshot(thread_resolved=True))
             ),
-            patch(f"{self._MOD}.read_head_ci_state", new=AsyncMock(return_value=HeadCiState(PASSING))),
+            patch(f"{self._MOD}.confirm_head_ci", new=AsyncMock(return_value=HeadCiState(PASSING))),
             patch("sova.adapters.review_threads.run", new_callable=AsyncMock) as mock_run,
         ):
-            count = await _dismiss_bot_reviews(42, repo="user/repo")
+            count = await _dismiss_bot_reviews(42, repo="user/repo", ci_config=CIConfig())
         assert count is None
         mock_run.assert_not_awaited()
 

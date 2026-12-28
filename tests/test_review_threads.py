@@ -10,7 +10,9 @@ import asyncio
 import base64
 import json
 import os
+from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -22,8 +24,10 @@ from sova.adapters.review_threads import (
     DECLINED_MARKER,
     REPLY_MARKER,
     SUMMARY_UPDATED,
+    DismissalRequest,
     Disposition,
     DispositionsError,
+    FinishOutcome,
     ReviewFinding,
     ReviewSnapshot,
     RoundContext,
@@ -52,7 +56,8 @@ from sova.adapters.review_threads import (
 )
 from sova.adapters.review_threads import _is_sova_reply as is_sova_reply
 from sova.cli.app import app
-from sova.config.models import ProjectConfig
+from sova.config.models import CIConfig, ProjectConfig
+from sova.git import pr_phases, required_checks
 from sova.git.diff import PatchUnreadable
 from sova.git.head_ci import (
     FAILING,
@@ -62,10 +67,12 @@ from sova.git.head_ci import (
     UNKNOWN,
     HeadCiState,
     classify_checks,
+    confirm_head_ci,
     read_head_ci_state,
     wait_for_head_ci,
 )
 from sova.git.pr import CheckConclusion, CheckStatus, CICheck, UnknownCommitError
+from sova.git.required_checks import RequiredChecks
 from sova.ipc.handoff import DashboardHandoff, read_pr_handoff, write_handoff_file
 from sova.utils.review_markers import (
     format_address_summary,
@@ -373,6 +380,7 @@ async def _apply(
     resolve: AsyncMock | None = None,
     ci: HeadCiState | None = None,
     allow_dismiss: tuple[int, ...] = (),
+    still_passing: AsyncMock | None = None,
     amend_round: bool = False,
     **extra: object,
 ):
@@ -396,8 +404,7 @@ async def _apply(
             dispositions=dispositions,
             ci_line=ci.describe(_HEAD),
             ci=ci.to_dict(),
-            ci_passing=ci.passing,
-            allow_dismiss=allow_dismiss,
+            dismissal=DismissalRequest(allow=allow_dismiss, ci_passing=ci.passing, still_passing=still_passing),
             round_ctx=RoundContext(amend_round=amend_round, **extra),
         )
     return outcome, adapter, reply, resolve, run
@@ -507,6 +514,25 @@ class TestApplyDispositions:
         run.assert_not_awaited()
         assert outcome.kept_reviews == [{"review_id": 20, "reason": "unverified findings", "refs": ["thread:T1"]}]
 
+    @pytest.mark.parametrize(("still", "dismissed"), [(True, [20]), (False, [])])
+    async def test_ci_is_confirmed_after_the_writes_and_before_the_dismissal(
+        self, still: bool, dismissed: list[int]
+    ) -> None:
+        threads = [_thread("T1", author="fullsend", bot=True, review_id=20)]
+        snapshot = _snapshot(threads, [_review(20, "fullsend[bot]", bot=True)])
+        still_passing = AsyncMock(return_value=still)
+        outcome, _, _, _, run = await _apply(
+            snapshot,
+            [_disp("thread:T1")],
+            ci=HeadCiState(PASSING),
+            allow_dismiss=(20,),
+            still_passing=still_passing,
+        )
+
+        still_passing.assert_awaited_once()
+        assert outcome.dismissed == dismissed
+        assert run.await_count == len(dismissed)
+
     async def test_a_failed_dismissal_is_a_failed_write(self) -> None:
         threads = [_thread("T1", author="fullsend", bot=True, review_id=20)]
         snapshot = _snapshot(threads, [_review(20, "fullsend[bot]", bot=True)])
@@ -526,8 +552,7 @@ class TestApplyDispositions:
                 dispositions=[_disp("thread:T1", "already_fixed")],
                 ci_line="",
                 ci={},
-                ci_passing=True,
-                allow_dismiss=(20,),
+                dismissal=DismissalRequest(allow=(20,), ci_passing=True),
             )
 
         assert not outcome.ok
@@ -725,40 +750,348 @@ def _check(name: str, status: CheckStatus, conclusion: CheckConclusion | None = 
     return CICheck(name=name, status=status, conclusion=conclusion, details_url="")
 
 
+def _passed(name: str, *, run: int = 0, ago: float = 3600) -> CICheck:
+    """A check of workflow run *run* that passed *ago* seconds before ``_NOW``."""
+    url = f"https://github.com/o/r/actions/runs/{run}/job/1" if run else ""
+    finished = datetime.fromtimestamp(_NOW - ago, UTC).isoformat()
+    return CICheck(name, CheckStatus.COMPLETED, CheckConclusion.SUCCESS, url, completed_at=finished)
+
+
+_NOW = 1_800_000_000.0
+_LABELED_AT = "2027-01-01T00:00:00Z"
+_OWED = "a workflow run after the label full-ci"
+_SKIPPED = _check("docs", CheckStatus.COMPLETED, CheckConclusion.SKIPPED)
+_RUNNING = _check("e2e", CheckStatus.IN_PROGRESS)
+_FAILED = _check("lint", CheckStatus.COMPLETED, CheckConclusion.FAILURE)
+
+
+def _required(label: str = "") -> RequiredChecks:
+    return RequiredChecks(7, repo="o/r", ci=CIConfig(full_suite_label=label), clock=lambda: _NOW)
+
+
+@pytest.fixture
+def base_requires(monkeypatch: pytest.MonkeyPatch) -> Callable[..., list[str]]:
+    """Script what gh says about PR #7: rulesets require *names* on its base, and classic protection *classic*.
+
+    Returns the lookups made, of which *fail* is broken once. A later call replaces the script.
+    """
+
+    def script(
+        *names: str,
+        classic: object = (),
+        base: str = "main",
+        labels: tuple[str, ...] = (),
+        going: tuple[int, ...] = (),
+        fail: str = "",
+    ) -> list[str]:
+        lookups: list[str] = []
+        rule = {
+            "type": "required_status_checks",
+            "parameters": {"required_status_checks": [{"context": name} for name in names]},
+        }
+        answers = {
+            "pr view": {"baseRefName": base, "labels": [{"name": label} for label in labels]},
+            "rules": [rule] if names else [],
+            "branch": {"protection": {"required_status_checks": {"contexts": classic}}},
+            "pr checks": [],
+            # A labelled head has at least its push run, from before the label.
+            "run list": [{"databaseId": run, "status": "in_progress"} for run in going or ((1,) if labels else ())],
+            "events": [{"event": "labeled", "label": {"name": label}, "created_at": _LABELED_AT} for label in labels],
+        }
+
+        async def run_gh(*args: str, **_kwargs: object) -> tuple[bool, str, str]:
+            lookup = " ".join(args[:2])
+            if args[0] == "api":
+                lookup = "branch" if args[1] == f"repos/o/r/branches/{base}" else "rules"
+                lookup = "events" if "/events?" in args[1] else lookup
+            lookups.append(lookup)
+            # A broken lookup fails once, then answers.
+            if lookup == fail and lookups.count(lookup) == 1:
+                return False, "", "HTTP 502: Bad Gateway"
+            return True, json.dumps(answers[lookup]), ""
+
+        monkeypatch.setattr(required_checks, "run_gh", run_gh)
+        monkeypatch.setattr(pr_phases, "run_gh", run_gh)
+        return lookups
+
+    return script
+
+
 class TestHeadCi:
     @pytest.mark.parametrize(
-        ("checks", "state"),
+        ("checks", "required", "state", "pending"),
         [
-            (None, "unknown"),
-            ([], PENDING),
-            ([_check("test", CheckStatus.COMPLETED, CheckConclusion.SUCCESS)], PASSING),
-            ([_check("lint", CheckStatus.COMPLETED, CheckConclusion.SKIPPED)], PASSING),
-            (
-                [
-                    _check("lint", CheckStatus.COMPLETED, CheckConclusion.FAILURE),
-                    _check("test", CheckStatus.IN_PROGRESS),
-                ],
-                FAILING,
-            ),
-            ([_check("test", CheckStatus.COMPLETED, CheckConclusion.CANCELLED)], FAILING),
+            (None, [], UNKNOWN, ()),
+            ([], [], PENDING, ()),
+            ([_passed("test")], [], PASSING, ()),
+            ([_SKIPPED], [], PENDING, ()),
+            ([_SKIPPED, _passed("test")], [], PASSING, ()),
+            ([_FAILED, _RUNNING], [], FAILING, ("e2e",)),
+            ([_check("test", CheckStatus.COMPLETED, CheckConclusion.CANCELLED)], [], FAILING, ()),
+            ([_SKIPPED], ["docs"], PASSING, ()),
+            ([_SKIPPED], ["e2e"], PENDING, ("e2e",)),
+            ([_passed("lint"), _RUNNING], ["lint", "test"], PENDING, ("e2e", "test")),
+            ([_FAILED], ["e2e"], FAILING, ()),
+            ([_passed("test")], None, UNKNOWN, ()),
+            ([_FAILED], None, FAILING, ()),
         ],
     )
-    def test_classify(self, checks: list[CICheck] | None, state: str) -> None:
-        assert classify_checks(checks).state == state
+    def test_classify(
+        self, checks: list[CICheck] | None, required: list[str] | None, state: str, pending: tuple[str, ...]
+    ) -> None:
+        found = classify_checks(checks, required)
+        assert (found.state, found.pending) == (state, pending)
 
     async def test_green_head_returns_at_once(self) -> None:
         sleep = AsyncMock()
         with patch("sova.git.head_ci.read_head_ci_state", new=AsyncMock(return_value=HeadCiState(PASSING))):
-            state = await wait_for_head_ci(_HEAD, repo="o/r", sleep=sleep)
+            state = await wait_for_head_ci(_HEAD, _required(), sleep=sleep)
         assert state.passing
         sleep.assert_not_awaited()
 
     async def test_pending_after_the_timeout_names_the_checks(self) -> None:
         pending = HeadCiState(PENDING, pending=("test",))
         with patch("sova.git.head_ci.read_head_ci_state", new=AsyncMock(return_value=pending)) as read:
-            state = await wait_for_head_ci(_HEAD, repo="o/r", wait_seconds=0.05, interval=0.01)
+            state = await wait_for_head_ci(_HEAD, _required(), wait_seconds=0.05, interval=0.01)
         assert state.pending == ("test",)
         assert read.await_count >= 2
+
+
+class TestHeadCiRequiredChecks:
+    """Checks register one by one after a push: the base branch says which ones a pass must have (issue #1777)."""
+
+    @staticmethod
+    def _reads(*reads: list[CICheck]):
+        return patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(side_effect=reads))
+
+    async def test_a_wait_outlasts_a_window_that_shows_only_skipped_checks(self, base_requires) -> None:
+        lookups = base_requires("e2e")
+        window = [[_SKIPPED]] * 8  # past the reads after which a branch that requires nothing has no checks
+        with self._reads(*window, [_SKIPPED, _RUNNING], [_SKIPPED, _passed("e2e")]) as read:
+            state = await wait_for_head_ci(_HEAD, _required(), interval=60, sleep=AsyncMock())
+
+        assert state.passing
+        assert read.await_count == 10
+        assert lookups.count("rules") == 1
+
+    async def test_only_skipped_checks_and_none_required_ends_as_no_checks(self, base_requires) -> None:
+        base_requires()
+        with self._reads(*[[_SKIPPED]] * 6) as read:
+            state = await wait_for_head_ci(_HEAD, _required(), interval=60, sleep=AsyncMock())
+
+        assert state.state == NO_CHECKS
+        assert read.await_count == 6
+
+    async def test_a_required_check_that_never_registers_is_named_when_the_wait_ends(self, base_requires) -> None:
+        base_requires("e2e")
+        with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=[_passed("lint")])):
+            state = await wait_for_head_ci(_HEAD, _required(), interval=0.01, wait_seconds=0.05)
+
+        assert (state.state, state.pending) == (PENDING, ("e2e",))
+
+    @pytest.mark.parametrize(
+        ("rulesets", "classic", "checks", "state", "pending"),
+        [
+            pytest.param((), ("e2e",), [_passed("lint")], PENDING, ("e2e",), id="classic-only"),
+            pytest.param(("lint",), ("e2e",), [_passed("lint")], PENDING, ("e2e",), id="beside-a-ruleset"),
+            pytest.param((), ("lint",), [_passed("lint")], PASSING, (), id="registered"),
+            pytest.param((), ("lint",), [_passed("lint"), _RUNNING], PENDING, ("e2e",), id="every-check-still-counts"),
+        ],
+    )
+    async def test_classic_protection_names_what_must_register(
+        self, base_requires, rulesets, classic, checks, state: str, pending: tuple[str, ...]
+    ) -> None:
+        base_requires(*rulesets, classic=classic)
+        with self._reads(checks):
+            found = await read_head_ci_state(_HEAD, _required())
+
+        assert (found.state, found.pending) == (state, pending)
+
+    async def test_an_unexpected_classic_protection_answer_is_unknown(self, base_requires) -> None:
+        base_requires(classic=None)
+        with self._reads([_passed("lint")]):
+            assert (await read_head_ci_state(_HEAD, _required())).state == UNKNOWN
+
+    async def test_a_classic_protection_answer_that_is_not_json_is_an_error(self, monkeypatch) -> None:
+        monkeypatch.setattr(required_checks, "run_gh", AsyncMock(return_value=(True, "<html>", "")))
+        with pytest.raises(required_checks.PhaseError, match="Unable to parse the branch protection of main"):
+            await required_checks.classic_required_names("o/r", "main", env=None)
+
+    @pytest.mark.parametrize("lookup", ["pr view", "rules", "pr checks", "branch"])
+    async def test_an_unreadable_requirement_is_unknown_and_read_again(self, base_requires, lookup: str) -> None:
+        lookups = base_requires("lint", fail=lookup)
+        required = _required()
+        with self._reads(*[[_passed("lint")]] * 3):
+            states = [(await read_head_ci_state(_HEAD, required)).state for _ in range(3)]
+
+        assert states == [UNKNOWN, PASSING, PASSING]
+        assert lookups.count(lookup) == 2
+
+    async def test_a_pr_without_a_readable_base_is_unknown(self, base_requires) -> None:
+        base_requires(base="")
+        with self._reads([_passed("lint")]):
+            assert (await read_head_ci_state(_HEAD, _required())).state == UNKNOWN
+
+
+class TestHeadCiFullSuiteLabel:
+    """With ``ci.full_suite_label`` a push is judged as `sova pr wait-ci --push-checks` judges it."""
+
+    @pytest.mark.parametrize(
+        ("checks", "labels", "state", "pending"),
+        [
+            pytest.param([_passed("lint", ago=600)], (), PASSING, (), id="only-the-suite-is-missing"),
+            pytest.param([_passed("lint", ago=5)], (), PENDING, ("e2e",), id="it-may-still-register"),
+            pytest.param([_passed("lint", ago=600)], ("Full-CI",), PENDING, (_OWED, "e2e"), id="label-on"),
+            pytest.param([_passed("smoke", ago=5)], (), PENDING, ("e2e", "lint"), id="no-required-check-yet"),
+            pytest.param([_passed("smoke", ago=600)], (), PASSING, (), id="every-required-check-is-the-suite's"),
+            pytest.param([replace(_SKIPPED, completed_at=_passed("x").completed_at)], (), PENDING, (), id="skipped"),
+            pytest.param([_passed("lint", run=10)], (), PENDING, ("workflow run 10",), id="run-still-going"),
+        ],
+    )
+    async def test_one_read(self, base_requires, checks, labels, state: str, pending: tuple[str, ...]) -> None:
+        base_requires("lint", "e2e", labels=labels, going=(10,))
+        with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=checks)):
+            found = await read_head_ci_state(_HEAD, _required("full-ci"))
+
+        assert (found.state, found.pending) == (state, pending)
+
+    async def test_a_label_added_during_the_wait_makes_every_required_check_due(self, base_requires) -> None:
+        required = _required("full-ci")
+        checks = patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=[_passed("lint")]))
+        base_requires("lint", "e2e")
+        with checks:
+            assert (await read_head_ci_state(_HEAD, required)).state == PASSING
+            lookups = base_requires("lint", "e2e", labels=("Full-CI",), fail="pr view")
+            states = [await read_head_ci_state(_HEAD, required) for _ in range(3)]
+
+        assert [(state.state, state.pending) for state in states] == [(UNKNOWN, ()), *[(PENDING, (_OWED, "e2e"))] * 2]
+        # The base's rules are kept, and no label is read once it is on.
+        assert [lookup for lookup in lookups if lookup in ("pr view", "rules")] == ["pr view", "pr view"]
+
+    async def test_names_that_were_not_looked_up_are_an_error(self) -> None:
+        required = _required()
+        with pytest.raises(required_checks.PhaseError, match="PR #7 were not looked up"):
+            required.weigh([])
+
+    async def test_a_check_without_a_completion_time_begins_its_pass_when_first_seen(self, base_requires) -> None:
+        base_requires("lint", "e2e")
+        undated = replace(_passed("lint"), completed_at="")
+        with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=[undated])):
+            found = await read_head_ci_state(_HEAD, _required("full-ci"))
+
+        assert (found.state, found.pending) == (PENDING, ("e2e",))
+
+    async def test_a_check_that_finishes_later_moves_the_start_of_the_pass(self, base_requires) -> None:
+        """A wait and a fresh read agree, though the later check leaves the registered required ones unchanged."""
+        base_requires("lint", "e2e")
+        now = _NOW
+        lint = _passed("lint", ago=10)
+        scan = _passed("scan", ago=-55)
+        waiting = RequiredChecks(7, repo="o/r", ci=CIConfig(full_suite_label="full-ci"), clock=lambda: now)
+        states = []
+        for seconds, checks in ((0, [lint]), (120, [lint, scan]), (180, [lint, scan])):
+            now = _NOW + seconds
+            fresh = replace(waiting)
+            with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=checks)):
+                states.append([(await read_head_ci_state(_HEAD, required)).state for required in (waiting, fresh)])
+
+        assert states == [[PENDING] * 2, [PENDING] * 2, [PASSING] * 2]
+
+    async def test_a_confirmation_remembers_since_when_an_undated_pass_has_held(self, base_requires) -> None:
+        base_requires("lint", "e2e")
+        now = _NOW
+        required = RequiredChecks(7, repo="o/r", ci=CIConfig(full_suite_label="full-ci"), clock=lambda: now)
+        undated = replace(_passed("lint"), completed_at="")
+        with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=[undated])):
+            assert (await read_head_ci_state(_HEAD, required)).state == PENDING
+            now += 120
+            assert (await confirm_head_ci(_HEAD, required)).state == PASSING
+            base_requires("lint", "e2e", labels=("full-ci",))
+            assert (await confirm_head_ci(_HEAD, required)).pending == (_OWED, "e2e")
+
+    @pytest.mark.parametrize(
+        ("labelled_run", "state", "pending"),
+        [
+            pytest.param(False, PENDING, (_OWED, "e2e"), id="not-started"),
+            pytest.param(True, PASSING, (), id="passed"),
+        ],
+    )
+    async def test_a_skipped_check_from_before_the_label_is_no_evidence(
+        self, monkeypatch: pytest.MonkeyPatch, base_requires, labelled_run: bool, state: str, pending: tuple
+    ) -> None:
+        base_requires("e2e", labels=("full-ci",))
+        runs = {"10": required_checks.HeadRun("1", "2026-01-01T00:00:00Z", "completed")}
+        url = "https://github.com/o/r/actions/runs/{}/job/1"
+        checks = [replace(_SKIPPED, name="e2e", details_url=url.format(10))]
+        if labelled_run:
+            runs["20"] = required_checks.HeadRun("1", "2027-01-02T00:00:00Z", "completed")
+            checks.append(_passed("e2e", run=20))
+        monkeypatch.setattr(pr_phases, "head_runs", AsyncMock(return_value=runs))
+        with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=checks)):
+            found = await read_head_ci_state(_HEAD, _required("full-ci"))
+
+        assert (found.state, found.pending) == (state, pending)
+
+    @pytest.mark.parametrize(
+        ("earlier", "rerun", "state", "pending"),
+        [
+            pytest.param("2", None, FAILING, (), id="its-workflow-did-not-start-again"),
+            pytest.param("1", "completed", PASSING, (), id="its-workflow-ran-again"),
+            pytest.param("1", "in_progress", PENDING, ("lint",), id="its-new-run-is-going"),
+        ],
+    )
+    async def test_a_failure_from_before_the_label(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        base_requires,
+        earlier: str,
+        rerun: str | None,
+        state: str,
+        pending: tuple,
+    ) -> None:
+        base_requires("e2e", labels=("full-ci",))
+        runs = {
+            "10": required_checks.HeadRun(earlier, "2026-01-01T00:00:00Z", "completed"),
+            "20": required_checks.HeadRun("1", "2027-01-02T00:00:00Z", rerun or "completed"),
+        }
+        url = "https://github.com/o/r/actions/runs/10/job/1"
+        checks = [replace(_FAILED, details_url=url), _passed("e2e", run=20)]
+        monkeypatch.setattr(pr_phases, "head_runs", AsyncMock(return_value=runs))
+        with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=checks)):
+            found = await read_head_ci_state(_HEAD, _required("full-ci"))
+
+        assert (found.state, found.pending) == (state, pending)
+
+    async def test_a_rule_added_before_the_confirmation_must_register(self, base_requires) -> None:
+        base_requires("lint")
+        required = _required("full-ci")
+        with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=[_passed("lint")])):
+            assert (await read_head_ci_state(_HEAD, required)).state == PASSING
+            base_requires("lint", "e2e")
+            found = await confirm_head_ci(_HEAD, required)
+
+        assert (found.state, found.pending) == (PENDING, ("e2e",))
+
+    async def test_each_poll_that_keeps_waiting_is_reported(self, base_requires) -> None:
+        base_requires("e2e")
+        polled: list[HeadCiState] = []
+        reads = AsyncMock(side_effect=[[_passed("lint")], [_passed("e2e")]])
+        with patch("sova.git.head_ci.get_ci_checks_for_sha", new=reads):
+            await wait_for_head_ci(_HEAD, _required(), sleep=AsyncMock(), on_poll=polled.append)
+
+        assert [state.pending for state in polled] == [("e2e",)]
+
+    @pytest.mark.parametrize(("checks", "state"), [((), UNKNOWN), ((_FAILED,), FAILING)])
+    async def test_checks_that_cannot_be_weighed_are_never_a_pass(self, base_requires, checks, state: str) -> None:
+        base_requires("lint", "e2e")
+        malformed = replace(_passed("lint"), completed_at=1_800_000_000)
+        with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=[malformed, *checks])):
+            assert (await read_head_ci_state(_HEAD, _required("full-ci"))).state == state
+
+    async def test_unreadable_workflow_runs_are_unknown(self, base_requires) -> None:
+        base_requires("lint", fail="run list")
+        with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=[_passed("lint")])):
+            assert (await read_head_ci_state(_HEAD, _required("full-ci"))).state == UNKNOWN
 
 
 # ---------------------------------------------------------------------------
@@ -831,7 +1164,28 @@ class TestFinishAddressCli:
         result = runner.invoke(app, ["finish-address", "7", "--dispositions", str(path), "-p", str(tmp_path)])
 
         assert result.exit_code == 0, result.output
-        assert apply.await_args.kwargs["ci_line"] == f"CI on `{_HEAD[:7]}`: pending (no checks reported yet)."
+        assert apply.await_args.kwargs["ci_line"] == f"CI on `{_HEAD[:7]}`: pending (no check has run yet)."
+        with patch("sova.git.head_ci.read_head_ci_state", new=AsyncMock(return_value=HeadCiState(PENDING))) as read:
+            assert asyncio.run(apply.await_args.kwargs["dismissal"].still_passing()) is False
+        read.assert_awaited_once()
+
+    def test_phase_one_reports_the_state_that_kept_a_review(self, tmp_path: Path, cli_env) -> None:
+        snapshot, apply = cli_env
+        snapshot.return_value = _snapshot([_thread("T1")], [])
+        outcome = FinishOutcome(head=_HEAD, ci=HeadCiState(PASSING).to_dict())
+
+        async def write(**kwargs: object) -> FinishOutcome:
+            await kwargs["dismissal"].still_passing()
+            return outcome
+
+        apply.side_effect = write
+        confirmed = HeadCiState(PENDING, pending=("e2e",))
+        path = _write(tmp_path, [_entry()])
+        with patch("sova.git.head_ci.confirm_head_ci", new=AsyncMock(return_value=confirmed)):
+            result = runner.invoke(app, ["finish-address", "7", "--dispositions", str(path), "-p", str(tmp_path)])
+
+        assert result.exit_code == 0, result.output
+        assert _json(result.stdout)["ci"] == confirmed.to_dict()
 
     @pytest.mark.parametrize(
         ("state", "code", "named"),
@@ -839,6 +1193,7 @@ class TestFinishAddressCli:
             (HeadCiState(FAILING, failing=("lint",), pending=("test",)), 1, "lint"),
             (HeadCiState(PENDING, pending=("e2e",)), 0, "e2e"),
             (HeadCiState(PASSING), 0, "passing"),
+            (HeadCiState(NO_CHECKS), 0, "nothing is dismissed"),
         ],
     )
     def test_wait_ci(self, tmp_path: Path, cli_env, state: HeadCiState, code: int, named: str) -> None:
@@ -846,7 +1201,7 @@ class TestFinishAddressCli:
             result = runner.invoke(app, ["finish-address", "7", "--wait-ci", "-p", str(tmp_path)])
 
         assert result.exit_code == code
-        assert named in result.output
+        assert named in " ".join(result.output.split())
 
     def test_allow_dismiss_needs_dispositions(self, tmp_path: Path, cli_env) -> None:
         result = runner.invoke(app, ["finish-address", "7", "--wait-ci", "--allow-dismiss", "5", "-p", str(tmp_path)])
@@ -1145,9 +1500,7 @@ class TestDismissAfterHeadMoved:
                 dispositions=[_disp("thread:T1")],
                 ci_line=ci.describe(_HEAD),
                 ci=ci.to_dict(),
-                ci_passing=True,
-                allow_dismiss=(20,),
-                still_head=AsyncMock(return_value=False),
+                dismissal=DismissalRequest(allow=(20,), ci_passing=True, still_head=AsyncMock(return_value=False)),
             )
 
         run.assert_not_awaited()
@@ -1771,17 +2124,18 @@ class TestSummaryText:
 
 class TestHeadCiEdges:
     def test_completed_check_without_a_conclusion_is_pending(self) -> None:
-        state = classify_checks([_check("test", CheckStatus.COMPLETED)])
+        state = classify_checks([_check("test", CheckStatus.COMPLETED)], [])
         assert (state.state, state.pending) == (PENDING, ("test",))
 
-    async def test_unknown_commit_reads_as_unknown(self) -> None:
+    async def test_unknown_commit_reads_as_unknown(self, base_requires) -> None:
+        base_requires()
         with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(side_effect=UnknownCommitError("gone"))):
-            assert (await read_head_ci_state(_HEAD, repo="o/r")).state == UNKNOWN
+            assert (await read_head_ci_state(_HEAD, _required())).state == UNKNOWN
 
     async def test_unknown_state_stops_once_the_commit_is_no_longer_the_head(self) -> None:
         still_head = AsyncMock(side_effect=[True, False])
         with patch("sova.git.head_ci.read_head_ci_state", new=AsyncMock(return_value=HeadCiState(UNKNOWN))) as read:
-            state = await wait_for_head_ci(_HEAD, repo="o/r", interval=0, still_head=still_head)
+            state = await wait_for_head_ci(_HEAD, _required(), interval=0, still_head=still_head)
 
         assert state.state == UNKNOWN
         assert read.await_count == 2
@@ -1792,7 +2146,7 @@ class TestHeadCiEdges:
             return HeadCiState(PASSING)
 
         with patch("sova.git.head_ci.read_head_ci_state", new=slow):
-            state = await wait_for_head_ci(_HEAD, repo="o/r", wait_seconds=0.02)
+            state = await wait_for_head_ci(_HEAD, _required(), wait_seconds=0.02)
         assert state.state == UNKNOWN
 
 
@@ -1864,7 +2218,10 @@ class TestFinishAddressCliFailures:
             result = self._run(tmp_path, "--wait-ci")
 
         assert result.exit_code == 1
-        assert "Could not read the checks" in result.stderr
+        shown = " ".join(result.stderr.split())
+        assert "Could not read the checks" in shown
+        assert "do not look for job logs" in shown
+        assert "run the same call again" in shown
 
     @pytest.mark.parametrize("args", [("--list", "--wait-ci"), (), ("--wait-ci", "--amend-round"), ("--amend-round",)])
     def test_meaningless_option_combinations_are_usage_errors(self, tmp_path: Path, cli_env, args) -> None:
@@ -1884,6 +2241,7 @@ class TestFinishAddressWaitCiDismissal:
         path = _write(tmp_path, [_entry("thread:T1")])
         with (
             patch("sova.git.head_ci.wait_for_head_ci", new=AsyncMock(return_value=HeadCiState(PASSING))),
+            patch("sova.git.head_ci.confirm_head_ci", new=AsyncMock(return_value=HeadCiState(PASSING))),
             patch("sova.git.pr.get_pr_head_sha", new=AsyncMock(side_effect=heads)),
             patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value=None)),
             patch("sova.adapters.review_threads.run", new=AsyncMock(return_value=_result())) as run,
@@ -1908,6 +2266,69 @@ class TestFinishAddressWaitCiDismissal:
         assert result.exit_code == 0
         assert _json(result.stdout)["dismissed"] == [20]
         run.assert_awaited_once()
+
+    def test_nothing_is_dismissed_while_a_required_check_has_not_registered(
+        self, tmp_path: Path, cli_env, base_requires
+    ) -> None:
+        """#1777: skipped checks register first, and a dismissal on them alone cannot be undone."""
+        base_requires("e2e")
+        cli_env[0].return_value = self._bot_snapshot(thread_open=False)
+        path = _write(tmp_path, [_entry("thread:T1")])
+        with (
+            patch("sova.git.head_ci.read_head_ci_state", new=read_head_ci_state),
+            patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=[_SKIPPED])),
+            patch("sova.git.required_checks.resolve_gh_env", new=AsyncMock(return_value=None)),
+            patch("sova.utils.gh.resolve_gh_env", new=AsyncMock(return_value=None)),
+            patch("sova.adapters.review_threads.run", new=AsyncMock(return_value=_result())) as run,
+        ):
+            result = runner.invoke(
+                app,
+                ["finish-address", "7", "--wait-ci", "--timeout", "1", "--dispositions", str(path)]
+                + ["--allow-dismiss", "20", "-p", str(tmp_path)],
+            )
+
+        assert result.exit_code == 0, result.output
+        run.assert_not_awaited()
+        assert _json(result.stdout)["ci"]["pending"] == ["e2e"]
+        assert [kept["review_id"] for kept in _json(result.stdout)["kept_reviews"]] == [20]
+
+    @pytest.mark.parametrize(
+        ("now_required", "broken", "code", "ci"),
+        [
+            pytest.param(("lint", "e2e"), "", 0, {"state": PENDING, "failing": [], "pending": ["e2e"]}, id="more"),
+            pytest.param(("lint",), "rules", 1, {"state": UNKNOWN, "failing": [], "pending": []}, id="unreadable"),
+        ],
+    )
+    def test_the_dismissal_asks_what_the_base_requires_once_more(
+        self, tmp_path: Path, cli_env, base_requires, now_required, broken: str, code: int, ci: dict
+    ) -> None:
+        """A retarget or a rules change during the wait asks for more checks without moving the head."""
+        base_requires("lint")
+
+        async def rules_change_meanwhile(*_args: object, **_kwargs: object) -> ReviewSnapshot:
+            base_requires(*now_required, fail=broken)
+            return self._bot_snapshot(thread_open=False)
+
+        cli_env[0].side_effect = rules_change_meanwhile
+        path = _write(tmp_path, [_entry("thread:T1")])
+        with (
+            patch("sova.git.head_ci.read_head_ci_state", new=read_head_ci_state),
+            patch("sova.git.head_ci.log"),  # tests log to stdout, where the JSON result goes
+            patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=[_passed("lint")])),
+            patch("sova.git.required_checks.resolve_gh_env", new=AsyncMock(return_value=None)),
+            patch("sova.adapters.review_threads.run", new=AsyncMock(return_value=_result())) as run,
+        ):
+            result = runner.invoke(
+                app,
+                ["finish-address", "7", "--wait-ci", "--dispositions", str(path), "--allow-dismiss", "20"]
+                + ["-p", str(tmp_path)],
+            )
+
+        assert result.exit_code == code, result.output
+        run.assert_not_awaited()
+        data = _json(result.stdout)
+        assert (data["ok"], data["ci"], data["dismissed"]) == (code == 0, ci, [])
+        assert data["kept_reviews"] == [{"review_id": 20, "reason": "CI is not passing on the verified head"}]
 
     def test_the_dismissal_applies_the_changed_file_rule(self, tmp_path: Path, cli_env, git_project: Path) -> None:
         """#1736: a claim phase 1 left open for citing an unchanged file stays unverified in the second phase."""
@@ -2009,6 +2430,10 @@ class TestFinishAddressThroughGh:
         self, gh_project: Path, fake_gh: FakeGh, tmp_path: Path
     ) -> None:
         _script_pr(fake_gh, threads=[_thread("T1"), _thread("T2", path="b.py", body="other")], reviews=[])
+        fake_gh.respond_json("pr", "view", "7", "baseRefName", payload={"baseRefName": "main"})
+        fake_gh.respond_json("rules/branches/main", payload=[])
+        unprotected = {"protection": {"required_status_checks": {"contexts": []}}}
+        fake_gh.respond_json("repos/owner/repo/branches/main", payload=unprotected)
         path = _write(tmp_path, [_entry("thread:T1")])
 
         listed = runner.invoke(app, ["finish-address", "7", "--list", "--project", str(gh_project)])
@@ -2256,7 +2681,7 @@ class TestHeadCiWaitEdges:
     async def test_a_failed_final_read_keeps_the_pending_checks(self) -> None:
         reads = AsyncMock(side_effect=[HeadCiState(PENDING, pending=("e2e",))] * 2 + [HeadCiState(UNKNOWN)] * 1000)
         with patch("sova.git.head_ci.read_head_ci_state", new=reads):
-            state = await wait_for_head_ci(_HEAD, repo="o/r", wait_seconds=0.05, interval=0.01)
+            state = await wait_for_head_ci(_HEAD, _required(), wait_seconds=0.05, interval=0.01)
 
         assert (state.state, state.pending) == (PENDING, ("e2e",))
 
@@ -2264,29 +2689,32 @@ class TestHeadCiWaitEdges:
         pending = HeadCiState(PENDING, pending=("test",))
         still_head = AsyncMock(side_effect=[True, False])
         with patch("sova.git.head_ci.read_head_ci_state", new=AsyncMock(return_value=pending)) as read:
-            state = await wait_for_head_ci(_HEAD, repo="o/r", interval=0, still_head=still_head)
+            state = await wait_for_head_ci(_HEAD, _required(), interval=0, still_head=still_head)
 
         assert state.head_moved
         assert state.to_dict()["head_moved"] is True
         assert read.await_count == 2
 
-    async def test_cancelled_checks_of_a_superseded_head_are_no_failure(self) -> None:
+    async def test_cancelled_checks_of_a_superseded_head_are_no_failure(self, base_requires) -> None:
+        base_requires()
         checks = [_check("test", CheckStatus.COMPLETED, CheckConclusion.CANCELLED)]
         with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=checks)):
-            state = await wait_for_head_ci(_HEAD, repo="o/r", interval=0, still_head=AsyncMock(return_value=False))
+            state = await wait_for_head_ci(_HEAD, _required(), interval=0, still_head=AsyncMock(return_value=False))
 
         assert state.head_moved
 
-    async def test_cancelled_checks_on_the_current_head_still_fail(self) -> None:
+    async def test_cancelled_checks_on_the_current_head_still_fail(self, base_requires) -> None:
+        base_requires()
         checks = [_check("test", CheckStatus.COMPLETED, CheckConclusion.CANCELLED)]
         with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(return_value=checks)):
-            state = await wait_for_head_ci(_HEAD, repo="o/r", interval=0, still_head=AsyncMock(return_value=True))
+            state = await wait_for_head_ci(_HEAD, _required(), interval=0, still_head=AsyncMock(return_value=True))
 
         assert (state.state, state.failing, state.head_moved) == (FAILING, ("test",), False)
 
-    async def test_any_read_error_is_unknown(self) -> None:
+    async def test_any_read_error_is_unknown(self, base_requires) -> None:
+        base_requires()
         with patch("sova.git.head_ci.get_ci_checks_for_sha", new=AsyncMock(side_effect=ValueError("bad json"))):
-            assert (await read_head_ci_state(_HEAD, repo="o/r")).state == UNKNOWN
+            assert (await read_head_ci_state(_HEAD, _required())).state == UNKNOWN
 
 
 class TestFinishAddressCliReviewFixes:
@@ -2940,27 +3368,37 @@ class TestUnpushedAfterARebase:
 
 
 class TestHeadCiStops:
-    async def test_a_commit_with_no_checks_stops_after_the_grace_period(self) -> None:
-        with patch("sova.git.head_ci.read_head_ci_state", new=AsyncMock(return_value=HeadCiState(PENDING))) as read:
-            state = await wait_for_head_ci(_HEAD, repo="o/r", interval=60, sleep=AsyncMock())
+    @pytest.mark.parametrize(("interval", "waited"), [(30, 300), (60, 300), (90, 360), (600, 600), (0, 0)])
+    async def test_a_commit_with_no_checks_stops_after_the_grace_period(self, interval: int, waited: int) -> None:
+        sleep = AsyncMock()
+        with patch("sova.git.head_ci.read_head_ci_state", new=AsyncMock(return_value=HeadCiState(PENDING))):
+            state = await wait_for_head_ci(_HEAD, _required(), interval=interval, sleep=sleep)
 
         assert state.state == NO_CHECKS
         assert not state.passing
-        assert read.await_count == 5  # NO_CHECKS_GRACE_SECONDS / 60
+        assert sum(call.args[0] for call in sleep.await_args_list) == waited
+
+    async def test_a_check_that_registers_as_the_grace_period_ends_is_seen(self) -> None:
+        reads = AsyncMock(side_effect=[*[HeadCiState(PENDING)] * 5, HeadCiState(PASSING)])
+        with patch("sova.git.head_ci.read_head_ci_state", new=reads):
+            assert (await wait_for_head_ci(_HEAD, _required(), interval=60, sleep=AsyncMock())).passing
 
     async def test_named_pending_checks_are_no_empty_list(self) -> None:
         pending = HeadCiState(PENDING, pending=("test",))
         with patch("sova.git.head_ci.read_head_ci_state", new=AsyncMock(return_value=pending)):
-            state = await wait_for_head_ci(_HEAD, repo="o/r", interval=0.01, wait_seconds=0.05)
+            state = await wait_for_head_ci(_HEAD, _required(), interval=0.01, wait_seconds=0.05)
 
         assert state.state == PENDING
 
     async def test_repeated_unreadable_checks_stop_early(self) -> None:
         with patch("sova.git.head_ci.read_head_ci_state", new=AsyncMock(return_value=HeadCiState(UNKNOWN))) as read:
-            state = await wait_for_head_ci(_HEAD, repo="o/r", interval=0)
+            state = await wait_for_head_ci(_HEAD, _required(), interval=0)
 
         assert state.state == UNKNOWN
         assert read.await_count == 5
+
+    def test_a_commit_without_checks_is_never_described_as_passing(self) -> None:
+        assert HeadCiState(NO_CHECKS).describe(_HEAD) == f"CI on `{_HEAD[:7]}`: no check ran."
 
     def test_check_names_cannot_mention_or_link(self) -> None:
         line = HeadCiState(FAILING, failing=("@org/team [x](https://e.x)",)).describe(_HEAD)

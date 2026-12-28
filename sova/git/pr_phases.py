@@ -12,7 +12,7 @@ import json
 import re
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -20,12 +20,30 @@ from typing import TYPE_CHECKING
 from sova.config.models import IntegrationConfig
 from sova.git.merge import _build_merge_args, resolve_merge_method
 from sova.git.pr import (
-    CheckConclusion,
     CICheck,
     UnknownCommitError,
     get_ci_checks_for_sha,
     sha_has_workflow_runs,
     update_pr_body,
+)
+from sova.git.required_checks import (
+    CI_PASSED,
+    HeadRun,
+    Judgement,
+    PhaseError,
+    PushJudge,
+    Verdict,
+    bucket,
+    carries_label,
+    deciding_names,
+    head_runs,
+    json_documents,
+    judge_checks,
+    pr_view,
+    read_branch_rules,
+    required_check_names,
+    run_gh,
+    run_of,
 )
 from sova.git.workflow_paths import owed_run
 from sova.utils.files import read_text_or_none
@@ -40,7 +58,7 @@ NO_CI_TRIGGERED = "NO CI TRIGGERED"
 # Verdict token -> exit code, per subcommand. A failed lookup exits ERROR_EXIT with an "ERROR:" line instead.
 VERDICTS: dict[str, dict[str, int]] = {
     "wait-ci": {
-        "CI PASSED": 0,
+        CI_PASSED: 0,
         "CI FAILED": 10,
         "CI CANCELED": 11,
         "CI PENDING": 12,
@@ -93,29 +111,12 @@ WAIT_CI_INTERVAL_SECONDS = 30.0
 NO_CI_POLLS = 5
 MERGEABILITY_RETRIES = 5
 MERGEABILITY_RETRY_SECONDS = 5.0
-# gh's answer for the rulesets endpoint on a plan that has none: no ruleset can require anything there.
-_NO_RULESETS_PLAN = "Upgrade to GitHub Pro"
-_NO_REQUIRED = ("no required checks reported", "no checks reported")
 # GitHub's files endpoint ends its list here without saying so.
 _MAX_LISTED_FILES = 3000
 _WORKFLOWS_QUERY = (
     "query($owner:String!,$name:String!,$tree:String!){repository(owner:$owner,name:$name)"
     "{object(expression:$tree){... on Tree{entries{name object{... on Blob{text}}}}}}}"
 )
-
-
-class PhaseError(RuntimeError):
-    """A lookup failed, so the phase has no verdict. Never read as a pass."""
-
-
-@dataclass(frozen=True)
-class Verdict:
-    token: str
-    detail: str = ""
-
-    @property
-    def line(self) -> str:
-        return f"{self.token}: {self.detail}" if self.detail else self.token
 
 
 @dataclass(frozen=True)
@@ -128,75 +129,11 @@ class FullSuiteLabel:
     grace: float = 120.0  # ci.no_checks_grace_period
 
 
-# One poll's verdict, or None and what is still pending.
-_Judgement = tuple[Verdict | None, str]
-_PollJudge = Callable[[list[CICheck], list[str]], _Judgement]
+_PollJudge = Callable[[list[CICheck], list[str]], Judgement]
 
 
 def exit_code(command: str, token: str) -> int:
     return VERDICTS[command][token]
-
-
-def bucket(check: CICheck) -> str:
-    """gh's bucket for a check: pass, skipping, pending, cancel or fail (any other conclusion)."""
-    if not check.is_completed or check.conclusion is None:
-        return "pending"
-    if check.conclusion in (CheckConclusion.SUCCESS, CheckConclusion.NEUTRAL):
-        return "pass"
-    if check.conclusion == CheckConclusion.SKIPPED:
-        return "skipping"
-    if check.conclusion == CheckConclusion.CANCELLED:
-        return "cancel"
-    return "fail"
-
-
-async def _gh(*args: str, env: dict[str, str] | None, cwd: Path | None = None) -> tuple[bool, str, str]:
-    try:
-        result = await run("gh", *args, env=env, cwd=cwd)
-    except OSError as exc:
-        raise PhaseError(f"Unable to start gh: {exc}") from exc
-    return result.success, result.stdout, result.stderr
-
-
-def _json_documents(text: str) -> list[object]:
-    """Every JSON document in *text*: `gh api --paginate` prints one array per page, back to back."""
-    decoder = json.JSONDecoder()
-    docs: list[object] = []
-    pos = 0
-    text = text.strip()
-    while pos < len(text):
-        doc, end = decoder.raw_decode(text, pos)
-        docs.append(doc)
-        pos = end
-        while pos < len(text) and text[pos].isspace():
-            pos += 1
-    return docs
-
-
-async def read_branch_rules(repo: str, base: str, *, env: dict[str, str] | None) -> list[dict]:
-    """Every rule the rulesets apply to *base* (all pages). A plan without rulesets has none."""
-    ok, out, err = await _gh("api", "--paginate", f"repos/{repo}/rules/branches/{base}?per_page=100", env=env)
-    if not ok:
-        if _NO_RULESETS_PLAN in out + err:
-            return []
-        raise PhaseError(f"Unable to read the rulesets of {base}: {err.strip() or out.strip()}")
-    try:
-        pages = _json_documents(out)
-    except json.JSONDecodeError:
-        raise PhaseError(f"Unable to parse the rulesets of {base}") from None
-    if not pages or any(not isinstance(page, list) for page in pages):
-        raise PhaseError(f"Unable to parse the rulesets of {base}: not a rule list")
-    return [rule for page in pages for rule in page if isinstance(rule, dict)]
-
-
-def required_check_names(rules: list[dict]) -> list[str]:
-    names = {
-        str(check.get("context", ""))
-        for rule in rules
-        if rule.get("type") == "required_status_checks"
-        for check in (rule.get("parameters") or {}).get("required_status_checks") or []
-    }
-    return sorted(name for name in names if name)
 
 
 def strict_policy(rules: list[dict]) -> bool:
@@ -209,7 +146,7 @@ def strict_policy(rules: list[dict]) -> bool:
 
 async def classic_strict_policy(repo: str, base: str, *, env: dict[str, str] | None) -> bool:
     """Whether classic branch protection (not a ruleset) requires *base* to be up to date. Unprotected: False."""
-    ok, out, err = await _gh("api", f"repos/{repo}/branches/{base}/protection/required_status_checks", env=env)
+    ok, out, err = await run_gh("api", f"repos/{repo}/branches/{base}/protection/required_status_checks", env=env)
     if ok:
         try:
             data = json.loads(out)
@@ -226,55 +163,22 @@ async def classic_strict_policy(repo: str, base: str, *, env: dict[str, str] | N
     raise PhaseError(f"Unable to read the branch protection of {base}: {err.strip() or out.strip()}")
 
 
-async def pr_view(pr: int, fields: str, *, repo: str, env: dict[str, str] | None) -> dict:
-    ok, out, err = await _gh("pr", "view", str(pr), "--repo", repo, "--json", fields, env=env)
-    if not ok:
-        raise PhaseError(f"Unable to read PR #{pr}: {err.strip() or 'no error output'}")
-    try:
-        data = json.loads(out)
-    except json.JSONDecodeError:
-        raise PhaseError(f"Unable to parse PR #{pr}") from None
-    if not isinstance(data, dict):
-        raise PhaseError(f"Unable to parse PR #{pr}")
-    return data
-
-
-async def _gh_required_names(pr: int, *, repo: str, env: dict[str, str] | None) -> list[str]:
-    """The names `gh pr checks --required` reports (rulesets or classic protection), [] when it reports none."""
-    _, out, err = await _gh("pr", "checks", str(pr), "--repo", repo, "--required", "--json", "name", env=env)
-    try:
-        rows = json.loads(out) if out.strip() else None
-    except json.JSONDecodeError:
-        rows = None
-    # gh exits non-zero while a check is pending or failing and still prints the rows.
-    if isinstance(rows, list):
-        return sorted({str(row.get("name", "")) for row in rows if isinstance(row, dict)})
-    if any(marker in err for marker in _NO_REQUIRED):
-        return []
-    raise PhaseError(f"Unable to read the required checks of PR #{pr}: {err.strip() or 'no error output'}")
-
-
-def _carries(data: dict, label: str) -> bool:
-    """Whether a `pr view --json labels` answer holds *label* (GitHub compares label names without case)."""
-    return label.casefold() in {str(row.get("name", "")).casefold() for row in data.get("labels") or []}
-
-
 async def _add_label(pr: int, label: str, *, repo: str, env: dict[str, str] | None) -> None:
     # The project's own credentials: GitHub starts no workflow for a label a workflow token added.
     endpoint = f"repos/{repo}/issues/{pr}/labels"
-    ok, _, err = await _gh("api", endpoint, "--method", "POST", "-f", f"labels[]={label}", env=env)
+    ok, _, err = await run_gh("api", endpoint, "--method", "POST", "-f", f"labels[]={label}", env=env)
     if not ok:
         raise PhaseError(f"Unable to add the label {label} to PR #{pr}: {err.strip() or 'no error output'}")
 
 
 async def _labeled_at(pr: int, label: str, *, repo: str, env: dict[str, str] | None) -> str:
     """When *label* last went on the PR (ISO time on GitHub's clock), or "" while the events do not show it on."""
-    ok, out, err = await _gh("api", f"repos/{repo}/issues/{pr}/events?per_page=100", "--paginate", env=env)
+    ok, out, err = await run_gh("api", f"repos/{repo}/issues/{pr}/events?per_page=100", "--paginate", env=env)
     if not ok:
         raise PhaseError(f"Unable to read the label events of PR #{pr}: {err.strip() or 'no error output'}")
     changes = [
         event
-        for page in _json_documents(out)
+        for page in json_documents(out)
         if isinstance(page, list)
         for event in page
         if event.get("event") in ("labeled", "unlabeled")
@@ -285,37 +189,11 @@ async def _labeled_at(pr: int, label: str, *, repo: str, env: dict[str, str] | N
     return str(changes[-1].get("created_at", "")) if changes and changes[-1]["event"] == "labeled" else ""
 
 
-@dataclass(frozen=True)
-class _HeadRun:
-    workflow: str
-    created_at: str  # ISO time on GitHub's clock
-    status: str  # "completed", or any of GitHub's names for a run that is not
-
-
-async def _head_runs(sha: str, *, repo: str, env: dict[str, str] | None) -> dict[str, _HeadRun]:
-    """The workflow runs of *sha*, by run id."""
-    fields = "databaseId,workflowDatabaseId,createdAt,status"
-    args = ("run", "list", "--repo", repo, "--commit", sha, "--limit", "100", "--json", fields)
-    ok, out, err = await _gh(*args, env=env)
-    try:
-        rows = json.loads(out) if ok else None
-    except json.JSONDecodeError:
-        rows = None
-    if not isinstance(rows, list):
-        raise PhaseError(f"Unable to list the workflow runs of {sha}: {err.strip() or 'unexpected output'}")
-    return {
-        str(row.get("databaseId", "")): _HeadRun(
-            str(row.get("workflowDatabaseId", "")), str(row.get("createdAt", "")), str(row.get("status", ""))
-        )
-        for row in rows
-    }
-
-
 async def _changed_files(pr: int, *, repo: str, env: dict[str, str] | None) -> list[str]:
     """Every path the PR changes, a renamed file's old one included."""
-    ok, out, err = await _gh("api", f"repos/{repo}/pulls/{pr}/files?per_page=100", "--paginate", env=env)
+    ok, out, err = await run_gh("api", f"repos/{repo}/pulls/{pr}/files?per_page=100", "--paginate", env=env)
     try:
-        pages = _json_documents(out) if ok else []
+        pages = json_documents(out) if ok else []
     except json.JSONDecodeError:
         pages = []
     if not pages or any(not isinstance(page, list) for page in pages):
@@ -333,7 +211,7 @@ async def _base_workflows(base: str, *, repo: str, env: dict[str, str] | None) -
     tree_at = f"refs/heads/{base}:.github/workflows"
     fields = {"query": _WORKFLOWS_QUERY, "owner": owner, "name": name, "tree": tree_at}
     args = [arg for key, value in fields.items() for arg in ("-f", f"{key}={value}")]
-    ok, out, err = await _gh("api", "graphql", *args, env=env)
+    ok, out, err = await run_gh("api", "graphql", *args, env=env)
     try:
         tree = json.loads(out)["data"]["repository"]["object"] if ok else None
         entries = tree["entries"] if tree else []
@@ -348,14 +226,8 @@ async def _base_workflows(base: str, *, repo: str, env: dict[str, str] | None) -
     }
 
 
-def _run_of(check: CICheck, repo: str) -> str:
-    """The id of the workflow run *check* links to, or "" for another service's check."""
-    match = re.search(rf"/{re.escape(repo)}/(?:actions/)?runs/(\d+)", check.details_url, re.IGNORECASE)
-    return match.group(1) if match else ""
-
-
 @dataclass
-class _LabeledRun:
+class LabeledRun:
     """The run ``ci.full_suite_label`` starts, as the only proof of the full suite on the PR's head."""
 
     pr: int
@@ -364,7 +236,7 @@ class _LabeledRun:
     env: dict[str, str] | None
     base: str
     labeled_at: str = ""
-    runs: dict[str, _HeadRun] | None = None
+    runs: dict[str, HeadRun] | None = None
     none_due: bool = False  # `owed` found that path filters skip every changed file
 
     async def snapshot(self, sha: str) -> None:
@@ -376,7 +248,7 @@ class _LabeledRun:
         self.runs = None
         self.labeled_at = self.labeled_at or await _labeled_at(self.pr, self.label, repo=self.repo, env=self.env)
         if self.labeled_at:
-            self.runs = await _head_runs(sha, repo=self.repo, env=self.env)
+            self.runs = await head_runs(sha, repo=self.repo, env=self.env)
 
     def deciding(self, checks: list[CICheck], names: list[str]) -> tuple[list[CICheck], list[str]] | None:
         """The checks that count and the names that decide, or None while the snapshot shows no run after the label.
@@ -417,7 +289,7 @@ class _LabeledRun:
         return reason
 
     def _suite(
-        self, counted: list[CICheck], names: list[str], runs: dict[str, _HeadRun], started: set[str]
+        self, counted: list[CICheck], names: list[str], runs: dict[str, HeadRun], started: set[str]
     ) -> tuple[set[str], set[str]]:
         """The checks that decide beside the required *names*, and the started runs that still owe a check.
 
@@ -440,11 +312,11 @@ class _LabeledRun:
                 owed.add(f"workflow run {run_id} ({info.status or 'status unknown'})")
         return suite, owed
 
-    def _workflow(self, check: CICheck, runs: dict[str, _HeadRun]) -> str:
+    def _workflow(self, check: CICheck, runs: dict[str, HeadRun]) -> str:
         run = runs.get(self._run_of(check))
         return run.workflow if run else ""
 
-    def _counts(self, check: CICheck, runs: dict[str, _HeadRun]) -> bool:
+    def _counts(self, check: CICheck, runs: dict[str, HeadRun]) -> bool:
         run = self._run_of(check)
         if not run:
             return True  # another service's check: no workflow run can replace it
@@ -452,7 +324,7 @@ class _LabeledRun:
         return (runs[run].created_at if run in runs else check.started_at) >= self.labeled_at
 
     def _run_of(self, check: CICheck) -> str:
-        return _run_of(check, self.repo)
+        return run_of(check, self.repo)
 
 
 @dataclass(frozen=True)
@@ -462,7 +334,7 @@ class _LabeledJudge:
     When path filters keep it from starting, the checks decide as on a project without the label.
     """
 
-    run: _LabeledRun
+    run: LabeledRun
     grace: float
     since: float
     clock: Callable[[], float]
@@ -471,10 +343,10 @@ class _LabeledJudge:
     async def snapshot(self, sha: str) -> None:
         await self.run.snapshot(sha)
 
-    async def judge(self, sha: str, checks: list[CICheck], names: list[str]) -> _Judgement:
+    async def judge(self, sha: str, checks: list[CICheck], names: list[str]) -> Judgement:
         found = self.run.deciding(checks, names)
         if found is not None:
-            return _judge(*found, self.emit)
+            return judge_checks(*found, self.emit)
         label = self.run.label
         if self.clock() - self.since < self.grace:
             return None, f"no workflow run has followed the label {label} yet"
@@ -485,63 +357,12 @@ class _LabeledJudge:
             return Verdict(NO_CI_TRIGGERED, f"no workflow run for head {sha} followed the label {label}: {owed}"), ""
         if first:
             self.emit(f"path filters skip every changed file, so the label {label} starts no workflow run")
-        judgement = _judge(checks, names, self.emit)
+        judgement = judge_checks(checks, names, self.emit)
         return judgement if checks else (_never_ran(sha), "")
 
 
 def _never_ran(sha: str) -> Verdict:
     return Verdict(NO_CI_TRIGGERED, f"no check and no workflow run for head {sha}")
-
-
-@dataclass
-class _PushJudge:
-    """Judge a push before the label is on: a required check may belong to the full suite and never register.
-
-    Every job in the workflow run of a required check decides, since the one that stands in for the full suite has a
-    name no ruleset requires (#1746). A pass must hold for *grace* seconds, since a scan can register after the
-    checks it follows. When no required check has registered *grace* seconds into the wait, every check decides.
-    """
-
-    label: str
-    grace: float
-    since: float
-    clock: Callable[[], float]
-    emit: Callable[[str], None]
-    repo: str
-    env: dict[str, str] | None
-    unfinished: set[str] = field(default_factory=set)  # the head's runs that can still register a job
-    held: tuple[list[str], float] | None = None  # the required checks registered when the pass began, and when
-
-    async def snapshot(self, sha: str) -> None:
-        """Read the head's runs. Call it before reading the checks, as for `_LabeledRun.snapshot`."""
-        runs = await _head_runs(sha, repo=self.repo, env=self.env)
-        self.unfinished = {run for run, info in runs.items() if info.status != "completed"}
-
-    async def judge(self, sha: str, checks: list[CICheck], names: list[str]) -> _Judgement:
-        registered = {check.name for check in checks}
-        present = [name for name in names if name in registered]
-        waiting = [name for name in names if name not in registered]
-        unregistered = f"not registered before the label {self.label} is on: {', '.join(waiting)}"
-        runs = {_run_of(check, self.repo) for check in checks if check.name in present} - {""}
-        own = [check for check in checks if _run_of(check, self.repo) in runs]
-        beside = {check.name for check in own} - set(present)
-        # A job of another run can share a name with one beside a required check: only the latter decides.
-        counted = [check for check in checks if check.name not in beside or check in own]
-        verdict, detail = _judge(counted, sorted({*present, *beside}), self.emit)
-        if verdict is not None and verdict.token == "CI PASSED" and (going := sorted(runs & self.unfinished)):
-            # A job registers only once the jobs it needs are done, so a run can be going with no check pending.
-            verdict, detail = None, f"{verdict.detail}; not completed: workflow run {', '.join(going)}"
-        if verdict is None or verdict.token != "CI PASSED":
-            self.held = None
-        elif self.held is None or self.held[0] != present:
-            self.held = (present, self.clock())
-        if names and not present and self.clock() - self.since < self.grace:
-            return None, unregistered
-        if verdict is None or self.held is None or not waiting:
-            return verdict, detail
-        if self.clock() - self.held[1] < self.grace:
-            return None, unregistered
-        return Verdict("CI PASSED", f"{verdict.detail}; {unregistered}"), detail
 
 
 async def wait_ci(
@@ -599,10 +420,10 @@ async def _poll_ci(
     label_decides = isinstance(judge, _LabeledJudge)
     no_ci_polls = 0
     while True:
-        if isinstance(judge, _LabeledJudge | _PushJudge):
+        if isinstance(judge, _LabeledJudge | PushJudge):
             await judge.snapshot(sha)
         checks = await _read_checks(sha, repo=repo, github_user=github_user)
-        decide = await _deciding_names(pr, ruleset_names, repo=repo, env=env)
+        decide = await deciding_names(pr, ruleset_names, repo=repo, env=env)
         if decide and (moved := await _moved_head(pr, sha, repo=repo, env=env)):
             # `gh pr checks --required` reads the PR's current head: names from another head must not decide this one.
             return Verdict("CI PENDING", f"the PR head moved from {sha} to {moved} during the wait; run it again")
@@ -628,7 +449,7 @@ async def _wait_target(pr: int, label: str, *, repo: str, env: dict[str, str] | 
     sha, base = str(data.get("headRefOid", "")), str(data.get("baseRefName", ""))
     if not sha or not base:
         raise PhaseError(f"Unable to resolve the head and base of PR #{pr}")
-    return sha, base, _carries(data, label)
+    return sha, base, carries_label(data, label)
 
 
 def _undecided(expected: bool, pending_detail: str) -> Verdict:
@@ -639,13 +460,15 @@ def _undecided(expected: bool, pending_detail: str) -> Verdict:
 
 
 async def _judge_poll(
-    judge: _PollJudge | _LabeledJudge | _PushJudge, sha: str, checks: list[CICheck], names: list[str]
-) -> _Judgement:
-    if isinstance(judge, _LabeledJudge | _PushJudge):
+    judge: _PollJudge | _LabeledJudge | PushJudge, sha: str, checks: list[CICheck], names: list[str]
+) -> Judgement:
+    if isinstance(judge, _LabeledJudge):
         verdict, detail = await judge.judge(sha, checks, names)
+    elif isinstance(judge, PushJudge):
+        verdict, detail, _ = judge.weigh(checks, names)
     else:
         verdict, detail = judge(checks, names)
-    if verdict is not None and verdict.token == "CI PASSED":
+    if verdict is not None and verdict.token == CI_PASSED:
         # A pass names the head it checked, so a push that lands during a later step cannot ride on it.
         verdict = Verdict(verdict.token, f"{verdict.detail} (head {sha})")
     return verdict, detail
@@ -662,17 +485,17 @@ async def _judge_for(
     *,
     repo: str,
     env: dict[str, str] | None,
-) -> _PollJudge | _LabeledJudge | _PushJudge:
+) -> _PollJudge | _LabeledJudge | PushJudge:
     """How each poll is judged: as the checks stand, by the labelled run, or by what the push ran (`/pr`)."""
     label, grace = full_suite.name, full_suite.grace
     if not label:
-        return partial(_judge, emit=emit)
+        return partial(judge_checks, emit=emit)
     if not labeled and not full_suite.request:
-        return _PushJudge(label, grace, since=clock(), clock=clock, emit=emit, repo=repo, env=env)
+        return PushJudge(label, grace, since=clock(), clock=clock, emit=emit, repo=repo, env=env)
     if not labeled:
         await _add_label(pr, label, repo=repo, env=env)
         emit(f"added the label {label} to PR #{pr}: only the run it starts on head {sha} decides")
-    return _LabeledJudge(_LabeledRun(pr, label, repo, env, base), grace, since=clock(), clock=clock, emit=emit)
+    return _LabeledJudge(LabeledRun(pr, label, repo, env, base), grace, since=clock(), clock=clock, emit=emit)
 
 
 async def _moved_head(pr: int, sha: str, *, repo: str, env: dict[str, str] | None) -> str:
@@ -691,13 +514,6 @@ async def _read_checks(sha: str, *, repo: str, github_user: str) -> list[CICheck
     return checks
 
 
-async def _deciding_names(pr: int, ruleset_names: list[str], *, repo: str, env: dict[str, str] | None) -> list[str]:
-    """Without ruleset names, `--required` rows alone would let an unregistered check through: all decide ([])."""
-    if not ruleset_names:
-        return []
-    return sorted(set(ruleset_names) | set(await _gh_required_names(pr, repo=repo, env=env)))
-
-
 async def _next_no_ci_polls(
     checks: list[CICheck], sha: str, polls: int, *, repo: str, github_user: str, emit: Callable[[str], None]
 ) -> int:
@@ -708,31 +524,6 @@ async def _next_no_ci_polls(
     if runs is None:
         emit("Unable to list the workflow runs for the PR head")
     return polls + 1 if runs is False else 0
-
-
-def _judge(checks: list[CICheck], decide: list[str], emit: Callable[[str], None]) -> _Judgement:
-    """The verdict for one poll, or None and the pending detail when the checks have not decided yet."""
-    for check in checks:
-        emit(f"{bucket(check)}\t{check.name}\t{check.details_url}")
-    deciding = [c for c in checks if c.name in decide] if decide else checks
-    missing = sorted(set(decide) - {c.name for c in checks})
-    for name in missing:
-        emit(f"missing\t{name}")
-    noun = "required checks" if decide else "checks"
-    buckets = [bucket(c) for c in deciding]
-    pending, failed, canceled = buckets.count("pending"), buckets.count("fail"), buckets.count("cancel")
-    total = len(deciding)
-    detail = f"{pending} of {total} {noun} still pending"
-    if missing:
-        detail += f"; {len(missing)} required not registered: {', '.join(missing)}"
-    if total and not pending:
-        if failed:
-            return Verdict("CI FAILED", f"{failed} of {total} {noun} did not pass"), detail
-        if canceled:
-            return Verdict("CI CANCELED", f"{canceled} of {total} {noun} canceled"), detail
-        if not missing:
-            return Verdict("CI PASSED", f"all {total} {noun} passed or were skipped"), detail
-    return None, detail
 
 
 async def failed_checks(pr: int, *, repo: str, env: dict[str, str] | None, github_user: str = "") -> list[CICheck]:
@@ -857,24 +648,24 @@ async def ci_hold(
     *full_suite_label*, a head whose labelled suite has not run did not pass, unless path filters skip it.
     """
     data = await pr_view(pr, "baseRefName,labels" if full_suite_label else "baseRefName", repo=repo, env=env)
-    if full_suite_label and not _carries(data, full_suite_label):
+    if full_suite_label and not carries_label(data, full_suite_label):
         return f"the full suite has not run on {head}: PR #{pr} does not carry the label {full_suite_label}"
     base = str(data.get("baseRefName", ""))
     ruleset_names = required_check_names(await read_branch_rules(repo, base, env=env))
-    suite = _LabeledRun(pr, full_suite_label, repo, env, base)
+    suite = LabeledRun(pr, full_suite_label, repo, env, base)
     if full_suite_label:
         await suite.snapshot(head)
     checks = await _read_checks(head, repo=repo, github_user=github_user)
-    decide = await _deciding_names(pr, ruleset_names, repo=repo, env=env)
+    decide = await deciding_names(pr, ruleset_names, repo=repo, env=env)
     if full_suite_label:
         found = suite.deciding(checks, decide)
         if found is not None:
             checks, decide = found
         elif owed := await suite.owed():
             return f"no workflow run for {head} followed the label {full_suite_label}: {owed}"
-    verdict, pending_detail = _judge(checks, decide, lambda _line: None)
+    verdict, pending_detail = judge_checks(checks, decide, lambda _line: None)
     if verdict is not None:
-        return None if verdict.token == "CI PASSED" else f"{verdict.token}: {verdict.detail}"
+        return None if verdict.token == CI_PASSED else f"{verdict.token}: {verdict.detail}"
     if not checks and not decide and await sha_has_workflow_runs(head, repo=repo, github_user=github_user) is False:
         return None
     return f"CI on {head} has not passed: {pending_detail}"
@@ -937,11 +728,11 @@ async def change_requests(
 
 async def resolve_base(cwd: Path, *, env: dict[str, str] | None) -> str:
     """The current branch's PR base, or the repository default only when the branch has no PR."""
-    ok, out, err = await _gh("pr", "view", "--json", "baseRefName", "--jq", ".baseRefName", env=env, cwd=cwd)
+    ok, out, err = await run_gh("pr", "view", "--json", "baseRefName", "--jq", ".baseRefName", env=env, cwd=cwd)
     if ok and out.strip():
         return out.strip()
     if not ok and "no pull requests found" in err:
-        ok, out, err = await _gh(
+        ok, out, err = await run_gh(
             "repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name", env=env, cwd=cwd
         )
         if ok and out.strip():
@@ -959,7 +750,7 @@ RED_MAIN_ISSUE_LABEL = "priority: critical"
 
 async def red_main_issue(*, repo: str, env: dict[str, str] | None) -> int | None:
     """The open `main is red` alert issue's number, None when there is none; an unreadable list is an error."""
-    ok, out, err = await _gh(
+    ok, out, err = await run_gh(
         "issue", "list", "--repo", repo, "--state", "open", "--label", RED_MAIN_ISSUE_LABEL,
         "--limit", "200", "--json", "number,title", env=env,
     )  # fmt: skip

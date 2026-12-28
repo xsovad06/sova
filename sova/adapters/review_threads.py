@@ -2114,6 +2114,20 @@ class DismissOutcome:
     failed: list[int] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class DismissalRequest:
+    """The bot reviews an operator authorized dismissing (``allow``), and what must hold for it.
+
+    ``still_passing`` and ``still_head`` are asked after the call's writes, right before the dismissal, since the
+    checks the base asks for and the PR's head can both change meanwhile.
+    """
+
+    allow: Collection[int]
+    ci_passing: bool
+    still_head: Callable[[], Awaitable[bool]] | None = None
+    still_passing: Callable[[], Awaitable[bool]] | None = None
+
+
 def dismissal_blockers(review_id: int, findings: Iterable[ReviewFinding], verified_refs: set[str]) -> list[str]:
     """Refs of the review's open findings that lack a verified disposition (each keeps the review active)."""
     return [f.ref for f in findings if f.review_id == review_id and f.ref not in verified_refs]
@@ -2744,21 +2758,20 @@ async def apply_dispositions(
     dispositions: list[Disposition],
     ci_line: str,
     ci: dict,
-    ci_passing: bool,
-    allow_dismiss: Collection[int] = (),
-    still_head: Callable[[], Awaitable[bool]] | None = None,
+    dismissal: DismissalRequest | None = None,
     round_ctx: RoundContext | None = None,
 ) -> FinishOutcome:
     """Reply to and resolve verified threads, post the summary, and dismiss what the operator authorized.
 
     The caller has already rejected a stale or unknown disposition. A finding with no disposition stays open
     and is listed as remaining work. Replies, resolutions and the summary never depend on the CI state; only
-    dismissal does, and it waits for ``still_head()`` to confirm, after those writes, that the PR has not
-    moved off ``head_sha``. A duplicate gets its own summary row only when its outcome differs from the
-    original's, and a summary entry repeating a finding whose write failed stays open with it. The summary is
-    one per verified head: a rerun on the same head (a retry, or one that adds dispositions) rewrites that
-    summary with every row instead of posting a second round marker, and ``round_ctx.amend_round`` (a rerun on
-    the new head a CI fix pushed) moves the round's summary to this head (:func:`_publish_summary`).
+    ``dismissal`` does, and it waits for its ``still_passing()`` and ``still_head()`` to confirm, after those writes,
+    that a passing CI still is what the base branch asks for and that the PR has not moved off ``head_sha``. A
+    duplicate gets its own summary row only when its outcome differs from the original's, and a summary entry
+    repeating a finding whose write failed stays open with it. The summary is one per verified head: a rerun on
+    the same head (a retry, or one that adds dispositions) rewrites that summary with every row instead of
+    posting a second round marker, and ``round_ctx.amend_round`` (a rerun on the new head a CI fix pushed) moves
+    the round's summary to this head (:func:`_publish_summary`).
 
     The address-review pipeline passes the rest of ``round_ctx`` (:class:`RoundContext`): why a finding with no
     valid decision is open, what its push carried, and whether a cycle that pushed nothing is a new round.
@@ -2813,22 +2826,26 @@ async def apply_dispositions(
         round_ctx=round_ctx,
         declined_closed=settled,
     )
-    if allow_dismiss and still_head is not None and not await still_head():
-        outcome.kept_reviews = [{"review_id": r, "reason": "the PR head moved during the call"} for r in allow_dismiss]
-    elif allow_dismiss:
-        result = await dismiss_verified_reviews(
-            repo,
-            pr_number,
-            github_user=github_user,
-            snapshot=snapshot,
-            dispositions=dispositions,
-            ci_passing=ci_passing,
-            allow_dismiss=allow_dismiss,
-            failed_refs={f["ref"] for f in outcome.failed} | blocked,
-            replied=replied_now,
-            pending=round_ctx.pending,
-        )
-        outcome.record_dismissals(result)
+    if dismissal is None or not dismissal.allow:
+        return outcome
+    ci_passing = dismissal.ci_passing and (dismissal.still_passing is None or await dismissal.still_passing())
+    if dismissal.still_head is not None and not await dismissal.still_head():
+        reason = "the PR head moved during the call"
+        outcome.kept_reviews = [{"review_id": review_id, "reason": reason} for review_id in dismissal.allow]
+        return outcome
+    result = await dismiss_verified_reviews(
+        repo,
+        pr_number,
+        github_user=github_user,
+        snapshot=snapshot,
+        dispositions=dispositions,
+        ci_passing=ci_passing,
+        allow_dismiss=dismissal.allow,
+        failed_refs={f["ref"] for f in outcome.failed} | blocked,
+        replied=replied_now,
+        pending=round_ctx.pending,
+    )
+    outcome.record_dismissals(result)
     return outcome
 
 

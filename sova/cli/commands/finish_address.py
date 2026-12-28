@@ -429,11 +429,25 @@ async def _phase_one(
     root: Path | None = None,
 ) -> int:
     from sova.adapters import create_adapter
-    from sova.adapters.review_threads import RoundContext, apply_dispositions, check_listed_claims, unknown_refs
-    from sova.git.head_ci import read_head_ci_state
+    from sova.adapters.review_threads import (
+        DismissalRequest,
+        RoundContext,
+        apply_dispositions,
+        check_listed_claims,
+        unknown_refs,
+    )
+    from sova.git.head_ci import confirm_head_ci, read_head_ci_state
+    from sova.git.required_checks import RequiredChecks
 
     async def still_head() -> bool:
         return await _head_moved(config, pr, head) is None
+
+    confirmed: HeadCiState | None = None
+
+    async def still_passing() -> bool:
+        nonlocal confirmed
+        confirmed = await confirm_head_ci(head, required)
+        return confirmed.passing
 
     if await _unpushed(head, await _pr_branch(config, pr)):
         message = f"This checkout's HEAD has changes that PR #{pr} (at {head[:7]}) does not: push them first."
@@ -455,7 +469,8 @@ async def _phase_one(
         await _load_listing(pr),
         cycle_files=await _cycle_files(base, pr, head, root, amend_round=amend_round),
     )
-    ci = await read_head_ci_state(head, repo=config.github_repo, github_user=config.github_user)
+    required = RequiredChecks(pr, repo=config.github_repo, ci=config.ci, github_user=config.github_user)
+    ci = await read_head_ci_state(head, required)
     moved = await _head_moved(config, pr, head)
     if moved is not None:
         message = f"The head of PR #{pr} moved from {head[:7]} while it was read; nothing was written."
@@ -470,13 +485,15 @@ async def _phase_one(
         dispositions=dispositions,
         ci_line=ci.describe(head),
         ci=ci.to_dict(),
-        ci_passing=ci.passing,
-        allow_dismiss=allow_dismiss,
-        still_head=still_head,
+        dismissal=DismissalRequest(
+            allow=allow_dismiss, ci_passing=ci.passing, still_head=still_head, still_passing=still_passing
+        ),
         round_ctx=RoundContext(
             amend_round=amend_round, pending=pending, pass_lines=changes.line_count if readable else None
         ),
     )
+    if confirmed is not None and not confirmed.passing:
+        outcome.ci = confirmed.to_dict()  # names what kept the review
     start = await _round_start(pr, head, root, amend_round=amend_round)
     if start:
         await _write_round(pr, start, root, applied=head)
@@ -541,14 +558,20 @@ def _report_ci(ci: HeadCiState, head: str, wait_seconds: int) -> int:
         console.print(f"[red]CI failed on {head[:7]}: {escape(', '.join(ci.failing))}[/red]")
         return 1
     if ci.state == PENDING:
-        pending = ", ".join(ci.pending) or "no checks reported yet"
+        pending = ", ".join(ci.pending) or "no check has run yet"
         console.print(f"[yellow]CI still pending on {head[:7]} after {wait_seconds} s: {escape(pending)}[/yellow]")
         return 0
     if ci.state == NO_CHECKS:
-        console.print(f"[yellow]No checks registered on {head[:7]}: no CI runs here, so nothing is dismissed.[/yellow]")
+        ran = "none registered, or all were skipped"
+        console.print(f"[yellow]No check ran on {head[:7]} ({ran}), so nothing is dismissed.[/yellow]")
         return 0
     if not ci.passing:
-        console.print(f"[red]Could not read the checks of {head[:7]}.[/red]")
+        console.print(f"[red]Could not read the checks of {head[:7]}, or which ones its base requires.[/red]")
+        # The caller answers exit 1 as a failing job unless told otherwise, and here there is none.
+        console.print(
+            "[yellow]No job is known to have failed: do not look for job logs or change code. The dispositions stay "
+            "valid: restore gh's read access (gh auth status) and run the same call again.[/yellow]"
+        )
         return 1
     return 0
 
@@ -564,18 +587,14 @@ async def _wait_ci(
     root: Path | None = None,
 ) -> int:
     from sova.adapters.review_threads import dismiss_verified_reviews
-    from sova.git.head_ci import wait_for_head_ci
+    from sova.git.head_ci import confirm_head_ci, wait_for_head_ci
+    from sova.git.required_checks import RequiredChecks
 
     async def still_head() -> bool:
         return await _head_moved(config, pr, head) is None
 
-    ci = await wait_for_head_ci(
-        head,
-        repo=config.github_repo,
-        github_user=config.github_user,
-        wait_seconds=wait_seconds,
-        still_head=still_head,
-    )
+    required = RequiredChecks(pr, repo=config.github_repo, ci=config.ci, github_user=config.github_user)
+    ci = await wait_for_head_ci(head, required, wait_seconds=wait_seconds, still_head=still_head)
     result: dict = {"head": head, "ci": ci.to_dict()}
     code = _report_ci(ci, head, wait_seconds)
     if ci.head_moved:
@@ -595,17 +614,21 @@ async def _wait_ci(
         dispositions, pending = check_listed_claims(
             dispositions, snapshot, await _load_listing(pr), cycle_files=cycle_files
         )
+        ci = await confirm_head_ci(head, required)
+        result["ci"] = ci.to_dict()
+        # Before the report: its advice to rerun the call holds only while the head stands.
         moved = await _head_moved(config, pr, head)
         if moved is not None:
             message = f"The head of PR #{pr} moved from {head[:7]}; no review was dismissed."
             return _fail(head, "head_moved", message, ci=ci.to_dict(), current_head=moved)
+        code = _report_ci(ci, head, wait_seconds)
         dismissal = await dismiss_verified_reviews(
             config.github_repo,
             pr,
             github_user=config.github_user,
             snapshot=snapshot,
             dispositions=dispositions,
-            ci_passing=True,
+            ci_passing=ci.passing,
             allow_dismiss=allow_dismiss,
             # Phase 1 resolved every thread it verified; a thread still open now (its resolve failed, or it
             # was reopened) is no verified finding, whatever its disposition says.

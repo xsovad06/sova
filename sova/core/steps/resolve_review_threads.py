@@ -35,6 +35,7 @@ from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.git.diff import PatchChanges, PatchUnreadable, compare_pr_patches
 from sova.git.head_ci import read_head_ci_state
 from sova.git.pr import get_pr_head_sha
+from sova.git.required_checks import RequiredChecks
 from sova.utils.gh import resolve_gh_env
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
@@ -193,7 +194,8 @@ async def _ci_line(ctx: ExecutionContext, head_sha: str | None) -> str | None:
     if not head_sha:
         return None
     try:
-        state = await read_head_ci_state(head_sha, repo=ctx.repo, github_user=ctx.config.github_user)
+        required = RequiredChecks(ctx.pr_number, repo=ctx.repo, ci=ctx.config.ci, github_user=ctx.config.github_user)
+        state = await read_head_ci_state(head_sha, required)
     except Exception:  # noqa: BLE001 (the CI line is informational; the summary must still post)
         log.warning("step.resolve_review_threads.ci_state_failed", exc_info=True)
         return None
@@ -301,7 +303,6 @@ async def finish_cycle_for_context(ctx: ExecutionContext) -> StepResult:
         dispositions=dispositions,
         ci_line=await _summary_ci_line(ctx, remote_head, pushed),
         ci={},
-        ci_passing=False,
         round_ctx=_round_context(
             ctx, pending, pushed, frozenset(assessment), await _pass_lines(ctx, snapshot, changes, remote_head)
         ),
