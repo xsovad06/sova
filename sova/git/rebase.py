@@ -357,6 +357,7 @@ async def _resolve_conflicts_with_llm(
         config_dir=project_dir if project_dir is not None else cwd,
         run_config=run_config,
         max_budget_usd=max_budget_usd,
+        renders=False,  # the sources are half-rebased
     )
 
 

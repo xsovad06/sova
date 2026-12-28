@@ -30,6 +30,7 @@ from sova.core.steps._commit_fold import _Status
 from sova.core.steps.address_review import (
     _FINDING_TEXT_LIMIT,
     AddressReviewStep,
+    _checked_content,
     _finding_location,
     _format_findings_prompt,
     _github_finding,
@@ -996,6 +997,7 @@ class TestAgentDecisions:
             patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
             patch("sova.core.steps.address_review.dispatch_prompt", new=AsyncMock(return_value=result)),
             patch("sova.core.steps.address_review._decisions_nonce", return_value=_NONCE),
+            patch("sova.core.steps.address_review.own_agent_files", new=AsyncMock(return_value=frozenset())),
             patch("sova.core.steps.address_review._status_or_none", new=AsyncMock(return_value=_Status([], [], []))),
         ):
             step_result = await AddressReviewStep().execute(execution_context)
@@ -1397,3 +1399,72 @@ class TestCheckedTreeOnARealRepository:
 
         with patch("sova.core.steps.address_review.run", new=AsyncMock(side_effect=RuntimeError("boom"))):
             assert await _checked_tree(tmp_path) == ""
+
+
+class TestStampAfterARender:
+    """On a PR, the decisions are bound to the content with the files SOVA rendered after the agent (#1800)."""
+
+    @pytest.mark.parametrize(
+        "listing",
+        [
+            pytest.param(AsyncMock(return_value=None), id="git-fails"),
+            pytest.param(AsyncMock(side_effect=OSError("no git")), id="listing-raises"),
+        ],
+    )
+    async def test_the_content_is_unknown_when_the_agent_folders_cannot_be_listed(
+        self, execution_context: ExecutionContext, listing: AsyncMock
+    ) -> None:
+        checked_tree = AsyncMock(return_value="a tree without the agent-folder files")
+        with (
+            patch("sova.core.steps.address_review.own_agent_files", listing),
+            patch("sova.core.steps.address_review._checked_tree", checked_tree),
+        ):
+            assert await _checked_content(execution_context) == ""
+
+        checked_tree.assert_not_awaited()
+
+    async def test_the_stamp_is_the_tree_the_commit_becomes(self, tmp_path: Path, mock_adapter: AsyncMock) -> None:
+        from sova.config.models import AgentConfig, ProjectConfig
+        from tests.process_fakes import EditingAgentRuntime, git, init_git_project
+
+        root = init_git_project(tmp_path / "project")
+        rendered = root / ".claude" / "commands"
+        rendered.mkdir(parents=True)
+        (root / "sources").mkdir()
+        for name in ("changed.md", "removed.md"):
+            (rendered / name).write_text("old\n", encoding="utf-8")
+            (root / "sources" / name).write_text("old\n", encoding="utf-8")
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", "chore(core): files")
+
+        def edit(_prompt: str) -> str:
+            (root / "sources" / "changed.md").write_text("new\n", encoding="utf-8")
+            (root / "sources" / "added.md").write_text("new\n", encoding="utf-8")
+            (root / "sources" / "removed.md").unlink()
+            return _decided("sources/changed.md:1", "sources/added.md:1")
+
+        ctx = ExecutionContext(
+            project_dir=tmp_path,
+            config=ProjectConfig(
+                render_cmd="rm .claude/commands/*.md && cp sources/*.md .claude/commands/",
+                agent=AgentConfig(sandbox=True),
+            ),
+            adapter=mock_adapter,
+            issue_number="42",
+            pr_number=42,
+            worktree_dir=root,
+            pipeline_variant="address_review",
+        )
+        with (
+            patch("sova.core.review_findings.read_pr_handoff_entries", new=AsyncMock(return_value=_STEP_FINDINGS)),
+            patch("sova.adapters.review_threads.read_review_snapshot", side_effect=empty_review_snapshot),
+            patch("sova.core.agent_dispatch.get_runtime", return_value=EditingAgentRuntime(edit)),
+            patch("sova.core.steps.address_review._decisions_nonce", return_value=_NONCE),
+        ):
+            result = await AddressReviewStep().execute(ctx)
+
+        assert result.success, result.error
+        assert {p.name for p in rendered.iterdir()} == {"changed.md", "added.md"}
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", "fix(core): fold")
+        assert [d["checked_tree"] for d in ctx.address_decisions] == [git(root, "rev-parse", "HEAD^{tree}").strip()] * 2

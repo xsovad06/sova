@@ -154,8 +154,21 @@ async def _nested_repo_state(full: Path) -> str | None:
     return head.stdout.strip()
 
 
-async def _path_states(top: Path, paths: list[str]) -> dict[str, str] | None:
+async def _unhashed_state(full: Path) -> str | None:
+    """The state of a path that takes no hash-object, or None when it cannot be read (see _path_states())."""
+    if full.is_symlink():
+        return f"link:{os.readlink(full)}"
+    if full.is_dir():
+        head = await _nested_repo_state(full)
+        return None if head is None else f"repo:{head}"
+    # What exists here is a locked file, a socket or a fifo.
+    return None if full.exists() else "absent"
+
+
+async def _path_states(top: Path, paths: list[str], unreadable: str | None = None) -> dict[str, str] | None:
     """Each path's state by what the file holds now, or None when any state cannot be read.
+
+    *unreadable*, when given, is the state of such a path instead, so the other paths' states are still returned.
 
     Each path gets an explicit state, never a default:
 
@@ -175,19 +188,16 @@ async def _path_states(top: Path, paths: list[str]) -> dict[str, str] | None:
     to_hash: list[str] = []
     for path in paths:
         full = top / path.rstrip("/")
-        if full.is_symlink():
-            states[path] = f"link:{os.readlink(full)}"
-        elif full.is_file():
+        if not full.is_symlink() and full.is_file() and (unreadable is None or os.access(full, os.R_OK)):
             to_hash.append(path)
-        elif full.is_dir():
-            head = await _nested_repo_state(full)
-            if head is None:
-                return None
-            states[path] = f"repo:{head}"
-        elif full.exists():
+            continue
+        # One file git cannot open fails the whole hash-object batch, so it never gets there when *unreadable*.
+        state = await _unhashed_state(full)
+        if state is None:
+            state = unreadable
+        if state is None:
             return None
-        else:
-            states[path] = "absent"
+        states[path] = state
     if to_hash:
         hashed = await run("git", "hash-object", "--stdin-paths", cwd=top, stdin="\n".join(to_hash) + "\n")
         blobs = hashed.stdout.split()
@@ -270,6 +280,16 @@ async def _content_fingerprint(cwd: Path, base: str, exclude_paths: frozenset[st
     only a path that is still untracked is left out, so a rewrite of that output does not change the
     key, while one that has since been staged or committed counts as content again.
     """
+    states = await _content_states(cwd, base, exclude_paths)
+    if states is None:
+        return None
+    return "\n".join(f"{path}\x01{states[path]}" for path in sorted(states))
+
+
+async def _content_states(
+    cwd: Path, base: str, exclude_paths: frozenset[str] = frozenset(), unreadable: str | None = None
+) -> dict[str, str] | None:
+    """The path to content map behind _content_fingerprint(), or None when git cannot answer."""
     top = await _locate(cwd)
     if top is None:
         return None
@@ -277,11 +297,20 @@ async def _content_fingerprint(cwd: Path, base: str, exclude_paths: frozenset[st
     untracked = await _untracked_paths(top)
     if changed is None or untracked is None:
         return None
-    paths = sorted({*changed, *(untracked - exclude_paths)})
-    states = await _path_states(top, paths)
-    if states is None:
-        return None
-    return "\n".join(f"{path}\x01{states[path]}" for path in paths)
+    return await _path_states(top, sorted({*changed, *(untracked - exclude_paths)}), unreadable)
+
+
+UNREADABLE = "unreadable"
+
+
+async def worktree_path_states(cwd: Path) -> dict[str, str] | None:
+    """What every path that is untracked or differs from the merge base holds now, or None when git cannot answer.
+
+    Comparing two reads names the files a command changed in between. A path that cannot be read (a dirty nested
+    repository) is UNREADABLE rather than hiding every other path.
+    """
+    base = await _diff_base(cwd)
+    return None if base is None else await _content_states(cwd, base, unreadable=UNREADABLE)
 
 
 async def _compute_hash(cwd: Path, check_cmd: str, exclude_paths: frozenset[str] = frozenset()) -> str | None:

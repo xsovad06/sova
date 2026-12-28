@@ -764,6 +764,7 @@ async def _pipeline(
             *writes.patches(),
             patch("sova.core.steps.address_review.run", new=git),
             patch("sova.core.steps._commit_fold.run", new=git),
+            patch("sova.core.steps._pre_push.run", new=git),
             patch("sova.core.steps.resolve_review_threads.run", new=git),
             patch("sova.git.pr.get_pr_head_sha", new=pr_head),
             patch("sova.core.steps.resolve_review_threads.get_pr_head_sha", new=pr_head),

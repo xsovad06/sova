@@ -87,6 +87,14 @@ def _relocated_credential_paths() -> list[str]:
     return paths
 
 
+def sandbox_applies(config: ProjectConfig | None, *, sandboxable: bool) -> bool:
+    """Whether a Claude agent started with *config* runs in the sandbox.
+
+    The one place that decides it: the spawn and SOVA's own work around the call must never disagree.
+    """
+    return sandboxable and config is not None and config.agent.sandbox
+
+
 def sandbox_settings(config: ProjectConfig) -> dict[str, Any]:
     """The Claude Code settings that sandbox one agent.
 

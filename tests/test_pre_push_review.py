@@ -6,6 +6,7 @@ import asyncio
 import importlib
 import json
 import re
+from contextlib import nullcontext
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from structlog.testing import capture_logs
 from sova.adapters.base import Task, TaskState
 from sova.cli.commands.run import _load_checkpoint
 from sova.config.models import (
+    AgentConfig,
     LLMConfig,
     PipelineDefinitions,
     ProjectConfig,
@@ -42,8 +44,8 @@ from sova.core.steps import (
     validate_pipeline,
 )
 from sova.core.steps._handoff_helpers import HandoffSpec, write_step_handoff
-from sova.core.steps._pre_push import unwind_to
-from sova.core.steps.address_review import AddressReviewStep
+from sova.core.steps._pre_push import settle_branch, unwind_to
+from sova.core.steps.address_review import AddressReviewStep, _checked_content
 from sova.core.steps.post_review_summary import PostReviewSummaryStep, post_pre_push_summary
 from sova.core.steps.revalidate import RevalidateStep
 from sova.core.steps.review import ReviewStep
@@ -63,7 +65,7 @@ from sova.work.state import (
     resolve_next_action,
 )
 from sova.work.verdict import parse_review_history
-from tests.process_fakes import git, init_git_project
+from tests.process_fakes import EditingAgentRuntime, git, init_git_project
 
 _LOGIN = "sova-bot"
 # The posted review bodies of the running test, as GitHub would list them (see ``pr_reviews``).
@@ -201,18 +203,22 @@ def _agent(edit, statuses: list[str], *, evidence: str = "a.py:5") -> AsyncMock:
 
     async def dispatch(_step: object, prompt: str, **_kwargs: object) -> LLMResult:
         edit()
-        refs = re.findall(r"\(ref: (handoff:[0-9a-f]+)\)", prompt)
-        nonce = re.search(r'<sova-decisions id="([0-9a-f]+)">', prompt)
-        assert nonce is not None
-        assert len(refs) == len(statuses)
-        decisions = [
-            {"ref": ref, "status": status, "evidence": evidence, "reply": "Not a defect"}
-            for ref, status in zip(refs, statuses, strict=True)
-        ]
-        block = f'<sova-decisions id="{nonce.group(1)}">\n{json.dumps(decisions)}\n</sova-decisions>'
-        return LLMResult(text=f"Done.\n{block}", model="claude-opus-5-6", cost_usd=Decimal("0.20"))
+        text = _reply(prompt, statuses, evidence=evidence)
+        return LLMResult(text=text, model="claude-opus-5-6", cost_usd=Decimal("0.20"))
 
     return AsyncMock(side_effect=dispatch)
+
+
+def _reply(prompt: str, statuses: list[str], *, evidence: str = "a.py:5") -> str:
+    refs = re.findall(r"\(ref: (handoff:[0-9a-f]+)\)", prompt)
+    nonce = re.search(r'<sova-decisions id="([0-9a-f]+)">', prompt)
+    assert nonce is not None
+    assert len(refs) == len(statuses)
+    decisions = [
+        {"ref": ref, "status": status, "evidence": evidence, "reply": "Not a defect"}
+        for ref, status in zip(refs, statuses, strict=True)
+    ]
+    return f'Done.\n<sova-decisions id="{nonce.group(1)}">\n{json.dumps(decisions)}\n</sova-decisions>'
 
 
 async def _address(ctx: ExecutionContext, agent: AsyncMock) -> AddressReviewStep:
@@ -725,6 +731,64 @@ class TestAddressBeforeTheFirstPush:
         assert _subjects(repo) == ["feat(core): add a", "feat(core): add b", "docs(core): add x"]
         assert all("fixed" in git(repo, "show", f"HEAD:{name}") for name in (rules, *edited))
         assert git(repo, "ls-files", ".claude").split() == [rules]
+
+    async def test_what_the_render_changed_is_folded_and_stamped(self, repo: Path) -> None:
+        """A changed, a new and a removed rendered command under .claude/ all reach the branch (#1800)."""
+        commands = repo / ".claude" / "commands"
+        commands.mkdir(parents=True)
+        for name in ("a.md", "gone.md"):
+            (commands / name).write_text("old\n", encoding="utf-8")
+        _commit(repo, "docs(core): render commands")
+        render = "cd .claude/commands && cp ../../a.py a.md && cp ../../a.py new.md && rm -f gone.md"
+        config = ProjectConfig(github_user=_LOGIN, render_cmd=render, agent=AgentConfig(sandbox=True))
+        ctx = _ctx(repo, config=config, worktree_dir=repo, task_run_id=None)
+        review = await _review(ctx, _model(_finding()))
+
+        def edit(prompt: str) -> str:
+            _edit(repo, "a.py", 5, "fixed")
+            (repo / ".claude" / "scratch.md").write_text("notes", encoding="utf-8")
+            return _reply(prompt, ["fixed"])
+
+        step = AddressReviewStep()
+        with patch("sova.core.agent_dispatch.get_runtime", return_value=EditingAgentRuntime(edit)):
+            result = await step.execute(ctx)
+
+        assert result.success, result.error
+        assert (await step.validate_output(ctx)).passed
+        assert git(repo, "ls-files", ".claude").split() == [".claude/commands/a.md", ".claude/commands/new.md"]
+        assert "fixed" in git(repo, "show", "HEAD:.claude/commands/a.md")
+        assert [d["checked_tree"] for d in review.decisions] == [git(repo, "rev-parse", "HEAD^{tree}").strip()]
+        assert git(repo, "status", "--porcelain").split() == ["??", ".claude/scratch.md"]
+
+    @pytest.mark.parametrize("folds", [True, False])
+    async def test_what_earlier_renders_left_behind_does_not_disturb_the_next_round(
+        self, repo: Path, folds: bool
+    ) -> None:
+        """A name already committed, removed or discarded since only filters the changes git reports (#1800)."""
+        commands = repo / ".claude" / "commands"
+        commands.mkdir(parents=True)
+        for name in ("committed.md", "removed.md"):
+            (commands / name).write_text("rendered\n", encoding="utf-8")
+        ctx = _ctx(repo, worktree_dir=repo)
+        ctx.rendered_paths = {f".claude/commands/{name}.md" for name in ("committed", "removed", "discarded", "new")}
+        assert await settle_branch(ctx) == ""
+        (commands / "removed.md").unlink()
+        assert await settle_branch(ctx) == ""
+        assert git(repo, "ls-files", ".claude").split() == [".claude/commands/committed.md"]
+
+        _edit(repo, "a.py", 5, "fixed")
+        (commands / "new.md").write_text("rendered\n", encoding="utf-8")
+        stamped = await _checked_content(ctx)
+        fold = patch("sova.core.steps._pre_push.fold_fix_into_branch", AsyncMock(return_value=False))
+        with nullcontext() if folds else fold:
+            assert await settle_branch(ctx) == ""
+
+        assert stamped == git(repo, "rev-parse", "HEAD^{tree}").strip()
+        assert git(repo, "ls-files", ".claude").split() == [
+            ".claude/commands/committed.md",
+            ".claude/commands/new.md",
+        ]
+        assert git(repo, "status", "--porcelain") == ""
 
     async def test_a_failed_fold_falls_back_to_the_branch_tip(self, repo: Path) -> None:
         ctx = _ctx(repo)

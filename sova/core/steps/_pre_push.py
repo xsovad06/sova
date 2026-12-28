@@ -50,15 +50,19 @@ async def abort_interrupted_operation(ctx: ExecutionContext) -> str:
 
 
 async def own_agent_files(ctx: ExecutionContext) -> frozenset[str] | None:
-    """Edited files in an agent folder that git tracks (a rules document), SOVA's own runtime state aside.
+    """Files in an agent folder the branch has to carry, SOVA's own runtime state aside.
 
-    The mirror never writes over a tracked file, so such an edit is a fix the branch has to carry. None when git
-    could not list them: a caller must not go on as if there were none.
+    Those are the edited ones git tracks (a rules document), since the mirror never writes over a tracked file, and
+    the ones SOVA's render changed (``ctx.rendered_paths``), which may be new. Those can include a file with no pending
+    change, or one that is gone: use the set only to filter the changes git reports, never as pathspecs. None when git
+    could not list the edits: a caller must not go on as if there were none.
     """
     names = await _edited_tracked_files(ctx)
     if names is None:
         return None
-    return frozenset(n for n in names if is_agent_artifact(n) and not n.startswith(RUNTIME_STATE_PATHS))
+    return frozenset(
+        n for n in {*names, *ctx.rendered_paths} if is_agent_artifact(n) and not n.startswith(RUNTIME_STATE_PATHS)
+    )
 
 
 async def settle_branch(ctx: ExecutionContext) -> str:

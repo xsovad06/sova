@@ -351,6 +351,54 @@ class TestFailedRulesPass:
         assert source.read_text(encoding="utf-8") == before
         assert result.summary.endswith("recheck failed, its edits discarded")
 
+    async def test_what_was_rendered_from_discarded_edits_is_discarded_too(self, repo: Path) -> None:
+        source, before, edit = _half_edit(repo)
+        rendered = repo / ".claude" / "commands"
+        rendered.mkdir(parents=True)
+        (rendered / "tracked.md").write_text("old\n", encoding="utf-8")
+        git(repo, "add", "-f", ".claude")
+        git(repo, "commit", "-q", "-m", "rendered")
+        ctx = _step_ctx(repo, local_precheck_attempts=2)
+
+        def edit_and_render() -> None:
+            edit()
+            for name in ("tracked.md", "new.md"):
+                (rendered / name).write_text("half an edit\n", encoding="utf-8")
+            ctx.rendered_paths.update({".claude/commands/tracked.md", ".claude/commands/new.md"})
+
+        added = AsyncMock(side_effect=[{"sova/mod.py": set(range(1, 14))}, None])
+        with (
+            patch(_DISPATCH, side_effect=_agent_edit(repo, edit_and_render)),
+            patch.object(ExecutionContext, "add_usage"),
+            patch("sova.core.steps.check_new_code.added_lines", added),
+        ):
+            await CheckNewCodeRulesStep().execute(ctx)
+
+        assert source.read_text(encoding="utf-8") == before
+        assert [(p.name, p.read_text(encoding="utf-8")) for p in rendered.iterdir()] == [("tracked.md", "old\n")]
+
+    async def test_an_untracked_agent_file_the_render_rewrote_is_put_back(self, repo: Path) -> None:
+        _, _, edit = _half_edit(repo)
+        existing = repo / ".claude" / "commands" / "existing.md"
+        existing.parent.mkdir(parents=True)
+        existing.write_text("old\n", encoding="utf-8")
+        ctx = _step_ctx(repo, local_precheck_attempts=2)
+
+        def edit_and_render() -> None:
+            edit()
+            existing.write_text("rendered\n", encoding="utf-8")
+            ctx.rendered_paths.add(".claude/commands/existing.md")
+
+        added = AsyncMock(side_effect=[{"sova/mod.py": set(range(1, 14))}, None])
+        with (
+            patch(_DISPATCH, side_effect=_agent_edit(repo, edit_and_render)),
+            patch.object(ExecutionContext, "add_usage"),
+            patch("sova.core.steps.check_new_code.added_lines", added),
+        ):
+            await CheckNewCodeRulesStep().execute(ctx)
+
+        assert existing.read_text(encoding="utf-8") == "old\n"
+
     @pytest.mark.parametrize("restorable", [True, False])
     async def test_a_cancelled_pass_is_discarded_before_the_engine_can_commit_it(
         self, repo: Path, restorable: bool
@@ -378,7 +426,7 @@ class TestFailedRulesPass:
             edit()
             raise asyncio.CancelledError
 
-        async def slow_restore(cwd: Path, before: str) -> bool:
+        async def slow_restore(ctx: ExecutionContext, before: str, kept: frozenset[str]) -> bool:
             restoring.set()
             await release.wait()
             return True
@@ -401,7 +449,7 @@ class TestFailedRulesPass:
         _, _, edit = _half_edit(repo)
         restoring = asyncio.Event()
 
-        async def slow_restore(cwd: Path, before: str) -> bool:
+        async def slow_restore(ctx: ExecutionContext, before: str, kept: frozenset[str]) -> bool:
             restoring.set()
             await asyncio.Event().wait()
             return True
@@ -428,7 +476,7 @@ class TestFailedRulesPass:
 
         with (
             patch(_DISPATCH) as dispatch,
-            patch("sova.core.steps.check_new_code._checked_tree", AsyncMock(return_value="")),
+            patch("sova.core.steps.check_new_code._checked_content", AsyncMock(return_value="")),
         ):
             result = await CheckNewCodeRulesStep().execute(_step_ctx(repo))
 

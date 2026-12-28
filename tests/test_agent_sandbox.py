@@ -14,6 +14,8 @@ from sova.config.models import AgentConfig, AwarenessConfig, ProjectConfig
 from sova.core.steps import STEP_REGISTRY
 from sova.core.steps.rebase import RebaseStep
 from sova.core.steps.research import ResearchStep
+from sova.ipc.codex_runtime import CodexRuntime
+from sova.ipc.runtime import ClaudeCodeRuntime
 from sova.llm.agent_sandbox import (
     _RELOCATED_CREDENTIALS,
     CHECK_TURN_LOCK,
@@ -111,6 +113,14 @@ class TestSandboxStart:
         start = tool_turn_start(_config(), pipeline_step=True, sandboxable=True)
         settings = _settings(build_claude_cli_args(start=start))
         assert settings == {"attribution": {"commit": "", "pr": ""}, **sandbox_settings(_config())}
+
+    @pytest.mark.parametrize("sandboxable", [True, False])
+    @pytest.mark.parametrize("sandbox", [True, False, None])
+    def test_the_runtime_states_what_its_spawn_does(self, sandbox: bool | None, sandboxable: bool) -> None:
+        config = None if sandbox is None else _config(sandbox=sandbox)
+        spawned = bool(tool_turn_start(config, sandboxable=sandboxable).settings)
+        assert ClaudeCodeRuntime().starts_sandboxed(config, sandboxable=sandboxable) is spawned
+        assert CodexRuntime().starts_sandboxed(config, sandboxable=sandboxable) is False
 
     @pytest.mark.parametrize(
         ("sandbox", "sandboxable"),

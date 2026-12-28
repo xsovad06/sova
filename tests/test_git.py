@@ -500,6 +500,7 @@ class TestRebaseWithConflictResolution:
             assert result.success
             assert result.conflicts_resolved == 3
             assert mock_llm.await_count == 3
+            assert mock_llm.await_args.kwargs["renders"] is False  # the sources are half-rebased
             assert cost == Decimal("0.03")
 
             continue_calls = [

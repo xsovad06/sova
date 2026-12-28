@@ -26,7 +26,7 @@ import psutil
 import pytest
 
 from sova.ipc.control import TerminationRecord
-from sova.ipc.runtime import AgentRuntime
+from sova.ipc.runtime import AgentRuntime, ClaudeCodeRuntime
 from sova.llm.models import LLMResult, StreamEvent
 from sova.llm.provider import LLMProvider
 
@@ -113,6 +113,44 @@ class FakeAgentRuntime(AgentRuntime):
     @property
     def last_spawn(self) -> dict[str, Any]:
         return self.spawn_calls[-1]
+
+
+class _FinishedAgentProcess(FakeAgentProcess):
+    """An agent process whose turn is over: its output is one result line."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.finish()
+
+    async def stdout_lines(self) -> AsyncIterator[str]:
+        yield "result"
+
+
+class EditingAgentRuntime(FakeAgentRuntime):
+    """A runtime that decides on ``agent.sandbox`` as Claude Code does and whose agent edits real files.
+
+    Each spawn runs the next of *turns* with the prompt (the last one again once they run out). A turn returns the
+    agent's reply, or None for a plain one, and may raise what a failing agent process would.
+    """
+
+    def __init__(self, *turns: Callable[[str], str | None], cost_usd: str = "0.60") -> None:
+        super().__init__()
+        self._turns = turns
+        self._cost_usd = Decimal(cost_usd)
+        self._reply = ""
+
+    def starts_sandboxed(self, config: Any, *, sandboxable: bool) -> bool:
+        return ClaudeCodeRuntime().starts_sandboxed(config, sandboxable=sandboxable)
+
+    async def spawn(self, prompt: str, cwd: str | Path, **kwargs: Any) -> FakeAgentProcess:  # type: ignore[override]
+        self.spawn_calls.append({"prompt": prompt, "cwd": Path(cwd), **kwargs})
+        turn = self._turns[min(len(self.spawn_calls), len(self._turns)) - 1]
+        self._reply = turn(prompt) or "done"
+        return _FinishedAgentProcess()
+
+    def parse_output(self, line: str) -> StreamEvent | None:
+        result = LLMResult(text=self._reply, model="claude-opus-5-6", cost_usd=self._cost_usd)
+        return StreamEvent(type="result", text=self._reply, result=result)
 
 
 class FakeLLMProvider(LLMProvider):

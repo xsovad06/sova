@@ -94,7 +94,12 @@ async def _run_workflow(
     role_is_canonical: bool = False,
 ) -> None:
     from sova.adapters import create_adapter
-    from sova.core.context import ADDRESS_CYCLE_KEY, TEST_FAILURE_EVIDENCE_KEY, ExecutionContext
+    from sova.core.context import (
+        ADDRESS_CYCLE_KEY,
+        RENDERED_PATHS_KEY,
+        TEST_FAILURE_EVIDENCE_KEY,
+        ExecutionContext,
+    )
     from sova.core.pre_push_review import PRE_PUSH_REVIEW_KEY
     from sova.db.session import init_db
     from sova.git.worktree import get_primary_worktree_root
@@ -179,6 +184,7 @@ async def _run_workflow(
         confidence_score=checkpoint.get("confidence_score"),
         confidence_details=checkpoint.get("confidence_details"),
         test_failure_evidence=checkpoint.get(TEST_FAILURE_EVIDENCE_KEY) or "",
+        rendered_paths=set(checkpoint.get(RENDERED_PATHS_KEY) or ()),
     )
 
     ctx.restore_address_cycle(checkpoint.get(ADDRESS_CYCLE_KEY))
@@ -555,7 +561,7 @@ async def _load_checkpoint(run_id: int, issue: str) -> dict:
     """Load checkpoint data from a previous TaskRun for resume."""
     from sqlalchemy import select
 
-    from sova.core.context import ADDRESS_CYCLE_KEY, TEST_FAILURE_EVIDENCE_KEY
+    from sova.core.context import ADDRESS_CYCLE_KEY, RENDERED_PATHS_KEY, TEST_FAILURE_EVIDENCE_KEY
     from sova.core.output import COMPLETED_STEP_STATUSES, PRUNED_COMPLETED_STEPS_KEY
     from sova.core.pre_push_review import PRE_PUSH_REVIEW_KEY
     from sova.db.models import StepExecution, TaskRun
@@ -607,6 +613,7 @@ async def _load_checkpoint(run_id: int, issue: str) -> dict:
                 ADDRESS_CYCLE_KEY: assessment.get(ADDRESS_CYCLE_KEY),
                 PRE_PUSH_REVIEW_KEY: assessment.get(PRE_PUSH_REVIEW_KEY),
                 TEST_FAILURE_EVIDENCE_KEY: assessment.get(TEST_FAILURE_EVIDENCE_KEY),
+                RENDERED_PATHS_KEY: assessment.get(RENDERED_PATHS_KEY),
             }
 
 

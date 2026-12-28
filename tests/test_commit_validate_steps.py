@@ -1543,6 +1543,21 @@ class TestRearrangeCommitsStep:
         assert not result.success
         assert "failed" in result.summary
 
+    async def test_codex_amends_nothing_when_the_agent_folders_cannot_be_listed(self, tmp_path: Path) -> None:
+        from sova.core.steps.rearrange_commits import RearrangeCommitsStep
+
+        ctx = _make_ctx(tmp_path, worktree_dir=tmp_path / "worktree")
+        ctx.config.agent.runtime = "codex"
+        with (
+            patch("sova.core.steps._pre_push.own_agent_files", AsyncMock(return_value=None)),
+            patch("sova.core.steps.rearrange_commits.amend_branch_tip", new_callable=AsyncMock) as amend,
+        ):
+            result = await RearrangeCommitsStep().execute(ctx)
+
+        assert not result.success
+        assert "could not be listed" in result.error
+        amend.assert_not_awaited()
+
     @staticmethod
     def _feature_repo(repo: Path) -> Callable[..., str]:
         """A repo on `feature`, one commit ahead of `main`, with an uncommitted edit and a new file."""
@@ -2848,6 +2863,28 @@ class TestCommitStepAgentArtifacts:
         assert result.success, result.error
         assert git("show", "--name-only", "--format=", "HEAD").split() == committed
         assert git("status", "--porcelain").split() == ["??", ".agent-summary.md"]
+
+    @pytest.mark.parametrize("rendered", [True, False])
+    async def test_a_new_file_the_render_wrote_is_work_of_its_own(self, tmp_path: Path, rendered: bool) -> None:
+        """Its source may be committed already, by the partial-work commit of a timed-out attempt (#1800)."""
+        from sova.core.steps.commit import CommitStep
+        from tests.process_fakes import git, init_git_project
+
+        root = init_git_project(tmp_path / "worktree")
+        git(root, "checkout", "-q", "-b", "feat")
+        git(root, "commit", "-q", "--allow-empty", "-m", "chore(core): partial work")
+        skill = ".agents/skills/new/SKILL.md"
+        note = ".sova-rendered.md"
+        (root / skill).parent.mkdir(parents=True)
+        for name in (skill, note):
+            (root / name).write_text("rendered\n", encoding="utf-8")
+        ctx = _make_ctx(tmp_path, worktree_dir=root)
+        ctx.rendered_paths = {skill, note} if rendered else set()
+
+        result = await CommitStep().execute(ctx)
+
+        assert result.success, result.error
+        assert git(root, "show", "--name-only", "--format=", "HEAD").split() == ([skill, note] if rendered else [])
 
     @pytest.mark.parametrize("subdir", ["", "sub"])
     async def test_commits_a_replacement_at_a_path_head_tracks(self, tmp_path: Path, subdir: str) -> None:
