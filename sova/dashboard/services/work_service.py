@@ -363,8 +363,8 @@ def _action_clause(key: str) -> ColumnElement[bool]:
         for variant, variant_key in by_variant.items():
             if variant_key == key:
                 clauses.append(and_(_role_clause(role), _VARIANT_CLAUSES[variant]()))
-    # A command or custom role named after itself (``command:develop`` reports the registered key "develop"), unless
-    # that role has an action of its own.
+    # A command or role with no entry is named after itself (``command:develop`` reports the registered key "develop"),
+    # unless that role has an action of its own.
     if f"{COMMAND_PREFIX}{key}" not in ROLE_ACTIONS:
         clauses.append(_role_clause(f"{COMMAND_PREFIX}{key}"))
     if key not in ROLE_ACTIONS:

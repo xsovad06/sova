@@ -145,20 +145,6 @@ class TestSetupRouterErrors:
         assert "NoneType" not in resp.text
 
 
-class TestRolesRouterErrors:
-    async def test_update_role_dag_error_is_string(self, client: AsyncClient) -> None:
-        with patch("sova.dashboard.routers.roles.validate_dag", return_value=(["cycle detected", "missing node"], {})):
-            resp = await client.put(
-                "/api/roles/test-role",
-                json={"graph_json": {"steps": []}},
-            )
-        assert resp.status_code == 400
-        detail = resp.json()["detail"]
-        assert isinstance(detail, str)
-        assert "Invalid DAG" in detail
-        assert "cycle detected" in detail
-
-
 class TestCostsRouterErrors:
     async def test_daily_costs_validates_days(self, client: AsyncClient) -> None:
         resp = await client.get("/api/costs/daily?days=0")

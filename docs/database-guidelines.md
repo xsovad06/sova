@@ -70,7 +70,7 @@ transaction a write lands in, and the injected session can outlive the work it w
 
 ## ORM Model Conventions
 
-28 models in `sova/db/models.py`: `TaskRun`, `OutputLine`, `StepExecution`, `FailureRecord`, `CostRecord`, `TaskAssessmentRecord`, `IssueLifecycle`, `LifecyclePhaseRecord`, `WorkflowDefinition`, `CommandContract`, `CodeRabbitEvent`, `ResourceSampleRecord`, `ResourceSummaryRecord`, `ActionFeedback`, `OversightRun`, `OversightFinding`, `TelemetryEvent`, `SupervisorDecision`, `PREvent`, `ProjectSetting`, `MergeQueueEntry`, `FeedEventRecord`, `BudgetOverride`, `PrRetro`, `Conversation`, `ConversationMessage`, `ConversationProposal`, `DismissedItem`.
+26 models in `sova/db/models.py`: `TaskRun`, `OutputLine`, `StepExecution`, `FailureRecord`, `CostRecord`, `TaskAssessmentRecord`, `IssueLifecycle`, `LifecyclePhaseRecord`, `CodeRabbitEvent`, `ResourceSampleRecord`, `ResourceSummaryRecord`, `ActionFeedback`, `OversightRun`, `OversightFinding`, `TelemetryEvent`, `SupervisorDecision`, `PREvent`, `ProjectSetting`, `MergeQueueEntry`, `FeedEventRecord`, `BudgetOverride`, `PrRetro`, `Conversation`, `ConversationMessage`, `ConversationProposal`, `DismissedItem`.
 
 `OutputLine.created_at` is the time `OutputWriter.write_line()` received the line; rows written before that change carry the flush time of their batch instead. `OutputLine.line_number` is allocated inside the insert transaction, under the run's write lock (`BEGIN IMMEDIATE` on SQLite, a transaction-scoped advisory lock on PostgreSQL, namespaced by the two-key form), as the next free number after the stored maximum, so two writers on one `task_run_id` never collide and a retried batch leaves no gap. A pipeline run's engine is its only persisting writer; the dashboard writes rows only for runs without an engine writer.
 
@@ -394,9 +394,8 @@ it cannot downgrade the schema itself, which is what the `--yes` warning above g
 
 ### SQLite foreign keys
 
-`_register_sqlite_pragmas()`'s connect listener sets `PRAGMA foreign_keys=ON`, so
-`ondelete="CASCADE"`/`ondelete="SET NULL"` columns (e.g. `ResourceSampleRecord.task_run_id` for CASCADE and
-`TaskRun.workflow_definition_id` for SET NULL) actually cascade/null out on SQLite the way they always have on
+`_register_sqlite_pragmas()`'s connect listener sets `PRAGMA foreign_keys=ON`, so an `ondelete` rule (e.g.
+`ondelete="CASCADE"` on `ResourceSampleRecord.task_run_id`) actually applies on SQLite the way it always has on
 Postgres. `_enable_sqlite_wal()` (which calls `_register_sqlite_pragmas()`) must run only *after*
 `_run_migrations()` has finished on the same engine, never before: Alembic's SQLite batch mode
 (required for any `ALTER`/`DROP COLUMN`, used 8+ times already on `task_runs` alone) does
@@ -519,6 +518,15 @@ slot (issue #1811). Its rows are finished queue entries and are not exported: on
 them. PostgreSQL has no automatic backup, and the migration runs the first time this version opens the database (a
 server start or a CLI command), so take a backup before upgrading if the old rows matter. The downgrade recreates the
 table empty.
+
+### Dropping the custom workflow tables (migration 052)
+
+`052_drop_custom_workflow_tables` drops `workflow_definitions`, `command_contracts` and
+`task_runs.workflow_definition_id` (issue #1815). Every `task_runs` row stays, without its link. Stored definitions
+are not exported: their count and names are logged at WARNING as `db.workflow_definitions_dropped`, and on SQLite the
+pre-migration backup still holds them (PostgreSQL has no automatic backup, see migration 051). Dropping the column
+rebuilds `task_runs` on SQLite, so both directions refuse to run with `PRAGMA foreign_keys=ON`, as migration 050 does.
+The downgrade recreates the tables and the column empty.
 
 ## Multi-Project DB Support
 

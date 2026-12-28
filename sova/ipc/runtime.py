@@ -120,20 +120,6 @@ _HEADLESS_PREAMBLE = _HEADLESS_PREAMBLE_CORE + _HEADLESS_PREAMBLE_CLAUDE_TAIL + 
 # change. The Codex preamble itself (core plus suffix, no Claude-specific tail) lives in codex_runtime.py.
 
 
-# The wording start_agent() puts ahead of a fenced CLI command. AiderRuntime.transform_prompt() matches this exact
-# shape, so both import it from here (sova.runs sits above sova.ipc, so the builder cannot live in lifecycle.py).
-_CLI_COMMAND_PROMPT_INTRO = (
-    "Run the following command in your bash shell. This is a CLI "
-    "command, not a task description. Do not implement the work "
-    "yourself. Execute it exactly as written and let it complete:\n\n"
-)
-
-
-def build_cli_command_prompt(cmd: str) -> str:
-    """Build the prompt that tells an agent to run one CLI command verbatim."""
-    return f"{_CLI_COMMAND_PROMPT_INTRO}```bash\n{cmd}\n```"
-
-
 _SOVA_AGENT_ENV_KEY = "SOVA_AGENT_RUN"
 
 
@@ -629,11 +615,9 @@ class AgentRuntime(ABC):
     def transform_prompt(self, prompt: str) -> str:
         """Rewrite a caller-supplied prompt into the form this runtime needs.
 
-        The default implementation returns the prompt unchanged. The two
-        current overrides use it for unrelated purposes: ``AiderRuntime``
-        detects a shell-command-formatted prompt and extracts the bare
-        command (Aider cannot execute shell commands), while ``CodexRuntime``
-        prepends its provider-neutral headless guardrail preamble.
+        The default implementation returns the prompt unchanged. The one
+        current override, ``CodexRuntime``, prepends its provider-neutral
+        headless guardrail preamble.
 
         Each runtime's own ``spawn()`` is the only caller: a prompt reaching
         ``spawn()`` is always the untransformed one. Never call this and then
@@ -1017,38 +1001,6 @@ class AiderRuntime(AgentRuntime):
     def name(self) -> str:
         return "aider"
 
-    # Matches exactly the prompt build_cli_command_prompt() yields for a one-line sova command, nothing looser.
-    # start_agent() (sova/runs/lifecycle.py) is the only producer of such a prompt; start_command() sends a
-    # command recipe instead, which must pass through:
-    # a recipe (/find-task, /health-audit) holds sova blocks too and must reach Aider as a normal message.
-    _SHELL_CMD_RE = re.compile(re.escape(_CLI_COMMAND_PROMPT_INTRO) + r"```bash\n(sova [^\n]*)\n```")
-
-    def transform_prompt(self, prompt: str) -> str:
-        """Extract the sova command from a start_agent() prompt.
-
-        Aider cannot execute shell commands. A prompt built by
-        ``build_cli_command_prompt()`` around a ``sova`` command must be run
-        via subprocess rather than passed as an Aider ``--message``. Any other
-        prompt, recipes with fenced blocks included, passes through unchanged.
-        """
-        match = self._SHELL_CMD_RE.fullmatch(prompt)
-        if match:
-            cmd = match.group(1).strip()
-            log.warning(
-                "aider.shell_prompt_detected",
-                hint="Aider cannot execute shell commands; the sova command "
-                "will be executed via subprocess instead of aider --message",
-                cmd=cmd,
-            )
-            return cmd
-        if prompt.startswith(_CLI_COMMAND_PROMPT_INTRO):
-            log.warning(
-                "aider.cli_prompt_not_matched",
-                hint="prompt starts with the CLI command intro but is not a one-line sova command; "
-                "it is passed to aider --message unchanged",
-            )
-        return prompt
-
     async def spawn(
         self,
         prompt: str,
@@ -1068,20 +1020,10 @@ class AiderRuntime(AgentRuntime):
     ) -> AgentProcess | FileAgentProcess:
         # Aider has no sandboxed read-only mode; read_only is advisory only
         # (the caller's prompt is the sole enforcement).
-        transformed = self.transform_prompt(prompt)
-
-        # If the prompt was a sova CLI command, execute it directly
-        # instead of passing to Aider (which cannot run shell commands).
-        if transformed != prompt and transformed.startswith("sova "):
-            log.info("aider.exec_sova_cmd", cwd=str(cwd), cmd=transformed)
-            import shlex as _shlex
-
-            return await _spawn_agent_process(_shlex.split(transformed), cwd, env, output_dir, run_label)
-
         args: list[str] = [
             "aider",
             "--message",
-            transformed,
+            prompt,
             "--yes-always",
             "--no-pretty",
             "--no-suggest-shell-commands",
@@ -1097,7 +1039,7 @@ class AiderRuntime(AgentRuntime):
                 hint="Aider does not support budget caps; cost is not limited",
             )
 
-        log.info("aider.spawn", cwd=str(cwd), model=model, prompt_len=len(transformed))
+        log.info("aider.spawn", cwd=str(cwd), model=model, prompt_len=len(prompt))
 
         return await _spawn_agent_process(args, cwd, env, output_dir, run_label)
 
@@ -1137,23 +1079,12 @@ def _openai_extra_env(env: Mapping[str, str] | None = None) -> dict[str, str] | 
 # ---------------------------------------------------------------------------
 # Direct subprocess spawn (bypasses Claude Code intermediary)
 # ---------------------------------------------------------------------------
-#
-# Role launch-path classification (issue #946, revised by #1126), intentional,
-# not incidental:
-#   developer, researcher, planner -> spawn_direct(). Each runs `sova run` as
-#       a plain subprocess; the WorkflowEngine inside that subprocess resolves
-#       its own LLM provider calls, so wrapping it in an AgentRuntime would
-#       add a redundant second agent process, a second bill, and reintroduce
-#       the 600s-timeout class of failure spawn_direct() exists to eliminate.
-#   reviewer, triage -> also spawn_direct(), via the dashboard's
-#       _DIRECT_SPAWN_ROLES. The SOVA CLI owns their tracker operations.
-#   custom, command:* -> runtime.spawn(), via the configured AgentRuntime
-#       (Claude Code, Aider, or Codex). These are not pipeline-driven:
-#       custom-role runs and every dashboard-triggered slash command execute
-#       inside a single autonomous agent session.
+
+# The step-pipeline roles.
 _PIPELINE_ROLES = frozenset({"developer", "researcher", "planner"})
-# Every role the dashboard spawns with spawn_direct(); any other role runs `sova run` inside an AgentRuntime,
-# whose exit code is the wrapper's, not that `sova run`'s.
+# Every role is a plain `sova run` subprocess that makes its own provider calls (issues #946 and #1126): inside an
+# AgentRuntime it would be a second agent process, a second bill and the 600 s Bash timeout again. Only a `command:*`
+# run is an agent session, spawned through the configured AgentRuntime.
 DIRECT_SPAWN_ROLES = _PIPELINE_ROLES | {"reviewer", "triage"}
 
 

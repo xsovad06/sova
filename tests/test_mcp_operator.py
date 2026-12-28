@@ -18,7 +18,6 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from sova.mcp import operator
 from sova.mcp.operator import MAX_RESPONSE_BYTES, OperatorClient, ServerRefusal, register_operator_tools
-from sova.roles.dispatcher import BUILTIN_ROLE_NAMES
 from sova.runs.validation import unknown_role_message
 from sova.utils.origin import CSRF_COOKIE_NAME, CSRF_HEADER_NAME
 
@@ -630,16 +629,8 @@ class TestMutatingTools:
                 "/api/agents/start",
                 400,
                 # The router's own message (pinned against the role registry in test_agent_lifecycle_start.py).
-                unknown_role_message("address", BUILTIN_ROLE_NAMES),
+                unknown_role_message("address"),
                 id="unknown role",
-            ),
-            pytest.param(
-                "sova_start_run",
-                {"issue": 5, "role": "docs-sweep"},
-                "/api/agents/start",
-                503,
-                "Could not read the custom roles to check role 'docs-sweep'. Check database access and retry.",
-                id="roles unreadable",
             ),
             pytest.param(
                 "sova_resume_run",

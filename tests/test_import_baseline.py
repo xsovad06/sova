@@ -26,7 +26,6 @@ EXPECTED_BASELINE = frozenset(
         "sova.config.db_loader -> sova.db.session",
         "sova.config.loader -> sova.llm.keyring_store",
         "sova.config.root -> sova.llm.provider",
-        "sova.core.dag -> sova.runs.lifecycle",
         "sova.dashboard.app -> sova.cli.commands.project",
         "sova.dashboard.routers.setup -> sova.cli.commands.project",
         "sova.dashboard.services.batch_service -> sova.cli.commands.harden",

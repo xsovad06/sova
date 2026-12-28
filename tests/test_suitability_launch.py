@@ -145,7 +145,7 @@ class TestCheckIssueSuitability:
     async def test_triage_and_reviewer_are_never_blocked(self, role: str) -> None:
         assert await _check(["type: epic"], role=role) is None
 
-    @pytest.mark.parametrize("role", ["developer", "researcher", "planner", "custom-role"])
+    @pytest.mark.parametrize("role", ["developer", "researcher", "planner"])
     async def test_every_other_role_is_gated(self, role: str) -> None:
         assert await _check(["type: epic"], role=role) is not None
 
@@ -1224,23 +1224,6 @@ class TestFetchTaskStateGateOverride:
 
     async def test_force_still_bypasses_the_gate(self) -> None:
         assert (await self._fetch(TaskState.BACKLOG, force=True)).success is True
-
-
-class TestCustomRoleStateGateOverride:
-    async def test_execute_passes_the_override_from_the_context(self) -> None:
-        from sova.core.context import ExecutionContext
-        from sova.roles.custom import CustomRole
-
-        adapter = MagicMock()
-        adapter.get_task = AsyncMock(return_value=Task(id="7", title="t", state=TaskState.HUMAN_ONLY))
-        ctx = ExecutionContext(
-            project_dir=Path("/tmp"), config=MagicMock(), adapter=adapter, issue_number="7", override_suitability=True
-        )
-        role = CustomRole.__new__(CustomRole)
-        with patch.object(role, "validate_preconditions", return_value=False) as gate:
-            result = await role.execute(ctx)
-        assert result.success is False
-        gate.assert_called_once_with(adapter.get_task.return_value, force=False, override_suitability=True)
 
 
 # Callers that launch on an issue nobody picked in the launch modal. They call start_agent() without

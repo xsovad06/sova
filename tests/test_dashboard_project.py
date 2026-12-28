@@ -216,7 +216,7 @@ _RESOLVER_ALLOWLIST = {
     ("agents.py", "_broadcast_work_items_changed"),
     ("agents.py", "ws_agent_status"),
     # ``None`` is meaningful there: the canonical command catalog, with no project drift.
-    ("roles.py", "_resolve_commands_project_dir"),
+    ("commands.py", "_resolve_commands_project_dir"),
     # The setup wizard's global router answers on the hub root, with no project.
     ("setup.py", "_allowed_roots"),
 }

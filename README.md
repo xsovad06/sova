@@ -136,7 +136,7 @@ On a machine with no browser, use `claude setup-token`. The [AI Provider Setup G
 sova dashboard --project /path/to/project    # http://localhost:8111
 ```
 
-The Work page shows what is running, what needs you and what to start next. Other pages cover run detail, costs, the batch queue, custom roles and settings, and a phone view works over Tailscale. See [Dashboard](docs/dashboard.md) for every page and the board's stages.
+The Work page shows what is running, what needs you and what to start next. Other pages cover run detail, costs, the batch queue, commands and settings, and a phone view works over Tailscale. See [Dashboard](docs/dashboard.md) for every page and the board's stages.
 
 ## How It Works
 

@@ -83,7 +83,7 @@ function _isStepLessRunning(status, currentStep, role) {
 function _computeBadgeLabel(status, currentStep, role, pipelineVariant, elapsedSeconds) {
   if (_STATUS_TERMINAL[status]) return runStatusLabel(status);
   if (!currentStep || currentStep === 'agent') {
-    // A run with output but no pipeline steps (a command or custom role) never reports a step: name the action
+    // A run with output but no pipeline steps (a command) never reports a step: name the action
     // (renderStatusBadge adds the ticking elapsed time) rather than showing "Starting..." for its whole life.
     // Only a running run has started producing output: a pending or queued one has not, so it keeps "Starting...".
     if (!_isStepLessRunning(status, currentStep, role)) return 'Starting...';

@@ -423,20 +423,6 @@ class TestAgentsAPI:
         detail = resp.json()["detail"]
         assert detail[0]["loc"][-1] == "role"
 
-    async def test_start_agent_accepts_custom_role(self, client: AsyncClient) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        with patch(
-            "sova.runs.lifecycle.start_agent",
-            new_callable=AsyncMock,
-            return_value={"run_id": 1, "status": "started", "pid": 4242, "role": "developer"},
-        ):
-            resp = await client.post(
-                "/api/agents/start",
-                json={"issue": "123", "role": "custom-workflow"},
-            )
-            assert resp.status_code == 200
-
     @pytest.mark.parametrize(
         ("extra", "message"),
         [

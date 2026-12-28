@@ -756,11 +756,8 @@ class CodexRuntime(AgentRuntime):
     substring would put every Codex agent's argv inside reach of a
     ``pkill -f`` matching it, including a ``command:*`` run whose own
     prompt never mentions sova at all). The caller's own prompt text still
-    ends up on argv on the fallback path: a non-pipeline role (reviewer,
-    custom) spawned through this runtime wraps its command in a
-    ``sova run ...`` invocation (``sova/runs/lifecycle.py``'s ``cmd_parts``), so
-    that literal substring still reaches argv for those roles even with the
-    static example gone. Never reap SOVA processes by matching prompt text.
+    ends up on argv on the fallback path, and a command recipe may name
+    ``sova run`` itself. Never reap SOVA processes by matching prompt text.
 
     Model and sandbox policy come from ``CodexConfig`` (``[codex]`` in
     ``sova.toml``), passed in at construction via ``create_runtime(codex=...)``.

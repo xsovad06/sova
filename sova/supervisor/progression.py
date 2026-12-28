@@ -100,15 +100,9 @@ _ACTION_TO_ROLE: dict[ProgressionAction, str] = {
     ProgressionAction.SPAWN_ADDRESS_PR: "command:address-pr",
 }
 
-# Actions carried out by a Claude Code command rather than an agent role.
-# These MUST be spawned via start_command(), not start_agent(): start_agent()
-# passes its role straight to `sova run --role`, and dispatch() resolves that
-# through get_role_async(), which only knows the built-in and DB-backed roles
-# and raises "Unknown role: 'command:integrate-pr'". The spawned agent was then
-# left to improvise the workflow from a failed CLI call. start_command() sends
-# the real slash command instead, and produces the same `command:{name}` role
-# string that _validate_command_outcome() (sova/runs/outcome.py) matches on.
-# The _ACTION_TO_ROLE entries above stay for display and logging.
+# Actions a Claude Code command carries out. They must go through start_command(): start_agent() takes only a built-in
+# role and refuses "command:integrate-pr". start_command() also records the same `command:{name}` role string, which
+# _validate_command_outcome() (sova/runs/outcome.py) matches on. The _ACTION_TO_ROLE entries stay for display.
 _ACTION_TO_COMMAND: dict[ProgressionAction, str] = {
     ProgressionAction.SPAWN_INTEGRATE: "integrate-pr",
     ProgressionAction.SPAWN_ADDRESS_PR: "address-pr",

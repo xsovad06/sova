@@ -2125,7 +2125,7 @@ class TestClaudeCodeRuntime:
     async def test_spawn_keeps_slash_commands_and_default_tools_unless_a_pipeline_step_starts_it(
         self, tmp_path: Path
     ) -> None:
-        """A dashboard command and the custom-role wrapper call spawn() without ``pipeline_step`` (#1766)."""
+        """A dashboard command calls spawn() without ``pipeline_step`` (#1766)."""
         args, env = await self._spawned(tmp_path, config=ProjectConfig())
         assert "--strict-mcp-config" in args
         assert "--disable-slash-commands" not in args
@@ -2462,10 +2462,12 @@ class TestSpawnDirect:
     def test_pipeline_and_direct_spawn_roles(self) -> None:
         """Triage and reviewer run the trusted CLI without a step pipeline."""
         from sova.ipc.runtime import _PIPELINE_ROLES
+        from sova.roles.dispatcher import BUILTIN_ROLE_NAMES
         from sova.runs.lifecycle import _DIRECT_SPAWN_ROLES
 
         assert _PIPELINE_ROLES == {"developer", "researcher", "planner"}
-        assert _DIRECT_SPAWN_ROLES == {"developer", "researcher", "planner", "reviewer", "triage"}
+        # start_agent() spawns every role directly, while an adopted run of a role missing here gets a runtime's parser.
+        assert _DIRECT_SPAWN_ROLES == BUILTIN_ROLE_NAMES
 
 
 class TestAiderRuntime:
@@ -2593,83 +2595,6 @@ class TestAiderRuntime:
 
         rt = AiderRuntime()
         assert rt.transform_prompt("fix the bug in file.py") == "fix the bug in file.py"
-
-    def test_transform_prompt_shell_command(self) -> None:
-        """The prompt start_agent() builds around a sova command is extracted to that command."""
-        from sova.ipc.runtime import AiderRuntime, build_cli_command_prompt
-
-        rt = AiderRuntime()
-        cmd = "sova run 28 --run-id 161 --role 'dev ops' --canonical-role"
-        assert rt.transform_prompt(build_cli_command_prompt(cmd)) == cmd
-
-    @pytest.mark.parametrize(
-        "prompt_for",
-        [
-            lambda b: b("git status"),
-            lambda b: b("sova run 1\nsova run 2"),
-            lambda b: b("sova run 1") + "\n\nthen do more",
-            lambda b: b("sova run 1") + "\n\n" + b("sova run 2"),
-            lambda b: b("sova run 1").replace("```bash", "```sh"),
-            lambda b: "Run:\n```bash\nsova run 28\n```",
-            lambda b: "Run:\n```bash\nls -la\n```",
-            lambda b: "# /find-task\n```bash\nsova config get task_source.type\n```\nmore steps",
-            lambda b: "# /health-audit\n```bash\nsova audit report-path\n```\n",
-        ],
-        ids=[
-            "non-sova",
-            "multi-line",
-            "trailing-text",
-            "second-block",
-            "sh-fence",
-            "no-intro",
-            "no-intro-non-sova",
-            "find-task",
-            "health-audit",
-        ],
-    )
-    def test_transform_prompt_passes_through_anything_but_the_start_agent_shape(self, prompt_for) -> None:
-        from sova.ipc.runtime import AiderRuntime, build_cli_command_prompt
-
-        prompt = prompt_for(build_cli_command_prompt)
-        assert AiderRuntime().transform_prompt(prompt) == prompt
-
-    def test_shell_cmd_re_adversarial(self) -> None:
-        """python:S8786 pinning: no super-linear backtrack on an unterminated fence or repeated newlines."""
-        import time
-
-        from sova.ipc.runtime import _CLI_COMMAND_PROMPT_INTRO, AiderRuntime
-
-        rt = AiderRuntime()
-        for prompt in (
-            _CLI_COMMAND_PROMPT_INTRO + "```bash\nsova " + "a " * 10000,
-            _CLI_COMMAND_PROMPT_INTRO + "```bash\nsova a" + "\n" * 10000,
-        ):
-            start = time.monotonic()
-            assert rt.transform_prompt(prompt) == prompt
-            assert time.monotonic() - start < 2.0
-
-    async def test_spawn_shell_prompt_executes_directly(self, tmp_path: Path) -> None:
-        """Shell-command prompts with sova should be executed as subprocess."""
-        from sova.ipc.runtime import AiderRuntime
-
-        mock_proc = AsyncMock()
-        mock_proc.pid = 42
-        mock_proc.returncode = None
-        mock_proc.stdout = AsyncMock()
-        mock_proc.stderr = AsyncMock()
-
-        rt = AiderRuntime()
-        from sova.ipc.runtime import build_cli_command_prompt
-
-        prompt = build_cli_command_prompt("sova run 28")
-        with patch("sova.ipc.runtime.asyncio.create_subprocess_exec", return_value=mock_proc) as mock_exec:
-            ap = await rt.spawn(prompt, tmp_path)
-
-        assert ap.pid == 42
-        call_args = mock_exec.call_args[0]
-        assert call_args[0] == "sova"
-        assert "run" in call_args
-        assert "28" in call_args
 
     async def test_spawn_with_budget_logs_warning(self, tmp_path: Path) -> None:
         from decimal import Decimal

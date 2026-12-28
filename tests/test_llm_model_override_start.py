@@ -96,7 +96,7 @@ class TestRoleEligibility:
     def test_direct_spawn_pipeline_roles_are_eligible(self, role: str | None) -> None:
         assert agent_lifecycle.llm_model_override_role_error(role) is None
 
-    @pytest.mark.parametrize("role", ["triage", "custom", "my-custom-role", "command:integrate-pr"])
+    @pytest.mark.parametrize("role", ["triage", "docs-sweep", "command:integrate-pr"])
     def test_other_roles_are_rejected_with_reason(self, role: str) -> None:
         error = agent_lifecycle.llm_model_override_role_error(role)
         assert error is not None
@@ -159,9 +159,9 @@ class TestStartAgentService:
         pa = ProjectAgents()
         spawn = AsyncMock(return_value=_mock_process())
         with _spawn_harness(pa, spawn), patch.object(agent_lifecycle, "_create_task_run") as mock_create:
-            result = await start_agent("99", role="custom", llm_model_override="claude-sonnet-5")
+            result = await start_agent("99", role="triage", llm_model_override="claude-sonnet-5")
         assert result["code"] == "llm_model_override_unsupported"
-        assert "custom" in result["error"]
+        assert "triage" in result["error"]
         spawn.assert_not_awaited()
         mock_create.assert_not_called()
 

@@ -376,7 +376,7 @@ class TestAPersonsStartGoesAhead:
         root = Path(__file__).resolve().parents[1]
         flags: dict[str, set[object]] = {}
         dynamic: list[str] = []
-        starts = {"start_agent", "start_command", "_get_start_command"}
+        starts = {"start_agent", "start_command"}
         for path in sorted((root / "sova").rglob("*.py")):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             # An aliased import (``from ... import start_agent as _start``) is a start under its new name too.
@@ -391,8 +391,6 @@ class TestAPersonsStartGoesAhead:
                 if not isinstance(node, ast.Call):
                     continue
                 func = node.func
-                if isinstance(func, ast.Call):  # the workflow runner's lazy ``_get_start_command()(...)``
-                    func = func.func
                 name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
                 if name not in names or not node.args + node.keywords:
                     continue
@@ -402,12 +400,9 @@ class TestAPersonsStartGoesAhead:
                     continue
                 value = flag.value if flag is not None else None
                 flags.setdefault(path.relative_to(root).as_posix(), set()).add(value)
-        # Only start_command() forwarding its own caller's flag to start_agent() (the Codex address-pr route) and the
-        # workflow runner (``DAGExecutor._autonomous_node()``: a first node of a person's workflow is theirs, a later
-        # one automatic) pass a variable; every other start names a literal True or False a reader can see.
-        assert sorted(dynamic) == ["sova/core/dag.py", "sova/runs/lifecycle.py"], (
-            "a start whose flag a reader cannot see: pass True or False"
-        )
+        # Only start_command() forwarding its own caller's flag to start_agent() (the Codex address-pr route) passes a
+        # variable; every other start names a literal True or False a reader can see.
+        assert dynamic == ["sova/runs/lifecycle.py"], "a start whose flag a reader cannot see: pass True or False"
         assert not [path for path, values in flags.items() if None in values], "a start that does not choose"
         assert sorted(path for path, values in flags.items() if False in values) == [
             "sova/dashboard/routers/agents.py",
@@ -528,33 +523,6 @@ class TestAPersonsStartGoesAhead:
         assert result["code"] == agent_lifecycle.SPAWN_FAILED
         assert prompts == [{"pr": 12}]
         assert (spawns[0].get(OPERATOR_START_ENV) == "1") is has_token
-
-    @pytest.mark.parametrize(
-        ("node_id", "operator_start", "autonomous"),
-        [
-            ("root", "1", False),  # the person's own click
-            ("second", "1", True),  # started once the one before finished, nobody confirming it
-            ("root", None, True),  # a workflow nobody started by hand
-            ("second", None, True),
-        ],
-    )
-    def test_a_workflow_root_node_runs_as_the_persons_start(
-        self, monkeypatch: pytest.MonkeyPatch, node_id: str, operator_start: str | None, autonomous: bool
-    ) -> None:
-        from sova.core.dag import DAGExecutor
-        from sova.core.ownership import OPERATOR_START_ENV
-
-        if operator_start is None:
-            monkeypatch.delenv(OPERATOR_START_ENV, raising=False)
-        else:
-            monkeypatch.setenv(OPERATOR_START_ENV, operator_start)
-        definition = MagicMock()
-        definition.graph_json = {
-            "nodes": [{"id": "root", "command": "a"}, {"id": "second", "command": "b"}],
-            "edges": [{"source": "root", "target": "second"}],
-        }
-        executor = DAGExecutor(definition, MagicMock())
-        assert executor._autonomous_node(node_id) is autonomous
 
     @pytest.mark.parametrize(
         "args",

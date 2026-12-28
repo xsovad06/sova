@@ -232,7 +232,7 @@ class TestFetchSonarCloudIssues:
             "issues": [
                 {
                     "key": "AZ123",
-                    "component": "org_repo:sova/core/dag.py",
+                    "component": "org_repo:sova/core/workflow.py",
                     "line": 42,
                     "severity": "MAJOR",
                     "message": "Remove this unused import.",
@@ -249,7 +249,7 @@ class TestFetchSonarCloudIssues:
             mock_run.return_value = _shell_result(stdout=json.dumps(response))
             findings = await fetch_sonarcloud_issues("org_repo", 94)
         assert len(findings) == 2
-        assert findings[0].file_path == "sova/core/dag.py"
+        assert findings[0].file_path == "sova/core/workflow.py"
         assert findings[0].line == 42
         assert findings[1].line is None
 
@@ -289,7 +289,7 @@ _GQL_RESPONSE = {
                         {
                             "id": "PRRT_abc",
                             "isResolved": False,
-                            "path": "sova/core/dag.py",
+                            "path": "sova/core/workflow.py",
                             "line": 10,
                             "comments": {"nodes": [{"body": "Bug found.", "author": {"login": "coderabbitai"}}]},
                         },
@@ -383,7 +383,7 @@ class TestFetchCodeRabbitFindings:
             mock_run.return_value = _shell_result(stdout=json.dumps(_GQL_RESPONSE))
             result = await _fetch_coderabbit_threads("owner/repo", 94)
         assert len(result.findings) == 1
-        assert result.findings[0].file_path == "sova/core/dag.py"
+        assert result.findings[0].file_path == "sova/core/workflow.py"
         assert result.findings[0].tool_id == "PRRT_abc"
 
     async def test_returns_thread_ids(self) -> None:

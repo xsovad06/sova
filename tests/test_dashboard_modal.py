@@ -168,7 +168,7 @@ const focusedText = () => doc.activeElement.textContent.trim();
   doc.getElementById('page').innerHTML =
     '<div id="page-modal" class="sova-modal-backdrop" hidden>' +
       '<div class="sova-modal-dialog">' +
-        '<div class="sova-modal-header"><h3 class="sova-modal-title">Create Custom Role</h3></div>' +
+        '<div class="sova-modal-header"><h3 class="sova-modal-title">Example Title</h3></div>' +
         '<div class="sova-modal-body">' +
           '<div class="hidden"><input id="skipped"></div>' +
           '<input id="name"><input id="desc" disabled><input id="kind" type="hidden"><select id="sel"></select>' +
@@ -505,7 +505,7 @@ class TestPageModal:
         assert page["hidden"] is False
         assert page["role"] == "dialog"
         assert page["modal"] == "true"
-        assert page["label"] == "Create Custom Role"
+        assert page["label"] == "Example Title"
         assert page["focused"] == "name"
 
     def test_tab_skips_hidden_and_disabled_fields(self, modal_run: dict) -> None:
@@ -601,7 +601,6 @@ class TestUninstallDialog:
 
 # The page modals kept in templates (sovaConfirm and the uninstall dialog are built per call in JS).
 _PAGE_MODALS = {
-    "create-modal": "roles.html",
     "launch-modal": "work.html",
     "propose-modal": "fleet.html",
     "review-changes-modal": "settings.html",

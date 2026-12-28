@@ -8,7 +8,7 @@ let activeCommand = null;
 
 async function loadCommands() {
   try {
-    const resp = await fetch(apiUrl('/roles/commands'));
+    const resp = await fetch(apiUrl('/commands'));
     if (!resp.ok) {
       renderSectionError('cmd-list', 'Failed to load commands (HTTP ' + resp.status + ')');
       return;

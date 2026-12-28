@@ -43,15 +43,6 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows", "no_launch_gh")
 
 
 @pytest.fixture
-async def custom_role_defined(reset_db_rows: None) -> None:
-    """Store a custom role named ``custom``: a start refuses a role that is neither built in nor stored."""
-    from sova.db.models import WorkflowDefinition
-
-    async with await get_session() as session, session.begin():
-        session.add(WorkflowDefinition(name="custom", graph_json={"nodes": [], "edges": []}))
-
-
-@pytest.fixture
 def direct_spawn(fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch) -> list[dict]:
     """``spawn_direct()``, the ``sova run`` child of a pipeline role, answered with ``fake_runtime``'s processes.
 
@@ -306,52 +297,30 @@ class TestDuplicateAgentPrevention:
         run = await _only_task_run()
         assert (run.status, run.pid) == ("running", 12345)
 
-    @pytest.mark.usefixtures("custom_role_defined")
-    async def test_start_agent_uses_runtime_for_non_pipeline_roles(
+    async def test_a_started_agent_answers_every_key_the_start_route_requires(
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict]
     ) -> None:
-        """The custom role goes through runtime.spawn(), never spawn_direct()."""
+        """A key missing from the real success path would turn a spawned agent into a 500, and a retry into a double
+        start."""
         from pydantic import TypeAdapter
 
-        from sova.ipc.runtime import AiderRuntime, build_cli_command_prompt
         from sova.runs.lifecycle import StartAgentResponse, start_agent
 
-        result = await start_agent("99", role="custom")
+        started = TypeAdapter(StartAgentResponse).validate_python(await start_agent("99", role="reviewer"))
 
-        assert result["status"] == "started"
-        # The real success path emits every key POST /agents/start's response model requires: a missing one would
-        # turn a spawned agent into a 500 (and a retry into a double start).
-        started = TypeAdapter(StartAgentResponse).validate_python(result)
-        run_id = started["run_id"]
-        assert (started["pid"], started["role"]) == (fake_runtime.pid, "custom")
-        assert direct_spawn == []
-        assert len(fake_runtime.spawn_calls) == 1
-        # Aider must still run this exact prompt directly (the shared builder keeps the two from drifting apart).
-        expected_cmd = f"sova run 99 --run-id {run_id} --role custom --canonical-role"
-        spawned_prompt = fake_runtime.last_spawn["prompt"]
-        assert spawned_prompt == build_cli_command_prompt(expected_cmd)
-        assert AiderRuntime().transform_prompt(spawned_prompt) == expected_cmd
-        run = await _task_run(run_id)
-        assert (run.role, run.status, run.pid) == ("custom", "running", fake_runtime.pid)
+        assert (started["status"], started["pid"], started["role"]) == ("started", fake_runtime.pid, "reviewer")
+        assert fake_runtime.spawn_calls == [], "no role goes through an AgentRuntime"
+        run = await _task_run(started["run_id"])
+        assert (run.role, run.status, run.pid) == ("reviewer", "running", fake_runtime.pid)
 
-    @pytest.mark.usefixtures("custom_role_defined")
-    @pytest.mark.parametrize("launch", ["custom role", "command"])
-    async def test_only_a_pipeline_step_starts_lean_and_sandboxed(
-        self,
-        project_agents: ProjectAgents,
-        fake_runtime: FakeAgentRuntime,
-        monkeypatch: pytest.MonkeyPatch,
-        launch: str,
+    async def test_a_command_run_does_not_start_lean_or_sandboxed(
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The custom-role wrapper and a dashboard command keep skills and tools, and follow the project's setting."""
-        from sova.runs.lifecycle import start_agent
-
+        """Only a pipeline step does: a dashboard command keeps skills and tools, and follows the project's setting."""
         monkeypatch.setenv("SOVA_AGENT_INHERIT_MCP_SERVERS", "true")
         monkeypatch.setenv("SOVA_AGENT_SANDBOX", "true")
-        if launch == "custom role":
-            await start_agent("99", role="custom")
-        else:
-            await start_command("find-task", {})
+
+        await start_command("find-task", {})
 
         assert not fake_runtime.last_spawn.get("pipeline_step", False)
         assert not fake_runtime.last_spawn.get("sandboxable", False)
@@ -456,78 +425,6 @@ class TestDuplicateAgentPrevention:
 
         assert result["status"] == "started"
         assert "warnings" not in result
-
-    @pytest.mark.usefixtures("custom_role_defined")
-    async def test_start_agent_sets_stream_parser_from_runtime(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A non-pipeline spawn stores the runtime's per-process parser on AgentState."""
-        from sova.runs.lifecycle import start_agent
-
-        sentinel_parser = object()
-        monkeypatch.setattr(fake_runtime, "create_stream_parser", lambda: sentinel_parser)
-        monkeypatch.setattr(fake_runtime, "stream_reader_drain_timeout", lambda: 42.0)
-
-        result = await start_agent("99", role="custom")
-
-        assert result["status"] == "started"
-        agent = project_agents.agents[result["run_id"]]
-        assert agent.stream_parser is sentinel_parser
-        # Resolved once at spawn time from the runtime, not re-read from config at finalize.
-        assert agent.stream_reader_drain_timeout == 42.0
-
-    @pytest.mark.usefixtures("custom_role_defined")
-    async def test_start_agent_create_stream_parser_failure_does_not_orphan_process(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A parser-construction failure after a successful spawn must not be treated as a spawn failure.
-
-        The subprocess is already running by the time create_stream_parser() is called, so
-        raising here must not finalize the run as orphaned (which would leave a live, untracked
-        process with no liveness-sweep entry). The run should proceed with stream_parser=None.
-        """
-        from sova.runs.lifecycle import start_agent
-
-        def broken_parser() -> None:
-            raise RuntimeError("bad codex jsonl schema")
-
-        monkeypatch.setattr(fake_runtime, "create_stream_parser", broken_parser)
-
-        result = await start_agent("99", role="custom")
-
-        assert result["status"] == "started"
-        assert project_agents.agents[result["run_id"]].stream_parser is None
-        run = await _task_run(result["run_id"])
-        assert (run.status, run.pid, run.error_message) == ("running", fake_runtime.pid, None)
-
-    @pytest.mark.usefixtures("custom_role_defined")
-    async def test_start_agent_drain_timeout_failure_does_not_discard_parser(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A stream_reader_drain_timeout() failure must not discard an already-built parser.
-
-        create_stream_parser() and stream_reader_drain_timeout() are independent runtime
-        calls; a failure in the second must fall back to the module default timeout, not
-        wipe out the successfully constructed parser from the first.
-        """
-        from sova.runs.lifecycle import start_agent
-
-        sentinel_parser = object()
-
-        def broken_timeout() -> float:
-            raise RuntimeError("bad codex config")
-
-        monkeypatch.setattr(fake_runtime, "create_stream_parser", lambda: sentinel_parser)
-        monkeypatch.setattr(fake_runtime, "stream_reader_drain_timeout", broken_timeout)
-
-        result = await start_agent("99", role="custom")
-
-        assert result["status"] == "started"
-        agent = project_agents.agents[result["run_id"]]
-        assert agent.stream_parser is sentinel_parser
-        assert agent.stream_reader_drain_timeout is None
-        run = await _task_run(result["run_id"])
-        assert (run.status, run.error_message) == ("running", None)
 
     async def test_start_agent_spawn_direct_leaves_stream_parser_none(
         self, project_agents: ProjectAgents, direct_spawn: list[dict]
@@ -2039,7 +1936,7 @@ class TestStartCommandValidatesItsInput:
     async def test_missing_or_non_string_command_is_unknown(
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, command: object
     ) -> None:
-        """A DAG node without a ``command`` key passes None: refused as unknown, never a TypeError."""
+        """A handoff file without a ``command`` key passes None: refused as unknown, never a TypeError."""
         result = await start_command(command, {})  # type: ignore[arg-type]
 
         assert result["code"] == "unknown_command"
@@ -2053,7 +1950,7 @@ class TestStartCommandValidatesItsInput:
             {"issue": "42", "pr": None},
             # claude-command handoff actions (handoff_to_user, handoff_to_reviewer, reviewer role).
             {"issue": "PROJ-123", "pr": 10},
-            # A workflow (DAG) node's params from the role editor, or a node without params.
+            # A command that takes no argument (/find-task).
             {},
             None,
         ],
@@ -2417,23 +2314,19 @@ class TestStartAgentModelParam:
 
 
 class TestStartAgentRefusesAnUnknownRole:
-    """A role neither built in nor stored as a custom role is refused before any agent spawns (#1637)."""
+    """A role that is not built in is refused before any agent spawns (#1637)."""
 
     async def test_api_refuses_an_unknown_role_and_lists_the_valid_ones(
         self, client: AsyncClient, fake_runtime: FakeAgentRuntime
     ) -> None:
         from sqlalchemy import func, select
 
-        from sova.db.models import WorkflowDefinition
         from sova.roles.dispatcher import BUILTIN_ROLE_NAMES
-
-        async with await get_session() as session, session.begin():
-            session.add(WorkflowDefinition(name="docs-sweep", graph_json={"nodes": [], "edges": []}))
 
         resp = await client.post("/api/agents/start", json={"issue": "42", "role": "address"})
 
         assert resp.status_code == 400
-        valid = ", ".join(sorted(BUILTIN_ROLE_NAMES | {"docs-sweep"}))
+        valid = ", ".join(sorted(BUILTIN_ROLE_NAMES))
         assert resp.json()["detail"] == (
             f"Unknown role 'address'. Valid roles: {valid}. "
             "A command such as address-pr is not a role: run it as a command (the dashboard's Address PR action, "
@@ -2443,51 +2336,28 @@ class TestStartAgentRefusesAnUnknownRole:
         async with await get_session() as session:
             assert await session.scalar(select(func.count()).select_from(TaskRun)) == 0
 
-    async def test_api_answers_503_when_the_custom_roles_are_unreadable(
-        self, client: AsyncClient, fake_runtime: FakeAgentRuntime
+    @pytest.mark.parametrize("role", ["command:address-pr", "docs-sweep"], ids=["a-command-run", "a-removed-role"])
+    async def test_resuming_a_run_whose_role_is_not_built_in_is_refused(
+        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, direct_spawn: list[dict], role: str
     ) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sqlalchemy.exc import OperationalError
-
-        from sova.runs import validation
-
-        with patch.object(
-            validation, "get_session", new_callable=AsyncMock, side_effect=OperationalError("select", {}, Exception())
-        ):
-            resp = await client.post("/api/agents/start", json={"issue": "42", "role": "docs-sweep"})
-
-        assert resp.status_code == 503
-        assert resp.json()["detail"] == (
-            "Could not read the custom roles to check role 'docs-sweep'. Check database access and retry."
-        )
-        assert fake_runtime.spawn_calls == []
-
-    @pytest.mark.parametrize("role", ["reviewer", "docs-sweep"])
-    async def test_built_in_and_custom_roles_pass_the_check(self, tmp_path: Path, role: str) -> None:
-        from sova.db.models import WorkflowDefinition
-        from sova.runs.validation import unknown_role_refusal
+        """The role comes from the stored run, not the request, so the check on a requested role never sees it."""
+        from sova.runs.lifecycle import start_agent
+        from sova.runs.validation import UNKNOWN_ROLE
 
         async with await get_session() as session, session.begin():
-            session.add(WorkflowDefinition(name="docs-sweep", graph_json={"nodes": [], "edges": []}))
+            stored = TaskRun(issue_number="42", role=role, status="failed")
+            session.add(stored)
+            await session.flush()
+            run_id = stored.id
 
-        assert await unknown_role_refusal(role, tmp_path) is None
+        result = await start_agent("42", resume_run_id=run_id)
 
-    async def test_a_built_in_role_never_reads_the_custom_roles(self, tmp_path: Path) -> None:
-        """An unreadable role table must not block a built-in role: it is answered before any database read."""
-        from unittest.mock import AsyncMock, patch
+        assert result["code"] == UNKNOWN_ROLE
+        assert repr(role) in result["error"]
+        assert (direct_spawn, fake_runtime.spawn_calls) == ([], [])
+        assert (await _only_task_run()).id == run_id
 
-        from sqlalchemy.exc import OperationalError
-
-        from sova.runs import validation
-
-        with patch.object(
-            validation, "get_session", new_callable=AsyncMock, side_effect=OperationalError("select", {}, Exception())
-        ) as session:
-            assert await validation.unknown_role_refusal("reviewer", tmp_path) is None
-        session.assert_not_awaited()
-
-    async def test_the_roles_internal_start_agent_callers_pass_are_all_accepted(self, tmp_path: Path) -> None:
+    def test_the_roles_internal_start_agent_callers_pass_are_all_accepted(self) -> None:
         """Pipeline auto-advance, spec approval and the supervisor start roles from a fixed set: none is refused.
 
         Collects every literal ``role="..."`` handed to ``start_agent()`` under ``sova/`` and the supervisor's
@@ -2517,21 +2387,4 @@ class TestStartAgentRefusesAnUnknownRole:
         assert literal_roles >= {"developer", "researcher"}, "the scan found the known callers"
         assert supervisor_roles >= {"triage", "researcher", "developer", "reviewer"}
         for role in sorted(literal_roles | supervisor_roles):
-            assert await unknown_role_refusal(role, tmp_path) is None, role
-
-    async def test_unknown_role_refusal_is_unavailable_when_custom_roles_are_unreadable(self, tmp_path: Path) -> None:
-        from unittest.mock import AsyncMock, patch
-
-        from sqlalchemy.exc import OperationalError
-
-        from sova.runs import validation
-
-        with patch.object(
-            validation, "get_session", new_callable=AsyncMock, side_effect=OperationalError("select", {}, Exception())
-        ):
-            refusal = await validation.unknown_role_refusal("docs-sweep", tmp_path)
-
-        assert refusal == {
-            "error": "Could not read the custom roles to check role 'docs-sweep'. Check database access and retry.",
-            "code": validation.ROLES_UNAVAILABLE,
-        }
+            assert unknown_role_refusal(role) is None, role

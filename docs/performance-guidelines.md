@@ -95,7 +95,7 @@ The Agents page Tasks list reads two 120-second caches: `queue_service._queue_ca
 
 ### LRU caches
 
-`@lru_cache(maxsize=1)` on `get_builtin_roles()` and `get_available_commands()` in `role_service.py`. These cache static discovery results that never change at runtime.
+`@lru_cache(maxsize=1)` on the schema loaders in `sova/core/schemas/__init__.py` and the version reads in `sova/utils/version.py`: results that never change while the process runs. The command catalog does change when a command file is edited, so `get_available_commands()` (`command_catalog_service.py`) caches per project for 30 seconds instead.
 
 ## Concurrency Control
 

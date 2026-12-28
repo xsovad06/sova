@@ -67,7 +67,7 @@ pytestmark = pytest.mark.usefixtures("reset_db_rows")
 DbAtRevision = Callable[[Path, str], Awaitable[None]]
 
 # Every revision a test here starts from; ``db_at_revision`` refuses any other, so add it here first.
-TEMPLATE_REVISIONS = ("019", "043", "045", "046", "047", "049", "050", "head")
+TEMPLATE_REVISIONS = ("019", "043", "045", "046", "047", "049", "050", "051", "head")
 
 # Run by RevisionTemplates in a fresh interpreter, so no patch, monkeypatched environment or HOME a test holds can
 # reach alembic's env.py or the migrations. The chain is linear: each revision starts from a copy of the one below
@@ -2185,7 +2185,6 @@ async def test_query_issueless_runs() -> None:
     "table_name,index_name",
     [
         ("task_runs", "ix_task_runs_lifecycle_id"),
-        ("task_runs", "ix_task_runs_workflow_definition_id"),
         ("lifecycle_phases", "ix_lifecycle_phases_task_run_id"),
     ],
 )
@@ -3148,50 +3147,6 @@ class TestSqliteForeignKeys:
         assert fk == 1
         assert [r[0] for r in rows] == ["kept"]
 
-    async def test_deleting_workflow_definition_nulls_task_run_reference(
-        self, tmp_path, db_at_revision: DbAtRevision
-    ) -> None:
-        """With foreign_keys enabled, deleting a workflow_definitions row must not block on task_runs.
-
-        Regression test for issue #1205: the FK had no ondelete behavior, so
-        PRAGMA foreign_keys=ON turned role_service.delete_definition()'s bare
-        session.delete() into an IntegrityError for any role that was ever run.
-        ondelete="SET NULL" (migration 040) preserves the TaskRun audit row
-        instead of blocking the delete.
-        """
-        from sqlalchemy import text
-        from sqlalchemy.ext.asyncio import create_async_engine
-
-        from sova.db.session import _enable_sqlite_wal, _run_migrations
-
-        db_path = tmp_path / "workflow-fk.db"
-        engine = create_async_engine(
-            f"sqlite+aiosqlite:///{db_path}",
-            connect_args={"check_same_thread": False},
-        )
-        await db_at_revision(db_path, "head")
-        await _run_migrations(engine)
-        await engine.dispose()
-        await _enable_sqlite_wal(engine)
-
-        async with engine.begin() as conn:
-            await conn.execute(
-                text(
-                    "INSERT INTO workflow_definitions (id, name, graph_json, input_states, created_at, updated_at) "
-                    "VALUES (1, 'wf', '{}', '[]', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
-                )
-            )
-            await conn.execute(text("INSERT INTO task_runs (id, workflow_definition_id) VALUES (1, 1)"))
-
-        async with engine.begin() as conn:
-            await conn.execute(text("DELETE FROM workflow_definitions WHERE id = 1"))
-
-        async with engine.connect() as conn:
-            row = (await conn.execute(text("SELECT workflow_definition_id FROM task_runs WHERE id = 1"))).fetchone()
-        await engine.dispose()
-
-        assert row[0] is None
-
     async def test_migration_040_handles_unnamed_fk_from_create_all(self, tmp_path) -> None:
         """Migration 040 must not assume the FK it drops carries a specific name.
 
@@ -3202,7 +3157,7 @@ class TestSqliteForeignKeys:
         assumed the name `fk_task_runs_workflow_definition` and crashed with
         "No such constraint" on exactly this shape. Builds that shape by hand
         (not via `Base.metadata.create_all`, which already carries the fixed
-        model's `ondelete="SET NULL"`), stamps at 039, then upgrades to head.
+        model's `ondelete="SET NULL"`), stamps at 039, then upgrades to 040 (052 drops the column).
         """
         import sqlite3
         from pathlib import Path
@@ -3237,7 +3192,7 @@ class TestSqliteForeignKeys:
         import asyncio
 
         await asyncio.to_thread(command.stamp, alembic_cfg, "039")
-        await asyncio.to_thread(command.upgrade, alembic_cfg, "head")  # must not raise
+        await asyncio.to_thread(command.upgrade, alembic_cfg, "040")  # must not raise
 
         raw = sqlite3.connect(str(db_path))
         try:
@@ -4456,11 +4411,11 @@ class TestMigration050:
         assert downgraded["task_runs"]["columns"]["branch_name"]["nullable"] is True
 
     async def test_a_create_all_database_from_before_050_is_widened_and_reindexed(self, tmp_path) -> None:
-        """A pre-050 create_all build had narrow columns and the old index names; 050 brings it to the current shape."""
+        """A pre-050 create_all build had narrow columns and old index names; the chain gives it the current shape."""
         import asyncio
 
         from alembic import command
-        from sqlalchemy import Index, String
+        from sqlalchemy import Column, Index, Integer, String
 
         old = _copy_of_orm_metadata()
         old.tables["failure_records"].c.failure_type.type = String(30)
@@ -4473,6 +4428,7 @@ class TestMigration050:
             for index in [i for i in old.tables[table].indexes if i.name in names]:
                 old.tables[table].indexes.discard(index)
         Index("ix_task_runs_issue", old.tables["task_runs"].c.issue_number)
+        old.tables["task_runs"].append_column(Column("workflow_definition_id", Integer))
         Index("ix_task_runs_workflow", old.tables["task_runs"].c.workflow_definition_id)
         Index("ix_task_runs_run_label", old.tables["task_runs"].c.run_label)
         Index("ix_assessments_issue", old.tables["task_assessments"].c.issue_number)
@@ -4490,7 +4446,7 @@ class TestMigration050:
         )
         cfg = _alembic_config_for(db_path)
         await asyncio.to_thread(command.stamp, cfg, "049")
-        await asyncio.to_thread(command.upgrade, cfg, "050")
+        await asyncio.to_thread(command.upgrade, cfg, "head")
 
         current = await _reflect_create_all(tmp_path / "current.db", Base.metadata)
         assert await _reflect(db_path) == current
@@ -4523,18 +4479,221 @@ class TestMigration050:
             assert raw.execute("SELECT id FROM task_runs WHERE id = 1").fetchone() == (1,)
 
 
+_CUSTOM_WORKFLOW_TABLES = {"workflow_definitions", "command_contracts"}
+
+
+def _seed_custom_workflow_rows(db_path: Path) -> None:
+    """A run started from a stored custom workflow, with a child row, beside one that was not."""
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(str(db_path))) as raw, raw:
+        raw.execute(
+            "INSERT INTO workflow_definitions (id, name, graph_json, input_states, created_at, updated_at) "
+            "VALUES (1, 'docs-sweep', '{}', '[]', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        )
+        raw.execute(
+            "INSERT INTO command_contracts (id, command_name, inputs, outputs) VALUES (1, 'review', '{}', '{}')"
+        )
+        raw.execute("INSERT INTO task_runs (id, role, workflow_definition_id) VALUES (1, 'docs-sweep', 1)")
+        raw.execute("INSERT INTO task_runs (id, role) VALUES (2, 'developer')")
+        raw.execute("INSERT INTO output_lines (id, task_run_id, line_number, text) VALUES (1, 1, 1, 'kept')")
+
+
+def _without_custom_workflows(schema: dict[str, dict]) -> dict[str, dict]:
+    """*schema* as `_reflect()` reads it, less what migration 052 drops."""
+    column = "workflow_definition_id"
+    left = {name: dict(table) for name, table in schema.items() if name not in _CUSTOM_WORKFLOW_TABLES}
+    runs = left["task_runs"]
+    runs["columns"] = {name: spec for name, spec in runs["columns"].items() if name != column}
+    runs["foreign_keys"] = {fk for fk in runs["foreign_keys"] if column not in fk[0]}
+    runs["indexes"] = {index for index in runs["indexes"] if column not in index[1]}
+    return left
+
+
+class TestMigration052:
+    """052 drops the custom workflow tables and the run column that pointed at them (issue #1815)."""
+
+    def test_revision_chain(self) -> None:
+        mod = _import_migration("052")
+
+        assert (mod.revision, mod.down_revision) == ("052", "051")
+
+    async def test_drops_tables_that_hold_rows_and_the_downgrade_restores_the_051_shape(
+        self, tmp_path: Path, db_at_revision: DbAtRevision, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import asyncio
+        import sqlite3
+        from contextlib import closing
+
+        from alembic import command
+
+        db_path = tmp_path / "at-051.db"
+        cfg = _alembic_config_for(db_path)
+        await db_at_revision(db_path, "051")
+        before = await _reflect(db_path)
+        _seed_custom_workflow_rows(db_path)
+
+        await asyncio.to_thread(command.upgrade, cfg, "052")
+
+        assert await _reflect(db_path) == _without_custom_workflows(before)
+        with closing(sqlite3.connect(str(db_path))) as raw:
+            assert raw.execute("SELECT id, role FROM task_runs ORDER BY id").fetchall() == [
+                (1, "docs-sweep"),
+                (2, "developer"),
+            ]
+            assert raw.execute("SELECT task_run_id, text FROM output_lines").fetchall() == [(1, "kept")]
+            assert raw.execute("PRAGMA foreign_key_check").fetchall() == []
+        logged = capsys.readouterr().out
+        assert "db.workflow_definitions_dropped" in logged
+        assert "docs-sweep" in logged
+
+        await asyncio.to_thread(command.downgrade, cfg, "051")
+
+        assert await _reflect(db_path) == before
+        with closing(sqlite3.connect(str(db_path))) as raw:
+            assert raw.execute("SELECT id, workflow_definition_id FROM task_runs ORDER BY id").fetchall() == [
+                (1, None),
+                (2, None),
+            ]
+            assert raw.execute("SELECT count(*) FROM workflow_definitions").fetchone() == (0,)
+            assert raw.execute("SELECT task_run_id, text FROM output_lines").fetchall() == [(1, "kept")]
+
+    async def test_the_production_runner_upgrades_a_database_that_holds_rows(
+        self, tmp_path: Path, db_at_revision: DbAtRevision
+    ) -> None:
+        """SOVA's own runner reaches head from 051, keeps every run, and leaves the rows in its backup."""
+        import sqlite3
+        from contextlib import closing
+
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        from sova.db.session import _run_migrations
+
+        db_path = tmp_path / "runner.db"
+        await db_at_revision(db_path, "051")
+        _seed_custom_workflow_rows(db_path)
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", connect_args={"check_same_thread": False})
+        try:
+            await _run_migrations(engine)
+        finally:
+            await engine.dispose()
+
+        assert not _CUSTOM_WORKFLOW_TABLES & set(await _reflect(db_path))
+        with closing(sqlite3.connect(str(db_path))) as raw:
+            assert raw.execute("SELECT id FROM task_runs ORDER BY id").fetchall() == [(1,), (2,)]
+            assert raw.execute("SELECT text FROM output_lines").fetchall() == [("kept",)]
+        with closing(sqlite3.connect(str(db_path.with_suffix(".db.bak")))) as backup:
+            assert backup.execute("SELECT name FROM workflow_definitions").fetchall() == [("docs-sweep",)]
+
+    async def test_an_unnamed_foreign_key_from_create_all_goes_with_its_column(self, tmp_path: Path) -> None:
+        """create_all names no foreign key, so the rebuild has to leave it out without being told its name."""
+        import asyncio
+
+        from alembic import command
+        from sqlalchemy import JSON, Column, ForeignKey, Index, Integer, String, Table
+
+        old = _copy_of_orm_metadata()
+        Table(
+            "workflow_definitions",
+            old,
+            Column("id", Integer, primary_key=True),
+            Column("name", String(100), nullable=False, unique=True),
+            Column("graph_json", JSON, nullable=False),
+        )
+        runs = old.tables["task_runs"]
+        runs.append_column(
+            Column("workflow_definition_id", Integer, ForeignKey("workflow_definitions.id", ondelete="SET NULL"))
+        )
+        Index("ix_task_runs_workflow_definition_id", runs.c.workflow_definition_id)
+        db_path = tmp_path / "old-create-all.db"
+        built = await _reflect_create_all(db_path, old)
+        assert "workflow_definitions" in {fk[1] for fk in built["task_runs"]["foreign_keys"]}
+        cfg = _alembic_config_for(db_path)
+        await asyncio.to_thread(command.stamp, cfg, "051")
+
+        await asyncio.to_thread(command.upgrade, cfg, "052")
+
+        assert await _reflect(db_path) == _without_custom_workflows(built)
+
+    async def test_a_database_built_without_them_is_left_alone(self, tmp_path: Path) -> None:
+        import asyncio
+
+        from alembic import command
+
+        db_path = tmp_path / "current.db"
+        await _reflect_create_all(db_path, Base.metadata)
+        cfg = _alembic_config_for(db_path)
+        await asyncio.to_thread(command.stamp, cfg, "051")
+        before = _sqlite_master(db_path)
+
+        await asyncio.to_thread(command.upgrade, cfg, "052")
+
+        assert _sqlite_master(db_path) == before
+
+    async def test_a_refused_downgrade_leaves_the_schema_unchanged(
+        self, tmp_path: Path, db_at_revision: DbAtRevision
+    ) -> None:
+        import asyncio
+
+        from alembic import command
+        from sqlalchemy import create_engine, event
+
+        db_path = tmp_path / "enforced-down.db"
+        await db_at_revision(db_path, "051")
+        await asyncio.to_thread(command.upgrade, _alembic_config_for(db_path), "052")
+        before = _sqlite_master(db_path)
+
+        engine = create_engine(f"sqlite:///{db_path}")
+        event.listen(engine, "connect", lambda dbapi_conn, _record: dbapi_conn.execute("PRAGMA foreign_keys=ON"))
+        try:
+            with engine.connect() as conn:
+                enforced = _alembic_config_for(db_path, connection=conn)
+                with pytest.raises(RuntimeError, match="foreign_keys=ON"):
+                    command.downgrade(enforced, "051")
+        finally:
+            engine.dispose()
+
+        assert _sqlite_master(db_path) == before
+
+    async def test_refuses_to_run_with_sqlite_foreign_keys_enforced(
+        self, tmp_path: Path, db_at_revision: DbAtRevision
+    ) -> None:
+        """The rebuild's DROP TABLE task_runs would cascade into its children with enforcement on."""
+        import sqlite3
+        from contextlib import closing
+
+        from alembic import command
+        from sqlalchemy import create_engine, event
+
+        db_path = tmp_path / "enforced.db"
+        await db_at_revision(db_path, "051")
+        _seed_custom_workflow_rows(db_path)
+        before = _sqlite_master(db_path)
+
+        engine = create_engine(f"sqlite:///{db_path}")
+        event.listen(engine, "connect", lambda dbapi_conn, _record: dbapi_conn.execute("PRAGMA foreign_keys=ON"))
+        try:
+            with engine.connect() as conn:
+                enforced = _alembic_config_for(db_path, connection=conn)
+                with pytest.raises(RuntimeError, match="foreign_keys=ON"):
+                    command.upgrade(enforced, "052")
+        finally:
+            engine.dispose()
+
+        assert _sqlite_master(db_path) == before
+        with closing(sqlite3.connect(str(db_path))) as raw:
+            assert raw.execute("SELECT text FROM output_lines").fetchall() == [("kept",)]
+            assert raw.execute("SELECT name FROM workflow_definitions").fetchall() == [("docs-sweep",)]
+
+
 # Server defaults the migration chain gives a column and the ORM does not (issue #1678). They only matter to a raw
 # INSERT that omits the column, since every ORM write sends the model's Python default. Listed exactly, so a new
 # default that only one side has fails the guard, and so does an entry here that no longer differs.
 _MIGRATION_ONLY_SERVER_DEFAULTS: dict[str, dict[str, str]] = {
     "action_feedback": {"created_at": "CURRENT_TIMESTAMP", "llm_reasoning": "''", "project_slug": "''"},
     "coderabbit_events": {"project_slug": "''"},
-    "command_contracts": {
-        "estimated_cost_usd": "'0'",
-        "estimated_duration_s": "'60'",
-        "idempotent": "0",
-        "max_retries": "'0'",
-    },
     "cost_records": {
         "cache_tokens": "'0'",
         "cost_usd": "'0'",
@@ -4600,7 +4759,6 @@ _MIGRATION_ONLY_SERVER_DEFAULTS: dict[str, dict[str, str]] = {
         "worktree_path": "''",
     },
     "telemetry_events": {"cost_usd": "'0'", "duration_ms": "'0'", "received_at": "CURRENT_TIMESTAMP"},
-    "workflow_definitions": {"description": "''", "is_builtin": "0", "output_state": "''", "version": "'1'"},
 }
 
 _SCHEMA_ASPECTS = (

@@ -88,7 +88,6 @@ async def _exited_agent(
     role: str = "developer",
     exit_code: int = 0,
     status: str = "running",
-    assessment: dict | None = None,
     **agent_fields: Any,
 ) -> AgentState:
     """A ``TaskRun`` row in *status* and its agent in *pa*, whose process has already exited with *exit_code*.
@@ -101,7 +100,6 @@ async def _exited_agent(
             role=role,
             status=status,
             pr_number=agent_fields.get("pr_number"),
-            assessment_json=assessment,
         )
         session.add(run)
         await session.flush()
@@ -532,7 +530,7 @@ class TestMergeAwareFinalization:
     async def test_start_command_sets_stream_parser_from_runtime(
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """start_command stores the runtime's per-process parser on AgentState, like start_agent."""
+        """A command spawn stores the runtime's per-process parser on AgentState."""
         sentinel_parser = object()
         monkeypatch.setattr(fake_runtime, "create_stream_parser", lambda: sentinel_parser)
         monkeypatch.setattr(fake_runtime, "stream_reader_drain_timeout", lambda: 42.0)
@@ -549,9 +547,8 @@ class TestMergeAwareFinalization:
     ) -> None:
         """A parser-construction failure after a successful spawn must not be treated as a spawn failure.
 
-        Mirrors test_start_agent_create_stream_parser_failure_does_not_orphan_process for the
-        start_command() path: the subprocess is already running by the time
-        create_stream_parser() is called, so raising here must not finalize the run as orphaned.
+        The subprocess is already running by the time create_stream_parser() is called, so raising here must not
+        finalize the run as orphaned, which would leave a live process no liveness sweep knows.
         """
 
         def broken_parser() -> None:
@@ -564,15 +561,14 @@ class TestMergeAwareFinalization:
         assert result["status"] == "started", result
         assert project_agents.agents[result["run_id"]].stream_parser is None
         run = await _task_run(result["run_id"])
-        assert (run.status, run.error_message, run.ended_at) == ("running", None, None)
+        assert (run.status, run.pid, run.error_message, run.ended_at) == ("running", fake_runtime.pid, None, None)
 
     async def test_start_command_drain_timeout_failure_does_not_discard_parser(
         self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A stream_reader_drain_timeout() failure must not discard an already-built parser.
 
-        Mirrors test_start_agent_drain_timeout_failure_does_not_discard_parser for the
-        start_command() path.
+        They are independent runtime calls: a failure in the second falls back to the module's default timeout.
         """
         sentinel_parser = object()
 
@@ -2246,66 +2242,6 @@ class TestDirectSpawnExitFailure:
 def _completed_status(pa: ProjectAgents, run_id: int) -> list[str]:
     """The status *pa* reports for *run_id* among its recently completed agents."""
     return [completed.status for completed in pa.recently_completed if completed.run_id == run_id]
-
-
-class TestWaitAndFinalizeWrappedFailure:
-    """A wrapped role `sova run` already recorded failed must not finalize as a success on the wrapper's exit 0."""
-
-    @staticmethod
-    async def _finalize_wrapper_exit(
-        pa: ProjectAgents, *, assessment: dict | None, status: str
-    ) -> tuple[AgentState, Any]:
-        """A reviewer wrapper exiting 0 on a row in *status*, its review phase open and an automatic handoff left."""
-        from unittest.mock import patch
-
-        from sova.runs.issue_lifecycle import link_task_run_to_lifecycle
-
-        agent = await _exited_agent(pa, issue="96", role="reviewer", status=status, assessment=assessment)
-        async with await get_session() as session, session.begin():
-            run = await session.get(TaskRun, agent.run_id)
-            assert await link_task_run_to_lifecycle(session, run) is not None
-        write_handoff_file(pa.project_dir, _handoff("96", next_issue="97"))
-
-        with patch("sova.ipc.notifications.notify") as notify:
-            await _wait_and_finalize(pa, agent)
-        return agent, notify
-
-    @staticmethod
-    async def _review_phase_status(run_id: int) -> str:
-        from sova.db.models import LifecyclePhaseRecord
-
-        async with await get_session() as session:
-            statement = select(LifecyclePhaseRecord.status).where(LifecyclePhaseRecord.task_run_id == run_id)
-            return (await session.execute(statement)).scalar_one()
-
-    async def test_a_stored_wrapped_failure_overrides_the_wrapper_exit_zero(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime
-    ) -> None:
-        from sova.core.state import PhaseStatus
-
-        agent, notify = await self._finalize_wrapper_exit(
-            project_agents, assessment={"wrapped_failure": True}, status="failed"
-        )
-
-        assert _completed_status(project_agents, agent.run_id) == ["failed"]
-        assert await self._review_phase_status(agent.run_id) == PhaseStatus.FAILED, "the lifecycle phase failed"
-        assert fake_runtime.spawn_calls == [], "a failed run starts no auto-handoff follow-up"
-        assert read_handoff_file(project_agents.project_dir, "96") is not None
-        (call,) = notify.call_args_list
-        assert call.kwargs["subtitle"].endswith("failed #96")
-        assert "Exit code 1" in call.args[2]
-
-    async def test_a_row_without_the_wrapped_failure_marker_still_finalizes_as_success(
-        self, project_agents: ProjectAgents, fake_runtime: FakeAgentRuntime
-    ) -> None:
-        from sova.core.state import PhaseStatus
-
-        agent, _notify = await self._finalize_wrapper_exit(project_agents, assessment=None, status="running")
-
-        assert _completed_status(project_agents, agent.run_id) == ["done"]
-        assert await self._review_phase_status(agent.run_id) == PhaseStatus.COMPLETED
-        assert len(fake_runtime.spawn_calls) == 1, "the auto-handoff started its follow-up"
-        assert await _issues_run() == ["96", "97"]
 
 
 class TestWaitAndFinalizeStreamFailure:

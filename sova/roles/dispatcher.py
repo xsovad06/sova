@@ -69,13 +69,13 @@ def role_for_state(state: TaskState) -> str | None:
 
 
 class UnknownRoleError(ValueError):
-    """A role name that is neither a built-in, a nickname nor a stored custom role (not one that failed to load)."""
+    """A role name that is neither a built-in role nor a configured nickname."""
 
 
 def get_role(name: str, *, config: RolesConfig | None = None) -> AgentRole:
     """Get a role instance by name, resolving nicknames if configured.
 
-    Raises ValueError if the role name is not found.
+    Raises UnknownRoleError if the role name is not found.
     """
     name = _resolve_nickname(name, config)
 
@@ -104,37 +104,12 @@ def list_roles() -> list[AgentRole]:
     return [cls() for cls in _ROLES.values()]
 
 
-async def get_role_async(name: str, *, config: RolesConfig | None = None) -> AgentRole:
-    """Get a role by name, falling back to DB lookup for custom roles.
+async def get_role_async(name: str, *, config: RolesConfig | None = None) -> AgentRole:  # NOSONAR(S7503)
+    """``get_role()`` for async callers: the built-in role *name* resolves to, with no I/O.
 
-    Raises ValueError if the role name is not found in built-ins or DB.
+    Raises UnknownRoleError if the role name is not found.
     """
-    name = _resolve_nickname(name, config)
-
-    role_cls = _ROLES.get(name)
-    if role_cls is not None:
-        return role_cls()
-
-    # Fall back to DB lookup for custom roles
-    from sqlalchemy import select
-
-    from sova.db.models import WorkflowDefinition
-    from sova.roles.custom import CustomRole
-
-    try:
-        async with await get_session() as session:
-            async with session.begin():
-                stmt = select(WorkflowDefinition).where(WorkflowDefinition.name == name)
-                result = await session.execute(stmt)
-                definition = result.scalar_one_or_none()
-                if definition is not None:
-                    return CustomRole(definition)
-    except Exception:  # noqa: BLE001 (logged then re-raised; the caller decides how to handle it)
-        log.warning("dispatcher.custom_lookup_failed", name=name, exc_info=True)
-        raise
-
-    available = ", ".join(sorted(_ROLES.keys()))
-    raise UnknownRoleError(f"Unknown role: {name!r}. Available built-in: {available}")
+    return get_role(name, config=config)
 
 
 async def dispatch(

@@ -55,8 +55,8 @@ _SOVA_ROOT = Path(__file__).resolve().parents[2]
 # The only command arguments start_command() accepts. Each becomes a ``key=value`` token in the
 # agent's prompt (``_resolve_command_prompt()``), so neither key nor value may be free text. Every
 # producer sends only these two: the supervisor, the ``claude-command`` handoff actions
-# (``handoff_to_user``, ``handoff_to_reviewer``, the reviewer role) and workflow nodes (empty
-# ``params``). A ``role`` key appears only on ``mode="agent"`` actions, which go to start_agent().
+# (``handoff_to_user``, ``handoff_to_reviewer``, the reviewer role). A ``role`` key appears only on
+# ``mode="agent"`` actions, which go to start_agent().
 COMMAND_ARG_KEYS = frozenset({"issue", "pr"})
 # ``operator`` is not an accepted argument either: ``SOVA_OPERATOR_START`` (``sova.core.ownership.OPERATOR_START_ENV``)
 # is set by the start paths themselves in the child's environment, and ``tests/test_ownership.py`` pins that no caller
@@ -526,8 +526,8 @@ def command_args_error(args: dict | None) -> str | None:
     """Why *args* cannot be passed to a command, or None when every entry is allowed.
 
     A key must be in ``COMMAND_ARG_KEYS``. A value must be None, empty, an int (not a bool),
-    or a string matching ``_COMMAND_ARG_VALUE_RE``: a handoff file or workflow node supplies
-    these, and anything else would reach the agent's prompt verbatim.
+    or a string matching ``_COMMAND_ARG_VALUE_RE``: a handoff file supplies these, and anything else would
+    reach the agent's prompt verbatim.
     """
     for key, value in (args or {}).items():
         if key not in COMMAND_ARG_KEYS:

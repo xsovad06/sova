@@ -34,7 +34,6 @@ from sova.ipc.runtime import (
     DIRECT_SPAWN_ROLES,
     RUN_RUNTIME_MODEL_OVERRIDE_ENV,
     AgentRuntime,
-    build_cli_command_prompt,
     get_runtime,
     project_scoped_runtimes_enabled,
     runtime_for,
@@ -737,8 +736,8 @@ async def start_agent(
     """Start an agent process for the given issue.
 
     *autonomous* (the default, so a caller that does not choose fails closed) is a start no person asked for (the
-    supervisor, the auto-handoff chain, an automatic resume, a workflow node): it is refused on a PR or issue
-    another login owns (``check_write_ownership()``). A start a person asked for (a dashboard route, a confirmed
+    supervisor, the auto-handoff chain, an automatic resume): it is refused on a PR or issue another login owns
+    (``check_write_ownership()``). A start a person asked for (a dashboard route, a confirmed
     conversation action, an operator tool) passes ``autonomous=False`` and goes ahead as this install's
     ``github_user``, whoever owns the item. Every ``sova/`` caller passes the flag explicitly
     (``tests/test_ownership.py`` lists them).
@@ -779,7 +778,7 @@ async def start_agent(
         notify_restart_required_once(cfg, project_dir)
         return held
 
-    if role is not None and (role_refusal := await unknown_role_refusal(canonical_role(role, cfg), project_dir)):
+    if role is not None and (role_refusal := unknown_role_refusal(canonical_role(role, cfg))):
         return role_refusal
 
     # Every sova run initializes the configured tracker adapter. Check Jira before any
@@ -872,16 +871,18 @@ async def start_agent(
             return state_error
     if effective_role is None:
         return {"error": f"No agent handles issue #{issue} in its current state.", "code": "role_unresolved"}
+    # A role read from a resumed run (a command run, or a role SOVA no longer has) or from ``roles.default``.
+    if role_refusal := unknown_role_refusal(effective_role):
+        return role_refusal
     # Only a run that dispatches to the developer moves the issue to in progress, so only it records the state to
     # restore: a role-less start routed to triage, research or review must not label the issue in progress.
     developer_launch = launch_task is not None and not pr_number and effective_role == "developer"
 
     needs_github = github_required_at_start or pr_number is not None or effective_role in _GITHUB_PR_ROLES
-    # Custom roles still get the configured account's environment when available.
-    if needs_github or effective_role not in _DIRECT_SPAWN_ROLES:
+    if needs_github:
         if not github_required_at_start:
             try:
-                gh_env = await _resolve_project_gh_env(project_dir, required=needs_github, config=cfg)
+                gh_env = await _resolve_project_gh_env(project_dir, required=True, config=cfg)
             except LaunchCredentialError as exc:
                 return await _record_credential_failure(pa, issue, effective_role, pr_number, str(exc), force=force)
 
@@ -1022,93 +1023,54 @@ async def start_agent(
 
         from sova.runs.context import merge_mcp_env
 
-        # A custom role's workflow reads the variable, so its first node (the person's own click) is not automatic.
+        # The address-review pipeline reads the variable: a person's start admits untrusted findings to assessment.
         gh_env = _operator_env(merge_mcp_env(gh_env, run_id, project_dir), grant=not autonomous)
         output_dir = project_dir / ".claude" / "agent-output"
 
-        stream_parser = None
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
 
             model_override_warning = None
-            if effective_role in _DIRECT_SPAWN_ROLES:
-                if model and not _is_runtime_model_pin(effective_role, model):
-                    log.warning("agent.model_override_ignored", role=effective_role, model=model)
-                    model_override_warning = (
-                        f"model override {model!r} ignored: {effective_role} runs resolve their model from config"
-                    )
+            if model and not _is_runtime_model_pin(effective_role, model):
+                log.warning("agent.model_override_ignored", role=effective_role, model=model)
+                model_override_warning = (
+                    f"model override {model!r} ignored: {effective_role} runs resolve their model from config"
+                )
+            log.info(
+                "agent.spawn_direct",
+                run_id=run_id,
+                role=effective_role,
+                cwd=str(cwd),
+                cmd=cmd_parts[:4],
+            )
+            # Built fresh per call: this run's override must never be
+            # visible to a concurrently started run's environment.
+            direct_extra_env: dict[str, str] = {}
+            if effective_role == "reviewer" and _resolve_repo_context_agent_enabled(project_dir):
+                direct_extra_env.update(_codex_extra_env(gh_env) or {})
+            if _is_runtime_model_pin(effective_role, model):
+                direct_extra_env[RUN_RUNTIME_MODEL_OVERRIDE_ENV] = model
+                log.info("agent.runtime_model_override", run_id=run_id, role=effective_role, model=model)
+            if llm_model_override:
+                direct_extra_env[RUN_MODEL_OVERRIDE_ENV] = llm_model_override
                 log.info(
-                    "agent.spawn_direct",
+                    "agent.llm_model_override",
                     run_id=run_id,
                     role=effective_role,
-                    cwd=str(cwd),
-                    cmd=cmd_parts[:4],
+                    model=llm_model_override,
                 )
-                # Built fresh per call: this run's override must never be
-                # visible to a concurrently started run's environment.
-                direct_extra_env: dict[str, str] = {}
-                if effective_role == "reviewer" and _resolve_repo_context_agent_enabled(project_dir):
-                    direct_extra_env.update(_codex_extra_env(gh_env) or {})
-                if _is_runtime_model_pin(effective_role, model):
-                    direct_extra_env[RUN_RUNTIME_MODEL_OVERRIDE_ENV] = model
-                    log.info("agent.runtime_model_override", run_id=run_id, role=effective_role, model=model)
-                if llm_model_override:
-                    direct_extra_env[RUN_MODEL_OVERRIDE_ENV] = llm_model_override
-                    log.info(
-                        "agent.llm_model_override",
-                        run_id=run_id,
-                        role=effective_role,
-                        model=llm_model_override,
-                    )
-                process = await spawn_direct(
-                    cmd_parts,
-                    cwd,
-                    env=gh_env,
-                    output_dir=output_dir,
-                    run_label=str(run_id),
-                    extra_env=direct_extra_env or None,
-                )
-            else:
-                log.info(
-                    "agent.spawn_claude",
-                    run_id=run_id,
-                    role=effective_role,
-                    cwd=str(cwd),
-                )
-                cmd = " ".join(cmd_parts)
-                prompt = build_cli_command_prompt(cmd)
-                if not model:
-                    model = _resolve_config_model(project_dir)
-                fallback_model = _resolve_config_fallback_model(project_dir)
-                runtime = await _project_runtime_async(project_dir)
-                process = await runtime.spawn(
-                    prompt,
-                    cwd,
-                    env=with_check_worker_cap(gh_env, project_dir),
-                    model=model,
-                    fallback_model=fallback_model,
-                    output_dir=output_dir,
-                    run_label=str(run_id),
-                    config=await _spawn_config(project_dir),
-                )
+            process = await spawn_direct(
+                cmd_parts,
+                cwd,
+                env=gh_env,
+                output_dir=output_dir,
+                run_label=str(run_id),
+                extra_env=direct_extra_env or None,
+            )
         except Exception as exc:  # noqa: BLE001 (any spawn failure must finalize the run rather than leave it orphaned)
             log.error("agent.spawn_failed", run_id=run_id, error=str(exc), exc_info=True)
             await _finalize_orphaned_run(run_id, project_dir)
             return _failed_start(f"Failed to spawn agent process: {exc}", SPAWN_FAILED, review_move.notice)
-
-        stream_reader_drain_timeout = None
-        if effective_role not in _DIRECT_SPAWN_ROLES:
-            try:
-                stream_parser = runtime.create_stream_parser()
-            except Exception:  # noqa: BLE001 (parser creation failure must not orphan the already-running process)
-                log.warning("agent.create_stream_parser_failed", run_id=run_id, exc_info=True)
-                stream_parser = None
-            if stream_parser is not None:
-                try:
-                    stream_reader_drain_timeout = runtime.stream_reader_drain_timeout()
-                except Exception:  # noqa: BLE001 (timeout lookup failure must not discard an already-built parser)
-                    log.warning("agent.stream_reader_drain_timeout_failed", run_id=run_id, exc_info=True)
-                    stream_reader_drain_timeout = None
 
         pid = process.pid
         # The child is running: a cancellation here must not leave its pid unrecorded, or an approval's rollback finds
@@ -1133,9 +1095,6 @@ async def start_agent(
             prompt=" ".join(cmd_parts),
             project_dir=project_dir,
             worktree_path=cwd,
-            stream_parser=stream_parser,
-            stream_reader_drain_timeout=stream_reader_drain_timeout,
-            runtime_name=runtime.name if effective_role not in _DIRECT_SPAWN_ROLES else None,
         )
         pa.agents[run_id] = agent
 
@@ -1220,11 +1179,11 @@ def _command_request_rejection(command: object, args: dict | None, project_dir: 
     """The refusal for a command name outside the catalog or a disallowed argument, else None.
 
     Checked inside start_command() so every caller gets it: the HTTP route, the handoff action
-    route, auto-handoff, workflow (DAG) nodes and the supervisor. An unknown name is both a path
-    (it names a command file) and a prompt (``_resolve_command_prompt()`` falls back to a bare
-    ``/{command}``), and each argument is written into that prompt as ``key=value``.
+    route, auto-handoff and the supervisor. An unknown name is both a path (it names a command file)
+    and a prompt (``_resolve_command_prompt()`` falls back to a bare ``/{command}``), and each
+    argument is written into that prompt as ``key=value``.
     """
-    # A DAG node or handoff file missing its command can hand over None or a non-string.
+    # A handoff file missing its command can hand over None or a non-string.
     shown = command[:100] if isinstance(command, str) else repr(command)[:100]
     if not isinstance(command, str) or command not in known_command_names(project_dir):
         code, error = UNKNOWN_COMMAND, f"Unknown command: {shown}"

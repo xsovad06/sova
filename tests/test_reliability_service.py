@@ -351,10 +351,10 @@ class TestGetSuccessByRole:
         assert rows[0]["insufficient_data"] is True
 
     async def test_unknown_role_string_still_appears(self) -> None:
-        await _add(*[_run("some-removed-custom-role", "done") for _ in range(10)])
+        await _add(*[_run("some-removed-role", "done") for _ in range(10)])
         async with await get_session() as session:
             rows = await reliability_service.get_success_by_role(session)
-        assert rows[0]["role"] == "some-removed-custom-role"
+        assert rows[0]["role"] == "some-removed-role"
 
     async def test_window_excludes_runs_outside_days(self) -> None:
         await _add(_run("developer", "done", days_ago=1), _run("developer", "done", days_ago=45))
