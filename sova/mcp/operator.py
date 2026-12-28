@@ -21,7 +21,7 @@ Safety properties, all enforced before or around the request:
 * A mutating call is sent at most once. The only fallback is to the second
   configured port, and only when the connection was refused (nothing was sent). A timeout or dropped connection
   after the request went out says the action may have been applied, so the model checks state before retrying.
-* The two read tools share one overall deadline, so a slow server cannot hold them for several per-request reads.
+* The read tools share one overall deadline, so a slow server cannot hold them for several per-request reads.
 """
 
 from __future__ import annotations
@@ -417,6 +417,8 @@ async def _pending(client: OperatorClient) -> dict[str, Any]:
     lists = {key: handoff.get(key) for key in ("handoffs", "unreadable_handoffs", "schema_invalid_handoffs")}
     if not all(isinstance(value, list) for value in lists.values()):
         raise ToolError("The SOVA server returned an unexpected handoff response")
+    # Only "completed" is dropped: a failed, missing or unknown status may still need a person.
+    lists["handoffs"] = [h for h in lists["handoffs"] if not (isinstance(h, dict) and h.get("status") == "completed")]
     return {**lists, "plan": await _plan_section(client)}
 
 
@@ -576,9 +578,9 @@ def register_operator_tools(
     @server.tool(
         name="sova_pending",
         description=(
-            "List what waits on a human: active handoffs (with their next actions, plus any unreadable or "
-            "schema-invalid handoff files) and the supervisor's pending plan, which is reported as unavailable "
-            f"when the server cannot provide one. {_UNTRUSTED_NOTE}"
+            "List what waits on a human: handoffs that are not completed, failed ones included (with their next "
+            "actions, plus any unreadable or schema-invalid handoff files), and the supervisor's pending plan, "
+            f"which is reported as unavailable when the server cannot provide one. {_UNTRUSTED_NOTE}"
         ),
         annotations=_READ_ONLY,
     )
