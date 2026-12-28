@@ -28,6 +28,12 @@ async def session() -> AsyncSession:
 NOW = datetime.now(timezone.utc)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_now(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Step ages are measured against the real clock, so an import-time NOW turns them stale in a long suite run."""
+    monkeypatch.setitem(globals(), "NOW", datetime.now(timezone.utc))
+
+
 async def _status_for(run_id: int, **kwargs: object) -> object | None:
     """The get_all_agent_statuses() entry for *run_id*, or None if the run is not listed."""
     from sova.runs.status import get_all_agent_statuses
