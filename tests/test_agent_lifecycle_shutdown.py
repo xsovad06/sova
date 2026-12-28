@@ -98,7 +98,7 @@ class TestShutdownTasks:
     """Cover the _shutdown_tasks helper in app.py."""
 
     async def test_cancels_all_task_types(self) -> None:
-        """_shutdown_tasks cancels sweep, pr_throttle, pr_monitor tasks and stops metrics_writer."""
+        """_shutdown_tasks cancels sweep, review request, pr_monitor tasks and stops metrics_writer."""
         from unittest.mock import AsyncMock, patch
 
         from sova.dashboard.app import _shutdown_tasks
@@ -242,7 +242,7 @@ class TestShutdownTasks:
         assert sweep.cancelled()
 
     async def test_handles_empty_bg_task_lists(self) -> None:
-        """_shutdown_tasks works with empty pr_throttle and pr_monitor lists."""
+        """_shutdown_tasks works with empty review request and pr_monitor lists."""
         from unittest.mock import AsyncMock, patch
 
         from sova.dashboard.app import _shutdown_tasks

@@ -2,7 +2,7 @@
 
 Tracks CodeRabbit review events to enforce per-hour quota limits.
 Queries GitHub API for review history and caches locally in the DB.
-Consumed by the dashboard (Work header tile) and the PR throttle step (#294).
+Consumed by the dashboard (Work header tile) and the loop that posts review requests (``review_requests.py``).
 
 CodeRabbit's real limit depends on the repository's GitHub star count, so the effective
 limit is derived here, where the star count cached by ``sync_from_github()`` is available.
@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from sova.adapters.external_reviews import _DEFAULT_CODERABBIT_AUTHORS
 from sova.config.models import CodeRabbitQuotaConfig
+from sova.core.coderabbit_requests import REQUEST_POSTED
 from sova.db.models import CodeRabbitEvent
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
@@ -53,7 +54,7 @@ class QuotaStatus:
     enabled: bool
     reviews_in_window: int
     reviews_per_hour: int
-    can_create_pr: bool
+    slot_free: bool
     next_available_minutes: float | None
     window_minutes: int
     synced_at: str | None = None
@@ -95,9 +96,9 @@ def effective_reviews_per_hour(config: CodeRabbitQuotaConfig, stars: int | None)
 async def ensure_star_count(repo: str, *, github_user: str = "") -> None:
     """Fill the star cache for *repo* when it is empty, so a process that never synced still sees the stars.
 
-    The cache is per process, and the gate runs in processes (a spawned run, a server just restarted) that
-    have not synced. Single-flight, and a failed read is not retried within ``_SYNC_RETRY_BACKOFF``, so a
-    rate-limited GitHub is not asked on every gate check. A failure leaves the count unknown (below-10 rule).
+    The cache is per process, and a server just restarted has not synced yet. Single-flight, and a failed read is
+    not retried within ``_SYNC_RETRY_BACKOFF``, so a rate-limited GitHub is not asked on every read. A failure
+    leaves the count unknown (below-10 rule).
     """
     if not repo or repo in _stars_cache or _star_read_backing_off(repo, github_user):
         return
@@ -152,7 +153,7 @@ async def get_quota_status(
 ) -> QuotaStatus:
     """Check current CodeRabbit quota availability.
 
-    With *fetch_stars* (the default, for the callers that enforce the gate) an empty star cache is filled first,
+    With *fetch_stars* (the default, for the callers that act on the answer) an empty star cache is filled first,
     so the limit does not depend on whether this process happened to sync. A caller that must not wait on GitHub
     (the dashboard's status read) passes ``fetch_stars=False`` and answers from what the cache holds.
     """
@@ -174,7 +175,7 @@ async def get_quota_status(
             enabled=False,
             reviews_in_window=0,
             reviews_per_hour=limit,
-            can_create_pr=True,
+            slot_free=True,
             next_available_minutes=None,
             window_minutes=config.window_minutes,
             synced_at=synced_at,
@@ -184,29 +185,27 @@ async def get_quota_status(
     now = datetime.now(timezone.utc)
     window_start = now - timedelta(minutes=config.window_minutes)
 
-    events = await _get_review_events_in_window(session, window_start, project_slug)
-    count = len(events)
+    used = await _used_slots_in_window(session, window_start, project_slug)
+    count = len(used)
 
     if limit == 0:
         return QuotaStatus(
             enabled=True,
             reviews_in_window=count,
             reviews_per_hour=0,
-            can_create_pr=True,
+            slot_free=True,
             next_available_minutes=None,
             window_minutes=config.window_minutes,
             synced_at=synced_at,
             **rule,
         )
 
-    can_create = count < limit
+    slot_free = count < limit
 
     next_available: float | None = None
-    if not can_create and events:
-        oldest = min(e.recorded_at for e in events)
-        if oldest.tzinfo is None:
-            oldest = oldest.replace(tzinfo=timezone.utc)
-        slot_time = oldest + timedelta(minutes=config.window_minutes)
+    if not slot_free:
+        # The slot opens when enough of the used ones have left the window, not when the oldest has.
+        slot_time = used[count - limit] + timedelta(minutes=config.window_minutes)
         remaining = (slot_time - now).total_seconds() / 60.0
         next_available = max(0.0, remaining)
 
@@ -214,7 +213,7 @@ async def get_quota_status(
         enabled=True,
         reviews_in_window=count,
         reviews_per_hour=limit,
-        can_create_pr=can_create,
+        slot_free=slot_free,
         next_available_minutes=next_available,
         window_minutes=config.window_minutes,
         synced_at=synced_at,
@@ -371,23 +370,29 @@ async def _fetch_star_count(repo: str, *, github_user: str = "") -> int | None:
         return None
 
 
-async def _get_review_events_in_window(
-    session: AsyncSession,
-    window_start: datetime,
-    project_slug: str,
-) -> list[CodeRabbitEvent]:
-    """Query review events within the rolling window."""
-    stmt = (
-        select(CodeRabbitEvent)
-        .where(
-            CodeRabbitEvent.event_type == "review",
+async def _used_slots_in_window(session: AsyncSession, window_start: datetime, project_slug: str) -> list[datetime]:
+    """When each slot in the rolling window was used, oldest first.
+
+    A review uses one, and so does a posted request whose review has not arrived: without it, a second request would
+    be sent for the same slot in the minutes CodeRabbit takes to answer the first.
+    """
+    result = await session.execute(
+        select(CodeRabbitEvent.pr_number, CodeRabbitEvent.event_type, CodeRabbitEvent.recorded_at).where(
+            CodeRabbitEvent.event_type.in_(("review", REQUEST_POSTED)),
             CodeRabbitEvent.recorded_at > window_start,
             CodeRabbitEvent.project_slug == project_slug,
         )
-        .order_by(CodeRabbitEvent.recorded_at)
     )
-    result = await session.execute(stmt)
-    return list(result.scalars().all())
+    events = [
+        (pr, kind, at if at.tzinfo is not None else at.replace(tzinfo=timezone.utc)) for pr, kind, at in result.all()
+    ]
+    reviews = [(pr, at) for pr, kind, at in events if kind == "review"]
+    unanswered = [
+        at
+        for pr, kind, at in events
+        if kind == REQUEST_POSTED and not any(pr == review_pr and at <= review_at for review_pr, review_at in reviews)
+    ]
+    return sorted([at for _, at in reviews] + unanswered)
 
 
 async def _upsert_event(

@@ -12,7 +12,7 @@ import contextlib
 from collections.abc import Callable, Coroutine, Iterator
 from pathlib import Path
 from typing import Any, TypeVar
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from structlog.testing import capture_logs
@@ -752,40 +752,15 @@ class TestMergeQueueMonitorReloadConfig:
         assert should_stop
 
 
-class TestPRThrottleLoopReloadConfig:
-    """PRThrottleLoop.reload_config swaps config and wakes interruptible sleep."""
-
-    def test_reload_swaps_config(self) -> None:
-        from sova.supervisor.pr_throttle import PRThrottleLoop
-
-        cfg1 = MagicMock()
-        cfg1.reviews_per_hour = 4
-        cfg2 = MagicMock()
-        cfg2.reviews_per_hour = 8
-
-        loop_instance = PRThrottleLoop(
-            session_factory=AsyncMock(),
-            config=cfg1,
-        )
-        assert loop_instance._config.reviews_per_hour == 4
-        loop_instance.reload_config(cfg2)
-        assert loop_instance._config.reviews_per_hour == 8
-        assert loop_instance._wake_event.is_set()
+class TestReviewRequestLoopWake:
+    """ReviewRequestLoop reads its settings every cycle, so a changed quota setting only wakes it."""
 
     @pytest.mark.asyncio
-    async def test_interruptible_sleep_wakes_on_reload(self) -> None:
-        from sova.supervisor.pr_throttle import PRThrottleLoop
+    async def test_wake_ends_the_sleep_early(self, tmp_path: Path) -> None:
+        from sova.supervisor.review_requests import ReviewRequestLoop
 
-        cfg = MagicMock()
-
-        loop_instance = PRThrottleLoop(
-            session_factory=AsyncMock(),
-            config=cfg,
-        )
-
-        await _assert_wakes_early(
-            loop_instance._interruptible_sleep(_LONG_SLEEP), lambda: loop_instance.reload_config(cfg)
-        )
+        loop_instance = ReviewRequestLoop(tmp_path)
+        await _assert_wakes_early(loop_instance._interruptible_sleep(_LONG_SLEEP), loop_instance.wake)
         assert not loop_instance._wake_event.is_set()
 
 
@@ -1033,34 +1008,6 @@ class TestDaemonComponentsAccessors:
             set_daemon_components(original)
 
 
-class TestPRThrottleLoopRunExceptionHandling:
-    """PRThrottleLoop.run() handles exceptions from session factory."""
-
-    @pytest.mark.asyncio
-    async def test_run_catches_session_errors_and_continues(self) -> None:
-        from sova.supervisor.pr_throttle import PRThrottleLoop
-
-        call_count = 0
-        stop = asyncio.Event()
-
-        async def failing_factory():
-            nonlocal call_count
-            call_count += 1
-            if call_count >= 2:
-                stop.set()
-            raise RuntimeError("db error")
-
-        loop_instance = PRThrottleLoop(
-            session_factory=failing_factory,
-            config=MagicMock(),
-            stop_event=stop,
-        )
-
-        with patch.object(loop_instance, "_interruptible_sleep", new_callable=AsyncMock):
-            await loop_instance.run()
-        assert call_count >= 2
-
-
 class TestInterruptibleSleepTimeout:
     """Interruptible sleep reaches timeout when no event fires."""
 
@@ -1095,10 +1042,10 @@ class TestInterruptibleSleepTimeout:
         assert elapsed >= 0.04
 
     @pytest.mark.asyncio
-    async def test_pr_throttle_sleep_timeout_path(self) -> None:
-        from sova.supervisor.pr_throttle import PRThrottleLoop
+    async def test_review_request_loop_sleep_timeout_path(self, tmp_path: Path) -> None:
+        from sova.supervisor.review_requests import ReviewRequestLoop
 
-        loop_instance = PRThrottleLoop(session_factory=AsyncMock(), config=MagicMock())
+        loop_instance = ReviewRequestLoop(tmp_path)
         import time
 
         t0 = time.monotonic()
@@ -1136,11 +1083,9 @@ def _spy_other_reload_targets() -> Iterator[dict[str, AsyncMock]]:
         patch(
             "sova.dashboard.services.settings_service.reload_oversight_config_with_cfg", new_callable=AsyncMock
         ) as oversight,
-        patch(
-            "sova.dashboard.services.settings_service._start_pr_throttle_if_enabled", new_callable=AsyncMock
-        ) as throttle,
+        patch("sova.dashboard.services.settings_service.daemon_registry.ensure_review_request_loop") as review_requests,
     ):
-        yield {"supervisor": supervisor, "oversight": oversight, "throttle": throttle}
+        yield {"supervisor": supervisor, "oversight": oversight, "review_requests": review_requests}
 
 
 class TestDispatchConfigReload:
@@ -1154,7 +1099,7 @@ class TestDispatchConfigReload:
         with _spy_other_reload_targets() as spies:
             await dispatch_config_reload("watchdog", cfg, {}, tmp_path)
 
-        assert [name for name, spy in spies.items() if spy.await_count] == []
+        assert [name for name, spy in spies.items() if spy.call_count] == []
 
     @pytest.mark.asyncio
     async def test_empty_monitor_list_is_noop(self, tmp_path: Path) -> None:
@@ -1165,7 +1110,7 @@ class TestDispatchConfigReload:
             await dispatch_config_reload("pr_monitor", cfg, {"pr_monitors": []}, tmp_path)
             await dispatch_config_reload("integration", cfg, {"merge_queue_monitors": []}, tmp_path)
 
-        assert [name for name, spy in spies.items() if spy.await_count] == []
+        assert [name for name, spy in spies.items() if spy.call_count] == []
 
     @pytest.mark.asyncio
     async def test_quota_change_starts_a_loop_when_none_is_registered(self, tmp_path: Path) -> None:
@@ -1173,23 +1118,19 @@ class TestDispatchConfigReload:
         from sova.dashboard.services.settings_service import dispatch_config_reload
 
         cfg = MagicMock()
-        with patch("sova.dashboard.services.daemon_registry.ensure_pr_throttle_loop", new_callable=AsyncMock) as ensure:
+        with patch("sova.dashboard.services.daemon_registry.ensure_review_request_loop") as ensure:
             await dispatch_config_reload("coderabbit_quota", cfg, {}, tmp_path)
-        ensure.assert_awaited_once_with(tmp_path, cfg)
+        ensure.assert_called_once_with(tmp_path, cfg)
 
     @pytest.mark.asyncio
-    async def test_quota_change_reloads_a_registered_loop_before_ensuring(self, tmp_path: Path) -> None:
-        """The registered loop must take the new limits first: `ensure` returns early once a loop is registered."""
+    async def test_quota_change_wakes_a_registered_loop(self, tmp_path: Path) -> None:
         from sova.dashboard.services.settings_service import dispatch_config_reload
 
-        cfg = MagicMock()
-        throttle = MagicMock()
-        parent = MagicMock()
-        parent.attach_mock(throttle.reload_config, "reload")
-        with patch("sova.dashboard.services.daemon_registry.ensure_pr_throttle_loop", new_callable=AsyncMock) as ensure:
-            parent.attach_mock(ensure, "ensure")
-            await dispatch_config_reload("coderabbit_quota", cfg, {"pr_throttles": [throttle]}, tmp_path)
-        assert parent.mock_calls == [call.reload(cfg.coderabbit_quota), call.ensure(tmp_path, cfg)]
+        loop = MagicMock()
+        with patch("sova.dashboard.services.daemon_registry.ensure_review_request_loop") as ensure:
+            await dispatch_config_reload("coderabbit_quota", MagicMock(), {"review_requests": loop}, tmp_path)
+        loop.wake.assert_called_once_with()
+        ensure.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_quota_change_in_multi_project_root_starts_nothing(
@@ -1204,9 +1145,9 @@ class TestDispatchConfigReload:
 
         monkeypatch.chdir(tmp_path)
         cfg = MagicMock()
-        with patch("sova.dashboard.services.daemon_registry.ensure_pr_throttle_loop", new_callable=AsyncMock) as ensure:
+        with patch("sova.dashboard.services.daemon_registry.ensure_review_request_loop") as ensure:
             await dispatch_config_reload("coderabbit_quota", cfg, {}, None)
-        ensure.assert_not_awaited()
+        ensure.assert_not_called()
 
 
 class TestReloadAllConfigs:
@@ -1257,11 +1198,11 @@ class TestReloadAllConfigs:
         mon.reload_config.assert_called_once_with(cfg.pr_monitor, cfg.notification)
 
     @pytest.mark.asyncio
-    async def test_coderabbit_key_dispatches_to_throttle(self, tmp_path: Path) -> None:
+    async def test_coderabbit_key_dispatches_to_loop(self, tmp_path: Path) -> None:
         from sova.dashboard.services.settings_service import reload_all_configs
 
         cfg = MagicMock()
-        throttle = MagicMock()
+        loop = MagicMock()
 
         project_dir = tmp_path
         resolved_key = str(project_dir.resolve())
@@ -1270,15 +1211,15 @@ class TestReloadAllConfigs:
             patch("sova.dashboard.services.settings_service.load_config", return_value=cfg),
             patch(
                 "sova.dashboard.services.daemon_registry.get_daemon_components",
-                return_value={resolved_key: {"pr_throttles": [throttle]}},
+                return_value={resolved_key: {"review_requests": loop}},
             ),
-            patch("sova.dashboard.services.daemon_registry.ensure_pr_throttle_loop", new_callable=AsyncMock) as ensure,
+            patch("sova.dashboard.services.daemon_registry.ensure_review_request_loop") as ensure,
         ):
             err = await reload_all_configs(project_dir, "coderabbit_quota.reviews_per_hour")
 
         assert err is None
-        throttle.reload_config.assert_called_once_with(cfg.coderabbit_quota)
-        ensure.assert_awaited_once_with(project_dir, cfg)
+        loop.wake.assert_called_once_with()
+        ensure.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_coderabbit_key_without_a_scope_follows_the_single_project_default(
@@ -1287,7 +1228,7 @@ class TestReloadAllConfigs:
         """`create_app(project_dir)` can differ from the working directory; the lifespan keyed on the former.
 
         The config, the daemon components lookup, the reload and the start must all use that directory.
-        A lookup under the working directory finds no throttle, so the running loop would keep stale limits.
+        A lookup under the working directory finds no loop, so the running loop would not be woken early.
         """
         from sova.dashboard.services.settings_service import reload_all_configs
 
@@ -1297,23 +1238,23 @@ class TestReloadAllConfigs:
         elsewhere.mkdir()
         monkeypatch.chdir(elsewhere)
         cfg = MagicMock()
-        throttle = MagicMock()
+        loop = MagicMock()
 
         with (
             patch("sova.dashboard.services.settings_service.get_default_project_dir", return_value=app_project),
             patch("sova.dashboard.services.settings_service.load_config", return_value=cfg) as load,
             patch(
                 "sova.dashboard.services.daemon_registry.get_daemon_components",
-                return_value={str(app_project.resolve()): {"pr_throttles": [throttle]}},
+                return_value={str(app_project.resolve()): {"review_requests": loop}},
             ),
-            patch("sova.dashboard.services.daemon_registry.ensure_pr_throttle_loop", new_callable=AsyncMock) as ensure,
+            patch("sova.dashboard.services.daemon_registry.ensure_review_request_loop") as ensure,
         ):
             err = await reload_all_configs(None, "coderabbit_quota.reviews_per_hour")
 
         assert err is None
         load.assert_called_once_with(app_project)
-        throttle.reload_config.assert_called_once_with(cfg.coderabbit_quota)
-        ensure.assert_awaited_once_with(app_project, cfg)
+        loop.wake.assert_called_once_with()
+        ensure.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_coderabbit_key_in_multi_project_root_reloads_the_cwd_loop_and_starts_nothing(
@@ -1329,23 +1270,23 @@ class TestReloadAllConfigs:
 
         monkeypatch.chdir(tmp_path)
         cfg = MagicMock()
-        throttle = MagicMock()
+        loop = MagicMock()
 
         with (
             patch("sova.dashboard.services.settings_service.get_default_project_dir", return_value=None),
             patch("sova.dashboard.services.settings_service.load_config", return_value=cfg) as load,
             patch(
                 "sova.dashboard.services.daemon_registry.get_daemon_components",
-                return_value={str(tmp_path.resolve()): {"pr_throttles": [throttle]}},
+                return_value={str(tmp_path.resolve()): {"review_requests": loop}},
             ),
-            patch("sova.dashboard.services.daemon_registry.ensure_pr_throttle_loop", new_callable=AsyncMock) as ensure,
+            patch("sova.dashboard.services.daemon_registry.ensure_review_request_loop") as ensure,
         ):
             err = await reload_all_configs(None, "coderabbit_quota.reviews_per_hour")
 
         assert err is None
         load.assert_called_once_with(None)
-        throttle.reload_config.assert_called_once_with(cfg.coderabbit_quota)
-        ensure.assert_not_awaited()
+        loop.wake.assert_called_once_with()
+        ensure.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_coderabbit_key_in_a_scoped_request_follows_the_request_scope_not_the_default(
@@ -1365,11 +1306,11 @@ class TestReloadAllConfigs:
         other.mkdir()
         monkeypatch.chdir(other)
         cfg = MagicMock()
-        scoped_throttle = MagicMock()
-        other_throttle = MagicMock()
+        scoped_loop = MagicMock()
+        other_loop = MagicMock()
         components = {
-            str(scoped.resolve()): {"pr_throttles": [scoped_throttle]},
-            str(other.resolve()): {"pr_throttles": [other_throttle]},
+            str(scoped.resolve()): {"review_requests": scoped_loop},
+            str(other.resolve()): {"review_requests": other_loop},
         }
 
         set_project_context(scoped, "scoped")
@@ -1378,9 +1319,7 @@ class TestReloadAllConfigs:
                 patch("sova.dashboard.services.settings_service.get_default_project_dir", return_value=other),
                 patch("sova.dashboard.services.settings_service.load_config", return_value=cfg) as load,
                 patch("sova.dashboard.services.daemon_registry.get_daemon_components", return_value=components),
-                patch(
-                    "sova.dashboard.services.daemon_registry.ensure_pr_throttle_loop", new_callable=AsyncMock
-                ) as ensure,
+                patch("sova.dashboard.services.daemon_registry.ensure_review_request_loop") as ensure,
             ):
                 err = await reload_all_configs(None, "coderabbit_quota.enabled")
         finally:
@@ -1388,9 +1327,40 @@ class TestReloadAllConfigs:
 
         assert err is None
         load.assert_called_once_with(scoped)
-        scoped_throttle.reload_config.assert_called_once_with(cfg.coderabbit_quota)
-        other_throttle.reload_config.assert_not_called()
-        ensure.assert_awaited_once_with(scoped, cfg)
+        scoped_loop.wake.assert_called_once_with()
+        other_loop.wake.assert_not_called()
+        ensure.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_coderabbit_key_in_a_scoped_request_starts_the_scoped_projects_missing_loop(
+        self, tmp_path: Path
+    ) -> None:
+        """How a hub project gets its loop at runtime."""
+        from sova.config.context import clear_project_context, set_project_context
+        from sova.dashboard.services.settings_service import reload_all_configs
+
+        scoped = tmp_path / "scoped"
+        scoped.mkdir()
+        other = tmp_path / "other"
+        other.mkdir()
+        cfg = MagicMock()
+        other_loop = MagicMock()
+        components = {str(other.resolve()): {"review_requests": other_loop}}
+
+        set_project_context(scoped, "scoped")
+        try:
+            with (
+                patch("sova.dashboard.services.settings_service.load_config", return_value=cfg),
+                patch("sova.dashboard.services.daemon_registry.get_daemon_components", return_value=components),
+                patch("sova.dashboard.services.daemon_registry.ensure_review_request_loop") as ensure,
+            ):
+                err = await reload_all_configs(None, "coderabbit_quota.enabled")
+        finally:
+            clear_project_context()
+
+        assert err is None
+        ensure.assert_called_once_with(scoped, cfg)
+        other_loop.wake.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_a_saved_quota_setting_is_visible_to_the_reload_that_follows(
@@ -1417,9 +1387,7 @@ class TestReloadAllConfigs:
         try:
             with (
                 patch("sova.dashboard.services.settings_service.get_default_project_dir", return_value=app_project),
-                patch(
-                    "sova.dashboard.services.daemon_registry.ensure_pr_throttle_loop", new_callable=AsyncMock
-                ) as ensure,
+                patch("sova.dashboard.services.daemon_registry.ensure_review_request_loop") as ensure,
             ):
                 saved = await store.update_config(None, key="coderabbit_quota.enabled", value="true")
                 err = await reload_all_configs(None, "coderabbit_quota.enabled")
@@ -1428,39 +1396,27 @@ class TestReloadAllConfigs:
 
         assert saved.get("status") == "ok"
         assert err is None
-        ensure.assert_awaited_once()
-        started_dir, started_cfg = ensure.await_args.args
+        ensure.assert_called_once()
+        started_dir, started_cfg = ensure.call_args.args
         assert started_dir == app_project
         assert started_cfg.coderabbit_quota.enabled is True
 
     @pytest.mark.asyncio
-    async def test_coderabbit_reload_still_runs_when_starting_the_loop_fails(self, tmp_path: Path) -> None:
-        """A start that raises (a locked database during recovery) is reported, but only after the reload.
-
-        Awaiting the start first would let a failed start keep a registered loop on its old limits.
-        """
+    async def test_a_review_request_loop_that_fails_to_start_is_reported(self, tmp_path: Path) -> None:
         from sova.dashboard.services.settings_service import reload_all_configs
 
-        cfg = MagicMock()
-        throttle = MagicMock()
-
         with (
-            patch("sova.dashboard.services.settings_service.load_config", return_value=cfg),
+            patch("sova.dashboard.services.settings_service.load_config", return_value=MagicMock()),
+            patch("sova.dashboard.services.daemon_registry.get_daemon_components", return_value={}),
             patch(
-                "sova.dashboard.services.daemon_registry.get_daemon_components",
-                return_value={str(tmp_path.resolve()): {"pr_throttles": [throttle]}},
-            ),
-            patch(
-                "sova.dashboard.services.daemon_registry.ensure_pr_throttle_loop",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("database is locked"),
+                "sova.dashboard.services.daemon_registry.ensure_review_request_loop",
+                side_effect=RuntimeError("no running event loop"),
             ),
         ):
-            err = await reload_all_configs(tmp_path, "coderabbit_quota.reviews_per_hour")
+            err = await reload_all_configs(tmp_path, "coderabbit_quota.enabled")
 
         assert err is not None
         assert "coderabbit_quota" in err
-        throttle.reload_config.assert_called_once_with(cfg.coderabbit_quota)
 
     @pytest.mark.asyncio
     async def test_supervisor_key_without_a_scope_follows_the_single_project_default(

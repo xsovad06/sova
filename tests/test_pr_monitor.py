@@ -605,7 +605,7 @@ async def _poll_with_gh(monitor: PRMonitor, prs: list[dict], *, limited: bool) -
     from sova.supervisor.pr_monitor import _rate_check_cache
 
     _rate_check_cache.clear()
-    body = "You hit the rate limit." if limited else "Here is my review."
+    body = "## Review limit reached" if limited else "Here is my review."
     comments = json.dumps({"comments": [{"author": {"login": "coderabbitai"}, "body": body}]})
     calls: list[tuple[str, str]] = []
 
@@ -808,7 +808,7 @@ class TestRateLimitDetection:
                 "comments": [
                     {
                         "author": {"login": "coderabbitai"},
-                        "body": "I'm sorry, you have exceeded the hourly quota for reviews.",
+                        "body": "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->",
                     },
                 ]
             }
@@ -820,6 +820,25 @@ class TestRateLimitDetection:
             patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
         ):
             assert await _is_coderabbit_rate_limited(1, repo="o/r") is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("body", "limited"),
+        [
+            ("> [!WARNING]\n> ## Review limit reached\n> Next review available in 12 minutes.", True),
+            ("<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\nAdds a rate limit.", False),
+            ("The walkthrough covers the hourly quota, the usage limit and 'Review limit reached'.", False),
+        ],
+    )
+    async def test_only_the_refusal_notice_reads_as_a_refusal(self, body: str, limited: bool) -> None:
+        gh_output = json.dumps({"comments": [{"author": {"login": "coderabbitai"}, "body": body}]})
+        result = ShellResult(returncode=0, stdout=gh_output, stderr="")
+
+        with (
+            patch("sova.utils.shell.run", new_callable=AsyncMock, return_value=result),
+            patch("sova.utils.gh.resolve_gh_env", new_callable=AsyncMock, return_value=None),
+        ):
+            assert await _is_coderabbit_rate_limited(1, repo="o/r") is limited
 
     @pytest.mark.asyncio
     async def test_no_rate_limit_normal_comment(self) -> None:
@@ -1257,7 +1276,7 @@ class TestRateCheckCache:
         """Second call within TTL should return cached result without API call."""
         rate_limited_comment = {
             "author": {"login": "coderabbitai"},
-            "body": "rate limit exceeded",
+            "body": "## Review limit reached",
         }
         gh_result = ShellResult(
             stdout='{"comments": [' + json.dumps(rate_limited_comment) + "]}",

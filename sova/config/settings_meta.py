@@ -1452,7 +1452,7 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "external_reviews.coderabbit.trigger_review",
         "Trigger review",
-        "Post @coderabbitai review comment after PR creation to trigger reviews on repos with <10 stars",
+        "Ask for a review (@coderabbitai review) after PR creation, for repos with <10 stars",
         "external_reviews",
         "boolean",
     ),
@@ -1929,7 +1929,7 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "coderabbit_quota.enabled",
         "CodeRabbit quota tracking",
-        "Track CodeRabbit review rate limits for PR throttling",
+        "Track CodeRabbit's review limit and send each review request when a slot is free. A PR never waits for it",
         "external_reviews",
         "boolean",
     ),
@@ -2001,7 +2001,7 @@ REGISTRY: list[SettingMeta] = [
     SettingMeta(
         "pr_monitor.auto_retry_coderabbit",
         "Auto-retry CodeRabbit",
-        "Automatically request CodeRabbit re-review when rate limit expires",
+        "Automatically ask CodeRabbit again for a review it refused over its limit",
         "external_reviews",
         "boolean",
     ),

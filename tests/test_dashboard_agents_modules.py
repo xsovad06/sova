@@ -1741,7 +1741,7 @@ const header = await import(pathToFileURL(path.join(staticDir, 'js', 'pages', 'w
 header.init();
 out.switchHost = els['hdr-coderabbit-switch'].children.map((c) => [c.key, c.label]);
 const body = (o) => Object.assign({ enabled: true, configured: true, reviews_in_window: 0, reviews_per_hour: 1,
-  can_create_pr: true, next_available_minutes: null, stars: 3, auto_review_eligible: false,
+  slot_free: true, next_available_minutes: null, stars: 3, auto_review_eligible: false,
   limit_from_10_stars: 4 }, o);
 const show = async (o) => {
   reply = o;

@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.config.models import (
-    CodeRabbitQuotaConfig,
     IntegrationConfig,
     NotificationConfig,
     OversightConfig,
@@ -365,16 +364,17 @@ class TestLoopsRecordTheirCycles:
         assert report["interval_s"] == 55
 
     @pytest.mark.parametrize(("outcome", "recorded"), [(0, True), (_FAILURE, False)])
-    async def test_pr_throttle(self, tmp_path: Path, outcome: object, recorded: bool) -> None:
-        from sova.supervisor import pr_throttle
+    async def test_review_requests(self, tmp_path: Path, outcome: object, recorded: bool) -> None:
+        from sova.supervisor import review_requests
 
-        loop = pr_throttle.PRThrottleLoop(
-            AsyncMock(return_value=MagicMock(__aenter__=AsyncMock(), __aexit__=AsyncMock(return_value=None))),
-            CodeRabbitQuotaConfig(enabled=True),
-            project_dir=tmp_path,
-        )
-        with patch.object(pr_throttle, "process_queue", AsyncMock(side_effect=[outcome])):
-            report = await _state_after_one_pass(loop.run, _cancel_on_sleep(loop), tmp_path, daemon_health.PR_THROTTLE)
+        loop = review_requests.ReviewRequestLoop(tmp_path)
+        with (
+            patch.object(review_requests, "load_config", return_value=ProjectConfig()),
+            patch.object(review_requests, "post_next_request", AsyncMock(side_effect=[outcome])),
+        ):
+            report = await _state_after_one_pass(
+                loop.run, _cancel_on_sleep(loop), tmp_path, daemon_health.REVIEW_REQUESTS
+            )
         assert (report["last_cycle_at"] is not None) is recorded
 
     @pytest.mark.parametrize(("outcome", "recorded"), [(True, True), (False, False)])
@@ -595,17 +595,3 @@ class TestSettingsReload:
 
         assert daemon_health.snapshot(None)[daemon_health.OVERSIGHT]["state"] == "off"
         agent.start.assert_not_called()
-
-    async def test_a_throttle_loop_whose_start_raises_is_stalled_at_once(self, tmp_path: Path) -> None:
-        from sova.dashboard.services import daemon_registry
-
-        cfg = ProjectConfig(coderabbit_quota=CodeRabbitQuotaConfig(enabled=True))
-        try:
-            with (
-                patch.object(daemon_registry, "get_session", AsyncMock(side_effect=RuntimeError("db down"))),
-                pytest.raises(RuntimeError, match="db down"),
-            ):
-                await daemon_registry.ensure_pr_throttle_loop(tmp_path, cfg)
-            assert daemon_health.snapshot(tmp_path)[daemon_health.PR_THROTTLE]["state"] == "stalled"
-        finally:
-            daemon_registry.clear_registries()

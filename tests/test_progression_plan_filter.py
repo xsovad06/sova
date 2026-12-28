@@ -95,7 +95,6 @@ class TestPlanFiltering:
             patch("sova.supervisor.progression.check_github_rate_limit_gate", return_value=None),
             patch("sova.supervisor.progression.build_dependency_graph", new_callable=AsyncMock) as mock_graph,
             patch("sova.supervisor.progression.check_memory_pressure_gate", return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_ci_budget_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.get_alive_count", new_callable=AsyncMock, return_value=0),
         ):

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
+from sova.core.coderabbit_requests import REVIEW_COMMENT, forget_request, queue_review_request
 from sova.core.context import ExecutionContext, TokenUsage
 from sova.utils.logging import get_logger
 
@@ -216,9 +217,10 @@ def fix_attempt_routed_reason(result: LLMResult, task_type: str, attempt_task_ty
 
 
 async def trigger_coderabbit_review(ctx: ExecutionContext, pr_number: int | None, *, step: str) -> None:
-    """Post ``@coderabbitai review`` on the PR when ``external_reviews.coderabbit.trigger_review`` is on.
+    """Ask CodeRabbit to review the PR when ``external_reviews.coderabbit.trigger_review`` is on.
 
-    Fail-open and never retried: CodeRabbit allows one manual review an hour, so a failed post is only logged.
+    The request is stored for the server to post when a review slot is free, or posted here when nothing stores it
+    (``queue_review_request()``). Fail-open: a failed post is only logged, and the run never waits for a slot.
     A context with no PR number is a clean skip, not a failed post.
     """
     if not ctx.config.external_reviews.coderabbit.trigger_review:
@@ -226,11 +228,16 @@ async def trigger_coderabbit_review(ctx: ExecutionContext, pr_number: int | None
     if pr_number is None:
         log.info("step.trigger_coderabbit_skipped", step=step, reason="no_pr_number")
         return
+    if await queue_review_request(ctx.config, pr_number, project_dir=ctx.project_dir):
+        return
     log.info("step.trigger_coderabbit", step=step, pr=pr_number)
     try:
-        await ctx.adapter.post_pr_comment(pr_number, "@coderabbitai review")
+        await ctx.adapter.post_pr_comment(pr_number, REVIEW_COMMENT)
     except Exception:  # noqa: BLE001 (adapter raises AdapterError/ValueError too; stay fail-open)
         log.warning("step.trigger_coderabbit_failed", step=step, pr=pr_number, exc_info=True)
+        return
+    # A request stored while a server was running would ask for a second review.
+    await forget_request(ctx.config, pr_number, project_dir=ctx.project_dir)
 
 
 def with_partial_work_block(ctx: ExecutionContext, summary: str) -> str:

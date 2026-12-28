@@ -20,7 +20,6 @@ from sova.supervisor.gates.file_conflict import check_file_overlap_gate
 from sova.supervisor.gates.human_involvement import check_human_involvement_gate
 from sova.supervisor.gates.memory_pressure import check_memory_pressure_gate
 from sova.supervisor.gates.ownership import check_ownership_gate
-from sova.supervisor.gates.quota import check_quota_gate
 from sova.supervisor.gates.repeated_failure import check_repeated_failures_gate
 from sova.supervisor.gates.slots import check_slot_gate, get_alive_count
 from sova.supervisor.progression import (
@@ -331,83 +330,6 @@ class TestDependencyGate:
         assert result.gate == "dependency"
         assert "other/repo#5" in result.detail
         assert check_dependency_gate(1, DependencyGraph([_task(1, state=TaskState.TRIAGED)])) is None
-
-
-# ---------------------------------------------------------------------------
-# _check_quota_gate
-# ---------------------------------------------------------------------------
-
-
-class TestQuotaGate:
-    @pytest.mark.asyncio
-    async def test_non_developer_action_skips(self) -> None:
-        from sova.config.models import CodeRabbitQuotaConfig
-
-        result = await check_quota_gate(
-            is_developer=False,
-            quota_config=CodeRabbitQuotaConfig(),
-            session_factory=MagicMock(),
-        )
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_quota_disabled_passes(self) -> None:
-        from sova.config.models import CodeRabbitQuotaConfig
-
-        result = await check_quota_gate(
-            is_developer=True,
-            quota_config=CodeRabbitQuotaConfig(enabled=False),
-            session_factory=MagicMock(),
-        )
-        assert result is None
-
-    @pytest.mark.asyncio
-    @patch("sova.supervisor.coderabbit_quota.get_quota_status")
-    async def test_quota_exhausted_blocks(self, mock_quota: AsyncMock) -> None:
-        from sova.config.models import CodeRabbitQuotaConfig
-        from sova.supervisor.coderabbit_quota import QuotaStatus
-
-        mock_quota.return_value = QuotaStatus(
-            enabled=True,
-            reviews_in_window=4,
-            reviews_per_hour=4,
-            can_create_pr=False,
-            next_available_minutes=15.0,
-            window_minutes=60,
-        )
-        result = await check_quota_gate(
-            is_developer=True,
-            quota_config=CodeRabbitQuotaConfig(enabled=True),
-            session_factory=_mock_db_session(rows=[]),
-        )
-        assert result is not None
-        assert result.gate == "quota"
-
-    @pytest.mark.asyncio
-    @patch("sova.supervisor.coderabbit_quota.get_quota_status")
-    async def test_review_count_is_scoped_to_the_repository(self, mock_quota: AsyncMock) -> None:
-        """The sync stores reviews under the repo slug, so the count must query that slug, not ""."""
-        from sova.config.models import CodeRabbitQuotaConfig
-        from sova.supervisor.coderabbit_quota import QuotaStatus
-
-        mock_quota.return_value = QuotaStatus(
-            enabled=True,
-            reviews_in_window=0,
-            reviews_per_hour=4,
-            can_create_pr=True,
-            next_available_minutes=None,
-            window_minutes=60,
-        )
-        await check_quota_gate(
-            is_developer=True,
-            quota_config=CodeRabbitQuotaConfig(enabled=True),
-            session_factory=_mock_db_session(rows=[]),
-            repo="owner/repo",
-            github_user="bot",
-        )
-        kwargs = mock_quota.await_args.kwargs
-        assert kwargs["project_slug"] == "owner/repo"
-        assert kwargs["repo"] == "owner/repo"
 
 
 # ---------------------------------------------------------------------------
@@ -851,7 +773,6 @@ class TestEvaluateTask:
                 "sova.supervisor.progression.check_human_involvement_gate", new_callable=AsyncMock, return_value=None
             ),
             patch("sova.supervisor.progression.check_dependency_gate", return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_slot_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_budget_gate", new_callable=AsyncMock, return_value=None),
             patch(
@@ -882,7 +803,6 @@ class TestEvaluateTask:
             patch(
                 "sova.supervisor.progression.check_human_involvement_gate", new_callable=AsyncMock, return_value=None
             ),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_slot_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_budget_gate", new_callable=AsyncMock, return_value=None),
             patch(
@@ -913,7 +833,6 @@ class TestEvaluateTask:
             patch(
                 "sova.supervisor.progression.check_human_involvement_gate", new_callable=AsyncMock, return_value=None
             ),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_slot_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_budget_gate", new_callable=AsyncMock, return_value=None),
             patch(
@@ -958,7 +877,6 @@ class TestEvaluateTask:
         )
         with (
             patch("sova.supervisor.progression.check_already_running", new_callable=AsyncMock, return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_slot_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_budget_gate", new_callable=AsyncMock, return_value=None),
             patch(
@@ -984,7 +902,6 @@ class TestEvaluateTask:
         )
         with (
             patch("sova.supervisor.progression.check_already_running", new_callable=AsyncMock, return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_slot_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_budget_gate", new_callable=AsyncMock, return_value=None),
             patch(
@@ -1051,7 +968,6 @@ class TestEvaluateAll:
                 "sova.supervisor.progression.check_human_involvement_gate", new_callable=AsyncMock, return_value=None
             ),
             patch("sova.supervisor.progression.check_dependency_gate", return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_slot_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_budget_gate", new_callable=AsyncMock, return_value=None),
             patch(
@@ -1093,7 +1009,6 @@ class TestEvaluateAll:
                 "sova.supervisor.progression.check_human_involvement_gate", new_callable=AsyncMock, return_value=None
             ),
             patch("sova.supervisor.progression.check_dependency_gate", return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_slot_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_budget_gate", new_callable=AsyncMock, return_value=None),
             patch(
@@ -1142,7 +1057,6 @@ class TestEvaluateAll:
                 "sova.supervisor.progression.check_human_involvement_gate", new_callable=AsyncMock, return_value=None
             ),
             patch("sova.supervisor.progression.check_dependency_gate", return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_slot_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_budget_gate", new_callable=AsyncMock, return_value=None),
             patch(
@@ -1161,42 +1075,6 @@ class TestEvaluateAll:
         assert len(actionable) == 1
         assert len(blocked) == 1
         assert any(b.gate == "slots" for b in blocked[0].blocked_by)
-
-    @pytest.mark.asyncio
-    async def test_quota_does_not_block_researcher(self) -> None:
-        """Verify precomputed quota blocker only applies to developer actions."""
-        tasks = [
-            _task(1, state=TaskState.TRIAGED),  # -> SPAWN_RESEARCHER
-        ]
-        adapter = AsyncMock()
-        adapter.list_tasks = AsyncMock(return_value=tasks)
-        engine = _make_engine(
-            config=SupervisorConfig(auto_research=True, task_queue=[1]),
-            adapter=adapter,
-            project_overrides={"max_parallel_agents": 5},
-        )
-        quota_block = BlockReason(gate="quota", detail="CodeRabbit quota exhausted")
-        with (
-            patch("sova.supervisor.progression.check_already_running", new_callable=AsyncMock, return_value=None),
-            patch(
-                "sova.supervisor.progression.check_human_involvement_gate", new_callable=AsyncMock, return_value=None
-            ),
-            patch("sova.supervisor.progression.check_dependency_gate", return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=quota_block),
-            patch("sova.supervisor.progression.check_slot_gate", new_callable=AsyncMock, return_value=None),
-            patch("sova.supervisor.progression.check_budget_gate", new_callable=AsyncMock, return_value=None),
-            patch(
-                "sova.supervisor.progression.check_ownership_gate",
-                new_callable=AsyncMock,
-                return_value=(None, None),
-            ),
-            patch("sova.supervisor.progression.get_alive_count", new_callable=AsyncMock, return_value=0),
-        ):
-            decisions = await engine.evaluate_all()
-
-        assert len(decisions) == 1
-        # Researcher should NOT be blocked by developer quota
-        assert decisions[0].action == ProgressionAction.SPAWN_RESEARCHER
 
 
 # ---------------------------------------------------------------------------
@@ -1664,7 +1542,6 @@ class TestConnectivityGate:
                 "sova.supervisor.progression.check_human_involvement_gate", new_callable=AsyncMock, return_value=None
             ),
             patch("sova.supervisor.progression.check_dependency_gate", return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_slot_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_budget_gate", new_callable=AsyncMock, return_value=None),
             patch(
@@ -1704,7 +1581,6 @@ class TestConnectivityGate:
                 "sova.supervisor.progression.check_human_involvement_gate", new_callable=AsyncMock, return_value=None
             ),
             patch("sova.supervisor.progression.check_dependency_gate", return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_budget_gate", new_callable=AsyncMock, return_value=None),
             patch(
                 "sova.supervisor.progression.check_ownership_gate",
@@ -1744,7 +1620,6 @@ class TestStaleCommandCopyDoesNotBlockProgression:
                 candidate,
                 DependencyGraph({}),
                 precomputed_memory=None,
-                precomputed_quota=None,
                 precomputed_slots=None,
             )
         mock_find.assert_not_called()
@@ -1757,18 +1632,6 @@ class TestStaleCommandCopyDoesNotBlockProgression:
 
 
 class TestExceptionPaths:
-    @pytest.mark.asyncio
-    async def test_quota_gate_exception_fails_open(self) -> None:
-        from sova.config.models import CodeRabbitQuotaConfig
-
-        with patch("sova.supervisor.coderabbit_quota.get_quota_status", side_effect=RuntimeError("boom")):
-            result = await check_quota_gate(
-                is_developer=True,
-                quota_config=CodeRabbitQuotaConfig(enabled=True),
-                session_factory=MagicMock(),
-            )
-        assert result is None
-
     @pytest.mark.asyncio
     async def test_get_alive_count_exception_returns_none(self) -> None:
         """A failed query must be distinguishable from a confirmed zero count.
@@ -1989,7 +1852,6 @@ class TestEvaluateAllCheckpoint:
         with (
             patch("sova.supervisor.progression.get_alive_count", new_callable=AsyncMock, return_value=0),
             patch("sova.supervisor.progression.check_memory_pressure_gate", return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
         ):
             decisions = await engine.evaluate_all()
 
@@ -2015,7 +1877,6 @@ class TestEvaluateAllEdgeCases:
                 "sova.supervisor.progression.check_human_involvement_gate", new_callable=AsyncMock, return_value=None
             ),
             patch("sova.supervisor.progression.check_dependency_gate", return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_budget_gate", new_callable=AsyncMock, return_value=None),
             patch(
                 "sova.supervisor.progression.check_ownership_gate",
@@ -2047,7 +1908,6 @@ class TestEvaluateAllEdgeCases:
                 "sova.supervisor.progression.check_human_involvement_gate", new_callable=AsyncMock, return_value=None
             ),
             patch("sova.supervisor.progression.check_dependency_gate", return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_budget_gate", new_callable=AsyncMock, return_value=None),
             patch(
                 "sova.supervisor.progression.check_ownership_gate",
@@ -2064,8 +1924,19 @@ class TestEvaluateAllEdgeCases:
         assert any(b.gate == "slots" for b in decisions[0].blocked_by)
 
     @pytest.mark.asyncio
-    async def test_developer_decrements_quota(self) -> None:
-        """SPAWN_DEVELOPER decisions set remaining_quota=False, blocking subsequent developers."""
+    async def test_a_used_up_coderabbit_limit_does_not_hold_back_developers(self) -> None:
+        """Only the review request waits for CodeRabbit (issue #1811), so both developers start in one cycle."""
+        from sova.config.models import CodeRabbitQuotaConfig
+        from sova.supervisor.coderabbit_quota import QuotaStatus
+
+        used_up = QuotaStatus(
+            enabled=True,
+            reviews_in_window=1,
+            reviews_per_hour=1,
+            slot_free=False,
+            next_available_minutes=35.0,
+            window_minutes=60,
+        )
         tasks = [
             _task(1, state=TaskState.RESEARCHED),
             _task(2, state=TaskState.RESEARCHED),
@@ -2075,15 +1946,15 @@ class TestEvaluateAllEdgeCases:
         engine = _make_engine(
             config=SupervisorConfig(auto_develop=True, task_queue=[1, 2]),
             adapter=adapter,
-            project_overrides={"max_parallel_agents": 5},
+            project_overrides={"max_parallel_agents": 5, "coderabbit_quota": CodeRabbitQuotaConfig(enabled=True)},
         )
         with (
+            patch("sova.supervisor.coderabbit_quota.get_quota_status", new_callable=AsyncMock, return_value=used_up),
             patch("sova.supervisor.progression.check_already_running", new_callable=AsyncMock, return_value=None),
             patch(
                 "sova.supervisor.progression.check_human_involvement_gate", new_callable=AsyncMock, return_value=None
             ),
             patch("sova.supervisor.progression.check_dependency_gate", return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_budget_gate", new_callable=AsyncMock, return_value=None),
             patch(
                 "sova.supervisor.progression.check_ownership_gate",
@@ -2095,13 +1966,7 @@ class TestEvaluateAllEdgeCases:
         ):
             decisions = await engine.evaluate_all()
 
-        assert len(decisions) == 2
-        developers = [d for d in decisions if d.action == ProgressionAction.SPAWN_DEVELOPER]
-        blocked = [d for d in decisions if d.action == ProgressionAction.BLOCKED]
-        # First spawns, second blocked by quota
-        assert len(developers) == 1
-        assert len(blocked) == 1
-        assert any(b.gate == "quota" for b in blocked[0].blocked_by)
+        assert [d.action for d in decisions] == [ProgressionAction.SPAWN_DEVELOPER] * 2
 
 
 # ---------------------------------------------------------------------------
@@ -2118,7 +1983,6 @@ def _bypass_all_gates():
     for gate, is_async, rv in [
         ("check_already_running", True, None),
         ("check_dependency_gate", False, None),
-        ("check_quota_gate", True, None),
         ("check_slot_gate", True, None),
         ("check_budget_gate", True, None),
         ("check_ownership_gate", True, (None, None)),
@@ -2288,61 +2152,17 @@ class TestEvaluateTaskGraphFailure:
 
 class TestResolveGlobalGates:
     @pytest.mark.asyncio
-    async def test_precomputed_quota_for_developer(self) -> None:
-        """Precomputed quota blocker is used when candidate is SPAWN_DEVELOPER."""
-        engine = _make_engine()
-        quota_block = BlockReason(gate="quota", detail="exhausted")
-        blocks = await engine._resolve_global_gates(
-            ProgressionAction.SPAWN_DEVELOPER,
-            precomputed_quota=quota_block,
-            precomputed_slots=None,
-            precomputed_memory=None,
-        )
-        assert len(blocks) == 1
-        assert blocks[0].gate == "quota"
-
-    @pytest.mark.asyncio
-    async def test_precomputed_quota_ignored_for_non_developer(self) -> None:
-        """Precomputed quota blocker is ignored for non-developer actions."""
-        engine = _make_engine()
-        quota_block = BlockReason(gate="quota", detail="exhausted")
-        blocks = await engine._resolve_global_gates(
-            ProgressionAction.SPAWN_RESEARCHER,
-            precomputed_quota=quota_block,
-            precomputed_slots=None,
-            precomputed_memory=None,
-        )
-        assert len(blocks) == 0
-
-    @pytest.mark.asyncio
-    async def test_on_demand_quota_gate(self) -> None:
-        """When quota is _NOT_COMPUTED, it is computed on demand."""
-        from sova.supervisor.progression import _NOT_COMPUTED
-
-        engine = _make_engine()
-        with patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None) as mock_q:
-            blocks = await engine._resolve_global_gates(
-                ProgressionAction.SPAWN_DEVELOPER,
-                precomputed_quota=_NOT_COMPUTED,
-                precomputed_slots=None,
-                precomputed_memory=None,
-            )
-        mock_q.assert_called_once()
-        assert len(blocks) == 0
-
-    @pytest.mark.asyncio
     async def test_all_precomputed_blocks_collected(self) -> None:
-        """All three global gates can block simultaneously."""
+        """Several global gates can block simultaneously."""
         engine = _make_engine()
         blocks = await engine._resolve_global_gates(
             ProgressionAction.SPAWN_DEVELOPER,
-            precomputed_quota=BlockReason(gate="quota", detail="q"),
             precomputed_slots=BlockReason(gate="slots", detail="s"),
             precomputed_memory=BlockReason(gate="memory", detail="m"),
         )
-        assert len(blocks) == 3
+        assert len(blocks) == 2
         gates = {b.gate for b in blocks}
-        assert gates == {"quota", "slots", "memory"}
+        assert gates == {"slots", "memory"}
 
     @pytest.mark.asyncio
     async def test_precomputed_ci_budget_blocks_developer(self) -> None:
@@ -2351,7 +2171,6 @@ class TestResolveGlobalGates:
         ci_block = BlockReason(gate="ci_budget", detail="30 remaining < 50 threshold")
         blocks = await engine._resolve_global_gates(
             ProgressionAction.SPAWN_DEVELOPER,
-            precomputed_quota=None,
             precomputed_slots=None,
             precomputed_memory=None,
             precomputed_ci_budget=ci_block,
@@ -2366,7 +2185,6 @@ class TestResolveGlobalGates:
         ci_block = BlockReason(gate="ci_budget", detail="30 remaining < 50 threshold")
         blocks = await engine._resolve_global_gates(
             ProgressionAction.SPAWN_RESEARCHER,
-            precomputed_quota=None,
             precomputed_slots=None,
             precomputed_memory=None,
             precomputed_ci_budget=ci_block,
@@ -2387,7 +2205,6 @@ class TestResolveGlobalGates:
         ) as mock_cb:
             blocks = await engine._resolve_global_gates(
                 ProgressionAction.SPAWN_DEVELOPER,
-                precomputed_quota=None,
                 precomputed_slots=None,
                 precomputed_memory=None,
                 precomputed_ci_budget=_NOT_COMPUTED,
@@ -2409,7 +2226,6 @@ class TestResolveGlobalGates:
         ) as mock_cb:
             blocks = await engine._resolve_global_gates(
                 ProgressionAction.SPAWN_RESEARCHER,
-                precomputed_quota=None,
                 precomputed_slots=None,
                 precomputed_memory=None,
                 precomputed_ci_budget=_NOT_COMPUTED,
@@ -2440,7 +2256,6 @@ class TestFileOverlapGate:
                 ProgressionAction.SPAWN_DEVELOPER,
                 DependencyGraph({}),
                 precomputed_memory=None,
-                precomputed_quota=None,
                 precomputed_slots=None,
                 precomputed_file_sets=[bfs],
                 task_labels=["area:core"],
@@ -4664,13 +4479,11 @@ class TestStaleInProgressReset:
     async def test_repair_does_not_decrement_agent_slots(self) -> None:
         """REPAIR_TO_IN_REVIEW is actionable but should not consume agent slot capacity."""
         engine = _make_engine()
-        remaining_slots, remaining_quota = engine._update_remaining_capacity(
+        remaining_slots = engine._update_remaining_capacity(
             ProgressionDecision(issue_number=1, action=ProgressionAction.REPAIR_TO_IN_REVIEW, reason="repair"),
             remaining_slots=1,
-            remaining_quota=True,
         )
         assert remaining_slots == 1
-        assert remaining_quota is True
 
     @pytest.mark.asyncio
     async def test_rate_limited_skips_pr_lookup(self) -> None:
@@ -4845,7 +4658,6 @@ class TestStaleInProgressReset:
                 return_value=graph,
             ),
             patch("sova.supervisor.progression.check_memory_pressure_gate", return_value=None),
-            patch("sova.supervisor.progression.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.check_ci_budget_gate", new_callable=AsyncMock, return_value=None),
             patch("sova.supervisor.progression.get_alive_count", new_callable=AsyncMock, return_value=0),
             patch.object(engine, "_evaluate_single", side_effect=mock_evaluate),
@@ -4961,9 +4773,9 @@ class TestEffectiveGate:
         assert result is blocker
 
     def test_returns_exhaustion_blocker_when_capacity_spent(self) -> None:
-        result = TaskProgressionEngine._effective_gate(None, True, "quota", "CodeRabbit quota would be exhausted")
+        result = TaskProgressionEngine._effective_gate(None, True, "slots", "All agent slots would be occupied")
         assert result is not None
-        assert result.gate == "quota"
+        assert result.gate == "slots"
         assert "capacity exhausted" in result.detail
 
     def test_returns_none_when_capacity_available(self) -> None:
@@ -4974,45 +4786,38 @@ class TestEffectiveGate:
 class TestUpdateRemainingCapacity:
     def test_actionable_decrements_slots(self) -> None:
         decision = ProgressionDecision(issue_number=1, action=ProgressionAction.SPAWN_RESEARCHER)
-        slots, quota = TaskProgressionEngine._update_remaining_capacity(decision, 3, True)
+        slots = TaskProgressionEngine._update_remaining_capacity(decision, 3)
         assert slots == 2
-        assert quota is True
 
-    def test_developer_decrements_quota(self) -> None:
+    def test_developer_decrements_slots(self) -> None:
         decision = ProgressionDecision(issue_number=1, action=ProgressionAction.SPAWN_DEVELOPER)
-        slots, quota = TaskProgressionEngine._update_remaining_capacity(decision, 3, True)
+        slots = TaskProgressionEngine._update_remaining_capacity(decision, 3)
         assert slots == 2
-        assert quota is False
 
     def test_wait_does_not_decrement(self) -> None:
         decision = ProgressionDecision(issue_number=1, action=ProgressionAction.WAIT)
-        slots, quota = TaskProgressionEngine._update_remaining_capacity(decision, 3, True)
+        slots = TaskProgressionEngine._update_remaining_capacity(decision, 3)
         assert slots == 3
-        assert quota is True
 
     def test_blocked_does_not_decrement(self) -> None:
         decision = ProgressionDecision(issue_number=1, action=ProgressionAction.BLOCKED)
-        slots, quota = TaskProgressionEngine._update_remaining_capacity(decision, 3, True)
+        slots = TaskProgressionEngine._update_remaining_capacity(decision, 3)
         assert slots == 3
-        assert quota is True
 
     def test_rebase_does_not_decrement(self) -> None:
         decision = ProgressionDecision(issue_number=1, action=ProgressionAction.SPAWN_REBASE)
-        slots, quota = TaskProgressionEngine._update_remaining_capacity(decision, 3, True)
+        slots = TaskProgressionEngine._update_remaining_capacity(decision, 3)
         assert slots == 3
-        assert quota is True
 
     def test_checkpoint_does_not_decrement(self) -> None:
         decision = ProgressionDecision(issue_number=1, action=ProgressionAction.CHECKPOINT_NEEDED)
-        slots, quota = TaskProgressionEngine._update_remaining_capacity(decision, 3, True)
+        slots = TaskProgressionEngine._update_remaining_capacity(decision, 3)
         assert slots == 3
-        assert quota is True
 
     def test_reset_stale_state_does_not_decrement(self) -> None:
         decision = ProgressionDecision(issue_number=1, action=ProgressionAction.RESET_STALE_STATE)
-        slots, quota = TaskProgressionEngine._update_remaining_capacity(decision, 3, True)
+        slots = TaskProgressionEngine._update_remaining_capacity(decision, 3)
         assert slots == 3
-        assert quota is True
 
 
 class TestFetchEnrichedPr:
@@ -5098,7 +4903,6 @@ class TestReviewGatePassesPrData:
             ),
             patch(f"{_p}.check_dependency_gate", return_value=None),
             patch(f"{_p}.check_human_involvement_gate", new_callable=AsyncMock, return_value=None),
-            patch(f"{_p}.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch(f"{_p}.check_slot_gate", new_callable=AsyncMock, return_value=None),
             patch(f"{_p}.check_memory_pressure_gate", return_value=None),
         ):
@@ -5149,7 +4953,6 @@ class TestReviewGatePassesPrData:
             ),
             patch(f"{_p}.check_dependency_gate", return_value=None),
             patch(f"{_p}.check_human_involvement_gate", new_callable=AsyncMock, return_value=None),
-            patch(f"{_p}.check_quota_gate", new_callable=AsyncMock, return_value=None),
             patch(f"{_p}.check_slot_gate", new_callable=AsyncMock, return_value=None),
             patch(f"{_p}.check_memory_pressure_gate", return_value=None),
         ):

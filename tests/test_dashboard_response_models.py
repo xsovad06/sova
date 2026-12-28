@@ -27,11 +27,12 @@ from tests.conftest import restored_default_project
 # #1385's metric is the routes whose ``response_model is dict`` (a bare ``-> dict`` annotation included): it counted
 # 156, the first walk found 158 (two bare-dict routes merged between the count and the ratchet), and typing the Agents
 # page routes took that to 143 and ``GET /agents/next-tasks`` to 142. It has its own ceiling, so the issue's number
-# can only go down.
-BARE_DICT_CEILING = 142
+# can only go down. Removing ``GET /quota/pr-queue`` took it to 141.
+BARE_DICT_CEILING = 141
 # The broader ratchet also counts parametrized mappings (18), lists of mappings and API routes with no response model:
-# 185 when typing the Agents page routes began, 184 once ``GET /agents/next-tasks`` got ``NextTasksResponse``.
-UNTYPED_ROUTE_CEILING = 184
+# 185 when typing the Agents page routes began, 184 once ``GET /agents/next-tasks`` got ``NextTasksResponse``,
+# 183 when ``GET /quota/pr-queue`` was removed.
+UNTYPED_ROUTE_CEILING = 183
 
 _MAPPING_ORIGINS = (dict, collections.abc.Mapping, collections.abc.MutableMapping)
 # JSON-schema-less API prefixes: a ``-> Response`` route under them still counts, since it is an API answer.

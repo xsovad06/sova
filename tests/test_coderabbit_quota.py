@@ -124,7 +124,7 @@ class TestGetQuotaStatus:
         async with await get_session() as session:
             status = await get_quota_status(session, cfg)
         assert status.enabled is False
-        assert status.can_create_pr is True
+        assert status.slot_free is True
         assert status.next_available_minutes is None
 
     async def test_empty_history_available(self) -> None:
@@ -135,7 +135,7 @@ class TestGetQuotaStatus:
         async with await get_session() as session:
             status = await get_quota_status(session, cfg)
         assert status.enabled is True
-        assert status.can_create_pr is True
+        assert status.slot_free is True
         assert status.reviews_in_window == 0
         assert status.next_available_minutes is None
 
@@ -153,7 +153,7 @@ class TestGetQuotaStatus:
         async with await get_session() as session:
             status = await get_quota_status(session, cfg)
         assert status.reviews_in_window == 2
-        assert status.can_create_pr is True
+        assert status.slot_free is True
 
     async def test_at_limit_blocked(self) -> None:
         from sova.db.session import get_session
@@ -175,7 +175,7 @@ class TestGetQuotaStatus:
         async with await get_session() as session:
             status = await get_quota_status(session, cfg)
         assert status.reviews_in_window == 4
-        assert status.can_create_pr is False
+        assert status.slot_free is False
         assert status.next_available_minutes is not None
         assert status.next_available_minutes >= 0
 
@@ -199,7 +199,7 @@ class TestGetQuotaStatus:
         async with await get_session() as session:
             status = await get_quota_status(session, cfg)
         assert status.reviews_in_window == 0
-        assert status.can_create_pr is True
+        assert status.slot_free is True
 
     async def test_summary_events_not_counted(self) -> None:
         from sova.db.session import get_session
@@ -221,7 +221,7 @@ class TestGetQuotaStatus:
         async with await get_session() as session:
             status = await get_quota_status(session, cfg)
         assert status.reviews_in_window == 0
-        assert status.can_create_pr is True
+        assert status.slot_free is True
 
 
 class TestUpsertEvent:
@@ -258,7 +258,7 @@ class TestUpsertEvent:
         async with await get_session() as session:
             status = await get_quota_status(session, cfg, project_slug="my/repo")
         assert status.reviews_in_window == 0
-        assert status.can_create_pr is True
+        assert status.slot_free is True
 
 
 class TestSyncFromGitHub:
@@ -467,7 +467,7 @@ class TestQuotaAPI:
             enabled=True,
             reviews_in_window=2,
             reviews_per_hour=4,
-            can_create_pr=True,
+            slot_free=True,
             next_available_minutes=None,
             window_minutes=60,
         )
@@ -486,7 +486,7 @@ class TestQuotaAPI:
         data = resp.json()
         assert data["enabled"] is True
         assert data["reviews_in_window"] == 2
-        assert data["can_create_pr"] is True
+        assert data["slot_free"] is True
 
     async def test_enabled_endpoint_error_returns_500(self) -> None:
         from httpx import ASGITransport, AsyncClient
@@ -582,94 +582,6 @@ class TestQuotaAPI:
                 resp = await client.post("/api/quota/coderabbit/sync")
         assert resp.status_code == 500
 
-    async def test_pr_queue_disabled(self) -> None:
-        from httpx import ASGITransport, AsyncClient
-
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.app import create_app
-
-        cfg = ProjectConfig(coderabbit_quota=CodeRabbitQuotaConfig(enabled=False))
-        app = create_app()
-        with patch("sova.dashboard.routers.quota.load_config", return_value=cfg):
-            async with AsyncClient(
-                transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
-            ) as client:
-                client.headers.update(_csrf_request_headers(client))
-                resp = await client.get("/api/quota/pr-queue")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["enabled"] is False
-        assert data["pending"] == 0
-        assert data["entries"] == []
-
-    async def test_pr_queue_error_returns_500(self) -> None:
-        from httpx import ASGITransport, AsyncClient
-
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.app import create_app
-
-        cfg = ProjectConfig(
-            github_repo="owner/repo",
-            coderabbit_quota=CodeRabbitQuotaConfig(enabled=True),
-        )
-        app = create_app()
-        with (
-            patch("sova.dashboard.routers.quota.load_config", return_value=cfg),
-            patch("sova.dashboard.routers.quota.get_session", new_callable=AsyncMock, side_effect=RuntimeError("db")),
-        ):
-            async with AsyncClient(
-                transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
-            ) as client:
-                client.headers.update(_csrf_request_headers(client))
-                resp = await client.get("/api/quota/pr-queue")
-        assert resp.status_code == 500
-
-    async def test_pr_queue_enabled_with_entries(self) -> None:
-        from httpx import ASGITransport, AsyncClient
-
-        from sova.config.models import ProjectConfig
-        from sova.dashboard.app import create_app
-        from sova.db.models import PRCreationQueue, PRQueueStatus, TaskRun
-        from sova.db.session import get_session
-
-        # Seed a TaskRun and a PR queue entry
-        async with await get_session() as session:
-            async with session.begin():
-                tr = TaskRun(issue_number="42", role="developer", status="running")
-                session.add(tr)
-                await session.flush()
-                entry = PRCreationQueue(
-                    task_run_id=tr.id,
-                    issue_number="42",
-                    title="test PR",
-                    body="body",
-                    base_branch="main",
-                    head_branch="feat/test",
-                    repo="owner/repo",
-                    status=PRQueueStatus.PENDING,
-                    project_slug="owner/repo",
-                )
-                session.add(entry)
-
-        cfg = ProjectConfig(
-            github_repo="owner/repo",
-            coderabbit_quota=CodeRabbitQuotaConfig(enabled=True),
-        )
-        app = create_app()
-        with patch("sova.dashboard.routers.quota.load_config", return_value=cfg):
-            async with AsyncClient(
-                transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
-            ) as client:
-                client.headers.update(_csrf_request_headers(client))
-                resp = await client.get("/api/quota/pr-queue")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["enabled"] is True
-        assert data["pending"] == 1
-        assert len(data["entries"]) == 1
-        assert data["entries"][0]["issue_number"] == "42"
-        assert data["entries"][0]["status"] == PRQueueStatus.PENDING
-
 
 # ---------------------------------------------------------------------------
 # Config loader integration
@@ -710,7 +622,7 @@ class TestGetQuotaStatusUnlimited:
         async with await get_session() as session:
             status = await get_quota_status(session, cfg)
         assert status.enabled is True
-        assert status.can_create_pr is True
+        assert status.slot_free is True
         assert status.reviews_per_hour == 0
         assert status.next_available_minutes is None
 
@@ -1026,7 +938,7 @@ class TestStarAwareStatus:
         assert status.reviews_per_hour == explicit
         assert status.auto_review_eligible is False
         if explicit == 0:
-            assert status.can_create_pr is True
+            assert status.slot_free is True
             assert status.next_available_minutes is None
 
     async def test_a_process_that_never_synced_reads_the_stars_for_the_gate(self) -> None:

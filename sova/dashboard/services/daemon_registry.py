@@ -2,8 +2,8 @@
 
 Services import from here rather than from ``sova.dashboard.app`` or a router: ``app.py`` populates these in its
 lifespan and the services read them, so the dependency points one way. Holds the supervisor daemon registry and its
-lifecycle locks, the per-project component registry (watchdog, monitors, PR throttle loops), the PR throttle starter
-and the oversight agent holder.
+lifecycle locks, the per-project component registry (watchdog, monitors, review request loop), the starter of that
+loop and the oversight agent holder.
 
 The registry is a plain ``dict`` keyed by the resolved project path. ``app.py``'s lifespan owns the dict it
 shares through ``set_daemon_registry()``, which REBINDS the module global, so every function here reads
@@ -18,19 +18,16 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from sova.config.context import get_project_dir, resolve_project_dir_or_none
 from sova.config.loader import load_config
-from sova.db.session import get_session
 from sova.utils import daemon_health
 from sova.utils.logging import get_logger
 
 if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
-
     from sova.config.models import ProjectConfig
     from sova.dashboard.services.merge_queue_monitor import MergeQueueMonitor
     from sova.oversight.agent import OversightAgent
     from sova.supervisor.daemon import SupervisorDaemon
     from sova.supervisor.pr_monitor import PRMonitor
-    from sova.supervisor.pr_throttle import PRThrottleLoop
+    from sova.supervisor.review_requests import ReviewRequestLoop
     from sova.supervisor.watchdog import AgentWatchdog
 
 log = get_logger(component="dashboard.service.daemon_registry")
@@ -168,7 +165,7 @@ async def reload_daemon_config(project_dir: Path | None) -> None:
 
 
 # ----------------------------------------------------------------------
-# Background component registry and PR throttle start
+# Background component registry and review request loop start
 # ----------------------------------------------------------------------
 
 
@@ -177,7 +174,7 @@ class _DaemonComponents(TypedDict, total=False):
 
     watchdog: AgentWatchdog
     pr_monitors: list[PRMonitor]
-    pr_throttles: list[PRThrottleLoop]
+    review_requests: ReviewRequestLoop
     merge_queue_monitors: list[MergeQueueMonitor]
 
 
@@ -190,14 +187,14 @@ def get_daemon_components() -> dict[str, _DaemonComponents]:
 
 
 def clear_registries() -> None:
-    """Forget the component registry, the PR throttle tasks and the lifecycle locks (app shutdown, tests).
+    """Forget the component registry, the review request tasks and the lifecycle locks (app shutdown, tests).
 
     Mutates in place, so a holder of one of these containers never keeps a stale one. Clears the daemon health record
     too, once the lifespan has cancelled its tasks: none of them is a daemon that died.
     """
     global _oversight_lifecycle_lock  # noqa: PLW0603
     _daemon_components.clear()
-    _pr_throttle_tasks.clear()
+    _review_request_tasks.clear()
     _daemon_lifecycle_locks.clear()
     daemon_health.clear()
     _oversight_lifecycle_lock = None
@@ -209,71 +206,37 @@ def set_daemon_components(registry: dict[str, _DaemonComponents]) -> None:
     _daemon_components = registry
 
 
-# Throttle loop tasks started by ensure_pr_throttle_loop(), from the lifespan scan or a later settings
-# change. Module level because the settings router starts loops long after the lifespan's locals are fixed.
-_pr_throttle_tasks: list[asyncio.Task] = []
+# Tasks started by ensure_review_request_loop(), from the lifespan scan or a later settings change. Module level
+# because the settings router starts loops long after the lifespan's locals are fixed.
+_review_request_tasks: list[asyncio.Task] = []
 
 
-def get_pr_throttle_tasks() -> list[asyncio.Task]:
-    """A snapshot of the throttle loop tasks started so far (the lifespan stops them at shutdown)."""
-    return list(_pr_throttle_tasks)
+def get_review_request_tasks() -> list[asyncio.Task]:
+    """A snapshot of the review request loop tasks started so far (the lifespan stops them at shutdown)."""
+    return list(_review_request_tasks)
 
 
-async def ensure_pr_throttle_loop(project_dir: Path, cfg: ProjectConfig) -> bool:
-    """Start *project_dir*'s PR throttle loop from its own config, unless one is already registered.
+def ensure_review_request_loop(project_dir: Path, cfg: ProjectConfig) -> bool:
+    """Start *project_dir*'s review request loop if its own config tracks the quota and none is registered.
 
-    The one start path for the lifespan scan and for the settings router when ``coderabbit_quota.enabled``
-    is switched on at runtime. Idempotent: two loops on one project could pick the same pending entry
-    and open a duplicate PR, so a registered loop for the resolved project directory makes this a no-op.
-    Returns True when a loop was started.
-
-    The loop is registered before the first ``await`` rather than guarded by a lock: the check and the
-    registration then cannot interleave with a concurrent call, and a module-level ``asyncio.Lock`` would
-    bind to whichever event loop first contended it. A start that fails (or is cancelled) while recovering
-    entries unregisters the loop again, so a later call can retry.
-
-    Startup recovery (``creating`` entries back to ``pending``) runs only when no other live process is
-    already serving the project (``sibling_loop_alive``). A sibling (a ``make dev`` dashboard whose lifespan
-    restarts on every reload, next to the daemon) may be inside ``gh pr create`` for such an entry, and
-    resetting it would let this loop open the same PR a second time. A crashed process's leftover heartbeat
-    does not count, so a restart after a crash still recovers.
+    The one start path for the lifespan scan and for the settings router when ``coderabbit_quota.enabled`` is
+    switched on at runtime. Returns True when a loop was started.
     """
     if not cfg.coderabbit_quota.enabled:
         return False
 
-    from sova.supervisor.pr_throttle import _PROCESS_INTERVAL_SECONDS, recover_creating_entries, sibling_loop_alive
-    from sova.supervisor.pr_throttle import PRThrottleLoop as _PRThrottleLoop
+    from sova.core.coderabbit_requests import LOOP_INTERVAL_SECONDS
+    from sova.supervisor.review_requests import ReviewRequestLoop as _ReviewRequestLoop
 
     key = str(project_dir.resolve())
-    if _daemon_components.get(key, {}).get("pr_throttles"):
+    components = _daemon_components.setdefault(key, {})
+    if "review_requests" in components:
         return False
-
-    async def _session_factory() -> AsyncSession:
-        return await get_session(project_dir=project_dir)
-
-    throttle = _PRThrottleLoop(
-        _session_factory,
-        cfg.coderabbit_quota,
-        project_slug=cfg.github_repo,
-        project_dir=project_dir,
-    )
-    # Read before this loop's first beat overwrites the file.
-    sibling_alive = sibling_loop_alive(project_dir)
-    registered = _daemon_components.setdefault(key, {}).setdefault("pr_throttles", [])
-    registered.append(throttle)
-    daemon_health.register(project_dir, daemon_health.PR_THROTTLE, enabled=True, interval_s=_PROCESS_INTERVAL_SECONDS)
-    try:
-        if sibling_alive:
-            log.info("pr_throttle.recovery_skipped_sibling_alive", project=key)
-        else:
-            async with await get_session(project_dir=project_dir) as session, session.begin():
-                await recover_creating_entries(session)
-    except BaseException:
-        registered.remove(throttle)
-        daemon_health.start_failed(project_dir, daemon_health.PR_THROTTLE)
-        raise
-    _pr_throttle_tasks.append(asyncio.create_task(throttle.run()))
-    log.info("pr_throttle.loop_started", project=key)
+    loop = _ReviewRequestLoop(project_dir)
+    components["review_requests"] = loop
+    daemon_health.register(project_dir, daemon_health.REVIEW_REQUESTS, enabled=True, interval_s=LOOP_INTERVAL_SECONDS)
+    _review_request_tasks.append(asyncio.create_task(loop.run()))
+    log.info("review_requests.loop_started", project=key)
     return True
 
 

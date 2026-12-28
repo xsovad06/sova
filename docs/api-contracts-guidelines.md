@@ -65,7 +65,7 @@ Where they are mounted depends on the server mode (`sova/dashboard/app.py`):
 | overview | Aggregated dashboard data; `/overview/stats?tz=` gives the Work header's 7-day success, merged-PR and spend figures; `merged` is `{status: "unavailable" or "unsupported", count: null, ...}` (every figure null) when GitHub could not be asked or the project has no repo |
 | prs | PR tracker |
 | queue | Priority-sorted issue queue |
-| quota | CodeRabbit quota: rate-limit status, sync, and PR queue |
+| quota | CodeRabbit quota: rate-limit status and sync |
 | reliability | Success rate, failure taxonomy, spend by outcome, and per-role monthly and per-step usage averages. A per-role row carries `paused_by_sova` and `stopped_by_user` (the former `incomplete` key is gone); `success_rate` is `done / (done + failures)` and null when no run counts toward it, and `insufficient_data` keys on those rated runs |
 | resources | Resource monitoring data for agent runs |
 | roles | CRUD for workflow definitions and role introspection |

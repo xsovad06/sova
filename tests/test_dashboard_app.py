@@ -1420,7 +1420,7 @@ class TestHubDaemonRegistration:
             "supervisor": "starting",
             "pr_monitor": "starting",
             "merge_queue_monitor": "starting",
-            "pr_throttle": "off",
+            "review_requests": "off",
             "watchdog": "starting",
         }
         assert daemon_health.snapshot(Path(projects["on"]))["supervisor"]["interval_s"] == 77
