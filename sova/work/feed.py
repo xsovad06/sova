@@ -20,6 +20,7 @@ import itertools
 import json
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -141,6 +142,7 @@ class FeedService:
         category: str = "system",
         metadata: dict[str, Any] | None = None,
         project_dir: Path | None = None,
+        on_unstored: Callable[[], None] | None = None,
     ) -> FeedEvent:
         """Record an event and return it.
 
@@ -148,6 +150,7 @@ class FeedService:
         without it a hub stores nothing. None means the active project.
         With a running event loop the event is stored first and reaches the buffer and the subscribers after that,
         so its ``id`` is provisional until ``_persist()`` has run. Without one it is published at once, unstored.
+        *on_unstored* is called when that write fails, for a caller that must report the event again.
         """
         event = FeedEvent(
             id=next(self._id_counter),
@@ -157,7 +160,7 @@ class FeedService:
             category=category,
             metadata=metadata or {},
         )
-        if not self._schedule_persist(event, project_dir):
+        if not self._schedule_persist(event, project_dir, on_unstored):
             self._publish(event)
         return event
 
@@ -175,7 +178,9 @@ class FeedService:
 
         log.debug("Feed event emitted", event_id=event.id, title=event.title)
 
-    def _schedule_persist(self, event: FeedEvent, project_dir: Path | None) -> bool:
+    def _schedule_persist(
+        self, event: FeedEvent, project_dir: Path | None, on_unstored: Callable[[], None] | None
+    ) -> bool:
         """Persist, then publish, the event in a non-blocking background task. True when one was scheduled.
 
         False when there is no running event loop (e.g. sync CLI contexts):
@@ -192,7 +197,7 @@ class FeedService:
 
         if project_dir is None:
             project_dir = get_project_dir()
-        task = loop.create_task(self._persist(event, project_dir))
+        task = loop.create_task(self._persist(event, project_dir, on_unstored))
         self._pending_persist.add(task)
         task.add_done_callback(self._pending_persist.discard)
         return True
@@ -202,7 +207,9 @@ class FeedService:
         if self._pending_persist:
             await asyncio.gather(*self._pending_persist, return_exceptions=True)
 
-    async def _persist(self, event: FeedEvent, project_dir: Path | None) -> None:
+    async def _persist(
+        self, event: FeedEvent, project_dir: Path | None, on_unstored: Callable[[], None] | None = None
+    ) -> None:
         """Store the event, then publish it under its stored id; a failed write is logged, not raised.
 
         A write slower than ``_PUBLISH_WAIT_S`` no longer holds the event back: it is published under the id
@@ -224,6 +231,8 @@ class FeedService:
                     self._publish(event)
                 else:
                     self._publish_unstored(event)
+            if not stored and on_unstored is not None:
+                on_unstored()
         finally:
             if not write.done():
                 # A second cancel, on a write already being cancelled, would cut off the closing of its session.
@@ -386,6 +395,7 @@ def emit_safe(
     category: str = "system",
     metadata: dict[str, Any] | None = None,
     project_dir: Path | None = None,
+    on_unstored: Callable[[], None] | None = None,
 ) -> None:
     """Emit a feed event, swallowing exceptions (non-fatal side effect)."""
     try:
@@ -396,6 +406,7 @@ def emit_safe(
             category=category,
             metadata=metadata,
             project_dir=project_dir,
+            on_unstored=on_unstored,
         )
     except Exception:  # noqa: BLE001 (feed emission must never break the caller that reports the event)
         log.debug("feed.emit_safe_failed", exc_info=True)

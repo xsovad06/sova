@@ -52,29 +52,14 @@ async def seed_decisions():
         )
 
 
-@pytest.fixture(autouse=True)
-def clear_planner_health():
-    """Reset the in-memory planner health counters before and after each test.
-
-    Planner health is deliberately not persisted to the database (see
-    ``supervisor_decisions._planner_health``), so it must be reset between
-    tests the same way ``_pending_plan`` is in ``TestMultiProjectPlanIsolation``.
-    """
-    from sova.supervisor import decisions as supervisor_decisions
-
-    supervisor_decisions._planner_health.clear()
-    yield
-    supervisor_decisions._planner_health.clear()
-
-
 @pytest.fixture
 def seed_planner_health():
-    """Seed in-memory planner health counters for project_slug 'test/repo'."""
+    """Seed in-memory planner health counters for the working directory's project."""
     from sova.supervisor.decisions import record_planner_outcome
 
-    record_planner_outcome("test/repo", "success")
-    record_planner_outcome("test/repo", "success")
-    record_planner_outcome("test/repo", "failure")
+    record_planner_outcome(Path.cwd(), "success")
+    record_planner_outcome(Path.cwd(), "success")
+    record_planner_outcome(Path.cwd(), "failure")
 
 
 class TestSupervisorService:
@@ -121,7 +106,7 @@ class TestSupervisorService:
         assert counts_other == {}
 
     def test_get_planner_health_empty(self) -> None:
-        health = get_planner_health()
+        health = get_planner_health(Path.cwd())
         assert health == {
             "success_count": 0,
             "failure_count": 0,
@@ -130,18 +115,26 @@ class TestSupervisorService:
         }
 
     def test_get_planner_health_returns_counts(self, seed_planner_health) -> None:
-        health = get_planner_health()
+        health = get_planner_health(Path.cwd())
         assert health["success_count"] == 2
         assert health["failure_count"] == 1
         assert health["last_success_at"] is not None
         assert health["last_failure_at"] is not None
 
-    def test_get_planner_health_filter_project_slug(self, seed_planner_health) -> None:
-        health = get_planner_health(project_slug="test/repo")
-        assert health["success_count"] == 2
-        health_other = get_planner_health(project_slug="other/repo")
+    def test_get_planner_health_is_per_project(self, seed_planner_health, tmp_path: Path) -> None:
+        assert get_planner_health(Path.cwd())["success_count"] == 2
+        health_other = get_planner_health(tmp_path)
         assert health_other["success_count"] == 0
         assert health_other["failure_count"] == 0
+
+    def test_only_the_first_of_consecutive_failures_starts_a_run(self, tmp_path: Path) -> None:
+        from sova.supervisor.decisions import record_planner_outcome
+
+        outcomes = ["failure", "failure", "success", "success", "failure"]
+        runs = [record_planner_outcome(Path.cwd(), o) for o in outcomes]
+        assert [run is not None for run in runs] == [True, False, False, False, True]
+        assert runs[0] is not runs[-1]
+        assert record_planner_outcome(tmp_path, "failure") is not None
 
 
 class TestSupervisorRouter:
@@ -409,16 +402,13 @@ class TestSupervisorRouter:
             assert data["failure_count"] == 0
 
     async def test_get_planner_health_with_data(self, app, seed_planner_health) -> None:
-        mock_cfg = MagicMock()
-        mock_cfg.github_repo = "test/repo"
-        with patch("sova.dashboard.routers.supervisor.load_config", return_value=mock_cfg):
-            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-                client.headers.update(_csrf_request_headers(client))
-                resp = await client.get("/api/supervisor/planner-health")
-                assert resp.status_code == 200
-                data = resp.json()
-                assert data["success_count"] == 2
-                assert data["failure_count"] == 1
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            client.headers.update(_csrf_request_headers(client))
+            resp = await client.get("/api/supervisor/planner-health")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["success_count"] == 2
+            assert data["failure_count"] == 1
 
     async def test_get_decisions_with_filters(self, app, seed_decisions) -> None:
         mock_cfg = MagicMock()

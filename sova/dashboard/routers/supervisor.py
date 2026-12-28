@@ -150,14 +150,7 @@ async def get_counts(project_dir: ActiveProject) -> dict:
 @router.get("/planner-health")
 async def get_planner_health_endpoint(project_dir: ActiveProject) -> dict:
     """Return planner success/failure counts and last-seen timestamps for the dashboard widget."""
-    try:
-        cfg = load_config(project_dir)
-        project_slug = supervisor_decisions.resolve_project_slug(cfg.github_repo, project_dir)
-    except (FileNotFoundError, PermissionError, ValueError):
-        log.exception("Config load failed for project dir %s", project_dir)
-        return supervisor_decisions.get_planner_health(None)
-
-    return supervisor_decisions.get_planner_health(project_slug)
+    return supervisor_decisions.get_planner_health(project_dir)
 
 
 @router.get("/plan")

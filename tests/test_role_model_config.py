@@ -650,7 +650,10 @@ class TestRolesRunInTheirScope:
             raise RuntimeError("stop here")
 
         planner = TestPlannerModelResolution()._planner(tmp_path)
-        with patch("sova.supervisor.planner.invoke", side_effect=fake_invoke):
+        with (
+            patch("sova.supervisor.planner.invoke", side_effect=fake_invoke),
+            patch("sova.supervisor.planner.emit_safe"),
+        ):
             await planner._call_llm("system", "user", "claude-sonnet-5-5")
         assert seen == ["planner"]
 

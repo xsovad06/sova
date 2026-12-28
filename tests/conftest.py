@@ -1291,6 +1291,18 @@ async def drain_feed_persist() -> None:
     await get_feed_service().drain_persist()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_planner_health() -> Iterator[None]:
+    """Reset the in-memory planner health, which no database fixture covers, before and after the test."""
+    from sova.supervisor import decisions
+
+    decisions._planner_health.clear()
+    decisions._planner_failing.clear()
+    yield
+    decisions._planner_health.clear()
+    decisions._planner_failing.clear()
+
+
 @pytest.fixture(scope="session")
 def _shared_test_db_engine():
     """Initialize one in-memory DB per xdist worker, reused across every migrated test module.
