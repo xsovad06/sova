@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,6 +12,7 @@ import pytest
 from sova.config.models import ProjectConfig, SupervisorConfig
 from sova.supervisor.planner import (
     _DEFAULT_MODEL,
+    _SYSTEM_PROMPT,
     _VALID_ACTIONS,
     DeferredAction,
     PlannedAction,
@@ -334,6 +336,21 @@ class TestCallLLMRetry:
             await planner._call_llm("system", "user", _DEFAULT_MODEL)
 
         mock_record.assert_called_once_with("failure")
+
+
+class TestSystemPrompt:
+    def test_does_not_ask_for_the_models_own_reasoning(self) -> None:
+        """Claude refuses a prompt that asks it to write out its thinking, which leaves every cycle without a plan."""
+        asks_for_thinking = re.compile(
+            r"chain[\s-]of[\s-]thought|\b(?:your|internal|step[\s-]by[\s-]step)\s+(?:\w+\s+)?(?:reasoning|thinking|thoughts?)\b",
+            re.IGNORECASE,
+        )
+        assert asks_for_thinking.search("Your chain-of-thought explanation of the plan")
+        assert asks_for_thinking.search("Explain your internal reasoning")
+        assert asks_for_thinking.search(_SYSTEM_PROMPT) is None
+
+    def test_still_asks_for_the_field_the_parser_requires(self) -> None:
+        assert '"reasoning":' in _SYSTEM_PROMPT
 
 
 class TestParseResponse:

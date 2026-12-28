@@ -78,6 +78,8 @@ def _sanitize_error(msg: str | None) -> str:
     return clean
 
 
+# ``reasoning`` must ask for a summary meant for the operator: Claude refuses a prompt that asks it to write out its
+# own thinking, and a fallback to another Claude model gets the same answer (#1805).
 _SYSTEM_PROMPT = """\
 You are a supervisor planning agent for a software development fleet.
 Your job is to decide which actions to take this cycle, given the current
@@ -87,7 +89,7 @@ resource constraints and work state.
 
 Respond with a JSON object (no markdown fences, no commentary):
 {{
-  "reasoning": "Your chain-of-thought explanation of the plan",
+  "reasoning": "One or two sentences summarizing the plan for the operator",
   "actions": [
     {{"action": "<action_type>", "issue": <number>, "priority": <number>, "reason": "Why this action now"}}
   ],
