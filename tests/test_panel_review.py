@@ -535,6 +535,23 @@ class TestRunPanelReview:
         assert result.unreviewed_files
         assert reviewed_nothing(result.summary) is True
 
+    async def test_later_part_with_prose_but_no_reviewed_dimension_still_reads_as_nothing_reviewed(self) -> None:
+        """A group summary alone reviewed no dimension, so the run must not count as a review round."""
+        from sova.utils.review_markers import reviewed_nothing
+
+        panel_config = ReviewPanelConfig(enabled=True, combined=True, dimensions=["correctness", "security"])
+
+        async def mock_invoke(prompt: str, *, task_type: str | None = None, **kwargs: object) -> LLMResult:
+            if "part 2 of 2" in prompt and task_type == "review_panel":
+                text = json.dumps({"findings": [], "summaries": {"correctness": None}, "summary": "All fine."})
+                return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
+            raise RuntimeError("LLM unavailable")
+
+        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+            result = await _run(panel_config, diff=_chunked_diff(), files=["a.py", "b.py"])
+
+        assert reviewed_nothing(result.summary) is True
+
     async def test_budget_guard_skips_later_model_group(self) -> None:
         """The first group spends the budget, so the pricier second group never runs."""
         panel_config = ReviewPanelConfig(
@@ -641,6 +658,147 @@ class TestRunPanelReview:
         # Chunk 1 alone: the second chunk is never reviewed.
         assert call_count == 1
         assert result.total_cost == Decimal("0.01")
+        assert result.summary.split("\n\n") == [
+            "Part 1 of 2: no summary was reported.",
+            "1 of 2 parts of the diff were reviewed in full; the rest were not: "
+            "a critical finding stopped the review, leaving unfinished: b.py.",
+        ]
+
+    @pytest.mark.parametrize("combined", [True, False])
+    async def test_split_diff_reports_every_part_and_tells_each_call_its_part(self, combined: bool) -> None:
+        dims = ["correctness", "security"]
+        panel_config = ReviewPanelConfig(enabled=True, combined=combined, dimensions=dims)
+        prompts: list[str] = []
+
+        async def mock_invoke(prompt: str, *, task_type: str | None = None, **kwargs: object) -> LLMResult:
+            prompts.append(prompt)
+            name = "A" if "part 1 of 2" in prompt else "B"
+            text = (
+                _combined_response([], {dim: f"{name} ok" for dim in dims})
+                if task_type == "review_panel"
+                else _llm_response([], f"{name} ok")
+            )
+            return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
+
+        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+            result = await _run(panel_config, diff=_chunked_diff(), files=["a.py", "b.py"])
+
+        calls_per_part = 1 if combined else 2
+        assert len(prompts) == 2 * calls_per_part
+        assert all("This part holds only:\n- a.py\n\n" in p for p in prompts[:calls_per_part])
+        assert all("part 2 of 2" in p and "holds only:\n- b.py\n\n" in p for p in prompts[calls_per_part:])
+        assert result.summary == (
+            "Part 1 of 2: correctness: A ok | security: A ok\n\n"
+            "Part 2 of 2: correctness: B ok | security: B ok\n\n"
+            "The diff was reviewed in 2 parts and all changed files were covered."
+        )
+
+    async def test_part_one_dimension_failed_on_is_reported_as_partly_reviewed(self) -> None:
+        panel_config = ReviewPanelConfig(enabled=True, combined=False, dimensions=["correctness", "security"])
+
+        async def mock_invoke(prompt: str, *, task_type: str | None = None, **kwargs: object) -> LLMResult:
+            if task_type == "review_security" and "part 1 of 2" in prompt:
+                raise RuntimeError("LLM unavailable")
+            return LLMResult(text=_llm_response([], "ok"), model="sonnet", cost_usd=Decimal("0.01"))
+
+        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+            result = await _run(panel_config, diff=_chunked_diff(), files=["a.py", "b.py"])
+
+        assert result.unreviewed_files == ["a.py"]
+        *parts, coverage = result.summary.split("\n\n")
+        assert coverage.startswith("1 of 2 parts of the diff were reviewed in full; the rest were not: ")
+        assert parts == [
+            "Part 1 of 2 (partly reviewed): correctness: ok",
+            "Part 2 of 2: correctness: ok | security: ok",
+        ]
+
+    @pytest.mark.parametrize(
+        ("fallback_fails", "first_part", "coverage"),
+        [
+            (
+                True,
+                "Part 1 of 2 (partly reviewed): correctness: A ok",
+                "1 of 2 parts of the diff were reviewed in full; the rest were not: ",
+            ),
+            (
+                False,
+                "Part 1 of 2: correctness: A ok | security: A ok",
+                "The diff was reviewed in 2 parts and all changed files were covered.",
+            ),
+        ],
+    )
+    async def test_part_whose_combined_response_omits_a_dimension_is_full_only_once_the_fallback_reviews_it(
+        self, fallback_fails: bool, first_part: str, coverage: str
+    ) -> None:
+        panel_config = ReviewPanelConfig(enabled=True, combined=True, dimensions=["correctness", "security"])
+        task_types: list[str | None] = []
+
+        async def mock_invoke(prompt: str, *, task_type: str | None = None, **kwargs: object) -> LLMResult:
+            task_types.append(task_type)
+            if task_type == "review_security":
+                if fallback_fails:
+                    raise RuntimeError("LLM unavailable")
+                text = _llm_response([], "A ok")
+            elif "part 1 of 2" in prompt:
+                text = _combined_response([], {"correctness": "A ok"})
+            else:
+                text = _combined_response([], {"correctness": "B ok", "security": "B ok"})
+            return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
+
+        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+            result = await _run(panel_config, diff=_chunked_diff(), files=["a.py", "b.py"])
+
+        fallback_calls = ["review_security"] * (2 if fallback_fails else 1)
+        assert task_types == ["review_panel", *fallback_calls, "review_panel"]
+        assert result.unreviewed_files == (["a.py"] if fallback_fails else [])
+        *parts, last = result.summary.split("\n\n")
+        assert parts == [first_part, "Part 2 of 2: correctness: B ok | security: B ok"]
+        assert last.startswith(coverage)
+        assert ("all changed files were covered" in result.summary) is not fallback_fails
+
+    @pytest.mark.parametrize("combined", [True, False])
+    async def test_critical_finding_inside_the_last_part_is_named_as_the_gap(self, combined: bool) -> None:
+        """Every part was started, so only the last part's missing dimension shows that the stop cut it short."""
+        panel_config = ReviewPanelConfig(enabled=True, combined=combined, dimensions=["correctness", "security"])
+        critical = [{"file": "b.py", "line": 1, "severity": 9, "category": "correctness", "description": "Critical"}]
+
+        async def mock_invoke(prompt: str, *, task_type: str | None = None, **kwargs: object) -> LLMResult:
+            last_part = "part 2 of 2" in prompt
+            findings = critical if last_part else []
+            summaries = {"correctness": "bad"} if last_part else {"correctness": "ok", "security": "ok"}
+            text = (
+                _combined_response(findings, summaries)
+                if task_type == "review_panel"
+                else _llm_response(findings, "bad" if last_part else "ok")
+            )
+            return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
+
+        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+            result = await _run(panel_config, diff=_chunked_diff(), files=["a.py", "b.py"])
+
+        assert result.summary.split("\n\n") == [
+            "Part 1 of 2: correctness: ok | security: ok",
+            "Part 2 of 2 (partly reviewed): correctness: bad",
+            "1 of 2 parts of the diff were reviewed in full; the rest were not: "
+            "a critical finding stopped the review, leaving unfinished: b.py.",
+        ]
+
+    async def test_critical_stop_with_no_reported_dimension_still_names_the_unfinished_files(self) -> None:
+        panel_config = ReviewPanelConfig(enabled=True, combined=True, dimensions=["correctness", "security"])
+        critical = [{"file": "a.py", "line": 1, "severity": 9, "category": "correctness", "description": "Critical"}]
+        text = json.dumps({"findings": critical, "summaries": {"correctness": None}})
+
+        async def mock_invoke(prompt: str, **kwargs: object) -> LLMResult:
+            return LLMResult(text=text, model="sonnet", cost_usd=Decimal("0.01"))
+
+        with patch("sova.roles.panel_review.invoke", side_effect=mock_invoke):
+            result = await _run(panel_config, diff=_chunked_diff(), files=["a.py", "b.py"])
+
+        assert result.summary.split("\n\n") == [
+            "Part 1 of 2 (partly reviewed): no summary was reported.",
+            "0 of 2 parts of the diff were reviewed in full; the rest were not: "
+            "a critical finding stopped the review, leaving unfinished: a.py, b.py.",
+        ]
 
     async def test_critical_finding_in_fallback_stops_later_groups(self) -> None:
         """A critical finding found during the per-dimension fallback ends the review."""
@@ -760,6 +918,8 @@ class TestRunPanelReview:
             result = await _run(panel_config, diff=_chunked_diff(), budget_remaining=Decimal("0.025"))
 
         # Once skipped for budget the group stays skipped, so chunk 2 makes no call.
+        assert "1 of 2 parts" in result.summary
+        assert "Part 2 of 2" not in result.summary
         assert call_count == 1
         assert result.total_cost == Decimal("0.01")
 

@@ -1085,7 +1085,8 @@ async def get_pr_files(pr_number: int, *, repo: str, github_user: str = "") -> l
     _track_gh_rate_limit(result, github_user)
     if not result.success:
         raise RuntimeError(f"Failed to get files for PR #{pr_number}: {result.stderr[:200]}")
-    return [f for f in result.stdout.strip().splitlines() if f.strip()]
+    # Lines are not trimmed: a filename may start or end with a space.
+    return [f for f in result.stdout.splitlines() if f.strip()]
 
 
 async def get_ci_checks(pr_number: int, *, repo: str, github_user: str = "") -> list[CICheck] | None:

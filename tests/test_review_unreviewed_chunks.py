@@ -78,8 +78,8 @@ def _ctx(tmp_path: Path, config: ProjectConfig | None = None) -> ExecutionContex
     )
 
 
-def _ok(findings: list[dict] | None = None, cost: str = "0.01") -> LLMResult:
-    text = json.dumps({"findings": findings or [], "summary": "reviewed"})
+def _ok(findings: list[dict] | None = None, cost: str = "0.01", summary: str = "reviewed") -> LLMResult:
+    text = json.dumps({"findings": findings or [], "summary": summary})
     return LLMResult(text=text, model="sonnet", cost_usd=Decimal(cost))
 
 
@@ -93,6 +93,12 @@ class TestChunkFiles:
             ("diff --git a/with space.py b/with space.py\n+x", ["with space.py"]),
             ('diff --git "a/t\\303\\251.py" "b/t\\303\\251.py"\n+x', ["t\u00e9.py"]),
             ('diff --git "a/q\\"x\\\\y.py" "b/q\\"x\\\\y.py"\n+x', ['q"x\\y.py']),
+            ("diff --git a/dir b/file.py b/dir b/file.py\n+x", ["dir b/file.py"]),
+            (
+                "diff --git a/dir b/old.py b/dir b/new.py\nrename from dir b/old.py\nrename to dir b/new.py",
+                ["dir b/new.py"],
+            ),
+            ('diff --git a/x.py b/y b/z.py\ncopy from x.py\ncopy to "y b/z\\303\\251.py"', ["y b/z\u00e9.py"]),
             ("diff --git a/x.py b/\n+x", []),
             ("diff --git a/x.py\n+x", []),
             ("diff --git x.py y.py\n+x", []),
@@ -189,6 +195,33 @@ class TestSingleReviewUnreviewedChunks:
         assert [f.category for f in result.findings] == ["bug", INCOMPLETE_REVIEW_CATEGORY]
         assert _verdict_label(result.verdict_findings, revise_at=3) == "BLOCK"
         assert "b.py" in result.findings[-1].description
+        assert result.summary.startswith("Part 1 of 2: reviewed\n\n1 of 2 parts of the diff were reviewed in full; ")
+
+    async def test_split_review_reports_every_part_without_an_extra_call(self, tmp_path: Path) -> None:
+        minor = {**REAL_FINDING, "file": "b.py", "severity": 2, "description": "Stale comment"}
+        responses = [_ok([REAL_FINDING], summary="A is risky."), _ok([minor], summary="B is fine.")]
+        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=responses) as mock_invoke:
+            result = await ReviewerRole()._run_review(_ctx(tmp_path), _task(), TWO_FILE_DIFF, ["a.py", "b.py"])
+
+        assert mock_invoke.await_count == 2
+        assert result.summary == (
+            "Part 1 of 2: A is risky.\n\nPart 2 of 2: B is fine.\n\n"
+            "The diff was reviewed in 2 parts and all changed files were covered."
+        )
+        assert [f.description for f in result.findings] == ["Off by one", "Stale comment"]
+        assert _verdict_label(result.verdict_findings, revise_at=3) == "BLOCK"
+        first, second = (call.args[0] for call in mock_invoke.call_args_list)
+        assert "part 1 of 2" in first
+        assert "This part holds only:\n- a.py\n\n" in first
+        assert "part 2 of 2" in second
+        assert "This part holds only:\n- b.py\n\n" in second
+
+    async def test_unsplit_review_keeps_the_model_summary_and_prompt(self, tmp_path: Path) -> None:
+        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=_ok()) as mock_invoke:
+            result = await ReviewerRole()._run_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"])
+
+        assert result.summary == "reviewed"
+        assert f"## Diff\n```\n{ONE_FILE_DIFF}\n```" in mock_invoke.call_args.args[0]
 
     async def test_prompt_injection_error_is_not_retried(self, tmp_path: Path) -> None:
         error = PromptInjectionError(ScanResult(safe=False, risk_score=0.9))
@@ -213,7 +246,7 @@ class TestSingleReviewUnreviewedChunks:
             result = await ReviewerRole()._run_review(_ctx(tmp_path), _task(), TWO_FILE_DIFF, ["a.py", "b.py"])
 
         assert result.unreviewed_files == ["a.py", "b.py"]
-        assert "unavailable" in result.summary
+        assert result.summary == result.unavailable_summary()
         assert _verdict_label(result.verdict_findings, revise_at=3) == "REVISE"
 
     async def test_retry_gets_the_remaining_chunk_budget(self, tmp_path: Path) -> None:
@@ -526,7 +559,7 @@ class TestSplitDiffCriteriaPass:
 
         assert [f.description for f in result.findings] == ["Off by one"]
         assert result.unreviewed_files == []
-        assert "Acceptance criteria were not checked" in result.summary
+        assert "all changed files were covered. Acceptance criteria were not checked" in result.summary
 
 
 class TestSingleReviewUnparseableResponse:
@@ -988,8 +1021,10 @@ class TestUnreviewedCause:
         assert parsed is not None
         assert state.last_call_failure is None
 
-    async def test_later_reviewed_chunk_makes_the_unavailable_summary_partial(self, tmp_path: Path) -> None:
-        responses = [ContentFilteredError(SAFEGUARDS), _ok()]
+    async def test_later_reviewed_chunk_is_reported_beside_the_cause_of_the_first_ones_gap(
+        self, tmp_path: Path
+    ) -> None:
+        responses = [ContentFilteredError(SAFEGUARDS), _ok(summary="B is fine.")]
         with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=responses):
             result = await ReviewerRole()._run_single_review(
                 _ctx(tmp_path), _task(), TWO_FILE_DIFF, ["a.py", "b.py"], None
@@ -997,5 +1032,6 @@ class TestUnreviewedCause:
 
         assert result.unreviewed_files == ["a.py"]
         assert result.summary == (
-            f"LLM review unavailable for part of the diff ({CAUSE_CONTENT_FILTERED}): manual review recommended"
+            "Part 2 of 2: B is fine.\n\n"
+            f"1 of 2 parts of the diff were reviewed in full; the rest were not: {CAUSE_CONTENT_FILTERED}."
         )

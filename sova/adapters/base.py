@@ -277,13 +277,14 @@ class TaskAdapter(ABC):
     async def _do_post_comment(self, task_id: str, body: str) -> None:
         """Post a comment on the task (implementation)."""
 
-    async def post_pr_comment(self, pr_number: int, body: str) -> None:
-        """Post a comment on a pull request (egress-filtered)."""
+    async def post_pr_comment(self, pr_number: int, body: str) -> bool:
+        """Post a comment on a pull request (egress-filtered). False when the egress filter blocked it."""
         filtered = filter_egress(body, mode=_get_egress_mode(), destination="post_pr_comment")
         if filtered is None:
             log.warning(_EGRESS_BLOCKED, method="post_pr_comment", pr=pr_number)
-            return
+            return False
         await self._do_post_pr_comment(pr_number, filtered)
+        return True
 
     @abstractmethod
     async def _do_post_pr_comment(self, pr_number: int, body: str) -> None:

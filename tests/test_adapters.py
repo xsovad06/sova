@@ -889,6 +889,12 @@ class TestGitHubAdapter:
         assert "comment" in call_args
         assert "82" in call_args
 
+    async def test_post_pr_comment_raises_when_gh_fails(self, mock_run: AsyncMock) -> None:
+        mock_run.return_value = _shell_result(returncode=1, stderr="boom")
+
+        with pytest.raises(RuntimeError, match="Failed to post PR comment"):
+            await self.adapter.post_pr_comment(82, "Review findings here.")
+
     # post_pr_review
 
     async def test_post_pr_review(self, mock_run: AsyncMock) -> None:
