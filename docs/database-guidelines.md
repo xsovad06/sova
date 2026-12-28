@@ -70,7 +70,7 @@ transaction a write lands in, and the injected session can outlive the work it w
 
 ## ORM Model Conventions
 
-29 models in `sova/db/models.py`: `TaskRun`, `OutputLine`, `StepExecution`, `FailureRecord`, `CostRecord`, `TaskAssessmentRecord`, `IssueLifecycle`, `LifecyclePhaseRecord`, `WorkflowDefinition`, `CommandContract`, `CodeRabbitEvent`, `ResourceSampleRecord`, `ResourceSummaryRecord`, `ActionFeedback`, `OversightRun`, `OversightFinding`, `PRCreationQueue`, `TelemetryEvent`, `SupervisorDecision`, `PREvent`, `ProjectSetting`, `MergeQueueEntry`, `FeedEventRecord`, `BudgetOverride`, `PrRetro`, `Conversation`, `ConversationMessage`, `ConversationProposal`, `DismissedItem`.
+28 models in `sova/db/models.py`: `TaskRun`, `OutputLine`, `StepExecution`, `FailureRecord`, `CostRecord`, `TaskAssessmentRecord`, `IssueLifecycle`, `LifecyclePhaseRecord`, `WorkflowDefinition`, `CommandContract`, `CodeRabbitEvent`, `ResourceSampleRecord`, `ResourceSummaryRecord`, `ActionFeedback`, `OversightRun`, `OversightFinding`, `TelemetryEvent`, `SupervisorDecision`, `PREvent`, `ProjectSetting`, `MergeQueueEntry`, `FeedEventRecord`, `BudgetOverride`, `PrRetro`, `Conversation`, `ConversationMessage`, `ConversationProposal`, `DismissedItem`.
 
 `OutputLine.created_at` is the time `OutputWriter.write_line()` received the line; rows written before that change carry the flush time of their batch instead. `OutputLine.line_number` is allocated inside the insert transaction, under the run's write lock (`BEGIN IMMEDIATE` on SQLite, a transaction-scoped advisory lock on PostgreSQL, namespaced by the two-key form), as the next free number after the stored maximum, so two writers on one `task_run_id` never collide and a retried batch leaves no gap. A pipeline run's engine is its only persisting writer; the dashboard writes rows only for runs without an engine writer.
 
@@ -512,6 +512,14 @@ a 70 MB production database it took under a second. A rebuild drops the original
 keys"). `TestMigration050` checks that the orphan rules name every foreign key of the 050 schema with the right action,
 and that the migration refuses to run with enforcement on.
 
+### Dropping the PR creation queue (migration 051)
+
+`051_drop_pr_creation_queue` drops `pr_creation_queue`, unused since a pull request stopped waiting for a CodeRabbit
+slot (issue #1811). Its rows are finished queue entries and are not exported: on SQLite the pre-migration backup keeps
+them. PostgreSQL has no automatic backup, and the migration runs the first time this version opens the database (a
+server start or a CLI command), so take a backup before upgrading if the old rows matter. The downgrade recreates the
+table empty.
+
 ## Multi-Project DB Support
 
 `init_db_for_project()` caches per-project engines in `_engines: dict[str, tuple]` keyed by URL. `get_session(project_dir=...)` routes to the correct engine. Each project gets its own `.claude/sova.db` file.
@@ -529,7 +537,7 @@ passes `project_dir` explicitly.
 
 ### PostgreSQL: one database per project, never shared
 
-`SOVA_DATABASE_URL` points the whole process at a single database, and the tables are not consistently scoped to a project. Some carry an indexed `project_slug` that is written and filtered (`TaskAssessmentRecord`, `OversightFinding`, `TelemetryEvent`, `PRCreationQueue`); `TaskRun` declares the column and its index but nothing writes it, so it stays at its `""` default and every `select(TaskRun)` runs unscoped; `CostRecord` has no such column at all. So two projects pointed at the same Postgres database would silently mix each other's runs, costs, and memory rows, and the liveness sweep would mark another machine's runs interrupted. Give each project its own database (or at minimum its own schema with a dedicated role), never a shared one. The `deploy/sova-server.service` and `deploy/com.sova.server.plist` reference templates deliberately omit a `SOVA_DATABASE_URL` example for this reason: a copy-pasted shared connection string across multiple deployed instances is exactly the failure mode this note exists to prevent. Populating and filtering `project_slug` across every query is tracked separately and out of scope for a single-project deployment.
+`SOVA_DATABASE_URL` points the whole process at a single database, and the tables are not consistently scoped to a project. Some carry an indexed `project_slug` that is written and filtered (`TaskAssessmentRecord`, `OversightFinding`, `TelemetryEvent`); `TaskRun` declares the column and its index but nothing writes it, so it stays at its `""` default and every `select(TaskRun)` runs unscoped; `CostRecord` has no such column at all. So two projects pointed at the same Postgres database would silently mix each other's runs, costs, and memory rows, and the liveness sweep would mark another machine's runs interrupted. Give each project its own database (or at minimum its own schema with a dedicated role), never a shared one. The `deploy/sova-server.service` and `deploy/com.sova.server.plist` reference templates deliberately omit a `SOVA_DATABASE_URL` example for this reason: a copy-pasted shared connection string across multiple deployed instances is exactly the failure mode this note exists to prevent. Populating and filtering `project_slug` across every query is tracked separately and out of scope for a single-project deployment.
 
 ## Config Cache
 

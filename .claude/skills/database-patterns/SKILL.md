@@ -50,9 +50,9 @@ if task_run.status in TASK_RUN_TERMINAL:
 
 - Always use `batch_alter_table` (SQLite requires it)
 - Use idempotent helpers: `_column_exists()`, `_table_exists()`, `_index_exists()`
-- Sequential numbering (currently up to `034`), not Alembic UUIDs
+- Sequential numbering (one above the newest file in `sova/db/migrations/versions/`), not Alembic UUIDs
 - Engine disposal after migration for file-backed SQLite (stale schema cache)
-- Self-healing: if Alembic fails, drops corrupted `alembic_version`, runs `create_all` + stamps head
+- Self-healing: only a database with no tables falls back to `create_all` + stamp head; on any other database a failed migration propagates
 
 ## Multi-Project
 
