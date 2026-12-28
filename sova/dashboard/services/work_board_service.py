@@ -45,10 +45,18 @@ from sova.roles.dispatcher import BUILTIN_ROLE_NAMES, get_role
 from sova.supervisor.dependency_graph import GRAPH_CACHE_TTL, withholds_launch
 from sova.supervisor.labels import is_epic
 from sova.supervisor.queue_maintenance import prune_closed
-from sova.supervisor.suitability import assess_suitability, unblock_count, unsatisfied_dependencies
+from sova.supervisor.suitability import (
+    CROSS_REPO_BLOCKER,
+    Suitability,
+    assess_suitability,
+    issue_lane,
+    lane_payload,
+    suitability_payload,
+    unblock_count,
+    unsatisfied_dependencies,
+)
 from sova.utils.logging import get_logger
 from sova.work.state import (
-    YOURS_MODES,
     WorkItemState,
     WorkStage,
     stage_color,
@@ -312,11 +320,19 @@ def _issue_entry(
         "priority": priority,
         "start": start_action(state, number),
         "owner": "",  # the other login(s) owning the entry (#1594), a note; always present for board.js and drawer.js
+        **lane_payload(None),
     }
 
 
 def _item_mode(item: dict) -> str | None:
+    # A human lane can come from the graph's state while the queue's cached state still lags it.
+    if item.get("lane") == "human":
+        return "human"
     return (item.get("suitability") or {}).get("mode")
+
+
+def _item_label_mode(item: dict) -> str | None:
+    return (item.get("label_suitability") or {}).get("mode")
 
 
 def _item_run_status(item: dict) -> str | None:
@@ -354,20 +370,23 @@ def _withhold_launches(entry: dict, mode: str | None) -> None:
 
 
 def _withhold_with_command(entry: dict, mode: str | None, stage: WorkStage | None) -> None:
-    """Withhold *mode*'s launches and, where that removes ``start``, put the session command in its place.
+    """Withhold *mode*'s launches and, where that removes an interactive issue's ``start``, put its session command
+    in its place.
 
     A Running entry gets none here: only an idle one offers the command (``_stage_details()``).
     """
     had_start = entry["start"]
     _withhold_launches(entry, mode)
     if had_start and not entry["start"] and stage is not WorkStage.RUNNING:
-        entry.update(_session_command(mode, entry["number"], entry.get("jira_key") or ""))
+        entry.update(_session_command(entry["lane"], entry["number"], entry.get("jira_key") or ""))
 
 
 def _item_extras(item: dict) -> dict:
     """What a work item adds to its entry: agent fit, the issue's creation time, its open PR, last run and actions."""
     return {
         "mode": _item_mode(item),
+        "lane": item.get("lane"),
+        "lane_label": item.get("lane_label"),
         "created_at": item.get("created_at") or None,
         "pr": _pr_summary(item),
         "last_run": _last_run_summary(item),
@@ -455,7 +474,17 @@ def _last_run_summary(item: dict) -> dict | None:
     }
 
 
-def _fallback_entry(number: int, graph: DependencyGraph | None, stage: WorkStage) -> dict:
+def _classify_both(task: Task, graph: DependencyGraph | None) -> tuple[Suitability, Suitability]:
+    """The task's classification with its dependencies, and from its labels alone."""
+    return assess_suitability(task, graph), assess_suitability(task, consider_dependencies=False)
+
+
+def _fallback_entry(
+    number: int,
+    graph: DependencyGraph | None,
+    stage: WorkStage,
+    classified: tuple[Suitability, Suitability] | None = None,
+) -> dict:
     """An entry for an issue the work items lack (closed, deleted or outside the open list), never raising."""
     task = graph.get_task(number) if graph is not None else None
     if task is None:
@@ -463,8 +492,10 @@ def _fallback_entry(number: int, graph: DependencyGraph | None, stage: WorkStage
     entry = _issue_entry(
         number, title=task.title, url=task.url, stage=stage, state=task.state.value, priority=task.priority.value
     )
-    mode = assess_suitability(task, graph).mode.value
+    suitability, by_label = classified if classified is not None else _classify_both(task, graph)
+    mode = suitability.mode.value
     entry.update(assignees=list(task.assignees), jira_key=task.metadata.get("key", ""), mode=mode)
+    entry.update(lane_payload(issue_lane(task, by_label)))
     _withhold_with_command(entry, mode, stage)
     return entry
 
@@ -599,30 +630,35 @@ def _retry_allowed(item: dict, role: str) -> bool:
     return not accepted or item.get("state") in accepted
 
 
-def _reason_for_yours(item: dict) -> dict:
-    """The label or local record that put an issue in the user's own work, as the classifier reported it."""
-    mode = _item_mode(item) or ""
-    if item.get("state") == WorkItemState.HUMAN_ONLY and mode not in YOURS_MODES:
+def _reason_no_agent(item: dict, stage: WorkStage) -> dict:
+    """The label or local record that put an issue in a lane group or Not sorted, as the classifier reported it.
+
+    Read from the classification without dependencies: a blocked issue's other one names its blockers instead.
+    """
+    mode = _item_label_mode(item) or ""
+    if stage is WorkStage.HUMAN and mode != "human":
+        # The state alone put it here, as a Jira status mapped to human_only does.
         return {"reason": "human_only", "reason_source": "state"}
-    reasons = (item.get("suitability") or {}).get("reasons") or []
+    reasons = (item.get("label_suitability") or {}).get("reasons") or []
     if reasons:
         first = reasons[0]
         return {"reason": str(first.get("value", mode)), "reason_source": str(first.get("source", ""))}
     return {"reason": mode, "reason_source": "suitability"}
 
 
-def _session_command(mode: str | None, number: int | str | None, jira_key: str = "") -> dict:
+def _session_command(lane: str | None, number: int | str | None, jira_key: str = "") -> dict:
     """An interactive issue's ``session_command`` (the full workflow with a person in it), else nothing to add.
 
-    A Jira issue is named by its full key: a bare number would be read as a GitHub issue of the terminal's repository.
+    By the lane, not the mode, so an issue an open dependency blocks keeps the command. A Jira issue is named by its
+    full key: a bare number would be read as a GitHub issue of the terminal's repository.
     """
-    if mode != "interactive":
+    if lane != "interactive":
         return {}
     return {"session_command": f'claude "/develop-full {jira_key or number}"'}
 
 
 def _item_session_command(item: dict) -> dict:
-    return _session_command(_item_mode(item), item.get("issue_number", ""), item.get("jira_key") or "")
+    return _session_command(item.get("lane"), item.get("issue_number", ""), item.get("jira_key") or "")
 
 
 def _running_details(item: dict, runs: dict[str, dict]) -> dict:
@@ -1127,6 +1163,7 @@ def _chain_issue(issue: int, group: set[int], graph: DependencyGraph, stages: di
         "priority": task.priority.value if task is not None else "",
         "stage": stages[issue].value if issue in stages else None,
         "depends_on": sorted(graph.get_dependencies(issue) & group),
+        **lane_payload(issue_lane(task) if task is not None else None),
     }
 
 
@@ -1181,10 +1218,10 @@ def _milestones(graph: DependencyGraph, *, running: set[int], open_prs: set[int]
 # Columns ---------------------------------------------------------------------
 
 # Where each stage's entries sit in the payload, which column shows them, and how a stage shown inside another
-# stage's column is drawn there. Needs you holds two more stages, so the board is five columns and fits a desktop
-# window without scrolling sideways: "In review" as an open section under its cards (GROUP_SECTION; on a phone,
-# where the board shows one stage per screen, the page gives it a screen of its own) and "Your own work" as a
-# collapsed group (GROUP_COLLAPSED). Blocked issues have no column (they show in the chains).
+# stage's column is drawn there. Needs you holds four more stages, so the board is five columns and fits a desktop
+# window without scrolling sideways: "In review" and "Interactive" as open sections under its cards (GROUP_SECTION; on
+# a phone, where the board shows one stage per screen, the page gives each a screen of its own), "Human only" and "Not
+# sorted" as collapsed groups (GROUP_COLLAPSED). Blocked issues have no column (they show in the chains).
 GROUP_SECTION = "section"
 GROUP_COLLAPSED = "collapsed"
 _STAGE_LAYOUT: dict[WorkStage, tuple[str, WorkStage | None, str | None]] = {
@@ -1193,7 +1230,9 @@ _STAGE_LAYOUT: dict[WorkStage, tuple[str, WorkStage | None, str | None]] = {
     WorkStage.RUNNING: ("running", WorkStage.RUNNING, None),
     WorkStage.REVIEW: ("review", WorkStage.NEEDS, GROUP_SECTION),
     WorkStage.NEEDS: ("needs", WorkStage.NEEDS, None),
-    WorkStage.YOURS: ("yours", WorkStage.NEEDS, GROUP_COLLAPSED),
+    WorkStage.INTERACTIVE: ("interactive", WorkStage.NEEDS, GROUP_SECTION),
+    WorkStage.HUMAN: ("human", WorkStage.NEEDS, GROUP_COLLAPSED),
+    WorkStage.UNSORTED: ("unsorted", WorkStage.NEEDS, GROUP_COLLAPSED),
     WorkStage.BLOCKED: ("blocked", None, None),
     WorkStage.DONE: ("done_today", WorkStage.DONE, None),
 }
@@ -1207,34 +1246,69 @@ _STAGE_HELP: dict[WorkStage, str] = {
         "Review threads show findings."
     ),
     WorkStage.NEEDS: "A decision or retry needs you, including merge-ready PRs and failed runs.",
-    WorkStage.YOURS: "Issues marked for human or interactive work.",
+    WorkStage.INTERACTIVE: "Issues that need you in the session with the agent. One that waits for another names it.",
+    WorkStage.HUMAN: "Issues only a person can finish.",
+    WorkStage.UNSORTED: (
+        "Epics, and issues with no suitability label yet. Triage gives an issue one. "
+        "One that waits for another names it."
+    ),
     WorkStage.BLOCKED: "Issues waiting on another issue.",
     WorkStage.DONE: "Issues with a PR merged today.",
 }
 
 
-def _columns() -> list[dict]:
+def _columns(*, show_unsorted: bool) -> list[dict]:
     """Every stage in board order, with its label, color token, payload key and the column that shows it.
 
     A stage whose ``column`` is another stage is drawn inside that column as its ``group`` says: an open
     ``section`` under the column's own cards, or a ``collapsed`` group. A ``column`` of ``None`` means the board
-    has no column for it. The page draws from this list and keeps no stage table of its own.
+    has no column for it: always for ``blocked``, and for ``unsorted`` without *show_unsorted* (it has no card to
+    show). Its label and color stay in the list for the chains, which can still hold such an issue in the Mine view.
+    The page draws from this list and keeps no stage table of its own.
     """
-    return [
-        {
-            "stage": stage.value,
-            "label": stage_label(stage),
-            "color": stage_color(stage),
-            "description": _STAGE_HELP[stage],
-            "entries": _STAGE_LAYOUT[stage][0],
-            "column": column.value if (column := _STAGE_LAYOUT[stage][1]) is not None else None,
-            "group": _STAGE_LAYOUT[stage][2],
-        }
-        for stage in WorkStage
-    ]
+    columns = []
+    for stage in WorkStage:
+        entries, column, group = _STAGE_LAYOUT[stage]
+        if stage is WorkStage.UNSORTED and not show_unsorted:
+            column = group = None
+        columns.append(
+            {
+                "stage": stage.value,
+                "label": stage_label(stage),
+                "color": stage_color(stage),
+                "description": _STAGE_HELP[stage],
+                "entries": entries,
+                "column": column.value if column is not None else None,
+                "group": group,
+            }
+        )
+    return columns
 
 
 # Board -----------------------------------------------------------------------
+
+
+def _up_next_entry(entry: dict, graph: DependencyGraph) -> dict:
+    """The card payload of one ranked issue."""
+    number = entry["id"]
+    task = graph.get_task(number)
+    return {
+        **_issue_entry(
+            number,
+            title=entry["title"],
+            url=entry["url"],
+            stage=WorkStage.NEXT,
+            state=entry["state"],
+            priority=entry["priority"],
+        ),
+        "rank": entry["rank"],
+        "milestone": entry["milestone"],
+        "assignees": list(task.assignees) if task is not None else [],
+        "jira_key": task.metadata.get("key", "") if task is not None else "",
+        "unblocks": unblock_count(number, graph),
+        "why": entry["why"],
+        **lane_payload(issue_lane(task) if task is not None else None),
+    }
 
 
 def _up_next(
@@ -1269,28 +1343,7 @@ def _up_next(
             ):
                 continue
         entries.append(entry)
-    shown = []
-    for entry in entries[:UP_NEXT_LIMIT]:
-        number = entry["id"]
-        task = graph.get_task(number)
-        shown.append(
-            {
-                **_issue_entry(
-                    number,
-                    title=entry["title"],
-                    url=entry["url"],
-                    stage=WorkStage.NEXT,
-                    state=entry["state"],
-                    priority=entry["priority"],
-                ),
-                "rank": entry["rank"],
-                "milestone": entry["milestone"],
-                "assignees": list(task.assignees) if task is not None else [],
-                "jira_key": task.metadata.get("key", "") if task is not None else "",
-                "unblocks": unblock_count(number, graph),
-                "why": entry["why"],
-            }
-        )
+    shown = [_up_next_entry(entry, graph) for entry in entries[:UP_NEXT_LIMIT]]
     return shown, max(0, len(entries) - UP_NEXT_LIMIT)
 
 
@@ -1322,21 +1375,38 @@ def _needs_details(item: dict) -> dict:
     return {**details, **_item_session_command(item)} if kind in ("spec", "failed_run") else details
 
 
+def _blockers(item: dict) -> dict:
+    """An entry's ``blocked_by`` issue numbers, and ``external_blockers`` when another repository's issue holds it."""
+    suitability = item.get("suitability") or {}
+    prefix = f"{CROSS_REPO_BLOCKER} "
+    external = [
+        str(reason["value"]).removeprefix(prefix)
+        for reason in suitability.get("reasons") or []
+        if str(reason.get("value", "")).startswith(prefix)
+    ]
+    found: dict = {"blocked_by": suitability.get("blocked_by", [])}
+    if external:
+        found["external_blockers"] = external
+    return found
+
+
 def _stage_details(item: dict, stage: WorkStage, runs: dict[str, dict]) -> dict:
-    """The fields a column adds to an item's entry (``running``, ``review``, ``needs``, ``yours``, ``blocked``)."""
+    """The fields a column adds to an item's entry, none for a stage whose cards show nothing more."""
     if stage is WorkStage.RUNNING:
         details = _running_details(item, runs)
-        # In progress with no agent on it: the state's Resume is withheld from an interactive issue.
+        # In progress with no agent on it: the state's Resume is withheld from an interactive or blocked issue.
         idle = item.get("state") == WorkItemState.IN_PROGRESS and not details["run_id"]
         return {**details, **_item_session_command(item)} if idle else details
     if stage is WorkStage.REVIEW:
         return _review_details(item)
     if stage is WorkStage.NEEDS:
         return _needs_details(item)
-    if stage is WorkStage.YOURS:
-        return {**_reason_for_yours(item), **_item_session_command(item)}
+    if stage in (WorkStage.INTERACTIVE, WorkStage.UNSORTED):
+        return {**_reason_no_agent(item, stage), **_item_session_command(item), **_blockers(item)}
+    if stage is WorkStage.HUMAN:
+        return _reason_no_agent(item, stage)
     if stage is WorkStage.BLOCKED:
-        return {"blocked_by": (item.get("suitability") or {}).get("blocked_by", [])}
+        return _blockers(item)
     return {}
 
 
@@ -1352,6 +1422,7 @@ def _classify_items(items: list[dict], queue_set: set[int], runs: dict[str, dict
             _item_run_status(item),
             queued=number in queue_set,
             active_run=bool(active and active.get("status") == "running"),
+            label_mode=_item_label_mode(item),
         )
         entry = _item_entry(item, stage)
         entry.update(_stage_details(item, stage, runs))
@@ -1368,24 +1439,36 @@ def _classify_queue_fallbacks(
 ) -> None:
     """Give each queued issue the work items lack the stage the graph's state puts it in, and its column.
 
-    The stage comes from ``work_stage()`` like every other issue, so a queued issue the graph shows in progress
-    or human-only lands in ``running`` or ``yours`` instead of ``queued``. An issue in the ``done`` stage has no
-    column here (``done_today`` is the only place a finished issue is shown).
+    The stage comes from ``work_stage()`` like every other issue, so a queued issue the graph shows in progress or
+    human-only lands in ``running`` or ``human`` instead of ``queued``. One whose mode is ``blocked`` stays in
+    ``queued`` unless its labels alone make it interactive or leave it unlabeled (``interactive``, ``unsorted``), since
+    the ``blocked`` stage has no column to show it in. An issue in the ``done`` stage has no column here
+    (``done_today`` is the only place a finished issue is shown).
     """
     for issue in queue:
         if issue in board.stage_of:
             continue
         task = graph.get_task(issue)
         state = task.state.value if task is not None else ""
+        classified = _classify_both(task, graph) if task is not None else None
+        suitability, by_label = map(suitability_payload, classified) if classified is not None else ({}, {})
+        mode = suitability.get("mode")
         active = runs.get(f"issue:{issue}")
         stage = work_stage(
-            state, None, None, queued=True, active_run=bool(active and active.get("status") == "running")
+            state,
+            None if mode == "blocked" else mode,
+            None,
+            queued=True,
+            active_run=bool(active and active.get("status") == "running"),
+            label_mode=by_label.get("mode"),
         )
-        entry = _fallback_entry(issue, graph, stage)
+        entry = _fallback_entry(issue, graph, stage, classified)
         item = {
             "issue_number": issue,
             "state": state,
-            "suitability": {"mode": entry.get("mode")},
+            "suitability": suitability,
+            "label_suitability": by_label,
+            "lane": entry["lane"],
             "jira_key": entry.get("jira_key"),
         }
         entry.update(_stage_details(item, stage, runs))
@@ -1479,6 +1562,7 @@ async def search_issues(project_dir: Path | None, query: str, limit: int = SEARC
         entry.pop("stage", None)
         entry["jira_key"] = task.metadata.get("key", "")
         mode = entry["mode"] = assess_suitability(task, graph).mode.value
+        entry.update(lane_payload(issue_lane(task)))
         if mode in _NO_START_MODES:
             entry["start"] = None
         entry["actions"] = [entry["start"]] if entry["start"] else []
@@ -1492,11 +1576,12 @@ async def build_board(
     project_dir: Path | None, milestone: str = "", *, owner: str = "all", now: datetime | None = None
 ) -> dict:
     """The Work board: ``{stages, columns, agents, api_health, milestones, up_next, more_ready, queued, queue_order,
-    running, other_runs, review, needs, yours, blocked, done_today, chains, other_blocked, hidden, unavailable}``.
+    running, other_runs, review, needs, interactive, human, unsorted, blocked, done_today, chains, other_blocked,
+    hidden, unavailable}``.
 
-    Every entry carries ``depends_on`` and ``dependents`` (open, non-epic issue numbers) and its ``milestone``;
-    work-item entries add ``mode``, ``pr`` and ``last_run``. Running and needs entries carry the ``run_id`` their
-    buttons act on.
+    Every entry carries ``depends_on`` and ``dependents`` (open, non-epic issue numbers), its ``milestone`` and its
+    ``lane``; work-item entries add ``mode``, ``pr`` and ``last_run``. Running and needs entries carry the ``run_id``
+    their buttons act on.
 
     ``queue_order`` is the whole saved queue (closed issues pruned), including a queued issue that sits in another
     column, so a card's Move up and Move down read its place in the order the move acts on.
@@ -1592,7 +1677,9 @@ async def build_board(
         *columns[WorkStage.RUNNING],
         *columns[WorkStage.REVIEW],
         *columns[WorkStage.NEEDS],
-        *columns[WorkStage.YOURS],
+        *columns[WorkStage.INTERACTIVE],
+        *columns[WorkStage.HUMAN],
+        *columns[WorkStage.UNSORTED],
         *columns[WorkStage.BLOCKED],
         *(done_today or []),
         *({"number": _parse_issue_number(run.get("issue_number")), **run} for run in other_runs),
@@ -1620,7 +1707,9 @@ async def build_board(
 
     return {
         "stages": [stage.value for stage in WorkStage],
-        "columns": _columns(),
+        "columns": _columns(
+            show_unsorted=any(owner != "mine" or entry["mine"] for entry in columns[WorkStage.UNSORTED])
+        ),
         "agents": {"running": items_data.get("agents_running"), "limit": items_data.get("max_concurrent")},
         "api_health": items_data.get("api_health") or {"status": "ok"},
         # Age of the graph the board ranked from and whether its refresh failed, so the client can say it is old.
@@ -1636,7 +1725,9 @@ async def build_board(
         "other_runs": other_runs,
         "review": columns[WorkStage.REVIEW],
         "needs": columns[WorkStage.NEEDS],
-        "yours": columns[WorkStage.YOURS],
+        "interactive": columns[WorkStage.INTERACTIVE],
+        "human": columns[WorkStage.HUMAN],
+        "unsorted": columns[WorkStage.UNSORTED],
         "blocked": columns[WorkStage.BLOCKED],
         "done_today": done_today or [],
         "chains": chains,

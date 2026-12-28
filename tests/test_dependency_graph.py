@@ -2609,6 +2609,69 @@ class TestNodeSuitabilityField:
         assert node["suitability"]["eligible"] is True
 
 
+class TestNodeLane:
+    """A node carries the issue's lane, the one its Work board entry carries (issue #1798)."""
+
+    _DEPENDS_ON_1 = "## Dependencies\n- #1\n"
+
+    def test_a_closed_node_has_no_lane(self) -> None:
+        task = _task(1, labels=["agent:ready"], state=TaskState.DONE)
+        node = DependencyGraph([task]).to_dict()["nodes"][0]
+
+        assert (node["lane"], node["lane_label"]) == (None, None)
+
+    @pytest.mark.usefixtures("reset_db_rows")
+    async def test_the_node_and_the_board_entry_agree(self) -> None:
+        """Both read the graph's own task, so a queue listing with older labels cannot give the board another lane."""
+        from sova.dashboard.services import work_board_service, work_item_service
+
+        labels = {
+            1: ["agent:ready"],
+            2: ["agent:ready"],
+            3: ["agent:interactive-recommended"],
+            4: ["agent:human-only"],
+            5: ["agent:on-hold", "agent:interactive-recommended"],
+            6: ["type: epic", "agent:ready"],
+            7: [],
+        }
+        tasks = [
+            _task(n, labels=names, state=TaskState.TRIAGED, body="" if n == 1 else self._DEPENDS_ON_1)
+            for n, names in labels.items()
+        ]
+        graph = DependencyGraph(tasks)
+        queue = [{"issue": str(n), "title": "", "state": "triaged", "labels": [], "priority": 0} for n in labels]
+        fetched = (queue, [], [], {"agents": [], "completed": []})
+        with (
+            patch.object(work_item_service, "_fetch_all_sources", AsyncMock(return_value=fetched)),
+            patch.object(work_item_service, "fetch_sova_verdicts", AsyncMock(return_value={})),
+            patch.object(work_item_service, "_load_graph_or_none", AsyncMock(return_value=graph)),
+            patch.object(work_board_service, "load_ranking_graph", AsyncMock(return_value=graph)),
+            patch.object(work_board_service, "board_exclusions", AsyncMock(return_value=(set(), set(), {}))),
+            patch.object(work_board_service, "load_task_queue", AsyncMock(return_value=[])),
+            patch.object(work_board_service, "load_hidden_issues", AsyncMock(return_value=[])),
+            patch.object(work_board_service, "_active_runs", AsyncMock(return_value={})),
+            patch.object(work_board_service, "_done_today", AsyncMock(return_value=[])),
+        ):
+            board = await work_board_service.build_board(Path("/tmp/lane-test-project"))
+
+        on_board = {
+            entry["number"]: (entry["lane"], entry["lane_label"])
+            for column in board["columns"]
+            for entry in board[column["entries"]]
+        }
+        on_graph = {node["id"]: (node["lane"], node["lane_label"]) for node in graph.to_dict()["nodes"]}
+        assert on_board == on_graph
+        assert on_graph == {
+            1: ("autonomous", "SOVA work"),
+            2: ("autonomous", "SOVA work"),
+            3: ("interactive", "Interactive"),
+            4: ("human", "Human only"),
+            5: (None, None),
+            6: (None, None),
+            7: (None, None),
+        }
+
+
 class TestNodeActionsFollowMode:
     """The drawer's actions are decided server-side from the real classifier verdict (issue #1233)."""
 

@@ -28,6 +28,7 @@ from sova.adapters.priority import Priority
 from sova.config.models import ProjectConfig
 from sova.dashboard.services import action_registry, work_board_service
 from sova.supervisor.dependency_graph import DependencyGraph
+from sova.work.display import LANE_LABELS
 from sova.work.state import WorkItemState, WorkStage, get_actions, stage_color, stage_label
 from tests.conftest import DASHBOARD_DIR, csrf_request_headers
 from tests.core_js import NODE_CORE_JS_READER
@@ -271,6 +272,7 @@ class TestPage:
 
 
 def _item(number: int, state: str, **extra: object) -> dict:
+    label_mode = str(extra.get("label_mode") or extra.get("mode", "autonomous"))
     return {
         "issue_number": str(number),
         "pr_number": extra.get("pr_number"),
@@ -279,7 +281,15 @@ def _item(number: int, state: str, **extra: object) -> dict:
         "state": state,
         "issue_priority": "medium",
         "last_run": extra.get("last_run"),
-        "suitability": {"mode": extra.get("mode", "autonomous"), "reasons": extra.get("reasons", []), "blocked_by": []},
+        "suitability": {
+            "mode": extra.get("mode", "autonomous"),
+            "reasons": extra.get("reasons", []),
+            "blocked_by": extra.get("blocked_by", []),
+        },
+        # The classification without dependencies: the same one unless an open dependency makes the mode `blocked`.
+        "label_suitability": {"mode": label_mode, "reasons": extra.get("reasons", [])},
+        "lane": label_mode if label_mode in LANE_LABELS else None,
+        "lane_label": LANE_LABELS.get(label_mode),
         "pr_details": extra.get("pr_details"),
         "running_agent": extra.get("running_agent"),
         "created_at": extra.get("created_at", ""),
@@ -514,22 +524,23 @@ class TestColumns:
 
         assert board["queue_order"] == [3, 1, 2]
 
-    async def test_your_own_work_sits_in_needs_you_and_blocked_has_no_column(self) -> None:
+    async def test_an_empty_board_keeps_the_lanes_but_not_not_sorted_and_blocked_has_no_column(self) -> None:
         board = await _build([], [])
         placement = {c["stage"]: c["column"] for c in board["columns"]}
 
-        assert placement["yours"] == "needs"
+        assert placement["interactive"] == placement["human"] == "needs"
+        assert placement["unsorted"] is None
         assert placement["blocked"] is None
         assert all(placement[s] == s for s in ("next", "queued", "running", "needs", "done"))
 
-    async def test_in_review_is_an_open_section_of_needs_you_so_the_board_is_five_columns(self) -> None:
-        """Five columns fit a desktop window; the page draws In review under Needs you's cards, never collapsed."""
-        board = await _build([], [])
+    async def test_in_review_and_interactive_are_open_sections_so_the_board_is_five_columns(self) -> None:
+        """Five columns fit a desktop window; the page draws both sections under Needs you's cards, never collapsed."""
+        board = await _build([_item(1, "backlog", mode="unclassified")], [_task(1)])
         by_stage = {c["stage"]: c for c in board["columns"]}
 
-        assert by_stage["review"]["column"] == "needs"
-        assert by_stage["review"]["group"] == "section"
-        assert by_stage["yours"]["group"] == "collapsed"
+        assert by_stage["review"]["column"] == by_stage["interactive"]["column"] == "needs"
+        assert by_stage["review"]["group"] == by_stage["interactive"]["group"] == "section"
+        assert by_stage["human"]["group"] == by_stage["unsorted"]["group"] == "collapsed"
         assert [c["stage"] for c in board["columns"] if c["column"] == c["stage"]] == [
             "next",
             "queued",
@@ -672,9 +683,9 @@ class TestEntryFields:
         reasons = [{"source": "label", "value": "agent:interactive-recommended"}]
         board = await _build([_item(7, "triaged", mode="interactive", reasons=reasons)], [_task(7)])
 
-        yours = board["yours"][0]
-        assert yours["reason"] == "agent:interactive-recommended"
-        assert yours["session_command"] == 'claude "/develop-full 7"'
+        entry = board["interactive"][0]
+        assert entry["reason"] == "agent:interactive-recommended"
+        assert entry["session_command"] == 'claude "/develop-full 7"'
 
     async def test_the_board_names_its_milestones_and_agent_slots(self) -> None:
         board = await _build([], [_task(1, milestone="M1"), _task(2, milestone="M2"), _task(3)])
@@ -985,7 +996,8 @@ if (scenario === 'start-no-slot') {
     number: 7, rank: 1, milestone: 'A very long milestone name', state_label: 'A long state', state_color: 'gray' };
   out.longChip = board.cardParts(longEntry, 'next').body;
 } else if (scenario === 'board-sections') {
-  // In review is a section of the Needs you column at 768 px and wider, and a stage of its own on a phone.
+  // In review and Interactive are sections of the Needs you column at 768 px and wider, and stages of their own on a
+  // phone.
   let phone = false;
   // Each query's change listener is kept, so the test crosses 768 px the way a browser does: by firing it.
   const listeners = {};
@@ -1022,12 +1034,15 @@ if (scenario === 'start-no-slot') {
         { stage: 'review', column: 'needs', group: 'section', label: 'In review', color: 'purple', entries: 'review',
           description: 'Open PRs' },
         { stage: 'needs', column: 'needs', group: null, label: 'Needs you', color: 'peach', entries: 'needs' },
-        { stage: 'yours', column: 'needs', group: 'collapsed', label: 'Your own work', color: 'gray',
-          entries: 'yours' },
+        { stage: 'interactive', column: 'needs', group: 'section', label: 'Interactive', color: 'teal',
+          entries: 'interactive' },
+        { stage: 'human', column: 'needs', group: 'collapsed', label: 'Human only', color: 'gray', entries: 'human' },
+        { stage: 'unsorted', column: null, group: null, label: 'Not sorted', color: 'gray', entries: 'unsorted' },
         { stage: 'blocked', column: null, group: null, label: 'Blocked', color: 'gray', entries: 'blocked' },
       ],
       running: [], other_runs: [], review: [{ number: 11, title: 'Eleven', pr_number: 3 }],
-      needs: [{ number: 12, title: 'Twelve', kind: 'spec' }], yours: [{ number: 13, title: 'Thirteen' }],
+      needs: [{ number: 12, title: 'Twelve', kind: 'spec' }], human: [{ number: 13, title: 'Thirteen' }],
+      interactive: [{ number: 15, title: 'Fifteen' }], unsorted: [],
       blocked: [{ number: 14, title: 'Fourteen' }], agents: { running: 0, limit: 2 },
     }],
     'GET /api/work/actions': [200, { actions: [] }],
@@ -1413,6 +1428,7 @@ if (scenario === 'start-no-slot') {
   const drawer = await work('drawer');
   drawer.init();
   await board.loadBoard();
+  out.board = els['work-board'].innerHTML;
   for (const number of JSON.parse(process.env.NUMBERS)) {
     selection.select(number);
     out[number] = html;
@@ -1761,7 +1777,7 @@ if (scenario === 'start-no-slot') {
   globalThis.setInterval = (fn, ms) => { timers.push(['interval', ms]); return realSetInterval(() => {}, 1e9); };
   routes = {
     'GET /api/work/board': [200, {
-      columns: [], stages: [], agents: {}, up_next: [], queued: [], needs: [], yours: [],
+      columns: [], stages: [], agents: {}, up_next: [], queued: [], needs: [], interactive: [],
     }],
     'GET /api/work/actions': [200, { actions: [] }],
   };
@@ -1872,7 +1888,7 @@ if (scenario === 'start-no-slot') {
   let graph = null;
   const good = {
     columns: [{ stage: 'next', column: 'next', label: 'Up next', color: 'blue', entries: 'up_next' }],
-    up_next: [{ number: 5, title: 'Five' }], queued: [], needs: [], yours: [], agents: {},
+    up_next: [{ number: 5, title: 'Five' }], queued: [], needs: [], interactive: [], agents: {},
   };
   let mode = 'fail';
   let boardFetches = 0;
@@ -2176,12 +2192,12 @@ if (scenario === 'start-no-slot') {
         { stage: 'queued', column: 'queued', label: 'Queued', color: 'gray', entries: 'queued' },
         { stage: 'running', column: 'running', label: 'Running', color: 'yellow', entries: 'running' },
         { stage: 'done', column: 'done', label: 'Done today', color: 'green', entries: 'done_today' },
-        { stage: 'yours', column: 'done', label: 'Your own work', color: 'purple', entries: 'yours' },
+        { stage: 'human', column: 'done', label: 'Human only', color: 'purple', entries: 'human' },
       ],
       up_next: [{ number: 5, title: 'Five', rank: 1, actions: [],
         start: { label: 'Develop', handler: 'start_agent', handler_args: { role: 'developer' } } }],
       queued: [], running: [], other_runs: [{ run_id: 9, role: 'planner' }], done_today: [{ number: 6, title: 'Six' }],
-      yours: [{ number: 7, title: 'Seven' }], agents: { running: 1, limit: 4 },
+      human: [{ number: 7, title: 'Seven' }], agents: { running: 1, limit: 4 },
     }],
     'GET /api/work/actions': [200, { actions: [] }],
   };
@@ -2414,9 +2430,10 @@ class TestCardFacts:
 
 
 class TestBoardSections:
-    """In review sits under Needs you on a desktop (five columns fit the window) and is its own stage on a phone."""
+    """In review and Interactive sit under Needs you on a desktop (five columns fit the window) and are stages of
+    their own on a phone."""
 
-    def test_at_desktop_width_in_review_is_a_section_of_needs_you(self, tmp_path: Path) -> None:
+    def test_at_desktop_width_in_review_and_interactive_are_sections_of_needs_you(self, tmp_path: Path) -> None:
         out = _run_node(tmp_path, "board-sections")
 
         assert out["desktopColumns"] == ["running", "needs"]
@@ -2428,25 +2445,29 @@ class TestBoardSections:
         assert "In review" in open_part
         assert "#11" in open_part, "an open section shows its cards with no toggle to click"
         assert toggle, "the collapsed group stays"
-        assert "Your own work" in rest, "after the section"
+        interactive = open_part.split('data-stage-section="interactive"', 1)[1]
+        assert "#15" in interactive, "Interactive is open too, after In review"
+        assert "Human only" in rest, "after the sections"
+        assert "Not sorted" not in out["desktopBoard"], "a stage the server gives no column is not drawn"
         assert "#13" not in out["desktopBoard"], "and stays collapsed"
         assert "#14" not in out["desktopBoard"], "a stage with no column draws nothing"
 
-    def test_on_a_phone_in_review_is_a_stage_of_its_own(self, tmp_path: Path) -> None:
+    def test_on_a_phone_in_review_and_interactive_are_stages_of_their_own(self, tmp_path: Path) -> None:
         """Crossing 768 px redraws the board through the media query's change listener, both ways."""
         out = _run_node(tmp_path, "board-sections")
 
-        assert out["phoneColumns"] == ["running", "review", "needs"]
-        assert out["phoneChips"] == ["running", "review", "needs"]
+        assert out["phoneColumns"] == ["running", "review", "needs", "interactive"]
+        assert out["phoneChips"] == ["running", "review", "needs", "interactive"]
         assert "data-stage-section" not in out["phoneBoard"]
         assert out["backToDesktopColumns"] == ["running", "needs"]
         assert 'data-stage-section="review"' in out["backToDesktopBoard"]
 
-    def test_a_review_card_is_drawn_once_in_either_layout(self, tmp_path: Path) -> None:
+    def test_a_section_card_is_drawn_once_in_either_layout(self, tmp_path: Path) -> None:
         out = _run_node(tmp_path, "board-sections")
 
         for key in ("desktopBoard", "phoneBoard", "backToDesktopBoard"):
             assert out[key].count("#11<") == 1, key
+            assert out[key].count("#15<") == 1, key
 
     def test_the_board_track_fits_five_columns_on_a_desktop(self) -> None:
         css = (_STATIC / "style.css").read_text(encoding="utf-8")
@@ -2669,6 +2690,54 @@ class TestDrawerLaunchesByMode:
             assert "View log</button>" in out[number], number
         for number in ("8", "9"):
             assert "Retry</button>" in out[number], "an in-progress issue accepts the developer again"
+
+
+class TestBlockerNote:
+    async def test_the_card_and_the_drawer_name_what_an_interactive_issue_waits_for(self, tmp_path: Path) -> None:
+        reasons = [{"source": "label", "value": "agent:interactive-recommended"}]
+        items = [
+            _item(1, "triaged", mode="blocked", label_mode="interactive", reasons=reasons, blocked_by=[12, 15]),
+            _item(2, "triaged", mode="interactive", reasons=reasons),
+        ]
+        payload = await _build(items, [_task(1), _task(2)])
+        env = {"BOARD_JSON": json.dumps(payload), "NUMBERS": "[1, 2]"}
+
+        out = _run_node(tmp_path, "drawer-modes", env)
+
+        assert out["board"].count("Work waits for") == 1
+        assert ">Work waits for #12, #15</span>" in out["board"]
+        assert "Agents skip it: agent:interactive-recommended. Work waits for #12, #15." in out["1"]
+        assert "Work waits for" not in out["2"], "nothing open blocks it any more"
+        for number in ("1", "2"):
+            assert "Lane</dt>" in out[number]
+            assert out[number].count("Copy session command") == 1, number
+
+    async def test_a_blocker_in_another_repository_is_named(self, tmp_path: Path) -> None:
+        reasons = [{"source": "graph", "value": "cross-repo blocker other/repo#2"}]
+        items = [_item(1, "triaged", mode="blocked", label_mode="interactive", reasons=reasons)]
+        env = {"BOARD_JSON": json.dumps(await _build(items, [_task(1)])), "NUMBERS": "[1]"}
+
+        out = _run_node(tmp_path, "drawer-modes", env)
+
+        assert ">Work waits for other/repo#2</span>" in out["board"]
+        assert ">other/repo#2</p>" in out["1"]
+        assert "Nothing open." not in out["1"]
+
+    async def test_a_waiting_unlabeled_issue_offers_triage_and_an_epic_does_not(self, tmp_path: Path) -> None:
+        items = [
+            _item(1, "triaged", mode="blocked", label_mode="unclassified", blocked_by=[12]),
+            _item(2, "triaged", mode="epic"),
+        ]
+        payload = await _build(items, [_task(1), _task(2)])
+        env = {"BOARD_JSON": json.dumps(payload), "NUMBERS": "[1, 2]"}
+
+        out = _run_node(tmp_path, "drawer-modes", env)
+
+        assert "Agents skip it: unclassified. Work waits for #12." in out["1"]
+        assert out["1"].count("Triage</button>") == 1
+        assert "Research</button>" not in out["1"], "it still waits"
+        assert "Triage</button>" not in out["2"]
+        assert "Copy session command" not in out["1"] + out["2"]
 
 
 class TestDrawerClosesOnAClickOutside:
@@ -3533,7 +3602,7 @@ class TestPhoneBoard:
             ("Queued", "0", "false"),
             ("Running", "1", "false"),
             ("Done today", "1", "false"),
-        ], "a group inside a column (Your own work) gets no chip; Running counts the run no card shows"
+        ], "a group inside a column (Human only) gets no chip; Running counts the run no card shows"
         assert {(c["action"], c["cls"]) for c in out["chips"]} == {("work-stage", "sova-stage-chip")}
         assert out["heightOnLoad"] == "300px", "the board is as tall as the stage on screen"
 

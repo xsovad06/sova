@@ -81,6 +81,11 @@ export function drawerModeBadges(node) {
   return html;
 }
 
+// The drawer's lane badge, '' for a node without a lane (an epic, a hold, no suitability label, a closed issue).
+export function drawerLaneBadge(node) {
+  return node.lane_label ? badgeHtml(`Lane: ${node.lane_label}`, { color: 'gray' }) : '';
+}
+
 // The verdict decides, so a held or blocked ticket offers no Add button; a node without one keeps the label check.
 // An already queued node keeps its "In queue" label until queue maintenance prunes it.
 export function drawerQueueHtml(node) {
@@ -99,7 +104,7 @@ export function _computeGraphKey(data) {
   // pr_state is the collapsed state (review_addressed reads awaiting_review, approved reads
   // approved_ci_green), while the PR dot and the drawer draw pr_state_color/pr_state_label from the raw
   // computed state, so the display fields are keyed too or a raw-state change would never repaint.
-  const n = (data.nodes || []).map(n => `${n.id}:${n.state}:${n.state_color||''}:${n.milestone||''}:${n.pr_state||''}:${n.pr_state_color||''}:${n.pr_state_label||''}:${n.agent_running?1:0}:${n.agent_run_id||''}:${n.agent_role||''}:${n.handoff_pending?1:0}:${n.handoff_action||''}:${n.last_run_status||''}:${n.last_run_id||''}:${n.priority||''}:${n.is_human_only?1:0}:${n.is_interactive_recommended?1:0}:${_suitabilityKey(n)}:${n.queue_position||0}`).sort().join(',');
+  const n = (data.nodes || []).map(n => `${n.id}:${n.state}:${n.state_color||''}:${n.milestone||''}:${n.pr_state||''}:${n.pr_state_color||''}:${n.pr_state_label||''}:${n.agent_running?1:0}:${n.agent_run_id||''}:${n.agent_role||''}:${n.handoff_pending?1:0}:${n.handoff_action||''}:${n.last_run_status||''}:${n.last_run_id||''}:${n.priority||''}:${n.is_human_only?1:0}:${n.is_interactive_recommended?1:0}:${_suitabilityKey(n)}:${n.lane||''}:${n.queue_position||0}`).sort().join(',');
   const e = (data.edges || []).map(e => `${e.from}:${e.to}`).sort().join(',');
   return n + '|' + e;
 }

@@ -16,6 +16,7 @@ from sova.supervisor.suitability import (
     RankedTask,
     SuitabilityMode,
     assess_suitability,
+    issue_lane,
     rank_and_count_next_tasks,
     rank_next_tasks,
     suitability_payload,
@@ -289,6 +290,44 @@ class TestAssessSuitabilityOnHold:
         task = _task(1, labels=["agent:ready", "agent:on-hold"])
         result = assess_suitability(task, DependencyGraph([task]))
         assert result.mode not in AGENT_ELIGIBLE_MODES
+
+
+class TestIssueLane:
+    @pytest.mark.parametrize("body", ["", "## Dependencies\n- #99\n"], ids=["free", "open-dependency"])
+    @pytest.mark.parametrize(
+        ("labels", "lane"),
+        [
+            pytest.param(["agent:ready"], "autonomous", id="ready"),
+            pytest.param(["agent:interactive-recommended"], "interactive", id="interactive"),
+            pytest.param(["agent:human-only"], "human", id="human-only"),
+            pytest.param([], None, id="unlabeled"),
+            pytest.param(["type: epic", "agent:ready"], None, id="labeled-epic"),
+            pytest.param(["agent:on-hold", "agent:interactive-recommended"], None, id="on-hold"),
+            pytest.param(["agent:ready", "agent:interactive-recommended"], "interactive", id="conflicting-labels"),
+        ],
+    )
+    def test_the_lane_follows_the_label_whatever_the_issue_waits_for(
+        self, labels: list[str], lane: str | None, body: str
+    ) -> None:
+        assert issue_lane(_task(1, labels=labels, body=body)) == lane
+
+    def test_a_closed_issue_has_no_lane(self) -> None:
+        assert issue_lane(_task(1, labels=["agent:ready"], state=TaskState.DONE)) is None
+
+    @pytest.mark.parametrize(
+        ("labels", "lane"),
+        [
+            pytest.param([], "human", id="unlabeled"),
+            pytest.param(["agent:ready"], "human", id="ready"),
+            pytest.param(["agent:on-hold"], "human", id="on-hold"),
+            pytest.param(["type: epic"], None, id="epic"),
+        ],
+    )
+    def test_the_human_only_state_is_the_human_lane_without_its_label(
+        self, labels: list[str], lane: str | None
+    ) -> None:
+        """A Jira status mapped to human_only sets the state and no label."""
+        assert issue_lane(_task(1, labels=labels, state=TaskState.HUMAN_ONLY)) == lane
 
 
 class TestAssessSuitabilityGraphUnavailable:

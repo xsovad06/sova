@@ -150,7 +150,9 @@ class WorkStage(StrEnum):
     RUNNING = "running"
     REVIEW = "review"
     NEEDS = "needs"
-    YOURS = "yours"
+    INTERACTIVE = "interactive"
+    HUMAN = "human"
+    UNSORTED = "unsorted"
     BLOCKED = "blocked"
     DONE = "done"
 
@@ -183,7 +185,6 @@ _NEEDS_STAGE_STATES = frozenset(
         WorkItemState.IN_REVIEW_NO_PR,
     }
 )
-YOURS_MODES = frozenset({"epic", "human", "interactive", "unclassified"})
 _FAILED_RUN_STATUS = TaskStatus.FAILED.value
 
 
@@ -194,8 +195,9 @@ def work_stage(
     *,
     queued: bool = False,
     active_run: bool = False,
+    label_mode: str | None = None,
 ) -> WorkStage:
-    """The one board stage for an issue, from its state, suitability mode and latest run status.
+    """The one board stage for an issue, from its state, suitability modes and latest run status.
 
     The single source of the board's columns, so the client keeps no stage table. An issue fitting more than
     one stage takes the first that applies:
@@ -208,8 +210,11 @@ def work_stage(
     4. ``needs``: a merge-ready PR, an exhausted review budget, a spec awaiting approval, an in-review label
        whose PR is no longer open or that has no PR and no run, or a latest run that failed (a later successful
        run replaces the latest run, so it clears this).
-    5. ``yours``: the state is human_only, or the mode is epic, human, interactive or unclassified.
-    6. ``blocked``: the mode is blocked.
+    5. not cleared for an agent: ``unsorted`` for an epic, ``human`` for the human_only state or the human mode,
+       ``interactive`` for the interactive mode, ``unsorted`` for the unclassified mode. ``label_mode``, the mode
+       with dependencies left out, counts here too: an open dependency hides neither an interactive nor an
+       unlabeled issue.
+    6. ``blocked``: the mode is blocked (a hold, or an autonomous issue with an open dependency).
     7. ``queued``: the issue is in the supervisor queue.
     8. ``next``: everything else.
 
@@ -228,8 +233,14 @@ def work_stage(
         return WorkStage.REVIEW
     if state in _NEEDS_STAGE_STATES or run_status == _FAILED_RUN_STATUS:
         return WorkStage.NEEDS
-    if state == WorkItemState.HUMAN_ONLY or suitability_mode in YOURS_MODES:
-        return WorkStage.YOURS
+    if suitability_mode == "epic":
+        return WorkStage.UNSORTED
+    if state == WorkItemState.HUMAN_ONLY or suitability_mode == "human":
+        return WorkStage.HUMAN
+    if "interactive" in (suitability_mode, label_mode):
+        return WorkStage.INTERACTIVE
+    if "unclassified" in (suitability_mode, label_mode):
+        return WorkStage.UNSORTED
     if suitability_mode == "blocked":
         return WorkStage.BLOCKED
     if queued:

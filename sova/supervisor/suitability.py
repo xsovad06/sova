@@ -23,6 +23,7 @@ from sova.adapters.base import Task, TaskState
 from sova.adapters.milestone import UNPHASED, extract_phase_order
 from sova.knowledge.assessments import SUITABILITY_SHORTHANDS
 from sova.supervisor.labels import is_epic, is_human_only, is_interactive_recommended, is_on_hold, is_ready
+from sova.work.display import LANE_LABELS
 
 if TYPE_CHECKING:
     from sova.supervisor.dependency_graph import DependencyGraph
@@ -222,6 +223,30 @@ def suitability_payload(suitability: Suitability) -> dict:
     documents for the graph node this mirrors.
     """
     return asdict(suitability)
+
+
+def issue_lane(task: Task, by_label: Suitability | None = None) -> SuitabilityMode | None:
+    """The lane an open issue belongs in (`autonomous`, `interactive` or `human`), None for one that has none.
+
+    For placement and display only: it leaves dependencies out, so it never says an agent may start the issue.
+    An epic and a closed issue never have a lane. The human_only state is otherwise the human lane whatever the
+    labels say, on hold included, as on the board (`work_stage()`): a Jira status mapped to it sets no label. Any
+    other issue on hold or with no suitability label has none. A caller that already holds the task's
+    dependency-free classification passes it as `by_label`.
+    """
+    if task.state == TaskState.DONE:
+        return None
+    mode = (by_label if by_label is not None else assess_suitability(task, consider_dependencies=False)).mode
+    if task.state == TaskState.HUMAN_ONLY and mode is not SuitabilityMode.EPIC:
+        return SuitabilityMode.HUMAN
+    return mode if mode in LANE_LABELS else None
+
+
+def lane_payload(lane: SuitabilityMode | None) -> dict[str, str | None]:
+    """The `lane` and `lane_label` fields a board entry and a graph node both carry."""
+    if lane is None:
+        return {"lane": None, "lane_label": None}
+    return {"lane": lane.value, "lane_label": LANE_LABELS[lane]}
 
 
 # The two tracker states an issue can be picked up from: triaged (no spec yet) or

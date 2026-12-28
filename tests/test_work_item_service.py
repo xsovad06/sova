@@ -2331,6 +2331,7 @@ class TestAppendStandalonePrItems:
             state=TaskState.IN_REVIEW,
             metadata={"key": "ARVAC-42"},
             assignees=["Damian Sova"],
+            labels=["agent:ready"],
         )
         items: list[dict] = []
         prs = [
@@ -2348,6 +2349,7 @@ class TestAppendStandalonePrItems:
 
         assert (items[0]["title"], items[0]["url"], items[0]["jira_key"]) == (task.title, task.url, "ARVAC-42")
         assert items[0]["assignees"] == ["Damian Sova"]
+        assert (items[0]["lane"], items[0]["lane_label"]) == ("autonomous", "SOVA work"), "as on its graph node"
 
     def test_adds_unlinked_pr(self) -> None:
         items: list[dict] = []
@@ -2356,6 +2358,7 @@ class TestAppendStandalonePrItems:
         assert len(items) == 1
         assert items[0]["pr_number"] == 100
         assert items[0]["issue_number"] is None
+        assert items[0]["lane"] is None
 
     def test_skips_already_linked(self) -> None:
         items: list[dict] = []
@@ -3799,6 +3802,37 @@ class TestWorkItemSuitability:
         result = await get_work_items()
 
         assert set(self._suitability(result, "3")) == {"mode", "reasons", "blocked_by"}
+
+    @pytest.mark.asyncio
+    async def test_a_blocked_issue_also_carries_what_its_labels_alone_say(
+        self, _sources, _no_real_dependency_graph
+    ) -> None:
+        labels = ["agent:interactive-recommended"]
+        waiting = Task(id="2", title="t", labels=labels, body="## Dependencies\n- #1\n")
+        _no_real_dependency_graph.return_value = DependencyGraph([_graph_task(1), waiting])
+        _sources.return_value = ([_queue_entry("2", labels)], [], [], {"agents": [], "completed": []})
+
+        [item] = (await get_work_items())["items"]
+
+        assert item["suitability"]["mode"] == "blocked"
+        assert item["label_suitability"] == {
+            "mode": "interactive",
+            "reasons": [{"source": "label", "value": "agent:interactive-recommended"}],
+            "blocked_by": [],
+        }
+        assert item["lane"] == "interactive"
+
+    @pytest.mark.asyncio
+    async def test_the_queues_human_only_state_gives_an_issue_the_graph_lacks_its_lane(
+        self, _sources, _no_real_dependency_graph
+    ) -> None:
+        _no_real_dependency_graph.return_value = DependencyGraph([_graph_task(1)])
+        entry = {**_queue_entry("9", []), "state": "human_only"}
+        _sources.return_value = ([entry], [], [], {"agents": [], "completed": []})
+
+        [item] = (await get_work_items())["items"]
+
+        assert (item["state"], item["lane"]) == ("human_only", "human")
 
     @pytest.mark.asyncio
     async def test_graph_task_wins_over_stale_queue_labels(self, _sources, _no_real_dependency_graph) -> None:
