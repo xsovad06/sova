@@ -2753,6 +2753,28 @@ class TestReviewerRole:
         assert adapter.post_pr_review.call_count == 2
         adapter.post_pr_comment.assert_called_once()
 
+    async def test_review_blocked_by_egress_is_not_reported_as_posted(self, tmp_path: Path) -> None:
+        from sova.roles.reviewer import ReviewerRole, ReviewResult
+
+        adapter = _mock_adapter(TaskState.IN_REVIEW)
+        adapter.post_pr_review = AsyncMock(return_value=False)
+        ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.IN_REVIEW, adapter=adapter, pr_number=99)
+
+        posted = await ReviewerRole()._post_review_once(ctx, ReviewResult(summary="Fine."), "")
+
+        assert posted is False
+        adapter.post_pr_comment.assert_not_called()
+
+    async def test_comment_fallback_blocked_by_egress_is_not_reported_as_posted(self, tmp_path: Path) -> None:
+        from sova.roles.reviewer import ReviewerRole, ReviewResult
+
+        adapter = _mock_adapter(TaskState.IN_REVIEW)
+        adapter.post_pr_review = AsyncMock(side_effect=RuntimeError("API down"))
+        adapter.post_pr_comment = AsyncMock(return_value=False)
+        ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.IN_REVIEW, adapter=adapter, pr_number=99)
+
+        assert await ReviewerRole()._post_review_once(ctx, ReviewResult(summary="Fine."), "") is False
+
     async def test_rejects_wrong_state_without_an_open_pr(self, tmp_path: Path) -> None:
         from sova.roles.reviewer import ReviewerRole
 

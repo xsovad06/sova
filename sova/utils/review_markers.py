@@ -48,7 +48,8 @@ from collections.abc import Iterable
 
 # Opens the summary of a review the model could not complete (``ReviewResult.unavailable_summary()``).
 # A review that failed outright carries exactly ``REVIEW_UNAVAILABLE_PREFIX`` followed by the causes;
-# one that reviewed part of the diff carries ``REVIEW_UNAVAILABLE_PREFIX + REVIEW_UNAVAILABLE_PARTIAL``.
+# a panel review of an unsplit diff that reviewed some dimensions but got no summary carries
+# ``REVIEW_UNAVAILABLE_PREFIX + REVIEW_UNAVAILABLE_PARTIAL``. A partly reviewed split diff carries neither.
 REVIEW_UNAVAILABLE_PREFIX = "LLM review unavailable"
 REVIEW_UNAVAILABLE_PARTIAL = " for part of the diff"
 

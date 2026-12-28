@@ -26,14 +26,20 @@ from sova.llm.routing import get_model_family
 from sova.roles._review_comments import (
     CAUSE_BUDGET,
     CAUSE_UNPARSEABLE,
+    DiffPart,
+    PartReport,
     ReviewFinding,
     ReviewResult,
     _chunk_diff,
     _chunk_files,
     _compact_spec_ref,
+    _compose_split_summary,
     _extract_issue_criteria_block,
     _findings_from_data,
     _format_addressed_findings,
+    _format_part_notice,
+    _list_paths,
+    _listed_names,
     _load_findings_json,
     _quote_untrusted,
     _try_parse_findings,
@@ -53,6 +59,7 @@ _DEFAULT_MODEL = DEFAULT_SONNET_MODEL
 _CRITICAL_SEVERITY = 9
 # A panel call is tried at most this many times (one retry) before its chunk is reported unreviewed.
 _PANEL_CALL_ATTEMPTS = 2
+_GAP_CRITICAL_EXIT = "a critical finding stopped the review"
 
 _Parsed = TypeVar("_Parsed")
 
@@ -130,6 +137,7 @@ def _context_block(
     files: list[str],
     spec_sections: dict[str, str] | None,
     addressed_findings: list[dict] | None,
+    part: DiffPart | None = None,
 ) -> str:
     """Build the PR context, file list, and diff shared by every review prompt."""
     file_list = "\n".join(f"- {f}" for f in files)
@@ -167,7 +175,7 @@ def _context_block(
 {file_list}
 
 ## Diff
-```
+{_format_part_notice(part, files)}```
 {diff}
 ```"""
 
@@ -203,13 +211,14 @@ def _build_dimension_prompt(
     spec_sections: dict[str, str] | None = None,
     addressed_findings: list[dict] | None = None,
     revise_at: int = _SEVERITY_MEDIUM,
+    part: DiffPart | None = None,
 ) -> str:
     """Build a focused review prompt for a single dimension."""
     preamble = _DIMENSION_PROMPTS.get(dimension, f"Review the code for {dimension} issues.")
 
     return f"""{preamble}
 
-{_context_block(task, diff, files, spec_sections, addressed_findings)}
+{_context_block(task, diff, files, spec_sections, addressed_findings, part)}
 
 ## Rules
 {_severity_rule(revise_at, addressed_findings)}
@@ -242,6 +251,7 @@ def _build_combined_prompt(
     spec_sections: dict[str, str] | None = None,
     addressed_findings: list[dict] | None = None,
     revise_at: int = _SEVERITY_MEDIUM,
+    part: DiffPart | None = None,
 ) -> str:
     """Build one prompt covering every dimension in a model group."""
     sections = "\n\n".join(f"### {dim}\n{_focus_block(dim)}" for dim in dimensions)
@@ -257,7 +267,7 @@ one pass per dimension, and report all findings in a single response.
 ## Review Dimensions
 {sections}
 
-{_context_block(task, diff, files, spec_sections, addressed_findings)}
+{_context_block(task, diff, files, spec_sections, addressed_findings, part)}
 
 ## Rules
 - Cover EVERY dimension above. Do not stop because another dimension already found issues.
@@ -421,6 +431,14 @@ def _estimate_call_cost(model: str) -> Decimal:
 
 
 @dataclass
+class _PartReview:
+    """The dimensions that reviewed one diff chunk, and the summary fragments they reported."""
+
+    dimensions: set[str] = field(default_factory=set)
+    fragments: list[str] = field(default_factory=list)
+
+
+@dataclass
 class _PanelState:
     """Aggregation state threaded across diff chunks and model groups."""
 
@@ -431,8 +449,8 @@ class _PanelState:
     critical_exit: bool = False
     # Why the last ``_review_call()`` returned None, for the caller that then marks its chunk unreviewed.
     last_call_failure: str | None = None
-    # True once any call returned a parseable review, so a diff nothing reviewed is told from a partly reviewed one.
-    reviewed_any: bool = False
+    # By chunk index, only the chunks some call returned a review for: empty means nothing reviewed the diff.
+    parts: dict[int, _PartReview] = field(default_factory=dict)
 
     def record_call(self, llm_result: LLMResult) -> None:
         """Charge one LLM call against the review total and remaining budget, and keep it for its CostRecord."""
@@ -456,9 +474,11 @@ class _PanelState:
         """True when no budget cap is set, or the remaining budget still covers *estimated_cost*."""
         return self.budget_remaining is None or self.budget_remaining >= estimated_cost
 
-    def add_summary(self, fragment: str) -> None:
-        """Append a summary fragment to the aggregated review summary."""
-        self.result.summary = f"{self.result.summary} | {fragment}" if self.result.summary else fragment
+    def record_review(self, chunk_index: int, dimensions: list[str], fragments: list[str]) -> None:
+        """Record that *dimensions* reviewed the chunk, with the summary *fragments* they reported."""
+        part = self.parts.setdefault(chunk_index, _PartReview())
+        part.dimensions.update(dimensions)
+        part.fragments.extend(fragments)
 
     def note_critical(self, findings: list[ReviewFinding], dimensions: list[str], chunk_index: int) -> bool:
         """Stop the review early when any finding is severe enough. Returns True when it did."""
@@ -478,6 +498,7 @@ class _ChunkRequest:
     files: list[str]
     panel_config: ReviewPanelConfig
     index: int
+    total: int = 1
     spec_sections: dict[str, str] | None = None
     addressed_findings: list[dict] | None = None
     cwd: Path | str | None = None
@@ -490,8 +511,9 @@ class _ChunkRequest:
         return _chunk_files(self.diff) or self.files
 
     @property
-    def is_first(self) -> bool:
-        return self.index == 0
+    def part(self) -> DiffPart | None:
+        """This chunk's place in a split diff, or None when the diff is not split."""
+        return DiffPart(self.index + 1, self.total, self.chunk_files) if self.total > 1 else None
 
 
 def _group_cost(model: str, dimensions: list[str]) -> Decimal:
@@ -531,19 +553,50 @@ def _affordable_dimensions(state: _PanelState, dimensions: list[str], model: str
     return active
 
 
-def _finalize_panel_result(state: _PanelState, panel_config: ReviewPanelConfig) -> ReviewResult:
-    """Deduplicate the panel's findings onto its result and fill in a summary when none was written."""
+def _split_panel_summary(
+    state: _PanelState, panel_config: ReviewPanelConfig, chunks: list[str], files: list[str]
+) -> str:
+    """The summary of a split diff. A part counts as reviewed in full only when every dimension reviewed it."""
+    dimensions = set(panel_config.dimensions)
+    reports = [
+        PartReport(index + 1, " | ".join(part.fragments), complete=dimensions <= part.dimensions)
+        for index, part in sorted(state.parts.items())
+    ]
+    gaps = list(state.result.unreviewed_causes)
+    # Named whenever the stop may have cut something short: a last part a failed call left incomplete names both.
+    if state.critical_exit and (reports[-1].position < len(chunks) or not reports[-1].complete):
+        done = {report.position for report in reports if report.complete}
+        unfinished = [path for i, chunk in enumerate(chunks, 1) if i not in done for path in _chunk_files(chunk)]
+        named = _list_paths(_listed_names(list(dict.fromkeys(unfinished)), files))
+        gaps.append(f"{_GAP_CRITICAL_EXIT}, leaving unfinished: {named}" if named else _GAP_CRITICAL_EXIT)
+    return _compose_split_summary(reports, chunks, files, gaps)
+
+
+def _finalize_panel_result(
+    state: _PanelState, panel_config: ReviewPanelConfig, chunks: list[str], files: list[str]
+) -> ReviewResult:
+    """Deduplicate the panel's findings onto its result and write its summary."""
     if state.skipped_dimensions:
         log.info("panel_review.skipped_dimensions", dimensions=sorted(state.skipped_dimensions))
 
     result = state.result
     result.findings = deduplicate_findings(state.findings, line_proximity=panel_config.line_proximity)
 
+    # Nothing reviewed is the total-failure summary, which `sova retro` does not count as a review round. A part
+    # can hold prose without any dimension having reviewed it.
+    if result.unreviewed_files and not any(part.dimensions for part in state.parts.values()):
+        result.summary = result.unavailable_summary()
+        return result
+
+    if len(chunks) > 1 and state.parts:
+        result.summary = _split_panel_summary(state, panel_config, chunks, files)
+        return result
+
+    result.summary = " | ".join(fragment for part in state.parts.values() for fragment in part.fragments)
     if result.summary:
         return result
     if result.unreviewed_files:
-        # Nothing reviewed is the total-failure summary, which `sova retro` does not count as a review round.
-        result.summary = result.unavailable_summary(partial=state.reviewed_any)
+        result.summary = result.unavailable_summary(partial=True)
     elif not result.findings:
         result.summary = "All dimensions report no issues: code looks good."
     return result
@@ -645,6 +698,7 @@ async def _review_dimensions(state: _PanelState, dimensions: list[str], request:
             spec_sections=request.spec_sections,
             addressed_findings=request.addressed_findings,
             revise_at=request.revise_at,
+            part=request.part,
         )
         parsed = await _review_call(
             state,
@@ -662,10 +716,8 @@ async def _review_dimensions(state: _PanelState, dimensions: list[str], request:
             continue
 
         findings, summary = parsed
-        state.reviewed_any = True
+        state.record_review(request.index, [dim], [f"{dim}: {summary}"] if summary else [])
         state.findings.extend(findings)
-        if request.is_first and summary:
-            state.add_summary(f"{dim}: {summary}")
 
         if state.note_critical(findings, [dim], request.index):
             return
@@ -701,6 +753,7 @@ async def _review_groups(state: _PanelState, groups: list[tuple[str, list[str]]]
             spec_sections=request.spec_sections,
             addressed_findings=request.addressed_findings,
             revise_at=request.revise_at,
+            part=request.part,
         )
         # An unparsed combined response is not retried here: the per-dimension fallback below re-reviews it,
         # and each of those calls validates its own response.
@@ -726,20 +779,20 @@ async def _review_groups(state: _PanelState, groups: list[tuple[str, list[str]]]
                 return
             continue
 
+        missing = _unreported_dimensions(active, response)
         # A combined response that names dimensions yet reports none reviewed nothing: its per-dimension
-        # fallbacks below set the flag when they recover one.
-        if response.reported_dimensions or not response.summaries_named:
-            state.reviewed_any = True
+        # fallbacks below record the chunk when they recover one.
+        fragments = _summary_fragments(active, response)
+        if fragments or response.reported_dimensions or not response.summaries_named:
+            state.record_review(request.index, [dim for dim in active if dim not in missing], fragments)
         _log_unknown_categories(response.findings, active)
         state.findings.extend(response.findings)
-        if request.is_first:
-            for fragment in _summary_fragments(active, response):
-                state.add_summary(fragment)
 
         if state.note_critical(response.findings, active, request.index):
+            # Without a part record, a split summary would not name what the stop left unfinished.
+            state.record_review(request.index, [], [])
             return
 
-        missing = _unreported_dimensions(active, response)
         if missing:
             log.warning("panel_review.combined_partial", missing=missing, chunk=request.index + 1)
             await _review_dimensions(state, missing, request)
@@ -783,7 +836,9 @@ async def run_panel_review(
     dimensions = sorted(panel_config.dimensions, key=lambda d: _DIMENSION_PRIORITY.get(d, 99))
     groups = _group_dimensions_by_model(dimensions, panel_config, default_model)
 
-    for chunk_idx, chunk in enumerate(_chunk_diff(diff)):
+    chunks = _chunk_diff(diff)
+
+    for chunk_idx, chunk in enumerate(chunks):
         if state.critical_exit:
             break
 
@@ -794,6 +849,7 @@ async def run_panel_review(
             files=files,
             panel_config=panel_config,
             index=chunk_idx,
+            total=len(chunks),
             spec_sections=spec_sections if first else _compact_spec_ref(spec_sections),
             addressed_findings=addressed_findings if first else None,
             cwd=cwd,
@@ -806,7 +862,7 @@ async def run_panel_review(
         else:
             await _review_dimensions(state, dimensions, request)
 
-    result = _finalize_panel_result(state, panel_config)
+    result = _finalize_panel_result(state, panel_config, chunks, files)
 
     log.info(
         "panel_review.complete",

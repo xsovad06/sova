@@ -69,6 +69,8 @@ from sova.roles._review_comments import (
     CAUSE_UNPARSEABLE,
     CRITERIA_CATEGORY,
     DIFF_CHUNK_SIZE,
+    DiffPart,
+    PartReport,
     ReviewFinding,
     ReviewResult,
     _build_criteria_prompt,
@@ -78,6 +80,7 @@ from sova.roles._review_comments import (
     _chunk_diff,
     _chunk_files,
     _compact_spec_ref,
+    _compose_split_summary,
     _diff_file_excerpts,
     _extract_spec_sections,
     _findings_from_data,
@@ -837,13 +840,17 @@ class ReviewerRole(AgentRole):
         )
 
         try:
-            await ctx.adapter.post_pr_review(
+            posted = await ctx.adapter.post_pr_review(
                 ctx.pr_number,
                 body=body,
                 event="COMMENT",
                 comments=inline_comments,
                 fallback_body=fallback_body,
             )
+            if posted is False:
+                # The egress filter refused it, and the comment fallback would drop the same text without saying so.
+                log.warning("reviewer.review_blocked_by_egress", pr=ctx.pr_number)
+                return False
             log.info("reviewer.posted_review", inline=len(inline_comments), body_only=len(body_only))
             return True
         except Exception:  # noqa: BLE001 (adapter raises AdapterError/ValueError too; stay fail-open)
@@ -872,7 +879,9 @@ class ReviewerRole(AgentRole):
             rerun_pending=review.rerun_pending,
         )
         try:
-            await ctx.adapter.post_pr_comment(ctx.pr_number, fallback)
+            if await ctx.adapter.post_pr_comment(ctx.pr_number, fallback) is False:
+                log.warning("reviewer.review_blocked_by_egress", pr=ctx.pr_number)
+                return False
             log.info("reviewer.posted_comment_fallback", finding_count=len(review.findings))
             return True
         except Exception:  # noqa: BLE001 (adapter raises AdapterError/ValueError too; stay fail-open)
@@ -1054,8 +1063,7 @@ class ReviewerRole(AgentRole):
         # Resolved once so every chunk and every schema retry share one model.
         model = self._resolve_review_model(ctx)
 
-        failed_chunks = 0
-        summary_is_unavailable = False
+        reports: list[PartReport] = []
         chunk_notes: list[tuple[str, list[ReviewFinding]]] = []
         # The criteria pass takes its own share of the budget, reserved up front so the chunk reviews and the
         # pass together stay within agent.max_budget.
@@ -1064,6 +1072,7 @@ class ReviewerRole(AgentRole):
         share_budget = ctx.config.agent.max_budget / budget_shares
 
         for i, chunk in enumerate(chunks):
+            chunk_files = _chunk_files(chunk) or files
             try:
                 chunk_spec = spec_sections if i == 0 else _compact_spec_ref(spec_sections)
                 chunk_addressed = addressed_findings if i == 0 else None
@@ -1082,6 +1091,7 @@ class ReviewerRole(AgentRole):
                     block_at=ctx.config.review.block_severity,
                     # Like the addressed findings, the later-round note rides on the first chunk only.
                     rereview=rereview and i == 0,
+                    part=DiffPart(i + 1, len(chunks), chunk_files) if len(chunks) > 1 else None,
                 )
                 findings, summary = await self._review_chunk_with_retry(
                     ctx, prompt, chunk, i, model, share_budget, result
@@ -1092,12 +1102,8 @@ class ReviewerRole(AgentRole):
                 raise
             except Exception as exc:  # noqa: BLE001 (a failed chunk must not abort the review; remaining chunks still run)
                 log.warning("reviewer.llm_failed", chunk=i + 1, total=len(chunks), exc_info=True)
-                failed_chunks += 1
                 cause = CAUSE_UNPARSEABLE if isinstance(exc, _UnparseableReviewError) else review_failure_cause(exc)
-                result.mark_unreviewed(_chunk_files(chunk) or files, cause=cause)
-                if not result.findings:
-                    result.summary = result.unavailable_summary()
-                    summary_is_unavailable = True
+                result.mark_unreviewed(chunk_files, cause=cause)
                 continue
 
             if len(chunks) == 1:
@@ -1106,12 +1112,14 @@ class ReviewerRole(AgentRole):
                 _cap_criteria_findings(findings, ctx.config.review.revise_severity, ctx.config.review.block_severity)
             result.findings.extend(findings)
             chunk_notes.append((summary, findings))
-            if i == 0 or not result.summary:
-                result.summary = summary
+            reports.append(PartReport(i + 1, summary))
 
-        if summary_is_unavailable:
-            # Rebuilt once every chunk has run: a later chunk can add a cause or review the rest of the diff.
-            result.summary = result.unavailable_summary(partial=failed_chunks < len(chunks))
+        if not reports:
+            result.summary = result.unavailable_summary()
+        elif len(chunks) == 1:
+            result.summary = reports[0].summary
+        else:
+            result.summary = _compose_split_summary(reports, chunks, files, result.unreviewed_causes)
 
         if runs_criteria_pass:
             declined = [f for f in addressed_findings or [] if f.get("declined")]
@@ -1119,10 +1127,10 @@ class ReviewerRole(AgentRole):
                 ctx, task, files, chunks, chunk_notes, model, share_budget, result, declined=declined
             )
 
-        if failed_chunks:
+        if len(reports) < len(chunks):
             log.warning(
                 "reviewer.chunks_unreviewed",
-                failed=failed_chunks,
+                failed=len(chunks) - len(reports),
                 total=len(chunks),
                 files=len(result.unreviewed_files),
             )

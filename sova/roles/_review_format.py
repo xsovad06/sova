@@ -192,7 +192,8 @@ def format_review_body(
             lines.append(advisory_marker(len(fixable)))
     lines.extend(["", f"## Review: {verdict}", ""])
 
-    effective_summary = (summary or "").strip() or "Review of changes."
+    # The summary is model prose, and the history scan reads a marker anywhere in the body as a control record.
+    effective_summary = (summary or "").replace("<!--", "&lt;!--").strip() or "Review of changes."
     lines.extend([effective_summary, ""])
 
     lines.append("### Findings")

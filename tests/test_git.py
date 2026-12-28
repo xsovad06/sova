@@ -3875,6 +3875,13 @@ class TestGetPrFiles:
 
         assert result == ["foo.py", "bar.py"]
 
+    async def test_keeps_spaces_that_belong_to_a_filename(self) -> None:
+        with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
+            mock_run.return_value = _shell_ok(stdout=" leading.py\ntrailing.py \n")
+            result = await get_pr_files(42, repo="user/repo")
+
+        assert result == [" leading.py", "trailing.py "]
+
     async def test_filters_empty_lines(self) -> None:
         with patch("sova.git.pr.run", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = _shell_ok(stdout="foo.py\n\nbar.py\n\n")

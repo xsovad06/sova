@@ -573,7 +573,7 @@ class GitHubAdapter(TaskAdapter):
 
     async def _do_post_pr_comment(self, pr_number: int, body: str) -> None:
         log.info("post_pr_comment", pr=pr_number, body_len=len(body), repo=self.repo)
-        await self._gh(
+        result = await self._gh(
             "pr",
             "comment",
             str(pr_number),
@@ -582,6 +582,8 @@ class GitHubAdapter(TaskAdapter):
             "--body",
             body,
         )
+        if not result.success:
+            raise RuntimeError(f"Failed to post PR comment on #{pr_number}: {result.stderr[:300]}")
 
     async def _do_post_pr_review(
         self,

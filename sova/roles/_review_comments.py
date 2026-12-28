@@ -161,6 +161,24 @@ class ReviewResult:
         return [f for f in self.actionable if clamp_severity(f.severity) >= revise_at]
 
 
+@dataclass(frozen=True)
+class DiffPart:
+    """One part of a split diff: its 1-based position, how many parts there are and the files it holds."""
+
+    position: int
+    total: int
+    files: list[str]
+
+
+@dataclass(frozen=True)
+class PartReport:
+    """What one part's review reported. *complete* is False when some panel dimension did not review the part."""
+
+    position: int
+    summary: str
+    complete: bool = True
+
+
 # The reviewer only verifies that a fix landed, so an addressed finding is shown in brief, not in full.
 _ADDRESSED_FINDING_LIMIT = 500
 
@@ -409,6 +427,30 @@ Return ONLY a JSON object (no markdown fences, no extra text, no preamble):
 }}"""
 
 
+def _format_part_notice(part: DiffPart | None, files: list[str]) -> str:
+    """Tell the model which part of a split diff it is shown, so it reads the absent files as reviewed elsewhere.
+
+    Empty for a diff that is not split. A path is spelled only as *files* lists it, and one it lacks is counted:
+    a decoded path would put untrusted text the injection guard scores into the prompt.
+    """
+    if part is None:
+        return ""
+    names = _listed_names(part.files, files)
+    listed = [name for name in names if name in files]
+    if unlisted := len(names) - len(listed):
+        listed.append(f'{unlisted} not named under "Changed Files"')
+    held = "\n".join(f"- {name}" for name in listed)
+    return f"""This is part {part.position} of {part.total} of a diff too large for one prompt. This part holds only:
+{held}
+
+The other files under "Changed Files" are reviewed separately, in the other parts:
+- Never report them as missing, omitted, truncated or unreviewed.
+- Never assume that work which may live in them (tests included) is absent.
+- Summarize this part only.
+
+"""
+
+
 def _build_review_prompt(
     task: Task,
     diff: str,
@@ -420,6 +462,7 @@ def _build_review_prompt(
     whole_diff: bool = False,
     block_at: int = _SEVERITY_CRITICAL,
     rereview: bool = False,
+    part: DiffPart | None = None,
 ) -> str:
     """Build the LLM prompt for code review.
 
@@ -429,6 +472,8 @@ def _build_review_prompt(
     defaults to False so a caller passing one chunk or an incremental diff opts in explicitly: such a prompt
     cannot tell whether a criterion is met elsewhere in the diff, and would raise false unmet criteria. A
     split diff gets the check from :func:`_build_criteria_prompt` instead.
+
+    *part* describes *diff* when it is one part of a split diff.
     """
     file_list = "\n".join(f"- {f}" for f in files)
 
@@ -529,7 +574,7 @@ Assume the code has bugs until proven otherwise.
 {file_list}
 
 ## Diff
-```
+{_format_part_notice(part, files)}```
 {diff}
 ```
 
@@ -905,14 +950,17 @@ def _diff_header_new_path(line: str) -> str | None:
     """Return the new path a ``diff --git a/<old> b/<new>`` header names, or None for any other line.
 
     Parsed by string search, not a regex: the old and new paths may both contain spaces, so a pattern
-    has to backtrack to find the separator. The last `` b/`` (or `` "b/`` for a quoted path) wins, the
-    same split git's own unquoted header leaves ambiguous only for a path that itself holds `` b/``.
+    has to backtrack to find the separator. An unquoted header that repeats one path is split in the middle;
+    otherwise the last `` b/`` (or `` "b/`` for a quoted path) wins.
     """
     if not line.startswith(_DIFF_HEADER_PREFIX):
         return None
     rest = line[len(_DIFF_HEADER_PREFIX) :]
     if not rest.startswith(("a/", '"a/')):
         return None
+    repeated = rest[len("a/") : len("a/") + (len(rest) - len("a/ b/")) // 2]
+    if repeated and rest == f"a/{repeated} b/{repeated}":
+        return repeated
     quoted = rest.rfind(' "b/')
     plain = rest.rfind(" b/")
     if quoted > plain:
@@ -926,8 +974,14 @@ def _diff_header_new_path(line: str) -> str | None:
 
 def _chunk_files(chunk: str) -> list[str]:
     """Return the file paths named by a diff chunk's ``diff --git`` headers (the new path for a rename)."""
-    paths = (_diff_header_new_path(line) for line in chunk.splitlines())
-    return list(dict.fromkeys(path for path in paths if path))
+    paths: list[str] = []
+    for line in chunk.splitlines():
+        if path := _diff_header_new_path(line):
+            paths.append(path)
+        elif paths and line.startswith(("rename to ", "copy to ")):
+            # Unambiguous where the header is not: a renamed path that holds `` b/``.
+            paths[-1] = _plain_path(line.partition(" to ")[2])
+    return list(dict.fromkeys(paths))
 
 
 def _neutralize_marker_syntax(path: str) -> str:
@@ -940,6 +994,53 @@ def _neutralize_marker_syntax(path: str) -> str:
     return path.replace("<", "&lt;")
 
 
+def _list_paths(paths: list[str]) -> str:
+    """*paths* as one line of posted text, cut at ``_MAX_UNREVIEWED_FILES_LISTED``."""
+    listed = ", ".join(_neutralize_marker_syntax(path) for path in paths[:_MAX_UNREVIEWED_FILES_LISTED])
+    hidden = len(paths) - _MAX_UNREVIEWED_FILES_LISTED
+    return f"{listed} (and {hidden} more)" if hidden > 0 else listed
+
+
+def _plain_path(name: str) -> str:
+    """A changed-file entry in the form ``_chunk_files()`` returns: ``gh pr diff --name-only`` keeps git's quoting."""
+    return _unquote_git_path(name[1:-1]) if len(name) > 1 and name[0] == name[-1] == '"' else name
+
+
+def _listed_names(paths: list[str], files: list[str]) -> list[str]:
+    """Each of *paths* (``_chunk_files()`` form) as the changed-file list *files* spells it."""
+    spelled = {_plain_path(name): name for name in files}
+    return [spelled.get(path, path) for path in paths]
+
+
+def _compose_split_summary(reports: list[PartReport], chunks: list[str], files: list[str], gaps: list[str]) -> str:
+    """The summary of a diff reviewed in parts: what each reviewed part reported, then what the review covered.
+
+    The coverage comes last because the run history quotes only a summary's first sentence. *gaps* says why parts
+    were not reviewed in full. A file of *files* that no chunk holds is named, so a file nobody reviewed never
+    reads as covered.
+    """
+    total = len(chunks)
+    complete = sum(report.complete for report in reports)
+    held = {path for chunk in chunks for path in _chunk_files(chunk)}
+    not_in_diff = [name for name in files if _plain_path(name) not in held]
+
+    if complete < total:
+        coverage = f"{complete} of {total} parts of the diff were reviewed in full"
+        coverage += f"; the rest were not: {'; '.join(gaps)}." if gaps else "."
+    elif files and not not_in_diff:
+        coverage = f"The diff was reviewed in {total} parts and all changed files were covered."
+    else:
+        coverage = f"The diff was reviewed in {total} parts."
+    if not_in_diff:
+        coverage += f" No diff to review was found for: {_list_paths(not_in_diff)}."
+
+    paragraphs = []
+    for report in reports:
+        label = f"Part {report.position} of {total}{'' if report.complete else ' (partly reviewed)'}"
+        paragraphs.append(f"{label}: {report.summary.strip() or 'no summary was reported.'}")
+    return "\n\n".join([*paragraphs, coverage])
+
+
 def _make_incomplete_review_finding(
     unreviewed_files: list[str], *, revise_at: int, causes: list[str] | None = None
 ) -> ReviewFinding:
@@ -947,13 +1048,10 @@ def _make_incomplete_review_finding(
 
     ``unreviewed_files`` must contain at least one entry (the caller guards with ``if result.unreviewed_files:``).
     *causes* (``ReviewResult.unreviewed_causes``) are named in the description, which is posted even when the
-    review summary is the model's own text from a chunk that did succeed.
+    review summary is the model's own text from the panel dimensions that did succeed.
     """
     if not unreviewed_files:
         raise ValueError("unreviewed_files must not be empty")
-    listed = ", ".join(_neutralize_marker_syntax(path) for path in unreviewed_files[:_MAX_UNREVIEWED_FILES_LISTED])
-    hidden = len(unreviewed_files) - _MAX_UNREVIEWED_FILES_LISTED
-    more = f" (and {hidden} more)" if hidden > 0 else ""
     reason = f" ({'; '.join(causes)})" if causes else ""
     return ReviewFinding(
         file=_neutralize_marker_syntax(unreviewed_files[0]),
@@ -961,7 +1059,7 @@ def _make_incomplete_review_finding(
         category=INCOMPLETE_REVIEW_CATEGORY,
         description=(
             f"Review incomplete{reason}: {len(unreviewed_files)} file(s) could not be reviewed and are not covered by "
-            f"this verdict: {listed}{more}. Re-run the review before merging."
+            f"this verdict: {_list_paths(unreviewed_files)}. Re-run the review before merging."
         ),
     )
 
