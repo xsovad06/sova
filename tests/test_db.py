@@ -4234,6 +4234,53 @@ def _seed_049_nulls_and_orphans(db_path: Path) -> None:
         )
 
 
+async def test_migration_051_drops_the_pr_queue_and_its_downgrade_restores_the_050_shape(
+    tmp_path: Path, db_at_revision: DbAtRevision
+) -> None:
+    import asyncio
+    import sqlite3
+    from contextlib import closing
+
+    from alembic import command
+
+    mod = _import_migration("051")
+    assert (mod.revision, mod.down_revision) == ("051", "050")
+
+    db_path = tmp_path / "queue.db"
+    cfg = _alembic_config_for(db_path)
+    await db_at_revision(db_path, "050")
+    before = await _reflect(db_path)
+    with closing(sqlite3.connect(str(db_path))) as raw:
+        raw.execute("INSERT INTO task_runs (id, role, status, total_cost_usd) VALUES (1, 'developer', 'done', 0)")
+        raw.execute(
+            "INSERT INTO pr_creation_queue (task_run_id, title, body, base_branch, head_branch)"
+            " VALUES (1, 't', 'b', 'main', 'feat/x')"
+        )
+        raw.commit()
+
+    await asyncio.to_thread(command.upgrade, cfg, "051")
+    assert await _reflect(db_path) == {name: table for name, table in before.items() if name != "pr_creation_queue"}
+
+    await asyncio.to_thread(command.downgrade, cfg, "050")
+    assert await _reflect(db_path) == before
+    with closing(sqlite3.connect(str(db_path))) as raw:
+        assert raw.execute("SELECT id FROM task_runs").fetchall() == [(1,)]
+        assert raw.execute("SELECT id FROM pr_creation_queue").fetchall() == []
+
+
+async def test_migration_051_skips_a_database_built_without_the_table(tmp_path: Path) -> None:
+    import asyncio
+
+    from alembic import command
+
+    db_path = tmp_path / "created.db"
+    current = await _reflect_create_all(db_path, Base.metadata)
+    cfg = _alembic_config_for(db_path)
+    await asyncio.to_thread(command.stamp, cfg, "050")
+    await asyncio.to_thread(command.upgrade, cfg, "051")
+    assert await _reflect(db_path) == current
+
+
 class TestMigration050:
     """050 reconciles a chain-built database with the ORM (issue #1678); the schema itself is TestSchemaDriftGuard's."""
 
@@ -4451,13 +4498,13 @@ class TestMigration050:
     async def test_the_production_runner_upgrades_a_049_database_with_foreign_keys_off(
         self, tmp_path, db_at_revision: DbAtRevision
     ) -> None:
-        """init's runner must reach 050 without the enforced-foreign-keys refusal, and keep a row's children."""
+        """init's runner must get past 050 without the enforced-foreign-keys refusal, and keep a row's children."""
         import sqlite3
         from contextlib import closing
 
         from sqlalchemy.ext.asyncio import create_async_engine
 
-        from sova.db.session import _run_migrations
+        from sova.db.session import _get_alembic_head, _run_migrations
 
         db_path = tmp_path / "runner.db"
         await db_at_revision(db_path, "049")
@@ -4469,8 +4516,9 @@ class TestMigration050:
         finally:
             await engine.dispose()
 
+        head = _get_alembic_head(_alembic_config_for(db_path))
         with closing(sqlite3.connect(str(db_path))) as raw:
-            assert raw.execute("SELECT version_num FROM alembic_version").fetchone() == ("050",)
+            assert raw.execute("SELECT version_num FROM alembic_version").fetchone() == (head,)
             assert raw.execute("SELECT id FROM output_lines ORDER BY id").fetchall() == [(1,)]
             assert raw.execute("SELECT id FROM task_runs WHERE id = 1").fetchone() == (1,)
 
@@ -4516,13 +4564,6 @@ _MIGRATION_ONLY_SERVER_DEFAULTS: dict[str, dict[str, str]] = {
         "severity": "'info'",
     },
     "oversight_runs": {"cycle_number": "'0'", "started_at": "CURRENT_TIMESTAMP", "status": "'running'"},
-    "pr_creation_queue": {
-        "enqueued_at": "CURRENT_TIMESTAMP",
-        "github_user": "''",
-        "project_slug": "''",
-        "repo": "''",
-        "status": "'pending'",
-    },
     "pr_events": {"actor": "''", "created_at": "CURRENT_TIMESTAMP", "project_slug": "''"},
     "resource_samples": {"num_children": "'0'", "num_threads": "'0'"},
     # The CPU columns are NULL for a run with no CPU reading; the only writer always sets them, so the '0' never lands.
