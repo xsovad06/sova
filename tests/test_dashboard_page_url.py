@@ -35,7 +35,7 @@ _CASES: list[tuple[str, str, str | None, str]] = [
     ("sova", "/work/5", None, "/p/sova/work/5"),
     ("proj-1", "/work?issue=5#log", None, "/p/proj-1/work?issue=5#log"),
     ("a b/c#d", "/work/5", None, "/p/a%20b%2Fc%23d/work/5"),
-    ('x"y', "/roles/x", None, "/p/x%22y/roles/x"),
+    ('x"y', "/spec/x", None, "/p/x%22y/spec/x"),
     ("sova", "/work", "other", "/p/other/work"),
     ("", "/work", "other", "/p/other/work"),
     ("sova", "/work", "", "/work"),
@@ -66,7 +66,7 @@ def _server_prefix(slug: str) -> str:
             return ctx
 
     with patch("sova.config.registry.get_project_path", return_value=Path("/tmp") / slug):
-        ctx = dashboard_app._project_page(object(), _Templates(), slug, "roles.html", "roles")
+        ctx = dashboard_app._project_page(object(), _Templates(), slug, "commands.html", "commands")
     return str(ctx["prefix"])
 
 
@@ -94,4 +94,4 @@ def test_page_url_matches_the_server_prefix(slug: str) -> None:
 
     # Only a slug the middleware lets through ever reaches a page, and for those the encoding is a no-op.
     assert SAFE_SLUG_RE.match(slug)
-    assert _run(CORE_JS_DIR / "api.js", [(slug, "/roles/a%20b", None)]) == [_server_prefix(slug) + "/roles/a%20b"]
+    assert _run(CORE_JS_DIR / "api.js", [(slug, "/spec/a%20b", None)]) == [_server_prefix(slug) + "/spec/a%20b"]

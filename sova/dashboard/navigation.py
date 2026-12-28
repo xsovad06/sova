@@ -44,7 +44,6 @@ NAV_PAGES: tuple[NavPage, ...] = (
     NavPage("specs", "/specs", "Specs", "document-text", sidebar="more"),
     NavPage("pr-metrics", "/pr-metrics", "PR Metrics", "chart-bar", sidebar="more"),
     NavPage("reliability", "/reliability", "Reliability", "chart-bar", sidebar="more"),
-    NavPage("roles", "/roles", "Roles", "roles", sidebar="more"),
     NavPage("commands", "/commands", "Commands", "commands", sidebar="more"),
     NavPage("dependency-health", "/dependency-health", "Dependencies", "shield", sidebar="more"),
     NavPage("fleet", "/fleet", "Fleet", "fleet", sidebar="more"),

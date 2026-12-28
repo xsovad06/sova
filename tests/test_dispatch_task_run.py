@@ -207,14 +207,11 @@ class TestDispatchOpensTaskRun:
 
         assert await _runs() == []
 
-    def test_only_the_engine_roles_and_custom_roles_record_their_own_run(self) -> None:
-        from sova.roles.custom import CustomRole
+    def test_only_the_engine_roles_record_their_own_run(self) -> None:
         from sova.roles.planner import PlannerRole
         from sova.roles.reviewer import ReviewerRole
         from sova.roles.triage import TriageRole
 
-        # A custom role's DAG nodes each start a command run with its own TaskRun.
-        assert CustomRole.creates_own_task_run
         assert not any(role.creates_own_task_run for role in (ReviewerRole, TriageRole, PlannerRole))
 
 

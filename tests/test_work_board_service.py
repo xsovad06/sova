@@ -1538,7 +1538,7 @@ class TestLaunchesByMode:
             pytest.param("in_progress", "reviewer", None, False, id="reviewer-without-a-pr"),
             pytest.param("in_progress", "reviewer", 20, True, id="reviewer-on-a-pr"),
             pytest.param("triaged", "planner", None, True, id="a-role-with-no-state-gate"),
-            pytest.param("triaged", "docs-writer", None, True, id="a-custom-role-decides-at-its-own-start"),
+            pytest.param("triaged", "docs-writer", None, False, id="a-role-sova-does-not-have"),
             pytest.param("in_progress", "command:develop", None, False, id="a-slash-command-is-no-agent-role"),
             pytest.param("in_progress", "supervisor:rebase", None, False, id="a-rebase-is-no-agent-role"),
         ],

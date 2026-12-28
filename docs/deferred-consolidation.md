@@ -101,7 +101,8 @@ means they are recorded here rather than left implicit.
 - `is_process_alive()` treats a `PermissionError` as alive (the process exists, under another user).
 - `CLOSING_KEYWORDS` covers all nine GitHub closing forms, so a PR body that writes `Fix #42` is a
   closing reference to every reader. A numeric issue needs the `#`; a Jira key does not.
-- In single-project mode `GET /api/roles/commands` now reports the default project's installed commands
+- In single-project mode `GET /api/commands` (`/api/roles/commands` until #1815) now reports the default
+  project's installed commands
   and drift metadata, where it used to serve the canonical catalog alone. With no project selected it
   still ignores the working directory.
 - A handoff file that parses as a JSON object but fails `DashboardHandoff` validation is still rendered

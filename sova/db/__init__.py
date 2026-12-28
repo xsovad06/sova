@@ -9,7 +9,6 @@ from sova.db.models import (
     ActionFeedback,
     Base,
     CodeRabbitEvent,
-    CommandContract,
     CostRecord,
     FailureRecord,
     IssueLifecycle,
@@ -28,7 +27,6 @@ from sova.db.models import (
     TaskAssessmentRecord,
     TaskRun,
     TelemetryEvent,
-    WorkflowDefinition,
 )
 from sova.db.session import close_db, get_session, get_session_factory, init_db, init_db_for_project
 
@@ -36,7 +34,6 @@ __all__ = [
     "ActionFeedback",
     "Base",
     "CodeRabbitEvent",
-    "CommandContract",
     "CostRecord",
     "FailureRecord",
     "IssueLifecycle",
@@ -55,7 +52,6 @@ __all__ = [
     "TaskAssessmentRecord",
     "TaskRun",
     "TelemetryEvent",
-    "WorkflowDefinition",
     "close_db",
     "get_session",
     "get_session_factory",

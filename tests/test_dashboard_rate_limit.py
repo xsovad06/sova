@@ -130,9 +130,9 @@ class TestRealAppLimits:
     def test_a_parameterized_route_named_stream_is_still_limited(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """`/api/roles/stream` matches `/roles/{name}`, which is not an SSE route."""
+        """`/api/commands/stream` matches `/commands/{name}`, which is not an SSE route."""
         client = _client(_real_app(tmp_path, monkeypatch))
-        statuses = [client.get("/api/roles/stream").status_code for _ in range(_LIMIT + 1)]
+        statuses = [client.get("/api/commands/stream").status_code for _ in range(_LIMIT + 1)]
         assert 429 not in statuses[:_LIMIT]
         assert statuses[-1] == 429
 

@@ -120,7 +120,7 @@ def _read_result_is_error(stdout_path: Path, role: str = "", project_dir: Path |
 
 
 def _project_runtime(project_dir: Path | None) -> AgentRuntime:
-    """The runtime *project_dir* is configured for, resolved as ``start_agent`` resolved it at spawn.
+    """The runtime *project_dir* is configured for, resolved as ``start_command`` resolved it at spawn.
 
     Delegates to the spawn path's resolver so a run and its adoption cannot pick different runtimes (and
     parsers). It may read the project's config, so it is only called from a worker thread.
@@ -264,7 +264,7 @@ def _warm_pricing(parser: object) -> None:
 def _runtime_stream_setup(
     role: str, run_id: int, project_dir: Path | None = None
 ) -> tuple[object | None, float | None, str | None]:
-    """``(stream_parser, drain_timeout, runtime_name)`` for an adopted run, as ``start_agent`` sets them at spawn.
+    """``(stream_parser, drain_timeout, runtime_name)`` for an adopted run, as ``start_command`` sets them at spawn.
 
     A direct-spawn role never goes through an AgentRuntime, so it gets none. The runtime is the one
     configured now: a config switched between the spawn and the restart would parse with the wrong one,

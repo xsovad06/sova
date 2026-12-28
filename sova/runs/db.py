@@ -480,29 +480,6 @@ async def _get_task_run_status(run_id: int, project_dir: Path) -> str | None:
         return None
 
 
-async def _has_wrapped_failure(run_id: int, project_dir: Path) -> bool:
-    """True when ``sova run`` already recorded this run ``failed`` for a wrapped role (``WRAPPED_FAILURE_KEY``).
-
-    The wrapping agent's own exit is 0 once it ends its turn, so ``_wait_and_finalize`` reads the stored row to
-    keep that 0 from announcing a success (notification, lifecycle phase, auto-handoff) the row contradicts.
-    False (rather than raising) when the row cannot be read: the exit code then stands as before.
-    """
-    try:
-        from sova.core.state import WRAPPED_FAILURE_KEY
-        from sova.db.models import TaskRun
-
-        async with await get_session(project_dir=project_dir) as session:
-            task_run = await session.get(TaskRun, run_id)
-            return (
-                task_run is not None
-                and task_run.status == TaskStatus.FAILED
-                and bool((task_run.assessment_json or {}).get(WRAPPED_FAILURE_KEY))
-            )
-    except (SQLAlchemyError, OSError):
-        log.debug("task_run.wrapped_failure_read_failed", run_id=run_id, exc_info=True)
-        return False
-
-
 async def _engine_announced_failure(run_id: int, project_dir: Path) -> bool:
     """True when the workflow engine already sent the FAILED push for this run (its newest FailureRecord says so).
 

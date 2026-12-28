@@ -14,7 +14,6 @@ from structlog.testing import capture_logs
 from sova.adapters.base import Task, TaskState
 from sova.config.models import LdapConfig, ProjectConfig, RolesConfig
 from sova.core.context import ExecutionContext
-from sova.core.dag import DAGExecutor
 from sova.core.review.run import load_spec_sections
 from sova.core.state import TaskStatus
 from sova.core.workflow import WorkflowEngine
@@ -8192,203 +8191,39 @@ class TestReviewerExceptionPaths:
 
 
 # ---------------------------------------------------------------------------
-# CustomRole
+# Dispatcher: async lookup
 # ---------------------------------------------------------------------------
 
 
-class TestCustomRole:
-    def test_custom_role_from_definition(self) -> None:
-        """CustomRole sets attributes from WorkflowDefinition."""
-        from sova.db.models import WorkflowDefinition
-        from sova.roles.custom import CustomRole
+class TestGetRoleAsync:
+    """`get_role_async()` knows the built-in roles only and never opens the database (issue #1815)."""
 
-        defn = WorkflowDefinition(
-            id=1,
-            name="my-role",
-            description="A custom role",
-            graph_json={"nodes": [{"id": "n1", "command": "develop"}], "edges": []},
-            input_states=["researched"],
-            output_state="in_review",
-        )
-        role = CustomRole(defn)
-        assert role.name == "my-role"
-        assert role.description == "A custom role"
-        assert TaskState.RESEARCHED in role.allowed_input_states
+    @pytest.fixture(autouse=True)
+    def _no_database(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def opened(*_args: object, **_kwargs: object) -> None:
+            pytest.fail("role resolution opened a database session")
 
-    async def test_custom_role_assess(self) -> None:
-        """CustomRole.assess_task returns a generic assessment."""
-        from sova.db.models import WorkflowDefinition
-        from sova.roles.custom import CustomRole
+        monkeypatch.setattr("sova.roles.dispatcher.get_session", opened)
 
-        defn = WorkflowDefinition(
-            id=1,
-            name="test",
-            description="",
-            graph_json={"nodes": [], "edges": []},
-            input_states=[],
-            output_state="",
-        )
-        role = CustomRole(defn)
-        task = Task(id="1", title="Test", body="", state=TaskState.RESEARCHED)
-        assessment = await role.assess_task(task)
-        assert assessment.suitability == "ready"
-
-    async def test_custom_role_rejects_wrong_state(self, tmp_path: Path) -> None:
-        """CustomRole.execute rejects tasks in wrong state."""
-        from sova.db.models import WorkflowDefinition
-        from sova.roles.custom import CustomRole
-
-        defn = WorkflowDefinition(
-            id=1,
-            name="test",
-            description="",
-            input_states=["researched"],
-            output_state="in_review",
-            graph_json={"nodes": [{"id": "n1", "command": "develop"}], "edges": []},
-        )
-        role = CustomRole(defn)
-        ctx = _make_ctx(tmp_path, state=TaskState.BACKLOG, force=False)
-        result = await role.execute(ctx)
-        assert not result.success
-        assert "not ready" in result.summary.lower()
-
-    async def test_custom_role_execute_success(self, tmp_path: Path) -> None:
-        """CustomRole.execute returns success when DAG completes."""
-        from decimal import Decimal
-        from unittest.mock import patch
-
-        from sova.core.dag import DAGResult
-        from sova.db.models import WorkflowDefinition
-        from sova.roles.custom import CustomRole
-
-        defn = WorkflowDefinition(
-            id=1,
-            name="test-role",
-            description="",
-            input_states=["researched"],
-            output_state="in_review",
-            graph_json={"nodes": [{"id": "n1", "command": "develop"}], "edges": []},
-        )
-        role = CustomRole(defn)
-        ctx = _make_ctx(tmp_path, state=TaskState.RESEARCHED)
-
-        mock_result = DAGResult(success=True, summary="DAG completed: 1 nodes executed", total_cost_usd=Decimal("0.5"))
-        with patch.object(DAGExecutor, "execute", new=AsyncMock(return_value=mock_result)):
-            result = await role.execute(ctx)
-
-        assert result.success
-        assert result.output_state == TaskState.IN_REVIEW
-        assert "1 nodes" in result.summary
-
-    async def test_custom_role_execute_dag_failure(self, tmp_path: Path) -> None:
-        """CustomRole.execute returns failure when DAG fails."""
-        from unittest.mock import patch
-
-        from sova.core.dag import DAGResult
-        from sova.db.models import WorkflowDefinition
-        from sova.roles.custom import CustomRole
-
-        defn = WorkflowDefinition(
-            id=1,
-            name="test-role",
-            description="",
-            input_states=["researched"],
-            output_state="in_review",
-            graph_json={"nodes": [{"id": "n1", "command": "develop"}], "edges": []},
-        )
-        role = CustomRole(defn)
-        ctx = _make_ctx(tmp_path, state=TaskState.RESEARCHED)
-
-        mock_result = DAGResult(success=False, summary="DAG failed at node n1", error="develop step crashed")
-        with patch.object(DAGExecutor, "execute", new=AsyncMock(return_value=mock_result)):
-            result = await role.execute(ctx)
-
-        assert not result.success
-        assert "develop step crashed" in result.error
-
-    def test_custom_role_empty_input_states_accepts_all(self) -> None:
-        """When input_states is empty, any state is accepted."""
-        from sova.db.models import WorkflowDefinition
-        from sova.roles.custom import CustomRole
-
-        defn = WorkflowDefinition(
-            id=1,
-            name="test",
-            description="",
-            input_states=[],
-            output_state="",
-            graph_json={"nodes": [{"id": "n1", "command": "develop"}], "edges": []},
-        )
-        role = CustomRole(defn)
-        task = Task(id="1", title="Test", state=TaskState.BACKLOG)
-        assert role.validate_preconditions(task)
-
-    def test_custom_role_no_output_state(self) -> None:
-        """When output_state is empty, output_state is None."""
-        from sova.db.models import WorkflowDefinition
-        from sova.roles.custom import CustomRole
-
-        defn = WorkflowDefinition(
-            id=1,
-            name="test",
-            description="",
-            input_states=[],
-            output_state="",
-            graph_json={"nodes": [{"id": "n1", "command": "develop"}], "edges": []},
-        )
-        role = CustomRole(defn)
-        assert role.output_state is None
-
-
-# ---------------------------------------------------------------------------
-# Dispatcher: async fallback
-# ---------------------------------------------------------------------------
-
-
-class TestDispatcherAsyncFallback:
-    async def test_get_role_async_builtin(self) -> None:
-        """get_role_async returns built-in roles."""
+    @pytest.mark.parametrize("name", ["developer", "planner", "researcher", "reviewer", "triage"])
+    async def test_resolves_each_built_in_role(self, name: str) -> None:
         from sova.roles.dispatcher import get_role_async
 
-        role = await get_role_async("developer")
-        assert role.name == "developer"
+        assert (await get_role_async(name)).name == name
 
-    async def test_get_role_async_custom(self) -> None:
-        """get_role_async falls back to DB for custom roles."""
-        from sova.db.models import WorkflowDefinition
-        from sova.db.session import get_session
+    async def test_resolves_a_configured_nickname(self) -> None:
+        from sova.config.models import RolesConfig
         from sova.roles.dispatcher import get_role_async
 
-        async with await get_session() as session:
-            async with session.begin():
-                defn = WorkflowDefinition(
-                    name="my-custom",
-                    description="Custom",
-                    graph_json={"nodes": [{"id": "n1", "command": "test"}], "edges": []},
-                    input_states=["researched"],
-                    output_state="in_review",
-                )
-                session.add(defn)
+        role = await get_role_async("bob", config=RolesConfig(nicknames={"bob": "reviewer"}))
 
-        role = await get_role_async("my-custom")
-        assert role.name == "my-custom"
+        assert role.name == "reviewer"
 
-    async def test_get_role_async_unknown(self) -> None:
-        """get_role_async raises ValueError for unknown names."""
-        from sova.roles.dispatcher import get_role_async
+    async def test_an_unknown_name_raises_and_lists_the_valid_ones(self) -> None:
+        from sova.roles.dispatcher import UnknownRoleError, get_role_async
 
-        with pytest.raises(ValueError, match="Unknown role"):
-            await get_role_async("nonexistent")
-
-    async def test_get_role_async_db_failure_propagates(self) -> None:
-        """get_role_async re-raises DB failures instead of returning 'Unknown role'."""
-        from unittest.mock import patch
-
-        from sova.roles.dispatcher import get_role_async
-
-        with patch("sova.roles.dispatcher.get_session", side_effect=RuntimeError("DB down")):
-            with pytest.raises(RuntimeError, match="DB down"):
-                await get_role_async("some-custom-role")
+        with pytest.raises(UnknownRoleError, match="Unknown role: 'docs-sweep'. Available: developer, planner"):
+            await get_role_async("docs-sweep")
 
 
 # ---------------------------------------------------------------------------

@@ -117,7 +117,7 @@ lint-tree: ## Whole-tree invariant scans (every tracked file, not just a diff); 
 	bash invariants/logger-name.sh --all .
 
 # A classic script is one a template loads with a plain <script src="/static/...">: the templates decide, so there is no
-# list to keep here. That is static/js/core/ (templates/_core_scripts.html), the corner widgets and the role editor;
+# list to keep here. That is static/js/core/ (templates/_core_scripts.html) and the corner widgets;
 # their top-level names are globals. Every other file under static/js/ is an ES module, loaded by import().
 # A classic script is compiled with vm.Script, as a browser parses it: `node --check file.js` detects module syntax and
 # would accept an `export`, and CommonJS mode would accept a top-level `return`.

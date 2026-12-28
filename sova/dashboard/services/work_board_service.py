@@ -620,10 +620,8 @@ def _reason_for_needs(state: str) -> tuple[str, str]:
 
 def _retry_allowed(item: dict, role: str) -> bool:
     """Whether a new run of *role* passes the state gate a start applies, so a card never offers a refused Retry."""
-    if ":" in role:
-        return False  # "command:..." and "supervisor:..." runs are no agent role: the start route refuses the name
     if role not in BUILTIN_ROLE_NAMES:
-        return True  # a custom role's states are in the database: its own start decides
+        return False  # e.g. a "command:..." or "supervisor:..." run is no agent role: the start route refuses the name
     if item.get("pr_number") and role in ("developer", "reviewer"):
         return True  # a run on an open PR addresses or reviews it, whatever state the issue is in
     accepted = get_role(role).allowed_input_states

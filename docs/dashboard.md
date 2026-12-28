@@ -14,7 +14,6 @@ sova dashboard --project /path/to/project    # http://localhost:8111
 | **Lifecycle** | Issue lifecycle rail (development through post-merge) |
 | **Costs** | Per-task and per-model cost tracking and aggregation |
 | **Queue** | Batch triage/harden operations with progress tracking |
-| **Roles** | View and edit custom workflow roles (DAG-based) |
 | **Settings** | Runtime configuration management |
 | **Setup** | Project onboarding wizard with directory browser |
 | **Style Guide** | Design system reference with live component examples |

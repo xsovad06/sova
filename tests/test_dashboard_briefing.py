@@ -643,4 +643,4 @@ async def test_briefing_is_first_entry_of_the_more_group(client: AsyncClient) ->
     ):
         resp = await client.get("/work")
     group = resp.text[resp.text.index('id="sidebar-more-group"') :]
-    assert group.index('href="/briefing"') < group.index('href="/roles"')
+    assert group.index('href="/briefing"') < group.index('href="/queue"')

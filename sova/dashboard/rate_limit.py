@@ -49,7 +49,7 @@ API_RATE_LIMITER_STATE = "api_rate_limiter"
 
 # Path templates (relative to the registration prefix) of the SSE routes, which are exempt. Matched
 # against the route template, not the request path, so a parameterized route such as
-# `/roles/{name}` stays limited when a client asks for `/roles/stream`.
+# `/commands/{name}` stays limited when a client asks for `/commands/stream`.
 # tests/test_dashboard_rate_limit.py checks every StreamingResponse route is listed.
 STREAM_ROUTE_PATHS = frozenset({"/feed/stream", "/agents/{run_id}/output/stream"})
 

@@ -251,7 +251,6 @@ class TestStaticJsLayout:
             "components/reconnect-flow.js",
             "components/resource-widget.js",
             "components/provider-status-widget.js",
-            "pages/role_editor/role-editor.js",
         }
 
     def test_every_core_file_is_in_the_load_list_once(self) -> None:

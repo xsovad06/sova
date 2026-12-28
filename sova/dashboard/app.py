@@ -59,6 +59,7 @@ from sova.dashboard.routers import (
     agents,
     auth,
     briefing,
+    commands,
     conversations,
     costs,
     dependencies,
@@ -78,7 +79,6 @@ from sova.dashboard.routers import (
     quota,
     reliability,
     resources,
-    roles,
     runs,
     settings,
     setup,
@@ -1676,16 +1676,6 @@ def _setup_multi_project(app: FastAPI, templates: Jinja2Templates) -> None:
             request, _project_page(request, templates, slug, "lifecycle.html", "work", issue_number=issue_number)
         )
 
-    @app.get("/p/{slug}/roles", responses=_UNKNOWN_PROJECT_RESPONSE)
-    async def project_roles(request: Request, slug: str) -> Response:
-        return _with_csrf_cookie(request, _project_page(request, templates, slug, "roles.html", "roles"))
-
-    @app.get("/p/{slug}/roles/{name}", responses=_UNKNOWN_PROJECT_RESPONSE)
-    async def project_role_detail(request: Request, slug: str, name: str) -> Response:
-        return _with_csrf_cookie(
-            request, _project_page(request, templates, slug, "role_editor.html", "roles", role_name=name)
-        )
-
     @app.get("/p/{slug}/commands", responses=_UNKNOWN_PROJECT_RESPONSE)
     async def project_commands(request: Request, slug: str) -> Response:
         """Render the command content browser page for a specific project."""
@@ -1903,16 +1893,6 @@ def _register_page_routes(app: FastAPI, templates: Jinja2Templates) -> None:
             templates.TemplateResponse(request, "lifecycle.html", {"page": "work", "issue_number": issue_number}),
         )
 
-    @app.get("/roles")
-    async def roles_page(request: Request) -> Response:
-        return _with_csrf_cookie(request, templates.TemplateResponse(request, "roles.html", {"page": "roles"}))
-
-    @app.get("/roles/{name}")
-    async def role_detail_page(request: Request, name: str) -> Response:
-        return _with_csrf_cookie(
-            request, templates.TemplateResponse(request, "role_editor.html", {"page": "roles", "role_name": name})
-        )
-
     @app.get("/commands")
     async def commands_page(request: Request) -> Response:
         """Render the command content browser page."""
@@ -2007,7 +1987,8 @@ def _register_api_routers(app: FastAPI, *, prefix: str) -> None:
     app.include_router(work.router, prefix=prefix, dependencies=guard_deps)
     app.include_router(issues.router, prefix=prefix, dependencies=guard_deps)
     app.include_router(lifecycle.router, prefix=prefix, dependencies=guard_deps)
-    app.include_router(roles.router, prefix=prefix, dependencies=guard_deps)
+    app.include_router(commands.router, prefix=prefix, dependencies=guard_deps)
+    app.include_router(commands.moved_router, prefix=prefix, dependencies=guard_deps)
     app.include_router(spec.router, prefix=prefix, dependencies=guard_deps)
     app.include_router(prs.router, prefix=prefix, dependencies=guard_deps)
     app.include_router(quota.router, prefix=prefix, dependencies=guard_deps)

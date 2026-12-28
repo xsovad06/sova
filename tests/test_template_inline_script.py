@@ -23,10 +23,6 @@ _PAGES_JS = _DASHBOARD / "static" / "js" / "pages"
 
 MAX_INLINE_SCRIPT_LINES = 20
 
-# A classic page script, whose top-level functions are globals its markup may call (docs/design-system.md, "Script
-# Layout").
-_CLASSIC_PAGE_SCRIPTS = {"role_editor.html": "pages/role_editor/role-editor.js"}
-
 # base.html's shell: the window.SOVA_* globals every page reads, and the dynamic imports that start the feed panel and
 # the phone shell. The rest of base.html is checked like any template.
 _SHELL_BLOCKS = {"base.html"}
@@ -114,7 +110,7 @@ def _violations(path: Path) -> list[str]:
     name = _name(path)
     found = []
     markup = _SCRIPT.sub("", source)
-    if name not in _CLASSIC_PAGE_SCRIPTS and _INLINE_HANDLER.search(markup):
+    if _INLINE_HANDLER.search(markup):
         found.append("an inline on* handler: use data-action")
     for attrs, body in _inline_scripts(source):
         if _is_data_block(attrs):
@@ -152,9 +148,7 @@ def test_template_holds_markup_and_page_data_only(path: Path) -> None:
 
 @pytest.mark.parametrize(
     "path",
-    sorted(
-        p for p in _PAGES_JS.rglob("*.js") if p.relative_to(_PAGES_JS).as_posix() not in _CLASSIC_PAGE_SCRIPTS.values()
-    ),
+    sorted(_PAGES_JS.rglob("*.js")),
     ids=lambda p: p.relative_to(_PAGES_JS).as_posix(),
 )
 def test_page_module_builds_no_inline_handler(path: Path) -> None:
@@ -316,7 +310,6 @@ _ENTRY_PAGES = (
     "home",
     "phone",
     "pr_metrics",
-    "roles",
     "settings",
     "specs",
     "style_guide",
@@ -482,8 +475,7 @@ def test_every_module_that_emits_an_action_is_checked_by_some_page() -> None:
     }
     emitting = {p.resolve() for p in _js_modules() if _emitted(p.read_text(encoding="utf-8"))}
     unchecked = sorted(p.relative_to(_STATIC_JS).as_posix() for p in emitting - checked)
-    # role_editor's classic script uses inline handlers, not data-action (_CLASSIC_PAGE_SCRIPTS).
-    assert [p for p in unchecked if p not in _CLASSIC_PAGE_SCRIPTS.values()] == []
+    assert unchecked == []
 
 
 def test_registered_action_pattern() -> None:

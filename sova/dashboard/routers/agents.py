@@ -62,7 +62,6 @@ from sova.runs.lifecycle import (
 )
 from sova.runs.output_stream import get_output_stream_service
 from sova.runs.validation import (
-    ROLES_UNAVAILABLE,
     STATE_NOT_READY,
     UNKNOWN_ROLE,
     suitability_blocked_detail,
@@ -878,18 +877,13 @@ async def start_agent(req: StartAgentRequest, project_dir: ActiveProject) -> Sta
         if isinstance(result, dict) and ("error" in result or result.get("status") == "error"):
             # The board queues the issue on a full pool and says so; a failure on its card would contradict that.
             action.forget = result.get("code") == NO_FREE_SLOT
-            # An unknown role is a bad request, not a conflict with current state; an unreadable role table is
-            # an unavailable data source, which a retry may get past.
-            status_code = _START_REFUSAL_STATUS.get(result.get("code"), 409)
+            # An unknown role is a bad request; any other refusal is a conflict with the current state.
+            status_code = 400 if result.get("code") == UNKNOWN_ROLE else 409
             raise HTTPException(status_code=status_code, detail=_start_error_detail(result))
         action.message = f"Started the {result.get('role', role)} agent"
         if result.get("notice"):
             action.message += f". {result['notice']}"
     return result
-
-
-# The HTTP status of a start refusal by its code; any other refusal is a 409 conflict with the current state.
-_START_REFUSAL_STATUS = {UNKNOWN_ROLE: 400, ROLES_UNAVAILABLE: 503}
 
 
 def _issue_number(raw: object) -> int | None:

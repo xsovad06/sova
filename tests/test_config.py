@@ -2160,7 +2160,7 @@ class TestRoleRuntimeModel:
     def test_empty_by_default(self) -> None:
         assert RolesConfig().runtime_model_for("developer") == ""
 
-    @pytest.mark.parametrize("role", ["reviewer", "researcher", "planner", "triage", "my-custom-role", ""])
+    @pytest.mark.parametrize("role", ["reviewer", "researcher", "planner", "triage", "unknown-role", ""])
     def test_roles_without_a_field_report_no_pin(self, role: str) -> None:
         """Only the developer role reaches the coding-agent runtime today, so it is
         the only role with a field; any other role must read as "no pin", not raise."""

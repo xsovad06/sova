@@ -27,9 +27,9 @@ sova/
   sova/                            # Python package (15 modules)
     cli/                           # Typer CLI (29 subcommands)
     core/                          # Workflow engine, 34 step implementations, state machine
-    roles/                         # Agent roles (triage, researcher, developer, reviewer)
+    roles/                         # Agent roles (triage, researcher, developer, reviewer, planner)
     adapters/                      # Task source plugins (GitHub implemented; JIRA, Linear planned)
-    dashboard/                     # FastAPI web UI (33 routers, 44 services, 29 templates)
+    dashboard/                     # FastAPI web UI (33 routers, 44 services, 27 templates)
     scheduler/                     # Watch loop, server daemon
     llm/                           # Claude CLI async wrapper, cost tracking
     mcp/                           # MCP server for tool integration
@@ -141,7 +141,7 @@ Developer -> Reviewer -> Developer runs autonomously via `HandoffAction.auto_exe
 
 FastAPI web UI with Catppuccin dark theme, Tailwind CSS, and SVG icon system.
 
-### Pages (12 active)
+### Pages (10 active)
 - **Home**: project list (command center) for multi-project installations
 - **Agents**: multi-agent control panel (start/stop, status, handoff actions, task browser, cost/completion stats)
 - **Work**: issue-centric view linking issues to their TaskRuns and lifecycle
@@ -151,8 +151,6 @@ FastAPI web UI with Catppuccin dark theme, Tailwind CSS, and SVG icon system.
 - **Queue**: batch operations (triage/harden multiple issues), progress bar
 - **Settings**: runtime configuration management
 - **Setup**: project onboarding wizard with directory browser
-- **Roles**: role management and custom role configuration
-- **Role Editor**: visual DAG editor for custom workflow roles
 - **Style Guide**: design system reference with live component examples
 
 ### API
@@ -282,7 +280,7 @@ Fix model selection crash (unavailable version warning), consolidate fallback lo
 |---|---------|-------------|
 | #33 | VM deployment + always-on mode | systemd service hardening, notification abstraction, hybrid laptop+VM |
 | ~~#32~~ | ~~Team knowledge sharing~~ | ~~sync generalizable learnings across SOVA installations~~ (done) |
-| ~~#51~~ | ~~Visual role builder~~ | ~~dashboard page for composing custom agent roles as workflow DAGs~~ (done) |
+| ~~#51~~ | ~~Visual role builder~~ | ~~dashboard page for composing custom agent roles as workflow DAGs~~ (done, removed unused in #1815) |
 | ~~#24~~ | ~~Evaluate monetization~~ | ~~Q1 2027 decision: open-core vs hosted vs consulting~~ (not planned: kept as an internal tool) |
 | ~~--~~ | ~~JIRA adapter~~ | ~~JIRA Cloud task source with lifecycle enrichment~~ (done: #220) |
 | n/a | Additional adapters | Linear, Odoo task source adapters |

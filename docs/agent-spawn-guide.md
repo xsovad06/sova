@@ -126,7 +126,7 @@ git --version
 # GitHub CLI is available and authenticated
 gh auth status
 
-# Claude Code CLI (if using non-pipeline roles)
+# Claude Code CLI (dashboard commands and agent steps)
 which claude
 claude --version
 ```

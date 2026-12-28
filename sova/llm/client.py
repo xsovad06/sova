@@ -473,7 +473,7 @@ def reset_call_counter() -> None:
 def _increment_call_counter(n: int = 1) -> None:
     """Increment the current run's LLM invocation count by *n*, a no-op if none installed.
 
-    A run outside WorkflowEngine (reviewer/custom roles, which don't call
+    A run outside WorkflowEngine (the reviewer role, which doesn't call
     start_call_counter()) simply never accumulates a count, which is correct:
     the guard that reads it is only checked from WorkflowEngine's step loop.
     """

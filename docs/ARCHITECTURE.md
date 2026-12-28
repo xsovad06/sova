@@ -36,9 +36,9 @@ sova/
     cli/                           # Typer CLI (sova run, sova triage, etc.)
       app.py                       # Main app, subcommand registration
       commands/                    # Command modules (run, triage, harden, project, pr, admin, briefing, memory, assess, migrate, commands, server, mcp, supervisor, checks, board, audit)
-    core/                          # Workflow engine, steps, state machine, context, output writer, DAG executor
+    core/                          # Workflow engine, steps, state machine, context, output writer
     work/                          # Work domain logic beside core: state resolver and labels, review verdicts, PR state, feed event bus
-    roles/                         # Agent roles (triage, researcher, developer, reviewer, custom, planner, dispatcher)
+    roles/                         # Agent roles (triage, researcher, developer, reviewer, planner, dispatcher)
     adapters/                      # Task source plugins (github; jira, linear, manual planned)
     llm/                           # Claude CLI wrapper, cost tracking
     git/                           # Git operations (branch, pr, rebase), worktree management

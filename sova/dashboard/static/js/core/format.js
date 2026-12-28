@@ -12,7 +12,7 @@ function escapeHtml(text) {
     .replace(/'/g, '&#39;');
 }
 
-// Short alias used by the page templates and role-editor.js; defined once here so no page redeclares it.
+// Short alias used by the page scripts; defined once here so no page redeclares it.
 var esc = escapeHtml;
 
 function escapeJsStr(str) {

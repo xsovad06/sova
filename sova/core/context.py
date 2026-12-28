@@ -481,7 +481,7 @@ class ExecutionContext:
 
     # Wall-clock start of the current run (time.monotonic()), mirrored from
     # WorkflowEngine._run_started_at. 0.0 means "not set" (e.g. no
-    # WorkflowEngine involved, such as reviewer/custom roles), in which case
+    # WorkflowEngine involved, such as the reviewer role), in which case
     # the wall-clock component of resource_remaining_fraction contributes no
     # constraint.
     run_started_at: float = 0.0
