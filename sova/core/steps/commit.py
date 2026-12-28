@@ -225,7 +225,7 @@ class CommitStep(BaseStep):
         staged_stat = staged.stdout.strip() if staged.success else ""
 
         untracked_files = [f for f in untracked.stdout.split("\0") if f.strip()] if untracked.success else []
-        meaningful_untracked = tuple(f for f in untracked_files if not is_agent_artifact(f))
+        meaningful_untracked = tuple(f for f in untracked_files if f in ctx.rendered_paths or not is_agent_artifact(f))
 
         paths: list[str] = []
         if unstaged_names.success:
@@ -241,7 +241,9 @@ class CommitStep(BaseStep):
             untracked=meaningful_untracked,
             changed_files=changed_files,
             # Root files only: a project may track the agent directories, and a new file there belongs in the commit.
-            agent_notes=tuple(f for f in untracked_files if "/" not in f and is_agent_artifact(f)),
+            agent_notes=tuple(
+                f for f in untracked_files if "/" not in f and f not in ctx.rendered_paths and is_agent_artifact(f)
+            ),
         )
 
     async def _handle_no_changes(self, ctx: ExecutionContext) -> StepResult:

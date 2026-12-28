@@ -35,7 +35,10 @@ def projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]
     """Two registered projects, each with its own database, and nothing else a session could fall back to."""
     import sova.config.registry as reg_mod
     import sova.db.session as session_module
+    from sova.runs import pool as agent_pool
 
+    # A hub process never sets a startup project, but an earlier test's single-project app in this worker does.
+    monkeypatch.setattr(agent_pool, "_default_project_dir", None)
     monkeypatch.delenv("SOVA_DATABASE_URL", raising=False)
     monkeypatch.setattr(session_module, "_engine", None)
     monkeypatch.setattr(session_module, "_session_factory", None)

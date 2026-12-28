@@ -1266,8 +1266,12 @@ class DevelopStep(BaseStep):
 
         Only the loop's first run consults it: a run after a fix cycle checks
         the fix, which no earlier record covers. A failed lookup reads as no
-        record, so the check runs.
+        record, so the check runs, and so does a render that changed files after
+        the agent's own check (``ctx.render_changed_tree``).
         """
+        if ctx.render_changed_tree:
+            log.info("step.develop.recorded_pass_outdated_by_render")
+            return None
         try:
             from sova.commands.templates import build_variables
 

@@ -34,10 +34,12 @@ raises ``BillingError`` instead of spawning an uncapped agent.
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import re
 import time
 import weakref
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -46,6 +48,7 @@ from typing import TYPE_CHECKING
 from sova.commands.catalog import parse_frontmatter
 from sova.core.check_cache import PIPELINE_STAGE_ENV_KEY
 from sova.core.full_check import agent_wait_dir, agent_waits_excluded, turn_owner
+from sova.core.render import render_generated_files
 from sova.ipc.claude_stream import KIND_PROGRESS
 from sova.ipc.codex import CodexStreamParser
 from sova.ipc.codex_recovery import record_codex_session
@@ -359,19 +362,25 @@ def _stamp_runtime_report(result: LLMResult, runtime: AgentRuntime, ctx: Executi
 
 @dataclass(frozen=True)
 class _AgentStart:
-    """What ``spawn()`` is told about a step's agent besides its model, budget and environment."""
+    """How a step's agent starts besides its model, budget and environment, and whether SOVA renders after it."""
 
     config: ProjectConfig | None = None  # what a Claude agent loads at start, for a dispatch with no run context
     read_only: bool = False
     sandboxable: bool = True  # False for a step that declares agent_outside_sandbox
     pipeline_step: bool = True  # False for a step that declares agent_keeps_full_toolset
+    renders: bool = True  # False for a caller whose worktree must not be rendered (render_cmd)
 
 
 _DEFAULT_START = _AgentStart()
 
 
 def _step_start(
-    step: BaseStep, ctx: ExecutionContext | None, config: ProjectConfig | None, *, read_only: bool = False
+    step: BaseStep,
+    ctx: ExecutionContext | None,
+    config: ProjectConfig | None,
+    *,
+    read_only: bool = False,
+    renders: bool = True,
 ) -> _AgentStart:
     """The spawn settings of *step*'s agent, refused when its config was read without the stored ``agent.sandbox``."""
     sandboxable = not step.agent_outside_sandbox
@@ -388,7 +397,66 @@ def _step_start(
         read_only=read_only,
         sandboxable=sandboxable,
         pipeline_step=not step.agent_keeps_full_toolset,
+        renders=renders,
     )
+
+
+def _render_command(runtime: AgentRuntime, start: _AgentStart, ctx: ExecutionContext | None) -> str:
+    """The command SOVA runs after this call to regenerate files its sandboxed agent cannot write, or "" for none.
+
+    Decides both the prompt line and the render, so the agent is never told about a render that does not follow. The
+    text comes from the run's own config, never from the worktree, where the agent could have changed it.
+    """
+    if start.read_only or not start.renders or ctx is None or ctx.worktree_dir is None:
+        return ""
+    if not runtime.starts_sandboxed(ctx.config, sandboxable=start.sandboxable):
+        return ""
+    return ctx.config.render_cmd.strip()
+
+
+def _render_note(command: str) -> str:
+    return (
+        f"\n\nGenerated files: after you finish, SOVA itself runs `{command}` in this worktree to regenerate the "
+        "checked-in generated files (such as rendered command and skill files). Edit only their canonical sources, do "
+        "not edit or regenerate the generated files, and do not treat a test that fails only because they are out of "
+        "date with their sources as yours to fix."
+    )
+
+
+async def _with_render_after(
+    call: Awaitable[LLMResult],
+    command: str,
+    ctx: ExecutionContext | None,
+    runtime: AgentRuntime,
+    *,
+    model: str | None,
+    pin: tuple[str, str] | None,
+    route_honoured: bool,
+    task_type: str | None,
+) -> LLMResult:
+    """Await *call*, then run the render *command*, if any.
+
+    Also after an error, but not after a cancellation or when the sandboxed agent could not start.
+    """
+    if ctx is None or not command:
+        return await call
+    try:
+        result = await call
+    except SandboxUnavailableError:
+        raise
+    except Exception:
+        # What a failed agent edited stays in the worktree, and a later step may commit it.
+        await render_generated_files(ctx, command)
+        raise
+    try:
+        await render_generated_files(ctx, command)
+    except asyncio.CancelledError:
+        # The step never sees this result, so nothing else would bill the turn the agent completed.
+        _bill_failed_result(
+            ctx, runtime, result, model=model, pin=pin, route_honoured=route_honoured, task_type=task_type
+        )
+        raise
+    return result
 
 
 async def _dispatch_to_runtime(
@@ -438,8 +506,16 @@ async def _dispatch_to_runtime(
     predicate a successful one would get (see ``_run_agent_process()``).
     *route_honoured*/*task_type* are forwarded the same way, for the same
     reason on the routed-spend side.
+
+    Once the call ended, also in an error, SOVA regenerates the files a sandboxed agent cannot write
+    (``_render_command()``). A cancelled call renders nothing.
     """
     _raise_if_budget_cap_unsupported(runtime, max_budget_usd)
+    render_command = _render_command(runtime, start, ctx)
+    if render_command:
+        prompt += _render_note(render_command)
+    if ctx is not None:
+        ctx.render_changed_tree = False
     tree_changed = False
 
     async def _attempt(
@@ -473,10 +549,24 @@ async def _dispatch_to_runtime(
                 tree_changed = after is not None and after != baseline
             raise
 
-    if not runtime.honours_model_override:
+    with_render = functools.partial(
+        _with_render_after,
+        command=render_command,
+        ctx=ctx,
+        runtime=runtime,
+        model=model,
+        pin=pin,
+        route_honoured=route_honoured,
+        task_type=task_type,
+    )
+
+    async def _single_attempt() -> LLMResult:
         result = await _attempt(model, fallback_model, timeout, max_budget_usd)
         _stamp_runtime_report(result, runtime, ctx)
         return result
+
+    if not runtime.honours_model_override:
+        return await with_render(_single_attempt())
 
     def _is_eligible(exc: Exception) -> bool:
         if tree_changed:
@@ -487,7 +577,7 @@ async def _dispatch_to_runtime(
             )
         return not tree_changed
 
-    return await client.walk_model_chain(
+    chain = client.walk_model_chain(
         _attempt,
         primary=model,
         cfg=cfg,
@@ -511,6 +601,7 @@ async def _dispatch_to_runtime(
         normalize=lambda m: m,
         excluded_seconds=(lambda: ctx.check_wait_seconds) if ctx is not None else None,
     )
+    return await with_render(chain)
 
 
 def _ensure_task_type_model_compatible(
@@ -1185,6 +1276,7 @@ async def dispatch_runtime_prompt(
     ctx: ExecutionContext | None = None,
     read_only: bool = False,
     run_config: ProjectConfig | None = None,
+    renders: bool = True,
 ) -> LLMResult:
     """Run *prompt* on the configured AgentRuntime, whatever *step*.requires_tools says.
 
@@ -1193,7 +1285,8 @@ async def dispatch_runtime_prompt(
     configured ``LLMProvider`` is text-only. *read_only* asks the
     runtime to deny writes (and, for Codex, network) to the whole process tree,
     for an analysis whose result the calling step persists itself. *run_config* is the run's own config, from a
-    caller with no *ctx* to pass: the agent starts with it.
+    caller with no *ctx* to pass: the agent starts with it. *renders* is False for a worktree SOVA must not run
+    ``render_cmd`` in after the call.
     """
     if config_dir is not None:
         cfg, resolved_model, resolved_timeout = await client.prepare_invocation(
@@ -1219,7 +1312,7 @@ async def dispatch_runtime_prompt(
             runtime=runtime.name,
             message=f"{runtime.name} treats read_only as advisory: the prompt alone keeps the agent from writing",
         )
-    start = _step_start(step, ctx, start_config, read_only=read_only)
+    start = _step_start(step, ctx, start_config, read_only=read_only, renders=renders)
     _guard_prompt_or_raise(prompt, cfg)
     original_prompt = prompt
     prompt = client.maybe_compress(prompt, cwd, cfg=cfg)

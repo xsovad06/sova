@@ -58,8 +58,10 @@ from sova.core.new_code_coverage import (
     merge_base,
 )
 from sova.core.steps._commit_fold import _resolve_base_ref
-from sova.core.steps.address_review import _checked_tree
+from sova.core.steps.address_review import _checked_content
 from sova.core.steps.base import BaseStep, StepResult
+from sova.core.steps.commit import is_agent_artifact
+from sova.git.artifact_exclusions import RUNTIME_STATE_PATHS
 from sova.llm.errors import SandboxUnavailableError
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
@@ -209,9 +211,20 @@ def build_fix_prompt(report: NewCodeReport) -> str:
     return "\n\n".join(sections)
 
 
-async def _restore_tree(cwd: Path, before: str) -> bool:
+async def _untracked_agent_files(cwd: Path) -> frozenset[str] | None:
+    """Untracked agent-folder files, SOVA's runtime state aside; None when git could not list them."""
+    listed = await run("git", "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z", cwd=cwd)
+    if not listed.success:
+        return None
+    return frozenset(
+        n for n in listed.stdout.split("\0") if n and is_agent_artifact(n) and not n.startswith(RUNTIME_STATE_PATHS)
+    )
+
+
+async def _restore_tree(ctx: ExecutionContext, before: str, kept: frozenset[str]) -> bool:
     """Put the worktree's files back to the tree *before*, through a throwaway index; ``False`` when it cannot."""
-    after = await _checked_tree(cwd) if before else ""
+    cwd = Path(ctx.working_dir)
+    after = await _checked_content(ctx, kept) if before else ""
     if not after:
         return False
     if after == before:
@@ -234,12 +247,12 @@ async def _restore_tree(cwd: Path, before: str) -> bool:
     return True
 
 
-async def _discard_edits(ctx: ExecutionContext, cwd: Path, before: str) -> bool:
+async def _discard_edits(ctx: ExecutionContext, before: str, kept: frozenset[str]) -> bool:
     """Restore *before*, with the timeout's partial-work commit blocked unless the restore succeeds."""
     previous = ctx.partial_work_blocked
     # Blocked first: a cancel ends the await while the shielded restore is still running.
     ctx.partial_work_blocked = "a failed or cancelled fix pass left unverified edits that could not be discarded"
-    restored = await asyncio.shield(_restore_tree(cwd, before))
+    restored = await asyncio.shield(_restore_tree(ctx, before, kept))
     if restored:
         ctx.partial_work_blocked = previous
     return restored
@@ -326,10 +339,13 @@ class CheckNewCodeStep(BaseStep):
         self, ctx: ExecutionContext, base_sha: str, rules: RuleSelection, passes: _FixPasses
     ) -> bool:
         """Run one pass, discarding edits that cannot be verified when asked to; ``False`` ends the loop."""
-        cwd = Path(ctx.working_dir)
         before = ""
+        # Files already there that no commit takes: a render may rewrite one, and the rollback must put it back.
+        kept: frozenset[str] = frozenset()
         if self.discards_failed_pass:
-            before = await _checked_tree(cwd)
+            listed = await _untracked_agent_files(Path(ctx.working_dir))
+            kept = listed or frozenset()
+            before = "" if listed is None else await _checked_content(ctx, kept)
             if not before:
                 passes.note = "; no fix pass, the worktree could not be snapshotted"
                 return False
@@ -339,11 +355,11 @@ class CheckNewCodeStep(BaseStep):
         except (asyncio.CancelledError, SandboxUnavailableError):
             # The engine's step timeout commits whatever the worktree holds, so discard before it does.
             if before:
-                await _discard_edits(ctx, cwd, before)
+                await _discard_edits(ctx, before, kept)
             raise
         if rechecked is None:
             if before:
-                passes.unverified = not await _discard_edits(ctx, cwd, before)
+                passes.unverified = not await _discard_edits(ctx, before, kept)
                 outcome = "left UNVERIFIED in the worktree" if passes.unverified else "discarded"
                 passes.note = f"; {failure}, its edits {outcome}"
             return False

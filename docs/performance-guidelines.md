@@ -18,6 +18,7 @@ All configurable timeouts cascade from SOVA config or env vars (`SOVA_` prefix).
 | Develop step (complex tier) | 3600s | `develop.step_timeout_complex` | `sova/config/models.py` |
 | Develop check phase | 600s | `develop.check_timeout` | `sova/config/models.py` |
 | Wait for the machine-wide full-check turn (on top of the step's deadline) | 7200s | `develop.check_queue_timeout` | `sova/config/models.py` |
+| Render of generated files after a sandboxed agent call (on top of the step's deadline) | 300s | Hardcoded (`RENDER_TIMEOUT_SECONDS`) | `sova/core/render.py` |
 | Develop LLM fix | 600s | `develop.fix_timeout` | `sova/config/models.py` |
 | Develop max fix time | 1800s | `develop.max_fix_time` | `sova/config/models.py` |
 | Develop task fetch (spec-freshness fallback) | 15s | `develop.task_fetch_timeout` | `sova/config/models.py` |

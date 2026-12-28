@@ -183,6 +183,9 @@ _PERSISTED_FINDING_KEYS = ("ref", "thread_id", "action", "needs_assessment", "as
 COMPLEXITY_KEY = "complexity"
 # Key in TaskRun.assessment_json holding ExecutionContext.test_failure_evidence: a resumed run skips develop.
 TEST_FAILURE_EVIDENCE_KEY = "test_failure_evidence"
+# Key in TaskRun.assessment_json holding ExecutionContext.rendered_paths, sorted: a resumed run skips the step whose
+# agent call they were rendered after.
+RENDERED_PATHS_KEY = "rendered_paths"
 
 
 @dataclass
@@ -314,6 +317,13 @@ class ExecutionContext:
     # coverage as unverified, never a figure from whatever report is on disk. A reused pass carries the stamp stored
     # with it, so a report a later targeted run rewrote is reported as replaced.
     coverage_report_stamp: str = ""
+    # Set when SOVA's render after the last agent call (render_cmd, sova.core.render) changed the worktree or may have:
+    # a check pass that agent recorded then says nothing about the files on disk. Reset before every agent call.
+    render_changed_tree: bool = False
+    # Every path a render of this run changed. The commit and stamp paths leave out untracked files in agent folders,
+    # except these: a rendered new command is the branch's own. Persisted, because after a resume nothing names them
+    # again: a completed step does not rerun, and the render of a rerun one finds them already written.
+    rendered_paths: set[str] = field(default_factory=set)
     # Set by AddressReviewStep once the LLM has addressed the reviewer's findings,
     # read by ResolveReviewThreadsStep to post the address summary on the PR
     # after the push, and by the handoff step to record what was addressed.
@@ -500,7 +510,8 @@ class ExecutionContext:
     # exactly that long. step_clock_paused() moves its deadline.
     step_timeout_scope: asyncio.Timeout | None = None
 
-    # Seconds this run spent waiting for the machine-wide check turn, left out of every run-wide wall-clock limit.
+    # Seconds this run spent with its step clock paused (step_clock_paused(): mostly waiting for the machine-wide check
+    # turn), left out of every run-wide wall-clock limit.
     check_wait_seconds: float = 0.0
 
     def add_cost(self, amount: Decimal) -> None:
@@ -730,7 +741,8 @@ class ExecutionContext:
     def step_clock_paused(self) -> Iterator[None]:
         """Leave the time spent in the block out of the step's deadline and the run's wall-clock limits.
 
-        For a wait that is not the step's own work and has its own bound (another run's full check, issue #1749).
+        For time that is not the step's own work and has its own bound: another run's full check (issue #1749), or
+        SOVA's render after an agent call (``sova.core.render``).
         The engine's timeout cannot fire inside the block, and afterwards the step has as much time left as it had
         before it. The added-back time is counted once per block, also when the block is cancelled.
         """

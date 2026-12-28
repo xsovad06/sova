@@ -22,6 +22,7 @@ from sova.core.check_cache import (
     seed_outputs,
     should_skip,
     snapshot_untracked,
+    worktree_path_states,
 )
 from sova.utils.shell import ShellResult, run
 from tests.process_fakes import copy_git_template
@@ -426,6 +427,41 @@ class TestHashFailureModes:
         monkeypatch.setattr(check_cache, "run", self._failing_run(("git", "diff")))
 
         assert await should_skip(tmp_path, CHECK_CMD) is False
+
+    @pytest.mark.parametrize(
+        "failing_argv",
+        [
+            pytest.param(("git", "rev-parse", "HEAD"), id="base"),
+            pytest.param(("git", "rev-parse", "--show-toplevel"), id="top-level"),
+            pytest.param(("git", "ls-files"), id="untracked"),
+        ],
+    )
+    async def test_path_states_are_unknown_when_git_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing_argv: tuple[str, ...]
+    ) -> None:
+        await _init_repo(tmp_path)
+        assert await worktree_path_states(tmp_path) == {}
+        monkeypatch.setattr(check_cache, "run", self._failing_run(failing_argv))
+
+        assert await worktree_path_states(tmp_path) is None
+
+    async def test_an_unreadable_path_does_not_hide_the_others(self, tmp_path: Path) -> None:
+        await _init_repo(tmp_path)
+        nested = tmp_path / "nested"
+        nested.mkdir()
+        await run("git", "init", "-q", cwd=nested)
+        (tmp_path / "new.md").write_text("new\n", encoding="utf-8")
+        locked = tmp_path / "locked.md"
+        locked.write_text("secret\n", encoding="utf-8")
+        locked.chmod(0)
+
+        states = await worktree_path_states(tmp_path)
+
+        assert states is not None
+        assert states["nested/"] == check_cache.UNREADABLE
+        assert states["new.md"] != check_cache.UNREADABLE
+        if os.geteuid() != 0:  # root reads a mode 000 file
+            assert states["locked.md"] == check_cache.UNREADABLE
 
     async def test_true_when_base_resolves_through_origin_head_symref(self, tmp_path: Path, monkeypatch) -> None:
         """origin/HEAD is preferred over the hardcoded origin/main fallback, so a

@@ -9,6 +9,8 @@ import asyncio
 import json
 import os
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -16,7 +18,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.config.models import ProjectConfig
+from sova.core.context import ExecutionContext
+from sova.core.steps.base import StepResult
 from tests.core_helpers import _make_ctx
+from tests.process_fakes import EditingAgentRuntime
 
 # Every test in this module runs against the shared per-worker in-memory DB
 # (see ``tests/conftest.py:reset_db_rows``).
@@ -2469,3 +2474,97 @@ class TestDevelopStepDiffSize:
 
         assert result.success is False
         assert ctx.diff_size_warning is None
+
+
+class TestDevelopStepRendersGeneratedFiles:
+    """The project's own check fails on drift between a source and its rendered copy (#1800)."""
+
+    async def _repo(self, tmp_path: Path) -> Path:
+        repo = await _feature_repo(tmp_path)
+        for name in ("source.md", "rendered.md"):
+            (repo / name).write_text("old\n", encoding="utf-8")
+        (repo / ".claude" / "commands").mkdir(parents=True)
+        (repo / ".claude" / "commands" / "develop.md").write_text("Develop $ARGUMENTS", encoding="utf-8")
+        await _git(repo, "add", "-A")
+        await _git(repo, "commit", "-m", "files")
+        return repo
+
+    @staticmethod
+    def _ctx(tmp_path: Path, repo: Path, *, render: bool = True) -> ExecutionContext:
+        ctx = _make_ctx(tmp_path, worktree_dir=repo)
+        ctx.config.agent.sandbox = True
+        ctx.config.render_cmd = "cp source.md rendered.md" if render else ""
+        # The second file stands for a defect of the agent's own, which only a fix cycle repairs.
+        ctx.config.check_cmd = "echo run >> ../checks; cmp source.md rendered.md && ! test -e defect"
+        return ctx
+
+    @staticmethod
+    async def _develop(
+        ctx: ExecutionContext, *turns: Callable[[str], str | None]
+    ) -> tuple[StepResult, EditingAgentRuntime]:
+        from sova.core.steps.develop import DevelopStep
+
+        runtime = EditingAgentRuntime(*turns)
+        with (
+            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
+            patch("sova.core.steps.develop._append_implementation_notes", AsyncMock()),
+        ):
+            return await DevelopStep().execute(ctx), runtime
+
+    @pytest.mark.parametrize("render", [True, False])
+    async def test_an_agent_that_did_not_render_needs_no_fix_cycle(self, tmp_path: Path, render: bool) -> None:
+        repo = await self._repo(tmp_path)
+        ctx = self._ctx(tmp_path, repo, render=render)
+        ctx.config.develop.max_fix_cycles = 1
+
+        def edit(_prompt: str) -> None:
+            (repo / "source.md").write_text("new\n", encoding="utf-8")
+
+        result, runtime = await self._develop(ctx, edit)
+
+        assert result.success is render
+        assert len(runtime.spawn_calls) == (1 if render else 2)
+        assert (repo / "rendered.md").read_text(encoding="utf-8") == ("new\n" if render else "old\n")
+
+    async def test_the_files_are_rendered_after_every_fix_cycle(self, tmp_path: Path) -> None:
+        repo = await self._repo(tmp_path)
+
+        def develop(_prompt: str) -> None:
+            (repo / "source.md").write_text("new\n", encoding="utf-8")
+            (repo / "defect").write_text("", encoding="utf-8")
+
+        def fix(_prompt: str) -> None:
+            (repo / "source.md").write_text("newer\n", encoding="utf-8")
+            (repo / "defect").unlink()
+
+        result, runtime = await self._develop(self._ctx(tmp_path, repo), develop, fix)
+
+        assert result.success, result.error
+        assert len(runtime.spawn_calls) == 2
+        assert (repo / "rendered.md").read_text(encoding="utf-8") == "newer\n"
+
+    @pytest.mark.parametrize("rendered", [True, False])
+    async def test_a_pass_the_agent_recorded_before_a_changing_render_is_not_reused(
+        self, tmp_path: Path, rendered: bool
+    ) -> None:
+        """The record still matches the content hash: it left the rendered file out as an output of the check."""
+        from sova.core.check_cache import has_recorded_pass, record_result
+
+        repo = await self._repo(tmp_path)
+        ctx = self._ctx(tmp_path, repo)
+        ctx.config.render_cmd = "echo rendered > generated.md" if rendered else ""
+        ctx.config.check_cmd = "echo run >> ../checks"
+
+        def edit(_prompt: str) -> None:
+            (repo / "source.md").write_text("new\n", encoding="utf-8")
+            (repo / "generated.md").write_text("old\n", encoding="utf-8")
+            # In its own loop, as the agent's `sova checks record` runs in its own process.
+            with ThreadPoolExecutor(1) as pool:
+                record = record_result(repo, ctx.config.check_cmd, passed=True, pre_untracked=set())
+                assert pool.submit(asyncio.run, record).result()
+
+        result, _ = await self._develop(ctx, edit)
+
+        assert result.success, result.error
+        assert await has_recorded_pass(repo, ctx.config.check_cmd)
+        assert (tmp_path / "checks").exists() is rendered

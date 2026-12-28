@@ -863,11 +863,11 @@ _CHECKED_TREE_FAILED_EVENT = "step.address_review.checked_tree_failed"
 async def _checked_tree(cwd: Path, own_paths: frozenset[str] = frozenset()) -> str:
     """The tree the worktree's content becomes once SOVA folds it into the branch, or "" when it cannot be read.
 
-    HEAD plus every staged, unstaged and untracked change except agent artifacts (what the fold step commits; the
-    pre-push fold also takes the artifacts in *own_paths*), written through a throwaway index so neither the real
-    index nor the stash stack is touched. A decision is bound to it: a later change to the code (a hook fix, an
-    autofix) gives the branch another tree and so invalidates the decision, and the step that made it is named
-    (``note_address_tree_change()``). Never raises: any error yields "", which leaves every decision open.
+    HEAD plus every staged, unstaged and untracked change except agent artifacts not in *own_paths* (what the fold
+    step commits), written through a throwaway index so neither the real index nor the stash stack is touched. A
+    decision is bound to it: a later change to the code (a hook fix, an autofix) gives the branch another tree and so
+    invalidates the decision, and the step that made it is named (``note_address_tree_change()``). Never raises: any
+    error yields "", which leaves every decision open.
     """
     try:
         with tempfile.TemporaryDirectory(prefix="sova-checked-") as scratch:
@@ -897,6 +897,19 @@ async def _checked_tree(cwd: Path, own_paths: frozenset[str] = frozenset()) -> s
     return tree.stdout.strip() if tree.success else ""
 
 
+async def _checked_content(ctx: ExecutionContext, also: frozenset[str] = frozenset()) -> str:
+    """:func:`_checked_tree` with the agent-folder files the branch carries (:func:`own_agent_files`).
+
+    "" when those could not be listed: a tree without them would look like the content and not be it.
+    """
+    try:
+        own_files = await own_agent_files(ctx)
+    except Exception:  # noqa: BLE001 (a git error of any kind only leaves the decisions open)
+        log.warning(_CHECKED_TREE_FAILED_EVENT, exc_info=True)
+        return ""
+    return "" if own_files is None else await _checked_tree(ctx.working_dir, own_files | also)
+
+
 async def _stamp_checked_state(ctx: ExecutionContext) -> None:
     """Bind every recorded decision to the commit and tree the agent's checked worktree became.
 
@@ -911,7 +924,7 @@ async def _stamp_checked_state(ctx: ExecutionContext) -> None:
         log.warning("step.address_review.checked_head_failed", exc_info=True)
         head = None
     checked_head = head.stdout.strip() if head is not None and head.success else ""
-    checked_tree = await _checked_tree(ctx.working_dir)
+    checked_tree = await _checked_content(ctx)
     for decision in ctx.address_decisions:
         decision["checked_head"] = checked_head
         decision["checked_tree"] = checked_tree
@@ -1450,8 +1463,7 @@ class AddressReviewStep(BaseStep):
             log.warning("step.address_review.decisions_rejected", pr=None, errors=review.decision_errors)
         # A tree, not a commit: the fold below gives the same content another commit. Unreadable files leave it "",
         # which reports every claimed fix as open.
-        own_files = await own_agent_files(ctx)
-        checked_tree = "" if own_files is None else await _checked_tree(ctx.working_dir, own_files)
+        checked_tree = await _checked_content(ctx)
         for decision in review.decisions:
             decision["checked_tree"] = checked_tree
 

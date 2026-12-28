@@ -255,7 +255,8 @@ class TestHostCommitFold:
         (tmp_path / ".claude" / "specs").mkdir(parents=True)
         (tmp_path / ".claude" / "specs" / "1-spec.md").write_text("spec\n", encoding="utf-8")
         (tmp_path / ".claude" / "specs" / "2-gone.md").write_text("gone\n", encoding="utf-8")
-        git("add", "code.py", ".gitignore")
+        (tmp_path / ".claude" / "rules.md").write_text("rules\n", encoding="utf-8")
+        git("add", "code.py", ".gitignore", ".claude/rules.md")
         git("add", "-f", ".claude/specs/1-spec.md", ".claude/specs/2-gone.md")
         git("commit", "-m", "fix(core): correct code")
         original = git("rev-parse", "HEAD")
@@ -269,6 +270,9 @@ class TestHostCommitFold:
         (tmp_path / "newpkg").mkdir()
         (tmp_path / "newpkg" / "a.py").write_text("a = 1\n", encoding="utf-8")
         (tmp_path / "newpkg" / "a.pyc").write_text("ignored\n", encoding="utf-8")
+        # A tracked rules document is part of the tree address_review stamped, so it is folded too (#1800).
+        rules = tmp_path / ".claude" / "rules.md"
+        rules.write_text("fixed\n", encoding="utf-8")
         artifact = tmp_path / ".agents" / "skills" / "generated"
         artifact.mkdir(parents=True)
         (artifact / "SKILL.md").write_text("generated\n", encoding="utf-8")
@@ -286,6 +290,7 @@ class TestHostCommitFold:
         assert git("rev-list", "--count", "main..HEAD") == "1"
         assert git("show", "HEAD:code.py") == "value = 3"
         assert git("show", "HEAD:.claude/specs/1-spec.md") == "spec fixed"
+        assert git("show", "HEAD:.claude/rules.md") == "fixed"
         assert git("ls-files", ".claude/specs") == ".claude/specs/1-spec.md"
         assert git("ls-tree", "-r", "--name-only", "HEAD", "--", ".claude/specs") == ".claude/specs/1-spec.md"
         assert git("ls-tree", "-r", "--name-only", "HEAD", "--", "newpkg") == "newpkg/a.py"

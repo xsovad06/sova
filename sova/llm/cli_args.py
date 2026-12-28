@@ -19,7 +19,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from sova.llm.agent_sandbox import sandbox_settings
+from sova.llm.agent_sandbox import sandbox_applies, sandbox_settings
 from sova.utils.mcp_config import agent_mcp_config
 
 if TYPE_CHECKING:
@@ -85,7 +85,8 @@ def tool_turn_start(
         args.append("--disable-slash-commands")
         if not inherit:
             args.extend(["--tools", ",".join(PIPELINE_STEP_TOOLS)])
-    settings = sandbox_settings(config) if sandboxable and config is not None and config.agent.sandbox else {}
+    sandboxed = config is not None and sandbox_applies(config, sandboxable=sandboxable)
+    settings = sandbox_settings(config) if sandboxed else {}
     return ToolTurnStart(args=tuple(args), env=env, settings=settings)
 
 

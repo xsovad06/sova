@@ -1586,6 +1586,7 @@ class ProjectConfig(BaseSettings):
     format_cmd: str = "make format"
     check_cmd: str = ""
     fast_check_cmd: str = ""
+    render_cmd: str = ""
 
     # Persona
     persona_map: str = ""

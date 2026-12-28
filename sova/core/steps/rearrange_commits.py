@@ -81,7 +81,14 @@ class RearrangeCommitsStep(BaseStep):
         log.info("step.rearrange_commits", branch=ctx.branch_name, base=ctx.base_branch)
 
         if ctx.config.agent.runtime == "codex":
-            return await self._noted(ctx, await amend_branch_tip(ctx))
+            from sova.core.steps._pre_push import own_agent_files  # it imports this module
+
+            # The same files address_review stamped: a tree without them would set every decision aside.
+            own_files = await own_agent_files(ctx)
+            if own_files is None:
+                error = "the edited files in agent folders could not be listed"
+                return StepResult(success=False, summary="Could not inspect worktree", error=error)
+            return await self._noted(ctx, await amend_branch_tip(ctx, own_files))
 
         cwd = ctx.working_dir
         base = ctx.base_branch

@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sova.core.context import (
     ADDRESS_CYCLE_KEY,
     COMPLEXITY_KEY,
+    RENDERED_PATHS_KEY,
     TEST_FAILURE_EVIDENCE_KEY,
     ExecutionContext,
     TokenUsage,
@@ -1301,6 +1302,10 @@ class WorkflowEngine:
             assessment[TEST_FAILURE_EVIDENCE_KEY] = self._ctx.test_failure_evidence
         else:
             assessment.pop(TEST_FAILURE_EVIDENCE_KEY, None)
+        if self._ctx.rendered_paths:
+            assessment[RENDERED_PATHS_KEY] = sorted(self._ctx.rendered_paths)
+        else:
+            assessment.pop(RENDERED_PATHS_KEY, None)
         return assessment
 
     async def _finalize_task_run(self) -> None:

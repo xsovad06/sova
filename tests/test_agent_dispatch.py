@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
+import subprocess
 from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
@@ -21,6 +23,7 @@ from sova.core.agent_dispatch import (
     dispatch_runtime_prompt,
 )
 from sova.core.context import ExecutionContext
+from sova.core.render import render_generated_files
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.ipc.runtime import RUN_RUNTIME_MODEL_OVERRIDE_ENV, AgentRuntime, ClaudeCodeRuntime
 from sova.llm.errors import (
@@ -34,6 +37,8 @@ from sova.llm.errors import (
 )
 from sova.llm.models import CostSource, LLMResult, StreamEvent, StreamUsage, compute_model_cost
 from sova.utils.check_turn import CHECK_TURN_OWNER_ENV_KEY, CHECK_WAIT_DIR_ENV_KEY, TurnOwner, announced_wait
+from sova.utils.shell import ShellResult
+from tests.process_fakes import EditingAgentRuntime, git, init_git_project
 
 
 class _TextOnlyStep(BaseStep):
@@ -2569,3 +2574,279 @@ class TestResultCarriesTheAgentsMessages:
             result = await dispatch_prompt(_ToolStep(), "fix it", cwd=tmp_path)
 
         assert result.messages == expected
+
+
+class _CommittingStep(_ToolStep):
+    agent_outside_sandbox = True
+
+
+def _group_is_running(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except (ProcessLookupError, PermissionError):  # macOS denies a group of zombies
+        return False
+    # Linux still signals a group of zombies, which stay where no init reaps them: they are dead here.
+    listed = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True, text=True, check=False)
+    if listed.returncode != 0:
+        return True
+    rows = (line.split() for line in listed.stdout.splitlines())
+    return any(pgid == str(group) and not stat.startswith("Z") for pgid, stat in rows)
+
+
+class TestRenderAfterASandboxedCall:
+    """SOVA regenerates the files a sandboxed agent cannot write, once its call ended (#1800)."""
+
+    RENDER = "cp source.md rendered.md"
+
+    @pytest.fixture
+    def worktree(self, tmp_path: Path) -> Path:
+        """The run's worktree, whose rendered copy matches its source. The main checkout is ``tmp_path``."""
+        root = init_git_project(tmp_path / "worktree")
+        for name in ("source.md", "rendered.md"):
+            (root / name).write_text("old\n", encoding="utf-8")
+        _write_command(root, "develop", "Do the thing")
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", "chore(core): files")
+        return root
+
+    @staticmethod
+    def _ctx(worktree: Path | None, *, render_cmd: str = RENDER, sandbox: bool = True) -> ExecutionContext:
+        ctx = ExecutionContext(
+            project_dir=worktree.parent if worktree is not None else Path("/nonexistent"),
+            config=ProjectConfig(render_cmd=render_cmd, agent=AgentConfig(sandbox=sandbox)),
+            adapter=AsyncMock(),
+            issue_number="42",
+            worktree_dir=worktree,
+        )
+        ctx.output_writer = MagicMock(should_flush=MagicMock(return_value=False), flush=AsyncMock())
+        return ctx
+
+    @staticmethod
+    def _output(ctx: ExecutionContext) -> str:
+        return "\n".join(call.args[0] for call in ctx.output_writer.write_line.call_args_list)
+
+    @staticmethod
+    def _edit_source(worktree: Path):  # noqa: ANN205 (an agent turn)
+        def edit(_prompt: str) -> None:
+            (worktree / "source.md").write_text("new\n", encoding="utf-8")
+
+        return edit
+
+    @staticmethod
+    async def _dispatch(
+        ctx: ExecutionContext, runtime: AgentRuntime, cwd: Path, *, step: BaseStep | None = None, **kwargs: object
+    ) -> LLMResult:
+        # What a later read of the worktree's own settings would say: the agent can write that file.
+        later = ProjectConfig(render_cmd="touch from-the-worktrees-settings", agent=AgentConfig(sandbox=False))
+        with (
+            patch("sova.core.agent_dispatch.get_runtime", return_value=runtime),
+            patch("sova.llm.client._try_load_config_async", AsyncMock(return_value=later)),
+        ):
+            return await dispatch_runtime_prompt(step or _ToolStep(), "fix it", cwd=cwd, ctx=ctx, **kwargs)
+
+    @pytest.mark.parametrize("dispatch", ["command", "prompt"])
+    async def test_the_files_are_rendered_and_the_agent_was_told(self, worktree: Path, dispatch: str) -> None:
+        ctx = self._ctx(worktree)
+        runtime = EditingAgentRuntime(self._edit_source(worktree))
+        with patch("sova.core.agent_dispatch.get_runtime", return_value=runtime):
+            if dispatch == "command":
+                await dispatch_command(_ToolStep(), "/develop", cwd=worktree, ctx=ctx)
+            else:
+                await dispatch_prompt(_ToolStep(), "fix it", cwd=worktree, ctx=ctx)
+
+        assert (worktree / "rendered.md").read_text(encoding="utf-8") == "new\n"
+        assert f"SOVA itself runs `{self.RENDER}`" in runtime.last_spawn["prompt"]
+        assert ctx.rendered_paths == {"rendered.md"}
+        assert ctx.render_changed_tree is True
+        assert "rendered.md" in self._output(ctx)
+
+    @pytest.mark.parametrize(
+        ("setup", "step", "kwargs"),
+        [
+            pytest.param({"sandbox": False}, _ToolStep, {}, id="sandbox-off"),
+            pytest.param({}, _CommittingStep, {}, id="step-outside-the-sandbox"),
+            pytest.param({"render_cmd": " "}, _ToolStep, {}, id="no-command"),
+            pytest.param({}, _ToolStep, {"renders": False}, id="opted-out"),
+            pytest.param({}, _ToolStep, {"read_only": True}, id="read-only"),
+        ],
+    )
+    async def test_no_other_call_renders_and_its_prompt_is_unchanged(
+        self, worktree: Path, setup: dict, step: type[BaseStep], kwargs: dict
+    ) -> None:
+        ctx = self._ctx(worktree, **setup)
+        ctx.render_changed_tree = True  # left by an earlier call, so it says nothing about this one's own check
+        runtime = EditingAgentRuntime(self._edit_source(worktree))
+        await self._dispatch(ctx, runtime, worktree, step=step(), **kwargs)
+
+        assert ctx.render_changed_tree is False
+        assert runtime.last_spawn["prompt"] == "fix it"
+        assert git(worktree, "status", "--porcelain").split() == ["M", "source.md"]
+
+    async def test_a_run_without_a_worktree_never_renders_the_main_checkout(self, worktree: Path) -> None:
+        ctx = self._ctx(None)
+        ctx.project_dir = worktree
+        runtime = EditingAgentRuntime(self._edit_source(worktree))
+        await self._dispatch(ctx, runtime, worktree)
+        await render_generated_files(ctx, self.RENDER)
+
+        assert runtime.last_spawn["prompt"] == "fix it"
+        assert (worktree / "rendered.md").read_text(encoding="utf-8") == "old\n"
+
+    async def test_the_command_comes_from_the_runs_config(self, worktree: Path) -> None:
+        await self._dispatch(self._ctx(worktree), EditingAgentRuntime(self._edit_source(worktree)), worktree)
+
+        assert (worktree / "rendered.md").read_text(encoding="utf-8") == "new\n"
+        assert not (worktree / "from-the-worktrees-settings").exists()
+
+    async def test_a_render_with_nothing_to_update_changes_no_file(self, worktree: Path) -> None:
+        ctx = self._ctx(worktree)
+        await self._dispatch(ctx, EditingAgentRuntime(lambda _prompt: None), worktree)
+
+        assert git(worktree, "status", "--porcelain") == ""
+        assert (ctx.render_changed_tree, ctx.rendered_paths) == (False, set())
+
+    @pytest.mark.parametrize(
+        ("command", "reason", "output"),
+        [
+            pytest.param(
+                "cp source.md rendered.md; echo no such rule; exit 2", "exit code 2", "no such rule", id="fails"
+            ),
+            pytest.param("cp source.md rendered.md; echo half way; sleep 60", "timed out", "half way", id="times-out"),
+        ],
+    )
+    async def test_a_failed_render_is_reported_and_leaves_the_result_and_its_files(
+        self, worktree: Path, command: str, reason: str, output: str
+    ) -> None:
+        ctx = self._ctx(worktree, render_cmd=command)
+        with patch("sova.core.render.RENDER_TIMEOUT_SECONDS", 1.0), capture_logs() as logs:
+            result = await self._dispatch(ctx, EditingAgentRuntime(self._edit_source(worktree)), worktree)
+
+        assert result.text == "done"
+        (failure,) = [entry for entry in logs if entry["event"] == "render.failed"]
+        assert reason in failure["reason"]
+        assert failure["output"] == output
+        assert reason in self._output(ctx)
+        assert output in self._output(ctx)
+        assert ctx.rendered_paths == {"rendered.md"}
+        assert ctx.render_changed_tree is True
+
+    async def test_a_render_that_cannot_start_leaves_the_result(self, worktree: Path) -> None:
+        ctx = self._ctx(worktree)
+        with patch("sova.core.render.run", AsyncMock(side_effect=OSError("no sh"))):
+            result = await self._dispatch(ctx, EditingAgentRuntime(lambda _prompt: None), worktree)
+
+        assert result.text == "done"
+        assert "could not run (no sh)" in self._output(ctx)
+
+    async def test_a_failed_render_without_an_output_file_is_still_reported(self, worktree: Path) -> None:
+        ctx = self._ctx(worktree)
+        with patch("sova.core.render.run", AsyncMock(return_value=ShellResult(returncode=2, stdout="", stderr=""))):
+            result = await self._dispatch(ctx, EditingAgentRuntime(lambda _prompt: None), worktree)
+
+        assert result.text == "done"
+        assert "failed with exit code 2" in self._output(ctx)
+
+    @pytest.mark.parametrize("unreadable", [None, OSError("gone")], ids=["git-fails", "read-raises"])
+    async def test_an_unreadable_worktree_counts_as_changed(self, worktree: Path, unreadable: OSError | None) -> None:
+        ctx = self._ctx(worktree)
+        with patch("sova.core.render.worktree_path_states", AsyncMock(side_effect=[{}, unreadable, unreadable])):
+            await self._dispatch(ctx, EditingAgentRuntime(lambda _prompt: None), worktree)
+
+        assert ctx.render_changed_tree is True
+        assert "could not list what" in self._output(ctx)
+
+    async def test_an_unreadable_path_counts_as_changed_and_keeps_the_others(self, worktree: Path) -> None:
+        nested = worktree / "nested"
+        nested.mkdir()
+        git(nested, "init", "-q")
+        (worktree / "source.md").write_text("new\n", encoding="utf-8")
+        ctx = self._ctx(worktree)
+        await render_generated_files(ctx, self.RENDER)
+
+        assert ctx.rendered_paths == {"rendered.md"}
+        await render_generated_files(ctx, self.RENDER)
+        assert ctx.render_changed_tree is True
+
+    async def test_a_read_that_fails_once_is_tried_again(self, worktree: Path) -> None:
+        ctx = self._ctx(worktree)
+        reads = AsyncMock(side_effect=[{}, None, {"rendered.md": "new"}])
+        with patch("sova.core.render.worktree_path_states", reads):
+            await self._dispatch(ctx, EditingAgentRuntime(lambda _prompt: None), worktree)
+
+        assert ctx.rendered_paths == {"rendered.md"}
+
+    @pytest.mark.parametrize("walks_models", [True, False])
+    @pytest.mark.parametrize(
+        ("failure", "rendered"),
+        [
+            pytest.param(RateLimitError("rate limit"), "new\n", id="error"),
+            pytest.param(asyncio.CancelledError(), "old\n", id="cancelled"),
+            pytest.param(SandboxUnavailableError("no sandbox"), "old\n", id="agent-never-started"),
+        ],
+    )
+    async def test_the_edits_of_a_failed_call_are_rendered_when_the_agent_ran_and_was_not_cancelled(
+        self, worktree: Path, failure: BaseException, rendered: str, walks_models: bool
+    ) -> None:
+        def fail(_prompt: str) -> None:
+            (worktree / "source.md").write_text("new\n", encoding="utf-8")
+            raise failure
+
+        ctx = self._ctx(worktree)
+        runtime = EditingAgentRuntime(fail)
+        with (
+            patch.object(EditingAgentRuntime, "honours_model_override", walks_models),
+            pytest.raises(type(failure)) as raised,
+        ):
+            await self._dispatch(ctx, runtime, worktree)
+
+        assert raised.value is failure
+        assert (worktree / "rendered.md").read_text(encoding="utf-8") == rendered
+        assert ctx.rendered_paths == ({"rendered.md"} if rendered == "new\n" else set())
+
+    @pytest.mark.parametrize("changes_source", [True, False])
+    async def test_runtime_state_written_meanwhile_is_no_rendered_file(
+        self, worktree: Path, changes_source: bool
+    ) -> None:
+        command = f"{self.RENDER}; mkdir -p .sova .claude/agent-control; touch .sova/x .claude/agent-control/x"
+        ctx = self._ctx(worktree, render_cmd=command)
+        edit = self._edit_source(worktree) if changes_source else lambda _prompt: None
+        await self._dispatch(ctx, EditingAgentRuntime(edit), worktree)
+
+        assert ".sova/" in git(worktree, "status", "--porcelain")
+        assert ctx.rendered_paths == ({"rendered.md"} if changes_source else set())
+        assert ctx.render_changed_tree is changes_source
+
+    async def test_a_cancelled_render_leaves_no_process_and_its_turn_is_billed(self, worktree: Path) -> None:
+        ctx = self._ctx(worktree, render_cmd="echo $$ > pid.tmp && mv pid.tmp pid && sleep 60; true")
+        runtime = EditingAgentRuntime(lambda _prompt: None, cost_usd="0.25")
+        task = asyncio.create_task(self._dispatch(ctx, runtime, worktree))
+        async with asyncio.timeout(20):
+            while not (worktree / "pid").exists():
+                await asyncio.sleep(0.01)
+        group = os.getpgid(int((worktree / "pid").read_text(encoding="utf-8")))
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # The kill was sent, but a child of the reaped shell takes a moment to go.
+        async with asyncio.timeout(20):
+            while _group_is_running(group):
+                await asyncio.sleep(0.01)
+        assert ctx.cost_usd == Decimal("0.25")
+        assert ctx.render_changed_tree is True
+
+    async def test_the_steps_deadline_does_not_run_out_during_a_render(self, worktree: Path) -> None:
+        ctx = self._ctx(worktree, render_cmd="sleep 0.5; cp source.md rendered.md")
+        (worktree / "source.md").write_text("new\n", encoding="utf-8")
+        async with asyncio.timeout(0.3) as scope:
+            ctx.step_timeout_scope = scope
+            await render_generated_files(ctx, ctx.config.render_cmd)
+
+        assert (worktree / "rendered.md").read_text(encoding="utf-8") == "new\n"
+
+    async def test_two_renders_of_one_worktree_never_overlap(self, worktree: Path) -> None:
+        command = "mkdir busy || touch overlapped; sleep 0.2; rmdir busy"
+        ctx = self._ctx(worktree)
+        await asyncio.gather(*(render_generated_files(ctx, command) for _ in range(3)))
+
+        assert not (worktree / "overlapped").exists()

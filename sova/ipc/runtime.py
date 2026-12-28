@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Protocol
 from sova.config.models import RUNTIME_MODEL_PIN_ROLES, CodexConfig, ProjectConfig
 from sova.ipc.claude_stream import claude_agent_message, claude_event_blocks
 from sova.ipc.control import AgentProcess, FileAgentProcess
-from sova.llm.agent_sandbox import MIN_SANDBOX_CLI_VERSION
+from sova.llm.agent_sandbox import MIN_SANDBOX_CLI_VERSION, sandbox_applies
 from sova.llm.cli_args import build_claude_cli_args, build_claude_conversation_args, tool_turn_start
 from sova.llm.errors import (
     SANDBOX_START_FAILURE,
@@ -655,6 +655,10 @@ class AgentRuntime(ABC):
         """Why ``agent.sandbox`` cannot protect this runtime's agents, or None. *version* is its CLI's own text."""
         return f"applies to Claude Code only: {self.name} agents start without it"
 
+    def starts_sandboxed(self, config: ProjectConfig | None, *, sandboxable: bool) -> bool:
+        """Whether ``spawn()`` with these two arguments starts the agent in ``agent.sandbox``'s sandbox."""
+        return False
+
     async def list_available_models(self) -> list[str] | None:
         """Return the model IDs this runtime's CLI can reach, or ``None`` if unavailable.
 
@@ -797,6 +801,9 @@ class ClaudeCodeRuntime(AgentRuntime):
     def enforces_budget_cap(self) -> bool:
         # spawn() passes max_budget_usd to the CLI's own --max-budget-usd.
         return True
+
+    def starts_sandboxed(self, config: ProjectConfig | None, *, sandboxable: bool) -> bool:
+        return sandbox_applies(config, sandboxable=sandboxable)
 
     async def spawn(
         self,

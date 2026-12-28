@@ -209,6 +209,14 @@ REGISTRY: list[SettingMeta] = [
         "if empty, they run the check command (or lint + test when that is empty too)",
         "project",
     ),
+    SettingMeta(
+        "render_cmd",
+        "Render command",
+        "Shell command that regenerates checked-in generated files (e.g. make commands-render). SOVA runs it in the "
+        "run's worktree, outside the sandbox, after each agent that worked inside it, because Claude Code refuses "
+        "that agent's writes to .claude/commands and .claude/skills. If empty, nothing is rendered",
+        "project",
+    ),
     SettingMeta("persona_map", "Persona map", "Path to a custom persona mapping file", "project"),
     SettingMeta(
         "max_parallel_agents",
