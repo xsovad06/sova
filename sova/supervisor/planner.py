@@ -6,8 +6,9 @@ PlanResult. The deterministic engine then filters its decisions against the
 approved plan.
 
 When the LLM provider is unavailable or any error occurs, ``plan()`` returns
-``None`` and the engine runs in current deterministic mode (no failure, no
-warning spam).
+``None`` and the engine runs in current deterministic mode. Each such cycle
+counts as a failure in planner health, and the first of consecutive failures
+also reaches the activity feed, again on each later one until the feed stores it.
 """
 
 from __future__ import annotations
@@ -22,8 +23,8 @@ from typing import TYPE_CHECKING
 
 from sova.config.models import DEFAULT_SONNET_MODEL
 from sova.llm.client import invoke, resolve_model, runs_as_role
-from sova.llm.errors import LLMTimeoutError
-from sova.supervisor.decisions import resolve_project_slug
+from sova.llm.errors import LLMTimeoutError, was_content_filtered
+from sova.supervisor.decisions import rearm_planner_report, record_planner_outcome
 from sova.utils.json import extract_json
 from sova.utils.logging import get_logger
 from sova.utils.retry import retry_async
@@ -44,6 +45,7 @@ log = get_logger(component="supervisor.planner")
 # setting ships with, never a bare alias the CLI resolves on its own (#1381).
 _DEFAULT_MODEL = DEFAULT_SONNET_MODEL
 _MAX_TOKENS = 1024
+_UNRECORDED = object()
 
 _VALID_ACTIONS = frozenset(
     {
@@ -180,8 +182,10 @@ class SupervisorPlanner:
             duration_ms = int((time.monotonic() - start) * 1000)
             result = self._parse_response(raw)
             if result is None:
+                self._report_failure("the response had no 'reasoning' text")
                 return None
 
+            self._record_outcome("success")
             log.info(
                 "planner.llm_call_complete",
                 duration_ms=duration_ms,
@@ -189,8 +193,9 @@ class SupervisorPlanner:
                 deferred_count=len(result.deferred),
             )
             return result
-        except Exception:  # noqa: BLE001 (planning is optional; the supervisor falls back to deterministic mode)
+        except Exception as exc:  # noqa: BLE001 (planning is optional; the supervisor falls back to deterministic mode)
             log.warning("planner.plan_error", exc_info=True)
+            self._report_failure("planning failed", exc)
             return None
 
     async def _assemble_context(
@@ -505,6 +510,7 @@ class SupervisorPlanner:
 
     @runs_as_role("planner")
     async def _call_llm(self, system_prompt: str, user_prompt: str, model: str) -> dict | None:
+        """Return the parsed JSON response, or None once the failure has been reported."""
         max_attempts = self._config.supervisor.planner_max_attempts
 
         def _log_retry(attempt: int, _exc: BaseException, delay: float) -> None:
@@ -529,51 +535,69 @@ class SupervisorPlanner:
             json_str = extract_json(result.text)
             if not json_str:
                 log.warning("planner.no_json_found", response_preview=result.text[:200])
+                self._report_failure("the response contained no JSON")
                 return None
             parsed = json.loads(json_str)
         except json.JSONDecodeError as exc:
             log.warning("planner.parse_error", raw_response=str(exc)[:200])
+            self._report_failure("the response was not valid JSON", exc)
             return None
         except LLMTimeoutError as exc:
-            final_error = _sanitize_error(str(exc))
-            log.warning("planner.llm_call_exhausted", attempts=max_attempts, final_error=final_error)
-            self._record_outcome("failure")
-            emit_safe(
-                "Supervisor planner failed after retries",
-                severity=FeedEventSeverity.warning,
-                detail=f"Planner LLM timed out after {max_attempts} attempts: {final_error}",
-                category="planner",
-                metadata={"attempts": max_attempts, "final_error": final_error},
+            log.warning("planner.llm_call_exhausted", attempts=max_attempts, final_error=_sanitize_error(str(exc)))
+            # The chain raises its last hop's error, so a refusal by an earlier model arrives here as a timeout.
+            cause = (
+                "the model refused the prompt and a fallback timed out"
+                if was_content_filtered(exc)
+                else f"the LLM call timed out after {max_attempts} attempts"
+            )
+            self._report_failure(cause, exc, attempts=max_attempts)
+            return None
+        except Exception as exc:  # noqa: BLE001 (any provider error falls back to deterministic mode)
+            log.warning("planner.llm_call_error", exc_info=True)
+            self._report_failure(
+                "the model refused the prompt" if was_content_filtered(exc) else "the LLM call failed", exc
             )
             return None
-        except Exception:  # noqa: BLE001 (LLM call and JSON parse both fail here; either falls back to deterministic mode)
-            log.warning("planner.llm_call_error", exc_info=True)
+        if not isinstance(parsed, dict):
+            log.warning("planner.not_a_json_object", response_preview=result.text[:200])
+            self._report_failure("the response was not a JSON object")
             return None
-        self._record_outcome("success")
         return parsed
 
-    def _record_outcome(self, event_type: str) -> None:
-        """Record a planner success/failure outcome for the dashboard health widget.
+    def _report_failure(self, cause: str, exc: Exception | None = None, *, attempts: int | None = None) -> None:
+        """Count a cycle that produced no plan; the first of consecutive failures also reaches the feed."""
+        run = self._record_outcome("failure")
+        if run is None:
+            return
+        error = cause if exc is None else f"{cause}: {_sanitize_error(str(exc))}"
+        metadata: dict[str, str | int] = {"final_error": error}
+        if attempts is not None:
+            metadata["attempts"] = attempts
+        emit_safe(
+            "Supervisor planner is not producing plans",
+            severity=FeedEventSeverity.warning,
+            detail=f"The supervisor follows its fixed rules until a plan succeeds. Cause: {error}",
+            category="planner",
+            metadata=metadata,
+            project_dir=self._project_dir,
+            on_unstored=lambda: rearm_planner_report(self._project_dir, run),
+        )
 
-        In-memory only (``sova.supervisor.decisions._planner_health``), mirroring the
-        existing ephemeral ``_pending_plan`` pattern: rebuilt on the next poll
-        cycle, never persisted to the database. Best-effort: never raises,
-        since this is diagnostics, not load-bearing. Full detail (attempt
-        count, timeout, error) is already captured by the caller's own log
-        line and feed event; this only tallies success/failure counts.
+    def _record_outcome(self, event_type: str) -> object | None:
+        """Count this cycle in planner health and return ``record_planner_outcome()``'s run token.
+
+        Never raises: a recording error returns ``_UNRECORDED``, so the warning is still emitted.
         """
         try:
-            from sova.supervisor.decisions import record_planner_outcome
-
-            project_slug = resolve_project_slug(self._config.github_repo, self._project_dir)
-            record_planner_outcome(project_slug, event_type)
+            return record_planner_outcome(self._project_dir, event_type)
         except Exception:  # noqa: BLE001 (outcome logging is a diagnostics side effect, never load-bearing)
             log.debug("planner.record_outcome_failed", exc_info=True)
+            return _UNRECORDED
 
     def _parse_response(self, raw: dict) -> PlanResult | None:
         reasoning = raw.get("reasoning")
-        if not reasoning:
-            log.warning("planner.parse_error", raw_response="missing 'reasoning' field")
+        if not isinstance(reasoning, str) or not reasoning.strip():
+            log.warning("planner.parse_error", raw_response="no 'reasoning' text")
             return None
 
         actions: list[PlannedAction] = []

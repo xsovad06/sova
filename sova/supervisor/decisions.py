@@ -1,9 +1,9 @@
 """What the supervisor decided: the pending approval plan, planner health and the persisted decision log.
 
-The plan store and the planner health counters are in-memory and per process, keyed by project slug
-(``resolve_project_slug()``): the daemon writes them each poll cycle and the dashboard reads them, both in the server
-process. The decision log reads ``SupervisorDecision`` rows. The dashboard's ``supervisor_service`` keeps the
-approval execution, the task queue and the CI budget payload.
+The plan store and the planner health counters are in-memory and per process: the daemon writes them each poll cycle
+and the dashboard reads them, both in the server process. Plans are keyed by project slug (``resolve_project_slug()``),
+health by project directory. The decision log reads ``SupervisorDecision`` rows. The dashboard's ``supervisor_service``
+keeps the approval execution, the task queue and the CI budget payload.
 """
 
 from __future__ import annotations
@@ -30,11 +30,11 @@ _pending_plan: dict[str, list[ProgressionDecision]] = {}
 _plan_reasoning: dict[str, str | None] = {}
 _plan_deferred: dict[str, list[dict]] = {}
 
-# In-memory planner health counters, keyed by project slug (same key space as
-# ``_pending_plan``). Deliberately not persisted: this is a diagnostic
-# counter, not authoritative state, and is rebuilt from scratch on the next
-# poll cycle after a restart.
-_planner_health: dict[str, dict[str, int | str | None]] = {}
+# In-memory planner health counters and, per project whose latest outcome was a failure, a token naming that run of
+# failures, so a run is reported once. Keyed by resolved project directory, which names the feed history (two checkouts
+# can share a slug). Deliberately not persisted: diagnostics, rebuilt from scratch after a restart.
+_planner_health: dict[Path, dict[str, int | str | None]] = {}
+_planner_failing: dict[Path, object] = {}
 
 
 def resolve_project_slug(github_repo: str, project_dir: Path | None = None) -> str:
@@ -172,41 +172,39 @@ def _empty_planner_health() -> dict:
     }
 
 
-def record_planner_outcome(project_slug: str, event_type: str) -> None:
+def record_planner_outcome(project_dir: Path, event_type: str) -> object | None:
     """Record a planner success/failure outcome in memory for the dashboard health widget.
+
+    Returns the run's token for a failure that starts a run of failures (the project's first, or the first since a
+    success), else None.
 
     Ephemeral, like ``_pending_plan``: rebuilt from scratch on daemon restart
     since this is a diagnostic counter, not authoritative state.
     """
-    health = _planner_health.setdefault(project_slug, _empty_planner_health())
+    key = project_dir.resolve()
+    health = _planner_health.setdefault(key, _empty_planner_health())
     now = datetime.now(timezone.utc).isoformat()
     if event_type == "success":
         health["success_count"] = int(health["success_count"]) + 1
         health["last_success_at"] = now
+        _planner_failing.pop(key, None)
     elif event_type == "failure":
         health["failure_count"] = int(health["failure_count"]) + 1
         health["last_failure_at"] = now
+        if key not in _planner_failing:
+            run = _planner_failing[key] = object()
+            return run
+    return None
 
 
-def get_planner_health(project_slug: str | None = None) -> dict:
-    """Return planner success/failure counts and last-seen timestamps for the dashboard health widget.
+def rearm_planner_report(project_dir: Path, run: object) -> None:
+    """Report the next failure again, the report of *run* not being stored. A later run of failures is left alone."""
+    key = project_dir.resolve()
+    if _planner_failing.get(key) is run:
+        del _planner_failing[key]
 
-    In-memory only, keyed by project slug. When *project_slug* is None,
-    aggregates across every project tracked in this process (mirrors the
-    previous DB behaviour of applying no ``WHERE`` filter).
-    """
-    if project_slug is not None:
-        health = _planner_health.get(project_slug)
-        return dict(health) if health is not None else _empty_planner_health()
 
-    if not _planner_health:
-        return _empty_planner_health()
-
-    success_at = [h["last_success_at"] for h in _planner_health.values() if h["last_success_at"]]
-    failure_at = [h["last_failure_at"] for h in _planner_health.values() if h["last_failure_at"]]
-    return {
-        "success_count": sum(int(h["success_count"]) for h in _planner_health.values()),
-        "failure_count": sum(int(h["failure_count"]) for h in _planner_health.values()),
-        "last_success_at": max(success_at) if success_at else None,
-        "last_failure_at": max(failure_at) if failure_at else None,
-    }
+def get_planner_health(project_dir: Path) -> dict:
+    """Return the project's planner success/failure counts and last-seen timestamps for the health widget."""
+    health = _planner_health.get(project_dir.resolve())
+    return dict(health) if health is not None else _empty_planner_health()

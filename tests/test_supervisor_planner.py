@@ -10,6 +10,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from sova.config.models import ProjectConfig, SupervisorConfig
+from sova.llm.errors import ContentFilteredError, LLMInvocationError, LLMTimeoutError, note_content_filtered_models
+from sova.llm.models import LLMResult
+from sova.supervisor.decisions import get_planner_health
 from sova.supervisor.planner import (
     _DEFAULT_MODEL,
     _SYSTEM_PROMPT,
@@ -19,7 +22,15 @@ from sova.supervisor.planner import (
     PlanResult,
     SupervisorPlanner,
 )
+from sova.work.feed import emit_safe, get_feed_service
 from sova.work.pr_state import list_open_prs_with_state
+
+
+@pytest.fixture(autouse=True)
+def feed_events() -> Iterator[MagicMock]:
+    """The feed events the planner emits, held back so no test leaves a background write behind."""
+    with patch("sova.supervisor.planner.emit_safe", autospec=True) as mock_emit:
+        yield mock_emit
 
 
 @pytest.fixture
@@ -188,8 +199,6 @@ class TestPlanLLMCall:
 
 class TestCallLLM:
     async def test_successful_call(self, planner: SupervisorPlanner) -> None:
-        from sova.llm.models import LLMResult
-
         mock_result = LLMResult(text='{"reasoning": "test", "actions": [], "deferred": []}', model=_DEFAULT_MODEL)
         with patch("sova.supervisor.planner.invoke", new_callable=AsyncMock, return_value=mock_result):
             result = await planner._call_llm("system", "user", _DEFAULT_MODEL)
@@ -204,16 +213,12 @@ class TestCallLLM:
         assert result is None
 
     async def test_json_parse_error_returns_none(self, planner: SupervisorPlanner) -> None:
-        from sova.llm.models import LLMResult
-
         mock_result = LLMResult(text="not valid json", model=_DEFAULT_MODEL)
         with patch("sova.supervisor.planner.invoke", new_callable=AsyncMock, return_value=mock_result):
             result = await planner._call_llm("system", "user", _DEFAULT_MODEL)
         assert result is None
 
     async def test_uses_config_timeout(self, tmp_path: Path) -> None:
-        from sova.llm.models import LLMResult
-
         cfg = ProjectConfig(
             supervisor=SupervisorConfig(enabled=True, llm_planning=True, planner_timeout_seconds=90),
             github_repo="test/repo",
@@ -225,22 +230,14 @@ class TestCallLLM:
         assert mock_invoke.call_args[1]["timeout"] == 90
 
     async def test_default_timeout_is_180(self, planner: SupervisorPlanner) -> None:
-        from sova.llm.models import LLMResult
-
         mock_result = LLMResult(text='{"reasoning": "x", "actions": []}', model=_DEFAULT_MODEL)
         with patch("sova.supervisor.planner.invoke", new_callable=AsyncMock, return_value=mock_result) as mock_invoke:
             await planner._call_llm("system", "user", _DEFAULT_MODEL)
         assert mock_invoke.call_args[1]["timeout"] == 180
 
 
-# The failure path emits a feed event, whose background write needs the shared DB and its
-# teardown drain (see ``tests/conftest.py:reset_db_rows``).
-@pytest.mark.usefixtures("reset_db_rows")
 class TestCallLLMRetry:
     async def test_planner_call_llm_retries_on_timeout(self, planner: SupervisorPlanner) -> None:
-        from sova.llm.errors import LLMTimeoutError
-        from sova.llm.models import LLMResult
-
         mock_result = LLMResult(text='{"reasoning": "ok", "actions": []}', model=_DEFAULT_MODEL)
         with (
             patch(
@@ -260,8 +257,6 @@ class TestCallLLMRetry:
         assert 1.0 <= mock_sleep.call_args_list[1].args[0] <= 2.0
 
     async def test_planner_call_llm_no_retry_on_parse_failure(self, planner: SupervisorPlanner) -> None:
-        from sova.llm.errors import LLMInvocationError
-
         with patch(
             "sova.supervisor.planner.invoke",
             new_callable=AsyncMock,
@@ -273,8 +268,6 @@ class TestCallLLMRetry:
         assert mock_invoke.call_count == 1
 
     async def test_exhausts_all_attempts_then_returns_none(self, planner: SupervisorPlanner) -> None:
-        from sova.llm.errors import LLMTimeoutError
-
         with (
             patch(
                 "sova.supervisor.planner.invoke",
@@ -287,55 +280,6 @@ class TestCallLLMRetry:
 
         assert result is None
         assert mock_invoke.call_count == planner._config.supervisor.planner_max_attempts
-
-    async def test_planner_failure_emits_feed_event(self, planner: SupervisorPlanner) -> None:
-        from sova.llm.errors import LLMTimeoutError
-
-        with (
-            patch(
-                "sova.supervisor.planner.invoke",
-                new_callable=AsyncMock,
-                side_effect=LLMTimeoutError("timed out"),
-            ),
-            patch("sova.utils.retry.asyncio.sleep", new_callable=AsyncMock),
-            patch("sova.supervisor.planner.emit_safe") as mock_emit,
-        ):
-            result = await planner._call_llm("system", "user", _DEFAULT_MODEL)
-
-        assert result is None
-        mock_emit.assert_called_once()
-        _, kwargs = mock_emit.call_args
-        assert kwargs["category"] == "planner"
-        assert kwargs["metadata"]["attempts"] == planner._config.supervisor.planner_max_attempts
-        assert "final_error" in kwargs["metadata"]
-
-    async def test_records_success_outcome(self, planner: SupervisorPlanner) -> None:
-        from sova.llm.models import LLMResult
-
-        mock_result = LLMResult(text='{"reasoning": "ok", "actions": []}', model=_DEFAULT_MODEL)
-        with (
-            patch("sova.supervisor.planner.invoke", new_callable=AsyncMock, return_value=mock_result),
-            patch.object(planner, "_record_outcome") as mock_record,
-        ):
-            await planner._call_llm("system", "user", _DEFAULT_MODEL)
-
-        mock_record.assert_called_once_with("success")
-
-    async def test_records_failure_outcome_after_exhausted_retries(self, planner: SupervisorPlanner) -> None:
-        from sova.llm.errors import LLMTimeoutError
-
-        with (
-            patch(
-                "sova.supervisor.planner.invoke",
-                new_callable=AsyncMock,
-                side_effect=LLMTimeoutError("timed out"),
-            ),
-            patch("sova.utils.retry.asyncio.sleep", new_callable=AsyncMock),
-            patch.object(planner, "_record_outcome") as mock_record,
-        ):
-            await planner._call_llm("system", "user", _DEFAULT_MODEL)
-
-        mock_record.assert_called_once_with("failure")
 
 
 class TestSystemPrompt:
@@ -351,6 +295,182 @@ class TestSystemPrompt:
 
     def test_still_asks_for_the_field_the_parser_requires(self) -> None:
         assert '"reasoning":' in _SYSTEM_PROMPT
+
+
+_REFUSAL = ContentFilteredError("Claude CLI failed (exit 1): API Error: Sonnet 5.6's safeguards flagged this message")
+_REFUSED_THEN_TIMED_OUT = LLMTimeoutError("too slow")
+note_content_filtered_models(_REFUSED_THEN_TIMED_OUT, [_DEFAULT_MODEL])
+_GOOD_PLAN = LLMResult(text='{"reasoning": "ok", "actions": []}', model=_DEFAULT_MODEL)
+
+
+class TestPlanOutcome:
+    """Every cycle counts once in planner health, and the first of consecutive failures reaches the feed."""
+
+    @staticmethod
+    async def _plan(
+        planner: SupervisorPlanner, adapter: AsyncMock, outcome: LLMResult | Exception
+    ) -> PlanResult | None:
+        """Run one cycle whose LLM call returns or raises *outcome*."""
+        with (
+            patch.object(planner, "_assemble_context", new_callable=AsyncMock, return_value="context"),
+            patch.object(planner, "_load_persona", return_value="persona"),
+            patch("sova.supervisor.planner.invoke", new_callable=AsyncMock, side_effect=[outcome] * 3),
+            patch("sova.utils.retry.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            return await planner.plan(adapter)
+
+    @pytest.mark.parametrize(
+        ("outcome", "expected_detail"),
+        [
+            pytest.param(_REFUSAL, "the model refused the prompt", id="refusal"),
+            pytest.param(LLMInvocationError("exit 1"), "the LLM call failed: exit 1", id="provider-error"),
+            pytest.param(LLMTimeoutError("too slow"), "timed out after 3 attempts", id="timeout"),
+            pytest.param(_REFUSED_THEN_TIMED_OUT, "refused the prompt and a fallback timed out", id="refusal-timeout"),
+            pytest.param(LLMResult(text="no plan today", model=_DEFAULT_MODEL), "no JSON", id="no-json"),
+            pytest.param(LLMResult(text='{"actions": [}', model=_DEFAULT_MODEL), "not valid JSON", id="invalid-json"),
+            pytest.param(LLMResult(text="```json\nnull\n```", model=_DEFAULT_MODEL), "not a JSON object", id="null"),
+            pytest.param(LLMResult(text="[]", model=_DEFAULT_MODEL), "not a JSON object", id="json-list"),
+            pytest.param(LLMResult(text='{"actions": []}', model=_DEFAULT_MODEL), "'reasoning'", id="no-reasoning"),
+            pytest.param(
+                LLMResult(text='{"reasoning": ["x"]}', model=_DEFAULT_MODEL), "'reasoning'", id="list-reasoning"
+            ),
+            pytest.param(
+                LLMResult(text='{"reasoning": "  "}', model=_DEFAULT_MODEL), "'reasoning'", id="blank-reasoning"
+            ),
+            pytest.param(
+                LLMResult(text='{"reasoning": "ok", "actions": ["merge"]}', model=_DEFAULT_MODEL),
+                "planning failed",
+                id="malformed-action",
+            ),
+        ],
+    )
+    async def test_every_cycle_without_a_plan_is_one_failure(
+        self,
+        planner: SupervisorPlanner,
+        mock_adapter: AsyncMock,
+        feed_events: MagicMock,
+        outcome: LLMResult | Exception,
+        expected_detail: str,
+    ) -> None:
+        assert await self._plan(planner, mock_adapter, outcome) is None
+
+        health = get_planner_health(planner._project_dir)
+        assert (health["success_count"], health["failure_count"]) == (0, 1)
+        feed_events.assert_called_once()
+        assert expected_detail in feed_events.call_args.kwargs["detail"]
+
+    async def test_a_context_error_is_a_failure(self, planner: SupervisorPlanner, mock_adapter: AsyncMock) -> None:
+        with patch.object(planner, "_assemble_context", new_callable=AsyncMock, side_effect=RuntimeError("boom")):
+            assert await planner.plan(mock_adapter) is None
+        assert get_planner_health(planner._project_dir)["failure_count"] == 1
+
+    async def test_a_plan_is_one_success(
+        self, planner: SupervisorPlanner, mock_adapter: AsyncMock, feed_events: MagicMock
+    ) -> None:
+        assert await self._plan(planner, mock_adapter, _GOOD_PLAN) is not None
+
+        health = get_planner_health(planner._project_dir)
+        assert (health["success_count"], health["failure_count"]) == (1, 0)
+        feed_events.assert_not_called()
+
+    async def test_consecutive_failures_reach_the_feed_once(
+        self, config: ProjectConfig, tmp_path: Path, mock_adapter: AsyncMock, feed_events: MagicMock
+    ) -> None:
+        """The daemon builds a new planner each cycle, so the run of failures must outlive the instance."""
+        for outcome in (_REFUSAL, _REFUSAL, LLMTimeoutError("too slow"), _GOOD_PLAN, _REFUSAL):
+            cycle_planner = SupervisorPlanner(config, tmp_path, _mock_session_factory())
+            await self._plan(cycle_planner, mock_adapter, outcome)
+
+        assert get_planner_health(tmp_path)["failure_count"] == 4
+        assert feed_events.call_count == 2
+
+    async def test_the_feed_event_names_its_project_and_cause(
+        self, planner: SupervisorPlanner, mock_adapter: AsyncMock, feed_events: MagicMock, tmp_path: Path
+    ) -> None:
+        """Without ``project_dir`` a server with several projects stores nothing for a background event."""
+        await self._plan(planner, mock_adapter, LLMTimeoutError("too slow"))
+
+        kwargs = feed_events.call_args.kwargs
+        assert kwargs["project_dir"] == tmp_path
+        assert kwargs["category"] == "planner"
+        assert kwargs["metadata"] == {
+            "attempts": 3,
+            "final_error": "the LLM call timed out after 3 attempts: too slow",
+        }
+
+    async def test_only_a_timeout_reports_its_attempts(
+        self, planner: SupervisorPlanner, mock_adapter: AsyncMock, feed_events: MagicMock
+    ) -> None:
+        await self._plan(planner, mock_adapter, _REFUSAL)
+
+        assert "attempts" not in feed_events.call_args.kwargs["metadata"]
+
+    @pytest.mark.usefixtures("_dispose_project_engines")
+    async def test_the_feed_stores_the_event_for_the_failing_project_only(
+        self, config: ProjectConfig, tmp_path: Path, mock_adapter: AsyncMock
+    ) -> None:
+        failing, healthy = tmp_path / "failing", tmp_path / "healthy"
+        for project_dir in (failing, healthy):
+            (project_dir / ".claude").mkdir(parents=True)
+
+        with patch("sova.supervisor.planner.emit_safe", emit_safe):
+            for project_dir, outcome in ((healthy, _GOOD_PLAN), (failing, _REFUSAL)):
+                await self._plan(SupervisorPlanner(config, project_dir, _mock_session_factory()), mock_adapter, outcome)
+            await get_feed_service().drain_persist()
+
+        stored, _ = await get_feed_service().history_page(project_dir=failing)
+        assert [event["category"] for event in stored] == ["planner"]
+        assert (await get_feed_service().history_page(project_dir=healthy))[0] == []
+
+    async def test_a_report_the_feed_did_not_store_is_made_again(
+        self, config: ProjectConfig, tmp_path: Path, mock_adapter: AsyncMock
+    ) -> None:
+        """One stored warning per run of failures: a failed write leaves the run unreported."""
+        store = AsyncMock(side_effect=[OSError("disk full"), None])
+        with (
+            patch("sova.supervisor.planner.emit_safe", emit_safe),
+            patch.object(get_feed_service(), "_store", store),
+        ):
+            for _ in range(3):
+                await self._plan(SupervisorPlanner(config, tmp_path, _mock_session_factory()), mock_adapter, _REFUSAL)
+                await get_feed_service().drain_persist()
+
+        assert store.await_count == 2
+
+    async def test_a_late_failed_write_leaves_a_newer_run_reported(
+        self, planner: SupervisorPlanner, mock_adapter: AsyncMock, feed_events: MagicMock
+    ) -> None:
+        """Feed writes are not ordered against polls, so an old run's write can fail after a new run started."""
+        for outcome in (_REFUSAL, _GOOD_PLAN, _REFUSAL):
+            await self._plan(planner, mock_adapter, outcome)
+
+        feed_events.call_args_list[0].kwargs["on_unstored"]()
+        await self._plan(planner, mock_adapter, _REFUSAL)
+
+        assert feed_events.call_count == 2
+
+    async def test_a_recording_error_still_reaches_the_feed(
+        self, planner: SupervisorPlanner, mock_adapter: AsyncMock, feed_events: MagicMock
+    ) -> None:
+        with patch("sova.supervisor.planner.record_planner_outcome", side_effect=OSError("no cwd")):
+            assert await self._plan(planner, mock_adapter, _REFUSAL) is None
+
+        feed_events.assert_called_once()
+
+    async def test_projects_sharing_a_slug_are_counted_and_reported_apart(
+        self, tmp_path: Path, mock_adapter: AsyncMock, feed_events: MagicMock
+    ) -> None:
+        """Without ``github_repo`` two directories of one name share a slug, but not health counts or a feed."""
+        config = ProjectConfig(supervisor=SupervisorConfig(enabled=True, llm_planning=True), github_repo="")
+        first, second = (tmp_path / team / "service" for team in ("team-a", "team-b"))
+        cycles = [(first, _REFUSAL), (second, _REFUSAL), (first, _GOOD_PLAN), (second, _REFUSAL), (first, _REFUSAL)]
+        for project_dir, outcome in cycles:
+            cycle_planner = SupervisorPlanner(config, project_dir, _mock_session_factory())
+            await self._plan(cycle_planner, mock_adapter, outcome)
+
+        assert [c.kwargs["project_dir"] for c in feed_events.call_args_list] == [first, second, first]
+        counts = [(h["success_count"], h["failure_count"]) for h in map(get_planner_health, (first, second))]
+        assert counts == [(1, 2), (0, 2)]
 
 
 class TestParseResponse:
