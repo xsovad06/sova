@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -529,10 +529,8 @@ async def test_max_retries_zero_valid_json():
 @pytest.mark.asyncio
 async def test_reviewer_validation_fallback_uses_parse_findings(tmp_path: Path):
     """When validate_step_output raises, reviewer falls back to _parse_findings."""
-    from sova.roles._review_comments import ReviewResult, _parse_findings
-    from sova.roles.reviewer import ReviewerRole
-
-    reviewer = ReviewerRole()
+    from sova.core.review.comments import ReviewResult, _parse_findings
+    from sova.core.review.run import run_single_review
 
     llm_text = (
         '{"findings": [{"file": "a.py", "severity": 5, '
@@ -547,6 +545,7 @@ async def test_reviewer_validation_fallback_uses_parse_findings(tmp_path: Path):
     mock_retry_result.cost_usd = Decimal("0.02")
 
     mock_ctx = AsyncMock()
+    mock_ctx.add_cost = MagicMock()
     mock_ctx.working_dir = str(tmp_path)
     mock_ctx.config.agent.max_budget = Decimal("1.00")
     # The parsed findings go through verify_evidence(), which compares against this threshold.
@@ -558,13 +557,6 @@ async def test_reviewer_validation_fallback_uses_parse_findings(tmp_path: Path):
     mock_task.title = "Test"
     mock_task.body = "body"
 
-    costs_added = []
-
-    def track_cost(c):
-        costs_added.append(c)
-
-    mock_ctx.add_cost = track_cost
-
     async def exhausted(*, llm_invoke, **_kwargs):
         # One schema retry runs (and is counted as it completes), then validation gives up.
         await llm_invoke("retry")
@@ -572,13 +564,13 @@ async def test_reviewer_validation_fallback_uses_parse_findings(tmp_path: Path):
 
     with (
         patch(
-            "sova.roles.reviewer.invoke",
+            "sova.core.review.run.invoke",
             new_callable=AsyncMock,
             side_effect=[mock_invoke_result, mock_retry_result],
         ),
-        patch("sova.roles.reviewer.validate_step_output", side_effect=exhausted),
+        patch("sova.core.review.run.validate_step_output", side_effect=exhausted),
     ):
-        result = await reviewer._run_single_review(
+        result = await run_single_review(
             ctx=mock_ctx,
             task=mock_task,
             diff="diff --git a.py\n+hello",
@@ -589,8 +581,9 @@ async def test_reviewer_validation_fallback_uses_parse_findings(tmp_path: Path):
     assert isinstance(result, ReviewResult)
     expected_findings, expected_summary = _parse_findings(llm_text)
     assert len(result.findings) == len(expected_findings)
-    assert costs_added == [Decimal("0.01"), Decimal("0.02")]
     assert result.total_cost == Decimal("0.03")
+    # The caller records the cost: charging the context here as well would count it twice.
+    mock_ctx.add_cost.assert_not_called()
 
 
 # --- Integration: triage fallback on ValidationError ---

@@ -22,7 +22,6 @@ class TaskStatus(StrEnum):
     RESEARCHED = "researched"
     IN_PROGRESS = "in_progress"
     DEVELOPING = "developing"
-    SIMPLIFYING = "simplifying"
     REVIEWING = "reviewing"
     COMMITTING = "committing"
     PUSHING = "pushing"
@@ -39,6 +38,11 @@ class TaskStatus(StrEnum):
     INTERRUPTED = "interrupted"
     # Deliberate stop (see sova.ipc.control.TerminationRecord), distinct from INTERRUPTED.
     STOPPED = "stopped"
+
+    @classmethod
+    def _missing_(cls, value: object) -> TaskStatus | None:
+        """A run stored while a since removed step ran reads as the state that step belonged to."""
+        return cls.DEVELOPING if value == "simplifying" else None
 
 
 # Issue Lifecycle Phases ---------------------------------------------------

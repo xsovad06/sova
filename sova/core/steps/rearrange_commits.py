@@ -24,16 +24,12 @@ from sova.core.context import ExecutionContext
 from sova.core.steps._commit_fold import (
     _head_sha,
     _resolve_base_ref,
-    _status_or_none,
-    force_add_paths,
+    amend_branch_tip,
     note_address_tree_change,
 )
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
-from sova.core.steps.commit import is_agent_artifact
 from sova.git.artifact_exclusions import EXCLUDED_PATHSPECS as _EXCLUDED_PATHSPECS
 from sova.git.artifact_exclusions import IGNORABLE_UNTRACKED_RE as _IGNORABLE_UNTRACKED_RE
-from sova.git.safety import unstage_suspicious_files
-from sova.utils.env import scrub_check_env
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
 
@@ -85,7 +81,7 @@ class RearrangeCommitsStep(BaseStep):
         log.info("step.rearrange_commits", branch=ctx.branch_name, base=ctx.base_branch)
 
         if ctx.config.agent.runtime == "codex":
-            return await self._noted(ctx, await self._amend_from_host(ctx))
+            return await self._noted(ctx, await amend_branch_tip(ctx))
 
         cwd = ctx.working_dir
         base = ctx.base_branch
@@ -461,45 +457,6 @@ class RearrangeCommitsStep(BaseStep):
     @staticmethod
     async def _ref_exists(cwd: Path, ref: str) -> bool:
         return (await run("git", "rev-parse", "--verify", "-q", ref, cwd=cwd)).success
-
-    @staticmethod
-    async def _amend_from_host(ctx: ExecutionContext) -> StepResult:
-        """Fold Codex's file edits into the PR tip without giving it Git metadata access."""
-        cwd = ctx.working_dir
-        status = await _status_or_none(cwd)
-        if status is None:
-            return StepResult(success=False, summary="Could not inspect worktree", error="git status failed")
-
-        changed = [path for path in status.changed if not is_agent_artifact(path)]
-        if not changed:
-            return StepResult(success=True, summary="No file changes to fold into the PR")
-
-        base_ref = await _resolve_base_ref(cwd, ctx.base_branch)
-        if base_ref is None:
-            return StepResult(success=False, summary="Could not resolve PR base", error=ctx.base_branch)
-        on_base = await run("git", "merge-base", "--is-ancestor", "HEAD", base_ref, cwd=cwd)
-        if on_base.returncode != 1:
-            return StepResult(success=False, summary="Refusing to amend a base commit", error=on_base.stderr)
-
-        staged = await run("git", "diff", "--cached", "--name-only", "-z", cwd=cwd)
-        if not staged.success or any(is_agent_artifact(path) for path in staged.stdout.split("\0") if path):
-            return StepResult(success=False, summary="Unexpected staged files", error=staged.stderr)
-
-        # Forced, literal and bounded to what each path names: see `force_add_paths()`.
-        # A staged deletion is already in the index: adding its path would stage a kept ignored file back.
-        added = await force_add_paths(cwd, [path for path in status.adds if not is_agent_artifact(path)])
-        if not added.success:
-            return StepResult(success=False, summary="Could not stage review fixes", error=added.stderr)
-        scan = await unstage_suspicious_files(cwd)
-        if not scan.checked or scan.unstaged or scan.still_staged:
-            return StepResult(success=False, summary="Unsafe files found in staged changes")
-
-        amended = await run(
-            "git", "commit", "--amend", "--no-edit", cwd=cwd, env=scrub_check_env(config=ctx.config, quiet=True)
-        )
-        if not amended.success:
-            return StepResult(success=False, summary="Could not amend PR commit", error=amended.stderr)
-        return StepResult(success=True, summary="Review fixes folded into the PR tip")
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
         """Gate: branch must have at least one commit ahead of base with no uncommitted changes."""

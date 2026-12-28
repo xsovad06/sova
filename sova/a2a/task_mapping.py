@@ -16,7 +16,6 @@ _SOVA_TO_A2A: dict[TaskStatus, str] = {
     TaskStatus.RESEARCHED: "working",
     TaskStatus.IN_PROGRESS: "working",
     TaskStatus.DEVELOPING: "working",
-    TaskStatus.SIMPLIFYING: "working",
     TaskStatus.REVIEWING: "working",
     TaskStatus.COMMITTING: "working",
     TaskStatus.PUSHING: "working",

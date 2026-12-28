@@ -380,8 +380,8 @@ async def cleanup_old_output(project_dir: Path, retention_days: int = 30) -> int
 STEP_PRUNABLE_STATUSES = TASK_RUN_TERMINAL - {TaskStatus.PAUSED, TaskStatus.AWAITING_APPROVAL}
 # The step statuses `sova run --resume` skips as already completed.
 COMPLETED_STEP_STATUSES = frozenset({"passed", "done"})
-# The ``TaskRun.assessment_json`` key holding the names of the completed steps whose rows were pruned, so a resume of
-# a pruned run still skips them instead of repeating finished work.
+# The ``TaskRun.assessment_json`` key holding the names of the completed steps with no passed or done row (pruned, or
+# completed by a run this one resumed), so a resume still skips them instead of repeating finished work.
 PRUNED_COMPLETED_STEPS_KEY = "pruned_completed_steps"
 _STEP_PRUNE_RUN_BATCH = 100
 

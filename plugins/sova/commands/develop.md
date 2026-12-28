@@ -115,7 +115,7 @@ If any check fails, fix and re-run (up to 3 attempts).
 
 Before declaring done:
 - [ ] All tests pass (or the full check is reported as NOT RUN)
-- [ ] For each test added or changed (a rename, move or reformat does not count), name under a `## Test Failure Evidence` heading in the final report (an automated pipeline run copies that section to the self-review and the PR body; in a manual run, put it in the PR body yourself) the change to the covered code or content that made it fail on the expected assertion (not a syntax, import or collection error), and confirm that change is reverted and the test passes. A bug-fix test that failed before the fix names the unfixed code; one change may cover several cases if each failed. Leave the section out when no test changed
+- [ ] For each test added or changed (a rename, move or reformat does not count), name under a `## Test Failure Evidence` heading in the final report (an automated pipeline run copies that section to the PR body; in a manual run, put it in the PR body yourself) the change to the covered code or content that made it fail on the expected assertion (not a syntax, import or collection error), and confirm that change is reverted and the test passes. A bug-fix test that failed before the fix names the unfixed code; one change may cover several cases if each failed. Leave the section out when no test changed
 - [ ] Linter is clean
 - [ ] No debug code or print statements left
 - [ ] No unnecessary changes outside the task scope

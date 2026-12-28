@@ -1128,9 +1128,7 @@ class TestStepRegistryWithSpec:
         steps = get_researcher_steps()
         names = [s.name for s in steps]
         assert "spec" in names
-        # Spec comes after research and before extract_memory
         assert names.index("spec") == names.index("research") + 1
-        assert names.index("spec") < names.index("extract_memory")
 
     def test_developer_pipeline_does_not_include_spec(self) -> None:
         from sova.core.steps import get_developer_steps

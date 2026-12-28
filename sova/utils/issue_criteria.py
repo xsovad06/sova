@@ -1,10 +1,8 @@
 """The issue's own Acceptance Criteria and scope sections, quoted for a prompt.
 
-Shared by the reviewer (``sova.roles._review_comments``), which grades a PR
-against these sections, and the develop and self-review steps
-(``sova.core.steps``), which must see the same sections before the reviewer
-does. Lives in ``sova.utils`` because ``sova.core`` cannot import from
-``sova.roles``.
+Shared by the reviewer (``sova.core.review.comments``), which grades a PR
+against these sections, the develop step (``sova.core.steps``), which must see
+them before the reviewer does, and triage (``sova.roles``).
 """
 
 from __future__ import annotations
@@ -13,7 +11,7 @@ from sova.utils.markdown import extract_section
 from sova.utils.prompt_quoting import quote_untrusted
 
 # The scope section's spellings, tried in order. Shared by triage's
-# has_scope_boundaries check (sova.roles.triage, via sova.roles._review_format)
+# has_scope_boundaries check (sova.roles.triage)
 # and the criteria block below, so a spelling added once is visible to both.
 SCOPE_BOUNDARY_HEADINGS: tuple[str, ...] = (
     "Out of Scope / Constraints",

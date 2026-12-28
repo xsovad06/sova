@@ -14,8 +14,7 @@ from pydantic import ValidationError
 from sova.adapters.base import Task, TaskState
 from sova.config.models import ProjectConfig, ReviewConfig
 from sova.core.context import ExecutionContext
-from sova.llm.models import LLMResult
-from sova.roles._review_comments import (
+from sova.core.review.comments import (
     EVIDENCE_PLACEHOLDER,
     UNVERIFIED_EVIDENCE_PREFIX,
     ReviewFinding,
@@ -23,6 +22,7 @@ from sova.roles._review_comments import (
     _build_review_prompt,
     verify_evidence,
 )
+from sova.llm.models import LLMResult
 from sova.roles.reviewer import ReviewerRole, _review_next_action
 
 # Captured at import, before tests/conftest.py's autouse stand-in replaces the method for the run.
@@ -94,6 +94,22 @@ class TestIsRereview:
         lookup.assert_not_awaited()
 
 
+class TestRereviewAfterAPrePushReview:
+    @pytest.mark.parametrize(
+        ("history", "expected"),
+        [
+            ({"address_cycles": 1, "pre_push_cycles": 1, "last_review_sha": None}, False),
+            ({"address_cycles": 1, "pre_push_cycles": 1, "last_review_sha": "a" * 40}, True),
+            ({"address_cycles": 2, "pre_push_cycles": 1, "last_review_sha": None}, True),
+        ],
+    )
+    async def test_a_partial_pre_push_review_leaves_the_first_review_rules(
+        self, tmp_path: Path, history: dict, expected: bool
+    ) -> None:
+        with patch.object(ReviewerRole, "_review_history", new=AsyncMock(return_value=history)):
+            assert await _REAL_IS_REREVIEW(ReviewerRole(), _ctx(tmp_path), []) is expected
+
+
 class TestRereviewThreshold:
     async def _review(self, tmp_path: Path, *, rereview: bool) -> tuple[object, str, str]:
         """Run one review returning a single medium (4) finding; return the run's ctx, prompt and next action."""
@@ -120,7 +136,7 @@ class TestRereviewThreshold:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result) as invoke,
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result) as invoke,
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock) as handoff,
         ):
@@ -243,7 +259,7 @@ class TestIncompleteReviewRetry:
 
     def test_pending_rerun_parks_the_pr_even_with_real_blockers(self) -> None:
         """The incomplete marker makes the dashboard and supervisor wait for the re-run, not start a fix cycle."""
-        from sova.roles._review_format import format_review_body
+        from sova.core.review.formatting import format_review_body
         from sova.utils.review_markers import SOVA_INCOMPLETE_REVIEW_MARKER
 
         blocker = [{"file": "a.py", "line": 1, "severity": 8, "category": "bug", "description": "b"}]
@@ -271,7 +287,7 @@ class TestIncompleteReviewRetry:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff --git a/a.py\n+x"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=TimeoutError("hung")),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=TimeoutError("hung")),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -354,8 +370,8 @@ class TestSpecFreshnessNote:
         total_failure.summary = total_failure.unavailable_summary()
         task = Task(id="42", title="t", body="b", state=TaskState.IN_REVIEW)
         with (
-            patch.object(ReviewerRole, "_load_spec_sections", return_value={"Staleness Note": "spec is old"}),
-            patch.object(ReviewerRole, "_run_panel_review", new=AsyncMock(return_value=total_failure)),
+            patch("sova.core.review.run.load_spec_sections", return_value={"Staleness Note": "spec is old"}),
+            patch("sova.core.review.run.run_panel", new=AsyncMock(return_value=total_failure)),
         ):
             review = await ReviewerRole()._run_review(ctx, task, "diff", ["a.py"])
 
@@ -450,7 +466,7 @@ class TestVerifyEvidence:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff --git a/a.py\n+x = 1"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock) as handoff,
         ):

@@ -26,12 +26,13 @@ from sova.config.models import (
 )
 from sova.config.settings_meta import get_meta
 from sova.core.context import ExecutionContext
+from sova.core.review.panel import _estimate_call_cost, _group_dimensions_by_model, run_panel_review
+from sova.core.review.run import resolve_review_model
 from sova.llm.backends import TIER_NAMES, Backend, tier_candidates_for
 from sova.llm.client import _ROLE_MODEL_FIELDS, _resolve_task_type_model, resolve_model
 from sova.llm.complexity import ComplexityTier
 from sova.llm.models import LLMResult
 from sova.llm.routing import route_model
-from sova.roles.panel_review import _estimate_call_cost, _group_dimensions_by_model, run_panel_review
 from sova.roles.reviewer import ReviewerRole
 from sova.supervisor.planner import _DEFAULT_MODEL, SupervisorPlanner
 
@@ -168,11 +169,11 @@ class TestPerTierParity:
 
 class TestReviewerModelResolution:
     def test_stock_config_uses_its_default(self, tmp_path: Path) -> None:
-        assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path)) == RolesConfig().reviewer_model
+        assert resolve_review_model(_review_ctx(tmp_path)) == RolesConfig().reviewer_model
 
     def test_configured_reviewer_model_is_used(self, tmp_path: Path) -> None:
         config = ProjectConfig(roles=RolesConfig(reviewer_model="haiku"))
-        assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config)) == "haiku"
+        assert resolve_review_model(_review_ctx(tmp_path, config)) == "haiku"
 
     def test_task_type_routing_outranks_role_config_at_invoke(self, tmp_path: Path) -> None:
         """Role config decides what the reviewer asks for; llm.routing decides what runs.
@@ -184,7 +185,7 @@ class TestReviewerModelResolution:
         therefore the routed one, not the role's.
         """
         config = ProjectConfig(roles=RolesConfig(reviewer_model="opus"), llm=LLMConfig(routing={"review": "haiku"}))
-        role_model = ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config))
+        role_model = resolve_review_model(_review_ctx(tmp_path, config))
 
         assert role_model == "opus"
         assert _resolve_task_type_model(role_model, "review", cfg=config) == "haiku"
@@ -193,7 +194,7 @@ class TestReviewerModelResolution:
         """task_type is only observable at the invoke boundary: the role records it nowhere else."""
         ctx = _review_ctx(tmp_path)
         role = ReviewerRole()
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock) as mock_invoke:
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock) as mock_invoke:
             mock_invoke.return_value = LLMResult(text=_findings_response(), model="sonnet")
             await role._run_review(ctx, _task(), "diff --git a/a.py b/a.py\n+x", ["a.py"])
 
@@ -203,19 +204,19 @@ class TestReviewerModelResolution:
     async def test_schema_retry_uses_same_model(self, tmp_path: Path) -> None:
         """The retry closure must not fall back to the hardcoded literal.
 
-        The model is resolved inline in ``_run_single_review`` and only reaches
+        The model is resolved inline in ``run_single_review`` and only reaches
         the retry closure, so the invoke boundary is the one place it is
         observable; it is compared against the resolver's own answer.
         """
         config = ProjectConfig(roles=RolesConfig(reviewer_model="haiku"))
         ctx = _review_ctx(tmp_path, config)
         role = ReviewerRole()
-        resolved = role._resolve_review_model(ctx)
+        resolved = resolve_review_model(ctx)
         responses = [
             LLMResult(text="not json at all", model="haiku"),
             LLMResult(text=_findings_response(), model="haiku"),
         ]
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=responses) as mock_invoke:
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=responses) as mock_invoke:
             await role._run_review(ctx, _task(), "diff --git a/a.py b/a.py\n+x", ["a.py"])
 
         assert resolved == "haiku"
@@ -229,9 +230,9 @@ class TestReviewerModelResolution:
         config = ProjectConfig(roles=RolesConfig(reviewer_model="haiku"))
         ctx = _review_ctx(tmp_path, config)
         role = ReviewerRole()
-        resolved = role._resolve_review_model(ctx)
+        resolved = resolve_review_model(ctx)
         big_diff = "diff --git a/a.py b/a.py\n" + "+" * DIFF_CHUNK_SIZE + "\ndiff --git a/b.py b/b.py\n" + "+" * 100
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock) as mock_invoke:
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock) as mock_invoke:
             mock_invoke.return_value = LLMResult(text=_findings_response(), model="haiku")
             await role._run_review(ctx, _task(), big_diff, ["a.py", "b.py"])
 
@@ -245,8 +246,8 @@ class TestReviewerModelResolution:
         config.review.panel.enabled = True
         ctx = _review_ctx(tmp_path, config)
         role = ReviewerRole()
-        resolved = role._resolve_review_model(ctx)
-        with patch("sova.roles.panel_review.run_panel_review", new_callable=AsyncMock) as mock_panel:
+        resolved = resolve_review_model(ctx)
+        with patch("sova.core.review.run.run_panel_review", new_callable=AsyncMock) as mock_panel:
             mock_panel.return_value = MagicMock(total_cost=Decimal("0"))
             await role._run_review(ctx, _task(), "diff --git a/a.py b/a.py\n+x", ["a.py"])
 
@@ -275,25 +276,25 @@ class TestReviewerModelProviderAwareFallback:
         config = ProjectConfig(
             roles=RolesConfig(reviewer_model=reviewer_model), llm=LLMConfig(provider=provider, model="gpt-5")
         )
-        assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config)) == "gpt-5"
+        assert resolve_review_model(_review_ctx(tmp_path, config)) == "gpt-5"
 
     @pytest.mark.parametrize("provider", ["litellm", "hybrid"])
     def test_stock_default_falls_back_like_the_bare_tier_it_replaced(self, tmp_path: Path, provider: str) -> None:
         """A project that never set roles.reviewer_model resolves as it did with the bare ``sonnet`` default."""
         config = ProjectConfig(llm=LLMConfig(provider=provider, model="gpt-5"))
-        assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config)) == "gpt-5"
+        assert resolve_review_model(_review_ctx(tmp_path, config)) == "gpt-5"
 
     def test_operator_claude_id_passes_through_a_provider_that_can_route_it(self, tmp_path: Path) -> None:
         """LiteLLM can route a Claude ID to Anthropic, so an ID the operator chose is sent as-is."""
         config = ProjectConfig(
             roles=RolesConfig(reviewer_model="claude-opus-4-6"), llm=LLMConfig(provider="litellm", model="gpt-5")
         )
-        assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config)) == "claude-opus-4-6"
+        assert resolve_review_model(_review_ctx(tmp_path, config)) == "claude-opus-4-6"
 
     def test_stock_default_resolves_to_a_vertex_candidate(self, tmp_path: Path) -> None:
         """The pinned default still expands to the Vertex candidate the bare ``sonnet`` default did (#1381)."""
         config = ProjectConfig(llm=LLMConfig(provider="vertex", model="vertex_ai/gemini-2.5-pro"))
-        resolved = ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config))
+        resolved = resolve_review_model(_review_ctx(tmp_path, config))
         assert resolved == f"vertex_ai/{tier_candidates_for(Backend.VERTEX, 'sonnet')[0]}"
 
     def test_explicit_reviewer_model_alias_resolves_to_its_own_vertex_candidate(self, tmp_path: Path) -> None:
@@ -304,7 +305,7 @@ class TestReviewerModelProviderAwareFallback:
             roles=RolesConfig(reviewer_model="opus"),
             llm=LLMConfig(provider="vertex", model="vertex_ai/gemini-2.5-pro"),
         )
-        resolved = ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config))
+        resolved = resolve_review_model(_review_ctx(tmp_path, config))
         assert resolved == "vertex_ai/claude-opus-4-6@20260401"
 
     def test_non_alias_reviewer_model_is_not_overridden(self, tmp_path: Path) -> None:
@@ -314,7 +315,7 @@ class TestReviewerModelProviderAwareFallback:
             roles=RolesConfig(reviewer_model="gpt-4o-mini"),
             llm=LLMConfig(provider="openai", model="gpt-5"),
         )
-        assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config)) == "gpt-4o-mini"
+        assert resolve_review_model(_review_ctx(tmp_path, config)) == "gpt-4o-mini"
 
     def test_anthropic_provider_keeps_bare_alias(self, tmp_path: Path) -> None:
         """The Anthropic API provider resolves bare aliases itself (resolve_model_alias),
@@ -322,11 +323,11 @@ class TestReviewerModelProviderAwareFallback:
         config = ProjectConfig(
             roles=RolesConfig(reviewer_model="sonnet"), llm=LLMConfig(provider="anthropic", model="claude-sonnet-5")
         )
-        assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config)) == "sonnet"
+        assert resolve_review_model(_review_ctx(tmp_path, config)) == "sonnet"
 
     def test_claude_code_provider_keeps_bare_alias(self, tmp_path: Path) -> None:
         config = ProjectConfig(roles=RolesConfig(reviewer_model="sonnet"), llm=LLMConfig(provider="claude-code"))
-        assert ReviewerRole()._resolve_review_model(_review_ctx(tmp_path, config)) == "sonnet"
+        assert resolve_review_model(_review_ctx(tmp_path, config)) == "sonnet"
 
 
 # ---------------------------------------------------------------------------
@@ -346,7 +347,7 @@ class TestPanelDefaultModel:
         panel_config = ReviewPanelConfig(enabled=True, dimensions=["correctness"])
         assert _group_dimensions_by_model(["correctness"], panel_config, "haiku") == [("haiku", ["correctness"])]
 
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock) as mock_invoke:
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock) as mock_invoke:
             mock_invoke.return_value = LLMResult(text=_findings_response(), model="haiku")
             await run_panel_review(
                 task=_task(),
@@ -363,7 +364,7 @@ class TestPanelDefaultModel:
         panel_config = ReviewPanelConfig(enabled=True, dimensions=["correctness"])
         assert _group_dimensions_by_model(["correctness"], panel_config) == [(DEFAULT_SONNET_MODEL, ["correctness"])]
 
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock) as mock_invoke:
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock) as mock_invoke:
             mock_invoke.return_value = LLMResult(text=_findings_response(), model=DEFAULT_SONNET_MODEL)
             await run_panel_review(
                 task=_task(),
@@ -381,7 +382,7 @@ class TestPanelDefaultModel:
         )
         assert _group_dimensions_by_model(["correctness"], panel_config, "haiku") == [("opus", ["correctness"])]
 
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock) as mock_invoke:
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock) as mock_invoke:
             mock_invoke.return_value = LLMResult(text=_findings_response(), model="opus")
             await run_panel_review(
                 task=_task(),
@@ -704,9 +705,9 @@ class TestModelMap:
         assert (steps["research"]["runs_as"], steps["research"]["source"]) == ("claude-sonnet-5-5", "default")
 
     def test_without_a_developer_model_the_developer_pipeline_picks_by_issue_size(self) -> None:
-        simplify = _steps(self._payload())["simplify"]
-        assert simplify["source"] == "size"
-        sizes = {entry["tier"]: entry["runs_as"] for entry in simplify["by_size"]}
+        fix = _steps(self._payload())["develop_fix"]
+        assert fix["source"] == "size"
+        sizes = {entry["tier"]: entry["runs_as"] for entry in fix["by_size"]}
         # Built-in tiers pinned to agent.model's family, then resolved: sonnet pins to agent.model.
         assert sizes == {
             "trivial": "claude-haiku-5-5",
@@ -754,7 +755,7 @@ class TestModelMap:
             roles={"developer_runtime_model": "claude-fable-5-2"},
         )
         steps = _steps(build_model_map(cfg, runtime_honours_model=False))
-        for name in ("develop", "simplify"):
+        for name in ("develop", "rearrange_commits"):
             assert (steps[name]["runs_as"], steps[name]["source"], steps[name]["fallbacks"]) == (
                 "gpt-5-codex",
                 "runtime",
@@ -973,8 +974,8 @@ class TestModelMap:
         assert steps["develop"]["fallbacks"] == _DEFAULT_CHAIN
 
     def test_a_step_picked_by_issue_size_skips_the_fallback_equal_to_each_sizes_model(self) -> None:
-        simplify = _steps(self._payload())["simplify"]
-        chains = {entry["tier"]: entry["fallbacks"] for entry in simplify["by_size"]}
+        fix = _steps(self._payload())["develop_fix"]
+        chains = {entry["tier"]: entry["fallbacks"] for entry in fix["by_size"]}
         # The default chain is Sonnet then Haiku: a Sonnet run never retries Sonnet, a Haiku run never Haiku.
         assert chains["moderate"] == ["claude-haiku-5-5"]
         assert chains["trivial"] == ["claude-sonnet-5-5"]
@@ -1026,23 +1027,25 @@ class TestStepModelRows:
         from sova.settings.store import set_step_model
 
         before = await _stored(tmp_path)
-        result = await set_step_model(tmp_path, step="simplify", model="claude-haiku-5-5")
+        result = await set_step_model(tmp_path, step="rearrange_commits", model="claude-haiku-5-5")
 
-        assert result == {"status": "ok", "step": "simplify", "model": "claude-haiku-5-5"}
+        assert result == {"status": "ok", "step": "rearrange_commits", "model": "claude-haiku-5-5"}
         added = {k: v for k, v in (await _stored(tmp_path)).items() if k not in before}
-        assert added == {"llm.routing.simplify": "claude-haiku-5-5"}
-        assert load_config(tmp_path).llm.routing == {"simplify": "claude-haiku-5-5"}
+        assert added == {"llm.routing.rearrange_commits": "claude-haiku-5-5"}
+        assert load_config(tmp_path).llm.routing == {"rearrange_commits": "claude-haiku-5-5"}
 
     async def test_use_the_role_model_deletes_that_row_only(self, tmp_path: Path) -> None:
         from sova.config.loader import load_config
         from sova.settings.store import clear_step_model
 
-        await _store_rows(tmp_path, {"llm.routing.simplify": "claude-haiku-5-5", "llm.routing.develop": "x-model"})
-        result = await clear_step_model(tmp_path, step="simplify")
+        await _store_rows(
+            tmp_path, {"llm.routing.rearrange_commits": "claude-haiku-5-5", "llm.routing.develop": "x-model"}
+        )
+        result = await clear_step_model(tmp_path, step="rearrange_commits")
 
         assert (result["status"], result["deleted"]) == ("ok", 1)
         stored = await _stored(tmp_path)
-        assert "llm.routing.simplify" not in stored
+        assert "llm.routing.rearrange_commits" not in stored
         assert stored["llm.routing.develop"] == "x-model"
         assert load_config(tmp_path).llm.routing == {"develop": "x-model"}
 
@@ -1084,9 +1087,9 @@ class TestStepModelRows:
     async def test_a_failed_read_back_is_reported_not_taken_for_an_empty_table(self, tmp_path: Path) -> None:
         from sova.settings import store
 
-        await _store_rows(tmp_path, {"llm.routing.simplify": "claude-haiku-5-5"})
+        await _store_rows(tmp_path, {"llm.routing.rearrange_commits": "claude-haiku-5-5"})
         with patch.object(store, "_current_routing", return_value=None):
-            result = await store.clear_step_model(tmp_path, step="simplify")
+            result = await store.clear_step_model(tmp_path, step="rearrange_commits")
 
         assert result["status"] == "ok"
         assert "could not be read back" in result["warning"]
@@ -1293,13 +1296,13 @@ class TestPinAll:
         from sova.config.loader import load_config
         from sova.settings import store
 
-        await _store_rows(tmp_path, {"llm.routing.simplify": "haiku", "roles.reviewer_model": "sonnet"})
+        await _store_rows(tmp_path, {"llm.routing.rearrange_commits": "haiku", "roles.reviewer_model": "sonnet"})
         with patch.object(store, "_write_routing_rows_to_completion", side_effect=OSError("down")):
             result = await store.pin_short_names(tmp_path)
 
         assert result["unavailable"] is True
         assert "roles.reviewer_model" in result["committed"]
-        assert "llm.routing.simplify" not in result["committed"]
+        assert "llm.routing.rearrange_commits" not in result["committed"]
         assert load_config(tmp_path).roles.reviewer_model == "claude-sonnet-5-6"
 
     async def test_an_ambiguous_name_is_left_alone(self, tmp_path: Path) -> None:

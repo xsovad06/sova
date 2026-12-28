@@ -30,13 +30,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sova.core.context import (
     ADDRESS_CYCLE_KEY,
     COMPLEXITY_KEY,
-    SELF_REVIEW_HANDOFF_KEY,
     TEST_FAILURE_EVIDENCE_KEY,
     ExecutionContext,
     TokenUsage,
 )
-from sova.core.output import OutputWriter
+from sova.core.output import PRUNED_COMPLETED_STEPS_KEY, OutputWriter
+from sova.core.pre_push_review import PRE_PUSH_REVIEW_KEY
 from sova.core.state import TASK_RUN_TERMINAL, TaskStatus
+from sova.core.steps import resumed_steps
 from sova.core.steps.base import (
     BaseStep,
     GateCheckResult,
@@ -97,10 +98,10 @@ _STEP_STATUS_MAP: dict[str, TaskStatus] = {
     "assess": TaskStatus.ASSESSING,
     "create_worktree": TaskStatus.IN_PROGRESS,
     "develop": TaskStatus.DEVELOPING,
-    "simplify": TaskStatus.SIMPLIFYING,
-    "self_review": TaskStatus.REVIEWING,
     "commit": TaskStatus.COMMITTING,
     "validate": TaskStatus.COMMITTING,
+    "review": TaskStatus.REVIEWING,
+    "revalidate": TaskStatus.COMMITTING,
     "rebase": TaskStatus.ADDRESSING_REVIEW,
     "push": TaskStatus.PUSHING,
     "create_pr": TaskStatus.PR_CREATED,
@@ -155,6 +156,16 @@ class WorkflowEngine:
         self._steps = steps
         self._ctx = ctx
         ctx.pipeline_step_names = tuple(step.name for step in steps)
+        if ctx.completed_steps:
+            review = ctx.pre_push_review
+            ctx.completed_steps = resumed_steps(
+                ctx.completed_steps,
+                ctx.resume_step,
+                ctx.pipeline_step_names,
+                # A run with a PR never reviews before a push again, record or not.
+                review_recorded=review is not None or ctx.pr_number is not None,
+                fixes_recorded=review is None or not review.has_findings or review.decided,
+            )
         self._task_run_id: int | None = None
         self._output_writer: OutputWriter | None = None
         self._run_started_at: float = 0.0
@@ -816,16 +827,14 @@ class WorkflowEngine:
                     runaway_triggered=True,
                 )
             else:
-                result = await self._step_hard_timeout_result(step, partial_work)
-                if result is None:
-                    result = StepResult(
-                        success=False,
-                        summary=self._with_partial_work_block(
-                            f"Step '{step.name}' exceeded hard timeout ({timeout_seconds}s)"
-                        ),
-                        error="step_hard_timeout",
-                        partial_work=partial_work,
-                    )
+                result = StepResult(
+                    success=False,
+                    summary=self._with_partial_work_block(
+                        f"Step '{step.name}' exceeded hard timeout ({timeout_seconds}s)"
+                    ),
+                    error="step_hard_timeout",
+                    partial_work=partial_work,
+                )
         except Exception as exc:  # noqa: BLE001 (documented boundary: any step failure becomes StepResult(success=False))
             log.exception("workflow.step.unhandled_exception", step=step.name, error=str(exc))
             result = StepResult(
@@ -846,23 +855,6 @@ class WorkflowEngine:
         step_cost = self._ctx.cost_usd - cost_before - (self._ctx.recovered_cost_usd - recovered_before)
         if step_cost > result.cost_usd:
             result.cost_usd = step_cost
-        return result
-
-    async def _step_hard_timeout_result(self, step: BaseStep, partial_work: bool) -> StepResult | None:
-        """The step's own outcome for a hard timeout of its own deadline, or None.
-
-        Runs after the expired deadline, so a step whose own preservation the timeout cancelled (a slow commit
-        hook) still reaches its outcome, and so does one whose commit landed before the cancellation, which leaves
-        the engine's preservation nothing to commit (*partial_work* False). A failing hook keeps
-        ``step_hard_timeout``.
-        """
-        try:
-            result = await step.hard_timeout_result(self._ctx, partial_work=partial_work)
-        except Exception as exc:  # noqa: BLE001 (the step's outcome hook must not replace the attributable timeout)
-            log.error("workflow.step.hard_timeout_result_failed", step=step.name, error=str(exc), exc_info=True)
-            return None
-        if result is not None:
-            result.partial_work = result.partial_work or partial_work
         return result
 
     def _with_partial_work_block(self, summary: str) -> str:
@@ -1291,14 +1283,20 @@ class WorkflowEngine:
                 "tier": self._ctx.complexity.value,
                 "source": self._ctx.complexity_source,
             }
+        # A step this resume skips gets no done row, so the next resume reads it from here.
+        if self._ctx.completed_steps:
+            assessment[PRUNED_COMPLETED_STEPS_KEY] = sorted(self._ctx.completed_steps)
+        else:
+            assessment.pop(PRUNED_COMPLETED_STEPS_KEY, None)
         address_cycle = self._ctx.address_cycle_state()
         if address_cycle is not None:
             assessment[ADDRESS_CYCLE_KEY] = address_cycle
-        if self._ctx.self_review_handoff_head:
-            assessment[SELF_REVIEW_HANDOFF_KEY] = {"head": self._ctx.self_review_handoff_head}
+        pre_push = self._ctx.pre_push_state()
+        if pre_push is not None:
+            assessment[PRE_PUSH_REVIEW_KEY] = pre_push
         else:
-            # A consumed handoff (the resumed review succeeded) must not stay in the stored assessment.
-            assessment.pop(SELF_REVIEW_HANDOFF_KEY, None)
+            # A run that dropped a closed PR's state must not leave that PR's review for the next resume.
+            assessment.pop(PRE_PUSH_REVIEW_KEY, None)
         if self._ctx.test_failure_evidence:
             assessment[TEST_FAILURE_EVIDENCE_KEY] = self._ctx.test_failure_evidence
         else:

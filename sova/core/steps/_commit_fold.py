@@ -32,8 +32,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sova.core.pr_diff_guard import get_merge_base
+from sova.core.steps.base import StepResult
 from sova.core.steps.commit import is_agent_artifact
 from sova.git.safety import unstage_suspicious_files
+from sova.utils.env import scrub_check_env
 from sova.utils.logging import get_logger
 from sova.utils.shell import ShellResult, run
 
@@ -372,7 +374,14 @@ async def _restore_index(cwd: Path | str | None, snapshot: str | None, env: dict
     await run("git", "reset", cwd=cwd, env=env)
 
 
-async def _fold_uncommitted_changes(cwd: Path | str | None, base_branch: str) -> str | None:
+def _left_out(path: str, own_paths: frozenset[str]) -> bool:
+    """True for an agent artifact no fold commits, unless the caller names it in *own_paths* as the branch's own."""
+    return is_agent_artifact(path) and path not in own_paths
+
+
+async def _fold_uncommitted_changes(
+    cwd: Path | str | None, base_branch: str, own_paths: frozenset[str] = frozenset()
+) -> str | None:
     """Stage any uncommitted diff and fold it into its resolved target commit.
 
     Returns the pre-fixup ``HEAD`` sha when a ``fixup!`` commit was created,
@@ -380,7 +389,7 @@ async def _fold_uncommitted_changes(cwd: Path | str | None, base_branch: str) ->
     ``None`` when nothing was committed.
     """
     status = await _status_or_none(cwd)
-    changed = [p for p in status.changed if not is_agent_artifact(p)] if status is not None else []
+    changed = [p for p in status.changed if not _left_out(p, own_paths)] if status is not None else []
     if status is None or not changed:
         return None  # Clean tree, or only agent/tool artifacts: nothing to fold.
 
@@ -402,7 +411,7 @@ async def _fold_uncommitted_changes(cwd: Path | str | None, base_branch: str) ->
     # one place in the fold pipeline that previously disagreed with them.
     # Forced, literal and bounded to what each path names: see `force_add_paths()`.
     # A staged deletion is already in the index; adding its path would stage a kept ignored file back.
-    add_result = await force_add_paths(cwd, [p for p in status.adds if not is_agent_artifact(p)])
+    add_result = await force_add_paths(cwd, [p for p in status.adds if not _left_out(p, own_paths)])
     if not add_result.success:
         log.warning("step._commit_fold.add_failed", stderr=add_result.stderr[:200])
         await _restore_index(cwd, pre_add_index)
@@ -593,8 +602,8 @@ async def _autosquash(cwd: Path | str | None, base_branch: str) -> bool:
     return False
 
 
-async def _fold(cwd: Path | str | None, base_branch: str) -> bool:
-    pre_fixup_head = await _fold_uncommitted_changes(cwd, base_branch)
+async def _fold(cwd: Path | str | None, base_branch: str, own_paths: frozenset[str]) -> bool:
+    pre_fixup_head = await _fold_uncommitted_changes(cwd, base_branch, own_paths)
     pending = await _has_pending_autosquash_commits(cwd, base_branch)
     needs_autosquash = pre_fixup_head is not None or pending is not False
     if not needs_autosquash:
@@ -650,16 +659,60 @@ async def _fold(cwd: Path | str | None, base_branch: str) -> bool:
     return False
 
 
-async def fold_fix_into_branch(cwd: Path | str | None, base_branch: str) -> bool:
+async def amend_branch_tip(ctx: ExecutionContext, own_paths: frozenset[str] = frozenset()) -> StepResult:
+    """Amend the branch tip with every pending edit, for a fix no commit takes alone and an agent without Git access.
+
+    *own_paths* are as in :func:`fold_fix_into_branch`.
+    """
+    cwd = ctx.working_dir
+    status = await _status_or_none(cwd)
+    if status is None:
+        return StepResult(success=False, summary="Could not inspect worktree", error="git status failed")
+
+    changed = [path for path in status.changed if not _left_out(path, own_paths)]
+    if not changed:
+        return StepResult(success=True, summary="No file changes to fold into the PR")
+
+    base_ref = await _resolve_base_ref(cwd, ctx.base_branch)
+    if base_ref is None:
+        error = f"base branch {ctx.base_branch} could not be resolved"
+        return StepResult(success=False, summary="Could not resolve PR base", error=error)
+    on_base = await run("git", "merge-base", "--is-ancestor", "HEAD", base_ref, cwd=cwd)
+    if on_base.returncode != 1:
+        return StepResult(success=False, summary="Refusing to amend a base commit", error=on_base.stderr)
+
+    staged = await run("git", "diff", "--cached", "--name-only", "-z", cwd=cwd)
+    if not staged.success or any(_left_out(path, own_paths) for path in staged.stdout.split("\0") if path):
+        return StepResult(success=False, summary="Unexpected staged files", error=staged.stderr)
+
+    # Forced, literal and bounded to what each path names: see `force_add_paths()`.
+    # A staged deletion is already in the index: adding its path would stage a kept ignored file back.
+    added = await force_add_paths(cwd, [path for path in status.adds if not _left_out(path, own_paths)])
+    if not added.success:
+        return StepResult(success=False, summary="Could not stage review fixes", error=added.stderr)
+    scan = await unstage_suspicious_files(cwd)
+    if not scan.checked or scan.unstaged or scan.still_staged:
+        return StepResult(success=False, summary="Unsafe files found in staged changes")
+
+    amended = await run(
+        "git", "commit", "--amend", "--no-edit", cwd=cwd, env=scrub_check_env(config=ctx.config, quiet=True)
+    )
+    if not amended.success:
+        return StepResult(success=False, summary="Could not amend PR commit", error=amended.stderr)
+    return StepResult(success=True, summary="Review fixes folded into the PR tip")
+
+
+async def fold_fix_into_branch(
+    cwd: Path | str | None, base_branch: str, own_paths: frozenset[str] = frozenset()
+) -> bool:
     """Fold the hook-fix diff (and any self-reworded commit) into the branch.
 
-    Fails open to ``False`` (nothing folded, caller proceeds to retry the
-    hook with whatever state already exists) rather than raising, since this
-    runs between a hook-fix LLM call and the hook retry and must never abort
-    the validate step on a git/filesystem error.
+    Agent artifacts (``is_agent_artifact()``) stay out, except the *own_paths* the caller knows are the branch's own.
+    Fails open to ``False`` (nothing folded, the caller goes on with the state it has): a git or filesystem error
+    here must never abort the step.
     """
     try:
-        return await _fold(cwd, base_branch)
+        return await _fold(cwd, base_branch, own_paths)
     except OSError:
         log.warning("step._commit_fold.unavailable", exc_info=True)
         return False

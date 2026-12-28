@@ -7,7 +7,7 @@ without pulling ``sova.roles`` into an import cycle.
 The markers:
 
 * ``<!-- sova-review: {verdict} sha={sha} -->`` opens every SOVA review body
-  (formatted by ``sova.roles._review_format``). The dashboard reads the
+  (formatted by ``sova.core.review.formatting``). The dashboard reads the
   verdict and the reviewed commit from it.
 * ``<!-- sova-review-partial -->`` marks a review that left files unread, whatever else it found, so no
   re-review takes its commit as already reviewed.
@@ -29,6 +29,9 @@ The markers:
   when it could not be read or the round left work open. A separate marker, so a reader that predates it still
   counts the round.
   Only a summary SOVA's own login wrote counts.
+* ``<!-- sova-pre-push-review: run={run} sha={sha} -->`` under a ``sova-addressed`` marker says the summary is of the
+  review a developer run made of its own diff before the PR existed, and names that run and the commit reviewed (no
+  ``sha`` when part of the diff went unread). That commit is what the first review on the PR compares against.
 * ``<!-- sova-handled: <ref> ... -->`` closes a ``sova finish-address`` summary
   and names the review-body claims it recorded as verified (fixed or already
   fixed). A later round retires exactly those claims; a declined, uncertain or
@@ -86,14 +89,14 @@ _HANDLED_REF_RE = re.compile(
 SOVA_DECLINED_CLOSED_MARKER_RE = re.compile(r"<!--\s*sova-declined-closed:([^<>]*)-->", re.IGNORECASE)
 _THREAD_NODE_ID_RE = re.compile(r"[A-Za-z0-9_=-]{1,128}")
 
-# A git object id: 7 to 40 hex digits. Shared with sova.roles._review_format so
+# A git object id: 7 to 40 hex digits. Shared with sova.core.review.formatting so
 # both markers accept exactly the same anchor.
 SHA_RE = re.compile(r"[0-9a-f]{7,40}", re.IGNORECASE)
 
 # Placeholder a review body carries instead of a finding's full text when that
 # finding already has its own inline PR review comment. Lives here, in the leaf
 # module, because both sides of the boundary need the exact same string:
-# sova.roles._review_format writes it, and sova.core.steps.address_review
+# sova.core.review.formatting writes it, and sova.core.steps.address_review
 # recognizes it as "the real text is in the inline comment, go fetch it".
 INLINE_COMMENT_STUB = "see inline comment above."
 
@@ -156,6 +159,28 @@ _LEADING_MARKERS_RE = re.compile(r"\s*(?:<!--.*?-->\s*)*", re.DOTALL)
 def _leading_markers(body: str) -> str:
     m = _LEADING_MARKERS_RE.match(body)
     return m.group(0) if m else ""
+
+
+SOVA_PRE_PUSH_MARKER_RE = re.compile(
+    r"<!--\s*sova-pre-push-review:\s*run=(\d{1,12})(?:\s+sha=([0-9a-f]{40}))?\s*-->", re.IGNORECASE
+)
+
+
+def pre_push_marker(run_id: int, reviewed_sha: str = "") -> str:
+    """The ``sova-pre-push-review`` marker of run ``run_id``, naming the commit reviewed when all of it was read."""
+    sha = f" sha={reviewed_sha.lower()}" if re.fullmatch(r"[0-9a-fA-F]{40}", reviewed_sha) else ""
+    return f"<!-- sova-pre-push-review: run={run_id}{sha} -->"
+
+
+def is_pre_push_summary(body: str) -> bool:
+    """True when an address summary is of a pre-push review, so no review on the PR came before it."""
+    return SOVA_PRE_PUSH_MARKER_RE.search(_leading_markers(body)) is not None
+
+
+def parse_pre_push_sha(body: str) -> str | None:
+    """The commit a ``sova-pre-push-review`` marker says was reviewed, or None without a marker or a commit."""
+    m = SOVA_PRE_PUSH_MARKER_RE.search(_leading_markers(body))
+    return m.group(2).lower() if m and m.group(2) else None
 
 
 _ADDRESSED_LINES_RE = re.compile(r"<!--\s*sova-addressed-lines:\s*(\d{1,9})\s*-->", re.IGNORECASE)
@@ -307,6 +332,7 @@ def format_address_summary(
     notice: str = "",
     declined_closed: Iterable[str] = (),
     pass_lines: int | None = None,
+    pre_push: tuple[int, str] | None = None,
 ) -> str:
     """Format the summary body an address cycle posts after pushing its fixes.
 
@@ -325,6 +351,7 @@ def format_address_summary(
     SOVA states above the rows, such as why a cycle's decisions could not be applied yet. ``declined_closed`` are
     the review threads SOVA answered as declined and resolved on ``head_sha`` (a hidden ``sova-declined-closed``
     marker). ``pass_lines`` is the cycle's size in the PR's own patch, stated in the marker (:func:`addressed_marker`).
+    ``pre_push`` is the run and the reviewed commit of a review made before the PR existed (:func:`pre_push_marker`).
     A row with no ``action`` of an unpushed cycle is open, never "Addressed": nothing reached the branch.
     """
     short = head_sha[:7] if head_sha else None
@@ -332,7 +359,10 @@ def format_address_summary(
         action = "Open: not processed yet."
     else:
         action = f"Addressed in {short}." if short else "Addressed."
-    lines = [addressed_marker(head_sha, pass_lines), "", f"## Address Review: Round {round_no}", ""]
+    lines = [addressed_marker(head_sha, pass_lines)]
+    if pre_push is not None:
+        lines.append(pre_push_marker(*pre_push))
+    lines.extend(["", f"## Address Review: Round {round_no}", ""])
     lines.extend(_summary_intro(bool(findings), pushed=pushed, docs_only=docs_only, notice=notice))
     if findings:
         if not pushed:

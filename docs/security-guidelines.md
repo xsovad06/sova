@@ -254,7 +254,7 @@ What stays open:
 - **MCP servers run outside the sandbox**, with the network: the Atlassian sidecar, and all of the operator's with `agent.inherit_mcp_servers`.
 - **A hook script outside `.claude/hooks/`** that a settings file names (`.claude/benchmark/` in this repository) stays writable, and the hook that runs it is not sandboxed.
 
-`BaseStep.agent_outside_sandbox` marks a step that cannot work inside: its agent commits (`rearrange_commits`, `validate`, `monitor_ci`, `address_external_findings`, `address_sonarcloud_findings`), its recipe fetches from the remote (`simplify`, `self_review`), or it researches. A new step that starts an agent is sandboxed until it says otherwise. Dashboard commands and the custom-role wrapper never are.
+`BaseStep.agent_outside_sandbox` marks a step that cannot work inside: its agent commits (`rearrange_commits`, `validate`, `revalidate`, `monitor_ci`, `address_external_findings`, `address_sonarcloud_findings`), or it researches. A new step that starts an agent is sandboxed until it says otherwise. Dashboard commands and the custom-role wrapper never are.
 
 An issue whose development needs the network runs with `SOVA_AGENT_SANDBOX=false`. `sova doctor` warns when Claude Code is older than 2.1.341 (a sandboxed start refuses it) or, on Linux, when `bubblewrap` or `socat` is missing.
 

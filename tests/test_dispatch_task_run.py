@@ -241,7 +241,7 @@ class TestTerminalReviewerRunIsRecorded:
             patch("sova.roles.reviewer.get_pr_diff", AsyncMock(return_value="diff --git a/a.py b/a.py\n")),
             patch("sova.roles.reviewer.get_pr_files", AsyncMock(return_value=["a.py"])),
             patch("sova.roles.reviewer.get_pr_head_sha", AsyncMock(return_value="abc1234")),
-            patch("sova.roles.reviewer.invoke", AsyncMock(return_value=review)),
+            patch("sova.core.review.run.invoke", AsyncMock(return_value=review)),
         ):
             _, result = await dispatch(ctx, role_name="reviewer")
 
@@ -258,8 +258,8 @@ class TestTerminalReviewerRunIsRecorded:
 
 class TestPanelReviewKeepsItsCalls:
     def test_record_call_keeps_the_result_for_its_cost_record(self) -> None:
-        from sova.roles._review_comments import ReviewResult
-        from sova.roles.panel_review import _PanelState
+        from sova.core.review.comments import ReviewResult
+        from sova.core.review.panel import _PanelState
 
         state = _PanelState(result=ReviewResult(), budget_remaining=Decimal("1.00"))
         call = LLMResult(text="{}", model="gpt-6.1-sol", cost_usd=Decimal("0.25"))
@@ -286,7 +286,7 @@ class TestCancelledReviewKeepsCompletedCalls:
             patch("sova.roles.reviewer.get_pr_diff", AsyncMock(return_value="diff --git a/a.py b/a.py\n")),
             patch("sova.roles.reviewer.get_pr_files", AsyncMock(return_value=["a.py"])),
             patch("sova.roles.reviewer.get_pr_head_sha", AsyncMock(return_value="abc1234")),
-            patch("sova.roles.reviewer.invoke", invoke),
+            patch("sova.core.review.run.invoke", invoke),
             pytest.raises(asyncio.CancelledError),
         ):
             await dispatch(ctx, role_name="reviewer")
@@ -310,7 +310,7 @@ class TestCancelledReviewKeepsCompletedCalls:
             patch("sova.roles.reviewer.get_pr_diff", AsyncMock(return_value="diff --git a/a.py b/a.py\n")),
             patch("sova.roles.reviewer.get_pr_files", AsyncMock(return_value=["a.py"])),
             patch("sova.roles.reviewer.get_pr_head_sha", AsyncMock(return_value="abc1234")),
-            patch("sova.roles.reviewer.invoke", invoke),
+            patch("sova.core.review.run.invoke", invoke),
             pytest.raises(asyncio.CancelledError),
         ):
             await dispatch(ctx, role_name="reviewer")

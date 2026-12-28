@@ -10,7 +10,7 @@
 
 ## What is SOVA?
 
-SOVA is a standalone application that turns GitHub Issues into merged pull requests, autonomously. Install it into any software project and it will triage issues, research the codebase, develop solutions using TDD, self-review, create PRs, monitor CI, and address review feedback. You stay in control through a web dashboard and a human-in-the-loop handoff system, while SOVA handles the repetitive engineering work.
+SOVA is a standalone application that turns GitHub Issues into merged pull requests, autonomously. Install it into any software project and it will triage issues, research the codebase, develop solutions using TDD, review the change and fix what the review finds before the first push, create PRs, monitor CI, and address review feedback. You stay in control through a web dashboard and a human-in-the-loop handoff system, while SOVA handles the repetitive engineering work.
 
 ## Why SOVA?
 
@@ -23,7 +23,7 @@ SOVA is a standalone application that turns GitHub Issues into merged pull reque
 ## Key Features
 
 - **Role-Based Agents**: specialized triage, researcher, developer, and reviewer roles with automatic dispatch and autonomous Developer-Reviewer chaining
-- **Gate-Checked Pipeline**: every step validates its output before the next begins; Developer pipeline (20 steps), Address-Review pipeline (13 steps)
+- **Gate-Checked Pipeline**: every step validates its output before the next begins; Developer pipeline (21 steps), Address-Review pipeline (12 steps)
 - **Web Dashboard**: 24-page UI for monitoring runs, costs, agent control, lifecycle tracking, and configuration
 - **24/7 Server Mode**: an optional scheduler (off by default) whose watch loop picks up issues from trusted authors through the same checks as a dashboard start; `sova parallel` runs several issues concurrently
 - **Handoff System**: per-issue handoff files eliminate race conditions in parallel agent runs; dashboard renders action buttons for human decisions
@@ -39,7 +39,7 @@ graph LR
     A[Issue Tracker] --> B[Triage]
     B --> C[Research]
     C --> D[Develop]
-    D --> E[Self-Review]
+    D --> E[Pre-Push Review]
     E --> F[Create PR]
     F --> G[Monitor CI]
     G --> H[Code Review]

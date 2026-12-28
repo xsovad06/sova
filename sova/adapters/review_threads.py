@@ -33,6 +33,7 @@ from sova.utils.review_markers import (
     SOVA_ADDRESSED_MARKER_RE,
     SOVA_VERDICT_MARKER_RE,
     format_address_summary,
+    is_pre_push_summary,
     parse_cycle_id,
     parse_declined_closed,
     parse_handled_refs,
@@ -1265,7 +1266,7 @@ def _shown_on_github(item: dict, shown: list[ReviewFinding]) -> bool:
     )
 
 
-def _handoff_finding(item: dict, ref: str) -> ReviewFinding:
+def handoff_finding(item: dict, ref: str) -> ReviewFinding:
     line = item.get("line")
     return ReviewFinding(
         ref=ref,
@@ -1306,9 +1307,9 @@ def merge_handoff(snapshot: ReviewSnapshot, items: Iterable[object]) -> list[Rev
             continue
         known.add(ref)
         if ref in handled:
-            snapshot.retired.append(_handoff_finding(item, ref))
+            snapshot.retired.append(handoff_finding(item, ref))
         else:
-            added.append(_handoff_finding(item, ref))
+            added.append(handoff_finding(item, ref))
             snapshot.handoff_items[ref] = item
     snapshot.findings.extend(added)
     return added
@@ -1651,6 +1652,7 @@ async def post_address_summary(
         notice=notice,
         declined_closed=declined_closed,
         pass_lines=round_ctx.pass_lines,
+        pre_push=round_ctx.pre_push,
     )
     try:
         posted = await adapter.post_pr_review(pr_number, body=body, event="COMMENT", comments=[])
@@ -1665,6 +1667,10 @@ async def post_address_summary(
 
 
 def _summary_matches(body: str, head_sha: str) -> bool:
+    """True when *body* is an address round's summary of ``head_sha``. A pre-push review's never is: rewriting it as
+    the PR's first round would drop the commit it reviewed and leave that round uncounted."""
+    if is_pre_push_summary(body):
+        return False
     marker = SOVA_ADDRESSED_MARKER_RE.search(body)
     return marker is not None and (marker.group(1) or "").lower() == head_sha.lower()
 
@@ -2310,6 +2316,8 @@ class RoundContext:
     reply_on_closed: bool = True
     # Lines the round changed in the PR's own patch, stated in the summary's marker; None when not read.
     pass_lines: int | None = None
+    # The run and the reviewed commit of the review made before the PR existed, for its summary alone.
+    pre_push: tuple[int, str] | None = None
 
 
 @dataclass
@@ -2892,7 +2900,7 @@ async def _publish_summary(
         position = next((i for i in latest_first if parse_cycle_id(bodies[i]) == round_ctx.cycle_id), None)
     if position is None and not new_round:
         position = next((i for i in latest_first if _summary_matches(bodies[i], head_sha)), None)
-        if position is None and round_ctx.amend_round and ours:
+        if position is None and round_ctx.amend_round and ours and not is_pre_push_summary(bodies[-1]):
             position = len(ours) - 1
     if position is None:
         return await post_address_summary(

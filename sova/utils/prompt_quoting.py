@@ -1,9 +1,7 @@
 """Shared nonce-delimited quoting for untrusted text interpolated into a prompt.
 
-Extracted from ``sova.roles._review_comments`` so a caller outside
-``sova.roles`` (e.g. ``sova.core.steps.commit``) can reuse it without
-importing the ``sova.roles`` package, which pulls in ``sova.core.steps`` at
-import time and would create a circular import.
+Lives in ``sova.utils`` because every layer above it quotes untrusted text:
+adapters, core, roles, the CLI and the dashboard.
 """
 
 from __future__ import annotations

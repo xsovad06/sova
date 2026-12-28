@@ -4,10 +4,10 @@ Reads IN_REVIEW issues with linked PRs, reviews the code changes
 via LLM, and posts scored review findings on the PR. Writes a handoff
 with actionable findings for the Developer to address.
 
-Data classes, formatting functions, prompt construction, and parsing
-logic live in ``_review_comments.py``. This module re-exports them for
-backward compatibility and contains the ``ReviewerRole`` orchestration
-class.
+The review itself (prompts, model calls, parsing, markdown) lives in
+``sova.core.review``, shared with the developer pipeline's ``review`` step.
+This module re-exports some of its names for backward compatibility and
+contains the ``ReviewerRole`` orchestration class.
 """
 
 from __future__ import annotations
@@ -16,24 +16,17 @@ import asyncio
 import os
 import shutil
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from sova.adapters.base import IN_REVIEW_FROM, Task, TaskState
-from sova.config.models import DEFAULT_SONNET_MODEL
 from sova.core.context import ExecutionContext
-from sova.core.schema_validation import ValidationError, validate_step_output
-from sova.core.schemas import get_review_schema
-from sova.core.spec_utils import SpecFreshness, check_spec_freshness, find_spec_file, spec_freshness_caveat
 from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.git.diff import (
     PatchUnreadable,
-    changed_diff_lines,
     compare_pr_patches,
-    function_context_diff,
     parse_diff_lines,
 )
 from sova.git.operations import (
@@ -54,62 +47,46 @@ from sova.ipc.handoff import (
     write_handoff,
     write_handoff_file,
 )
-from sova.llm.client import invoke, resolve_bare_tier_for_provider, resolve_model, runs_as_role
-from sova.llm.errors import ConfigurationError, was_content_filtered
-from sova.llm.guard import PromptInjectionError
+from sova.llm.client import runs_as_role
+from sova.llm.errors import ConfigurationError
 from sova.llm.models import CostSource, accumulate_llm_result
 
 if TYPE_CHECKING:
     from sova.llm.models import LLMResult
 
-from sova.roles._review_comments import (
+from sova.core.review.comments import (
     _MAX_COMPACT_SPEC_CHARS,
     _SPEC_SECTIONS,
     _VERDICT_TO_LABEL,
-    CAUSE_UNPARSEABLE,
-    CRITERIA_CATEGORY,
     DIFF_CHUNK_SIZE,
-    DiffPart,
-    PartReport,
     ReviewFinding,
     ReviewResult,
-    _build_criteria_prompt,
     _build_review_comments,
     _build_review_prompt,
-    _cap_criteria_findings,
     _chunk_diff,
-    _chunk_files,
     _compact_spec_ref,
-    _compose_split_summary,
-    _diff_file_excerpts,
     _extract_spec_sections,
-    _findings_from_data,
     _format_addressed_findings,
     _format_findings_body,
     _format_findings_comment,
     _format_inline_comment,
     _format_review_body,
-    _has_acceptance_criteria,
-    _make_incomplete_review_finding,
     _make_protected_path_finding,
     _parse_findings,
     _safe_severity,
     _severity_label,
     _sova_verdict_label_name,
-    _try_parse_findings,
     _verdict_label,
     lower_unchanged_findings,
-    review_failure_cause,
-    verify_evidence,
 )
-from sova.roles._review_format import _SEVERITY_HIGH
+from sova.core.review.formatting import _SEVERITY_HIGH
+from sova.core.review.run import prompt_diff, run_review
 from sova.roles.base import AgentRole, RoleResult, TaskAssessment
-from sova.utils.files import read_text_or_none
 from sova.utils.gh import parse_issue_links
 from sova.utils.logging import get_logger
 from sova.utils.shell import run as run_shell
 
-# Re-export everything from _review_comments for backward compatibility.
+# Re-exported from sova.core.review.comments for backward compatibility.
 # Do NOT remove these imports; external modules depend on them.
 __all__ = [
     "DIFF_CHUNK_SIZE",
@@ -139,22 +116,9 @@ __all__ = [
 
 log = get_logger(component="role.reviewer")
 
-# Terminal fallback when neither role config nor complexity routing resolves a
-# model (the reviewer is a standalone role, so ``ctx.complexity`` is usually None).
-_DEFAULT_REVIEW_MODEL = DEFAULT_SONNET_MODEL
-
 # Pause before the one retry of a review post that failed every method (see ReviewerRole._post_review). A module
 # constant rather than a setting: no operator needs to tune it, and tests patch it to zero.
 _POST_RETRY_DELAY_SECONDS = 5.0
-
-# Schema-validation retries per review call: a call that returns an invalid payload is asked again this many times.
-_SCHEMA_MAX_RETRIES = 2
-
-# Synthetic leading key ``_load_spec_sections`` inserts into its returned dict
-# when the spec is not current, carrying a caveat for both the review prompt
-# (rendered as its own "### Staleness Note" block) and ``_run_review`` (which
-# pops it back out to surface the same caveat into ``ReviewResult.summary``).
-_STALENESS_NOTE_HEADING = "Staleness Note"
 
 # Explicit allowlist for the optional repo-context sub-call's environment
 # (see ReviewerRole._gather_repo_context). Built up from scratch rather than
@@ -188,10 +152,6 @@ _REPO_CONTEXT_ENV_ALLOWLIST = (
     "REQUESTS_CA_BUNDLE",
 )
 _REPO_CONTEXT_MAX_FILES = 30
-
-
-class _UnparseableReviewError(RuntimeError):
-    """A chunk's review response held no parseable review payload, even after the schema retries."""
 
 
 def _build_finding_summary(review: ReviewResult) -> dict:
@@ -288,12 +248,12 @@ class ReviewerRole(AgentRole):
                 update={"review": ctx.config.review.model_copy(update={"revise_severity": revise_at})}
             )
 
-        # The panel path never consumes repo_context (see _run_review's panel
+        # The panel path never consumes repo_context (see run_review's panel
         # branch), so skip paying for the sub-call's wall clock and Codex
         # turn entirely when panel review is enabled.
         repo_context = "" if ctx.config.review.panel.enabled else await self._gather_repo_context(ctx, files)
         # Only the prompt gets the wider diff: inline comments are placed from the gh pr diff lines (_post_review).
-        prompt_diff = diff if ctx.config.review.panel.enabled else await self._prompt_diff(ctx, diff, head_sha)
+        shown_diff = diff if ctx.config.review.panel.enabled else await prompt_diff(ctx, diff, head_sha)
 
         # The calls made so far survive a cancellation (SIGTERM) or an error mid-review: each completed
         # LLMResult is appended here as it returns, so its CostRecord is still written.
@@ -302,7 +262,7 @@ class ReviewerRole(AgentRole):
             review = await self._run_review(
                 ctx,
                 task,
-                prompt_diff,
+                shown_diff,
                 files,
                 addressed_findings=earlier,
                 repo_context=repo_context,
@@ -558,6 +518,34 @@ class ReviewerRole(AgentRole):
 
         return []
 
+    async def _run_review(
+        self,
+        ctx: ExecutionContext,
+        task: Task,
+        diff: str,
+        files: list[str],
+        addressed_findings: list[dict] | None = None,
+        repo_context: str = "",
+        result: ReviewResult | None = None,
+        rereview: bool = False,
+    ) -> ReviewResult:
+        """``run_review()`` with its spend added to ``ctx``, also when it is cancelled or fails part-way."""
+        partial = result if result is not None else ReviewResult()
+        spent_before = partial.total_cost
+        try:
+            return await run_review(
+                ctx,
+                task,
+                diff,
+                files,
+                addressed_findings=addressed_findings,
+                repo_context=repo_context,
+                result=partial,
+                rereview=rereview,
+            )
+        finally:
+            ctx.add_cost(partial.total_cost - spent_before)
+
     async def _record_review_costs(self, ctx: ExecutionContext, review: ReviewResult) -> None:
         """Write a CostRecord per review call, labelled with the model that served it (issue #1403).
 
@@ -703,30 +691,11 @@ class ReviewerRole(AgentRole):
             marker = None
         if marker is None:
             return bool(addressed)
-        return marker["address_cycles"] > 0
-
-    async def _prompt_diff(self, ctx: ExecutionContext, diff: str, head_sha: str) -> str:
-        """The diff the review prompt shows: the PR's patch with whole-function context when that is safe.
-
-        Falls back to the ``gh pr diff`` text when the checkout lacks the head commit or the local diff fails,
-        when the local diff changes other lines (a stale local base branch), and when it would add a chunk: a
-        review that fits one chunk must not be split.
-        """
-        wide = await function_context_diff(ctx.working_dir, f"origin/{ctx.base_branch}", head_sha)
-        reason = ""
-        if not wide or not wide.strip():
-            reason = "local diff unavailable"
-        elif changed_diff_lines(wide) != changed_diff_lines(diff):
-            reason = "local diff changes other lines"
-        elif len(_chunk_diff(wide)) > len(_chunk_diff(diff)):
-            reason = "function context adds a chunk"
-        if reason:
-            log.info("reviewer.function_context_skipped", pr=ctx.pr_number, reason=reason)
-            return diff
-        return wide
+        # A pre-push summary of a partly reviewed diff names no commit: the PR has had no full review yet.
+        return marker["address_cycles"] > marker.get("pre_push_cycles", 0) or bool(marker.get("last_review_sha"))
 
     async def _previous_review_sha(self, ctx: ExecutionContext) -> str | None:
-        """The commit the PR's newest ``sova-review`` marker reviewed, kept after an address cycle; None if unknown."""
+        """The commit the newest finished round reviewed (a verdict or pre-push summary marker); None if unknown."""
         try:
             marker = await self._review_history(ctx)
         except (RuntimeError, OSError, ValueError, KeyError):
@@ -892,444 +861,6 @@ class ReviewerRole(AgentRole):
                 exc_info=True,
             )
             return False
-
-    async def _run_review(
-        self,
-        ctx: ExecutionContext,
-        task: Task,
-        diff: str,
-        files: list[str],
-        addressed_findings: list[dict] | None = None,
-        repo_context: str = "",
-        result: ReviewResult | None = None,
-        rereview: bool = False,
-    ) -> ReviewResult:
-        """Send diff to LLM for review, chunking if too large.
-
-        *result* is filled in as calls complete, so a caller holding it keeps them if the review is cancelled.
-        """
-        spec_sections = self._load_spec_sections(ctx, task)
-        staleness_note = spec_sections.get(_STALENESS_NOTE_HEADING) if spec_sections else None
-
-        if spec_sections:
-            spec_chars = sum(len(v) for v in spec_sections.values())
-            body_chars = len(task.body) if task.body else 0
-            log.info(
-                "reviewer.spec_compression",
-                spec_chars=spec_chars,
-                body_chars_omitted=body_chars,
-                sections=list(spec_sections.keys()),
-            )
-
-        if ctx.config.review.panel.enabled:
-            # Panel review does not consume repo_context today: it is a
-            # separate, already-elaborate chunking path, and the feature
-            # (opt-in sub-call) is deliberately scoped to the default
-            # single-reviewer path.
-            result = await self._run_panel_review(
-                ctx, task, diff, files, spec_sections, addressed_findings, result=result
-            )
-        else:
-            result = await self._run_single_review(
-                ctx,
-                task,
-                diff,
-                files,
-                spec_sections,
-                addressed_findings=addressed_findings,
-                repo_context=repo_context,
-                result=result,
-                rereview=rereview,
-            )
-
-        if result.unreviewed_files:
-            result.findings.append(
-                _make_incomplete_review_finding(
-                    result.unreviewed_files,
-                    revise_at=ctx.config.review.revise_severity,
-                    causes=result.unreviewed_causes,
-                )
-            )
-
-        if staleness_note:
-            # Appended, never prepended: reviewed_nothing() reads the failure marker at the start of the summary.
-            note = f"[Spec freshness: {staleness_note}]"
-            result.summary = f"{result.summary} {note}".strip() if result.summary else note
-        return result
-
-    def _resolve_review_model(self, ctx: ExecutionContext) -> str:
-        """Resolve the model for review work, honouring ``roles.reviewer_model``.
-
-        ``roles.reviewer_model`` defaults to a Claude model ID, and an
-        operator may still set a bare Claude family alias ("sonnet"), which
-        only the Claude Code CLI and the Anthropic API provider's own alias
-        table can expand. Any other ``llm.provider`` (openai, ollama, vertex,
-        litellm, hybrid) routes through LiteLLM, which sends the model string
-        straight to the backend, so a bare alias there is not necessarily a
-        real model ID, and openai or ollama serve no Claude ID at all.
-
-        For those providers, a still-bare tier name is first run through
-        ``sova.llm.client.resolve_alias()``: the one choke point that already
-        honours ``llm.model_aliases`` (including the backend-scoped
-        ``"{backend}:{tier}"`` key) and, for VERTEX/BEDROCK, expands the tier
-        to a servable, concrete candidate ID of its own. Only when that
-        leaves the alias unresolved (no mapping, no backend candidate table,
-        e.g. plain LiteLLM/OpenAI) does this fall back to the provider's own
-        ``llm.model``: vendor provider types require it to be set explicitly
-        (see ``LLMConfig._default_model_for_litellm``). Resolving through
-        ``resolve_alias()`` first prevents this fallback from discarding an
-        explicit, correctly-mapped ``roles.reviewer_model`` (e.g. a Vertex
-        deployment where "opus" already resolves to a pinned snapshot ID).
-        """
-        resolved = resolve_model(
-            role="reviewer",
-            roles_config=ctx.config.roles,
-            complexity=ctx.complexity,
-            llm_config=ctx.config.llm,
-            agent_model=ctx.config.agent.model,
-        )
-        model, reason = resolved if resolved is not None else (_DEFAULT_REVIEW_MODEL, "default")
-
-        tier_model = resolve_bare_tier_for_provider(model, ctx.config.llm)
-        if tier_model is not None:
-            model_id, kind = tier_model
-            if kind == "alias":
-                log.info("reviewer.model_resolved", model=model_id, reason=f"{reason}+alias")
-            else:
-                log.info(
-                    "reviewer.model_fallback_provider_aware",
-                    alias=model,
-                    provider=ctx.config.llm.provider,
-                    model=model_id,
-                )
-            return model_id
-
-        log.info("reviewer.model_resolved", model=model, reason=reason)
-        return model
-
-    async def _run_panel_review(
-        self,
-        ctx: ExecutionContext,
-        task: Task,
-        diff: str,
-        files: list[str],
-        spec_sections: dict[str, str] | None,
-        addressed_findings: list[dict] | None = None,
-        result: ReviewResult | None = None,
-    ) -> ReviewResult:
-        """Delegate to the dimension review panel."""
-        from sova.roles.panel_review import run_panel_review
-
-        budget_remaining = ctx.config.agent.max_budget - ctx.cost_usd
-        log.info("reviewer.panel_mode", dimensions=ctx.config.review.panel.dimensions)
-
-        partial = result if result is not None else ReviewResult()
-        try:
-            reviewed = await run_panel_review(
-                task=task,
-                diff=diff,
-                files=files,
-                panel_config=ctx.config.review.panel,
-                spec_sections=spec_sections,
-                cwd=ctx.working_dir,
-                budget_remaining=budget_remaining,
-                addressed_findings=addressed_findings,
-                default_model=self._resolve_review_model(ctx),
-                revise_at=ctx.config.review.revise_severity,
-                result=partial,
-            )
-        except BaseException:
-            # The panel's spend is only added to ctx on return; a cancelled or failed panel still spent it.
-            ctx.add_cost(partial.total_cost)
-            raise
-        ctx.add_cost(reviewed.total_cost)
-        return reviewed
-
-    async def _run_single_review(
-        self,
-        ctx: ExecutionContext,
-        task: Task,
-        diff: str,
-        files: list[str],
-        spec_sections: dict[str, str] | None,
-        addressed_findings: list[dict] | None = None,
-        repo_context: str = "",
-        result: ReviewResult | None = None,
-        rereview: bool = False,
-    ) -> ReviewResult:
-        """Original single-reviewer path."""
-        chunks = _chunk_diff(diff)
-        result = result if result is not None else ReviewResult()
-        # Resolved once so every chunk and every schema retry share one model.
-        model = self._resolve_review_model(ctx)
-
-        reports: list[PartReport] = []
-        chunk_notes: list[tuple[str, list[ReviewFinding]]] = []
-        # The criteria pass takes its own share of the budget, reserved up front so the chunk reviews and the
-        # pass together stay within agent.max_budget.
-        runs_criteria_pass = len(chunks) > 1 and _has_acceptance_criteria(task)
-        budget_shares = len(chunks) + (1 if runs_criteria_pass else 0)
-        share_budget = ctx.config.agent.max_budget / budget_shares
-
-        for i, chunk in enumerate(chunks):
-            chunk_files = _chunk_files(chunk) or files
-            try:
-                chunk_spec = spec_sections if i == 0 else _compact_spec_ref(spec_sections)
-                chunk_addressed = addressed_findings if i == 0 else None
-                # Repo context is background, not a finding source: include it
-                # only on the first chunk, same treatment as spec/addressed-findings.
-                chunk_repo_context = repo_context if i == 0 else ""
-                prompt = _build_review_prompt(
-                    task,
-                    chunk,
-                    files,
-                    spec_sections=chunk_spec,
-                    addressed_findings=chunk_addressed,
-                    revise_at=ctx.config.review.revise_severity,
-                    repo_context=chunk_repo_context,
-                    whole_diff=len(chunks) == 1,
-                    block_at=ctx.config.review.block_severity,
-                    # Like the addressed findings, the later-round note rides on the first chunk only.
-                    rereview=rereview and i == 0,
-                    part=DiffPart(i + 1, len(chunks), chunk_files) if len(chunks) > 1 else None,
-                )
-                findings, summary = await self._review_chunk_with_retry(
-                    ctx, prompt, chunk, i, model, share_budget, result
-                )
-            except ConfigurationError:
-                # A missing or rejected credential fails every chunk the same way: stop here, so the run fails
-                # with the cause instead of posting a "review unavailable" verdict and labelling the issue.
-                raise
-            except Exception as exc:  # noqa: BLE001 (a failed chunk must not abort the review; remaining chunks still run)
-                log.warning("reviewer.llm_failed", chunk=i + 1, total=len(chunks), exc_info=True)
-                cause = CAUSE_UNPARSEABLE if isinstance(exc, _UnparseableReviewError) else review_failure_cause(exc)
-                result.mark_unreviewed(chunk_files, cause=cause)
-                continue
-
-            if len(chunks) == 1:
-                # The whole-diff prompt asks for a revise-range severity, but only the prompt does: clamp here so
-                # an overscored unmet criterion cannot block just because the diff fit in one chunk.
-                _cap_criteria_findings(findings, ctx.config.review.revise_severity, ctx.config.review.block_severity)
-            result.findings.extend(findings)
-            chunk_notes.append((summary, findings))
-            reports.append(PartReport(i + 1, summary))
-
-        if not reports:
-            result.summary = result.unavailable_summary()
-        elif len(chunks) == 1:
-            result.summary = reports[0].summary
-        else:
-            result.summary = _compose_split_summary(reports, chunks, files, result.unreviewed_causes)
-
-        if runs_criteria_pass:
-            declined = [f for f in addressed_findings or [] if f.get("declined")]
-            await self._run_criteria_pass(
-                ctx, task, files, chunks, chunk_notes, model, share_budget, result, declined=declined
-            )
-
-        if len(reports) < len(chunks):
-            log.warning(
-                "reviewer.chunks_unreviewed",
-                failed=len(chunks) - len(reports),
-                total=len(chunks),
-                files=len(result.unreviewed_files),
-            )
-        return result
-
-    async def _run_criteria_pass(
-        self,
-        ctx: ExecutionContext,
-        task: Task,
-        files: list[str],
-        chunks: list[str],
-        chunk_notes: list[tuple[str, list[ReviewFinding]]],
-        model: str,
-        budget: Decimal,
-        result: ReviewResult,
-        declined: list[dict] | None = None,
-    ) -> None:
-        """Check the issue's acceptance criteria once for a diff split into several chunks.
-
-        *declined* is what earlier address cycles declined (:meth:`_load_declined_findings`), shown as in the
-        whole-diff prompt.
-
-        Each chunk prompt omits the criteria check (it cannot see a criterion another chunk meets), and every
-        PR closes its issue, so without this pass the largest PRs would merge unchecked. A failure of the pass
-        is logged and noted in the summary but never aborts the review.
-        """
-        if not _has_acceptance_criteria(task):
-            return
-        if not chunk_notes:
-            log.warning("review.criteria_check_skipped_chunked", reason="no chunk was reviewed", chunks=len(chunks))
-            return
-        excerpts = _diff_file_excerpts(chunks)
-        revise_at = ctx.config.review.revise_severity
-        block_at = ctx.config.review.block_severity
-        prompt = _build_criteria_prompt(
-            task,
-            files,
-            chunk_notes,
-            revise_at=revise_at,
-            file_excerpts=excerpts,
-            block_at=block_at,
-            declined_findings=declined,
-        )
-        notes = "\n\n".join(summary + "\n" + "\n".join(f.description for f in found) for summary, found in chunk_notes)
-        try:
-            findings, _summary = await self._review_chunk_with_retry(
-                ctx, prompt, f"{excerpts}\n\n{notes}", len(chunks), model, budget, result, label="criteria pass"
-            )
-        except Exception:  # noqa: BLE001 (the criteria pass is additive; a failure must not discard the chunk reviews)
-            log.warning(
-                "review.criteria_check_skipped_chunked", reason="pass failed", chunks=len(chunks), exc_info=True
-            )
-            result.summary = f"{result.summary} Acceptance criteria were not checked: the criteria pass failed.".strip()
-            return
-        # Every finding of this pass is an unmet criterion: it revises, it never blocks (as in /review-pr).
-        for finding in findings:
-            finding.category = CRITERIA_CATEGORY
-        _cap_criteria_findings(findings, revise_at, block_at)
-        result.findings.extend(findings)
-
-    async def _review_chunk_with_retry(
-        self,
-        ctx: ExecutionContext,
-        prompt: str,
-        chunk: str,
-        chunk_index: int,
-        model: str,
-        chunk_budget: Decimal,
-        result: ReviewResult,
-        label: str = "",
-    ) -> tuple[list[ReviewFinding], str]:
-        """Review one chunk, retrying the whole attempt once on a transient failure.
-
-        A ``PromptInjectionError`` is not retried: the guard is deterministic, so the same prompt
-        would be rejected again. Nor is a content-filter block on any hop of the model chain
-        (``was_content_filtered()``, which sees a filtered primary whose fallback then failed differently): the
-        chain has already offered the prompt to each model in ``agent.fallback_models``, and resending it
-        unchanged to the same model was blocked again in every observed case (issue #1531). The retry spends
-        only what is left of *chunk_budget*, so a chunk's worst-case spend does not double. Raises the last
-        error when both attempts fail. *label* names a call that is not one of the diff's chunks (the criteria
-        pass) in logs and errors, in place of the chunk number.
-        """
-        first_call = len(result.llm_results)
-        try:
-            return await self._review_chunk(
-                ctx, prompt, chunk, chunk_index, model, chunk_budget, result, first_call, label
-            )
-        except (PromptInjectionError, ConfigurationError):
-            raise
-        except Exception as exc:  # noqa: BLE001 (any transient failure is retried once before the chunk is reported unreviewed)
-            if was_content_filtered(exc):
-                raise
-            log.warning("reviewer.chunk_retry", chunk=label or chunk_index + 1, exc_info=True)
-        return await self._review_chunk(ctx, prompt, chunk, chunk_index, model, chunk_budget, result, first_call, label)
-
-    async def _review_chunk(
-        self,
-        ctx: ExecutionContext,
-        prompt: str,
-        chunk: str,
-        chunk_index: int,
-        model: str,
-        chunk_budget: Decimal,
-        result: ReviewResult,
-        first_call: int,
-        label: str = "",
-    ) -> tuple[list[ReviewFinding], str]:
-        """One attempt at reviewing a chunk: the call, schema validation with retries, and parsing.
-
-        ``first_call`` is the index in ``result.llm_results`` where this chunk's calls begin, so the
-        spend counted against *chunk_budget* includes every earlier attempt on the same chunk.
-        """
-
-        async def call(call_prompt: str) -> LLMResult:
-            spent = sum((r.cost_usd for r in result.llm_results[first_call:]), Decimal("0"))
-            remaining = chunk_budget - spent
-            if len(result.llm_results) > first_call and remaining <= Decimal("0"):
-                raise RuntimeError("Chunk review budget exhausted, cannot retry")
-            # The review turn needs no tools, and tools=False is what makes it sound to let the guard
-            # score the diff as data: an injection string inside reviewed code must not reject the chunk.
-            llm_result = await invoke(
-                call_prompt,
-                model=model,
-                task_type="review",
-                cwd=ctx.working_dir,
-                max_budget_usd=remaining,
-                tools=False,
-                untrusted_segments=(chunk,),
-            )
-            # Counted as each call completes, so a cancellation of a later call still keeps this one.
-            ctx.add_cost(llm_result.cost_usd)
-            result.total_cost += llm_result.cost_usd
-            result.llm_results.append(llm_result)
-            return llm_result
-
-        llm_result = await call(prompt)
-        try:
-            data, _ = await validate_step_output(
-                raw_text=llm_result.text,
-                schema=get_review_schema(),
-                llm_invoke=call,
-                original_prompt=prompt,
-                max_retries=_SCHEMA_MAX_RETRIES,
-            )
-        except ValidationError as ve:
-            log.warning("reviewer.validation_failed", chunk=label or chunk_index + 1, error=str(ve), exc_info=True)
-            recovered = _try_parse_findings(result.llm_results[-1].text)
-            if recovered is None:
-                # No review payload survived the schema retries: raising sends the chunk through the retry
-                # path and, failing that, marks it unreviewed, rather than reading it as a clean review.
-                raise _UnparseableReviewError(
-                    f"{label or f'chunk {chunk_index + 1}'}: no parseable review response"
-                ) from ve
-            findings, summary = recovered
-            return verify_evidence(findings, prompt, ctx.config.review.revise_severity), summary
-
-        findings = verify_evidence(_findings_from_data(data), prompt, ctx.config.review.revise_severity)
-        return findings, data.get("summary", "")
-
-    def _load_spec_sections(self, ctx: ExecutionContext, task: Task) -> dict[str, str] | None:
-        """Load spec sections for intent-anchored review. Returns None if no spec exists.
-
-        A non-current spec (stale or unmatched; see ``SpecFreshness``) is still
-        returned, with a leading ``"Staleness Note"`` entry carrying an explicit
-        caveat, rather than dropped outright: the hash covers the whole issue
-        body byte-for-byte, so a single checkbox edit would otherwise silently
-        remove the entire ``spec_alignment`` review dimension for no real reason.
-        """
-        issue = ctx.issue_number
-        if not issue or not str(issue).isdigit():
-            return None
-        try:
-            spec_dir = ctx.working_dir or ctx.project_dir
-            path = find_spec_file(str(issue), spec_dir)
-        except OSError:
-            log.warning("reviewer.spec_load_failed", issue=issue, exc_info=True)
-            return None
-        if path is None:
-            log.debug("reviewer.no_spec", issue=issue)
-            return None
-        raw = read_text_or_none(path)
-        if raw is None:
-            log.warning("reviewer.spec_load_failed", issue=issue)
-            return None
-        try:
-            sections = _extract_spec_sections(raw)
-        except ValueError:
-            log.warning("reviewer.spec_load_failed", issue=issue, exc_info=True)
-            return None
-        if not sections:
-            return None
-
-        freshness = check_spec_freshness(raw, task)
-        if freshness is not SpecFreshness.CURRENT:
-            log.warning("spec.not_current", issue=issue, path=str(path), freshness=freshness.value)
-            sections = {_STALENESS_NOTE_HEADING: spec_freshness_caveat(freshness), **sections}
-
-        log.info("reviewer.spec_loaded", issue=issue, sections=list(sections.keys()))
-        return sections
 
     async def _gather_repo_context(self, ctx: ExecutionContext, files: list[str]) -> str:
         """Optionally gather extra repository context via a read-only Codex sub-call.
@@ -1604,17 +1135,7 @@ class ReviewerRole(AgentRole):
         against, recorded in handoff metadata so the verdict can be anchored
         to the reviewed commit rather than a timestamp.
         """
-        findings_data = [
-            {
-                "file": f.file,
-                "line": f.line,
-                "severity": f.severity,
-                "category": f.category,
-                "description": f.description,
-                "suggestion": f.suggestion,
-            }
-            for f in review.actionable
-        ]
+        findings_data = review.actionable_dicts()
         # Derived from the full verdict_findings list rather than the revise_severity-filtered `blocking`:
         # verdict_from_severities() applies that threshold itself, so the two never disagree.
         verdict = _verdict_label(

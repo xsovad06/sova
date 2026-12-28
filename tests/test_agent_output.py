@@ -43,10 +43,19 @@ class TestStepProgress:
                 "commit",
                 {"role": "developer", "pr_number": 147},
                 "developer",
-                9,
+                7,
                 id="shared-step-with-pr-number-is-developer",
             ),
-            pytest.param("commit", {}, "developer", 9, id="shared-step-without-pr-number-is-developer"),
+            pytest.param("commit", {}, "developer", 7, id="shared-step-without-pr-number-is-developer"),
+            # Before its first push a developer run fixes its own review in a step of the same name, with no PR yet.
+            pytest.param("address_review", {"role": "developer"}, "developer", 10, id="pre-push-address-review"),
+            pytest.param(
+                "address_review",
+                {"role": "developer", "pr_number": 147},
+                "address_review",
+                2,
+                id="address-review-with-pr-number",
+            ),
             pytest.param("agent", {"role": "command:review-pr"}, "command", 0, id="command-role-with-agent-step"),
         ],
     )
@@ -67,13 +76,13 @@ class TestStepProgress:
                 {"role": "developer", "pr_number": 147},
                 "address_review",
                 0,
-                13,
+                12,
                 id="none-step-with-pr-number-is-address-review",
             ),
             pytest.param(None, {"role": "command:integrate-pr"}, "command", 0, 1, id="command-role-is-command"),
             pytest.param(None, {"role": "reviewer"}, "command", 0, 1, id="reviewer-role-is-command"),
-            pytest.param("capture_baseline", {}, "developer", 3, 20, id="capture-baseline-in-developer-pipeline"),
-            pytest.param("ensure_worktree", {}, "address_review", 0, 13, id="ensure-worktree-in-address-review"),
+            pytest.param("capture_baseline", {}, "developer", 3, 21, id="capture-baseline-in-developer-pipeline"),
+            pytest.param("ensure_worktree", {}, "address_review", 0, 12, id="ensure-worktree-in-address-review"),
         ],
     )
     async def test_variant_index_and_total(
@@ -116,7 +125,7 @@ class TestStepProgress:
         """WorkflowEngine TaskRun after CreatePRStep must not be mislabeled."""
         from sova.runs.progress import get_step_progress
 
-        for step in ("monitor_ci", "extract_memory", "handoff_to_reviewer"):
+        for step in ("monitor_ci", "handoff_to_reviewer"):
             result = await get_step_progress(step, role="developer", pr_number=147)
             assert result["pipeline_variant"] == "developer", f"step={step} should be developer"
 
@@ -137,7 +146,7 @@ class TestStepProgress:
 
         result = await get_step_progress(None, role="planner")
         assert result["pipeline_variant"] == "planner"
-        assert result["total_steps"] == 4
+        assert result["total_steps"] == 3
 
     async def test_planner_step_detected_by_step_name(self) -> None:
         from sova.runs.progress import get_step_progress

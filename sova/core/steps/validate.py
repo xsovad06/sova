@@ -1,4 +1,4 @@
-"""Step 7b: Validate. Run project pre-push hooks before pushing.
+"""Step: Validate. Run project pre-push hooks before pushing.
 
 Discovers the project's pre-push hook (via core.hooksPath, .githooks/
 auto-detect, or .git/hooks fallback) and runs it. If it fails, invokes
@@ -19,6 +19,7 @@ from sova.core.context import BUDGET_STOP_RETRY_THRESHOLD, ExecutionContext
 from sova.core.full_check import CheckQueueTimeoutError, full_check_env, full_check_turn
 from sova.core.steps._commit_fold import (
     _AUTOSQUASH_PREFIXES,
+    _head_sha,
     _is_on_base,
     _resolve_base_ref,
     fold_fix_into_branch,
@@ -125,14 +126,18 @@ class ValidateStep(BaseStep):
     # already sitting in the worktree because the hook simply passed on the
     # first try has nothing to do with that loop and must not fail the step.
     _fix_loop_ran: bool = False
+    # False when execute() stopped on a failing hook but let the run go on: that HEAD never passed it.
+    _hook_passed: bool = False
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         cwd = ctx.working_dir
         self._fix_loop_ran = False
+        self._hook_passed = False
         hook = await find_pre_push_hook(cwd)
 
         if hook is None:
             log.info("step.validate.no_hook", cwd=str(cwd))
+            self._hook_passed = True
             return StepResult(success=True, summary="No pre-push hook found, skipping validation")
 
         log.info("step.validate.running_hook", hook=hook)
@@ -149,6 +154,7 @@ class ValidateStep(BaseStep):
             env=scrub_check_env(config=ctx.config),
         )
         if result.success:
+            self._hook_passed = True
             return StepResult(success=True, summary="Pre-push hook passed")
 
         if result.timed_out:
@@ -284,6 +290,7 @@ class ValidateStep(BaseStep):
                         cost_usd=total_fix_cost,
                     )
                 await note_address_tree_change(ctx, self.name)
+                self._hook_passed = True
                 return StepResult(
                     success=True,
                     summary=f"Pre-push hook passed after {attempt} fix attempt(s)",
@@ -443,11 +450,10 @@ class ValidateStep(BaseStep):
 
     async def verify_output(self, ctx: ExecutionContext) -> GateCheckResult:
         """Heavyweight verification: run test suite and check for regressions."""
-        regression_check = await self._check_regressions(ctx)
-        if regression_check is not None:
-            return regression_check
-
-        return GateCheckResult(passed=True)
+        gate = await self._check_regressions(ctx) or GateCheckResult(passed=True)
+        if gate.passed and self._hook_passed:
+            ctx.validated_head = await _head_sha(ctx.working_dir) or ""
+        return gate
 
     async def _check_regressions(self, ctx: ExecutionContext) -> GateCheckResult | None:
         """Check for test regressions against baseline. Returns None if no issues."""

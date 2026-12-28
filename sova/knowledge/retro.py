@@ -304,7 +304,7 @@ def _severity_of(value: object, source: str = "") -> str:
 
     *source* names the external tool, since the same label can sit at a different level in each.
     """
-    from sova.roles._review_format import severity_label
+    from sova.core.review.formatting import severity_label
 
     if isinstance(value, bool):
         return "unknown"

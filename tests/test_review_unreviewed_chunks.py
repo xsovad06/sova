@@ -13,6 +13,25 @@ from sova.adapters.base import Task, TaskState
 from sova.adapters.review_threads import build_findings
 from sova.config.models import ProjectConfig, ReviewPanelConfig
 from sova.core.context import ExecutionContext
+from sova.core.review.comments import (
+    CAUSE_CONTENT_FILTERED,
+    CAUSE_UNPARSEABLE,
+    ReviewFinding,
+    ReviewResult,
+    _build_criteria_prompt,
+    _build_review_comments,
+    _build_review_prompt,
+    _format_review_body,
+    _make_incomplete_review_finding,
+    _parse_findings,
+    _try_parse_findings,
+    _verdict_label,
+    files_in_chunk,
+    review_failure_cause,
+)
+from sova.core.review.formatting import format_review_body
+from sova.core.review.panel import _PanelState, _review_call, run_panel_review
+from sova.core.review.run import _SCHEMA_MAX_RETRIES, run_single_review
 from sova.core.schema_validation import ValidationError
 from sova.llm.errors import (
     BillingError,
@@ -23,25 +42,7 @@ from sova.llm.errors import (
 )
 from sova.llm.guard import PromptInjectionError, ScanResult, guard_prompt
 from sova.llm.models import LLMResult
-from sova.roles._review_comments import (
-    CAUSE_CONTENT_FILTERED,
-    CAUSE_UNPARSEABLE,
-    ReviewFinding,
-    ReviewResult,
-    _build_criteria_prompt,
-    _build_review_comments,
-    _build_review_prompt,
-    _chunk_files,
-    _format_review_body,
-    _make_incomplete_review_finding,
-    _parse_findings,
-    _try_parse_findings,
-    _verdict_label,
-    review_failure_cause,
-)
-from sova.roles._review_format import format_review_body
-from sova.roles.panel_review import _PanelState, _review_call, run_panel_review
-from sova.roles.reviewer import _SCHEMA_MAX_RETRIES, DIFF_CHUNK_SIZE, ReviewerRole, _review_next_action
+from sova.roles.reviewer import DIFF_CHUNK_SIZE, ReviewerRole, _review_next_action
 from sova.utils.review_markers import (
     INCOMPLETE_REVIEW_CATEGORY,
     SOVA_INCOMPLETE_REVIEW_MARKER,
@@ -106,7 +107,7 @@ class TestChunkFiles:
         ],
     )
     def test_files_come_from_diff_headers(self, chunk: str, expected: list[str]) -> None:
-        assert _chunk_files(chunk) == expected
+        assert files_in_chunk(chunk) == expected
 
 
 class TestIncompleteReviewFinding:
@@ -176,10 +177,17 @@ class TestIncompleteReviewFinding:
 
         assert review.unreviewed_files == ["b.py", "a.py", "c.py"]
 
+    def test_a_part_with_no_readable_file_name_is_not_complete(self) -> None:
+        review = ReviewResult()
+        review.mark_unreviewed([], CAUSE_UNPARSEABLE)
+
+        assert not review.complete
+        assert review.unreviewed_files == ["unknown"]
+
 
 class TestSingleReviewUnreviewedChunks:
     async def test_transient_failure_retried_and_not_reported(self, tmp_path: Path) -> None:
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=[RuntimeError("blip"), _ok()]):
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=[RuntimeError("blip"), _ok()]):
             result = await ReviewerRole()._run_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"])
 
         assert result.unreviewed_files == []
@@ -187,7 +195,7 @@ class TestSingleReviewUnreviewedChunks:
 
     async def test_chunk_failing_twice_keeps_other_findings_and_caps_verdict(self, tmp_path: Path) -> None:
         responses = [_ok([REAL_FINDING]), RuntimeError("down"), RuntimeError("still down")]
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=responses) as mock_invoke:
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=responses) as mock_invoke:
             result = await ReviewerRole()._run_review(_ctx(tmp_path), _task(), TWO_FILE_DIFF, ["a.py", "b.py"])
 
         assert mock_invoke.await_count == 3
@@ -200,7 +208,7 @@ class TestSingleReviewUnreviewedChunks:
     async def test_split_review_reports_every_part_without_an_extra_call(self, tmp_path: Path) -> None:
         minor = {**REAL_FINDING, "file": "b.py", "severity": 2, "description": "Stale comment"}
         responses = [_ok([REAL_FINDING], summary="A is risky."), _ok([minor], summary="B is fine.")]
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=responses) as mock_invoke:
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=responses) as mock_invoke:
             result = await ReviewerRole()._run_review(_ctx(tmp_path), _task(), TWO_FILE_DIFF, ["a.py", "b.py"])
 
         assert mock_invoke.await_count == 2
@@ -217,7 +225,7 @@ class TestSingleReviewUnreviewedChunks:
         assert "This part holds only:\n- b.py\n\n" in second
 
     async def test_unsplit_review_keeps_the_model_summary_and_prompt(self, tmp_path: Path) -> None:
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=_ok()) as mock_invoke:
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=_ok()) as mock_invoke:
             result = await ReviewerRole()._run_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"])
 
         assert result.summary == "reviewed"
@@ -225,7 +233,7 @@ class TestSingleReviewUnreviewedChunks:
 
     async def test_prompt_injection_error_is_not_retried(self, tmp_path: Path) -> None:
         error = PromptInjectionError(ScanResult(safe=False, risk_score=0.9))
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=error) as mock_invoke:
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=error) as mock_invoke:
             result = await ReviewerRole()._run_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"])
 
         assert mock_invoke.await_count == 1
@@ -235,14 +243,23 @@ class TestSingleReviewUnreviewedChunks:
         """A missing key fails every chunk identically: neither the retry nor the next chunk is attempted."""
         error = ConfigurationError("Missing credentials")
         role, ctx, task = ReviewerRole(), _ctx(tmp_path), _task()
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=error) as mock_invoke:
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=error) as mock_invoke:
             with pytest.raises(ConfigurationError):
                 await role._run_review(ctx, task, TWO_FILE_DIFF, ["a.py", "b.py"])
 
         assert mock_invoke.await_count == 1
 
+    async def test_configuration_error_on_a_later_chunk_keeps_the_spend(self, tmp_path: Path) -> None:
+        responses = [_ok(cost="0.6"), ConfigurationError("Missing credentials")]
+        role, ctx, task = ReviewerRole(), _ctx(tmp_path), _task()
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=responses):
+            with pytest.raises(ConfigurationError):
+                await role._run_review(ctx, task, TWO_FILE_DIFF, ["a.py", "b.py"])
+
+        assert ctx.cost_usd == Decimal("0.6")
+
     async def test_all_chunks_failing_is_revise_not_approve(self, tmp_path: Path) -> None:
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=RuntimeError("down")):
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=RuntimeError("down")):
             result = await ReviewerRole()._run_review(_ctx(tmp_path), _task(), TWO_FILE_DIFF, ["a.py", "b.py"])
 
         assert result.unreviewed_files == ["a.py", "b.py"]
@@ -254,8 +271,8 @@ class TestSingleReviewUnreviewedChunks:
         config.agent.max_budget = Decimal("1")
         data = {"findings": [], "summary": "ok"}
         with (
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=_ok(cost="0.6")) as mock_invoke,
-            patch("sova.roles.reviewer.validate_step_output", side_effect=[RuntimeError("boom"), (data, None)]),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=_ok(cost="0.6")) as mock_invoke,
+            patch("sova.core.review.run.validate_step_output", side_effect=[RuntimeError("boom"), (data, None)]),
         ):
             await ReviewerRole()._run_review(_ctx(tmp_path, config), _task(), ONE_FILE_DIFF, ["a.py"])
 
@@ -263,7 +280,7 @@ class TestSingleReviewUnreviewedChunks:
         assert budgets == [Decimal("1"), Decimal("0.4")]
 
     async def test_review_call_is_isolated_and_diff_is_an_untrusted_segment(self, tmp_path: Path) -> None:
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=_ok()) as mock_invoke:
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=_ok()) as mock_invoke:
             await ReviewerRole()._run_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"])
 
         kwargs = mock_invoke.call_args.kwargs
@@ -291,7 +308,7 @@ class TestPanelUnreviewedChunks:
     PANEL = ReviewPanelConfig(enabled=True, dimensions=["correctness", "security"])
 
     async def test_failed_group_records_the_chunk_files(self) -> None:
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, side_effect=RuntimeError("down")):
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, side_effect=RuntimeError("down")):
             result = await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], self.PANEL)
 
         assert result.unreviewed_files == ["a.py"]
@@ -300,7 +317,7 @@ class TestPanelUnreviewedChunks:
     async def test_transient_failure_is_retried_once(self) -> None:
         clean = LLMResult(text=json.dumps({"findings": [], "summaries": {}}), model="sonnet")
         invoke = AsyncMock(side_effect=[RuntimeError("blip"), clean])
-        with patch("sova.roles.panel_review.invoke", invoke):
+        with patch("sova.core.review.panel.invoke", invoke):
             result = await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], self.PANEL)
 
         assert invoke.await_count == 2
@@ -308,7 +325,7 @@ class TestPanelUnreviewedChunks:
 
     async def test_prompt_injection_error_is_not_retried(self) -> None:
         error = PromptInjectionError(ScanResult(safe=False, risk_score=0.9))
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, side_effect=error) as invoke:
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, side_effect=error) as invoke:
             result = await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], self.PANEL)
 
         assert invoke.await_count == 1
@@ -316,7 +333,7 @@ class TestPanelUnreviewedChunks:
 
     async def test_failed_dimension_records_the_chunk_files(self) -> None:
         panel = ReviewPanelConfig(enabled=True, combined=False, dimensions=["correctness"])
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, side_effect=RuntimeError("down")):
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, side_effect=RuntimeError("down")):
             result = await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], panel)
 
         assert result.unreviewed_files == ["a.py"]
@@ -324,7 +341,7 @@ class TestPanelUnreviewedChunks:
     async def test_critical_exit_is_not_reported_as_unreviewed(self) -> None:
         critical = json.dumps({"findings": [{**REAL_FINDING, "severity": 9}], "summaries": {}})
         invoke = AsyncMock(return_value=LLMResult(text=critical, model="sonnet"))
-        with patch("sova.roles.panel_review.invoke", invoke):
+        with patch("sova.core.review.panel.invoke", invoke):
             result = await run_panel_review(_task(), TWO_FILE_DIFF, ["a.py", "b.py"], self.PANEL)
 
         assert invoke.await_count == 1
@@ -332,7 +349,7 @@ class TestPanelUnreviewedChunks:
 
     async def test_panel_calls_are_isolated_with_the_diff_exempted(self) -> None:
         invoke = AsyncMock(return_value=LLMResult(text=json.dumps({"findings": [], "summaries": {}}), model="sonnet"))
-        with patch("sova.roles.panel_review.invoke", invoke):
+        with patch("sova.core.review.panel.invoke", invoke):
             await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], self.PANEL)
 
         assert invoke.call_args.kwargs["tools"] is False
@@ -425,10 +442,8 @@ class TestSplitDiffCriteriaPass:
         ctx = _ctx(tmp_path)
         unmet = {**REAL_FINDING, "severity": ctx.config.review.revise_severity, "category": "other"}
         calls = [_ok(), _ok(), _ok([unmet])]
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=calls) as mock_invoke:
-            result = await ReviewerRole()._run_single_review(
-                ctx, self._criteria_task(), TWO_FILE_DIFF, ["a.py", "b.py"], None
-            )
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=calls) as mock_invoke:
+            result = await run_single_review(ctx, self._criteria_task(), TWO_FILE_DIFF, ["a.py", "b.py"], None)
 
         assert mock_invoke.await_count == 3
         chunk_prompts = [call.args[0] for call in mock_invoke.call_args_list[:2]]
@@ -441,10 +456,8 @@ class TestSplitDiffCriteriaPass:
     async def test_criteria_pass_sees_what_each_file_changed_not_only_chunk_notes(self, tmp_path: Path) -> None:
         """Chunk notes describe defects, not coverage, so the pass also gets the head of every file's patch."""
         calls = [_ok(), _ok(), _ok()]
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=calls) as mock_invoke:
-            await ReviewerRole()._run_single_review(
-                _ctx(tmp_path), self._criteria_task(), TWO_FILE_DIFF, ["a.py", "b.py"], None
-            )
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=calls) as mock_invoke:
+            await run_single_review(_ctx(tmp_path), self._criteria_task(), TWO_FILE_DIFF, ["a.py", "b.py"], None)
 
         criteria_prompt = mock_invoke.call_args_list[2].args[0]
         assert "diff --git a/a.py b/a.py" in criteria_prompt
@@ -458,11 +471,9 @@ class TestSplitDiffCriteriaPass:
         revise = ctx.config.review.revise_severity
         missing = {"file": "unknown", "severity": revise, "category": "other", "description": "Does the thing: missing"}
         with patch(
-            "sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=[_ok(), _ok(), _ok([missing])]
+            "sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=[_ok(), _ok(), _ok([missing])]
         ) as mock_invoke:
-            result = await ReviewerRole()._run_single_review(
-                ctx, self._criteria_task(), TWO_FILE_DIFF, ["a.py", "b.py"], None
-            )
+            result = await run_single_review(ctx, self._criteria_task(), TWO_FILE_DIFF, ["a.py", "b.py"], None)
 
         blocking = result.blocking(revise)
         assert [f.description for f in blocking] == ["Does the thing: missing"]
@@ -476,10 +487,10 @@ class TestSplitDiffCriteriaPass:
         ctx = _ctx(tmp_path)
         block = ctx.config.review.block_severity
         overscored = {**REAL_FINDING, "severity": 10, "category": "other", "description": "Does the thing: missing"}
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=[_ok(), _ok(), _ok([overscored])]):
-            result = await ReviewerRole()._run_single_review(
-                ctx, self._criteria_task(), TWO_FILE_DIFF, ["a.py", "b.py"], None
-            )
+        with patch(
+            "sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=[_ok(), _ok(), _ok([overscored])]
+        ):
+            result = await run_single_review(ctx, self._criteria_task(), TWO_FILE_DIFF, ["a.py", "b.py"], None)
 
         assert [f.severity for f in result.findings] == [block - 1]
 
@@ -490,9 +501,9 @@ class TestSplitDiffCriteriaPass:
         unmet = {**REAL_FINDING, "severity": 10, "category": "acceptance_criteria", "description": "Does the thing"}
         critical_bug = {**REAL_FINDING, "severity": 10, "category": "bug", "description": "Real bug"}
         with patch(
-            "sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=[_ok([unmet, critical_bug])]
+            "sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=[_ok([unmet, critical_bug])]
         ) as mock_invoke:
-            result = await ReviewerRole()._run_single_review(ctx, self._criteria_task(), ONE_FILE_DIFF, ["a.py"], None)
+            result = await run_single_review(ctx, self._criteria_task(), ONE_FILE_DIFF, ["a.py"], None)
 
         assert mock_invoke.call_count == 1
         assert "acceptance_criteria" in mock_invoke.call_args_list[0].args[0]
@@ -513,9 +524,9 @@ class TestSplitDiffCriteriaPass:
         """The pass's share is reserved up front: N chunks plus the pass split max_budget N+1 ways."""
         ctx = _ctx(tmp_path)
         with patch(
-            "sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=[_ok(), _ok(), _ok()]
+            "sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=[_ok(), _ok(), _ok()]
         ) as mock_invoke:
-            await ReviewerRole()._run_single_review(ctx, self._criteria_task(), TWO_FILE_DIFF, ["a.py", "b.py"], None)
+            await run_single_review(ctx, self._criteria_task(), TWO_FILE_DIFF, ["a.py", "b.py"], None)
 
         budgets = [call.kwargs["max_budget_usd"] for call in mock_invoke.call_args_list]
         assert len(budgets) == 3
@@ -526,8 +537,8 @@ class TestSplitDiffCriteriaPass:
         # Two attempts, each the first call plus the schema retries, all garbled.
         garbled = 2 * (1 + _SCHEMA_MAX_RETRIES)
         calls = [_ok(), _ok(), *([GARBAGE] * garbled)]
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=calls) as mock_invoke:
-            result = await ReviewerRole()._run_single_review(
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=calls) as mock_invoke:
+            result = await run_single_review(
                 _ctx(tmp_path), self._criteria_task(), TWO_FILE_DIFF, ["a.py", "b.py"], None
             )
 
@@ -536,24 +547,22 @@ class TestSplitDiffCriteriaPass:
         assert "Acceptance criteria were not checked" in result.summary
 
     async def test_split_diff_without_criteria_gets_no_extra_pass(self, tmp_path: Path) -> None:
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=_ok()) as mock_invoke:
-            await ReviewerRole()._run_single_review(_ctx(tmp_path), _task(), TWO_FILE_DIFF, ["a.py", "b.py"], None)
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=_ok()) as mock_invoke:
+            await run_single_review(_ctx(tmp_path), _task(), TWO_FILE_DIFF, ["a.py", "b.py"], None)
 
         assert mock_invoke.await_count == 2
 
     async def test_single_chunk_checks_criteria_in_its_own_prompt(self, tmp_path: Path) -> None:
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=_ok()) as mock_invoke:
-            await ReviewerRole()._run_single_review(
-                _ctx(tmp_path), self._criteria_task(), ONE_FILE_DIFF, ["a.py"], None
-            )
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=_ok()) as mock_invoke:
+            await run_single_review(_ctx(tmp_path), self._criteria_task(), ONE_FILE_DIFF, ["a.py"], None)
 
         assert mock_invoke.await_count == 1
         assert "**Acceptance criteria**" in mock_invoke.call_args.args[0]
 
     async def test_failed_criteria_pass_keeps_chunk_findings_and_says_it_was_skipped(self, tmp_path: Path) -> None:
         calls = [_ok([REAL_FINDING]), _ok(), RuntimeError("down"), RuntimeError("down")]
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=calls):
-            result = await ReviewerRole()._run_single_review(
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=calls):
+            result = await run_single_review(
                 _ctx(tmp_path), self._criteria_task(), TWO_FILE_DIFF, ["a.py", "b.py"], None
             )
 
@@ -564,8 +573,8 @@ class TestSplitDiffCriteriaPass:
 
 class TestSingleReviewUnparseableResponse:
     async def test_unparseable_after_schema_retries_marks_the_chunk_unreviewed(self, tmp_path: Path) -> None:
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=GARBAGE) as mock_invoke:
-            result = await ReviewerRole()._run_single_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"], None)
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=GARBAGE) as mock_invoke:
+            result = await run_single_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"], None)
 
         # Two attempts, each the first call plus the schema retries.
         assert mock_invoke.await_count == 2 * (1 + _SCHEMA_MAX_RETRIES)
@@ -575,10 +584,10 @@ class TestSingleReviewUnparseableResponse:
 
     async def test_findings_the_fallback_recovers_are_kept(self, tmp_path: Path) -> None:
         with (
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=_ok([REAL_FINDING])),
-            patch("sova.roles.reviewer.validate_step_output", side_effect=ValidationError("schema")),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=_ok([REAL_FINDING])),
+            patch("sova.core.review.run.validate_step_output", side_effect=ValidationError("schema")),
         ):
-            result = await ReviewerRole()._run_single_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"], None)
+            result = await run_single_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"], None)
 
         assert [f.description for f in result.findings] == ["Off by one"]
         assert result.unreviewed_files == []
@@ -590,7 +599,7 @@ class TestPanelUnparseableAndBudget:
 
     async def test_unparseable_dimension_is_retried_then_marked_unreviewed(self) -> None:
         invoke = AsyncMock(return_value=GARBAGE)
-        with patch("sova.roles.panel_review.invoke", invoke):
+        with patch("sova.core.review.panel.invoke", invoke):
             result = await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], self.SINGLE)
 
         assert invoke.await_count == 2
@@ -600,7 +609,7 @@ class TestPanelUnparseableAndBudget:
 
     async def test_unparseable_dimension_recovered_on_retry_is_reviewed(self) -> None:
         invoke = AsyncMock(side_effect=[GARBAGE, _ok([REAL_FINDING])])
-        with patch("sova.roles.panel_review.invoke", invoke):
+        with patch("sova.core.review.panel.invoke", invoke):
             result = await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], self.SINGLE)
 
         assert result.unreviewed_files == []
@@ -608,7 +617,7 @@ class TestPanelUnparseableAndBudget:
 
     async def test_combined_fallback_with_unparseable_dimensions_is_unreviewed(self) -> None:
         invoke = AsyncMock(return_value=GARBAGE)
-        with patch("sova.roles.panel_review.invoke", invoke):
+        with patch("sova.core.review.panel.invoke", invoke):
             result = await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], self.COMBINED)
 
         # One combined call (not retried: the fallback re-reviews it), then two attempts per dimension.
@@ -618,14 +627,14 @@ class TestPanelUnparseableAndBudget:
 
     async def test_calls_are_capped_at_the_remaining_budget(self) -> None:
         invoke = AsyncMock(return_value=_ok())
-        with patch("sova.roles.panel_review.invoke", invoke):
+        with patch("sova.core.review.panel.invoke", invoke):
             await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], self.SINGLE, budget_remaining=Decimal("1"))
 
         assert invoke.call_args.kwargs["max_budget_usd"] == Decimal("1")
 
     async def test_no_cap_is_passed_without_a_budget(self) -> None:
         invoke = AsyncMock(return_value=_ok())
-        with patch("sova.roles.panel_review.invoke", invoke):
+        with patch("sova.core.review.panel.invoke", invoke):
             await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], self.SINGLE)
 
         assert invoke.call_args.kwargs["max_budget_usd"] is None
@@ -633,7 +642,7 @@ class TestPanelUnparseableAndBudget:
     async def test_retry_is_skipped_when_the_failed_attempt_used_up_the_budget(self) -> None:
         # A sonnet call is estimated at 0.01: the failed attempt is charged that, leaving 0.005 for the retry.
         invoke = AsyncMock(side_effect=[RuntimeError("blip"), _ok()])
-        with patch("sova.roles.panel_review.invoke", invoke):
+        with patch("sova.core.review.panel.invoke", invoke):
             result = await run_panel_review(
                 _task(), ONE_FILE_DIFF, ["a.py"], self.SINGLE, budget_remaining=Decimal("0.015")
             )
@@ -645,7 +654,7 @@ class TestPanelUnparseableAndBudget:
 
     async def test_retry_receives_the_budget_left_after_the_failed_attempt(self) -> None:
         invoke = AsyncMock(side_effect=[RuntimeError("blip"), _ok()])
-        with patch("sova.roles.panel_review.invoke", invoke):
+        with patch("sova.core.review.panel.invoke", invoke):
             result = await run_panel_review(
                 _task(), ONE_FILE_DIFF, ["a.py"], self.SINGLE, budget_remaining=Decimal("1")
             )
@@ -657,7 +666,7 @@ class TestPanelUnparseableAndBudget:
     @pytest.mark.parametrize("panel", [SINGLE, COMBINED], ids=["per-dimension", "combined"])
     async def test_budget_skipping_every_dimension_is_unreviewed_not_clean(self, panel: ReviewPanelConfig) -> None:
         invoke = AsyncMock(return_value=_ok())
-        with patch("sova.roles.panel_review.invoke", invoke):
+        with patch("sova.core.review.panel.invoke", invoke):
             result = await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], panel, budget_remaining=Decimal("0"))
 
         invoke.assert_not_awaited()
@@ -667,7 +676,7 @@ class TestPanelUnparseableAndBudget:
     async def test_dimension_skipped_on_an_earlier_chunk_marks_later_chunks(self) -> None:
         # Budget covers exactly one sonnet call: chunk 1 is reviewed, chunk 2 is skipped for budget.
         invoke = AsyncMock(return_value=_ok(cost="0.01"))
-        with patch("sova.roles.panel_review.invoke", invoke):
+        with patch("sova.core.review.panel.invoke", invoke):
             result = await run_panel_review(
                 _task(), TWO_FILE_DIFF, ["a.py", "b.py"], self.SINGLE, budget_remaining=Decimal("0.01")
             )
@@ -835,10 +844,8 @@ class TestEdgeGuards:
     async def test_exhausted_chunk_budget_stops_schema_retries_and_marks_unreviewed(self, tmp_path: Path) -> None:
         config = ProjectConfig()
         config.agent.max_budget = Decimal("0.01")
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=GARBAGE) as mock_invoke:
-            result = await ReviewerRole()._run_single_review(
-                _ctx(tmp_path, config), _task(), ONE_FILE_DIFF, ["a.py"], None
-            )
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=GARBAGE) as mock_invoke:
+            result = await run_single_review(_ctx(tmp_path, config), _task(), ONE_FILE_DIFF, ["a.py"], None)
 
         # The first call spends the whole chunk budget, so neither a schema retry nor a chunk retry runs.
         assert mock_invoke.await_count == 1
@@ -899,7 +906,7 @@ class TestUnreviewedCause:
         self, tmp_path: Path, error_cls: type[Exception]
     ) -> None:
         error = error_cls(SAFEGUARDS)
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=error) as mock_invoke:
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=error) as mock_invoke:
             result = await ReviewerRole()._run_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"])
 
         assert mock_invoke.await_count == 1
@@ -909,7 +916,7 @@ class TestUnreviewedCause:
 
     async def test_timed_out_chunk_is_still_retried_and_named(self, tmp_path: Path) -> None:
         error = LLMTimeoutError("Command timed out after 855s")
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=error) as mock_invoke:
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=error) as mock_invoke:
             result = await ReviewerRole()._run_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"])
 
         assert mock_invoke.await_count == 2
@@ -917,7 +924,7 @@ class TestUnreviewedCause:
 
     async def test_every_distinct_cause_is_named(self, tmp_path: Path) -> None:
         responses = [ContentFilteredError(SAFEGUARDS), LLMTimeoutError("timed out"), LLMTimeoutError("timed out")]
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=responses):
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=responses):
             result = await ReviewerRole()._run_review(_ctx(tmp_path), _task(), TWO_FILE_DIFF, ["a.py", "b.py"])
 
         assert result.unreviewed_files == ["a.py", "b.py"]
@@ -926,8 +933,8 @@ class TestUnreviewedCause:
         )
 
     async def test_unparseable_response_is_named(self, tmp_path: Path) -> None:
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=GARBAGE):
-            result = await ReviewerRole()._run_single_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"], None)
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=GARBAGE):
+            result = await run_single_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"], None)
 
         assert "no parseable review" in result.summary
 
@@ -935,7 +942,7 @@ class TestUnreviewedCause:
     async def test_panel_content_filtered_call_is_not_retried_and_named(self, error_cls: type[Exception]) -> None:
         panel = ReviewPanelConfig(enabled=True, combined=False, dimensions=["correctness"])
         error = error_cls(SAFEGUARDS)
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, side_effect=error) as invoke:
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, side_effect=error) as invoke:
             result = await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], panel)
 
         assert invoke.await_count == 1
@@ -945,7 +952,7 @@ class TestUnreviewedCause:
 
     async def test_panel_budget_skip_is_named(self) -> None:
         panel = ReviewPanelConfig(enabled=True, combined=False, dimensions=["correctness"])
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, return_value=_ok()):
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, return_value=_ok()):
             result = await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], panel, budget_remaining=Decimal("0"))
 
         assert result.unreviewed_causes == ["the review budget ran out"]
@@ -955,7 +962,7 @@ class TestUnreviewedCause:
         self, tmp_path: Path
     ) -> None:
         error = _filtered_then_failed(LLMTimeoutError("Command timed out after 855s"))
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=error) as mock_invoke:
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=error) as mock_invoke:
             result = await ReviewerRole()._run_review(_ctx(tmp_path), _task(), ONE_FILE_DIFF, ["a.py"])
 
         assert mock_invoke.await_count == 1
@@ -965,7 +972,7 @@ class TestUnreviewedCause:
     async def test_panel_filtered_primary_with_a_failing_fallback_is_not_retried_and_names_the_filter(self) -> None:
         panel = ReviewPanelConfig(enabled=True, combined=False, dimensions=["correctness"])
         error = _filtered_then_failed(LLMTimeoutError("Command timed out after 855s"))
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, side_effect=error) as invoke:
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, side_effect=error) as invoke:
             result = await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], panel)
 
         assert invoke.await_count == 1
@@ -974,7 +981,7 @@ class TestUnreviewedCause:
     async def test_panel_combined_group_content_filtered_call_names_the_filter(self) -> None:
         panel = ReviewPanelConfig(enabled=True, combined=True, dimensions=["correctness", "security"])
         with patch(
-            "sova.roles.panel_review.invoke", new_callable=AsyncMock, side_effect=ContentFilteredError(SAFEGUARDS)
+            "sova.core.review.panel.invoke", new_callable=AsyncMock, side_effect=ContentFilteredError(SAFEGUARDS)
         ) as invoke:
             result = await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], panel)
 
@@ -986,7 +993,7 @@ class TestUnreviewedCause:
         panel = ReviewPanelConfig(enabled=True, combined=False, dimensions=["correctness"])
         error = LLMTimeoutError("Command timed out after 855s")
         # The first call is affordable (0.01 estimate) and its charge leaves too little for the retry.
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, side_effect=error) as invoke:
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, side_effect=error) as invoke:
             result = await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], panel, budget_remaining=Decimal("0.015"))
 
         assert invoke.await_count == 1
@@ -995,7 +1002,7 @@ class TestUnreviewedCause:
     async def test_panel_timeout_then_unparseable_retry_names_the_unparseable_response(self) -> None:
         panel = ReviewPanelConfig(enabled=True, combined=False, dimensions=["correctness"])
         responses = [LLMTimeoutError("timed out"), GARBAGE]
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, side_effect=responses):
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, side_effect=responses):
             result = await run_panel_review(_task(), ONE_FILE_DIFF, ["a.py"], panel)
 
         assert result.unreviewed_causes == [CAUSE_UNPARSEABLE]
@@ -1007,7 +1014,7 @@ class TestUnreviewedCause:
         request.index = 0
         request.cwd = None
         request.diff = ONE_FILE_DIFF
-        with patch("sova.roles.panel_review.invoke", new_callable=AsyncMock, return_value=_ok()):
+        with patch("sova.core.review.panel.invoke", new_callable=AsyncMock, return_value=_ok()):
             parsed = await _review_call(
                 state,
                 "prompt",
@@ -1025,10 +1032,8 @@ class TestUnreviewedCause:
         self, tmp_path: Path
     ) -> None:
         responses = [ContentFilteredError(SAFEGUARDS), _ok(summary="B is fine.")]
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=responses):
-            result = await ReviewerRole()._run_single_review(
-                _ctx(tmp_path), _task(), TWO_FILE_DIFF, ["a.py", "b.py"], None
-            )
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=responses):
+            result = await run_single_review(_ctx(tmp_path), _task(), TWO_FILE_DIFF, ["a.py", "b.py"], None)
 
         assert result.unreviewed_files == ["a.py"]
         assert result.summary == (

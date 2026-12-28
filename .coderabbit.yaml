@@ -66,7 +66,7 @@ reviews:
         changed anything must check unstaged diff, staged diff, commits ahead of base, AND
         untracked files, and must never return GateCheckResult(passed=True) unconditionally.
         Steps whose outcome is not a diff (sync, assess, monitor_ci, confidence_score,
-        resolve_external_reviews, extract_memory, handoff_to_reviewer, handoff_to_user)
+        resolve_external_reviews, review, post_review_summary, handoff_to_reviewer, handoff_to_user)
         pass their gate unconditionally by design; do not flag those.
         A step whose command or prompt edits the worktree must set `requires_tools = True`
         and go through `dispatch_command()`/`dispatch_prompt()` in sova/core/agent_dispatch.py,

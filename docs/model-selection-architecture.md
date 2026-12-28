@@ -68,11 +68,11 @@ crash path. The verified root causes are:
    and `_resolve_task_type_model` both existed, but two facts killed them: `invoke()` only
    loaded config when `model is None` and every step passes `model=ctx.resolved_model`, so the
    task_type branch was never reached; and `invoke_command()` did not accept a `task_type`
-   parameter, so the six slash-command steps (develop, simplify, self_review, research,
+   parameter, so the six slash-command steps of the time (develop, simplify, self_review, research,
    address_review, rearrange_commits) could not route at all. Both paths are live now: a
    configured `llm.routing[task_type]` outranks the passed model, and each of the six steps
-   carries a `BaseStep.TASK_TYPE` tag it passes via `ctx.routing_task_type()` (`generate_tasks`
-   makes seven). A third fact had to be fixed with them: every one of those steps except
+   carried a `BaseStep.TASK_TYPE` tag it passed via `ctx.routing_task_type()` (`generate_tasks`
+   made seven). A third fact had to be fixed with them: every one of those steps except
    `research` passes `cwd=ctx.working_dir`, a linked worktree that holds neither `sova.toml` nor
    the gitignored `.claude/sova.db`, so `_try_load_config()` returned bare defaults and no route
    could ever match. `client.py:_config_root()` now resolves such a directory back to the primary
@@ -171,7 +171,8 @@ dead only in the pipeline steps, which all pass an explicit `model=`.
 
 PR7 extends the `BaseStep.TASK_TYPE` tagging begun by the original seven steps
 (`address_review`, `develop`, `generate_tasks`, `rearrange_commits`, `research`, `self_review`,
-`simplify`) to every remaining pipeline `invoke()`/`invoke_command()` call site: `validate`,
+`simplify`; the last two are gone since #1737, and a stored route for either is ignored with a warning)
+to every remaining pipeline `invoke()`/`invoke_command()` call site: `validate`,
 `monitor_ci`, `spec`, `pr_body` (`create_pr.py`), `rebase`, `develop_fix`, and `triage`.
 `address_external_findings.py` reuses the `address_review` key rather than getting one of its
 own: both steps address reviewer findings against an open PR, and a second key would split one
@@ -185,7 +186,7 @@ in place: `cli/commands/pr.py` (dynamic user-invoked CLI command) and `mcp/tools
 (caller-supplied arbitrary command). Both inherit `config.agent.model` and client-level fallback
 without task-type routing.
 
-One known gap remains outside the pipeline: `roles/panel_review.py` tags each dimension with a
+One known gap remains outside the pipeline: `core/review/panel.py` tags each dimension with a
 dynamic `review_{dimension}` key built from user-configurable `panel_config.dimensions`, so those
 keys cannot be enumerated in `TASK_TYPE_KEYS`. A consumer that validates config keys against that
 frozenset would reject them; resolving this needs prefix-aware matching, tracked separately. Its
@@ -534,12 +535,13 @@ rejected and escalated twice costs more per shipped output than a pricier one ac
 The harness that produces those numbers lives under `tests/evaluation/`:
 
 - `fixtures.py`: `FIXTURES`, one or more fixtures per workload named in issue #1129 (triage,
-  extraction, planning, research, spec drafting, development, review, validation and CI fixes,
-  PR-body drafting, and oversight; eleven fixtures total, since the researcher role contributes both
+  planning, research, spec drafting, development, review, validation and CI fixes,
+  PR-body drafting, and oversight (the #1129 extraction workload has had no fixture since the
+  `extract_memory` step was removed); ten fixtures total, since the researcher role contributes both
   a `research` and a `spec` fixture and `validate`/`monitor_ci` each get their own). Each carries
   the prompt and the `accept_marker` that decides
   pass or fail, plus (for most fixtures) `required_content`, substrings a genuinely correct answer
-  must contain, not merely a correctly-formatted one (e.g. `self_review`'s diff has a real
+  must contain, not merely a correctly-formatted one (e.g. `review`'s diff has a real
   `ZeroDivisionError` the response must name). Four fixtures use a custom `accept` override instead
   of `required_content` specifically to avoid a prompt-echo false accept: `research` and `triage`
   word-boundary/negative-match the classification instead of a plain substring (their prompts hand
@@ -548,9 +550,9 @@ The harness that produces those numbers lives under `tests/evaluation/`:
   "three test cases" has no fixed string to check for, and `monitor_ci` requires a conditional guard
   on the zero case because its prompt's CI log already contains both "ZeroDivisionError" and
   "division by zero". `validate`'s prompt deliberately withholds the
-  diagnosis term (`StopIteration`) it requires in the answer, for the same reason. Three fixtures
-  (`generate_tasks`, `extract_memory`, `oversight/analysis`) stay heading-only: their prompts have no
-  single correct answer to verify against, so those three rows' `cost_per_accepted_result()` reflects
+  diagnosis term (`StopIteration`) it requires in the answer, for the same reason. Two fixtures
+  (`generate_tasks`, `oversight/analysis`) stay heading-only: their prompts have no
+  single correct answer to verify against, so those two rows' `cost_per_accepted_result()` reflects
   format compliance, not answer quality, and should be read that way when comparing candidates. The
   `role`/`step` pair is the pipeline's own naming, so a result maps straight back to the
   `roles.*_model` / `agent.model` setting it stands in for; `oversight` is the one exception, a
@@ -701,7 +703,7 @@ run, stopping a configured route from reaching a runtime that cannot serve it. I
 `dispatch_prompt()` use to tag the eventual `LLMResult.routed_task_type_model` (see above). The check
 is scoped to `_TASK_TYPE_MODEL_COMPATIBILITY_SCOPE` (`{"validate", "monitor_ci"}`, the only task
 types with a dev-model escalation path to fall back to): every other tool-using task type
-(`develop`, `self_review`, `simplify`, ...) falls through unchanged here and keeps hitting the
+(`develop`, `address_review`, ...) falls through unchanged here and keeps hitting the
 pre-existing fail-loud `_sanitize_model_for_runtime()` check inside `_dispatch_to_runtime()`, so a
 misrouted model there still raises an actionable `AgentRuntimeUnavailableError` instead of silently
 downgrading. Within that scope it fires only when a route exists for the task type, and falls the

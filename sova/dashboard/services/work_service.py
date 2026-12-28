@@ -27,6 +27,8 @@ from sova.runs.progress import (
     RESEARCHER_PIPELINE,
     _resolve_pipelines,
     get_step_progress,
+    on_address_review,
+    ran_address_review,
 )
 from sova.utils.formatting import as_utc, decimal_to_json, format_cost_usd, iso_utc
 from sova.utils.logging import get_logger
@@ -309,17 +311,21 @@ def _has_step(names: frozenset[str]) -> ColumnElement[bool]:
 
 def _address_review_variant_clause() -> ColumnElement[bool]:
     """SQL twin of ``_resolve_variant(...) == "address_review"`` for a developer run, so the action filter agrees
-    with the ``action`` each row reports. Order matters as it does there: researcher-only steps win, then
-    address-review-only steps, then the current step and PR."""
+    with the ``action`` each row reports. Order matters as it does there: researcher-only steps win, then the step
+    history (``ran_address_review()``), then the current step and PR (``on_address_review()``)."""
     no_step_yet = or_(TaskRun.current_step.is_(None), TaskRun.current_step == "agent")
     current = func.coalesce(TaskRun.current_step, "")
     return and_(
         ~_has_step(_RESEARCHER_ONLY),
         or_(
             _has_step(_ADDRESS_REVIEW_ONLY),
+            and_(_has_step(frozenset({"address_review"})), ~_has_step(frozenset({"develop"}))),
             and_(
                 current.notin_(_RESEARCHER_ONLY),
-                or_(and_(no_step_yet, TaskRun.pr_number.isnot(None)), current.in_(_ADDRESS_REVIEW_ONLY)),
+                or_(
+                    and_(or_(no_step_yet, current == "address_review"), TaskRun.pr_number.isnot(None)),
+                    current.in_(_ADDRESS_REVIEW_ONLY),
+                ),
             ),
         ),
     )
@@ -377,7 +383,7 @@ def _resolve_variant(step_names: set[str], current_step: str | None, role: str |
     """Determine pipeline variant from step names and run context."""
     if step_names & _RESEARCHER_ONLY:
         return "researcher"
-    if step_names & _ADDRESS_REVIEW_ONLY:
+    if ran_address_review(step_names):
         return "address_review"
     return _detect_variant(current_step, role=role, pr_number=pr_number)
 
@@ -693,7 +699,7 @@ def _detect_variant(current_step: str | None, *, role: str | None = None, pr_num
         return "researcher"
     if current_step in (None, "agent") and role == "developer" and pr_number is not None:
         return "address_review"
-    if current_step in _ADDRESS_REVIEW_ONLY:
+    if on_address_review(current_step, pr_number):
         return "address_review"
     return "developer"
 
@@ -707,9 +713,7 @@ def _detect_variant_from_steps(step_executions: list, current_step: str | None, 
         return "researcher"
     if current_step in _RESEARCHER_ONLY:
         return "researcher"
-    if step_names & _ADDRESS_REVIEW_ONLY:
-        return "address_review"
-    if current_step in _ADDRESS_REVIEW_ONLY:
+    if ran_address_review(step_names) or current_step in _ADDRESS_REVIEW_ONLY:
         return "address_review"
     return "developer"
 

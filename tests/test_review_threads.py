@@ -23,6 +23,7 @@ from sova.adapters.review_threads import (
     _ANY_SOVA_REPLY,
     DECLINED_MARKER,
     REPLY_MARKER,
+    SUMMARY_POSTED,
     SUMMARY_UPDATED,
     DismissalRequest,
     Disposition,
@@ -618,6 +619,17 @@ class TestApplyDispositions:
         assert args[4] == "repos/o/r/pulls/7/reviews/9"
         assert args[6].removeprefix("body=").startswith(f"<!-- sova-addressed: sha={_HEAD} -->")
         assert "## Address Review: Round 2" in args[6]
+
+    async def test_amend_round_never_rewrites_the_pre_push_reviews_summary(self) -> None:
+        """The round's own post failed: it is posted now, and the commit the first review compares against stays."""
+        markers = f"<!-- sova-addressed: sha={_OLD} -->\n<!-- sova-pre-push-review: run=7 sha={'3' * 40} -->"
+        adapter = _adapter()
+        snapshot = _snapshot([_thread("T1")], [_review(8, "me", markers, state="COMMENTED")])
+        outcome, *_, run = await _apply(snapshot, [_disp("thread:T1")], adapter=adapter, amend_round=True)
+
+        assert outcome.summary == SUMMARY_POSTED
+        adapter.post_pr_review.assert_awaited_once()
+        run.assert_not_awaited()
 
     async def test_a_declined_decision_on_a_thread_a_person_resolved_is_remaining_work(self) -> None:
         snapshot = _snapshot([_thread("T1", resolved=True)], [])

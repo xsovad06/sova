@@ -94,12 +94,8 @@ async def _run_workflow(
     role_is_canonical: bool = False,
 ) -> None:
     from sova.adapters import create_adapter
-    from sova.core.context import (
-        ADDRESS_CYCLE_KEY,
-        SELF_REVIEW_HANDOFF_KEY,
-        TEST_FAILURE_EVIDENCE_KEY,
-        ExecutionContext,
-    )
+    from sova.core.context import ADDRESS_CYCLE_KEY, TEST_FAILURE_EVIDENCE_KEY, ExecutionContext
+    from sova.core.pre_push_review import PRE_PUSH_REVIEW_KEY
     from sova.db.session import init_db
     from sova.git.worktree import get_primary_worktree_root
     from sova.roles.dispatcher import dispatch, resolve_role_nickname
@@ -173,6 +169,7 @@ async def _run_workflow(
         budget_override=budget_override,
         resume_run_id=resume_run_id,
         completed_steps=frozenset(checkpoint.get("completed_steps", set())),
+        resume_step=checkpoint.get("current_step", ""),
         branch_name=checkpoint.get("branch_name", ""),
         worktree_dir=checkpoint.get("worktree_dir"),
         pr_number=pr_number or checkpoint.get("pr_number"),
@@ -185,9 +182,7 @@ async def _run_workflow(
     )
 
     ctx.restore_address_cycle(checkpoint.get(ADDRESS_CYCLE_KEY))
-    handoff = checkpoint.get(SELF_REVIEW_HANDOFF_KEY)
-    if isinstance(handoff, dict) and isinstance(handoff.get("head"), str):
-        ctx.self_review_handoff_head = handoff["head"]
+    ctx.restore_pre_push(checkpoint.get(PRE_PUSH_REVIEW_KEY))
 
     if resume_run_id:
         console.print(f"[bold]Resuming workflow for {ctx.display_label} from run #{resume_run_id}[/bold]")
@@ -560,8 +555,9 @@ async def _load_checkpoint(run_id: int, issue: str) -> dict:
     """Load checkpoint data from a previous TaskRun for resume."""
     from sqlalchemy import select
 
-    from sova.core.context import ADDRESS_CYCLE_KEY, SELF_REVIEW_HANDOFF_KEY, TEST_FAILURE_EVIDENCE_KEY
+    from sova.core.context import ADDRESS_CYCLE_KEY, TEST_FAILURE_EVIDENCE_KEY
     from sova.core.output import COMPLETED_STEP_STATUSES, PRUNED_COMPLETED_STEPS_KEY
+    from sova.core.pre_push_review import PRE_PUSH_REVIEW_KEY
     from sova.db.models import StepExecution, TaskRun
 
     async with await get_session() as session:
@@ -589,10 +585,6 @@ async def _load_checkpoint(run_id: int, issue: str) -> dict:
             assessment = task_run.assessment_json or {}
             completed_steps = {s.step_name for s in steps if s.status in COMPLETED_STEP_STATUSES}
             completed_steps |= set(assessment.get(PRUNED_COMPLETED_STEPS_KEY) or ())
-            # A rules pass that started and never finished may have left edits no review saw.
-            rules = {s.status for s in steps if s.step_name == "check_new_code_rules"}
-            if rules and not rules & (COMPLETED_STEP_STATUSES | {"skipped"}):
-                completed_steps.discard("self_review")
 
             worktree_dir = None
             if task_run.worktree_path:
@@ -604,6 +596,7 @@ async def _load_checkpoint(run_id: int, issue: str) -> dict:
 
             return {
                 "completed_steps": completed_steps,
+                "current_step": task_run.current_step or "",
                 "branch_name": task_run.branch_name or "",
                 "worktree_dir": worktree_dir,
                 "pr_number": task_run.pr_number,
@@ -612,7 +605,7 @@ async def _load_checkpoint(run_id: int, issue: str) -> dict:
                 "confidence_score": assessment.get("confidence_score"),
                 "confidence_details": assessment.get("confidence_details"),
                 ADDRESS_CYCLE_KEY: assessment.get(ADDRESS_CYCLE_KEY),
-                SELF_REVIEW_HANDOFF_KEY: assessment.get(SELF_REVIEW_HANDOFF_KEY),
+                PRE_PUSH_REVIEW_KEY: assessment.get(PRE_PUSH_REVIEW_KEY),
                 TEST_FAILURE_EVIDENCE_KEY: assessment.get(TEST_FAILURE_EVIDENCE_KEY),
             }
 

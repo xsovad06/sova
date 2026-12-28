@@ -85,8 +85,6 @@ _ROLE_BLOCKS: tuple[tuple[str, str, str, str, tuple[_Step, ...]], ...] = (
             _Step(
                 "develop_fix", "Fix what the develop checks found", "dev", "developer", tools=True, pipelines=(_DEV,)
             ),
-            _Step("simplify", "Tidy the change", "dev", "developer", tools=True, pipelines=(_DEV,)),
-            _Step("self_review", "Review its own diff", "dev", "developer", tools=True, pipelines=(_DEV,)),
             _Step(
                 "validate",
                 "Run the checks and fix failures",
@@ -131,7 +129,13 @@ _ROLE_BLOCKS: tuple[tuple[str, str, str, str, tuple[_Step, ...]], ...] = (
         "Reviews pull requests",
         "roles.reviewer_model",
         (
-            _Step("review", "Review a PR", "review", "reviewer"),
+            _Step(
+                "review",
+                "Review a PR, or a change before its first push",
+                "review",
+                "reviewer",
+                note="Before a first push, an empty reviewer model means the model is picked by issue size.",
+            ),
             _Step("review_panel", "Panel review, one reviewer per dimension", "review_panel", "reviewer"),
         ),
     ),
@@ -298,8 +302,9 @@ def _base_model(res: _Resolver, step: _Step) -> dict[str, Any]:
 
 
 def _review_model(res: _Resolver) -> dict[str, Any]:
-    """ReviewerRole._resolve_review_model(): the reviewer model, else the built-in default, made servable for a
-    provider that cannot expand a short name. A standalone review has no issue size, so size routing is unused."""
+    """core.review.run.resolve_review_model(): the reviewer model, else the built-in default, made servable for a
+    provider that cannot expand a short name. A standalone review has no issue size, so size routing is unused; the
+    review inside a developer run has one, which the step's note states."""
     cfg = res.cfg
     if cfg.roles.reviewer_model:
         model, source, why = cfg.roles.reviewer_model, "role", "Reviewer model"

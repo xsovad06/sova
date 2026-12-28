@@ -56,7 +56,7 @@ LUNA="openai/gpt-6-luna"
 export SOVA_LLM_PROVIDER=openai
 export SOVA_LLM_MODEL="$SOL"
 export SOVA_LLM_FALLBACK_MODEL="openai/gpt-6-sol"
-export SOVA_LLM_ROUTING="{\"develop\":\"$SOL\",\"extraction\":\"$LUNA\",\"monitor_ci\":\"$SOL\",\"pr_body\":\"$LUNA\",\"review\":\"$SOL\",\"self_review\":\"$SOL\",\"triage\":\"$LUNA\",\"validate\":\"$SOL\"}"
+export SOVA_LLM_ROUTING="{\"develop\":\"$SOL\",\"extraction\":\"$LUNA\",\"monitor_ci\":\"$SOL\",\"pr_body\":\"$LUNA\",\"review\":\"$SOL\",\"triage\":\"$LUNA\",\"validate\":\"$SOL\"}"
 export SOVA_AGENT_MODEL="$SOL"
 export SOVA_AGENT_FALLBACK_MODELS='["openai/gpt-6-sol"]'
 export SOVA_ROLES_TRIAGE_MODEL="$LUNA"
@@ -156,8 +156,8 @@ sova run <issue> --role developer --force   # skip the researched-state entry ga
 
 | Step kind | Executor | Network | Writes |
 |---|---|---|---|
-| Text-only calls (triage, PR body, self-review, extraction) | LiteLLM to OpenAI, in the SOVA process | yes | none |
-| `develop`, fix loop, `simplify`, rebase conflict resolution and other tool-using steps | `codex exec`, `workspace-write` sandbox | no | the worktree only |
+| Text-only calls (triage, PR body, review, extraction) | LiteLLM to OpenAI, in the SOVA process | yes | none |
+| `develop`, fix loop, `address_review`, rebase conflict resolution and other tool-using steps | `codex exec`, `workspace-write` sandbox | no | the worktree only |
 | `research` on a provider without the `runs_commands_with_tools` capability (every provider except `claude-code`: `litellm`, `hybrid`, `anthropic`, `openai`, `ollama`, `vertex`) | the configured agent runtime, read-only (`codex exec` read-only sandbox for Codex) | no | none; SOVA appends the section to the issue |
 | Dashboard commands such as `/integrate-pr` | `codex exec`, `workspace-write` sandbox with network enabled | yes | worktree and authorized external operations |
 | Dashboard `/address-pr` with Codex | Native address-review pipeline; Codex edits files, SOVA runs Git and validation | SOVA process only | worktree edits and controlled host Git operations |

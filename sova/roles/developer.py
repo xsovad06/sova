@@ -23,6 +23,7 @@ from sova.core.steps import (
 )
 from sova.core.steps.base import BaseStep
 from sova.core.steps.create_worktree import start_fresh_after_closed_pr
+from sova.core.steps.post_review_summary import post_pre_push_summary
 from sova.core.workflow import WorkflowEngine
 from sova.git.operations import get_pr_branch
 from sova.git.pr import PROpenState, get_pr_open_state
@@ -153,7 +154,7 @@ class DeveloperRole(AgentRole):
             )
 
         if workflow_result.final_status == TaskStatus.AWAITING_APPROVAL:
-            # A step stopped the run in a handoff (a timed-out self-review's partial work): paused, not failed.
+            # A step stopped the run in a handoff: paused, not failed.
             log.info("developer.awaiting_approval", label=ctx.display_label)
             return RoleResult(
                 success=False,
@@ -189,6 +190,13 @@ class DeveloperRole(AgentRole):
             return _pipeline_config_error(exc)
 
         ctx.pipeline_variant = "address_review"
+        if "develop" in ctx.completed_steps:
+            # A developer run stopped after its PR opened. Its address_review fixed the pre-push review, not the PR's,
+            # unless a later address cycle of this run already finished its own.
+            # The same goes for every step the two pipelines share: the developer run's push did not push these fixes.
+            if not ctx.address_fix_done:
+                ctx.completed_steps -= {step.name for step in steps}
+            await post_pre_push_summary(ctx)
         engine = WorkflowEngine(steps=steps, ctx=ctx)
         workflow_result = await engine.run()
 

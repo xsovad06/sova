@@ -92,6 +92,7 @@ def mock_ctx(tmp_path, mock_config):
     ctx.run_label = "test-run"
     ctx.branch_name = "feat/test"
     ctx.resume_run_id = None
+    ctx.completed_steps = frozenset()
     ctx.notification_group = "test"
     ctx.session_id = None
     ctx.output_writer = None

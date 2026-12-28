@@ -2349,7 +2349,7 @@ async def seed_data(session: AsyncSession):
         ),
         CostRecord(
             task_run_id=run1.id,
-            phase="simplify",
+            phase="review",
             issue="42",
             model="sonnet",
             input_tokens=5000,

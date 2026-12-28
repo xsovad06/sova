@@ -1068,14 +1068,18 @@ class TestRuntimeBudgetCap:
         dispatch's estimate is in it, so the step's remaining budget is non-positive and the spawn never starts.
         """
         from sova.config.models import CodexConfig
-        from sova.core.steps.simplify import SimplifyStep
+        from sova.core.pre_push_review import PrePushReview, ReviewOutcome
+        from sova.core.steps.address_review import AddressReviewStep
         from sova.ipc.codex_runtime import CodexRuntime
         from sova.llm.models import CostSource
 
         monkeypatch.delenv("CODEX_API_KEY", raising=False)
-        _write_command(tmp_path, "simplify", "Simplify the change")
         cfg = ProjectConfig(agent=AgentConfig(max_budget=1.0), codex=CodexConfig(allow_unenforced_budget=True))
         ctx = ExecutionContext(project_dir=tmp_path, config=cfg, adapter=AsyncMock())
+        ctx.pipeline_step_names = ("review", "address_review")
+        ctx.pre_push_review = PrePushReview(
+            ReviewOutcome.FINDINGS, findings=[{"ref": "handoff:0123456789ab", "file": "a.py", "description": "bug"}]
+        )
         ctx.add_usage(
             LLMResult(text="", model="gpt-6.1-sol", cost_usd=Decimal("1.2"), cost_source=CostSource.ESTIMATED)
         )
@@ -1085,9 +1089,12 @@ class TestRuntimeBudgetCap:
             patch.object(runtime, "check_available", AsyncMock(return_value=(True, "codex 1.0"))),
             patch("sova.ipc.runtime.asyncio.create_subprocess_exec") as mock_exec,
             _stub_preflight(),
+            patch("sova.core.steps.address_review.abort_interrupted_operation", AsyncMock(return_value="")),
+            patch("sova.core.steps.address_review.unwind_to", AsyncMock(return_value="")),
+            patch("sova.core.steps.address_review._head_sha", AsyncMock(return_value="a" * 40)),
         ):
             # The step turns the dispatch's BillingError into a failed outcome carrying its text.
-            outcome = await SimplifyStep().execute(ctx)
+            outcome = await AddressReviewStep().execute(ctx)
         assert outcome.success is False
         error = outcome.error or ""
         mock_exec.assert_not_called()
@@ -1234,8 +1241,7 @@ class TestRequiresToolsOptIn:
             "sova.core.steps.develop.DevelopStep",
             "sova.core.steps.validate.ValidateStep",
             "sova.core.steps.monitor_ci.MonitorCIStep",
-            "sova.core.steps.self_review.SelfReviewStep",
-            "sova.core.steps.simplify.SimplifyStep",
+            "sova.core.steps.revalidate.RevalidateStep",
             "sova.core.steps.address_review.AddressReviewStep",
             "sova.core.steps.address_external_findings.AddressExternalFindingsStep",
             "sova.core.steps.rearrange_commits.RearrangeCommitsStep",

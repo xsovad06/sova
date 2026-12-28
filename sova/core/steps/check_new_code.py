@@ -9,17 +9,16 @@ extra test run) and the local SonarCloud rule findings on them
 (``sova.core.local_sonar_rules``), plus the comment and docstring length
 findings (``sova.core.local_prose_rules``). When coverage is below
 ``external_reviews.sonarcloud.coverage_threshold`` or a rule fires, the agent
-gets one prompt for both and leaves its edits uncommitted, so ``simplify``,
-``self_review``, ``commit`` and ``validate`` handle them like the rest of the
-change.
+gets one prompt for both and leaves its edits uncommitted, so ``commit``,
+``validate`` and ``review`` handle them like the rest of the change.
 
-It runs right after ``develop`` rather than right before ``push``: ``simplify``
-and ``self_review`` edit files without running ``make check`` again, so by
-``push`` the report usually predates the code and says nothing about it. Those
-edits can still add a rule finding (merged branches pushing a function over
-the Cognitive Complexity limit, a nested ``with``), and the rules need no test
-run, so ``check_new_code_rules`` (:class:`CheckNewCodeRulesStep`) runs them
-again after ``self_review``, right before ``commit``.
+It runs right after ``develop`` rather than right before ``push``: later steps
+edit files without running ``make check`` again, so by ``push`` the report
+usually predates the code and says nothing about it. The agent's own edits here
+can still add a rule finding (merged branches pushing a function over the
+Cognitive Complexity limit, a nested ``with``), and the rules need no test run,
+so ``check_new_code_rules`` (:class:`CheckNewCodeRulesStep`) runs them again
+right before ``commit``.
 
 Coverage is measured once: after the agent adds tests the report predates
 them, and re-measuring would need another test run (``validate``'s
@@ -72,7 +71,7 @@ log = get_logger(component="step.check_new_code")
 class NewCodeReport:
     """One pass of the check: the coverage result and the rule findings on added lines."""
 
-    # None when coverage is not measured: the rules-only pass after self_review, or no SonarCloud set up.
+    # None when coverage is not measured: the rules-only pass before commit, or no SonarCloud set up.
     coverage: NewCodeCoverage | None
     findings: list[RuleFinding] = field(default_factory=list)
     # True once an agent pass was given the coverage gap: the gap is not asked for again, nor re-measured.
@@ -261,9 +260,9 @@ class CheckNewCodeStep(BaseStep):
     requires_tools = True
     # A report, plus edits the agent leaves for CommitStep: nothing of its own for the base gate to check.
     no_artifact = True
-    # False for the rules-only pass after self_review: the report predates simplify's and self_review's edits.
+    # False for the rules-only pass before commit: the report predates the edits it checks.
     measures_coverage = True
-    # Set where no review step follows: a failed pass's partial edits would otherwise be committed unread.
+    # Set for the last pass before commit: a failed pass's unverified edits must not reach it (the review may not run).
     discards_failed_pass = False
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
@@ -428,10 +427,10 @@ class CheckNewCodeStep(BaseStep):
 
 
 class CheckNewCodeRulesStep(CheckNewCodeStep):
-    """Re-run the local rules on the change as ``simplify`` and ``self_review`` left it, before commit.
+    """Re-run the local rules on the change as ``check_new_code`` left it, before commit.
 
-    Coverage is not measured again: those steps ran no test, so the report
-    predates their edits. The agent gets up to ``local_precheck_attempts``
+    Coverage is not measured again: that step ran no test, so the report
+    predates its edits. The agent gets up to ``local_precheck_attempts``
     passes, and its edits stay uncommitted for ``commit``.
     """
 

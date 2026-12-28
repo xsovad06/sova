@@ -23,12 +23,12 @@ from sova.core.steps.create_pr import CreatePRStep
 from sova.core.steps.create_worktree import WorktreeStep
 from sova.core.steps.develop import DevelopStep
 from sova.core.steps.ensure_worktree import EnsureWorktreeStep
-from sova.core.steps.extract_memory import ExtractMemoryStep
 from sova.core.steps.fetch_task import FetchTaskStep
 from sova.core.steps.generate_tasks import GenerateTasksStep
 from sova.core.steps.handoff_to_reviewer import HandoffToReviewerStep
 from sova.core.steps.handoff_to_user import HandoffToUserStep
 from sova.core.steps.monitor_ci import MonitorCIStep
+from sova.core.steps.post_review_summary import PostReviewSummaryStep
 from sova.core.steps.push import PushStep
 from sova.core.steps.rearrange_commits import RearrangeCommitsStep
 from sova.core.steps.rebase import RebaseStep
@@ -36,9 +36,9 @@ from sova.core.steps.refresh_pr_body import RefreshPrBodyStep
 from sova.core.steps.research import ResearchStep
 from sova.core.steps.resolve_external_reviews import ResolveExternalReviewsStep
 from sova.core.steps.resolve_review_threads import ResolveReviewThreadsStep
+from sova.core.steps.revalidate import RevalidateStep
+from sova.core.steps.review import ReviewStep
 from sova.core.steps.scan_project import ScanProjectStep
-from sova.core.steps.self_review import SelfReviewStep
-from sova.core.steps.simplify import SimplifyStep
 from sova.core.steps.spec import SpecStep
 from sova.core.steps.sync import SyncStep
 from sova.core.steps.validate import ValidateStep
@@ -52,8 +52,8 @@ log = get_logger(component="core.steps")
 def get_developer_steps() -> list[BaseStep]:
     """Return the ordered step list for the Developer pipeline.
 
-    Ends with a handoff to the Reviewer agent (auto-spawned by the
-    dashboard's control service).
+    ``review`` runs the reviewer's own review on the local diff and ``address_review`` fixes what it found, both
+    before the first push, so the reviewer that the final handoff starts is a re-review.
     """
     return [
         SyncStep(),
@@ -62,19 +62,20 @@ def get_developer_steps() -> list[BaseStep]:
         CaptureBaselineStep(),
         DevelopStep(),
         CheckNewCodeStep(),
-        SimplifyStep(),
-        SelfReviewStep(),
         CheckNewCodeRulesStep(),
         CommitStep(),
         ValidateStep(),
+        ReviewStep(),
+        AddressReviewStep(),
+        RevalidateStep(),
         PushStep(),
         CreatePRStep(),
+        PostReviewSummaryStep(),
         WaitForExternalReviewsStep(),
         AddressExternalFindingsStep(),
         MonitorCIStep(),
         AddressSonarCloudFindingsStep(),
         ConfidenceScoreStep(),
-        ExtractMemoryStep(),
         HandoffToReviewerStep(),
     ]
 
@@ -101,7 +102,6 @@ def get_address_review_steps() -> list[BaseStep]:
         MonitorCIStep(),
         AddressSonarCloudFindingsStep(),
         ResolveExternalReviewsStep(),
-        ExtractMemoryStep(),
         HandoffToReviewerStep(),
     ]
 
@@ -109,14 +109,13 @@ def get_address_review_steps() -> list[BaseStep]:
 def get_researcher_steps() -> list[BaseStep]:
     """Return the ordered step list for the Researcher pipeline.
 
-    Fetches the task, runs interactive codebase research via the /research
-    command, and extracts learnings. No worktree or git operations.
+    Fetches the task, runs codebase research via the /research command, and writes the spec. No worktree or git
+    operations.
     """
     return [
         FetchTaskStep(),
         ResearchStep(),
         SpecStep(),
-        ExtractMemoryStep(),
     ]
 
 
@@ -141,7 +140,6 @@ def get_planner_steps() -> list[BaseStep]:
         ScanProjectStep(),
         GenerateTasksStep(),
         ValidateTasksStep(),
-        ExtractMemoryStep(),
     ]
 
 
@@ -166,12 +164,12 @@ STEP_REGISTRY: dict[str, type[BaseStep]] = {
         WorktreeStep,
         DevelopStep,
         EnsureWorktreeStep,
-        ExtractMemoryStep,
         FetchTaskStep,
         GenerateTasksStep,
         HandoffToReviewerStep,
         HandoffToUserStep,
         MonitorCIStep,
+        PostReviewSummaryStep,
         PushStep,
         RearrangeCommitsStep,
         RebaseStep,
@@ -179,9 +177,9 @@ STEP_REGISTRY: dict[str, type[BaseStep]] = {
         ResearchStep,
         ResolveExternalReviewsStep,
         ResolveReviewThreadsStep,
+        RevalidateStep,
+        ReviewStep,
         ScanProjectStep,
-        SelfReviewStep,
-        SimplifyStep,
         SpecStep,
         SyncStep,
         ValidateStep,
@@ -190,6 +188,13 @@ STEP_REGISTRY: dict[str, type[BaseStep]] = {
     )
 }
 
+# Steps a stored run or a ``pipelines.*`` setting may still name, with the step a run stopped at one continues after:
+# None is wherever its completed steps end, which is right for a step that did nothing.
+RETIRED_STEPS: dict[str, str | None] = {"simplify": "develop", "self_review": "develop", "extract_memory": None}
+
+# The pre-push review and the steps that work on its findings.
+_PRE_PUSH_REVIEW_STEPS = frozenset({"review", "address_review", "revalidate"})
+
 # Ordering constraints: (earlier_step, later_step). Both steps must be present
 # in the pipeline for the constraint to apply; violated constraints produce
 # non-fatal warnings from validate_pipeline().
@@ -197,11 +202,16 @@ _ORDERING_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("create_worktree", "develop"),
     ("develop", "check_new_code"),
     ("check_new_code", "commit"),
-    ("self_review", "check_new_code_rules"),
     ("check_new_code", "check_new_code_rules"),
     ("check_new_code_rules", "commit"),
+    ("commit", "review"),
+    ("review", "address_review"),
+    ("address_review", "revalidate"),
+    ("address_review", "push"),
+    ("revalidate", "push"),
     ("commit", "push"),
     ("push", "create_pr"),
+    ("create_pr", "post_review_summary"),
     ("push", "refresh_pr_body"),
     ("push", "resolve_review_threads"),
     ("monitor_ci", "address_sonarcloud_findings"),
@@ -236,7 +246,13 @@ def validate_pipeline(step_names: list[str]) -> list[str]:
             continue
         if step_names.index(earlier) > step_names.index(later):
             warnings.append(f"step '{earlier}' should come before '{later}'")
-    if "address_review" in step_names and "resolve_review_threads" not in step_names:
+    if "review" in step_names:
+        # The findings of a pre-push review need all three: without them it costs a review nobody acts on, or the
+        # reviewer after CI cannot tell what was already reviewed.
+        missing = [name for name in ("address_review", "revalidate", "post_review_summary") if name not in step_names]
+        if missing:
+            warnings.append(f"step 'review' without {', '.join(repr(name) for name in missing)}")
+    elif "address_review" in step_names and "resolve_review_threads" not in step_names:
         # An override persisted before the step existed: resolve_external_reviews falls back to posting the
         # sova-addressed marker (so the budget still counts the cycle), but only after CI, so a CI timeout
         # strands the threads and the marker.
@@ -248,13 +264,54 @@ def validate_pipeline(step_names: list[str]) -> list[str]:
     return warnings
 
 
+def without_retired_steps(step_names: list[str]) -> list[str]:
+    """*step_names* without the steps this version removed (``RETIRED_STEPS``)."""
+    return [name for name in step_names if name not in RETIRED_STEPS]
+
+
+def resumed_steps(
+    completed: frozenset[str],
+    resume_step: str,
+    step_names: tuple[str, ...],
+    *,
+    review_recorded: bool = True,
+    fixes_recorded: bool = True,
+) -> frozenset[str]:
+    """The *completed* steps a resumed run may skip in the pipeline *step_names*, given where it stopped.
+
+    A run stopped at a removed step that edited the code runs again from the step after the one it followed, since
+    what came next may have been checked before those edits. A run that completed ``push`` skips the pre-push review
+    with its fixes and second validation: the code it would review is on the PR's branch already. An attempted push
+    proves nothing. Before that push, a completed review whose record was lost (*review_recorded* is False: the run
+    was killed between storing the step and its findings) runs again, with the steps that depend on it. So does a
+    completed ``address_review`` whose decisions were lost the same way (*fixes_recorded* is False).
+    """
+    anchor = RETIRED_STEPS.get(resume_step)
+    if anchor in step_names:
+        completed -= set(step_names[step_names.index(anchor) + 1 :])
+    if "review" in step_names:
+        if "push" in completed:
+            completed |= _PRE_PUSH_REVIEW_STEPS
+        elif "review" in completed and not review_recorded:
+            log.warning("pipeline.review_record_lost", resume_step=resume_step)
+            completed -= _PRE_PUSH_REVIEW_STEPS
+        elif "address_review" in completed and not fixes_recorded:
+            log.warning("pipeline.review_decisions_lost", resume_step=resume_step)
+            completed -= _PRE_PUSH_REVIEW_STEPS - {"review"}
+    return completed
+
+
 def build_configured_pipeline(default_names: list[str], configured_names: list[str]) -> list[BaseStep]:
     """Build a pipeline from user-configured step names, falling back to defaults when empty.
 
-    Ordering warnings are logged (non-fatal); unknown step names raise via
+    Ordering warnings and a removed step's name are logged (non-fatal); unknown step names raise via
     build_pipeline().
     """
-    names = configured_names if configured_names else default_names
+    retired = [name for name in configured_names if name in RETIRED_STEPS]
+    if retired:
+        log.warning("pipeline.retired_steps_ignored", steps=retired)
+    # A list naming only removed steps is as good as unset: never an empty pipeline.
+    names = without_retired_steps(configured_names) or default_names
     for warning in validate_pipeline(names):
         log.warning("pipeline.ordering_warning", warning=warning)
     return build_pipeline(names)

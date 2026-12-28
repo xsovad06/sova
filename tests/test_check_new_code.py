@@ -270,7 +270,7 @@ class TestRenamedFiles:
 
 class TestCheckNewCodeRulesStep:
     async def test_rechecks_the_rules_without_measuring_coverage(self, repo: Path) -> None:
-        # The coverage gap is there, but this step runs after simplify and self_review: the report predates them.
+        # The coverage gap is there, but this step runs after another agent pass: the report predates its edits.
         _write_below_threshold(repo, extra=_NESTED_WITH)
 
         with patch(_DISPATCH, side_effect=_agent_edit(repo)) as dispatch, patch.object(ExecutionContext, "add_usage"):
@@ -281,14 +281,14 @@ class TestCheckNewCodeRulesStep:
         assert "python:S9154" in dispatch.await_args.args[1]
         assert result.summary == "1 local rule finding(s), 1 left; 1 fix pass(es)"
 
-    def test_sits_between_self_review_and_commit_in_the_developer_pipeline(self) -> None:
+    def test_is_the_last_pass_before_commit_in_the_developer_pipeline(self) -> None:
         from sova.config.models import PipelineDefinitions
         from sova.core.steps import get_developer_step_names, validate_pipeline
 
         for names in (get_developer_step_names(), PipelineDefinitions().developer):
-            assert names.index("self_review") < names.index("check_new_code_rules") < names.index("commit")
-            assert names.index("develop") < names.index("check_new_code") < names.index("simplify")
-        assert validate_pipeline(["self_review", "commit", "check_new_code_rules"]) == [
+            start = names.index("develop")
+            assert names[start : start + 4] == ["develop", "check_new_code", "check_new_code_rules", "commit"]
+        assert validate_pipeline(["commit", "check_new_code_rules"]) == [
             "step 'check_new_code_rules' should come before 'commit'"
         ]
 

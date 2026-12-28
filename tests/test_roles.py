@@ -15,6 +15,7 @@ from sova.adapters.base import Task, TaskState
 from sova.config.models import LdapConfig, ProjectConfig, RolesConfig
 from sova.core.context import ExecutionContext
 from sova.core.dag import DAGExecutor
+from sova.core.review.run import load_spec_sections
 from sova.core.state import TaskStatus
 from sova.core.workflow import WorkflowEngine
 from sova.db.models import TaskRun
@@ -742,7 +743,7 @@ class TestResearcherRole:
         role = ResearcherRole()
         steps = role.get_steps()
         names = [s.name for s in steps]
-        assert names == ["fetch_task", "research", "spec", "extract_memory"]
+        assert names == ["fetch_task", "research", "spec"]
 
     async def test_execute_sets_allowed_input_states_on_context(self, tmp_path: Path) -> None:
         from unittest.mock import patch
@@ -2149,7 +2150,7 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -2181,7 +2182,7 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -2219,7 +2220,7 @@ class TestReviewerRole:
             ),
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result) as mock_invoke,
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result) as mock_invoke,
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -2257,7 +2258,7 @@ class TestReviewerRole:
             ),
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result) as mock_invoke,
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result) as mock_invoke,
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -2295,7 +2296,7 @@ class TestReviewerRole:
             ),
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result) as mock_invoke,
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result) as mock_invoke,
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -2343,7 +2344,7 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -2380,7 +2381,7 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["x.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock) as mock_db_handoff,
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock) as mock_file_handoff,
         ):
@@ -2436,7 +2437,7 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -2469,7 +2470,7 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch(
                 "sova.roles.reviewer.write_handoff",
                 new_callable=AsyncMock,
@@ -2505,7 +2506,7 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch(
                 "sova.roles.reviewer.write_handoff_file",
@@ -2541,7 +2542,7 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["x.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
             patch(
@@ -2598,7 +2599,7 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value=real_diff),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["foo.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -2637,7 +2638,7 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -2691,7 +2692,7 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value=real_diff),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["foo.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -2743,7 +2744,7 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value=real_diff),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["foo.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -3011,7 +3012,7 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -3070,7 +3071,7 @@ class TestReviewerRole:
                 patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
                 patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["x.py"]),
                 patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-                patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=_capture_invoke),
+                patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=_capture_invoke),
                 patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
                 patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
             ):
@@ -3118,7 +3119,7 @@ class TestReviewerRole:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=_capture_invoke),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=_capture_invoke),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -4175,24 +4176,16 @@ class TestSpecAnchoredReview:
         assert findings[0].severity == 6
 
     def test_load_spec_sections_no_spec(self, tmp_path: Path) -> None:
-        from sova.roles.reviewer import ReviewerRole
-
         ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.IN_REVIEW, pr_number=99)
-        role = ReviewerRole()
-        result = role._load_spec_sections(ctx, _spec_review_task())
+        result = load_spec_sections(ctx, _spec_review_task())
         assert result is None
 
     def test_load_spec_sections_non_numeric_issue(self, tmp_path: Path) -> None:
-        from sova.roles.reviewer import ReviewerRole
-
         ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.IN_REVIEW, pr_number=99, issue_number="pr-42")
-        role = ReviewerRole()
-        result = role._load_spec_sections(ctx, _spec_review_task())
+        result = load_spec_sections(ctx, _spec_review_task())
         assert result is None
 
     def test_load_spec_sections_uses_working_dir(self, tmp_path: Path) -> None:
-        from sova.roles.reviewer import ReviewerRole
-
         # Create a spec in the working_dir
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -4207,9 +4200,8 @@ class TestSpecAnchoredReview:
             worktree_dir=tmp_path,
             project_dir=tmp_path / "nonexistent",
         )
-        role = ReviewerRole()
         task = _spec_review_task()
-        result = role._load_spec_sections(ctx, task)
+        result = load_spec_sections(ctx, task)
         assert result is not None
         assert "Solution" in result
         assert "Do X." in result["Solution"]
@@ -4217,7 +4209,6 @@ class TestSpecAnchoredReview:
     def test_load_spec_sections_stale_degrades_with_caveat(self, tmp_path: Path) -> None:
         """A spec whose **Issue revision** hash no longer matches the live issue is still used,
         with an explicit caveat note, instead of being dropped outright."""
-        from sova.roles.reviewer import ReviewerRole
 
         specs_dir = tmp_path / ".claude" / "specs"
         specs_dir.mkdir(parents=True)
@@ -4225,9 +4216,8 @@ class TestSpecAnchoredReview:
         spec_file.write_text("# Spec: Test issue\n**Issue revision**: deadbeef0000\n\n## Solution\nDo X.\n")
 
         ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.IN_REVIEW, pr_number=99)
-        role = ReviewerRole()
         task = _spec_review_task()
-        result = role._load_spec_sections(ctx, task)
+        result = load_spec_sections(ctx, task)
         assert result is not None
         assert "Do X." in result["Solution"]
         assert "Staleness Note" in result
@@ -4236,7 +4226,6 @@ class TestSpecAnchoredReview:
     def test_load_spec_sections_current_returns_sections(self, tmp_path: Path) -> None:
         """A spec whose **Issue revision** hash matches the live issue loads normally."""
         from sova.core.spec_utils import compute_issue_revision_hash
-        from sova.roles.reviewer import ReviewerRole
 
         task = _spec_review_task(body="Some body")
         digest = compute_issue_revision_hash(task.title, task.body)
@@ -4247,15 +4236,12 @@ class TestSpecAnchoredReview:
         spec_file.write_text(f"# Spec: Test issue\n**Issue revision**: {digest}\n\n## Solution\nDo X.\n")
 
         ctx = _make_ctx(tmp_path, role="reviewer", state=TaskState.IN_REVIEW, pr_number=99)
-        role = ReviewerRole()
-        result = role._load_spec_sections(ctx, task)
+        result = load_spec_sections(ctx, task)
         assert result is not None
         assert "Do X." in result["Solution"]
 
     def test_load_spec_sections_exception_returns_none(self, tmp_path: Path) -> None:
         from unittest.mock import patch
-
-        from sova.roles.reviewer import ReviewerRole
 
         ctx = _make_ctx(
             tmp_path,
@@ -4264,10 +4250,9 @@ class TestSpecAnchoredReview:
             pr_number=99,
             worktree_dir=tmp_path,
         )
-        role = ReviewerRole()
         task = _spec_review_task()
-        with patch("sova.roles.reviewer.find_spec_file", side_effect=OSError("disk error")):
-            result = role._load_spec_sections(ctx, task)
+        with patch("sova.core.review.run.find_spec_file", side_effect=OSError("disk error")):
+            result = load_spec_sections(ctx, task)
         assert result is None
 
     def test_compact_spec_ref_none(self) -> None:
@@ -4329,8 +4314,8 @@ class TestSpecAnchoredReview:
         import asyncio
 
         with (
-            patch.object(role, "_load_spec_sections", return_value=spec),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=_capture_invoke),
+            patch("sova.core.review.run.load_spec_sections", return_value=spec),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=_capture_invoke),
         ):
             asyncio.get_event_loop().run_until_complete(role._run_review(ctx, task, large_diff, ["a.py"]))
 
@@ -4343,7 +4328,7 @@ class TestSpecAnchoredReview:
     def test_run_review_attaches_repo_context_to_first_chunk_only(self, tmp_path: Path) -> None:
         """Repo context is background, not a finding source: it must reach the
         prompt on chunk 0 only, mirroring spec/addressed-findings treatment. This
-        covers the _execute -> _run_review -> _run_single_review -> _build_review_prompt
+        covers the _execute -> _run_review -> run_single_review -> _build_review_prompt
         wiring that per-function tests of _gather_repo_context/_build_review_prompt
         in isolation cannot: dropping `repo_context=` from any forwarding call site
         would leave this silently doing nothing."""
@@ -4373,7 +4358,7 @@ class TestSpecAnchoredReview:
 
         import asyncio
 
-        with patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=_capture_invoke):
+        with patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=_capture_invoke):
             asyncio.get_event_loop().run_until_complete(
                 role._run_review(ctx, task, large_diff, ["a.py"], repo_context="SENTINEL_REPO_CONTEXT")
             )
@@ -4412,7 +4397,7 @@ class TestSpecAnchoredReview:
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
-            patch.object(role, "_run_panel_review", new_callable=AsyncMock, return_value=ReviewResult()),
+            patch("sova.core.review.run.run_panel", new_callable=AsyncMock, return_value=ReviewResult()),
             patch.object(role, "_gather_repo_context", new_callable=AsyncMock) as mock_gather,
         ):
             result = await role.execute(ctx)
@@ -6929,7 +6914,7 @@ class TestReviewerLLMReview:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff content"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["foo.py", "bar.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -6959,7 +6944,7 @@ class TestReviewerLLMReview:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -6985,7 +6970,7 @@ class TestReviewerLLMReview:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=RuntimeError("LLM unavailable")),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=RuntimeError("LLM unavailable")),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -7029,7 +7014,7 @@ class TestReviewerLLMReview:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value=large_diff),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py", "b.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, side_effect=side) as mock_invoke,
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, side_effect=side) as mock_invoke,
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -7059,7 +7044,7 @@ class TestReviewerLLMReview:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["x.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock) as mock_db_handoff,
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock) as mock_file_handoff,
         ):
@@ -7099,7 +7084,7 @@ class TestReviewerLLMReview:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["x.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock) as mock_db_handoff,
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock) as mock_file_handoff,
         ):
@@ -7136,7 +7121,7 @@ class TestReviewerLLMReview:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["x.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock) as mock_db_handoff,
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock) as mock_file_handoff,
         ):
@@ -7175,7 +7160,7 @@ class TestReviewerLLMReview:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["x.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock) as mock_file_handoff,
         ):
@@ -7204,7 +7189,7 @@ class TestReviewerLLMReview:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["x.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock) as mock_db_handoff,
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock) as mock_file_handoff,
         ):
@@ -7279,7 +7264,7 @@ class TestReviewerLLMReview:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
@@ -7321,7 +7306,7 @@ class TestReviewerLLMReview:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
             patch("sova.roles.reviewer.get_session", side_effect=OSError("DB connection refused")),
@@ -7369,7 +7354,7 @@ class TestReviewerLLMReview:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
             patch("sova.roles.reviewer.read_handoff_file", return_value=None),
@@ -7542,7 +7527,7 @@ class TestReviewerParsing:
 
         from sova.roles.reviewer import _parse_findings
 
-        with patch("sova.roles._review_comments.log") as mock_log:
+        with patch("sova.core.review.comments.log") as mock_log:
             _parse_findings("not json at all")
             mock_log.warning.assert_called_once()
             assert mock_log.warning.call_args[0][0] == "parse_findings.failed"
@@ -7553,7 +7538,7 @@ class TestReviewerParsing:
 
         from sova.roles.reviewer import _parse_findings
 
-        with patch("sova.roles._review_comments.log") as mock_log:
+        with patch("sova.core.review.comments.log") as mock_log:
             _parse_findings("prefix {invalid json} suffix")
             mock_log.warning.assert_called_once()
             assert mock_log.warning.call_args[0][0] == "parse_findings.failed"
@@ -8026,7 +8011,7 @@ class TestReviewerExceptionPaths:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc123"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock) as mock_db_handoff,
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock) as mock_file_handoff,
         ):
@@ -8074,7 +8059,7 @@ class TestReviewerExceptionPaths:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc1234"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock) as mock_db_handoff,
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock) as mock_file_handoff,
         ):
@@ -8111,7 +8096,7 @@ class TestReviewerExceptionPaths:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc1234"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
         ):
             result = await ReviewerRole().execute(ctx)
@@ -8136,7 +8121,7 @@ class TestReviewerExceptionPaths:
         """A post that failed client-side after GitHub stored it is not posted a second time."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
-        from sova.roles._review_comments import ReviewResult
+        from sova.core.review.comments import ReviewResult
         from sova.roles.reviewer import ReviewerRole
 
         adapter = _mock_adapter(TaskState.IN_REVIEW)
@@ -8184,7 +8169,7 @@ class TestReviewerExceptionPaths:
             patch("sova.roles.reviewer.get_pr_diff", new_callable=AsyncMock, return_value="diff"),
             patch("sova.roles.reviewer.get_pr_files", new_callable=AsyncMock, return_value=["a.py"]),
             patch("sova.roles.reviewer.get_pr_head_sha", new_callable=AsyncMock, return_value="abc1234"),
-            patch("sova.roles.reviewer.invoke", new_callable=AsyncMock, return_value=llm_result),
+            patch("sova.core.review.run.invoke", new_callable=AsyncMock, return_value=llm_result),
             patch("sova.roles.reviewer.write_handoff", new_callable=AsyncMock),
             patch("sova.roles.reviewer.write_handoff_file", new_callable=MagicMock),
         ):
