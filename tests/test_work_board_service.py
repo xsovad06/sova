@@ -15,7 +15,10 @@ from sova.adapters.base import Task, TaskState
 from sova.adapters.priority import Priority
 from sova.dashboard.services import work_board_service as board
 from sova.dashboard.services.work_item_service import rank_graph_entries
+from sova.runs.validation import check_developer_state
 from sova.supervisor.dependency_graph import DependencyGraph
+from sova.supervisor.suitability import SuitabilityMode, assess_suitability
+from sova.work.state import WorkItemState, get_actions
 
 PROJECT = Path("/tmp/board-test-project")
 
@@ -1279,6 +1282,190 @@ class TestStartAction:
             result = await board.build_board(PROJECT)
 
         assert result["review"][0]["start"] is None
+
+
+# One (labels, body) per way an issue reaches a suitability mode; #99 is the open issue a dependency names.
+_MODE_CASES = [
+    pytest.param(SuitabilityMode.EPIC, ("type: epic",), "", id="epic"),
+    pytest.param(SuitabilityMode.HUMAN, ("agent:human-only",), "", id="human"),
+    pytest.param(SuitabilityMode.BLOCKED, ("agent:on-hold",), "", id="on-hold"),
+    pytest.param(SuitabilityMode.BLOCKED, ("agent:ready",), "## Dependencies\n- #99\n", id="open-dependency"),
+    pytest.param(SuitabilityMode.INTERACTIVE, ("agent:interactive-recommended",), "", id="interactive"),
+    pytest.param(SuitabilityMode.AUTONOMOUS, ("agent:ready",), "", id="autonomous"),
+    pytest.param(SuitabilityMode.UNCLASSIFIED, (), "", id="unclassified"),
+]
+
+
+def _action_item(number: int, state: str, mode: str, *, pr_number: int | None = None) -> dict:
+    """A work item carrying the actions its state really offers."""
+    primary, secondary = get_actions(WorkItemState(state), issue_number=str(number), pr_number=pr_number)
+    item = _item(number, state, mode=mode, pr_number=pr_number)
+    item.update(primary_action=primary, secondary_actions=secondary)
+    return item
+
+
+def _entry(result: dict, number: int) -> dict:
+    return next(e for column in COLUMNS for e in result[column] if e["number"] == number)
+
+
+def _launches(entry: dict) -> set[str]:
+    actions = [*entry["actions"], *([entry["start"]] if entry["start"] else [])]
+    return {a["handler_args"]["role"] for a in actions if a["handler"] == "start_agent"}
+
+
+class TestLaunchesByMode:
+    @pytest.mark.parametrize(("mode", "labels", "body"), _MODE_CASES)
+    @pytest.mark.parametrize("state", [TaskState.TRIAGED, TaskState.RESEARCHED])
+    async def test_the_board_offers_the_launches_the_graph_offers(
+        self, mode: SuitabilityMode, labels: tuple[str, ...], body: str, state: TaskState
+    ) -> None:
+        tasks = [_task(1, state=state, labels=labels, body=body), _task(99, state=TaskState.BACKLOG, labels=())]
+        graph = DependencyGraph(tasks)
+        assert assess_suitability(tasks[0], graph).mode == mode
+        node = next(n for n in graph.to_dict()["nodes"] if n["id"] == 1)
+        offered_by_graph = {a["role"] for a in node["available_actions"] if "role" in a}
+        with _sources(items=[_action_item(1, state.value, mode.value)], tasks=tasks):
+            result = await board.build_board(PROJECT)
+
+        assert _launches(_entry(result, 1)) == offered_by_graph
+
+    @pytest.mark.parametrize("mode", ["blocked", "interactive"])
+    async def test_triage_and_pr_actions_are_not_first_starts(self, mode: str) -> None:
+        items = [
+            _action_item(1, "backlog", mode),
+            _action_item(2, "pr_sova_changes", mode, pr_number=20),
+        ]
+        with _sources(items=items, tasks=[_task(1, state=TaskState.BACKLOG), _task(2)]):
+            result = await board.build_board(PROJECT)
+
+        assert _launches(_entry(result, 1)) == {"triage"}
+        assert [a["id"] for a in _entry(result, 2)["actions"]] == ["address_review", "review_pr", "integrate"]
+
+    @pytest.mark.parametrize(
+        ("state", "role", "pr_number", "allowed"),
+        [
+            pytest.param("triaged", "developer", None, False, id="developer-on-triaged"),
+            pytest.param("human_only", "developer", None, False, id="developer-on-human-only"),
+            pytest.param("researched", "developer", None, True, id="developer-on-researched"),
+            pytest.param("in_progress", "developer", None, True, id="developer-on-in-progress"),
+            pytest.param("triaged", "developer", 20, True, id="developer-on-a-pr"),
+            pytest.param("triaged", None, None, False, id="no-role-recorded-reads-as-developer"),
+            pytest.param("triaged", "researcher", None, True, id="researcher-on-triaged"),
+            pytest.param("researched", "researcher", None, False, id="researcher-on-researched"),
+            pytest.param("researched", "researcher", 20, False, id="a-pr-does-not-open-the-researchers-gate"),
+            pytest.param("in_progress", "reviewer", None, False, id="reviewer-without-a-pr"),
+            pytest.param("in_progress", "reviewer", 20, True, id="reviewer-on-a-pr"),
+            pytest.param("triaged", "planner", None, True, id="a-role-with-no-state-gate"),
+            pytest.param("triaged", "docs-writer", None, True, id="a-custom-role-decides-at-its-own-start"),
+            pytest.param("in_progress", "command:develop", None, False, id="a-slash-command-is-no-agent-role"),
+            pytest.param("in_progress", "supervisor:rebase", None, False, id="a-rebase-is-no-agent-role"),
+        ],
+    )
+    async def test_a_failed_run_says_whether_the_state_accepts_its_role_again(
+        self, state: str, role: str | None, pr_number: int | None, allowed: bool
+    ) -> None:
+        item = _action_item(1, state, "interactive", pr_number=pr_number)
+        item["last_run"] = {"id": 5, "role": role, "status": "failed"}
+        with _sources(items=[item], tasks=[_task(1)]):
+            [entry] = (await board.build_board(PROJECT))["needs"]
+
+        assert (entry["kind"], entry["retry_allowed"]) == ("failed_run", allowed)
+
+    async def test_only_a_failed_run_carries_the_retry_flag(self) -> None:
+        with _sources(items=[_action_item(1, "pr_ready_to_merge", "autonomous", pr_number=20)], tasks=[_task(1)]):
+            [entry] = (await board.build_board(PROJECT))["needs"]
+
+        assert entry["kind"] == "merge"
+        assert "retry_allowed" not in entry
+
+    @pytest.mark.parametrize("state", list(TaskState))
+    async def test_the_developer_flag_agrees_with_the_start_routes_own_check(self, state: TaskState) -> None:
+        refusal = await check_developer_state("1", PROJECT, role="developer", task=_task(1, state=state))
+
+        assert board._retry_allowed({"state": state.value}, "developer") is (refusal is None)
+
+    async def test_a_queued_issue_the_work_items_lack_and_a_search_result_follow_the_rule(self) -> None:
+        tasks = [_task(1, labels=("agent:on-hold",))]
+        with _sources(tasks=tasks, queue=[1]):
+            queued = _entry(await board.build_board(PROJECT), 1)
+            [found] = (await board.search_issues(PROJECT, "1"))["results"]
+
+        assert queued["start"] is None
+        assert (found["start"], found["actions"]) == (None, [])
+        assert found["mode"] == "blocked", "the page can say why it offers no run"
+        assert "session_command" not in queued
+        assert "session_command" not in found
+
+    @pytest.mark.parametrize(
+        ("jira_key", "named"), [pytest.param("", "1", id="github"), pytest.param("ARVAC-1", "ARVAC-1", id="jira")]
+    )
+    async def test_an_interactive_issue_off_the_work_items_gets_the_session_command(
+        self, jira_key: str, named: str
+    ) -> None:
+        tasks = [_task(1, labels=("agent:interactive-recommended",), jira_key=jira_key)]
+        with _sources(tasks=tasks, queue=[1]):
+            queued = _entry(await board.build_board(PROJECT), 1)
+            [found] = (await board.search_issues(PROJECT, "1"))["results"]
+
+        command = f'claude "/develop-full {named}"'
+        assert (queued["mode"], queued["start"], queued["session_command"]) == ("interactive", None, command)
+        assert (found["start"], found["session_command"]) == (None, command)
+
+    async def test_an_idle_interactive_queued_issue_off_the_work_items_gets_the_session_command(self) -> None:
+        tasks = [_task(1, state=TaskState.IN_PROGRESS, labels=("agent:interactive-recommended",))]
+        with _sources(tasks=tasks, queue=[1]):
+            [entry] = (await board.build_board(PROJECT))["running"]
+
+        assert (entry["start"], entry["session_command"]) == (None, 'claude "/develop-full 1"')
+
+    async def test_a_launch_that_stays_brings_no_session_command(self) -> None:
+        tasks = [_task(1, state=TaskState.BACKLOG, labels=("agent:interactive-recommended",))]
+        with _sources(tasks=tasks, queue=[1]):
+            queued = _entry(await board.build_board(PROJECT), 1)
+            [found] = (await board.search_issues(PROJECT, "1"))["results"]
+
+        for entry in (queued, found):
+            assert entry["start"]["handler_args"]["role"] == "triage"
+            assert "session_command" not in entry
+
+    async def test_a_hidden_interactive_work_item_gets_the_session_command(self) -> None:
+        items = [_action_item(1, "triaged", "interactive")]
+        with _sources(items=items, tasks=[_task(1)], hidden=[1]):
+            [entry] = (await board.build_board(PROJECT))["hidden"]
+
+        assert (entry["start"], entry["session_command"]) == (None, 'claude "/develop-full 1"')
+
+    async def test_a_queued_interactive_work_item_is_yours_with_the_session_command(self) -> None:
+        items = [_action_item(1, "triaged", "interactive")]
+        with _sources(items=items, tasks=[_task(1)], queue=[1]):
+            result = await board.build_board(PROJECT)
+
+        assert result["queued"] == []
+        assert result["yours"][0]["session_command"] == 'claude "/develop-full 1"'
+
+    async def test_a_jira_work_item_is_named_by_its_full_key(self) -> None:
+        item = _action_item(1, "triaged", "interactive")
+        item["jira_key"] = "ARVAC-1"
+        with _sources(items=[item], tasks=[_task(1, jira_key="ARVAC-1")]):
+            [entry] = (await board.build_board(PROJECT))["yours"]
+
+        assert entry["session_command"] == 'claude "/develop-full ARVAC-1"'
+
+    @pytest.mark.parametrize("state", [s for s in WorkItemState if s.value.startswith("pr_")])
+    async def test_every_pr_state_keeps_its_actions_in_every_mode(self, state: WorkItemState) -> None:
+        offered = []
+        for mode in ("autonomous", "blocked", "interactive"):
+            with _sources(items=[_action_item(1, state.value, mode, pr_number=20)], tasks=[_task(1)]):
+                offered.append(_entry(await board.build_board(PROJECT), 1)["actions"])
+
+        assert offered[0] == offered[1] == offered[2]
+
+    @pytest.mark.parametrize(("mode", "allowed"), [("autonomous", True), ("blocked", False), ("interactive", False)])
+    async def test_a_spec_card_says_whether_approval_may_start_the_developer(self, mode: str, allowed: bool) -> None:
+        with _sources(items=[_action_item(1, "spec_review", mode)], tasks=[_task(1)]):
+            entry = _entry(await board.build_board(PROJECT), 1)
+
+        assert (entry["kind"], entry["approve_allowed"]) == ("spec", allowed)
 
 
 class TestSearchIssues:

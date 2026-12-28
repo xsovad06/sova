@@ -449,6 +449,10 @@ function _startBtn(entry, variant, suffix, off) {
   return _btn(variant, entry.start.label + (suffix || ''), 'work-start', [entry.number, role, entry.owner || ''], Object.assign({ icon: 'play' }, off));
 }
 
+function _copyCommandBtn(entry, off) {
+  return _btn('', 'Copy session command', 'work-copy-command', [entry.number, entry.session_command], off);
+}
+
 // What a server action does, as `handler:command` or `handler:role`: how the drawer leaves out an action a
 // card button already offers, without the page knowing which state offers which action.
 export function actionSignature(action) {
@@ -598,17 +602,18 @@ export function cardParts(entry, stage) {
       if (integrate) buttons = _btn('success', 'Integrate', 'work-run-action', [n, integrate], Object.assign({ icon: 'check' }, off));
       else if (entry.pr_number) buttons = _btn('success', 'Integrate', 'work-integrate', [n, entry.pr_number], Object.assign({ icon: 'check' }, off));
     } else if (entry.kind === 'spec') {
-      if (entry.run_id) buttons = _btn('success', 'Approve and start', 'work-approve', [entry.run_id, n], Object.assign({ icon: 'check' }, off));
+      if (entry.run_id && entry.approve_allowed !== false) buttons = _btn('success', 'Approve and start', 'work-approve', [entry.run_id, n], Object.assign({ icon: 'check' }, off));
       if (n != null) buttons += '<a class="sova-btn text-gray-400 hover:text-gray-200 hover:bg-surface-hover" href="' + escapeHtml(pageUrl('/spec/' + n)) + '" data-action="stop">Read spec</a>';
     } else if (entry.kind === 'failed_run') {
       // When the issue's stage calls for another agent than the one that failed (a developer refused on a triaged
-      // issue), that agent is the way on, and retrying the failed one would only be refused again.
+      // issue), that agent is the way on, and retrying the failed one would only be refused again. With that agent
+      // withheld, Retry shows only where the server says the issue's state accepts it (`retry_allowed`).
       var failedRole = entry.role || 'developer';
       var nextRole = _startRole(entry);
       if (nextRole && nextRole !== failedRole) {
         covers = ['start_agent:' + failedRole, actionSignature(entry.start)];
         buttons = _startBtn(entry, 'primary', '', off);
-      } else {
+      } else if (entry.retry_allowed) {
         covers = ['start_agent:' + failedRole];
         buttons = _btn('warning', 'Retry', 'work-retry', [n, failedRole, entry.pr_number || null], Object.assign({ icon: 'play' }, off));
       }
@@ -619,9 +624,7 @@ export function cardParts(entry, stage) {
     covers = ['start_agent:triage'];
     body = _chips([entry.reason ? _notePill(source + entry.reason, 'bg-accent-purple/15 text-accent-purple') : '', statePill(entry), _age(entry)]) +
       _prStrip(entry);
-    if (entry.session_command) {
-      buttons = _btn('', 'Copy session command', 'work-copy-command', [n, entry.session_command], {});
-    } else if (entry.mode === 'unclassified') {
+    if (!entry.session_command && entry.mode === 'unclassified') {
       buttons = _btn('primary', 'Triage', 'work-triage', [n], Object.assign({ icon: 'play' }, off));
     }
   } else if (stage === 'done') {
@@ -631,6 +634,8 @@ export function cardParts(entry, stage) {
     body = _chips([statePill(entry), _age(entry)]);
     buttons = _btn('', 'Unhide', 'work-unhide', [n], off);
   }
+  // Drawn wherever the server sends one, in any stage or none (a search result).
+  if (entry.session_command) buttons += _copyCommandBtn(entry, off);
   // Another login owns it (#1594): the card says so and keeps its buttons, since a button runs as this install's
   // own account whoever opened the PR. Only automatic work leaves such an item alone.
   if (entry.owner && stage !== 'running' && stage !== 'hidden') body = ownerLine(entry.owner) + body;

@@ -41,7 +41,8 @@ from sova.dashboard.services.work_item_service import (
 )
 from sova.db.session import get_session
 from sova.git.pr import list_merged_prs_since
-from sova.supervisor.dependency_graph import GRAPH_CACHE_TTL
+from sova.roles.dispatcher import BUILTIN_ROLE_NAMES, get_role
+from sova.supervisor.dependency_graph import GRAPH_CACHE_TTL, withholds_launch
 from sova.supervisor.labels import is_epic
 from sova.supervisor.queue_maintenance import prune_closed
 from sova.supervisor.suitability import assess_suitability, unblock_count, unsatisfied_dependencies
@@ -332,7 +333,35 @@ def _item_entry(item: dict, stage: WorkStage) -> dict:
         priority=item.get("issue_priority", ""),
     )
     entry.update(_item_extras(item))
+    _withhold_with_command(entry, _item_mode(item), stage)
     return entry
+
+
+def _is_withheld(action: dict, mode: str | None) -> bool:
+    args = action.get("handler_args") or {}
+    # A start that names a PR works on that PR, so it is not a first start.
+    if action.get("handler") != "start_agent" or "pr" in args:
+        return False
+    return withholds_launch(mode, args.get("role"))
+
+
+def _withhold_launches(entry: dict, mode: str | None) -> None:
+    """Drop the first-start launches *mode* withholds from an entry's ``start`` and ``actions``."""
+    if entry["start"] and _is_withheld(entry["start"], mode):
+        entry["start"] = None
+    if "actions" in entry:
+        entry["actions"] = [a for a in entry["actions"] if not _is_withheld(a, mode)]
+
+
+def _withhold_with_command(entry: dict, mode: str | None, stage: WorkStage | None) -> None:
+    """Withhold *mode*'s launches and, where that removes ``start``, put the session command in its place.
+
+    A Running entry gets none here: only an idle one offers the command (``_stage_details()``).
+    """
+    had_start = entry["start"]
+    _withhold_launches(entry, mode)
+    if had_start and not entry["start"] and stage is not WorkStage.RUNNING:
+        entry.update(_session_command(mode, entry["number"], entry.get("jira_key") or ""))
 
 
 def _item_extras(item: dict) -> dict:
@@ -434,7 +463,9 @@ def _fallback_entry(number: int, graph: DependencyGraph | None, stage: WorkStage
     entry = _issue_entry(
         number, title=task.title, url=task.url, stage=stage, state=task.state.value, priority=task.priority.value
     )
-    entry.update(assignees=list(task.assignees), jira_key=task.metadata.get("key", ""))
+    mode = assess_suitability(task, graph).mode.value
+    entry.update(assignees=list(task.assignees), jira_key=task.metadata.get("key", ""), mode=mode)
+    _withhold_with_command(entry, mode, stage)
     return entry
 
 
@@ -556,6 +587,18 @@ def _reason_for_needs(state: str) -> tuple[str, str]:
     return "failed_run", "Last run failed"
 
 
+def _retry_allowed(item: dict, role: str) -> bool:
+    """Whether a new run of *role* passes the state gate a start applies, so a card never offers a refused Retry."""
+    if ":" in role:
+        return False  # "command:..." and "supervisor:..." runs are no agent role: the start route refuses the name
+    if role not in BUILTIN_ROLE_NAMES:
+        return True  # a custom role's states are in the database: its own start decides
+    if item.get("pr_number") and role in ("developer", "reviewer"):
+        return True  # a run on an open PR addresses or reviews it, whatever state the issue is in
+    accepted = get_role(role).allowed_input_states
+    return not accepted or item.get("state") in accepted
+
+
 def _reason_for_yours(item: dict) -> dict:
     """The label or local record that put an issue in the user's own work, as the classifier reported it."""
     mode = _item_mode(item) or ""
@@ -568,9 +611,18 @@ def _reason_for_yours(item: dict) -> dict:
     return {"reason": mode, "reason_source": "suitability"}
 
 
-def _session_command(item: dict) -> str:
-    """The command that opens an interactive session on the issue: the full workflow, with a person in it."""
-    return f'claude "/develop-full {item.get("issue_number", "")}"'
+def _session_command(mode: str | None, number: int | str | None, jira_key: str = "") -> dict:
+    """An interactive issue's ``session_command`` (the full workflow with a person in it), else nothing to add.
+
+    A Jira issue is named by its full key: a bare number would be read as a GitHub issue of the terminal's repository.
+    """
+    if mode != "interactive":
+        return {}
+    return {"session_command": f'claude "/develop-full {jira_key or number}"'}
+
+
+def _item_session_command(item: dict) -> dict:
+    return _session_command(_item_mode(item), item.get("issue_number", ""), item.get("jira_key") or "")
 
 
 def _running_details(item: dict, runs: dict[str, dict]) -> dict:
@@ -1252,27 +1304,37 @@ class _Classified:
     entries: dict[int, dict] = field(default_factory=dict)
 
 
+def _needs_details(item: dict) -> dict:
+    kind, reason = _reason_for_needs(item.get("state", ""))
+    last_run = item.get("last_run") or {}
+    details = {
+        "kind": kind,
+        "reason": reason,
+        "pr_number": item.get("pr_number"),
+        "run_id": last_run.get("id"),
+        "role": last_run.get("role"),
+    }
+    if kind == "failed_run":
+        details["retry_allowed"] = _retry_allowed(item, last_run.get("role") or "developer")
+    if kind == "spec":
+        details["approve_allowed"] = not withholds_launch(_item_mode(item), "developer")
+    # The kinds whose next step is an agent run rather than a PR or label decision.
+    return {**details, **_item_session_command(item)} if kind in ("spec", "failed_run") else details
+
+
 def _stage_details(item: dict, stage: WorkStage, runs: dict[str, dict]) -> dict:
     """The fields a column adds to an item's entry (``running``, ``review``, ``needs``, ``yours``, ``blocked``)."""
     if stage is WorkStage.RUNNING:
-        return _running_details(item, runs)
+        details = _running_details(item, runs)
+        # In progress with no agent on it: the state's Resume is withheld from an interactive issue.
+        idle = item.get("state") == WorkItemState.IN_PROGRESS and not details["run_id"]
+        return {**details, **_item_session_command(item)} if idle else details
     if stage is WorkStage.REVIEW:
         return _review_details(item)
     if stage is WorkStage.NEEDS:
-        kind, reason = _reason_for_needs(item.get("state", ""))
-        last_run = item.get("last_run") or {}
-        return {
-            "kind": kind,
-            "reason": reason,
-            "pr_number": item.get("pr_number"),
-            "run_id": last_run.get("id"),
-            "role": last_run.get("role"),
-        }
+        return _needs_details(item)
     if stage is WorkStage.YOURS:
-        details = _reason_for_yours(item)
-        if _item_mode(item) == "interactive":
-            details["session_command"] = _session_command(item)
-        return details
+        return {**_reason_for_yours(item), **_item_session_command(item)}
     if stage is WorkStage.BLOCKED:
         return {"blocked_by": (item.get("suitability") or {}).get("blocked_by", [])}
     return {}
@@ -1320,7 +1382,13 @@ def _classify_queue_fallbacks(
             state, None, None, queued=True, active_run=bool(active and active.get("status") == "running")
         )
         entry = _fallback_entry(issue, graph, stage)
-        entry.update(_stage_details({"issue_number": issue, "state": state}, stage, runs))
+        item = {
+            "issue_number": issue,
+            "state": state,
+            "suitability": {"mode": entry.get("mode")},
+            "jira_key": entry.get("jira_key"),
+        }
+        entry.update(_stage_details(item, stage, runs))
         board.stage_of[issue] = stage
         board.entries[issue] = entry
         if stage is not WorkStage.DONE:
@@ -1376,9 +1444,9 @@ async def search_issues(project_dir: Path | None, query: str, limit: int = SEARC
     Exact Jira keys and numbers (``1418`` or ``#1418``) rank first. A number also matches issues starting with those
     digits. Words match titles holding every word, ignoring case. Newest first within each kind of match. Each entry
     has the board entry's fields except ``stage`` (``start`` included, so the drawer can offer the run the issue's
-    state calls for, and ``None`` for an epic or human issue, as on the board), plus its relations and
-    milestone. Reads the dependency graph the board uses, which lists every open issue, so a search makes no
-    tracker call of its own; a graph failure raises, like the board's.
+    state calls for, and ``None`` where the issue's ``mode`` withholds it), plus its relations and milestone. Reads
+    the dependency graph the board uses, which lists every open issue, so a search makes no tracker call of its own;
+    a graph failure raises, like the board's.
     """
     q = query.strip().lstrip("#").strip().lower()
     if not q:
@@ -1410,9 +1478,11 @@ async def search_issues(project_dir: Path | None, query: str, limit: int = SEARC
         # run status all count), so a search result carries no stage: the board's own columns are the authority.
         entry.pop("stage", None)
         entry["jira_key"] = task.metadata.get("key", "")
-        if assess_suitability(task, graph).mode.value in _NO_START_MODES:
+        mode = entry["mode"] = assess_suitability(task, graph).mode.value
+        if mode in _NO_START_MODES:
             entry["start"] = None
         entry["actions"] = [entry["start"]] if entry["start"] else []
+        _withhold_with_command(entry, mode, None)
         entry.update(_relations(number, graph, open_nodes))
         results.append(entry)
     return {"results": results, "more": max(0, len(scored) - limit)}

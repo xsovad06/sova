@@ -28,7 +28,7 @@ from sova.adapters.priority import Priority
 from sova.config.models import ProjectConfig
 from sova.dashboard.services import action_registry, work_board_service
 from sova.supervisor.dependency_graph import DependencyGraph
-from sova.work.state import WorkItemState, WorkStage, stage_color, stage_label
+from sova.work.state import WorkItemState, WorkStage, get_actions, stage_color, stage_label
 from tests.conftest import DASHBOARD_DIR, csrf_request_headers
 from tests.core_js import NODE_CORE_JS_READER
 
@@ -894,9 +894,12 @@ if (scenario === 'start-no-slot') {
   out.nextTriaged = board.cardParts({ number: 1418, rank: 1, start: research }, 'next');
   out.nextNoStart = board.cardParts({ number: 7, rank: 2, start: null }, 'next');
   out.queuedResearched = board.cardParts({ number: 1418, start: develop }, 'queued');
-  const failed = (next) => ({ number: 1418, kind: 'failed_run', role: 'developer', run_id: 5, start: next });
-  out.failedRefused = board.cardParts(failed(research), 'needs');
-  out.failedSame = board.cardParts(failed(develop), 'needs');
+  const failed = (next, retry) => ({ number: 1418, kind: 'failed_run', role: 'developer', run_id: 5, start: next,
+    retry_allowed: retry });
+  out.failedRefused = board.cardParts(failed(research, false), 'needs');
+  out.failedSame = board.cardParts(failed(develop, true), 'needs');
+  out.failedWithheld = board.cardParts(failed(null, false), 'needs');
+  out.failedWithheldAccepted = board.cardParts(failed(null, true), 'needs');
   const stale = { number: 1029, kind: 'stale_label', reason: 'PR no longer open, issue still labeled in review' };
   out.longReason = board.cardParts(stale, 'needs').body;
   out.rebaseRunning = board.cardParts({ number: 1066, role: 'supervisor:rebase', run_id: 7 }, 'running').buttons;
@@ -918,6 +921,12 @@ if (scenario === 'start-no-slot') {
   out.failedWithFix = board.cardParts({ number: 1066 }, 'review').buttons;
   out.otherCard = board.cardParts({ number: 7, rank: 2, start: null }, 'next').buttons;
   globalThis.actionStateFor = () => '';
+  // The copy action shares the card's action key, so a copy during a pending start would overwrite its status.
+  const session = { number: 7, kind: 'failed_run', retry_allowed: true, session_command: 'claude "/develop-full 7"' };
+  out.copyIdle = board.cardParts(session, 'needs').buttons;
+  globalThis.actionIsRunning = () => true;
+  out.copyPending = board.cardParts(session, 'needs').buttons;
+  globalThis.actionIsRunning = () => false;
   // A page link takes the hub prefix from pageUrl() (core/api.js) at render time, so a slug set after load counts.
   out.specLinkSingle = board.cardParts({ number: 1620, kind: 'spec' }, 'needs').buttons;
   window.SOVA_PROJECT_SLUG = 'proj-1';
@@ -1387,6 +1396,27 @@ if (scenario === 'start-no-slot') {
   serve('Third title');
   await board.loadBoard();
   out.idleRedrawn = html.includes('Third title');
+} else if (scenario === 'drawer-modes') {
+  // Each issue's drawer over a board payload the real service built.
+  let html = '';
+  const drawerEl = panelStub();
+  Object.defineProperty(drawerEl, 'innerHTML', { get: () => html, set(v) { html = v; } });
+  const els = {
+    'work-board': { innerHTML: '', scrollLeft: 0, contains: () => false, querySelectorAll: () => [] },
+    'work-drawer': drawerEl,
+    'work-board-error': { textContent: '', classList: { toggle() {} } },
+  };
+  document.getElementById = (id) => els[id] || null;
+  routes = { 'GET /api/work/board': [200, JSON.parse(process.env.BOARD_JSON)] };
+  const selection = await work('selection');
+  const board = await work('board');
+  const drawer = await work('drawer');
+  drawer.init();
+  await board.loadBoard();
+  for (const number of JSON.parse(process.env.NUMBERS)) {
+    selection.select(number);
+    out[number] = html;
+  }
 } else if (scenario === 'drawer-close') {
   // The drawer is a shared side panel: its outside-click rules are the panel's, with the drawer's keepOpen list.
   const drawerEl = panelStub({ contains: (t) => !!(t && t.inDrawer) });
@@ -2436,6 +2466,15 @@ class TestStartRunsTheAgentTheStageNeeds:
         assert triaged["covers"] == ["start_agent:researcher"]
         assert "Develop now</button>" in out["queuedResearched"]["buttons"]
 
+    def test_the_copy_button_is_disabled_while_the_card_has_a_pending_action(self, tmp_path: Path) -> None:
+        out = _run_node(tmp_path, "card-start")
+
+        def copy_tag(buttons: str) -> str:
+            return buttons[: buttons.index("Copy session command")].rsplit("<button", 1)[1]
+
+        assert " disabled" not in copy_tag(out["copyIdle"])
+        assert " disabled" in copy_tag(out["copyPending"])
+
     def test_a_failed_action_with_a_fix_shows_its_button(self, tmp_path: Path) -> None:
         """A failed rebase's card offers the action that fixes it, and only that card does."""
         out = _run_node(tmp_path, "card-start")
@@ -2464,6 +2503,16 @@ class TestStartRunsTheAgentTheStageNeeds:
 
         assert "Retry</button>" in out["failedSame"]["buttons"]
         assert "work-start" not in out["failedSame"]["buttons"]
+
+    def test_with_the_right_agent_withheld_retry_shows_only_where_the_state_accepts_it(self, tmp_path: Path) -> None:
+        out = _run_node(tmp_path, "card-start")
+
+        refused = out["failedWithheld"]
+        assert "Retry" not in refused["buttons"]
+        assert "View log" in refused["buttons"]
+        assert refused["covers"] == []
+        assert "Retry</button>" in out["failedWithheldAccepted"]["buttons"]
+        assert out["failedWithheldAccepted"]["covers"] == ["start_agent:developer"]
 
     def test_a_long_reason_wraps_inside_the_card(self, tmp_path: Path) -> None:
         body = _run_node(tmp_path, "card-start")["longReason"]
@@ -2572,6 +2621,54 @@ class TestDrawerHoldsARedrawWhileThePriorityPickerIsBusy:
         assert out["heldWrites"] == 0, "a refresh must not replace a picker whose menu is open or save is running"
         assert out["heldHtmlKept"] is True
         assert out["idleRedrawn"] is True, "an idle picker lets the refreshed board redraw the drawer"
+
+
+class TestDrawerLaunchesByMode:
+    async def test_each_mode_offers_its_own_buttons(self, tmp_path: Path) -> None:
+        def item(number: int, mode: str, **extra: object) -> dict:
+            state = str(extra.pop("state", "triaged"))
+            primary, _ = get_actions(WorkItemState(state), issue_number=str(number), pr_number=None)
+            return _item(number, state, mode=mode, primary_action=primary, **extra)
+
+        failed = {"id": 5, "role": "developer", "status": "failed"}
+        items = [
+            item(1, "interactive"),
+            item(2, "blocked"),
+            item(3, "autonomous"),
+            item(4, "unclassified"),
+            item(5, "interactive", last_run=failed),
+            item(6, "blocked", last_run=failed),
+            item(7, "interactive", state="in_progress"),
+            item(8, "interactive", state="in_progress", last_run=failed),
+            item(9, "blocked", state="in_progress", last_run=failed),
+            item(10, "interactive", state="spec_review", last_run=failed),
+            item(11, "blocked", state="spec_review", last_run=failed),
+            item(12, "autonomous", state="spec_review", last_run=failed),
+        ]
+        payload = await _build(items, [_task(n) for n in range(1, 13)])
+        env = {"BOARD_JSON": json.dumps(payload), "NUMBERS": json.dumps(list(range(1, 13)))}
+
+        out = _run_node(tmp_path, "drawer-modes", env)
+
+        launches = ("Research</button>", "Develop</button>", "Resume</button>")
+        for number in ("1", "2", "5", "6", "7", "8", "9"):
+            assert not any(label in out[number] for label in launches), number
+        for number in ("10", "11"):
+            assert "Approve and start" not in out[number], number
+            assert "Read spec</a>" in out[number], number
+        assert "Approve and start" in out["12"]
+        for number in ("1", "5", "7", "8", "10"):
+            assert out[number].count("Copy session command") == 1, number
+        assert "sova-work-drawer-actions" not in out["2"], "no empty action area on a blocked issue"
+        assert "It is on hold, or it waits for something" in out["2"], "no open dependency to name"
+        assert "Research</button>" in out["3"]
+        assert "Research</button>" in out["4"]
+        assert "Triage</button>" in out["4"]
+        for number in ("5", "6"):
+            assert "Retry" not in out[number], "a triaged issue refuses the developer that failed on it"
+            assert "View log</button>" in out[number], number
+        for number in ("8", "9"):
+            assert "Retry</button>" in out[number], "an in-progress issue accepts the developer again"
 
 
 class TestDrawerClosesOnAClickOutside:

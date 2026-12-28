@@ -1217,7 +1217,14 @@ def _result(number: int, title: str, role: str | None) -> dict:
         if role
         else None
     )
-    return {"number": number, "title": title, "state": "triaged", "start": start}
+    return {
+        "number": number,
+        "title": title,
+        "state": "triaged",
+        "state_label": "Triaged",
+        "mode": "blocked",
+        "start": start,
+    }
 
 
 _SEARCH = {
@@ -1239,7 +1246,7 @@ class TestStart:
         assert [r["path"] for r in out["requests"]] == ["/work/search?q=fix"]
         assert "Fix the login page" in out["result"]
         assert "Researcher" in out["result"]
-        assert "no run in its state" in out["result"]
+        assert "no run offered" in out["result"]
         assert 'id="phone-search-opt-0"' in out["result"]
 
     def test_choosing_a_result_confirms_and_starts_its_role(self) -> None:
@@ -1271,12 +1278,12 @@ class TestStart:
         assert len(out["confirms"]) == 1
         assert not [r for r in out["requests"] if r["method"] == "POST"]
 
-    def test_a_result_whose_state_runs_no_agent_says_so_and_sends_nothing(self) -> None:
+    def test_a_result_offered_no_run_says_why_and_sends_nothing(self) -> None:
         out = _run(
             "phone.start.init(); await search('fix'); await chooseResult(1); return html('phone-start-status');",
             _SEARCH,
         )
-        assert "No agent runs on #13" in out["result"]
+        assert "No agent run is offered on #13 (state: Triaged, agent fit: blocked)." in out["result"]
         assert out["confirms"] == []
         assert not [r for r in out["requests"] if r["method"] == "POST"]
 
@@ -1311,7 +1318,7 @@ class TestStart:
             },
         )["result"]
         assert "Over budget" in out
-        assert "No agent runs on #13" in out
+        assert "No agent run is offered on #13" in out
 
     def test_a_refusal_is_shown_verbatim(self) -> None:
         out = _run(
