@@ -450,6 +450,35 @@ class TestPendingTool:
         "schema_invalid_handoffs": ["/p/handoff-8.json"],
     }
 
+    async def test_completed_handoffs_are_left_out_and_every_other_is_kept(self, project: Path) -> None:
+        kept: list[dict[str, Any]] = [
+            {"issue": "1", "status": "awaiting_action", "next_actions": [{"id": "review"}]},
+            {"issue": "2", "status": "failed"},
+            {"issue": "3"},
+            {"issue": "4", "status": None},
+            {"issue": "5", "status": "Completed"},
+            {"issue": "6", "status": ["completed"]},
+            {"issue": "8", "status": ""},
+        ]
+        done = {"issue": "7", "status": "completed", "next_actions": [{"id": "integrate"}]}
+        body = {**self.HANDOFF, "handoffs": [done, *kept, done]}
+        fake = FakeServer({("GET", "/api/handoff"): (200, body)})
+        result = (await _tool_server(project, fake).call_tool("sova_pending", {})).structured_content
+
+        assert result["handoffs"] == kept
+        assert result["unreadable_handoffs"] == body["unreadable_handoffs"]
+        assert result["schema_invalid_handoffs"] == body["schema_invalid_handoffs"]
+
+    async def test_only_completed_handoffs_leave_an_empty_list_beside_the_problem_files(self, project: Path) -> None:
+        body = {**self.HANDOFF, "handoffs": [{"issue": "7", "status": "completed"}]}
+        fake = FakeServer({("GET", "/api/handoff"): (200, body)})
+        result = (await _tool_server(project, fake).call_tool("sova_pending", {})).structured_content
+
+        assert result["handoffs"] == []
+        assert result["unreadable_handoffs"] == body["unreadable_handoffs"]
+        assert result["schema_invalid_handoffs"] == body["schema_invalid_handoffs"]
+        assert "plan" in result
+
     async def test_reports_handoffs_problem_files_and_plan(self, project: Path) -> None:
         plan = {"reasoning": "r", "pending": [{"issue_number": 7, "action": "develop"}], "deferred": []}
         fake = FakeServer(
