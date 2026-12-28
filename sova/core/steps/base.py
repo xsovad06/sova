@@ -273,6 +273,8 @@ async def preserve_step_partial_work(ctx: ExecutionContext, step_name: str) -> b
     return await preserve_partial_work(
         ctx.worktree_dir,
         f"{step_name} (timeout)",
+        run_id=ctx.task_run_id,
+        step_name=step_name,
         commit_type=resolve_default_type(commit.types, preferred="chore"),
         scope=resolve_default_scope(commit.scopes),
         config=ctx.config,

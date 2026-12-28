@@ -785,6 +785,7 @@ class WorkflowEngine:
         recovered_before = self._ctx.recovered_cost_usd
         self._ctx.step_deadline_seconds = timeout_seconds
         self._ctx.step_deadline_is_runaway = runaway_deadline
+        self._ctx.current_step = step.name
         self._ctx.step_started_at = time.monotonic()
         # Reset before every attempt (not just every step): a prior attempt's
         # AgentRuntime report must never leak into this attempt's CostRecord,

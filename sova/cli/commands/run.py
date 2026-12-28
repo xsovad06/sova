@@ -500,6 +500,8 @@ async def _handle_sigterm_shutdown(ctx: ExecutionContext, task_run_id: int | Non
         await preserve_partial_work(
             ctx.worktree_dir,
             "sigterm",
+            run_id=ctx.task_run_id,
+            step_name=ctx.current_step,
             commit_type=resolve_default_type(commit.types, preferred="chore"),
             scope=resolve_default_scope(commit.scopes),
             config=ctx.config,

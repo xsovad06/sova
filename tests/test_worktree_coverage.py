@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import os
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -20,13 +23,17 @@ from sova.git.worktree import (
     cleanup_stale_worktrees,
     cleanup_worktree,
     create_worktree,
+    drop_vanished_preserved_files,
     ensure_worktree_usable,
     git_tracked_paths,
     missing_claude_artifacts,
+    preserve_partial_work,
     tracked_paths,
 )
 from sova.utils.shell import ShellResult
 from sova.utils.shell import run as run_shell
+from sova.utils.shell import run_checked as run_shell_checked
+from tests.conftest import InvariantRepo
 
 
 def _shell_ok(stdout: str = "", stderr: str = "") -> ShellResult:
@@ -1159,3 +1166,472 @@ class TestEnsureClaudeArtifactsNeverOverwritesTracked:
         ensure_claude_artifacts(project, worktree)
 
         assert (worktree / ".claude" / "commands" / "develop.md").read_text() == "PRIMARY COMMAND"
+
+
+_REASON = "develop (timeout)"
+
+
+@pytest.fixture
+def branch(invariant_repo: InvariantRepo, monkeypatch: pytest.MonkeyPatch) -> InvariantRepo:
+    """A feature branch off origin/main, with git's isolated config exported to the code under test."""
+    for key, value in invariant_repo.env.items():
+        if key.startswith("GIT_"):
+            monkeypatch.setenv(key, value)
+    invariant_repo.start_branch()
+    return invariant_repo
+
+
+async def _preserve(repo: InvariantRepo, *, run_id: int | None = 7, step_name: str = "develop") -> bool:
+    return await preserve_partial_work(repo.dir, _REASON, run_id=run_id, step_name=step_name)
+
+
+def _changes(repo: InvariantRepo) -> list[str]:
+    """Every path change in every commit ahead of main, as ``A\tpath`` lines."""
+    return repo.git("log", "--format=", "--name-status", "--no-renames", "origin/main..HEAD").splitlines()
+
+
+def _commits_ahead(repo: InvariantRepo) -> int:
+    return int(repo.git("rev-list", "--count", "origin/main..HEAD"))
+
+
+def _push(repo: InvariantRepo) -> None:
+    repo.git("push", "-q", "origin", "HEAD")
+
+
+def _fetch_only(repo: InvariantRepo, *refspecs: str) -> None:
+    repo.git("config", "--unset-all", "remote.origin.fetch")
+    for refspec in refspecs:
+        repo.git("config", "--add", "remote.origin.fetch", refspec)
+
+
+def _push_without_a_tracking_ref(repo: InvariantRepo) -> None:
+    _fetch_only(repo, "+refs/heads/main:refs/remotes/origin/main")
+    _push(repo)
+    assert repo.git("for-each-ref", "--contains", "HEAD", "refs/remotes") == ""
+
+
+def _exclude_a_branch_from_fetches(repo: InvariantRepo) -> None:
+    _fetch_only(repo, "+refs/heads/*:refs/remotes/origin/*", "^refs/heads/private")
+
+
+def _add_a_remote_without_a_refspec(repo: InvariantRepo) -> None:
+    repo.git("config", "remote.mirror.url", str(repo.origin))
+
+
+def _detach(repo: InvariantRepo) -> None:
+    repo.git("checkout", "-q", "--detach")
+
+
+def _leave_an_am_unfinished(repo: InvariantRepo) -> None:
+    (repo.dir / ".git" / "rebase-apply").mkdir()
+
+
+def _leave_a_rebase_unfinished(repo: InvariantRepo) -> None:
+    (repo.dir / ".git" / "rebase-merge").mkdir()
+
+
+def _leave_a_merge_unfinished(repo: InvariantRepo) -> None:
+    repo.git("checkout", "-q", "-b", "side", "origin/main")
+    repo.write("side.py", "side\n")
+    repo.commit("feat(core): side")
+    repo.git("checkout", "-q", "-")
+    repo.git("merge", "-q", "--no-commit", "--no-ff", "side")
+    assert (repo.dir / ".git" / "MERGE_HEAD").exists()
+
+
+def _reword_without_a_trailer(repo: InvariantRepo) -> None:
+    repo.git("commit", "-q", "--amend", "-m", repo.git("log", "-1", "--format=%s"))
+
+
+def _reword_to_another_subject(repo: InvariantRepo) -> None:
+    repo.git("commit", "-q", "--amend", "-m", "feat(core): work", "-m", repo.git("log", "-1", "--format=%b"))
+
+
+def _script(path: Path, body: str) -> Path:
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _reject_every_commit(repo: InvariantRepo) -> None:
+    _script(repo.dir / ".git" / "hooks" / "commit-msg", "exit 1")
+
+
+# What makes the HEAD preserve commit one that must not be rewritten.
+_NOT_AMENDABLE = pytest.mark.parametrize(
+    ("change_head", "caller"),
+    [
+        pytest.param(_push, {}, id="pushed"),
+        pytest.param(_push_without_a_tracking_ref, {}, id="pushed-without-a-tracking-ref"),
+        pytest.param(_exclude_a_branch_from_fetches, {}, id="branches-left-out-of-fetches"),
+        pytest.param(_add_a_remote_without_a_refspec, {}, id="remote-without-a-refspec"),
+        pytest.param(_detach, {}, id="detached-head"),
+        pytest.param(_leave_an_am_unfinished, {}, id="am-in-progress"),
+        pytest.param(_leave_a_rebase_unfinished, {}, id="rebase-in-progress"),
+        pytest.param(_leave_a_merge_unfinished, {}, id="merge-in-progress"),
+        pytest.param(_reword_without_a_trailer, {}, id="no-trailer"),
+        pytest.param(_reword_to_another_subject, {}, id="another-subject"),
+        pytest.param(lambda repo: None, {"run_id": 8}, id="another-run"),
+        pytest.param(lambda repo: None, {"step_name": "address_review"}, id="another-step"),
+        pytest.param(lambda repo: None, {"run_id": None}, id="caller-without-a-run"),
+    ],
+)
+
+
+class TestPreserveAmendsItsOwnCommit:
+    """A second timeout in one step amends the first one's commit instead of stacking another (#1797)."""
+
+    async def test_a_file_added_then_deleted_is_in_no_commit(self, branch: InvariantRepo) -> None:
+        branch.write("feature.py", "v1\n")
+        branch.write("scratch.py", "tmp\n")
+        assert await _preserve(branch) is True
+        subject = branch.git("log", "-1", "--format=%s")
+
+        branch.write("feature.py", "v2\n")
+        (branch.dir / "scratch.py").unlink()
+        assert await _preserve(branch) is True
+
+        assert _changes(branch) == ["A\tfeature.py"]
+        assert _commits_ahead(branch) == 1
+        assert branch.git("show", "HEAD:feature.py") == "v2"
+        assert branch.git("log", "-1", "--format=%s") == subject == f"chore(core): preserve partial work from {_REASON}"
+
+    async def test_the_commit_stays_when_the_second_preserve_undoes_the_first(self, branch: InvariantRepo) -> None:
+        branch.write("scratch.py", "tmp\n")
+        assert await _preserve(branch) is True
+
+        (branch.dir / "scratch.py").unlink()
+        assert await _preserve(branch) is True
+
+        assert _changes(branch) == []
+        assert _commits_ahead(branch) == 1
+
+    async def test_a_clean_worktree_leaves_head_alone(self, branch: InvariantRepo) -> None:
+        branch.write("feature.py", "v1\n")
+        await _preserve(branch)
+        head = branch.git("rev-parse", "HEAD")
+
+        assert await _preserve(branch) is False
+
+        assert branch.git("rev-parse", "HEAD") == head
+
+    @_NOT_AMENDABLE
+    async def test_any_other_head_gets_a_new_commit(
+        self, branch: InvariantRepo, change_head: Callable[[InvariantRepo], None], caller: dict[str, object]
+    ) -> None:
+        branch.write("feature.py", "v1\n")
+        await _preserve(branch)
+        change_head(branch)
+        head = branch.git("rev-parse", "HEAD")
+
+        branch.write("feature.py", "v2\n")
+        assert await _preserve(branch, **caller) is True
+
+        assert branch.git("rev-parse", "HEAD~1") == head
+        assert branch.git("show", "HEAD:feature.py") == "v2"
+
+    async def test_callers_without_a_run_never_share_a_commit(self, branch: InvariantRepo) -> None:
+        for content in ("v1\n", "v2\n"):
+            branch.write("feature.py", content)
+            assert await _preserve(branch, run_id=None) is True
+
+        assert _commits_ahead(branch) == 2
+
+    async def test_a_commit_on_top_of_the_preserve_is_not_rewritten(self, branch: InvariantRepo) -> None:
+        branch.write("feature.py", "v1\n")
+        await _preserve(branch)
+        branch.write("other.py", "x\n")
+        head = branch.commit("feat(core): work")
+        branch.write("feature.py", "v2\n")
+
+        assert await _preserve(branch) is True
+
+        assert branch.git("rev-parse", "HEAD~1") == head
+
+    @pytest.mark.parametrize("lookup", ["for-each-ref", "remote"])
+    async def test_an_unanswered_push_lookup_counts_as_pushed(self, branch: InvariantRepo, lookup: str) -> None:
+        async def fail_the_lookup(*args: str, **kwargs: object) -> ShellResult:
+            if lookup in args:
+                return _shell_fail()
+            return await run_shell(*args, **kwargs)
+
+        branch.write("feature.py", "v1\n")
+        await _preserve(branch)
+        head = branch.git("rev-parse", "HEAD")
+        branch.write("feature.py", "v2\n")
+
+        with patch("sova.git.worktree.run", side_effect=fail_the_lookup):
+            assert await _preserve(branch) is True
+
+        assert branch.git("rev-parse", "HEAD~1") == head
+
+    async def test_a_failed_amend_is_reported_and_keeps_head(self, branch: InvariantRepo) -> None:
+        branch.write("feature.py", "v1\n")
+        await _preserve(branch)
+        head = branch.git("rev-parse", "HEAD")
+        _reject_every_commit(branch)
+        branch.write("feature.py", "v2\n")
+
+        assert await _preserve(branch) is False
+
+        assert branch.git("rev-parse", "HEAD") == head
+        assert (branch.dir / "feature.py").read_text(encoding="utf-8") == "v2\n"
+
+
+class TestDropVanishedPreservedFiles:
+    """A scratch file a timeout preserved and a normal pass deleted leaves the preserve commit (#1797)."""
+
+    async def _drop(self, repo: InvariantRepo, *, run_id: int | None = 7, step_name: str = "develop") -> None:
+        await drop_vanished_preserved_files(repo.dir, run_id=run_id, step_name=step_name)
+
+    async def test_drops_only_the_vanished_files(self, branch: InvariantRepo) -> None:
+        for path in ("kept1.py", "kept[1].py", "staged-delete.py", "old-name.py"):
+            branch.write(path, f"{path}\n")
+        await _preserve(branch)
+
+        # Read as a glob, this name would pull the edit to kept1.py into the amend.
+        (branch.dir / "kept[1].py").unlink()
+        branch.git("rm", "-q", "staged-delete.py")
+        branch.git("mv", "old-name.py", "new-name.py")
+        branch.write("kept1.py", "edited\n")
+        branch.write("staged.py", "staged\n")
+        branch.git("add", "staged.py")
+        branch.write("untracked.py", "untracked\n")
+        await self._drop(branch)
+
+        assert _changes(branch) == ["A\tkept1.py"]
+        assert _commits_ahead(branch) == 1
+        assert branch.git("show", "HEAD:kept1.py") == "kept1.py"
+        assert sorted(branch.git("status", "--porcelain").splitlines()) == [
+            "?? untracked.py",
+            "A  new-name.py",
+            "A  staged.py",
+            "M kept1.py",
+        ]
+
+    async def test_ignores_tracked_files_the_preserve_changed_or_deleted(self, branch: InvariantRepo) -> None:
+        branch.write("changed.py", "v1\n")
+        branch.write("deleted.py", "v1\n")
+        branch.commit("feat(core): work")
+        branch.write("changed.py", "v2\n")
+        branch.write("scratch.py", "tmp\n")
+        (branch.dir / "deleted.py").unlink()
+        await _preserve(branch)
+
+        (branch.dir / "changed.py").unlink()
+        (branch.dir / "scratch.py").unlink()
+        await self._drop(branch)
+
+        preserved = branch.git("show", "--format=", "--name-status", "HEAD").splitlines()
+        assert preserved == ["M\tchanged.py", "D\tdeleted.py"]
+
+    @_NOT_AMENDABLE
+    async def test_leaves_any_other_head_alone(
+        self, branch: InvariantRepo, change_head: Callable[[InvariantRepo], None], caller: dict[str, object]
+    ) -> None:
+        branch.write("scratch.py", "tmp\n")
+        await _preserve(branch)
+        change_head(branch)
+        head = branch.git("rev-parse", "HEAD")
+
+        (branch.dir / "scratch.py").unlink()
+        await self._drop(branch, **caller)
+
+        assert branch.git("rev-parse", "HEAD") == head
+
+    @pytest.mark.parametrize("staged", [False, True], ids=["untracked", "staged"])
+    async def test_drops_a_file_replaced_by_a_directory(self, branch: InvariantRepo, staged: bool) -> None:
+        branch.write("feature.py", "v1\n")
+        branch.write("scratch", "tmp\n")
+        await _preserve(branch)
+
+        (branch.dir / "scratch").unlink()
+        branch.write("scratch/a.py", "a\n")
+        if staged:
+            branch.git("add", "-A")
+        await self._drop(branch)
+
+        assert _changes(branch) == ["A\tfeature.py"]
+        assert branch.git("status", "--porcelain") == ("A  scratch/a.py" if staged else "?? scratch/")
+        assert (branch.dir / "scratch" / "a.py").read_text(encoding="utf-8") == "a\n"
+
+    async def test_keeps_newer_staged_content_of_a_vanished_file(self, branch: InvariantRepo) -> None:
+        branch.write("scratch.py", "v1\n")
+        branch.write("gone.py", "tmp\n")
+        await _preserve(branch)
+
+        branch.write("scratch.py", "v2\n")
+        branch.git("add", "scratch.py")
+        (branch.dir / "scratch.py").unlink()
+        (branch.dir / "gone.py").unlink()
+        await self._drop(branch)
+
+        assert _changes(branch) == ["A\tscratch.py"]
+        assert branch.git("show", ":scratch.py") == "v2"
+
+    async def test_a_commit_made_during_the_check_is_not_rewritten(self, branch: InvariantRepo) -> None:
+        branch.write("scratch.py", "tmp\n")
+        await _preserve(branch)
+        (branch.dir / "scratch.py").unlink()
+
+        async def commit_first(*args: str, **kwargs: object) -> ShellResult:
+            if "diff-tree" in args:
+                branch.git("commit", "-q", "--allow-empty", "-m", "feat(core): concurrent")
+            return await run_shell_checked(*args, **kwargs)
+
+        with patch("sova.git.worktree.run_checked", side_effect=commit_first):
+            await self._drop(branch)
+
+        assert branch.git("log", "-1", "--format=%s") == "feat(core): concurrent"
+
+    async def test_leaves_head_alone_when_nothing_vanished(self, branch: InvariantRepo) -> None:
+        branch.write("feature.py", "v1\n")
+        await _preserve(branch)
+        head = branch.git("rev-parse", "HEAD")
+
+        branch.write("feature.py", "v2\n")
+        await self._drop(branch)
+
+        assert branch.git("rev-parse", "HEAD") == head
+
+    async def test_keeps_an_added_submodule(self, branch: InvariantRepo) -> None:
+        """Its path is a directory from the start, which is not a file replaced by one."""
+        branch.git("clone", "-q", str(branch.origin), "nested")
+        branch.write("scratch.py", "tmp\n")
+        await _preserve(branch)
+
+        (branch.dir / "scratch.py").unlink()
+        await self._drop(branch)
+
+        assert _changes(branch) == ["A\tnested"]
+
+    async def test_runs_no_hook(self, branch: InvariantRepo) -> None:
+        """A hook can outlast the step deadline while git holds a lock."""
+        branch.write("scratch.py", "tmp\n")
+        await _preserve(branch)
+        ran = branch.dir / ".git" / "hook-ran"
+        for hook in ("pre-commit", "commit-msg", "post-commit", "post-index-change", "reference-transaction"):
+            _script(branch.dir / ".git" / "hooks" / hook, f"echo {hook} >> '{ran}'\nexit 1")
+
+        (branch.dir / "scratch.py").unlink()
+        await self._drop(branch)
+
+        assert not ran.exists()
+        assert _changes(branch) == []
+
+    async def test_keeps_the_message_and_signs_as_configured(
+        self, branch: InvariantRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        branch.write("scratch.py", "tmp\n")
+        await _preserve(branch)
+        message = branch.git("log", "-1", "--format=%B")
+        signer = _script(
+            tmp_path / "bin" / "gpg",
+            # git before 2.35 finds SIG_CREATED only after a newline, so another status line goes first.
+            "cat > /dev/null\necho '[GNUPG:] BEGIN_SIGNING' >&2\necho '[GNUPG:] SIG_CREATED ' >&2\n"
+            "echo '-----BEGIN PGP SIGNATURE-----'\necho '-----END PGP SIGNATURE-----'",
+        )
+        branch.git("config", "gpg.format", "openpgp")
+        branch.git("config", "gpg.program", str(signer))
+        # The suite turns signing off through these variables, which win over the repository's own config.
+        for name in [name for name, value in os.environ.items() if value == "commit.gpgsign"]:
+            monkeypatch.setenv(name.replace("_KEY_", "_VALUE_"), "true")
+
+        (branch.dir / "scratch.py").unlink()
+        await self._drop(branch)
+
+        assert _changes(branch) == []
+        assert branch.git("log", "-1", "--no-show-signature", "--format=%B") == message
+        assert "BEGIN PGP SIGNATURE" in branch.git("cat-file", "commit", "HEAD")
+
+    @pytest.mark.parametrize(
+        ("locked", "scratch_status"),
+        [("index", "D scratch.py"), ("refs/heads/{branch}", "D  scratch.py")],
+        ids=["index-locked", "branch-locked"],
+    )
+    async def test_a_failed_amend_leaves_an_uncommitted_deletion(
+        self, branch: InvariantRepo, locked: str, scratch_status: str
+    ) -> None:
+        branch.write("scratch.py", "tmp\n")
+        await _preserve(branch)
+        head = branch.git("rev-parse", "HEAD")
+        (branch.dir / "scratch.py").unlink()
+        lock = branch.dir / ".git" / f"{locked.format(branch=branch.git('branch', '--show-current'))}.lock"
+        lock.touch()
+
+        with capture_logs() as logs:
+            await self._drop(branch)
+        lock.unlink()
+
+        assert "worktree.partial_work.drop_vanished_failed" in {entry["event"] for entry in logs}
+        assert branch.git("rev-parse", "HEAD") == head
+        assert branch.git("status", "--porcelain") == scratch_status
+
+
+class TestDropVanishedPreservedFilesCancelled:
+    """The step deadline can fire at any point of the cleanup, and the engine then preserves in the same worktree."""
+
+    async def _cancel_at(
+        self, repo: InvariantRepo, at: Callable[[tuple[str, ...], dict[str, object]], bool], *, fail: bool = False
+    ) -> None:
+        """Cancel the cleanup, twice, while the git command that *at* picks is running."""
+        started = asyncio.Event()
+
+        async def slow(*args: str, **kwargs: object) -> ShellResult:
+            if at(args, kwargs):
+                started.set()
+                await asyncio.sleep(0.2)
+                if fail:
+                    raise RuntimeError("index is locked")
+            return await run_shell_checked(*args, **kwargs)
+
+        with patch("sova.git.worktree.run_checked", side_effect=slow):
+            cleanup = asyncio.create_task(drop_vanished_preserved_files(repo.dir, run_id=7, step_name="develop"))
+            async with asyncio.timeout(30):
+                await started.wait()
+            for _ in range(2):
+                cleanup.cancel()
+                await asyncio.sleep(0)
+            with contextlib.suppress(asyncio.CancelledError):
+                await cleanup
+        assert cleanup.cancelled()
+
+    @staticmethod
+    def _on_the_real_index(args: tuple[str, ...], kwargs: dict[str, object]) -> bool:
+        return "update-index" in args and kwargs["env"] is None
+
+    async def _preserved_then_deleted(self, repo: InvariantRepo) -> str:
+        repo.write("feature.py", "v1\n")
+        repo.write("scratch.py", "tmp\n")
+        await _preserve(repo)
+        (repo.dir / "scratch.py").unlink()
+        return repo.git("rev-parse", "HEAD")
+
+    async def test_before_a_lock_is_taken_nothing_moves(self, branch: InvariantRepo) -> None:
+        head = await self._preserved_then_deleted(branch)
+
+        await self._cancel_at(branch, lambda args, _kwargs: "write-tree" in args)
+
+        assert branch.git("rev-parse", "HEAD") == head
+        assert branch.git("status", "--porcelain") == "D scratch.py"
+        assert await _preserve(branch) is True
+        assert _changes(branch) == ["A\tfeature.py"]
+
+    async def test_once_a_lock_is_taken_it_finishes_first(self, branch: InvariantRepo) -> None:
+        await self._preserved_then_deleted(branch)
+
+        await self._cancel_at(branch, self._on_the_real_index)
+
+        assert _changes(branch) == ["A\tfeature.py"]
+        assert branch.git("status", "--porcelain") == ""
+        assert list((branch.dir / ".git").rglob("*.lock")) == []
+
+    async def test_a_failure_after_the_cancel_is_logged(self, branch: InvariantRepo) -> None:
+        head = await self._preserved_then_deleted(branch)
+
+        with capture_logs() as logs:
+            await self._cancel_at(branch, self._on_the_real_index, fail=True)
+
+        assert "worktree.partial_work.drop_vanished_failed" in {entry["event"] for entry in logs}
+        assert branch.git("rev-parse", "HEAD") == head

@@ -1996,9 +1996,7 @@ class TestDevelopStepInnerCheckLoop:
         from sova.core.steps.develop import DevelopStep
 
         step = DevelopStep()
-        # Create long enough output that the tail comparison is meaningful
-        same_output = "x" * 4000
-        result = step._check_duplicate_failure(same_output, same_output[-3000:], 3)
+        result = step._check_duplicate_failure("same error output", "same error output", 3)
 
         assert result is not None
         assert "duplicate failure" in result
@@ -2105,6 +2103,169 @@ class TestDevelopStepInnerCheckLoop:
         assert "duplicate failure" in summary
         assert "after 1 fix cycle(s)" in summary
         assert mock_invoke.call_count == 1
+
+    @pytest.mark.parametrize("changed_in", ["stdout", "stderr"])
+    async def test_fix_prompt_shows_a_failure_in_stdout_before_a_long_stderr(
+        self, tmp_path: Path, changed_in: str
+    ) -> None:
+        """Issue #1797: the end of both streams joined held only stderr, so the fixer never saw the failure.
+
+        Nor did the duplicate check, so a failure that changed in the part the tail left out ended the loop.
+        """
+        from sova.config.models import DevelopConfig
+        from sova.core.steps.develop import _CHECK_OUTPUT_PROMPT_CHARS, DevelopStep, _CheckRun
+        from sova.utils.shell import ShellResult
+
+        noise = "".join(f"warning {i}\n" for i in range(1000))
+        first, second = "FAIL: guard: commit abc deletes 224 lines", "FAIL: guard: commit abc deletes 12 lines"
+        outputs = {
+            "stdout": [(first, noise), (second, noise)],
+            "stderr": [("ok\n", f"{first}\n{noise}"), ("ok\n", f"{second}\n{noise}")],
+        }[changed_in]
+        cfg = ProjectConfig(check_cmd="make check", develop=DevelopConfig(max_fix_cycles=2, guard_test_weakening=False))
+        ctx = _make_ctx(tmp_path, config=cfg, worktree_dir=tmp_path / "worktree")
+        step = DevelopStep()
+        runs = [_CheckRun(result=ShellResult(1, stdout, stderr)) for stdout, stderr in outputs]
+        passing = _CheckRun(result=ShellResult(0, "", ""))
+
+        with (
+            patch.object(step, "_resolve_and_verify_check_cmd", AsyncMock(return_value="make check")),
+            patch.object(step, "_run_check", AsyncMock(side_effect=[*runs, passing])),
+            patch.object(step, "_detect_fix_changes", AsyncMock(return_value={"any": True})),
+            patch.object(step, "_get_head_hash", AsyncMock(return_value="abc")),
+            patch("sova.core.steps.develop.dispatch_prompt", new_callable=AsyncMock) as mock_dispatch,
+            patch.object(type(ctx), "add_usage"),
+        ):
+            passed, summary = await step._run_inner_check_loop(ctx)
+
+        assert (passed, summary) == (True, "checks passed after 2 fix cycle(s)")
+        prompts = [call.args[1] for call in mock_dispatch.call_args_list]
+        assert [first in prompts[0], second in prompts[1]] == [True, True]
+        assert all(len(prompt.split("```")[1].strip("\n")) <= _CHECK_OUTPUT_PROMPT_CHARS for prompt in prompts)
+
+
+class TestFixPayload:
+    @pytest.mark.parametrize("filler", ["", "warning\n" * 1000], ids=["whole", "trimmed"])
+    def test_redacts_both_streams(self, filler: str) -> None:
+        """A colour code inside the assignment must not hide the secret either."""
+        from sova.core.steps.develop import _fix_payload
+        from sova.utils.shell import ShellResult
+
+        secrets = ("Zq8vN3xK7mP2wR5tY9bL4cD6", "Hj4kF8sA1gT6uE3iO7pW2nB5")
+        stdout = f"{filler}FAILED test_login\napi_key={secrets[0]}\n"
+        stderr = f"{filler}Error: refused\n\x1b[31mapi_key\x1b[0m={secrets[1]}\n"
+
+        payload = _fix_payload(ShellResult(1, stdout, stderr))
+
+        assert "FAILED test_login" in payload
+        assert "Error: refused" in payload
+        assert payload.count("[REDACTED") == 2
+        assert not any(secret in payload for secret in secrets)
+
+
+class TestDuplicateFailureOfCutOutput:
+    @pytest.mark.parametrize(
+        ("second", "expected"),
+        [
+            ("other", (True, "checks passed after 2 fix cycle(s)")),
+            ("first", (False, "checks still failing after 1 fix cycle(s) (duplicate failure)")),
+        ],
+        ids=["changed", "unchanged"],
+    )
+    async def test_compares_what_the_prompt_leaves_out(
+        self, tmp_path: Path, second: str, expected: tuple[bool, str]
+    ) -> None:
+        from sova.config.models import DevelopConfig
+        from sova.core.steps.develop import DevelopStep, _CheckRun, _fix_payload
+        from sova.utils.shell import ShellResult
+
+        def failure(actual: str) -> ShellResult:
+            stdout = "".join(f"warning {i}\n" for i in range(1000))
+            stderr = f"Error: common\n{'context\n' * 250}actual: {actual}\n{'tail\n' * 300}"
+            return ShellResult(1, stdout, stderr)
+
+        assert _fix_payload(failure("first")) == _fix_payload(failure("other"))
+        cfg = ProjectConfig(check_cmd="make check", develop=DevelopConfig(max_fix_cycles=2))
+        step = DevelopStep()
+        results = [failure("first"), failure(second), ShellResult(0, "", "")]
+
+        with (
+            patch.object(step, "_resolve_and_verify_check_cmd", AsyncMock(return_value="make check")),
+            patch.object(step, "_run_check", AsyncMock(side_effect=[_CheckRun(result=result) for result in results])),
+            patch.object(step, "_try_fix_cycle", AsyncMock(return_value=None)),
+        ):
+            passed, summary = await step._run_inner_check_loop(_make_ctx(tmp_path, config=cfg))
+
+        outcome = (passed, summary.split("\n\n")[0])
+        assert outcome == expected
+
+
+class TestDevelopStepVanishedPreservedFiles:
+    """Files a timeout of this step preserved and a later pass deleted are in no commit when a check runs (#1797)."""
+
+    async def _preserved_repo(self, tmp_path: Path) -> Path:
+        from sova.git.worktree import preserve_partial_work
+
+        repo = await _feature_repo(tmp_path)
+        for name in ("feature.py", "scratch.py", "scratch2.py"):
+            _write_lines(repo / name, 3)
+        assert await preserve_partial_work(repo, "develop (timeout)", run_id=7, step_name="develop")
+        return repo
+
+    async def _history(self, repo: Path) -> list[str]:
+        from sova.utils.shell import run
+
+        log = await run("git", "log", "--format=", "--name-status", "main..HEAD", cwd=repo)
+        return log.stdout.split()
+
+    def _ctx(self, repo: Path, max_fix_cycles: int) -> ExecutionContext:
+        from sova.config.models import DevelopConfig
+
+        develop = DevelopConfig(max_fix_cycles=max_fix_cycles, guard_test_weakening=False)
+        ctx = _make_ctx(repo, config=ProjectConfig(check_cmd="make check", develop=develop), worktree_dir=repo)
+        ctx.task_run_id = 7
+        return ctx
+
+    async def test_each_check_sees_a_history_without_them(self, tmp_path: Path) -> None:
+        from sova.core.steps.develop import DevelopStep, _CheckRun
+        from sova.utils.shell import ShellResult
+
+        repo = await self._preserved_repo(tmp_path)
+        (repo / "scratch.py").unlink()
+        step = DevelopStep()
+        seen: list[list[str]] = []
+
+        async def check(*_args: object, **_kwargs: object) -> _CheckRun:
+            seen.append(await self._history(repo))
+            return _CheckRun(result=ShellResult(1 if len(seen) == 1 else 0, "FAIL", ""))
+
+        async def fix(*_args: object) -> None:
+            (repo / "scratch2.py").unlink()
+
+        with (
+            patch.object(step, "_resolve_and_verify_check_cmd", AsyncMock(return_value="make check")),
+            patch.object(step, "_run_check", side_effect=check),
+            patch.object(step, "_try_fix_cycle", side_effect=fix),
+        ):
+            passed, _ = await step._run_inner_check_loop(self._ctx(repo, max_fix_cycles=2))
+
+        assert passed is True
+        assert seen == [["A", "feature.py", "A", "scratch2.py"], ["A", "feature.py"]]
+
+    @pytest.mark.parametrize("seconds_left", [None, 10], ids=["no-deadline", "near-the-deadline"])
+    async def test_dropped_when_no_check_runs(self, tmp_path: Path, seconds_left: int | None) -> None:
+        """A pass that succeeds just before the deadline never reaches the engine's own preserve."""
+        from sova.core.steps.develop import DevelopStep
+
+        repo = await self._preserved_repo(tmp_path)
+        (repo / "scratch.py").unlink()
+        ctx = self._ctx(repo, max_fix_cycles=0)
+        ctx.step_started_at = time.monotonic()
+        ctx.step_deadline_seconds = seconds_left
+
+        assert await DevelopStep()._run_inner_check_loop(ctx) == (True, "")
+
+        assert await self._history(repo) == ["A", "feature.py", "A", "scratch2.py"]
 
 
 # ---------------------------------------------------------------------------
