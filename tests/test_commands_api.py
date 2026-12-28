@@ -9,6 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from httpx import AsyncClient
+from structlog.testing import capture_logs
 
 # Uses the shared per-worker in-memory DB, emptied before each test
 # (see ``tests/conftest.py:reset_db_rows``). A test here that leaves a
@@ -57,7 +59,7 @@ class TestCommandsAPI:
         resp = await client.get("/api/commands/nonexistent-command-xyz")
         assert resp.status_code == 404
 
-    async def test_the_command_detail_route_documents_its_404(self, client):
+    async def test_the_command_detail_route_documents_its_404(self, client: AsyncClient) -> None:
         operation = (await client.get("/openapi.json")).json()["paths"]["/api/commands/{name}"]["get"]
 
         assert operation["responses"]["404"]["description"] == "Command not found"
@@ -67,6 +69,32 @@ class TestCommandsAPI:
         for name in ["../etc/passwd", "foo/bar", "..\\windows", "name..ext"]:
             resp = await client.get(f"/api/commands/{name}")
             assert resp.status_code in (404, 422), f"Expected 404/422 for {name!r}, got {resp.status_code}"
+
+    @pytest.mark.parametrize(
+        ("old", "new"),
+        [("/api/roles/commands", "/api/commands"), ("/api/roles/commands/develop", "/api/commands/develop")],
+    )
+    async def test_the_old_paths_redirect(self, client: AsyncClient, old: str, new: str) -> None:
+        resp = await client.get(old)
+
+        assert resp.status_code == 301
+        assert resp.headers["location"] == new
+
+    async def test_a_self_referential_commands_directory_serves_the_canonical_catalog(
+        self, client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        installed_dir = tmp_path / ".claude" / "commands"
+        installed_dir.parent.mkdir()
+        installed_dir.symlink_to(installed_dir)
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
+        from sova.dashboard.services import command_catalog_service
+
+        command_catalog_service._cmd_cache.clear()
+        resp = await client.get("/api/commands")
+        command_catalog_service._cmd_cache.clear()
+
+        assert resp.status_code == 200
+        assert resp.json()["commands"]
 
     async def test_commands_page(self, client):
         """GET /commands returns the commands browser page."""
@@ -151,6 +179,30 @@ class TestCommandsAPI:
         names = {c["name"] for c in data["commands"]}
         assert "evil" not in names
         command_catalog_service._cmd_cache.clear()
+
+    async def test_an_installed_command_that_is_not_utf8_is_skipped(
+        self, client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One unreadable file must not turn the whole Commands page into a 500, and the log names it."""
+        installed_dir = tmp_path / ".claude" / "commands"
+        installed_dir.mkdir(parents=True)
+        (installed_dir / "develop.md").write_bytes(b"---\nname: develop\n---\n\xff\xfe")
+        (installed_dir / "review.md").write_text("---\nname: review\n---\nlocal copy", encoding="utf-8")
+        monkeypatch.setattr("sova.config.context.get_project_dir", lambda: tmp_path)
+        from sova.dashboard.services import command_catalog_service
+
+        command_catalog_service._cmd_cache.clear()
+        with capture_logs() as logs:
+            resp = await client.get("/api/commands")
+        command_catalog_service._cmd_cache.clear()
+
+        assert resp.status_code == 200
+        commands = {c["name"]: c for c in resp.json()["commands"]}
+        assert commands["develop"]["installed_path"] is None
+        assert commands["develop"]["content"], "the canonical text is shown instead"
+        assert commands["review"]["has_local_drift"] is True
+        unreadable = [e["path"] for e in logs if e["event"] == "commands.installed_unreadable"]
+        assert unreadable == [str(installed_dir / "develop.md")]
 
     async def test_list_commands_ttl_cache(self, client, monkeypatch):
         """Second call within TTL returns cached result without re-discovering."""

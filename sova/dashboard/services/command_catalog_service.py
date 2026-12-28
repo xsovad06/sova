@@ -6,6 +6,10 @@ import time
 from pathlib import Path
 
 from sova.commands.catalog import CommandEntry, discover, get_canonical_dir
+from sova.utils.files import read_text_or_none
+from sova.utils.logging import get_logger
+
+log = get_logger(component="dashboard.command_catalog")
 
 _CMD_CACHE_TTL = 30  # seconds
 _cmd_cache: dict[str | None, tuple[float, list[dict]]] = {}
@@ -25,22 +29,29 @@ def get_available_commands(project_dir: str | None = None) -> list[dict]:
     commands_dir = get_canonical_dir()
     entries = discover(commands_dir)
 
-    installed_content: dict[str, str] = {}
-    if project_dir:
-        installed_dir = Path(project_dir) / ".claude" / "commands"
-        if installed_dir.is_dir():
-            resolved_root = installed_dir.resolve()
-            for md in installed_dir.glob("*.md"):
-                if md.is_symlink() or not md.resolve().is_relative_to(resolved_root):
-                    continue
-                try:
-                    installed_content[md.stem] = md.read_text(encoding="utf-8")
-                except OSError:
-                    pass
-
+    installed_content = _read_installed_commands(Path(project_dir)) if project_dir else {}
     result = [_command_entry_to_dict(e, installed_content) for e in entries]
     _cmd_cache[project_dir] = (now, result)
     return result
+
+
+def _read_installed_commands(project_dir: Path) -> dict[str, str]:
+    """The text of each command file installed in *project_dir*, by command name; a symlink is never followed."""
+    installed_dir = project_dir / ".claude" / "commands"
+    # resolve() raises on a self-referential symlink, which is_dir() reports as no directory.
+    if not installed_dir.is_dir():
+        return {}
+    resolved_root = installed_dir.resolve()
+    installed: dict[str, str] = {}
+    for md in installed_dir.glob("*.md"):
+        if md.is_symlink() or not md.resolve().is_relative_to(resolved_root):
+            continue
+        body = read_text_or_none(md)
+        if body is None:
+            log.warning("commands.installed_unreadable", path=str(md))
+        else:
+            installed[md.stem] = body
+    return installed
 
 
 def get_command_detail(name: str, project_dir: str | None = None) -> dict | None:
@@ -61,11 +72,7 @@ def _command_entry_to_dict(entry: CommandEntry, installed_content: dict[str, str
     """Convert a ``CommandEntry`` to an API-friendly dict with content and drift metadata."""
     installed_content = installed_content or {}
 
-    try:
-        canonical_body = entry.path.read_text(encoding="utf-8")
-    except OSError:
-        canonical_body = ""
-
+    canonical_body = read_text_or_none(entry.path) or ""
     local_body = installed_content.get(entry.name)
     if local_body is not None:
         content = local_body
