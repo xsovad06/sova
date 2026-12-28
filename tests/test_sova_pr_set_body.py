@@ -16,7 +16,7 @@ from typer.testing import CliRunner
 from sova.cli.commands import pr_phases as pr_phases_cli
 from sova.config.models import ProjectConfig
 from sova.git import pr as pr_module
-from sova.git import pr_phases
+from sova.git import pr_phases, required_checks
 from sova.git.pr import EmptyPrBodyError, update_pr_body
 from sova.git.pr_phases import VERDICTS, PhaseError, Verdict
 from sova.utils import gh as gh_module
@@ -35,7 +35,7 @@ class FakeGitHub:
         self.scenario = scenario
         self.views = 0
         self.edits = 0
-        monkeypatch.setattr(pr_phases, "_gh", self._view)
+        monkeypatch.setattr(required_checks, "run_gh", self._view)
         monkeypatch.setattr(pr_module, "run", self._edit)
         monkeypatch.setattr(pr_module, "resolve_gh_env", self._env)
         monkeypatch.setattr(pr_module, "_track_gh_rate_limit", lambda *_args, **_kwargs: None)
@@ -214,7 +214,7 @@ class TestCli:
 
         config = ProjectConfig(github_repo=REPO, github_user=github_user)
         monkeypatch.setattr(pr_phases_cli, "load_config", lambda _root: config)
-        monkeypatch.setattr(pr_phases, "run", no_gh)
+        monkeypatch.setattr(required_checks, "run", no_gh)
         monkeypatch.setattr(gh_module, "run", no_gh)
         path = tmp_path / "body.md"
         path.write_text(BODY, encoding="utf-8")

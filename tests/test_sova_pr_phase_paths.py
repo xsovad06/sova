@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 
 from sova.cli.app import app
 from sova.cli.commands import pr_phases as cli
-from sova.git import pr_phases
+from sova.git import pr_phases, required_checks
 from sova.git.pr import CheckConclusion, CheckStatus, CICheck
 from sova.git.pr_phases import PhaseError, Verdict
 from sova.git.worktree import GCResult
@@ -586,31 +586,38 @@ class TestPhaseHelpers:
             await pr_phases._git(Path("."), "config", "user.email")
 
     async def test_gh_returns_the_shell_result(self) -> None:
-        with patch.object(pr_phases, "run", AsyncMock(return_value=ShellResult(1, "out", "err"))):
-            assert await pr_phases._gh("pr", "view", env=None) == (False, "out", "err")
+        with patch.object(required_checks, "run", AsyncMock(return_value=ShellResult(1, "out", "err"))):
+            assert await required_checks.run_gh("pr", "view", env=None) == (False, "out", "err")
 
     def test_json_documents_skips_whitespace_between_pages(self) -> None:
-        assert pr_phases._json_documents("[1]\n\n  [2] ") == [[1], [2]]
+        assert required_checks.json_documents("[1]\n\n  [2] ") == [[1], [2]]
 
     @pytest.mark.parametrize("out", ["not json", "[1, 2]"])
     async def test_an_unparseable_pr_view_is_an_error(self, out: str) -> None:
         with (
-            patch.object(pr_phases, "_gh", AsyncMock(return_value=(True, out, ""))),
+            patch.object(required_checks, "run_gh", AsyncMock(return_value=(True, out, ""))),
             pytest.raises(PhaseError, match="Unable to parse PR #7"),
         ):
-            await pr_phases.pr_view(7, "state", repo="o/r", env=None)
+            await required_checks.pr_view(7, "state", repo="o/r", env=None)
 
     async def test_required_names_with_no_required_checks_are_empty(self) -> None:
         answer = (False, "", "no required checks reported on the 'feat/x' branch")
-        with patch.object(pr_phases, "_gh", AsyncMock(return_value=answer)):
-            assert await pr_phases._gh_required_names(7, repo="o/r", env=None) == []
+        with patch.object(required_checks, "run_gh", AsyncMock(return_value=answer)):
+            assert await required_checks._gh_required_names(7, repo="o/r", env=None) == []
 
     async def test_unparseable_required_names_are_an_error(self) -> None:
         with (
-            patch.object(pr_phases, "_gh", AsyncMock(return_value=(False, "{oops", "HTTP 502"))),
+            patch.object(required_checks, "run_gh", AsyncMock(return_value=(False, "{oops", "HTTP 502"))),
             pytest.raises(PhaseError, match="HTTP 502"),
         ):
-            await pr_phases._gh_required_names(7, repo="o/r", env=None)
+            await required_checks._gh_required_names(7, repo="o/r", env=None)
+
+    async def test_unparseable_workflow_runs_are_an_error(self) -> None:
+        with (
+            patch.object(required_checks, "run_gh", AsyncMock(return_value=(True, "{oops", ""))),
+            pytest.raises(PhaseError, match="Unable to list the workflow runs of abc: unexpected output"),
+        ):
+            await required_checks.head_runs("abc", repo="o/r", env=None)
 
     async def test_wait_ci_without_a_head_is_an_error(self) -> None:
         view = AsyncMock(return_value={"headRefOid": "", "baseRefName": "main"})

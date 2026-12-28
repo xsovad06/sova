@@ -17,7 +17,7 @@ import yaml
 from sova.adapters.review_threads import DismissOutcome, ReviewFinding, ReviewSnapshot
 from sova.config.models import IntegrationConfig
 from sova.git import merge as merge_module
-from sova.git import pr_phases
+from sova.git import pr_phases, required_checks
 from sova.git.pr import CheckConclusion, CheckStatus, CICheck, UnknownCommitError
 from sova.git.pr_phases import VERDICTS, FullSuiteLabel, PhaseError, Verdict
 
@@ -96,7 +96,8 @@ class FakeGitHub:
         self.merge_args: list[str] = []
         self.gh_args: list[tuple[str, ...]] = []
         self.now = 0.0
-        monkeypatch.setattr(pr_phases, "_gh", self._gh)
+        for module in (pr_phases, required_checks):
+            monkeypatch.setattr(module, "run_gh", self._gh)
         monkeypatch.setattr(pr_phases, "get_ci_checks_for_sha", self._checks)
         monkeypatch.setattr(pr_phases, "sha_has_workflow_runs", self._runs)
         monkeypatch.setattr(pr_phases, "run", self._run)

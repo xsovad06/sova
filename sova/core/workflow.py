@@ -1072,6 +1072,10 @@ class WorkflowEngine:
             agent_calls = 3 if batches_into_sonarcloud(self._ctx) else 1
             wait = self._ctx.config.external_reviews.timeout * 60
             return wait + agent_calls * agent_timeout + self._ctx.config.ci.max_wait + 120
+        if step_name == "resolve_external_reviews":
+            from sova.core.steps.resolve_external_reviews import ci_wait_budget
+
+            return agent_timeout + ci_wait_budget(self._ctx.config.ci)
         return agent_timeout
 
     def _run_elapsed_seconds(self) -> float:

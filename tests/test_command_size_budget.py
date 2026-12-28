@@ -52,7 +52,7 @@ _COMMAND_CAPS: dict[str, int] = {
     # dispositions and phase 1 steps state that its `reply` is the reason and that it closes as declined, not fixed.
     # Issue #1724 raised this by 400 for the rule that a PR body changes only through `sova pr set-body`, after
     # an empty file written back with `gh api -X PATCH` dropped PR #1715's closing link.
-    "address-pr.md": 41_300,
+    "address-pr.md": 41_700,  # #1777: a CI wait's exit 1 also means unreadable or a moved head
     "find-task.md": 15_500,
     # Raised from the #1363 target of 24,000 by 2,500 for folding open issues before filing: the fold search,
     # the fold comment posted only after confirmation, and the separate `folded=` and `deferred=` tracker
