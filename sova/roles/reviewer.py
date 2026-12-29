@@ -236,8 +236,8 @@ class ReviewerRole(AgentRole):
             log.info("reviewer.addressed_findings_loaded", count=len(addressed))
         # Panel review keeps its own thresholds: the re-review adjustment is the single-reviewer path's.
         rereview = not ctx.config.review.panel.enabled and await self._is_rereview(ctx, addressed)
-        # What earlier cycles declined rides with the addressed findings, so both review paths show it.
-        earlier = addressed + await self._load_declined_findings(ctx)
+        # What earlier cycles declined or left for the operator rides along, so both review paths show it.
+        earlier = addressed + await self._load_settled_or_waiting_findings(ctx, head_sha)
         if rereview:
             # Every threshold reader below (prompt, verdict, label, incomplete-review finding) takes
             # review.revise_severity from ctx.config, so raising it for this run keeps them in agreement.
@@ -639,28 +639,43 @@ class ReviewerRole(AgentRole):
         read = await self._read_review_history(ctx)
         return None if read is None else parse_review_history(read[0], trusted_login=read[1])
 
-    async def _load_declined_findings(self, ctx: ExecutionContext) -> list[dict]:
-        """The findings SOVA's earlier address cycles on this PR declined (``declined_findings()``), for the prompt.
+    async def _load_settled_or_waiting_findings(self, ctx: ExecutionContext, head_sha: str) -> list[dict]:
+        """The findings a re-review must not raise again: those SOVA's earlier address cycles on this PR declined
+        (``declined_findings()``), and those the newest one left for the operator (``waiting_findings``).
 
-        Each entry is marked ``declined`` and carries ``closes_issue`` (:meth:`_pr_closes_issue`), which decides
-        whether a declined acceptance criterion may still be reported. [] for a PR with no number or an unreadable
-        history, so the review runs as it did before.
+        A declined entry is marked ``declined`` and carries ``closes_issue`` (:meth:`_pr_closes_issue`), which decides
+        whether a declined acceptance criterion may still be reported; one left for the operator is marked
+        ``waiting``, its ``reason`` being the question asked. One with no review thread is left out once the PR has
+        moved off the commit its summary names: nothing else holds the PR for it then, so silence would let it merge
+        undecided. [] for a PR with no number or an unreadable history, so the review runs as it did before.
         """
         if not ctx.pr_number:
             return []
-        from sova.work.verdict import declined_findings
+        from sova.work.state import names_commit
+        from sova.work.verdict import declined_findings, parse_review_history
 
         try:
             read = await self._read_review_history(ctx)
         except (RuntimeError, OSError, ValueError, KeyError):
-            log.warning("reviewer.declined_findings_failed", pr=ctx.pr_number, exc_info=True)
+            log.warning("reviewer.earlier_decisions_failed", pr=ctx.pr_number, exc_info=True)
             return []
-        declined = declined_findings(read[0], trusted_login=read[1]) if read else []
+        if read is None:
+            return []
+        declined = declined_findings(read[0], trusted_login=read[1])
+        history = parse_review_history(read[0], trusted_login=read[1])
+        on_head = names_commit(history["waiting_sha"], head_sha)
+        waiting = [
+            {"description": f["finding"], "reason": f["question"], "waiting": True}
+            for f in history["waiting_findings"]
+            if on_head or f["thread_ids"]
+        ]
+        if waiting:
+            log.info("reviewer.waiting_findings_loaded", pr=ctx.pr_number, count=len(waiting))
         if not declined:
-            return []
+            return waiting
         closes = await self._pr_closes_issue(ctx)
         log.info("reviewer.declined_findings_loaded", pr=ctx.pr_number, count=len(declined), closes_issue=closes)
-        return [{**finding, "declined": True, "closes_issue": closes} for finding in declined]
+        return [*({**finding, "declined": True, "closes_issue": closes} for finding in declined), *waiting]
 
     async def _pr_closes_issue(self, ctx: ExecutionContext) -> bool:
         """True unless the PR body was read and does not close the issue under review (a "Part of" PR).

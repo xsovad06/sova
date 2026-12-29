@@ -36,9 +36,11 @@ from sova.git.diff import PatchChanges, PatchUnreadable, compare_pr_patches
 from sova.git.head_ci import read_head_ci_state
 from sova.git.pr import get_pr_head_sha
 from sova.git.required_checks import RequiredChecks
+from sova.ipc.notifications import NotificationKind, notify
 from sova.utils.gh import resolve_gh_env
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
+from sova.work.state import waiting_clause
 
 log = get_logger(component="step.resolve_review_threads")
 
@@ -308,7 +310,23 @@ async def finish_cycle_for_context(ctx: ExecutionContext) -> StepResult:
         ),
     )
     _record_outcome(ctx, code, remote_head, outcome, pushed_head)
+    _notify_left_for_operator(ctx, outcome)
     return _cycle_result(ctx, outcome)
+
+
+def _notify_left_for_operator(ctx: ExecutionContext, outcome: FinishOutcome) -> None:
+    """Tell a person that the cycle left them findings to decide, once its writes are done (a failed one is retried)."""
+    if not outcome.waiting or not outcome.ok:
+        return
+    notify(
+        ctx.config.notification,
+        "SOVA",
+        f"{ctx.project_dir.name} | PR #{ctx.pr_number}: {waiting_clause(len(outcome.waiting))}",
+        kind=NotificationKind.NEEDS_HUMAN,
+        subtitle=f"Address review needs you on {ctx.display_label}",
+        group=ctx.notification_group,
+        **ctx.notification_item,
+    )
 
 
 def _skip_result(ctx: ExecutionContext) -> StepResult | None:
