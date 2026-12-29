@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import signal
 import subprocess
+from collections.abc import AsyncIterator
 from unittest.mock import MagicMock, patch
 
 import psutil
 import pytest
 
-from sova.utils.process import ProcessTree, is_process_alive
+from sova.utils.process import ProcessTree, is_process_alive, stop_process
 from tests.process_fakes import is_running
 
 
@@ -38,6 +40,57 @@ class TestIsProcessAlive:
         with patch("sova.utils.process.os.kill", return_value=None) as kill:
             assert is_process_alive(pid) is False
         kill.assert_not_called()
+
+
+@contextlib.asynccontextmanager
+async def _child(script: str) -> AsyncIterator[asyncio.subprocess.Process]:
+    """Run *script* in sh, ready once it has printed a line. It never outlives the test, and no wait on it hangs."""
+    proc = await asyncio.create_subprocess_exec("sh", "-c", script, stdout=asyncio.subprocess.PIPE)
+    assert proc.stdout is not None
+    try:
+        async with asyncio.timeout(30):
+            await proc.stdout.readline()
+            yield proc
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+_IGNORES_SIGTERM = "trap '' TERM; echo ready; while :; do sleep 0.05; done"
+
+
+class TestStopProcess:
+    async def test_a_process_that_ends_at_sigterm_is_not_killed(self) -> None:
+        async with _child("echo ready; exec sleep 60") as proc:
+            await stop_process(proc, grace=60)
+            assert proc.returncode == -signal.SIGTERM
+
+    async def test_a_process_that_ignores_sigterm_is_killed_after_the_grace_period(self) -> None:
+        async with _child(_IGNORES_SIGTERM) as proc:
+            await stop_process(proc, grace=0.2)
+            assert await proc.wait() == -signal.SIGKILL
+
+    async def test_a_cancelled_caller_still_kills_the_process(self) -> None:
+        """A server cancels its shutdown a second time when it runs out of time: the agent must not outlive it."""
+        async with _child(_IGNORES_SIGTERM) as proc:
+            stopping = asyncio.create_task(stop_process(proc, grace=60))
+            await asyncio.sleep(0)  # let it send the SIGTERM and start waiting
+            stopping.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stopping
+            assert await proc.wait() == -signal.SIGKILL
+
+    @pytest.mark.parametrize("error", [ProcessLookupError(), PermissionError()])
+    async def test_a_process_that_cannot_be_signalled_is_left_alone(self, error: OSError) -> None:
+        """It is gone, or its PID was recycled to another user's process."""
+        proc = MagicMock()
+        proc.terminate.side_effect = error
+
+        await stop_process(proc, grace=60)
+
+        proc.wait.assert_not_called()
+        proc.kill.assert_not_called()
 
 
 def _spawn(script: str) -> tuple[subprocess.Popen[str], int]:

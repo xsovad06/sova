@@ -47,6 +47,7 @@ from sova.runs.validation import (
     _check_pr_merged_on_failure,
 )
 from sova.utils.logging import get_logger
+from sova.utils.process import stop_process
 
 log = get_logger(component="dashboard.control")
 
@@ -56,6 +57,9 @@ _DB_TERMINAL_POLL_INTERVAL = 30.0
 
 # How long finalization waits for the stderr reader to drain an exited process before storing its tail.
 _STDERR_DRAIN_TIMEOUT_S = 5.0
+
+# How long an agent stopped by the server's shutdown gets to exit before it is killed.
+_SHUTDOWN_GRACE_S = 2.0
 
 # Upper bound on how long finalization waits for the output reader to finish
 # draining an already-exited process, used when the spawning runtime declared
@@ -571,41 +575,41 @@ def _engine_already_announced(
     return announced_status == TaskStatus.DONE and not status_changed and engine_announced_finish
 
 
-async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
-    """Wait for the process to exit, then finalize the DB record."""
-    from sova.runs.handoff import _process_auto_handoff
-    from sova.runs.resource import _finalize_resource_monitoring
+async def _stop_on_shutdown(agent: AgentState) -> None:
+    """End an agent that no later server could adopt.
 
-    if agent.process is None:
-        return
+    Only lifespan shutdown cancels the finalize task. Under a service manager (systemd, launchd) the server is
+    restarted and a file-backed agent, which runs in its own session with its output in files, outlives it: leave
+    it for the next server to adopt (recover_stale_runs). An interactive server has no successor, so it stops its
+    agents like a pipe-backed one, whose pipes die with it anyway.
+    """
+    from sova.utils.service_manager import agents_outlive_server
 
+    if isinstance(agent.process, FileAgentProcess) and agents_outlive_server():
+        log.info("finalize.cancelled_agent_left_running", run_id=agent.run_id, pid=agent.process.pid)
+    elif agent.process.is_running:
+        await stop_process(agent.process._proc, grace=_SHUTDOWN_GRACE_S)
+
+
+async def _recover_merge_result(agent: AgentState, status: str, exit_code: int) -> tuple[str, int]:
+    """The status and exit code of a failed run, corrected when it is a merge run whose PR merged or is queued."""
+    cmd_name = agent.role.removeprefix("command:").removeprefix("/").split()[0]
+    if cmd_name not in _MERGE_ROLES:
+        return status, exit_code
+    if not await _check_pr_merged_on_failure(agent.pr_number, agent.project_dir):
+        return await _check_merge_queue_on_failure(agent, agent.run_id, status, exit_code)
+
+    log.info("finalize.merge_succeeded_despite_crash", run_id=agent.run_id, pr=agent.pr_number, exit_code=exit_code)
     try:
-        exit_code = await _wait_with_terminal_check(agent)
-    except asyncio.CancelledError:
-        # Only lifespan shutdown cancels this task. Under a service manager (systemd, launchd) the server is
-        # restarted and a file-backed agent, which runs in its own session with its output in files, outlives
-        # it: leave it for the next server to adopt (recover_stale_runs). An interactive server has no
-        # successor, so it stops its agents like a pipe-backed one, whose pipes die with it anyway.
-        from sova.utils.service_manager import agents_outlive_server
+        await _crash_recovery_cleanup(agent)
+    except Exception:  # noqa: BLE001 (cleanup is best-effort; finalization must complete regardless)
+        log.warning("finalize.crash_recovery_cleanup_failed", pr=agent.pr_number, exc_info=True)
+    return TaskStatus.DONE, 0
 
-        if isinstance(agent.process, FileAgentProcess) and agents_outlive_server():
-            log.info("finalize.cancelled_agent_left_running", run_id=agent.run_id, pid=agent.process.pid)
-        elif agent.process is not None and agent.process.is_running:
-            try:
-                agent.process._proc.terminate()
-            except OSError:
-                pass
-            else:
-                try:
-                    await asyncio.wait_for(agent.process._proc.wait(), timeout=2.0)
-                except (TimeoutError, asyncio.CancelledError):
-                    try:
-                        agent.process._proc.kill()
-                    except OSError:
-                        pass
-        raise
+
+async def _resolve_exit(agent: AgentState, exit_code: int) -> tuple[str, int, str | None]:
+    """The run's status, its corrected exit code and, for a triage run that did not do its work, the reason."""
     run_id = agent.run_id
-
     # A runtime stream parser (e.g. Codex's) may report a terminal failure
     # event (turn.failed/error) through the JSONL stream rather than through
     # the exit code. The reader has to have consumed that event before it can
@@ -619,11 +623,7 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
     # nonzero exit code already finalizes as "failed" below, and re-acting
     # here would double-report the same failure.
     if agent.stream_failure and exit_code == 0:
-        log.warning(
-            "finalize.stream_reported_failure",
-            run_id=run_id,
-            detail=agent.stream_failure,
-        )
+        log.warning("finalize.stream_reported_failure", run_id=run_id, detail=agent.stream_failure)
         exit_code = 1
 
     # Triage has no inner workflow to set a terminal DB status. Verify the tracker
@@ -635,52 +635,175 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
         if triage_error is not None:
             exit_code = EXIT_OUTCOME_UNKNOWN if triage_validation.network_blocked else 1
 
-    outcome_unknown = exit_code == EXIT_OUTCOME_UNKNOWN
-    status = TaskStatus.DONE if exit_code == 0 else (TaskStatus.INTERRUPTED if outcome_unknown else TaskStatus.FAILED)
-
-    if exit_code != 0 and agent.pr_number is not None:
-        cmd_name = agent.role.removeprefix("command:").removeprefix("/").split()[0]
-        if cmd_name in _MERGE_ROLES:
-            if await _check_pr_merged_on_failure(agent.pr_number, agent.project_dir):
-                log.info(
-                    "finalize.merge_succeeded_despite_crash",
-                    run_id=run_id,
-                    pr=agent.pr_number,
-                    exit_code=exit_code,
-                )
-                status = TaskStatus.DONE
-                exit_code = 0
-
-                try:
-                    await _crash_recovery_cleanup(agent)
-                except Exception:  # noqa: BLE001 (cleanup is best-effort; finalization must complete regardless)
-                    log.warning(
-                        "finalize.crash_recovery_cleanup_failed",
-                        pr=agent.pr_number,
-                        exc_info=True,
-                    )
-            else:
-                status, exit_code = await _check_merge_queue_on_failure(
-                    agent,
-                    run_id,
-                    status,
-                    exit_code,
-                )
+    if exit_code == 0:
+        status = TaskStatus.DONE
+    else:
+        status = TaskStatus.INTERRUPTED if exit_code == EXIT_OUTCOME_UNKNOWN else TaskStatus.FAILED
+        if agent.pr_number is not None:
+            status, exit_code = await _recover_merge_result(agent, status, exit_code)
 
     if exit_code == 0 and agent.pr_number is not None:
         await _check_merge_queue_marker_file(agent, run_id)
+    return status, exit_code, triage_error
 
-    cost = agent.last_result_cost or 0.0
+
+async def _store_run_output(agent: AgentState) -> None:
+    """Flush what the run printed and used, before its record becomes terminal."""
+    from sova.runs.resource import _finalize_resource_monitoring
 
     if agent.output_writer:
         try:
             await agent.output_writer.close()
         except (OSError, RuntimeError, SQLAlchemyError):
-            log.warning("output_writer.close_failed", run_id=run_id, exc_info=True)
+            log.warning("output_writer.close_failed", run_id=agent.run_id, exc_info=True)
 
-    await _persist_stderr_tail(agent, run_id)
-
+    await _persist_stderr_tail(agent, agent.run_id)
     await _finalize_resource_monitoring(agent)
+
+
+async def _downgrade_unproven_run(agent: AgentState) -> str | None:
+    """Validate that a cleanly exited run did its work, and return the status it was downgraded to if not.
+
+    A command can exit 0 without its core work (address-pr with no pushed commit, review-pr with no posted review).
+    """
+    run_id = agent.run_id
+    validation = await _validate_command_outcome(run_id, agent)
+    failure_reason = validation.failure_reason
+    # A validation that could not reach GitHub proves nothing about the
+    # run, so it is recorded as "interrupted" rather than "failed". The
+    # pipeline validator is local and has no such ambiguity.
+    network_blocked = validation.network_blocked
+    if not failure_reason:
+        failure_reason = await _validate_pipeline_outcome(run_id, agent)
+        network_blocked = False
+    if not failure_reason:
+        return None
+    status = TaskStatus.INTERRUPTED if network_blocked else TaskStatus.FAILED
+    await _downgrade_to_failed(run_id, failure_reason, agent.project_dir, status=status)
+    log.warning("agent.outcome_validation_failed", run_id=run_id, reason=failure_reason, status=status)
+    return status
+
+
+async def _outcome_already_announced(
+    agent: AgentState, announced_status: str, *, outcome_downgraded: bool, status_changed: bool
+) -> bool:
+    """``_engine_already_announced()``, reading from the database only the marker the recorded status needs."""
+    run_id, project_dir = agent.run_id, agent.project_dir
+    return _engine_already_announced(
+        announced_status=announced_status,
+        engine_announced_failure=announced_status == TaskStatus.FAILED
+        and not outcome_downgraded
+        and await _engine_announced_failure(run_id, project_dir),
+        engine_announced_finish=announced_status == TaskStatus.DONE
+        and not status_changed
+        and not outcome_downgraded
+        and await _engine_announced_finish(run_id, project_dir),
+        engine_announced_pause=announced_status == TaskStatus.AWAITING_APPROVAL
+        and not outcome_downgraded
+        and await _engine_announced_pause(run_id, project_dir),
+        outcome_downgraded=outcome_downgraded,
+        status_changed=status_changed,
+    )
+
+
+async def _notify_exit(
+    agent: AgentState,
+    announced_status: str,
+    *,
+    exit_code: int,
+    cost: float,
+    outcome_downgraded: bool,
+    status_changed: bool,
+) -> None:
+    """Tell a person how the run ended, unless its engine already did or the outcome is unknown."""
+    from sova.ipc.notifications import notify
+
+    run_id = agent.run_id
+    already_announced = await _outcome_already_announced(
+        agent, announced_status, outcome_downgraded=outcome_downgraded, status_changed=status_changed
+    )
+    cfg = load_config(agent.project_dir)
+    if exit_code == EXIT_OUTCOME_UNKNOWN:
+        # Not a confirmed failure: the run is recorded "interrupted", and blaming it would be a guess.
+        log.info("notify.skipped_outcome_unknown", run_id=run_id)
+        return
+    if already_announced:
+        log.info("notify.skipped_already_announced", run_id=run_id, status=announced_status)
+        if exit_code != 0 and announced_status != TaskStatus.FAILED:
+            # A pause or finish was announced, yet the process then exited abnormally (a failed run exits non-zero
+            # by design): nothing for a person to act on beyond the notice they had, but the exit is logged.
+            log.warning(
+                "agent.abnormal_exit_after_announced_outcome",
+                run_id=run_id,
+                exit_code=exit_code,
+                status=announced_status,
+            )
+        return
+
+    message = agent.project_dir.name
+    if announced_status == TaskStatus.AWAITING_APPROVAL:
+        # The engine's pause notice never went out (its worker exited first): a person must still hear of it.
+        verb = "paused"
+        message += " | Awaiting approval"
+    elif exit_code != 0:
+        verb = "failed"
+        message += f" | Exit code {exit_code}"
+    else:
+        verb = "finished"
+        message += f" | ${cost:.4f}" if cost else ""
+    role_label = agent.role.split(":")[-1].replace("-", " ").title()
+    issue_label = f"#{agent.issue}" if agent.issue else role_label
+    notify(
+        cfg.notification,
+        "SOVA",
+        message,
+        kind=_exit_notification_kind(
+            exit_code,
+            announced_status=announced_status,
+            outcome_downgraded=outcome_downgraded,
+            status_changed=status_changed,
+        ),
+        subtitle=f"{role_label} {verb} {issue_label}",
+        group=f"sova-{agent.issue or agent.role or 'run'}",
+        issue=agent.issue or None,
+        pr_number=agent.pr_number,
+        run_id=run_id,
+        project_dir=agent.project_dir,
+    )
+
+
+def _schedule_telemetry_push(agent: AgentState) -> None:
+    """Send the run to the telemetry hub in the background, if one is configured."""
+    try:
+        from sova.runs.resource import _background_tasks
+
+        cfg = load_config(agent.project_dir)
+        if cfg.telemetry.hub_url and agent.run_id:
+            from sova.runs.telemetry_push import push_telemetry
+
+            task = asyncio.create_task(push_telemetry(agent.run_id, agent.project_dir, cfg))
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
+    except Exception:  # noqa: BLE001 (telemetry scheduling is best-effort and must not block finalization)
+        log.debug("telemetry.schedule_failed", run_id=agent.run_id, exc_info=True)
+
+
+async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
+    """Wait for the process to exit, then finalize the DB record."""
+    from sova.runs.handoff import _process_auto_handoff
+
+    if agent.process is None:
+        return
+
+    try:
+        exit_code = await _wait_with_terminal_check(agent)
+    except asyncio.CancelledError:
+        await _stop_on_shutdown(agent)
+        raise
+    run_id = agent.run_id
+    status, exit_code, triage_error = await _resolve_exit(agent, exit_code)
+    cost = agent.last_result_cost or 0.0
+    await _store_run_output(agent)
 
     # Before the terminal status is written: the status producer reloads the board as soon as it sees the run
     # leave the active set, and that reload must not be answered from caches this run made stale (#1534). Remembered,
@@ -694,43 +817,15 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
     finalize_kwargs = {"outcome_error": triage_error} if triage_error is not None else {}
     status_changed = await _finalize_task_run(run_id, exit_code=exit_code, agent=agent, **finalize_kwargs)
 
-    # Validate that command runs actually produced expected outcomes.
-    # Downgrades "done" to "failed" if the command exited cleanly but
-    # didn't actually perform its core work (e.g., address-pr without
-    # pushing commits, review-pr without posting a review).
     outcome_downgraded = False
     if exit_code == 0 and run_id and agent.role != "triage":
-        validation = await _validate_command_outcome(run_id, agent)
-        failure_reason = validation.failure_reason
-        # A validation that could not reach GitHub proves nothing about the
-        # run, so it is recorded as "interrupted" rather than "failed". The
-        # pipeline validator is local and has no such ambiguity.
-        network_blocked = validation.network_blocked
-        if not failure_reason:
-            failure_reason = await _validate_pipeline_outcome(run_id, agent)
-            network_blocked = False
-        if failure_reason:
-            status = TaskStatus.INTERRUPTED if network_blocked else TaskStatus.FAILED
-            await _downgrade_to_failed(run_id, failure_reason, agent.project_dir, status=status)
-            exit_code = 1
-            outcome_downgraded = True
-            log.warning(
-                "agent.outcome_validation_failed",
-                run_id=run_id,
-                reason=failure_reason,
-                status=status,
-            )
+        if downgraded_to := await _downgrade_unproven_run(agent):
+            status, exit_code, outcome_downgraded = downgraded_to, 1, True
 
     async with pa._lock:
         pa.agents.pop(run_id, None)
         pa.recently_completed.append(
-            CompletedAgent(
-                run_id=run_id,
-                issue=agent.issue,
-                role=agent.role,
-                status=status,
-                cost=cost,
-            )
+            CompletedAgent(run_id=run_id, issue=agent.issue, role=agent.role, status=status, cost=cost)
         )
 
     # After the pop, so a client refetching on these events no longer sees the
@@ -750,121 +845,19 @@ async def _wait_and_finalize(pa: ProjectAgents, agent: AgentState) -> None:
         await _finalize_lifecycle_phase(run_id, exit_code, agent.last_result_cost or 0.0, agent.project_dir)
 
     try:
-        from sova.ipc.notifications import notify
-
-        # Inside the best-effort block: this read only picks a notification kind, so whatever it raises must not
-        # skip the lifecycle finalization or the auto-handoff that follow.
-        engine_announced_failure = (
-            announced_status == TaskStatus.FAILED
-            and not outcome_downgraded
-            and await _engine_announced_failure(run_id, agent.project_dir)
-        )
-        engine_announced_finish = (
-            announced_status == TaskStatus.DONE
-            and not status_changed
-            and not outcome_downgraded
-            and await _engine_announced_finish(run_id, agent.project_dir)
-        )
-        engine_announced_pause = (
-            announced_status == TaskStatus.AWAITING_APPROVAL
-            and not outcome_downgraded
-            and await _engine_announced_pause(run_id, agent.project_dir)
-        )
-        cfg = load_config(agent.project_dir)
-        role_label = agent.role.split(":")[-1].replace("-", " ").title()
-        project_name = agent.project_dir.name
-        issue_label = f"#{agent.issue}" if agent.issue else role_label
-        group_key = f"sova-{agent.issue or agent.role or 'run'}"
-        # Recomputed: the merge-role branch above can turn an unknown outcome into a confirmed merge (exit 0).
-        outcome_unknown = exit_code == EXIT_OUTCOME_UNKNOWN
-        kind = _exit_notification_kind(
-            exit_code,
-            announced_status=announced_status,
+        await _notify_exit(
+            agent,
+            announced_status,
+            exit_code=exit_code,
+            cost=cost,
             outcome_downgraded=outcome_downgraded,
             status_changed=status_changed,
         )
-        if outcome_unknown:
-            # Not a confirmed failure: the run is recorded "interrupted", and blaming it would be a guess.
-            log.info("notify.skipped_outcome_unknown", run_id=run_id)
-        elif _engine_already_announced(
-            announced_status=announced_status,
-            engine_announced_failure=engine_announced_failure,
-            engine_announced_finish=engine_announced_finish,
-            engine_announced_pause=engine_announced_pause,
-            outcome_downgraded=outcome_downgraded,
-            status_changed=status_changed,
-        ):
-            log.info("notify.skipped_already_announced", run_id=run_id, status=announced_status)
-            if exit_code != 0 and announced_status != TaskStatus.FAILED:
-                # A pause or finish was announced, yet the process then exited abnormally (a failed run exits non-zero
-                # by design): nothing for a person to act on beyond the notice they had, but the exit is logged.
-                log.warning(
-                    "agent.abnormal_exit_after_announced_outcome",
-                    run_id=run_id,
-                    exit_code=exit_code,
-                    status=announced_status,
-                )
-        elif announced_status == TaskStatus.AWAITING_APPROVAL:
-            # The engine's pause notice never went out (its worker exited first): a person must still hear of it.
-            notify(
-                cfg.notification,
-                "SOVA",
-                f"{project_name} | Awaiting approval",
-                kind=kind,
-                subtitle=f"{role_label} paused {issue_label}",
-                group=group_key,
-                issue=agent.issue or None,
-                pr_number=agent.pr_number,
-                run_id=run_id,
-                project_dir=agent.project_dir,
-            )
-        elif exit_code != 0:
-            notify(
-                cfg.notification,
-                "SOVA",
-                f"{project_name} | Exit code {exit_code}",
-                kind=kind,
-                subtitle=f"{role_label} failed {issue_label}",
-                group=group_key,
-                issue=agent.issue or None,
-                pr_number=agent.pr_number,
-                run_id=run_id,
-                project_dir=agent.project_dir,
-            )
-        else:
-            msg = project_name
-            if cost:
-                msg += f" | ${cost:.4f}"
-            notify(
-                cfg.notification,
-                "SOVA",
-                msg,
-                kind=kind,
-                subtitle=f"{role_label} finished {issue_label}",
-                group=group_key,
-                issue=agent.issue or None,
-                pr_number=agent.pr_number,
-                run_id=run_id,
-                project_dir=agent.project_dir,
-            )
     except Exception:  # noqa: BLE001 (notification is best-effort; config and OS notifier both fail in many ways)
         log.debug("notify.failed", run_id=run_id, exc_info=True)
 
     log.info("agent.completed", run_id=run_id, issue=agent.issue, status=status, cost=cost)
-
-    # Schedule non-blocking telemetry push if hub is configured
-    try:
-        from sova.runs.resource import _background_tasks
-
-        tel_cfg = load_config(agent.project_dir)
-        if tel_cfg.telemetry.hub_url and run_id:
-            from sova.runs.telemetry_push import push_telemetry
-
-            t = asyncio.create_task(push_telemetry(run_id, agent.project_dir, tel_cfg))
-            _background_tasks.add(t)
-            t.add_done_callback(_background_tasks.discard)
-    except Exception:  # noqa: BLE001 (telemetry scheduling is best-effort and must not block finalization)
-        log.debug("telemetry.schedule_failed", run_id=run_id, exc_info=True)
+    _schedule_telemetry_push(agent)
 
     if exit_code == 0:
         await _process_auto_handoff(agent, pa)

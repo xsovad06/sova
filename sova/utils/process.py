@@ -45,6 +45,29 @@ def is_process_alive(pid: int) -> bool:
     return True
 
 
+async def stop_process(proc: asyncio.subprocess.Process, *, grace: float) -> None:
+    """End one child process: SIGTERM, up to *grace* seconds, then SIGKILL.
+
+    The SIGKILL is sent even when the caller is cancelled during the grace period, and is not waited for. A process
+    that is gone, or whose PID now belongs to another user, is left alone. Its own children are not signalled: see
+    ``ProcessTree`` for that.
+    """
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    ended = False
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=grace)
+        ended = True
+    except TimeoutError:
+        log.debug("process.grace_expired", pid=proc.pid, grace=grace)
+    finally:
+        if not ended:
+            with contextlib.suppress(OSError):
+                proc.kill()
+
+
 def _process_tree(roots: list[psutil.Process]) -> list[psutil.Process]:
     """*roots* and all their descendants that still run."""
     tree: dict[psutil.Process, None] = {}
