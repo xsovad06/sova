@@ -2714,6 +2714,18 @@ class InvariantRepo:
         self.git("push", "-q", "origin", "main")
         return sha
 
+    def move_base(self, files: dict[str, str]) -> None:
+        """Land *files* on origin's main from another clone. This one learns of it only by fetching."""
+        other = self.dir.parent / "other"
+        if not other.exists():
+            self.git("clone", "-q", str(self.origin), str(other), cwd=self.dir.parent)
+        for path, content in files.items():
+            (other / path).parent.mkdir(parents=True, exist_ok=True)
+            (other / path).write_text(content, encoding="utf-8")
+        self.git("add", "-A", cwd=other)
+        self.git("commit", "-q", "-m", "feat(docs): the base moves", cwd=other)
+        self.git("push", "-q", "origin", "main", cwd=other)
+
     def start_branch(self, name: str = "feat/work") -> None:
         self.git("checkout", "-q", "-b", name)
 

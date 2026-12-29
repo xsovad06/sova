@@ -9,6 +9,7 @@ never shown: it can carry exception text or git output, which only the server lo
 
 from __future__ import annotations
 
+import shlex
 from dataclasses import dataclass
 from typing import Literal
 
@@ -48,9 +49,25 @@ _FAILURES: dict[str, tuple[str, _Fix]] = {
         "names them), then retry.",
         "retry",
     ),
+    RebaseFailure.UNCOMMITTED: (
+        "the uncommitted changes in the branch's worktree conflict with the new base in {files}. The branch and the "
+        "changes were left as they were. Commit or discard the changes, then retry.",
+        "retry",
+    ),
+    RebaseFailure.RESTORE_POINT: (
+        "SOVA could not record the state of the branch's worktree, so it left it alone. Retry.",
+        "retry",
+    ),
     RebaseFailure.STASH: (
         "the uncommitted changes in the branch's worktree could not be put back and are kept in git stash. Find "
         "the entry with git stash list, apply it in that worktree, then retry.",
+        "none",
+    ),
+    RebaseFailure.UNRESTORED: (
+        "SOVA could not undo it, so the branch and the files in its worktree may not be as they were. Their state "
+        "before the rebase is kept in {recovery_ref}. To get it back, run these in that worktree: git rebase --quit "
+        "(if a rebase is unfinished), git symbolic-ref HEAD {branch_ref}, git reset --hard {recovery_ref}, "
+        "git reset {recovery_ref}~1. Then retry.",
         "none",
     ),
     RebaseFailure.GIT: (
@@ -102,7 +119,11 @@ def describe_rebase_result(result: dict, *, issue_number: int) -> RebaseOutcome:
         reason = str(result.get("reason") or "")
         return RebaseOutcome(ok=True, message=f"Rebase skipped: {reason}" if reason else "Rebase skipped")
     template, fix = _FAILURES.get(str(result.get("cause") or ""), _UNEXPECTED)
-    message = template.format(files=_named_files(result.get("unresolved_files") or []))
+    message = template.format(
+        files=_named_files(result.get("unresolved_files") or []),
+        recovery_ref=result.get("recovery_ref") or "<the ref in the server log>",
+        branch_ref=_quoted_branch_ref(result.get("recovery_branch")),
+    )
     pr_number = result.get("pr_number")
     return RebaseOutcome(ok=False, message=f"Rebase failed: {message}", fix=_fix_action(fix, issue_number, pr_number))
 
@@ -111,6 +132,11 @@ def describe_rebase_crash(issue_number: int) -> RebaseOutcome:
     """The outcome when the rebase could not even be run (the dashboard's own call raised)."""
     template, fix = _UNEXPECTED
     return RebaseOutcome(ok=False, message=f"Rebase failed: {template}", fix=_fix_action(fix, issue_number, None))
+
+
+def _quoted_branch_ref(branch: object) -> str:
+    """The branch's ref as a shell word: a branch name may hold ``$`` and other metacharacters."""
+    return shlex.quote(f"refs/heads/{branch}") if branch else "refs/heads/<the branch>"
 
 
 def _named_files(files: list[str]) -> str:

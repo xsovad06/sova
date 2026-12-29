@@ -709,6 +709,26 @@ class TestAttemptAutoRebaseExecution:
         ops.write_manual_handoff.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_keeps_a_worktree_that_could_not_be_put_back(self, tmp_path: Path) -> None:
+        from sova.git.rebase import RebaseFailure
+        from sova.supervisor.rebase import attempt_auto_rebase
+
+        factory, _session, mock_task_run, pr_info = self._setup_mocks()
+        ops = _make_ops()
+        self._cfg_mock(ops)
+        ops.get_pr_info.return_value = pr_info
+        ops.already_attempted.return_value = False
+        ops.create_worktree.return_value = MagicMock(path=tmp_path / "wt")
+        ops.create_rebase_run.return_value = mock_task_run
+        failed = MagicMock(success=False, error="not undone", cause=RebaseFailure.UNRESTORED, unresolved_files=())
+        ops.rebase_with_conflict_resolution.return_value = (failed, Decimal("0"))
+
+        result = await attempt_auto_rebase(42, Path("/fake"), factory, ops=ops)
+
+        assert result["cause"] == RebaseFailure.UNRESTORED
+        ops.cleanup_worktree.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_reuses_existing_worktree_for_branch(self) -> None:
         """When the branch is already checked out in another worktree (e.g. the
         developer's persistent worktree), reuse it instead of trying to create
@@ -872,12 +892,14 @@ class TestAttemptAutoRebaseExecution:
                 error="Unresolved conflicts after 2 attempts: a.py",
                 cause=RebaseFailure.CONFLICTS,
                 unresolved_files=("a.py",),
+                recovery_ref="refs/sova/snapshot/0123",
             ),
             Decimal("0.05"),
         )
         result = await attempt_auto_rebase(42, Path("/fake"), factory, ops=ops)
 
         assert (result["status"], result["cause"], result["unresolved_files"]) == ("failed", "conflicts", ["a.py"])
+        assert result["recovery_ref"] == "refs/sova/snapshot/0123"
         ops.run_pre_push_hook.assert_not_called()
 
     @pytest.mark.asyncio

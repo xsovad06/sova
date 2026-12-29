@@ -11,6 +11,7 @@ from sova.core.context import ExecutionContext
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult, trigger_coderabbit_review
 from sova.core.steps.commit_convention import format_type_scope, resolve_default_scope, resolve_default_type
 from sova.git.artifact_exclusions import EXCLUDED_PATHSPECS, IGNORABLE_UNTRACKED_RE
+from sova.git.branch import base_refs
 from sova.git.untracked_collisions import untracked_note_excludes
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
@@ -520,7 +521,8 @@ class AddressExternalFindingsStep(BaseStep):
             )
         has_changes = check.has_changes
 
-        post_log = await run("git", "log", f"{ctx.base_branch}..HEAD", "--oneline", cwd=ctx.working_dir)
+        base = await base_refs(ctx.working_dir, ctx.base_branch)
+        post_log = await run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=ctx.working_dir)
         post_count = len(post_log.stdout.strip().splitlines()) if post_log.success and post_log.stdout.strip() else 0
         new_commits = post_count > prev_count
 
@@ -549,7 +551,8 @@ class AddressExternalFindingsStep(BaseStep):
         # worktree, so "previous" commit count must be read before it runs,
         # not after (text-only invoke() could never move HEAD, so this ordering
         # did not matter under the prior implementation).
-        log_result = await run("git", "log", f"{ctx.base_branch}..HEAD", "--oneline", cwd=ctx.working_dir)
+        base = await base_refs(ctx.working_dir, ctx.base_branch)
+        log_result = await run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=ctx.working_dir)
         prev_commits = log_result.stdout.strip() if log_result.success else ""
         prev_count = len(prev_commits.splitlines()) if prev_commits else 0
 
@@ -673,7 +676,8 @@ class AddressExternalFindingsStep(BaseStep):
         check = await self._check_uncommitted_changes(ctx)
         if not check.checked:
             return GateCheckResult(passed=False, reason="Could not verify worktree state")
-        log_result = await run("git", "log", f"{ctx.base_branch}..HEAD", "--oneline", cwd=ctx.working_dir)
+        base = await base_refs(ctx.working_dir, ctx.base_branch)
+        log_result = await run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=ctx.working_dir)
         has_commits = bool(log_result.success and log_result.stdout.strip())
         if check.has_changes:
             return GateCheckResult(passed=False, reason="Uncommitted changes after addressing findings")

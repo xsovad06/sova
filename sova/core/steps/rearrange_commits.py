@@ -30,6 +30,7 @@ from sova.core.steps._commit_fold import (
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.git.artifact_exclusions import EXCLUDED_PATHSPECS as _EXCLUDED_PATHSPECS
 from sova.git.artifact_exclusions import IGNORABLE_UNTRACKED_RE as _IGNORABLE_UNTRACKED_RE
+from sova.git.branch import base_refs
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
 
@@ -467,7 +468,8 @@ class RearrangeCommitsStep(BaseStep):
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
         """Gate: branch must have at least one commit ahead of base with no uncommitted changes."""
-        log_result = await run("git", "log", f"{ctx.base_branch}..HEAD", "--oneline", cwd=ctx.working_dir)
+        base = await base_refs(ctx.working_dir, ctx.base_branch)
+        log_result = await run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=ctx.working_dir)
         has_commits = bool(log_result.success and log_result.stdout.strip())
         if not has_commits:
             return GateCheckResult(passed=False, reason="No commits ahead of base after rearranging")

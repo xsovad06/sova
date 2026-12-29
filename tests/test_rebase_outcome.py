@@ -81,8 +81,26 @@ class TestFixActions:
         assert outcome.fix is None
         assert "git stash list" in outcome.message
 
+    def test_a_rebase_that_could_not_be_undone_names_the_ref_that_keeps_the_work(self) -> None:
+        """It is not in the stash: the worktree may have been clean, or the stash itself failed."""
+        ref = "refs/sova/snapshot/0123456789abcdef"
+
+        outcome = describe_rebase_result(_failed(RebaseFailure.UNRESTORED, recovery_ref=ref), issue_number=42)
+
+        assert outcome.fix is None
+        assert f"git reset --hard {ref}, git reset {ref}~1" in outcome.message
+        assert "git stash" not in outcome.message
+
 
 class TestMessages:
+    def test_a_branch_name_is_quoted_in_the_recovery_command(self) -> None:
+        outcome = describe_rebase_result(
+            _failed(RebaseFailure.UNRESTORED, recovery_ref="refs/sova/snapshot/abc", recovery_branch="feat/$HOME"),
+            issue_number=42,
+        )
+
+        assert "git symbolic-ref HEAD 'refs/heads/feat/$HOME'" in outcome.message
+
     def test_unresolved_conflicts_name_the_files(self) -> None:
         outcome = describe_rebase_result(
             _failed(RebaseFailure.CONFLICTS, unresolved_files=["a.py", "b.py"]), issue_number=42

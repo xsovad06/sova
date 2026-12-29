@@ -559,6 +559,8 @@ class TestStepDeadlineRunawayInteraction:
                 ),
             ),
             patch("sova.core.steps.develop.dispatch_prompt", side_effect=_hanging_fix_invoke),
+            # tmp_path is no git repository, so git could not name the edited tests.
+            patch.object(DevelopStep, "_uncommitted_tests", new=AsyncMock(return_value=frozenset())),
         ):
             result = await engine.run()
 

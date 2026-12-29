@@ -51,8 +51,8 @@ class AutoRebaseFailure(StrEnum):
     """Where ``attempt_auto_rebase()`` failed, as the ``cause`` of a ``failed`` result.
 
     The rebase step itself reports ``RebaseFailure``'s values (``conflicts``, ``fetch``, ...) as its cause; these
-    are the stages around it. A caller explaining a failure to a user reads ``cause`` (and ``unresolved_files``),
-    never ``error``, which can carry exception text or git output.
+    are the stages around it. A caller explaining a failure to a user reads ``cause`` (and ``unresolved_files``
+    and ``recovery_ref``), never ``error``, which can carry exception text or git output.
     """
 
     PR_LOOKUP = "pr_lookup"  # GitHub could not be asked for the issue's PR
@@ -199,6 +199,8 @@ async def _run_locked_rebase(
     """
     worktree_path: Path | None = None
     reused_worktree = False
+    # A worktree the rebase could not put back stays: the recovery commands shown to the user run in it.
+    keep_worktree = False
     task_run: TaskRun | None = None
     try:
         if await ops.already_attempted(pr_number, head_sha, session_factory, retry_failed=retry_failed):
@@ -242,7 +244,7 @@ async def _run_locked_rebase(
             return resolution
         worktree_path, reused_worktree = resolution
 
-        return await _run_rebase_and_push(
+        outcome = await _run_rebase_and_push(
             issue_number=issue_number,
             pr_number=pr_number,
             branch=branch,
@@ -254,6 +256,8 @@ async def _run_locked_rebase(
             session_factory=session_factory,
             ops=ops,
         )
+        keep_worktree = outcome.get("cause") == RebaseFailure.UNRESTORED
+        return outcome
 
     except asyncio.CancelledError:
         log.info("auto_rebase.cancelled", issue=issue_number, pr=pr_number)
@@ -268,7 +272,7 @@ async def _run_locked_rebase(
         return {"status": "failed", "pr_number": pr_number, "error": str(exc), "cause": AutoRebaseFailure.UNEXPECTED}
 
     finally:
-        if worktree_path is not None and not reused_worktree:
+        if worktree_path is not None and not reused_worktree and not keep_worktree:
             try:
                 await ops.cleanup_worktree(worktree_path, cwd=project_dir)
             except (RuntimeError, OSError):
@@ -415,6 +419,8 @@ async def _run_rebase_and_push(
             "error": result.error,
             "cause": result.cause or RebaseFailure.GIT,
             "unresolved_files": list(result.unresolved_files),
+            "recovery_ref": result.recovery_ref,
+            "recovery_branch": result.recovery_branch,
         }
 
     hook_result = await ops.run_pre_push_hook(worktree_path, project_dir=project_dir)

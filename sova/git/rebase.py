@@ -5,19 +5,25 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from dataclasses import dataclass
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
-from pathlib import Path
-from typing import TYPE_CHECKING
+from functools import partial
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, TypedDict, Unpack
 
 from sova.config.loader import load_config
 from sova.git.artifact_exclusions import WORKTREE_STASH_EXCLUDED_PATHS, unstage_command
-from sova.git.untracked_collisions import clear_conflicting_runtime_files, runtime_stash_pathspecs
+from sova.git.snapshot import WorktreeSnapshot, capture_snapshot, pin_snapshot, restore_snapshot, unpin_snapshot
+from sova.git.untracked_collisions import clear_conflicting_runtime_files, runtime_stash_pathspecs, tracked_blobs
+from sova.git.worktree import branch_can_move, unfinished_operation
 from sova.llm.models import LLMResult
+from sova.utils.aio import uninterrupted
 from sova.utils.env import scrub_orchestrator_env
 from sova.utils.logging import get_logger
-from sova.utils.shell import run
+from sova.utils.shell import ShellResult, run, run_checked
 
 if TYPE_CHECKING:
     from sova.config.models import ProjectConfig
@@ -51,18 +57,23 @@ class RebaseFailure(StrEnum):
 
     FETCH = "fetch"  # the base branch could not be fetched
     WORKTREE_FILES = "worktree_files"  # files in the worktree block the rebase (untracked runtime collisions)
-    STASH = "stash"  # the worktree's uncommitted changes could not be restored after the rebase
+    UNCOMMITTED = "uncommitted"  # the uncommitted changes conflict with the new base; all was put back as it was
+    STASH = "stash"  # the worktree's uncommitted changes could not be put back and are kept in git stash
     RESOLVER = "resolver"  # the conflict resolver (an LLM call) failed
     CONFLICTS = "conflicts"  # conflicts remain after every resolution attempt
     COMMIT_CAP = "commit_cap"  # the branch has more commits than one attempt replays
     GIT = "git"  # git itself failed (a non-conflict rebase error, a failed continue or conflict check)
+    UNRESTORED = "unrestored"  # the failed rebase could not be undone; ``RebaseResult.recovery_ref`` keeps the work
+    RESTORE_POINT = "restore_point"  # the state to go back to could not be recorded, so nothing was attempted
 
 
 @dataclass
 class RebaseResult:
     """Outcome of a rebase-with-conflict-resolution attempt.
 
-    A failure carries ``cause``, and for ``CONFLICTS`` the files still conflicted in ``unresolved_files``.
+    A failure carries ``cause`` and, when files conflicted, their names in ``unresolved_files``. ``recovery_ref`` names
+    the commit that keeps the work when a failed rebase could not be undone.
+    ``recovery_branch`` is the branch that work belongs on.
     """
 
     success: bool
@@ -70,6 +81,8 @@ class RebaseResult:
     error: str = ""
     cause: RebaseFailure | None = None
     unresolved_files: tuple[str, ...] = ()
+    recovery_ref: str = ""
+    recovery_branch: str = ""
 
 
 def _normalize_resolution(text: str) -> str:
@@ -433,54 +446,95 @@ async def _try_consensus_resolution(
     return True, total_cost
 
 
-async def rebase_with_conflict_resolution(
-    base: str,
-    *,
-    cwd: Path,
-    project_dir: Path | None = None,
-    run_config: ProjectConfig | None = None,
-    model: str | None = None,
-    max_budget_usd: Decimal | None = None,
-    max_attempts: int = 3,
-    max_commits: int = 5,
-) -> tuple[RebaseResult, Decimal]:
-    """Rebase onto *base*, using the LLM to resolve conflicts if needed.
+async def commits_behind(base: str, *, cwd: Path) -> int | None:
+    """How many commits ``origin/<base>`` gained since the branch left it, or None when git cannot tell."""
+    try:
+        fork_point = (await run_checked("git", "merge-base", "HEAD", f"origin/{base}", cwd=cwd)).stdout.strip()
+        gained = await run_checked("git", "rev-list", "--count", f"{fork_point}..origin/{base}", cwd=cwd)
+        return int(gained.stdout)
+    except (RuntimeError, OSError, ValueError) as exc:
+        log.warning("git.rebase.base_position_unknown", base=base, error=str(exc)[:300])
+        return None
 
-    Uses a two-level loop: the outer loop iterates over conflicting commits
-    (capped by *max_commits*), while the inner loop retries LLM resolution
-    for each commit (capped by *max_attempts*). This prevents a multi-commit
-    rebase from exhausting all retry attempts on the first commit.
 
-    When multiple models are configured via ``[conflict_resolution]`` in
-    SOVA config, files are resolved using multi-model consensus before falling
-    back to the single-model interactive path.
+async def blocking_git_state(cwd: Path, *, rebase_needed: bool) -> str:
+    """What someone left unfinished in the worktree that has to be settled before going on, in words, or "".
 
-    Stashes any uncommitted changes before rebasing and restores them after,
-    so the worktree does not need to be clean before calling this function.
-
-    Returns a (RebaseResult, cost_usd) tuple.  On unrecoverable failure the
-    rebase is aborted so the worktree is never left in a broken state.
+    Unresolved conflicts and a rebase, which keeps HEAD off the branch, always do. Any other unfinished operation is
+    only in the way of a rebase.
     """
-    cost = Decimal("0")
+    operation = await unfinished_operation(cwd)
+    if operation and not rebase_needed and (await run("git", "symbolic-ref", "-q", "HEAD", cwd=cwd)).success:
+        operation = ""
+    conflicted = await _get_conflicted_files(cwd=cwd)
+    found = [f"an unfinished git {operation}"] if operation else []
+    if conflicted:
+        found.append(f"unresolved conflicts in {', '.join(conflicted)}")
+    if operation is None or conflicted is None:
+        found.append("a state git could not read, which may be a conflict or an unfinished operation")
+    return " and ".join(found)
 
-    cr_models, cr_threshold, cr_templates, cr_timeout = _load_consensus_config(project_dir or cwd)
-    use_consensus = len(cr_models) >= 2
-    providers: dict[str, LLMProvider] | None = None
 
-    if use_consensus:
-        await _configure_diff3(cwd)
-        providers = _create_providers(cr_models, timeout=cr_timeout)
-        if providers is None:
-            use_consensus = False
+async def _git(*args: str, cwd: Path, env: dict[str, str] | None = None) -> ShellResult:
+    """Run a git command that changes the repository to its end: one killed by a cancellation leaves a lock behind."""
+    return await uninterrupted(run("git", *args, cwd=cwd, env=env))
 
-    fetch = await run("git", "fetch", "origin", base, cwd=cwd)
-    if not fetch.success:
-        return RebaseResult(success=False, error=f"Fetch failed: {fetch.stderr[:200]}", cause=RebaseFailure.FETCH), cost
 
+@dataclass
+class _Attempt:
+    """What one rebase has done so far, so that a failure or a cancellation at any point can undo it."""
+
+    cwd: Path
+    on_unrestored: Callable[[str], None] | None = None
+    snapshot: WorktreeSnapshot | None = None
+    pin: str = ""
+    # All worktrees of a project share one stash list: the entry is found by this text, never by its position.
+    stash_tag: str = ""
+    stash_sha: str = ""
+    replaying: bool = False
+    reapplied: bool = False
+
+
+async def _record_restore_point(attempt: _Attempt, base: str) -> None:
+    """Record the state to go back to, or leave ``attempt.snapshot`` None with a warning."""
+    try:
+        snapshot = await capture_snapshot(attempt.cwd) if await branch_can_move(attempt.cwd) else None
+    except OSError:
+        snapshot = None
+    pin = await pin_snapshot(attempt.cwd, snapshot, f"before the rebase onto {base}") if snapshot else None
+    if snapshot is None or pin is None:
+        log.warning("git.rebase.no_restore_point", cwd=str(attempt.cwd), base=base)
+        return
+    attempt.snapshot, attempt.pin = snapshot, pin
+
+
+async def _stash_list(cwd: Path) -> list[tuple[str, str]] | None:
+    """The commit and message of every stash entry, newest first, or None when git cannot list them."""
+    listed = await run("git", "stash", "list", "--format=%H%x00%gs", cwd=cwd)
+    if not listed.success:
+        log.warning("git.rebase.stash_list_failed", stderr=(listed.stderr or "")[:200])
+        return None
+    entries = [line.partition("\0") for line in listed.stdout.splitlines()]
+    return [(sha, message) for sha, _, message in entries]
+
+
+async def _own_stash(attempt: _Attempt) -> str | None:
+    """The commit of the stash entry this attempt pushed, "" when it pushed none, None when git cannot tell."""
+    if attempt.stash_tag and not attempt.stash_sha:
+        entries = await _stash_list(attempt.cwd)
+        if entries is None:
+            return None
+        attempt.stash_sha = next((sha for sha, message in entries if attempt.stash_tag in message), "")
+    return attempt.stash_sha
+
+
+async def _set_work_aside(attempt: _Attempt, base: str) -> RebaseResult:
+    """Stash the uncommitted changes; the result only says whether the rebase can start."""
+    cwd = attempt.cwd
     # Only SOVA's runtime state stays out of this stash. `.claude/specs/` is stashed with the rest: a tracked spec
     # with uncommitted edits left in place would make `git rebase` refuse to run. Staged runtime files are
-    # unstaged first (contents stay on disk), or the stash pop would collide with them.
-    unstage = await run(*unstage_command(WORKTREE_STASH_EXCLUDED_PATHS), cwd=cwd)
+    # unstaged first (contents stay on disk), or restoring the stash would collide with them.
+    unstage = await _git(*unstage_command(WORKTREE_STASH_EXCLUDED_PATHS)[1:], cwd=cwd)
     if not unstage.success:
         log.warning("git.rebase.unstage_failed", stderr=(unstage.stderr or "")[:200])
     # An untracked runtime file that origin/<base> tracks (a leaked `.sova/test-baseline.json`) stays in place through
@@ -488,209 +542,481 @@ async def rebase_with_conflict_resolution(
     try:
         await clear_conflicting_runtime_files(f"origin/{base}", cwd)
     except RuntimeError as exc:
-        return RebaseResult(success=False, error=str(exc)[:300], cause=RebaseFailure.WORKTREE_FILES), cost
+        return RebaseResult(success=False, error=str(exc)[:300], cause=RebaseFailure.WORKTREE_FILES)
     try:
-        stash_pathspec_args = await runtime_stash_pathspecs(WORKTREE_STASH_EXCLUDED_PATHS, cwd)
+        pathspecs = await runtime_stash_pathspecs(WORKTREE_STASH_EXCLUDED_PATHS, cwd)
     except RuntimeError as exc:
-        return RebaseResult(success=False, error=str(exc)[:300], cause=RebaseFailure.GIT), cost
-    stash_result = await run("git", "stash", "--include-untracked", "--", *stash_pathspec_args, cwd=cwd)
-    stashed = stash_result.success and "No local changes to save" not in stash_result.stdout
-    if not stash_result.success:
-        log.warning("git.rebase.stash_failed", stderr=(stash_result.stderr or "")[:200])
+        return RebaseResult(success=False, error=str(exc)[:300], cause=RebaseFailure.GIT)
 
-    async def _pop_stash() -> bool:
-        """Restore stashed changes. Returns False if the pop failed."""
-        if not stashed:
-            return True
-        pop = await run("git", "stash", "pop", cwd=cwd)
-        if not pop.success:
-            log.warning("git.rebase.stash_pop_failed", stderr=(pop.stderr or "")[:200])
-            return False
-        return True
+    attempt.stash_tag = f"sova-rebase-{uuid.uuid4().hex}"
+    push = ("stash", "--include-untracked", "-m", attempt.stash_tag, "--", *pathspecs)
+    # In the C locale, so that "nothing to stash" is a reliable signal.
+    env = scrub_orchestrator_env({**os.environ, "LC_ALL": "C"})
+    stash = await _git(*push, cwd=cwd, env=env)
+    if not stash.success and attempt.snapshot is not None:
+        # git stash refuses a file marked with `git add -N`; the recorded index holds everything but that mark.
+        await _git("read-tree", "--reset", attempt.snapshot.index, cwd=cwd)
+        stash = await _git(*push, cwd=cwd, env=env)
+    if not stash.success:
+        log.warning("git.rebase.stash_failed", stderr=(stash.stderr or "")[:200])
+        if attempt.snapshot is not None:
+            return RebaseResult(
+                success=False, error="The uncommitted changes could not be stashed", cause=RebaseFailure.GIT
+            )
+        attempt.stash_tag = ""
+    elif "No local changes to save" in stash.stdout:
+        attempt.stash_tag = ""
+    elif not await _own_stash(attempt):
+        return RebaseResult(success=False, error="The new stash entry could not be read", cause=RebaseFailure.GIT)
+    return RebaseResult(success=True)
 
-    async def _abort_unverifiable(resolved: int) -> tuple[RebaseResult, Decimal]:
-        """Give up when a conflict check could not run, rather than guessing.
 
-        Every site that reads a conflict check routes its None case here, so the
-        "a failed check is not a resolved conflict" invariant cannot be dropped
-        by normalizing None to an empty list at one of them.
-        """
-        await run("git", "rebase", "--abort", cwd=cwd)
-        await _pop_stash()
+async def _clashing_untracked_files(stash_sha: str, cwd: Path) -> tuple[list[str], list[str]] | None:
+    """The stashed untracked files whose place the rebased branch takes: those that differ, and those that do not.
+
+    None when git cannot tell.
+    """
+    untracked_parent = f"{stash_sha}^3"
+    if not (await run("git", "rev-parse", "-q", "--verify", untracked_parent, cwd=cwd)).success:
+        return [], []
+    stashed = await tracked_blobs(untracked_parent, (), cwd)
+    branch = await tracked_blobs("HEAD", (), cwd)
+    if stashed is None or branch is None:
+        return None
+    folders = {str(parent) for path in branch for parent in PurePosixPath(path).parents}
+    same = [path for path, blob in stashed.items() if branch.get(path) == blob]
+    different = [
+        path
+        for path in stashed.keys() - set(same)
+        if path in branch or path in folders or any(str(parent) in branch for parent in PurePosixPath(path).parents)
+    ]
+    return sorted(different), same
+
+
+async def _apply_stash(attempt: _Attempt, different: list[str], same: list[str]) -> tuple[list[str], str] | None:
+    """Apply the stashed changes. Returns None when all are back, else the files that conflict and git's own error.
+
+    What was staged is staged again, unless it no longer applies to the new base: the changes then come back unstaged.
+    *different* and *same* come from ``_clashing_untracked_files()``.
+    """
+    cwd = attempt.cwd
+    # git stash refuses to write over a file, even one with the same content.
+    for path in same:
+        (cwd / path).unlink(missing_ok=True)
+    # In the C locale, whose text says that only the index is in the way; nothing was applied then.
+    env = scrub_orchestrator_env({**os.environ, "LC_ALL": "C"})
+    applied = await _git("stash", "apply", "--index", attempt.stash_sha, cwd=cwd, env=env)
+    if not applied.success and "conflicts in index" in (applied.stderr or "").lower():
+        log.warning("git.rebase.index_not_reapplied", stash=attempt.stash_sha, stderr=applied.stderr[:200])
+        applied = await _git("stash", "apply", attempt.stash_sha, cwd=cwd, env=env)
+    if applied.success and not different:
+        return None
+    conflicted = await _get_conflicted_files(cwd=cwd) or []
+    if attempt.snapshot is None and same:
+        await _git("checkout", "HEAD", "--", *same, cwd=cwd)
+    return sorted({*different, *conflicted}), (applied.stderr or "")[:200]
+
+
+async def _reapply_work(attempt: _Attempt, rebased: RebaseResult) -> RebaseResult:
+    """Put the stashed changes back on the rebased branch. Returns *rebased*, or the failure."""
+    if not attempt.stash_sha:
+        return rebased
+    attempt.reapplied = True
+    clashes = await _clashing_untracked_files(attempt.stash_sha, attempt.cwd)
+    if clashes is None:
+        different, detail = [], "the untracked files could not be compared"
+    elif clashes[0] and attempt.snapshot is None:
+        different, detail = clashes[0], ""
+    else:
+        # With a clash it is tried only to name the other conflicts too, which needs a way back.
+        conflict = await _apply_stash(attempt, *clashes)
+        if conflict is None:
+            return rebased
+        different, detail = conflict
+    log.warning("git.rebase.stash_apply_failed", files=different, stderr=detail)
+    return RebaseResult(
+        success=False,
+        conflicts_resolved=rebased.conflicts_resolved,
+        error=f"Stash restore failed after the rebase: {', '.join(different) or detail}",
+        cause=RebaseFailure.UNCOMMITTED if attempt.snapshot is not None else RebaseFailure.STASH,
+        unresolved_files=tuple(different),
+    )
+
+
+async def _drop_stash(attempt: _Attempt) -> None:
+    """Drop this attempt's stash entry. git drops by position only, which another worktree's push can shift."""
+    sha = await _own_stash(attempt)
+    for _ in range(3 if sha else 0):
+        entries = await _stash_list(attempt.cwd)
+        if entries is None:
+            break
+        position = next((i for i, (commit, _) in enumerate(entries) if commit == sha), None)
+        if position is None:
+            return
+        dropped = await _git("stash", "drop", f"stash@{{{position}}}", cwd=attempt.cwd)
+        if dropped.success and sha in dropped.stdout:
+            return
+        # The list moved in between and another run's entry was dropped: put that one back and look again.
+        other = re.search(r"\b[0-9a-f]{40,64}\b", dropped.stdout) if dropped.success else None
+        if other is None:
+            break
+        message = await run("git", "log", "-1", "--format=%s", other[0], cwd=attempt.cwd)
+        await _git("stash", "store", "-m", message.stdout.strip() or "restored", other[0], cwd=attempt.cwd)
+    if sha:
+        log.warning("git.rebase.stash_drop_failed", stash=sha)
+
+
+async def _forget(attempt: _Attempt) -> None:
+    """Remove the copies of the uncommitted changes, which are back in the worktree."""
+    await _drop_stash(attempt)
+    if attempt.pin:
+        await unpin_snapshot(attempt.cwd, attempt.pin)
+
+
+async def _undo(attempt: _Attempt, failure: RebaseResult) -> RebaseResult:
+    """Put everything back as it was before the attempt. Returns *failure*, amended when that is not possible."""
+    cwd = attempt.cwd
+    aborted = not attempt.replaying or (await _git("rebase", "--abort", cwd=cwd)).success
+    if attempt.snapshot is None:
+        return await _undo_without_snapshot(attempt, failure, aborted=aborted)
+    if not aborted:
+        # Forget the rebase; the snapshot puts the branch and the files back.
+        await _git("rebase", "--quit", cwd=cwd)
+    reason = await restore_snapshot(cwd, attempt.snapshot)
+    if not reason:
+        await _forget(attempt)
+        return failure
+    reason = f"{reason} after a failed rebase; the work is kept in {attempt.pin}"
+    log.error("git.rebase.restore_failed", cwd=str(cwd), reason=reason)
+    if attempt.on_unrestored is not None:
+        attempt.on_unrestored(reason)
+    return RebaseResult(
+        success=False,
+        conflicts_resolved=failure.conflicts_resolved,
+        error=f"{failure.error}; {reason}",
+        cause=RebaseFailure.UNRESTORED,
+        unresolved_files=failure.unresolved_files,
+        recovery_ref=attempt.pin,
+        recovery_branch=attempt.snapshot.branch.removeprefix("refs/heads/"),
+    )
+
+
+async def _undo_without_snapshot(attempt: _Attempt, failure: RebaseResult, *, aborted: bool) -> RebaseResult:
+    """Unstash after an abort. Returns *failure*, saying so when the rebase or the stashed work is left over."""
+    if not aborted:
+        # Nothing is applied onto a half-rebased worktree.
+        failure = replace(failure, error=f"{failure.error}; git rebase --abort failed, the rebase is unfinished")
+    sha = await _own_stash(attempt)
+    if sha == "" and not attempt.stash_tag:
+        return failure
+    if sha and aborted and not attempt.reapplied:
+        if (await _reapply_work(attempt, RebaseResult(success=True))).success:
+            await _drop_stash(attempt)
+            return failure
+    kept = f"the uncommitted changes are kept in git stash ({sha or attempt.stash_tag})"
+    log.error("git.rebase.work_left_in_stash", cwd=str(attempt.cwd), stash=sha or attempt.stash_tag)
+    return replace(  # NOSONAR (replace keeps the dataclass type)
+        failure, error=f"{failure.error}; {kept}", cause=RebaseFailure.STASH
+    )
+
+
+def _unverifiable(resolved: int, conflicted: list[str]) -> RebaseResult:
+    """Give up when a conflict check could not run, rather than guessing.
+
+    Every site that reads a conflict check routes its None case here, so the
+    "a failed check is not a resolved conflict" invariant cannot be dropped
+    by normalizing None to an empty list at one of them.
+    """
+    return RebaseResult(
+        success=False,
+        conflicts_resolved=resolved,
+        error="Could not verify conflict resolution: the git conflict check failed",
+        cause=RebaseFailure.GIT,
+        unresolved_files=tuple(conflicted),
+    )
+
+
+@dataclass(frozen=True)
+class _Consensus:
+    """The models that vote on a conflict's resolution. Without *providers* a single model resolves it instead."""
+
+    models: list[str]
+    threshold: float
+    templates: dict[str, str]
+    providers: dict[str, LLMProvider] | None = None
+
+
+async def _prepare_consensus(cwd: Path, project_dir: Path | None) -> _Consensus:
+    models, threshold, templates, timeout = _load_consensus_config(project_dir or cwd)
+    if len(models) < 2:
+        return _Consensus(models, threshold, templates)
+    await _configure_diff3(cwd)
+    return _Consensus(models, threshold, templates, _create_providers(models, timeout=timeout))
+
+
+@dataclass
+class _Replay:
+    """A rebase that stopped at a conflicting commit: how to resolve one, and how far it got."""
+
+    cwd: Path
+    consensus: _Consensus
+    # Starts the single-model resolver on the conflicted files, within the budget it is given.
+    resolve: Callable[..., Awaitable[LLMResult]]
+    max_budget_usd: Decimal | None
+    max_attempts: int
+    conflicted: list[str]
+    last_error: str
+    resolved: int = 0
+    cost: Decimal = Decimal("0")
+    on_cost: Callable[[Decimal], None] | None = None
+
+    def spend(self, cost: Decimal) -> None:
+        self.cost += cost
+        if self.on_cost is not None:
+            self.on_cost(cost)
+
+    @property
+    def budget_left(self) -> Decimal | None:
+        return None if self.max_budget_usd is None else self.max_budget_usd - self.cost
+
+    @property
+    def out_of_budget(self) -> bool:
+        return self.budget_left is not None and self.budget_left <= 0
+
+    def failure(self, error: str, cause: RebaseFailure) -> RebaseResult:
         return RebaseResult(
             success=False,
-            conflicts_resolved=resolved,
-            error="Could not verify conflict resolution: the git conflict check failed",
-            cause=RebaseFailure.GIT,
-        ), cost
+            conflicts_resolved=self.resolved,
+            error=error,
+            cause=cause,
+            unresolved_files=tuple(self.conflicted),
+        )
 
-    result = await run("git", "rebase", f"origin/{base}", cwd=cwd)
-    if result.success:
-        if not await _pop_stash():
-            return RebaseResult(
-                success=False, error="Stash restore failed after clean rebase", cause=RebaseFailure.STASH
-            ), cost
-        return RebaseResult(success=True), cost
 
-    initial_error = (result.stderr or result.stdout or "")[:300]
-    last_meaningful_error = initial_error
+async def _continue_rebase(replay: _Replay) -> ShellResult:
+    env = scrub_orchestrator_env({**os.environ, "GIT_EDITOR": "true"})
+    continued = await _git("rebase", "--continue", cwd=replay.cwd, env=env)
+    if not continued.success:
+        replay.last_error = _update_error_tracking(continued.stderr, replay.last_error)
+    return continued
+
+
+def _log_continue_failed(continued: ShellResult, commit: int, **details: object) -> None:
+    log.warning(
+        "git.rebase.continue_failed",
+        commit=commit,
+        stdout=(continued.stdout or "")[:200],
+        stderr=(continued.stderr or "")[:200],
+        **details,
+    )
+
+
+async def _resolve_by_consensus(replay: _Replay, providers: dict[str, LLMProvider], commit: int) -> list[str] | None:
+    """Let the models vote on the conflicted files. Returns those still in conflict, None when git cannot tell."""
+    log.info("git.rebase.trying_consensus", files=replay.conflicted, commit=commit, models=replay.consensus.models)
+    agreed, cost = await _try_consensus_resolution(
+        replay.conflicted,
+        cwd=replay.cwd,
+        models=replay.consensus.models,
+        providers=providers,
+        consensus_threshold=replay.consensus.threshold,
+        prompt_templates=replay.consensus.templates,
+        max_budget_usd=replay.budget_left,
+    )
+    replay.spend(cost)
+    if agreed:
+        remaining = await _unresolved_paths(replay.conflicted, cwd=replay.cwd)
+        if remaining is None:
+            log.warning("git.rebase.verification_unavailable", commit=commit)
+        if not remaining:
+            return remaining
+    return await _get_conflicted_files(cwd=replay.cwd) or replay.conflicted
+
+
+async def _resolve_with_model(replay: _Replay, commit: int) -> RebaseResult | None:
+    """Let the single-model resolver try up to ``max_attempts`` times. Returns the failure, None once resolved."""
+    cwd = replay.cwd
+    for attempt in range(1, replay.max_attempts + 1):
+        conflicted = replay.conflicted
+        if replay.out_of_budget:
+            return replay.failure("No budget left to resolve the conflicts", RebaseFailure.RESOLVER)
+        log.info("git.rebase.resolving_conflicts", files=conflicted, commit=commit, attempt=attempt)
+        before = {rel_path: _read_conflicted(cwd / rel_path) for rel_path in conflicted}
+        try:
+            llm_result = await replay.resolve(conflicted, max_budget_usd=replay.budget_left)
+            replay.spend(llm_result.cost_usd)
+        except RuntimeError as exc:
+            log.warning("git.rebase.llm_failed", commit=commit, attempt=attempt, error=str(exc))
+            return replay.failure(str(exc), RebaseFailure.RESOLVER)
+
+        await _stage_resolved_conflicts(conflicted, cwd=cwd, before=before)
+        remaining = await _unresolved_paths(conflicted, cwd=cwd)
+        if remaining is None:
+            # A failed check means a structural fault (missing worktree, unreadable
+            # index), which another resolution pass cannot fix and would pay for.
+            log.warning("git.rebase.verification_unavailable", commit=commit, attempt=attempt)
+            return _unverifiable(replay.resolved, conflicted)
+        if not remaining:
+            return None
+        replay.conflicted = remaining
+
+    log.warning("git.rebase.unresolved", remaining=replay.conflicted, commit=commit)
+    return replay.failure(
+        f"Unresolved conflicts after {replay.max_attempts} attempts: {', '.join(replay.conflicted)}",
+        RebaseFailure.CONFLICTS,
+    )
+
+
+async def _continue_resolved(replay: _Replay, commit: int, *, by_consensus: bool) -> RebaseResult | None:
+    """Continue after resolving a commit, noting the next commit's conflicts. Returns like ``_replay_commit()``."""
+    replay.resolved += len(replay.conflicted)
+    continued = await _continue_rebase(replay)
+    if continued.success:
+        return RebaseResult(success=True, conflicts_resolved=replay.resolved)
+    if by_consensus:
+        upcoming = await _get_conflicted_files(cwd=replay.cwd)
+    else:
+        upcoming = await _unresolved_paths(replay.conflicted, cwd=replay.cwd)
+        _log_continue_failed(continued, commit, unresolved=upcoming)
+    if upcoming is None:
+        return _unverifiable(replay.resolved, replay.conflicted)
+    replay.conflicted = upcoming
+    return None
+
+
+async def _replay_commit(replay: _Replay, commit: int) -> RebaseResult | None:
+    """Resolve the commit the rebase stopped at and continue. Returns the result once the rebase is over, else None."""
+    if not replay.conflicted:
+        continued = await _continue_rebase(replay)
+        if continued.success:
+            return RebaseResult(success=True, conflicts_resolved=replay.resolved)
+        _log_continue_failed(continued, commit)
+        error = f"Rebase could not be completed: {replay.last_error[:200]}".rstrip(": ")
+        return replay.failure(error, RebaseFailure.GIT)
+
+    remaining: list[str] | None = replay.conflicted
+    if replay.consensus.providers is not None and not replay.out_of_budget:
+        remaining = await _resolve_by_consensus(replay, replay.consensus.providers, commit)
+        if remaining is None:
+            return _unverifiable(replay.resolved, replay.conflicted)
+    if remaining:
+        replay.conflicted = remaining
+        failure = await _resolve_with_model(replay, commit)
+        if failure is not None:
+            return failure
+    return await _continue_resolved(replay, commit, by_consensus=not remaining)
+
+
+async def _replay_commits(
+    base: str,
+    consensus: _Consensus,
+    resolve: Callable[..., Awaitable[LLMResult]],
+    *,
+    cwd: Path,
+    max_budget_usd: Decimal | None,
+    max_attempts: int,
+    max_commits: int,
+    on_cost: Callable[[Decimal], None] | None,
+) -> tuple[RebaseResult, Decimal]:
+    """Replay the branch's commits onto ``origin/<base>``; a failure can leave the rebase stopped halfway.
+
+    *resolve* starts the single-model resolver on the conflicted files.
+
+    *max_commits* caps the conflicting commits and *max_attempts* the resolver's tries at each one, so a
+    multi-commit rebase cannot use up every try on its first commit.
+    """
+    started = await _git("rebase", f"origin/{base}", cwd=cwd)
+    if started.success:
+        return RebaseResult(success=True), Decimal("0")
+
+    error = (started.stderr or started.stdout or "")[:300]
     conflicted = await _get_conflicted_files(cwd=cwd)
     if not conflicted:
-        await run("git", "rebase", "--abort", cwd=cwd)
-        await _pop_stash()
-        return RebaseResult(success=False, error=f"Rebase failed: {initial_error}", cause=RebaseFailure.GIT), cost
+        return RebaseResult(success=False, error=f"Rebase failed: {error}", cause=RebaseFailure.GIT), Decimal("0")
 
-    conflicts_resolved = 0
-    hit_commit_cap = False
-    for commit_idx in range(max_commits):
-        if not conflicted:
-            env = scrub_orchestrator_env({**os.environ, "GIT_EDITOR": "true"})
-            cont = await run("git", "rebase", "--continue", cwd=cwd, env=env)
-            if cont.success:
-                if not await _pop_stash():
-                    return RebaseResult(
-                        success=False, error="Stash restore failed after rebase", cause=RebaseFailure.STASH
-                    ), cost
-                return RebaseResult(success=True, conflicts_resolved=conflicts_resolved), cost
-            last_meaningful_error = _update_error_tracking(cont.stderr, last_meaningful_error)
-            log.warning(
-                "git.rebase.continue_failed",
-                commit=commit_idx + 1,
-                stdout=(cont.stdout or "")[:200],
-                stderr=(cont.stderr or "")[:200],
-            )
-            break
+    replay = _Replay(
+        cwd, consensus, resolve, max_budget_usd, max_attempts, conflicted, last_error=error, on_cost=on_cost
+    )
+    for commit in range(1, max_commits + 1):
+        result = await _replay_commit(replay, commit)
+        if result is not None:
+            return result, replay.cost
+    error = f"Exceeded max commits cap ({max_commits}, processed {max_commits} commits) during rebase"
+    return replay.failure(error, RebaseFailure.COMMIT_CAP), replay.cost
 
-        consensus_resolved = False
-        if use_consensus and providers is not None:
-            log.info(
-                "git.rebase.trying_consensus",
-                files=conflicted,
-                commit=commit_idx + 1,
-                models=cr_models,
-            )
-            consensus_resolved, consensus_cost = await _try_consensus_resolution(
-                conflicted,
+
+class _ResolverOptions(TypedDict, total=False):
+    """What only ``_resolve_conflicts_with_llm()`` reads."""
+
+    run_config: ProjectConfig | None
+    model: str | None
+
+
+async def rebase_with_conflict_resolution(
+    base: str,
+    *,
+    cwd: Path,
+    project_dir: Path | None = None,
+    max_budget_usd: Decimal | None = None,
+    max_attempts: int = 3,
+    max_commits: int = 5,
+    require_restore_point: bool = False,
+    on_unrestored: Callable[[str], None] | None = None,
+    on_cost: Callable[[Decimal], None] | None = None,
+    **resolver: Unpack[_ResolverOptions],
+) -> tuple[RebaseResult, Decimal]:
+    """Rebase onto *base*, using the LLM to resolve conflicts if needed.
+
+    When multiple models are configured via ``[conflict_resolution]`` in
+    SOVA config, files are resolved using multi-model consensus before falling
+    back to the single-model interactive path.
+
+    Stashes any uncommitted changes before rebasing and restores them after,
+    so the worktree does not need to be clean before calling this function.
+    Staged changes stay staged, unless they no longer apply to the new base.
+
+    Returns a (RebaseResult, cost_usd) tuple. On a failure, or a cancellation, the branch, the index and every file
+    git does not ignore are put back as they were. *on_unrestored* is told why when even that fails, and *on_cost* each
+    resolver cost as it is spent, since a cancelled caller gets no result. Where the state to go back to cannot be
+    recorded (no branch checked out, another git operation unfinished), the rebase runs without it and only aborts and
+    unstashes, unless *require_restore_point*.
+    """
+    consensus = await _prepare_consensus(cwd, project_dir)
+    fetch = await run("git", "fetch", "origin", base, cwd=cwd)
+    if not fetch.success:
+        return RebaseResult(
+            success=False, error=f"Fetch failed: {fetch.stderr[:200]}", cause=RebaseFailure.FETCH
+        ), Decimal("0")
+
+    attempt = _Attempt(cwd=cwd, on_unrestored=on_unrestored)
+    cost = Decimal("0")
+    try:
+        await uninterrupted(_record_restore_point(attempt, base))
+        if attempt.snapshot is None and require_restore_point:
+            return RebaseResult(
+                success=False, error="The worktree's state could not be recorded", cause=RebaseFailure.RESTORE_POINT
+            ), cost
+        result = await _set_work_aside(attempt, base)
+        if result.success:
+            attempt.replaying = True
+            resolve = partial(_resolve_conflicts_with_llm, cwd=cwd, project_dir=project_dir, **resolver)
+            result, cost = await _replay_commits(
+                base,
+                consensus,
+                resolve,
                 cwd=cwd,
-                models=cr_models,
-                providers=providers,
-                consensus_threshold=cr_threshold,
-                prompt_templates=cr_templates,
                 max_budget_usd=max_budget_usd,
+                max_attempts=max_attempts,
+                max_commits=max_commits,
+                on_cost=on_cost,
             )
-            cost += consensus_cost
-
-            if consensus_resolved:
-                remaining = await _unresolved_paths(conflicted, cwd=cwd)
-                if remaining is None:
-                    log.warning("git.rebase.verification_unavailable", commit=commit_idx + 1)
-                    return await _abort_unverifiable(conflicts_resolved)
-                if not remaining:
-                    conflicts_resolved += len(conflicted)
-                    env = scrub_orchestrator_env({**os.environ, "GIT_EDITOR": "true"})
-                    cont = await run("git", "rebase", "--continue", cwd=cwd, env=env)
-                    if cont.success:
-                        if not await _pop_stash():
-                            return RebaseResult(
-                                success=False, error="Stash restore failed after rebase", cause=RebaseFailure.STASH
-                            ), cost
-                        return RebaseResult(success=True, conflicts_resolved=conflicts_resolved), cost
-                    last_meaningful_error = _update_error_tracking(cont.stderr, last_meaningful_error)
-                    next_conflicted = await _get_conflicted_files(cwd=cwd)
-                    if next_conflicted is None:
-                        return await _abort_unverifiable(conflicts_resolved)
-                    conflicted = next_conflicted
-                    continue
-                consensus_resolved = False
-
-        if not consensus_resolved:
-            if use_consensus and providers is not None:
-                still_conflicted = await _get_conflicted_files(cwd=cwd)
-                if still_conflicted:
-                    conflicted = still_conflicted
-            remaining_list: list[str] = []
-            for attempt in range(1, max_attempts + 1):
-                log.info("git.rebase.resolving_conflicts", files=conflicted, commit=commit_idx + 1, attempt=attempt)
-                before = {rel_path: _read_conflicted(cwd / rel_path) for rel_path in conflicted}
-                try:
-                    llm_result = await _resolve_conflicts_with_llm(
-                        conflicted,
-                        cwd=cwd,
-                        project_dir=project_dir,
-                        run_config=run_config,
-                        model=model,
-                        max_budget_usd=max_budget_usd,
-                    )
-                    cost += llm_result.cost_usd
-                except RuntimeError as exc:
-                    log.warning("git.rebase.llm_failed", commit=commit_idx + 1, attempt=attempt, error=str(exc))
-                    await run("git", "rebase", "--abort", cwd=cwd)
-                    await _pop_stash()
-                    return RebaseResult(
-                        success=False,
-                        conflicts_resolved=conflicts_resolved,
-                        error=str(exc),
-                        cause=RebaseFailure.RESOLVER,
-                    ), cost
-
-                await _stage_resolved_conflicts(conflicted, cwd=cwd, before=before)
-                verified = await _unresolved_paths(conflicted, cwd=cwd)
-                if verified is None:
-                    # A failed check means a structural fault (missing worktree, unreadable
-                    # index), which another resolution pass cannot fix and would pay for.
-                    log.warning(
-                        "git.rebase.verification_unavailable",
-                        commit=commit_idx + 1,
-                        attempt=attempt,
-                    )
-                    return await _abort_unverifiable(conflicts_resolved)
-                remaining_list = verified
-                if not remaining_list:
-                    break
-                conflicted = remaining_list
-
-            if remaining_list:
-                log.warning("git.rebase.unresolved", remaining=remaining_list, commit=commit_idx + 1)
-                await run("git", "rebase", "--abort", cwd=cwd)
-                await _pop_stash()
-                return RebaseResult(
-                    success=False,
-                    conflicts_resolved=conflicts_resolved,
-                    error=f"Unresolved conflicts after {max_attempts} attempts: {', '.join(remaining_list)}",
-                    cause=RebaseFailure.CONFLICTS,
-                    unresolved_files=tuple(remaining_list),
-                ), cost
-
-        conflicts_resolved += len(conflicted)
-        env = scrub_orchestrator_env({**os.environ, "GIT_EDITOR": "true"})
-        cont = await run("git", "rebase", "--continue", cwd=cwd, env=env)
-        if cont.success:
-            if not await _pop_stash():
-                return RebaseResult(
-                    success=False, error="Stash restore failed after rebase", cause=RebaseFailure.STASH
-                ), cost
-            return RebaseResult(success=True, conflicts_resolved=conflicts_resolved), cost
-        last_meaningful_error = _update_error_tracking(cont.stderr, last_meaningful_error)
-        next_conflicted = await _unresolved_paths(conflicted, cwd=cwd)
-        log.warning(
-            "git.rebase.continue_failed",
-            commit=commit_idx + 1,
-            stdout=(cont.stdout or "")[:200],
-            stderr=(cont.stderr or "")[:200],
-            unresolved=next_conflicted,
-        )
-        if next_conflicted is None:
-            return await _abort_unverifiable(conflicts_resolved)
-        conflicted = next_conflicted
-    else:
-        hit_commit_cap = True
-
-    await run("git", "rebase", "--abort", cwd=cwd)
-    await _pop_stash()
-    if hit_commit_cap:
-        error = f"Exceeded max commits cap ({max_commits}, processed {commit_idx + 1} commits) during rebase"
-        cause = RebaseFailure.COMMIT_CAP
-    else:
-        error = f"Rebase could not be completed: {last_meaningful_error[:200]}".rstrip(": ")
-        cause = RebaseFailure.GIT
-    return RebaseResult(success=False, conflicts_resolved=conflicts_resolved, error=error, cause=cause), cost
+            attempt.replaying = not result.success
+        if result.success:
+            result = await _reapply_work(attempt, result)
+    except BaseException:
+        await uninterrupted(_undo(attempt, RebaseResult(success=False)))
+        raise
+    if result.success:
+        await uninterrupted(_forget(attempt))
+        return result, cost
+    return await uninterrupted(_undo(attempt, result)), cost

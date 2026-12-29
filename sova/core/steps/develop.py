@@ -9,21 +9,26 @@ After the /develop command returns, an inner check loop runs the project's
 check command (e.g. ``make check``) and feeds failures back to the LLM for
 correction, repeating until green or ``develop.max_fix_cycles`` exhausted.
 Its first run is skipped when the develop agent already recorded a pass for
-the identical worktree content (``sova.core.check_cache``).
+the identical worktree content (``sova.core.check_cache``). Before every run
+the branch is rebased when its base has moved, since a project's check can
+compare it with ``origin/<base>``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import stat
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from decimal import Decimal
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sova.core.agent_dispatch import dispatch_command, dispatch_prompt
-from sova.core.check_cache import record_result, recorded_report_stamp, snapshot_untracked
+from sova.core.check_cache import clear_marker, record_result, recorded_report_stamp, snapshot_untracked
 from sova.core.context import BUDGET_STOP_RETRY_THRESHOLD, ExecutionContext
 from sova.core.full_check import CheckQueueTimeoutError, full_check_env, full_check_turn
 from sova.core.new_code_coverage import report_stamp
@@ -39,15 +44,27 @@ from sova.core.steps.base import (
     with_partial_work_block,
 )
 from sova.core.steps.research import split_research_section
+from sova.core.test_baseline import baseline_path
 from sova.git.artifact_exclusions import RUNTIME_ARTIFACT_PREFIXES
+from sova.git.branch import base_refs, fork_point
+from sova.git.rebase import (
+    RebaseFailure,
+    RebaseResult,
+    blocking_git_state,
+    commits_behind,
+    rebase_with_conflict_resolution,
+)
+from sova.git.snapshot import PathChange, WorktreeSnapshot, capture_snapshot, changed_paths
 from sova.git.worktree import preserve_unwind_target, unstage_vanished_additions
 from sova.llm.client import invoke
 from sova.llm.complexity import score_diff, tier_gap
 from sova.llm.egress import scan_and_redact
 from sova.llm.errors import (
+    BASE_UPDATE_FAILED_PREFIX,
     CHECK_QUEUE_TIMEOUT_PREFIX,
     CHECK_TIMEOUT_PREFIX,
     LLMTimeoutError,
+    format_base_update_failure,
     format_check_timeout,
     format_develop_llm_timeout,
     format_fix_llm_failure,
@@ -106,6 +123,7 @@ _DEVELOP_COMMAND = "/develop"
 _DEVELOPMENT_FAILED = "Development failed"
 _RESTORE_FAILED_EVENT = "step.develop.restore_tests_failed"
 _RESTORE_FAILED = "the weakened tests could not be restored"
+_TESTS_UNVERIFIED = "test changes could not be verified"
 
 
 def _join(*parts: str) -> str:
@@ -435,8 +453,10 @@ async def _append_implementation_notes(ctx: ExecutionContext) -> None:
         if not original_plan:
             return
 
-        diff_task = run("git", "diff", "--stat", ctx.base_branch, cwd=ctx.working_dir)
-        log_task = run("git", "log", f"{ctx.base_branch}..HEAD", "--oneline", cwd=ctx.working_dir)
+        fork = await fork_point(ctx.working_dir, ctx.base_branch)
+        base = await base_refs(ctx.working_dir, ctx.base_branch)
+        diff_task = run("git", "diff", "--stat", fork or ctx.base_branch, cwd=ctx.working_dir)
+        log_task = run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=ctx.working_dir)
         diff_result, log_result = await asyncio.gather(diff_task, log_task)
 
         diff_stat = diff_result.stdout.strip() if diff_result.success else "(unavailable)"
@@ -513,6 +533,102 @@ def _fix_payload(result: ShellResult) -> str:
 def _is_check_timeout_summary(summary: str) -> bool:
     """True when *summary* says the check timed out, or never started because its turn did not come."""
     return summary.startswith((CHECK_TIMEOUT_PREFIX, CHECK_QUEUE_TIMEOUT_PREFIX))
+
+
+class _BaseState(StrEnum):
+    """Where the branch stands on its base after ``DevelopStep._update_to_base()``."""
+
+    UP_TO_DATE = "up_to_date"
+    REBASED = "rebased"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class _BaseUpdate:
+    state: _BaseState
+    failure: str = ""
+
+
+# Nothing was changed or found to conflict, so the check can still run on the branch as it is.
+_REBASE_NOT_ATTEMPTED = frozenset({RebaseFailure.FETCH, RebaseFailure.RESTORE_POINT})
+
+_REBASE_FAILURE_REASONS = {
+    RebaseFailure.CONFLICTS: "the conflicts could not be resolved",
+    RebaseFailure.RESOLVER: "the agent resolving the conflicts failed",
+    RebaseFailure.COMMIT_CAP: "too many of the branch's commits conflict",
+    RebaseFailure.UNCOMMITTED: "the uncommitted work conflicts with the new base",
+    RebaseFailure.WORKTREE_FILES: "untracked SOVA runtime files are in the way",
+    RebaseFailure.UNRESTORED: "the rebase failed and could not be undone",
+}
+
+_CONFLICTING_FILES_NAMED = 20
+
+# Failures a retry of the step would run into again; a resolver or git failure may be transient.
+_REPEATABLE_REBASE_FAILURES = frozenset(_REBASE_FAILURE_REASONS) - {RebaseFailure.RESOLVER}
+
+
+def _describe_rebase_failure(base_branch: str, moved: int, result: RebaseResult) -> str:
+    """The step's error for a failed rebase. ``result.error`` stays in the log: it can carry git or agent output."""
+    reason = _REBASE_FAILURE_REASONS.get(result.cause, "git stopped the rebase")
+    if files := result.unresolved_files:
+        rest = len(files) - _CONFLICTING_FILES_NAMED
+        named = ", ".join(files[:_CONFLICTING_FILES_NAMED]) + (f" and {rest} more" if rest > 0 else "")
+        reason += f"; conflicting files: {named}"
+    left = (
+        f"The worktree could not be put back; its state before the rebase is kept in {result.recovery_ref}."
+        if result.recovery_ref
+        else "The branch and its uncommitted work were left as they were."
+    )
+    return format_base_update_failure(
+        base_branch,
+        f"the base moved by {moved} commit(s) and the branch could not be rebased onto it: {reason}. {left}",
+    )
+
+
+@dataclass
+class _FailingCheck:
+    """The latest failed check: its whole output, what the fix agent sees of it, and the longest check so far."""
+
+    output: str
+    payload: str
+    longest: float
+
+    @classmethod
+    def of(cls, result: ShellResult, longest: float) -> _FailingCheck:
+        return cls((result.stdout + "\n" + result.stderr).strip(), _fix_payload(result), longest)
+
+
+@dataclass(frozen=True)
+class _BeforeFix:
+    """The worktree before a fix call, and the tests in it that are the step's own uncommitted work.
+
+    *own_tests* is None when git cannot name them, and empty when nothing guards the tests. *new_tests* are those that
+    HEAD lacks, known only with a *snapshot*. *content* holds the own tests that exist, whose version is not in HEAD.
+    """
+
+    head: str
+    snapshot: WorktreeSnapshot | None
+    own_tests: frozenset[str] | None = frozenset()
+    new_tests: frozenset[str] = frozenset()
+    content: dict[str, bytes] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _FixChanges:
+    """What a fix call changed. *paths* is None without a snapshot of either side, which counts as a change.
+
+    *tracking_changed*: a path entered or left the index, which a check that reads ``git ls-files`` sees.
+    """
+
+    after: WorktreeSnapshot | None
+    paths: dict[str, PathChange] | None
+    has_new_commits: bool
+    tracking_changed: bool = False
+
+    @property
+    def any(self) -> bool:
+        return self.paths is None or bool(self.paths) or self.has_new_commits or self.tracking_changed
 
 
 @dataclass(frozen=True)
@@ -693,19 +809,6 @@ _NON_SUBSTANTIVE_RE = re.compile(
 )
 
 
-async def _get_dirty_test_files(cwd: Path) -> set[str]:
-    """Return test files with uncommitted changes (staged or unstaged) vs HEAD.
-
-    Uses ``git diff HEAD --name-only`` which is index-based (no file I/O)
-    and respects ``.gitignore``, unlike recursive glob + checksum.
-    """
-    # --no-renames: a renamed test is listed under its old name too, the only one HEAD can restore it from.
-    result = await run("git", "diff", "HEAD", "--name-only", "--no-renames", cwd=cwd)
-    if not result.success or not result.stdout.strip():
-        return set()
-    return {f for f in result.stdout.strip().splitlines() if _TEST_FILE_RE.search(f)}
-
-
 # An untracked file larger than this counts as a changed file with zero lines, so measuring stays cheap.
 _UNTRACKED_LINE_COUNT_MAX_BYTES = 1_000_000
 
@@ -773,10 +876,9 @@ async def _measure_diff(ctx: ExecutionContext) -> tuple[int, int, int, int] | No
     """
     cwd = ctx.working_dir
     try:
-        fork_point = await run("git", "merge-base", ctx.base_branch, "HEAD", cwd=cwd)
-        if not fork_point.success or not fork_point.stdout.strip():
+        base_commit = await fork_point(cwd, ctx.base_branch)
+        if not base_commit:
             return None
-        base_commit = fork_point.stdout.strip()
         numstat = await run("git", "diff", "--numstat", "-z", "--no-renames", base_commit, cwd=cwd)
         untracked = await run("git", "ls-files", "-z", "--others", "--exclude-standard", cwd=cwd)
     except OSError:
@@ -877,7 +979,8 @@ async def _has_any_change(ctx: ExecutionContext) -> bool:
     cwd = ctx.working_dir
     diff = await run("git", "diff", "--stat", "HEAD", cwd=cwd)
     staged = await run("git", "diff", "--cached", "--stat", cwd=cwd)
-    log_check = await run("git", "log", f"{ctx.base_branch}..HEAD", "--oneline", cwd=cwd)
+    base = await base_refs(cwd, ctx.base_branch)
+    log_check = await run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=cwd)
     untracked = await run("git", "status", "--porcelain", cwd=cwd)
     return bool(
         (diff.success and diff.stdout.strip())
@@ -938,6 +1041,9 @@ class DevelopStep(BaseStep):
     TASK_TYPE = "develop"
     max_retries = 1
     requires_tools = True
+    # The last failed check describes another base than the branch now stands on.
+    _rebased_since_check = False
+    _base_failure_repeats = False
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
         ctx.unwound_preserve_head = ""
@@ -1023,11 +1129,18 @@ class DevelopStep(BaseStep):
                 cost_usd=ctx.cost_usd - cost_before_develop,
                 error=check_summary if not checks_passed else None,
                 # A timed-out check (or one whose turn never came): a whole-step retry would re-run /develop and the
-                # same check against the same limit, and its different error would replace this attribution.
-                non_retryable=not checks_passed and _is_check_timeout_summary(check_summary),
+                # same check against the same limit, and its different error would replace this attribution. The same
+                # goes for a base the work conflicts with.
+                non_retryable=not checks_passed and self._retry_cannot_help(check_summary),
             )
         except RuntimeError as exc:
             return StepResult(success=False, summary=_DEVELOPMENT_FAILED, error=str(exc))
+
+    def _retry_cannot_help(self, summary: str) -> bool:
+        """True when running /develop again would only end on the same check timeout or the same rebase conflict."""
+        if summary.startswith(BASE_UPDATE_FAILED_PREFIX):
+            return self._base_failure_repeats
+        return _is_check_timeout_summary(summary)
 
     async def _initial_call_timeout_result(
         self, ctx: ExecutionContext, exc: LLMTimeoutError, initial_timeout: int
@@ -1063,22 +1176,30 @@ class DevelopStep(BaseStep):
 
         Returns a (passed, summary) tuple where passed is True when checks
         succeed (or are skipped) and summary is a short description string.
-        A loop that ended on a timed-out check returns a ``check_timeout (`` summary, and one whose
-        check never got its turn a ``check_queue_timeout (`` one (_is_check_timeout_summary()).
+        A loop that ended on a timed-out check returns a ``check_timeout (`` summary, one whose
+        check never got its turn a ``check_queue_timeout (`` one (_is_check_timeout_summary()), and one
+        whose branch could not be rebased onto its moved base a ``base_update_failed (`` one.
         """
         # A stamp from an earlier attempt names a report this attempt's own runs may have replaced, and an empty
         # one reads as "provenance unknown" to check_new_code, so no path below leaves a stale one behind.
         ctx.coverage_report_stamp = ""
+        self._rebased_since_check = False
+        self._base_failure_repeats = False
+        develop_cfg = ctx.config.develop
+        max_cycles = develop_cfg.max_fix_cycles
+        check_cmd = None
+        if max_cycles == 0:
+            log.info("step.develop.inner_check_disabled")
+        else:
+            check_cmd = await self._resolve_and_verify_check_cmd(ctx)
+        if check_cmd is not None:
+            # Before the unwind: a conflict in a preserve commit can be resolved, one in uncommitted work cannot.
+            update = await self._update_to_base(ctx)
+            if update.failure:
+                return False, update.failure
         # Before every early return below: a skipped or reused check is followed by the commit step, whose commit
         # would record the deletion of a file the preserve commit added.
         await self._unwind_preserved_work(ctx)
-        develop_cfg = ctx.config.develop
-        max_cycles = develop_cfg.max_fix_cycles
-        if max_cycles == 0:
-            log.info("step.develop.inner_check_disabled")
-            return True, ""
-
-        check_cmd = await self._resolve_and_verify_check_cmd(ctx)
         if check_cmd is None:
             return True, ""
 
@@ -1100,73 +1221,189 @@ class DevelopStep(BaseStep):
         # Initial check run
         pre_untracked = await self._snapshot_untracked(ctx)
         check_run = await self._run_check(ctx, check_cmd, cycles_done=0)
-        max_check_duration = check_run.duration
-        check_result = check_run.result
-        if check_result is None:
+        self._rebased_since_check = False
+        if check_run.result is None:
             return False, check_run.stop_summary
-        if check_result.success:
+        if check_run.result.success:
             log.info("step.develop.checks_passed_first_try")
             await self._record_full_pass(ctx, check_cmd, pre_untracked)
             return True, "checks passed"
 
-        check_output = (check_result.stdout + "\n" + check_result.stderr).strip()
-        log.warning("step.develop.checks_failed", output=check_output[-_CHECK_OUTPUT_TAIL_CHARS:])
-
-        payload = _fix_payload(check_result)
+        failing = _FailingCheck.of(check_run.result, check_run.duration)
+        log.warning("step.develop.checks_failed", output=failing.output[-_CHECK_OUTPUT_TAIL_CHARS:])
 
         for cycle in range(1, max_cycles + 1):
-            # Every wait for the check turn is left out of max_fix_time: this loop's checks' and the fix agent's own.
-            waited = ctx.check_wait_seconds - waited_before_loop
-            budget_check = self._check_loop_budget(
-                ctx, loop_start_time + waited, develop_cfg.max_fix_time, cycle, max_check_duration
-            )
-            if budget_check is not None:
-                return False, _with_check_output_tail(budget_check, check_output)
+            # Before the rebase, which can cost an agent call and another full check.
+            stop = self._loop_stop(ctx, loop_start_time, waited_before_loop, cycle, failing)
+            if stop is not None:
+                return stop
 
-            if ctx.resource_remaining_fraction < BUDGET_STOP_RETRY_THRESHOLD:
-                log.warning(
-                    "step.develop.budget_fraction_stop_retry",
-                    cycle=cycle,
-                    fraction=ctx.resource_remaining_fraction,
-                )
-                return True, (
-                    f"checks still failing after {cycle - 1} fix cycle(s); stopping retries at "
-                    f"{ctx.resource_remaining_fraction:.0%} budget remaining"
-                )
+            update = await self._update_to_base(ctx)
+            if update.failure:
+                return False, _with_check_output_tail(update.failure, failing.output)
+            if update.state is _BaseState.REBASED:
+                # The failure may be the old base's: judge the new one before a fix cycle is spent on it.
+                outcome = await self._recheck(ctx, check_cmd, failing, cycle - 1)
+                if outcome is not None:
+                    return outcome
+
+            if update.state is _BaseState.REBASED:
+                # The recheck took time and budget of its own.
+                stop = self._loop_stop(ctx, loop_start_time, waited_before_loop, cycle, failing)
+                if stop is not None:
+                    return stop
 
             log.info("step.develop.fix_cycle", cycle=cycle, max=max_cycles)
 
-            result = await self._try_fix_cycle(ctx, check_cmd, payload, cycle, max_cycles)
+            result = await self._try_fix_cycle(ctx, check_cmd, failing.payload, cycle, max_cycles)
             if result is not None:
                 if result == "":
                     continue  # no-op or test weakening; skip re-run
-                return False, _with_check_output_tail(result, check_output)
+                return False, _with_check_output_tail(result, failing.output)
 
-            # Re-run checks
-            await self._unwind_preserved_work(ctx)
-            pre_untracked = await self._snapshot_untracked(ctx)
-            check_run = await self._run_check(ctx, check_cmd, cycles_done=cycle)
-            max_check_duration = max(max_check_duration, check_run.duration)
-            check_result = check_run.result
-            if check_result is None:
-                return False, check_run.stop_summary
-            if check_result.success:
-                log.info("step.develop.checks_passed_after_fix", cycles=cycle)
-                await self._record_full_pass(ctx, check_cmd, pre_untracked)
-                return True, f"checks passed after {cycle} fix cycle(s)"
+            outcome = await self._recheck(ctx, check_cmd, failing, cycle)
+            if outcome is not None:
+                return outcome
 
-            previous_output = check_output
-            check_output = (check_result.stdout + "\n" + check_result.stderr).strip()
-            duplicate_check = self._check_duplicate_failure(check_output, previous_output, cycle)
-            if duplicate_check is not None:
-                return False, _with_check_output_tail(duplicate_check, check_output)
-            payload = _fix_payload(check_result)
+        return False, _with_check_output_tail(f"checks still failing after {max_cycles} fix cycle(s)", failing.output)
 
+    def _loop_stop(
+        self,
+        ctx: ExecutionContext,
+        loop_start_time: float,
+        waited_before_loop: float,
+        cycle: int,
+        failing: _FailingCheck,
+    ) -> tuple[bool, str] | None:
+        """The loop's outcome when its time or budget allows no further cycle, else None.
+
+        Every wait for the check turn since *waited_before_loop* is left out of max_fix_time: this loop's checks' and
+        the fix agent's own.
+        """
+        loop_start_time += ctx.check_wait_seconds - waited_before_loop
+        max_fix_time = ctx.config.develop.max_fix_time
+        budget_check = self._check_loop_budget(ctx, loop_start_time, max_fix_time, cycle, failing.longest)
+        if budget_check is not None:
+            return False, _with_check_output_tail(budget_check, failing.output)
+        if ctx.resource_remaining_fraction < BUDGET_STOP_RETRY_THRESHOLD:
             log.warning(
-                "step.develop.checks_still_failing", cycle=cycle, output=check_output[-_CHECK_OUTPUT_TAIL_CHARS:]
+                "step.develop.budget_fraction_stop_retry", cycle=cycle, fraction=ctx.resource_remaining_fraction
             )
+            return True, (
+                f"checks still failing after {cycle - 1} fix cycle(s); stopping retries at "
+                f"{ctx.resource_remaining_fraction:.0%} budget remaining"
+            )
+        return None
 
-        return False, _with_check_output_tail(f"checks still failing after {max_cycles} fix cycle(s)", check_output)
+    async def _recheck(
+        self, ctx: ExecutionContext, check_cmd: str, failing: _FailingCheck, cycles_done: int
+    ) -> tuple[bool, str] | None:
+        """Run the check again on an up-to-date branch: the loop's outcome when it ends here, else None.
+
+        None means the check still fails; *failing* then holds the new failure.
+        """
+        update = await self._update_to_base(ctx)
+        if update.failure:
+            return False, _with_check_output_tail(update.failure, failing.output)
+        await self._unwind_preserved_work(ctx)
+        pre_untracked = await self._snapshot_untracked(ctx)
+        check_run = await self._run_check(ctx, check_cmd, cycles_done=cycles_done)
+        rebased, self._rebased_since_check = self._rebased_since_check, False
+        if check_run.result is None:
+            return False, check_run.stop_summary
+        if check_run.result.success:
+            log.info("step.develop.checks_passed_after_fix", cycles=cycles_done, rebased=rebased)
+            await self._record_full_pass(ctx, check_cmd, pre_untracked)
+            done = f"{cycles_done} fix cycle(s)" if cycles_done else f"a rebase onto origin/{ctx.base_branch}"
+            return True, f"checks passed after {done}"
+
+        previous_output = failing.output
+        latest = _FailingCheck.of(check_run.result, max(failing.longest, check_run.duration))
+        failing.output, failing.payload, failing.longest = latest.output, latest.payload, latest.longest
+        # An identical failure on another base is not a fix that did nothing.
+        duplicate = None if rebased else self._check_duplicate_failure(failing.output, previous_output, cycles_done)
+        if duplicate is not None:
+            return False, _with_check_output_tail(duplicate, failing.output)
+        log.warning(
+            "step.develop.checks_still_failing", cycle=cycles_done, output=failing.output[-_CHECK_OUTPUT_TAIL_CHARS:]
+        )
+        return None
+
+    async def _update_to_base(self, ctx: ExecutionContext) -> _BaseUpdate:
+        """Rebase the branch, uncommitted work included, when ``origin/<base>`` has commits it lacks.
+
+        Compares with the local ref, which is what a project's check sees. Only the rebase itself fetches.
+        """
+        cwd, base = ctx.worktree_dir, ctx.base_branch
+        if cwd is None or not (cwd / ".git").exists():
+            # Without a worktree of its own the run is in the operator's checkout, whose branch is not SOVA's to move.
+            return _BaseUpdate(_BaseState.UNKNOWN)
+        moved = await commits_behind(base, cwd=cwd)
+        if blocking := await blocking_git_state(cwd, rebase_needed=bool(moved)):
+            log.error("step.develop.git_state_unfinished", found=blocking)
+            self._base_failure_repeats = True
+            reason = f"the worktree has {blocking}. SOVA leaves that as it is: finish or abort it, then retry."
+            return _BaseUpdate(_BaseState.FAILED, format_base_update_failure(base, reason))
+        if moved is None:
+            return _BaseUpdate(_BaseState.UNKNOWN)
+        if moved == 0:
+            return _BaseUpdate(_BaseState.UP_TO_DATE)
+
+        log.info("step.develop.base_moved", base=base, commits=moved)
+
+        def block_partial_work(reason: str) -> None:
+            ctx.partial_work_blocked = reason
+
+        spent: list[Decimal] = []
+        rebase = rebase_with_conflict_resolution(
+            base,
+            cwd=cwd,
+            project_dir=ctx.project_dir,
+            run_config=ctx.config,
+            model=ctx.resolved_model or ctx.config.agent.model,
+            max_budget_usd=ctx.config.agent.max_budget - ctx.cost_usd,
+            require_restore_point=True,
+            on_unrestored=block_partial_work,
+            on_cost=spent.append,
+        )
+        try:
+            result, cost = await rebase
+        except BaseException:
+            # A cancelled or crashed rebase returns no cost, but its resolver calls were paid for.
+            ctx.add_cost(sum(spent, Decimal("0")))
+            raise
+        ctx.add_cost(cost)
+        if result.success:
+            log.info("step.develop.rebased", base=base, conflicts_resolved=result.conflicts_resolved)
+            self._rebased_since_check = True
+            self._forget_old_base(ctx)
+            return _BaseUpdate(_BaseState.REBASED)
+        if result.cause in _REBASE_NOT_ATTEMPTED:
+            log.warning("step.develop.rebase_not_attempted", base=base, cause=result.cause, error=result.error)
+            return _BaseUpdate(_BaseState.UNKNOWN)
+        log.error("step.develop.rebase_failed", base=base, cause=result.cause, error=result.error)
+        # Counted again: the rebase fetched, so the base can be further ahead than the ref said before.
+        moved = await commits_behind(base, cwd=cwd) or moved
+        self._base_failure_repeats = result.cause in _REPEATABLE_REBASE_FAILURES
+        return _BaseUpdate(_BaseState.FAILED, _describe_rebase_failure(base, moved, result))
+
+    @staticmethod
+    def _forget_old_base(ctx: ExecutionContext) -> None:
+        """Drop what was measured on the old base: the coverage report and the test baseline.
+
+        The check that follows writes a new report. Measuring the baseline again would take a full test run, and the
+        old one would blame the branch for tests the base broke, so ValidateStep compares with none.
+        """
+        ctx.coverage_report_stamp = ""
+        if ctx.worktree_dir is not None:
+            # A recorded pass is keyed by content and origin/main, not by the configured base.
+            clear_marker(ctx.worktree_dir)
+        if ctx.test_baseline_path is not None:
+            log.info("step.develop.baseline_outdated", path=str(ctx.test_baseline_path))
+            ctx.test_baseline_path = None
+        if ctx.worktree_dir is not None:
+            with contextlib.suppress(OSError):
+                baseline_path(ctx.worktree_dir).unlink(missing_ok=True)
 
     async def _unwind_preserved_work(self, ctx: ExecutionContext) -> None:
         """Turn the preserve commits at the branch head, of this run or an earlier one, back into staged changes.
@@ -1414,34 +1651,37 @@ class DevelopStep(BaseStep):
     ) -> str | None:
         """Attempt one fix cycle: invoke LLM, detect no-op, guard test weakening.
 
-        Returns a summary string to short-circuit the loop, or None to continue
-        (re-run checks).
+        Returns a summary that ends the loop, "" to go on without running the check, or None to run it again.
         """
-        develop_cfg = ctx.config.develop
-        pre_dirty: set[str] = set()
-        if develop_cfg.guard_test_weakening:
-            # A test the step just wrote is usually untracked, and `git diff HEAD` does not list those.
-            untracked = await self._snapshot_untracked(ctx) or set()
-            pre_dirty = await _get_dirty_test_files(ctx.working_dir) | {f for f in untracked if _TEST_FILE_RE.search(f)}
-        pre_content = {f: path.read_bytes() for f in pre_dirty if (path := ctx.working_dir / f).is_file()}
+        guard = ctx.config.develop.guard_test_weakening
+        before = await self._record_before_fix(ctx, guard=guard)
+        if before.own_tests is None:
+            # Nothing could tell a weakened test from the step's own edits, or put it back.
+            return f"checks still failing after {cycle - 1} fix cycle(s) ({_TESTS_UNVERIFIED})"
 
-        pre_hash = await self._get_head_hash(ctx)
         fix_error = await self._invoke_fix_llm(ctx, check_cmd, payload, cycle)
         # A fix call that failed may have edited files first, so the weakening guard runs for it too.
-        changes = await self._detect_fix_changes(ctx, pre_hash)
-        # Deleting a new test can leave the tree equal to HEAD, which reads as no change.
-        if fix_error is None and not changes["any"] and all((ctx.working_dir / f).exists() for f in pre_content):
+        changes = await self._detect_fix_changes(ctx, before)
+        if fix_error is None and not changes.any:
             log.warning("step.develop.fix_no_changes", cycle=cycle)
+            update = await self._update_to_base(ctx)
+            if update.failure:
+                return update.failure
+            if update.state is _BaseState.REBASED:
+                return None  # signal: the check gets another input after all
             if cycle == max_cycles:
                 return f"checks still failing after {max_cycles} fix cycle(s) (no changes produced)"
             return ""  # signal: skip re-run, continue loop
 
-        if develop_cfg.guard_test_weakening:
-            weakened = await self._check_test_weakening(
-                ctx, pre_dirty, pre_content, pre_hash, changes["has_new_commits"], cycle
-            )
+        if guard:
+            weakened = await self._check_test_weakening(ctx, before, changes, cycle)
+            if weakened is None:
+                # Another check could turn green on a gutted test.
+                if fix_error is not None:
+                    return f"{fix_error}; {_TESTS_UNVERIFIED}"
+                return f"checks still failing after {cycle} fix cycle(s) ({_TESTS_UNVERIFIED})"
             if weakened:
-                undo_to = pre_hash if changes["has_new_commits"] else ""
+                undo_to = before.head if changes.has_new_commits else ""
                 if undo_to:
                     log.error(
                         "step.develop.llm_committed_despite_instructions",
@@ -1450,7 +1690,7 @@ class DevelopStep(BaseStep):
                         "undoing the commits and restoring the weakened tests",
                     )
                 # Cut short, it would leave a git lock or the weakened test to the preserve that follows.
-                restoring = self._restore_weakened_tests(ctx, weakened, undo_to, pre_content)
+                restoring = self._restore_weakened_tests(ctx, weakened, undo_to, before.content)
                 if reason := await uninterrupted(restoring):
                     if fix_error is not None:
                         return f"{fix_error}; test weakening detected, {reason}"
@@ -1545,115 +1785,126 @@ class DevelopStep(BaseStep):
             return format_fix_llm_failure(exc, cycle)
         return None
 
-    async def _detect_fix_changes(self, ctx: ExecutionContext, pre_hash: str) -> dict[str, bool]:
-        """Detect whether the LLM fix produced any changes (unstaged, staged, commits, or untracked).
+    async def _record_before_fix(self, ctx: ExecutionContext, *, guard: bool) -> _BeforeFix:
+        """The state a fix call is compared with. *guard*: also which tests are the step's own, and their content."""
+        cwd = ctx.working_dir
+        snapshot = await capture_snapshot(cwd)
+        if not guard:
+            return _BeforeFix(snapshot.head if snapshot is not None else "", snapshot)
+        changes = await changed_paths(cwd, snapshot.head, snapshot.tree) if snapshot is not None else None
+        new: frozenset[str] = frozenset()
+        if snapshot is not None and changes is not None:
+            head = snapshot.head
+            own: frozenset[str] | None = frozenset(path for path in changes if _TEST_FILE_RE.search(path))
+            new = frozenset(path for path in own if changes[path].status == "A")
+        else:
+            snapshot, head = None, await self._get_head_hash(ctx)
+            own = await self._uncommitted_tests(ctx, head)
+        try:
+            content = {name: path.read_bytes() for name in own or () if (path := cwd / name).is_file()}
+        except OSError as exc:
+            log.warning("step.develop.own_tests_unreadable", error=str(exc), exc_info=True)
+            own, content = None, {}
+        return _BeforeFix(head, snapshot, own, new, content)
 
-        Commit detection is defense-in-depth: the prompt instructs the LLM not to commit,
-        but agents sometimes disobey. Detecting commits here lets _try_fix_cycle handle
-        test weakening restoration correctly (via ``git reset --soft``).
+    async def _uncommitted_tests(
+        self, ctx: ExecutionContext, head: str, *, untracked: bool = True
+    ) -> frozenset[str] | None:
+        """The test files that differ from commit *head*, by name, or None when git cannot tell.
+
+        For a worktree no snapshot can be taken of: that needs every file staged, this only asks git for names.
         """
-        diff_result = await run("git", "diff", "--stat", "HEAD", cwd=ctx.working_dir)
-        has_unstaged = diff_result.success and bool(diff_result.stdout.strip())
-        staged = await run("git", "diff", "--cached", "--stat", cwd=ctx.working_dir)
-        has_staged = staged.success and bool(staged.stdout.strip())
-        post_hash = await self._get_head_hash(ctx)
-        has_new_commits = pre_hash != post_hash
-        status_result = await run("git", "status", "--porcelain", cwd=ctx.working_dir)
-        has_untracked = bool(
-            status_result.success and any(line.startswith("??") for line in status_result.stdout.splitlines())
-        )
-        return {
-            "has_unstaged": has_unstaged,
-            "has_staged": has_staged,
-            "has_new_commits": has_new_commits,
-            "has_untracked": has_untracked,
-            "any": has_unstaged or has_staged or has_new_commits or has_untracked,
-        }
+        diff = await run("git", "diff", "--name-only", "--no-renames", "-z", head, "--", cwd=ctx.working_dir)
+        names, complete = diff.stdout, bool(head) and diff.success
+        if untracked:
+            others = await run("git", "ls-files", "--others", "--exclude-standard", "-z", cwd=ctx.working_dir)
+            names, complete = names + others.stdout, complete and others.success
+        if not complete:
+            log.warning("step.develop.uncommitted_tests_unknown", stderr=(diff.stderr or "")[:200])
+            return None
+        return frozenset(name for name in names.split("\0") if _TEST_FILE_RE.search(name))
+
+    async def _detect_fix_changes(self, ctx: ExecutionContext, before: _BeforeFix) -> _FixChanges:
+        """What the fix call changed since *before*, by content: work that was already there is no change."""
+        after = await capture_snapshot(ctx.working_dir) if before.snapshot is not None else None
+        paths = None
+        tracking_changed = False
+        if before.snapshot is not None and after is not None:
+            paths = await changed_paths(ctx.working_dir, before.snapshot.tree, after.tree)
+            indexed = await changed_paths(ctx.working_dir, before.snapshot.index, after.index)
+            # An index that cannot be compared counts as a change.
+            tracking_changed = indexed is None or any(change.status in ("A", "D") for change in indexed.values())
+        if paths is None:
+            log.warning("step.develop.fix_changes_unknown")
+        if after is not None:
+            head = after.head
+        else:
+            head = await self._get_head_hash(ctx) if before.head else ""
+        return _FixChanges(after, paths, has_new_commits=head != before.head, tracking_changed=tracking_changed)
+
+    async def _weakened_without_snapshots(self, ctx: ExecutionContext, before: _BeforeFix) -> list[str] | None:
+        """``_check_test_weakening()`` by name alone, for a worktree that could not be recorded.
+
+        A test of the step's own counts only when it is gone: how it was edited cannot be told.
+        """
+        changed = await self._uncommitted_tests(ctx, before.head, untracked=False)
+        if changed is None or before.own_tests is None:
+            return None
+        gone = {name for name in before.content if not (ctx.working_dir / name).is_file()}
+        return sorted((changed - before.own_tests) | gone)
 
     async def _check_test_weakening(
-        self,
-        ctx: ExecutionContext,
-        pre_dirty: set[str],
-        pre_content: dict[str, bytes],
-        pre_hash: str,
-        has_new_commits: bool,
-        cycle: int,
-    ) -> list[str]:
-        """Check if the fix modified test files. Returns sorted list of weakened files (empty if clean).
+        self, ctx: ExecutionContext, before: _BeforeFix, changes: _FixChanges, cycle: int
+    ) -> list[str] | None:
+        """The test files the fix weakened, sorted (empty if clean), or None when git cannot tell.
 
-        A test file that was new (untracked too) or already edited before the fix is the step's own work, even when the
-        fix stages or commits it, unless the fix deleted it, or changed and staged or committed a new one:
-        *pre_content* holds those of *pre_dirty* the step had not deleted itself. Moving a new test unchanged is not
-        deleting it.
+        Deleting a test counts, unless a new one was moved unchanged, and so does editing one the step had not touched.
+        Editing a test of the step's own counts only when it is new and the fix staged or committed the edit. A test
+        the fix added counts only when it staged it.
         """
-        changed = await _get_dirty_test_files(ctx.working_dir)
-        if has_new_commits and pre_hash:
-            diff_args = ("--name-only", "--no-renames", "--diff-filter=a")
-            committed_diff = await run("git", "diff", *diff_args, pre_hash, "HEAD", cwd=ctx.working_dir)
-            if committed_diff.success and committed_diff.stdout.strip():
-                changed |= {f for f in committed_diff.stdout.strip().splitlines() if _TEST_FILE_RE.search(f)}
-        # The diff above leaves additions out, and a fix can commit a new test it moved or edited.
-        committed_new: set[str] = set()
-        if has_new_commits and pre_hash and pre_content:
-            diff_args = ("--name-only", "--no-renames", "--diff-filter=A")
-            additions = await run("git", "diff", *diff_args, pre_hash, "HEAD", cwd=ctx.working_dir)
-            if additions.success:
-                committed_new = {f for f in additions.stdout.splitlines() if _TEST_FILE_RE.search(f)}
-        edited = await self._find_edited_new_tests(ctx, changed | committed_new, pre_content, pre_hash)
-        # Not limited to `changed`: git lists no path for a deleted test that HEAD never had.
-        deleted = {f for f in pre_content if not (ctx.working_dir / f).exists()}
-        moved: set[str] = set()
-        if deleted:
-            moved = await self._find_moved_tests(ctx, deleted, changed | committed_new, pre_content, pre_hash)
-        newly_modified = sorted(((changed - pre_dirty) | deleted | edited) - moved)
-        if newly_modified:
-            log.warning(
-                "step.develop.test_weakening_detected",
-                files=newly_modified[:5],
-                cycle=cycle,
-            )
-        return newly_modified
+        if before.snapshot is None or changes.after is None or changes.paths is None:
+            weakened = await self._weakened_without_snapshots(ctx, before)
+            if weakened is None:
+                log.warning("step.develop.test_weakening_unchecked", cycle=cycle)
+        else:
+            weakened = await self._weakened_between(ctx, before, before.snapshot, changes.after, changes.paths)
+        if weakened:
+            log.warning("step.develop.test_weakening_detected", files=weakened[:5], cycle=cycle)
+        return weakened
 
-    async def _find_edited_new_tests(
-        self, ctx: ExecutionContext, staged: set[str], pre_content: dict[str, bytes], pre_hash: str
-    ) -> set[str]:
-        """The *staged* or committed tests *pre_hash* lacks whose content the fix changed."""
-        differing = {
-            f
-            for f in staged & pre_content.keys()
-            if (path := ctx.working_dir / f).is_file() and path.read_bytes() != pre_content[f]
-        }
-        if not differing:
-            return set()
-        tree = await run("git", "ls-tree", "-r", "--name-only", pre_hash, "--", *differing, cwd=ctx.working_dir)
-        # An unreadable tree counts them all: restoring puts back only what was there before the fix.
-        return differing - set(tree.stdout.splitlines()) if tree.success else differing
-
-    async def _find_moved_tests(
+    async def _weakened_between(
         self,
         ctx: ExecutionContext,
-        deleted: set[str],
-        changed: set[str],
-        pre_content: dict[str, bytes],
-        pre_hash: str,
-    ) -> set[str]:
-        """Both paths of each *deleted* test whose bytes now sit at a new one, neither path held by *pre_hash*."""
-        untracked = await self._snapshot_untracked(ctx) or set()
-        added = (changed | {f for f in untracked if _TEST_FILE_RE.search(f)}) - pre_content.keys()
-        if not (added and pre_hash):
-            return set()
-        tree = await run("git", "ls-tree", "-r", "--name-only", pre_hash, "--", *deleted, *added, cwd=ctx.working_dir)
-        if not tree.success:
-            return set()
-        in_head = set(tree.stdout.splitlines())
-        unclaimed = {f: path.read_bytes() for f in added - in_head if (path := ctx.working_dir / f).is_file()}
+        before: _BeforeFix,
+        old: WorktreeSnapshot,
+        new: WorktreeSnapshot,
+        paths: dict[str, PathChange],
+    ) -> list[str]:
+        """The tests among *paths*, the differences between the two snapshots, that count as weakened."""
+        tests = {path: change for path, change in paths.items() if _TEST_FILE_RE.search(path)}
+        if not tests:
+            return []
+        own_tests = before.own_tests or frozenset()
+        staged = await changed_paths(ctx.working_dir, new.head, new.index)
+        committed = await changed_paths(ctx.working_dir, old.head, new.head)
+        # What was staged before the fix is no doing of its own.
+        restaged = await changed_paths(ctx.working_dir, old.index, new.index)
+        if staged is None or committed is None or restaged is None:
+            # An unreadable index counts them all: restoring puts back only what was there before the fix.
+            staged = committed = restaged = tests
+
+        deleted = {path for path, change in tests.items() if change.status == "D"}
+        added = {path for path, change in tests.items() if change.status == "A" and path not in own_tests}
+        edited = tests.keys() - deleted - own_tests - added
+        edited |= (tests.keys() - deleted) & before.new_tests & (restaged.keys() | committed.keys())
+
         moved: set[str] = set()
-        for source in sorted(deleted - in_head):
-            target = next((f for f, content in unclaimed.items() if content == pre_content[source]), None)
-            if target is not None:
-                del unclaimed[target]
+        for source in sorted(deleted & before.new_tests):
+            same = (path for path in sorted(added - moved) if tests[path].new_blob == tests[source].old_blob)
+            if target := next(same, None):
                 moved |= {source, target}
-        return moved
+
+        return sorted((deleted | edited | (added & staged.keys())) - moved)
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
         """Gate: development must produce actual substantive code changes."""
@@ -1663,7 +1914,8 @@ class DevelopStep(BaseStep):
             (diff_result.success and diff_result.stdout.strip()) or (staged.success and staged.stdout.strip())
         )
         # Also check commits ahead of base branch (Claude may have committed)
-        log_result = await run("git", "log", f"{ctx.base_branch}..HEAD", "--oneline", cwd=ctx.working_dir)
+        base = await base_refs(ctx.working_dir, ctx.base_branch)
+        log_result = await run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=ctx.working_dir)
         has_commits = bool(log_result.success and log_result.stdout.strip())
         # Also check for untracked new files: Claude often writes new modules without staging them.
         # git diff and git log are blind to untracked files, so they miss this case entirely.
@@ -1690,7 +1942,10 @@ class DevelopStep(BaseStep):
             if staged_names.success and staged_names.stdout.strip():
                 all_files.extend(staged_names.stdout.strip().splitlines())
         if has_commits:
-            committed_names = await run("git", "diff", "--name-only", f"{ctx.base_branch}..HEAD", cwd=ctx.working_dir)
+            # From the fork point: the base's tip can hold files the branch never touched.
+            fork = await fork_point(ctx.working_dir, ctx.base_branch)
+            since = (fork, "HEAD") if fork else (f"{ctx.base_branch}..HEAD",)
+            committed_names = await run("git", "diff", "--name-only", *since, cwd=ctx.working_dir)
             if committed_names.success and committed_names.stdout.strip():
                 all_files.extend(committed_names.stdout.strip().splitlines())
         if has_untracked:

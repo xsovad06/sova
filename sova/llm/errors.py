@@ -439,6 +439,15 @@ def format_check_queue_timeout(waited_seconds: float, configured_timeout: int, h
     )
 
 
+# The same marker for a develop run whose base branch moved and whose work could not be rebased onto it (issue #1823).
+BASE_UPDATE_FAILED_PREFIX = "base_update_failed ("
+
+
+def format_base_update_failure(base_branch: str, reason: str) -> str:
+    """Format a develop run that could not be brought up to date with a stable "base_update_failed" marker."""
+    return f"{BASE_UPDATE_FAILED_PREFIX}origin/{base_branch}): {reason}"
+
+
 def is_billing_failure(detail: str | BaseException | None) -> bool:
     """Return True if the failure indicates a billing, rate-limit, or availability failure.
 

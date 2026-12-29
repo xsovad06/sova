@@ -1020,13 +1020,21 @@ class TestRebaseWithConflictResolution:
         """Unstaged changes are stashed before rebasing and restored after."""
         from sova.git.operations import rebase_with_conflict_resolution
 
-        with patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run:
+        entries = "theirs\0On main: other\nours\0On feat: sova-rebase-1\n"
+        with (
+            patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
+            patch("sova.git.rebase.uuid.uuid4", return_value=MagicMock(hex="1")),
+        ):
             mock_run.side_effect = [
                 MagicMock(success=True),  # fetch
                 MagicMock(success=True),  # unstage runtime paths
                 MagicMock(success=True, stdout="Saved working directory"),  # stash (changes stashed)
+                MagicMock(success=True, stdout=entries),  # stash list
                 MagicMock(success=True, stdout=""),  # rebase (clean)
-                MagicMock(success=True),  # stash pop
+                MagicMock(success=False),  # no untracked files in the stash
+                MagicMock(success=True),  # stash apply
+                MagicMock(success=True, stdout=entries),  # stash list
+                MagicMock(success=True, stdout="Dropped stash@{1} (ours)"),  # stash drop
             ]
             result, cost = await rebase_with_conflict_resolution("main", cwd=tmp_path)
 
@@ -1034,7 +1042,8 @@ class TestRebaseWithConflictResolution:
         assert cost == Decimal("0")
         assert mock_run.call_args_list[1][0][:4] == ("git", "reset", "-q", "--")
         assert mock_run.call_args_list[2][0][:3] == ("git", "stash", "--include-untracked")
-        assert mock_run.call_args_list[4][0][:3] == ("git", "stash", "pop")
+        assert mock_run.call_args_list[6][0] == ("git", "stash", "apply", "--index", "ours")
+        assert mock_run.call_args_list[8][0] == ("git", "stash", "drop", "stash@{1}")
 
     async def test_unstaged_changes_no_conflict_surfaces_real_error(self, tmp_path: Path) -> None:
         """When rebase fails for a non-conflict reason, the real error is reported."""

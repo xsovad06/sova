@@ -14,6 +14,7 @@ from sova.db.models import CostRecord, StepExecution, TaskRun
 from sova.db.session import get_session
 from sova.llm.errors import (
     LLMTimeoutError,
+    format_base_update_failure,
     format_check_queue_timeout,
     format_check_timeout,
     format_fix_llm_failure,
@@ -72,6 +73,16 @@ class TestClassifyFailureCause:
             ),
             pytest.param(format_check_timeout(600, 600, 0), "check_timeout", id="check-timeout-initial-run"),
             pytest.param(format_check_timeout(600, 600, 1), "check_timeout", id="check-timeout-after-fix-cycle"),
+            pytest.param(
+                format_base_update_failure("main", "conflicting files: llm/rate_limit.py"),
+                "base_update_failed",
+                id="base-update-failed",
+            ),
+            pytest.param(
+                format_base_update_failure("main", "conflicting files: network/econnreset.py"),
+                "base_update_failed",
+                id="base-update-failed-naming-a-network-file",
+            ),
             pytest.param(
                 format_check_timeout(120, 900, 0), "check_timeout", id="check-timeout-capped-by-step-deadline"
             ),

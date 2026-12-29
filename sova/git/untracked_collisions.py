@@ -59,8 +59,9 @@ async def _untracked(paths: tuple[str, ...], cwd: Path | None, *, include_ignore
     return [p for p in result.stdout.split("\0") if p]
 
 
-async def _tracked_blobs(ref: str, dirs: tuple[str, ...], cwd: Path | None) -> dict[str, str] | None:
-    """Map each path under the directories *dirs* that *ref* tracks to its blob id, or ``None`` when git failed.
+async def tracked_blobs(ref: str, dirs: tuple[str, ...], cwd: Path | None) -> dict[str, str] | None:
+    """Map each path under the directories *dirs* (all when empty) that *ref* tracks to its blob id, or ``None`` when
+    git failed.
 
     ``git ls-tree`` pathspecs are literal prefixes (no wildcards), so callers filter the result themselves.
     """
@@ -103,7 +104,7 @@ async def set_aside_conflicting_specs(ref: str, cwd: Path | None = None) -> list
     local_paths = await _untracked((SPECS_DIR,), cwd, include_ignored=False)
     if not local_paths:
         return []
-    upstream = await _tracked_blobs(ref, (SPECS_DIR,), cwd)
+    upstream = await tracked_blobs(ref, (SPECS_DIR,), cwd)
     if not upstream:
         return []
     colliding = [rel for rel in local_paths if rel in upstream]
@@ -139,7 +140,7 @@ async def clear_conflicting_runtime_files(ref: str, cwd: Path | None = None) -> 
     local_paths = await _untracked(runtime_specs, cwd, include_ignored=True)
     if not local_paths:
         return []
-    upstream = await _tracked_blobs(ref, (".claude/", SOVA_STATE_DIR), cwd)
+    upstream = await tracked_blobs(ref, (".claude/", SOVA_STATE_DIR), cwd)
     if not upstream:
         return []
     colliding = [rel for rel in local_paths if rel in upstream]
@@ -175,7 +176,12 @@ def _reported_ignored_paths(stderr: str) -> frozenset[str]:
 
 
 async def _probe_exclude_pathspecs(
-    excluded: tuple[str, ...], cwd: Path | None, timeout: float, extra: tuple[str, ...] = ()
+    excluded: tuple[str, ...],
+    cwd: Path | None,
+    *,
+    extra: tuple[str, ...] = (),
+    timeout: float = 300,  # NOSONAR(S7483) a cancelled git is killed and leaves index.lock behind
+    env: dict[str, str] | None = None,
 ) -> tuple[tuple[str, ...], frozenset[str], tuple[str, ...]]:
     """Pathspecs for a whole-tree ``git add`` or stash that skips the runtime path prefixes *excluded*.
 
@@ -193,9 +199,8 @@ async def _probe_exclude_pathspecs(
     ignored path is not "nothing ignored", and running the command on the full excludes could fail halfway.
     """
     pathspecs = exclude_pathspecs(excluded, extra=extra)
-    probe = await run(
-        "git", "add", "--dry-run", "--", *pathspecs, cwd=cwd, timeout=timeout, env={**os.environ, "LC_ALL": "C"}
-    )
+    probe_env = {**(os.environ if env is None else env), "LC_ALL": "C"}
+    probe = await run("git", "add", "--dry-run", "--", *pathspecs, cwd=cwd, timeout=timeout, env=probe_env)
     if probe.success:
         return pathspecs, frozenset(), ()
     ignored = _reported_ignored_paths(probe.stderr or "")
@@ -204,9 +209,8 @@ async def _probe_exclude_pathspecs(
             f"Cannot build the runtime-path excludes: the git add probe failed: {(probe.stderr or '')[:300]}"
         )
     includes = tuple(pathspec_include(prefix) for prefix in excluded if is_under_any(prefix.rstrip("/"), ignored))
-    listed = await run(
-        "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *includes, cwd=cwd, timeout=timeout
-    )
+    listing = ("git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *includes)
+    listed = await run(*listing, cwd=cwd, timeout=timeout, env=env)
     if not listed.success:
         raise RuntimeError(
             f"Cannot build the runtime-path excludes: the git ls-files scan failed: {(listed.stderr or '')[:300]}"
@@ -229,31 +233,34 @@ async def runtime_stash_pathspecs(
     ignored path, where no exclude can keep it out of the stash. *timeout* bounds each git call, so a caller on a
     request path can hold the probe to its own budget.
     """
-    pathspecs, ignored, includes = await _probe_exclude_pathspecs(excluded, cwd, timeout)
+    pathspecs, ignored, includes = await _probe_exclude_pathspecs(excluded, cwd, timeout=timeout)
     if ignored:
         await _refuse_modified_tracked_runtime_files(includes, ignored, cwd, timeout)
     return pathspecs
 
 
 async def stage_all_except(
-    excluded: tuple[str, ...], cwd: Path | None = None, *, extra: tuple[str, ...] = (), timeout: float = 300
+    excluded: tuple[str, ...],
+    cwd: Path | None = None,
+    *,
+    extra: tuple[str, ...] = (),
+    env: dict[str, str] | None = None,
 ) -> None:
     """``git add -A`` over the whole tree, leaving the path prefixes *excluded* (and the *extra* pathspecs) unstaged.
 
     The excludes git would refuse are dropped (``_probe_exclude_pathspecs()``), then *excluded* is unstaged: that
     drops a tracked file under an ignored directory (a leaked ``.sova/test-baseline.json``), which no exclude can keep
-    out, and anything an earlier command staged there (a deletion included). Contents stay on disk. Raises
-    ``RuntimeError`` when the probe, the add or the unstage fails, so a caller never commits on a guess. The helper
-    fails closed: once the add has started, a failure (an ``OSError`` becomes a ``RuntimeError``) first drops the
-    excluded paths from the index (``_unstage_after_failure()``), so a tracked runtime change is never left staged for
-    a later explicit-files commit to pick up. *timeout* bounds each git call.
+    out, and anything an earlier command staged there (a deletion included). Contents stay on disk. When any of this
+    fails, the probe included, *excluded* is dropped from the index and a ``RuntimeError`` raised, so that neither this
+    caller nor a later explicit-files commit picks up a runtime file. *env* can name another index
+    (``GIT_INDEX_FILE``).
     """
-    pathspecs, _ignored, _includes = await _probe_exclude_pathspecs(excluded, cwd, timeout, extra)
     try:
-        await run_checked("git", "add", "-A", "--", *pathspecs, cwd=cwd, timeout=timeout)
-        await run_checked(*unstage_command(excluded), cwd=cwd, timeout=timeout)
+        pathspecs, _ignored, _includes = await _probe_exclude_pathspecs(excluded, cwd, extra=extra, env=env)
+        await run_checked("git", "add", "-A", "--", *pathspecs, cwd=cwd, env=env)
+        await run_checked(*unstage_command(excluded), cwd=cwd, env=env)
     except (RuntimeError, OSError) as exc:
-        await _unstage_after_failure(excluded, cwd, timeout)
+        await _unstage_after_failure(excluded, cwd, env)
         if isinstance(exc, RuntimeError):
             raise
         raise RuntimeError(f"Cannot stage the work: git could not run: {exc}") from exc
@@ -329,7 +336,9 @@ async def stage_tracked_note_edits(cwd: Path, moved: tuple[str, ...], excludes: 
         await run_checked("git", "add", "-f", "--", *(f":(literal){path}" for path in present), cwd=cwd)
 
 
-async def _unstage_after_failure(excluded: tuple[str, ...], cwd: Path | None, timeout: float) -> None:
+async def _unstage_after_failure(
+    excluded: tuple[str, ...], cwd: Path | None, env: dict[str, str] | None = None
+) -> None:
     """Best-effort rollback of a failed ``stage_all_except()``: leave no excluded path in the index.
 
     Tries the targeted reset of *excluded* first, then a plain ``git reset -q`` (which unstages the work too, but
@@ -339,7 +348,7 @@ async def _unstage_after_failure(excluded: tuple[str, ...], cwd: Path | None, ti
     attempts = (unstage_command(excluded), ("git", "reset", "-q"))
     for command in attempts:
         try:
-            result = await run(*command, cwd=cwd, timeout=timeout)
+            result = await run(*command, cwd=cwd, env=env)
         except OSError:
             log.warning("git.untracked_collisions.unstage_after_failure_error", command=command[:3], exc_info=True)
             continue

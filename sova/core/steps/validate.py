@@ -35,7 +35,7 @@ from sova.core.steps.base import (
 )
 from sova.core.steps.commit import is_agent_artifact
 from sova.core.test_baseline import diff_results, load_baseline, run_test_suite
-from sova.git.branch import get_current_branch
+from sova.git.branch import base_refs, get_current_branch
 from sova.llm.errors import format_fix_llm_failure
 from sova.llm.payload import trim_payload
 from sova.utils.env import scrub_check_env
@@ -418,7 +418,8 @@ class ValidateStep(BaseStep):
         separately in verify_output() to allow longer timeouts for test
         suite execution.
         """
-        log_result = await run("git", "log", f"{ctx.base_branch}..HEAD", "--oneline", cwd=ctx.working_dir)
+        base = await base_refs(ctx.working_dir, ctx.base_branch)
+        log_result = await run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=ctx.working_dir)
         if not (log_result.success and log_result.stdout.strip()):
             return GateCheckResult(passed=False, reason="No commits ahead of base after validation")
 
