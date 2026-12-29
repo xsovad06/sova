@@ -607,9 +607,8 @@ async def _recover_merge_result(agent: AgentState, status: str, exit_code: int) 
     return TaskStatus.DONE, 0
 
 
-async def _resolve_exit(agent: AgentState, exit_code: int) -> tuple[str, int, str | None]:
-    """The run's status, its corrected exit code and, for a triage run that did not do its work, the reason."""
-    run_id = agent.run_id
+async def _drain_exit_output(agent: AgentState) -> None:
+    """Let the readers consume what the exited process printed, where its status depends on that output."""
     # A runtime stream parser (e.g. Codex's) may report a terminal failure
     # event (turn.failed/error) through the JSONL stream rather than through
     # the exit code. The reader has to have consumed that event before it can
@@ -619,6 +618,26 @@ async def _resolve_exit(agent: AgentState, exit_code: int) -> tuple[str, int, st
     if agent.role == "triage" and agent.stderr_task is not None:
         await asyncio.wait({agent.stderr_task}, timeout=_STDERR_DRAIN_TIMEOUT_S)
 
+
+async def _check_triage_exit(agent: AgentState, exit_code: int) -> tuple[int, str | None]:
+    """The exit code of a triage run, corrected when it exited cleanly without its work, and the reason.
+
+    Triage has no inner workflow to set a terminal DB status. Verify the tracker
+    before publishing any successful status, feed event or notification.
+    """
+    if exit_code != 0 or agent.role != "triage":
+        return exit_code, None
+    validation = await _validate_triage_outcome(agent.run_id, agent)
+    if validation.failure_reason is None:
+        return exit_code, None
+    return EXIT_OUTCOME_UNKNOWN if validation.network_blocked else 1, validation.failure_reason
+
+
+async def _resolve_exit(agent: AgentState, exit_code: int) -> tuple[str, int, str | None]:
+    """The run's status, its corrected exit code and, for a triage run that did not do its work, the reason."""
+    run_id = agent.run_id
+    await _drain_exit_output(agent)
+
     # Only act when the exit code alone would otherwise report success: a
     # nonzero exit code already finalizes as "failed" below, and re-acting
     # here would double-report the same failure.
@@ -626,14 +645,7 @@ async def _resolve_exit(agent: AgentState, exit_code: int) -> tuple[str, int, st
         log.warning("finalize.stream_reported_failure", run_id=run_id, detail=agent.stream_failure)
         exit_code = 1
 
-    # Triage has no inner workflow to set a terminal DB status. Verify the tracker
-    # before publishing any successful status, feed event or notification.
-    triage_error = None
-    if exit_code == 0 and agent.role == "triage":
-        triage_validation = await _validate_triage_outcome(run_id, agent)
-        triage_error = triage_validation.failure_reason
-        if triage_error is not None:
-            exit_code = EXIT_OUTCOME_UNKNOWN if triage_validation.network_blocked else 1
+    exit_code, triage_error = await _check_triage_exit(agent, exit_code)
 
     if exit_code == 0:
         status = TaskStatus.DONE
