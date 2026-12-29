@@ -61,7 +61,7 @@ sova/
     supervisor/                    # Supervisor-level services (TaskProgressionEngine, CodeRabbit quota, task dependency graph, suitability classifier)
       gates/                       # Gate check functions (one per module): rate_limit, connectivity, memory_pressure, dependency, human_involvement, ci_budget, slots, budget, already_running, repeated_failure, research_lookahead, ownership, file_conflict, review_completed
     commands/                      # Command + guideline distribution (catalog, templates, manifest, distribution)
-      data/commands/               # 28 canonical commands (markdown with category frontmatter); packaged here (not repo-root) so a wheel install ships them, resolved via sova.commands.catalog.get_canonical_dir()
+      data/commands/               # 29 canonical commands (markdown with category frontmatter); packaged here (not repo-root) so a wheel install ships them, resolved via sova.commands.catalog.get_canonical_dir()
       data/guidelines/             # Distributable guideline templates (installed to .claude/rules/)
       data/skills/                 # Distributable skill templates (installed to .claude/skills/, and rendered into .agents/skills/ for Codex)
     config/                        # Pydantic Settings + TOML config + project registry + request context + settings metadata registry
@@ -126,6 +126,7 @@ This repo has Claude Code commands in `.claude/commands/`:
 - `/new-feature`: set up a new feature branch
 - `/standup`: daily context summary
 - `/find-task`: browse GitHub Issues backlog
+- `/decisions`: write one starting prompt per open question only the owner can answer, shown on the Work board
 
 ## Other Documents
 

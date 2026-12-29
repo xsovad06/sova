@@ -195,11 +195,19 @@ function _setHidden(issue, hidden) {
   });
 }
 
-function _copyCommand(issue, command) {
-  return runTrackedAction(actionKey(issue, null), 'Copying', async function() {
-    if (!navigator.clipboard) throw new Error('This browser cannot copy here. The command is: ' + command);
-    await navigator.clipboard.writeText(command);
-    return 'Copied: ' + command;
+// The line that starts a session from a prepared prompt. It is the server's text: nothing is added to it here.
+// Its path is relative, so when the file is in another checkout (`openIn`) the message says where to start.
+function _copyPrompt(issue, pr, line, openIn) {
+  var where = 'a new session in ' + (openIn || 'this project');
+  return runTrackedAction(actionKey(issue, pr), 'Copying', async function() {
+    var manual = ' The line to paste into ' + where + ' is: ' + line;
+    if (!navigator.clipboard) throw new Error('This browser cannot copy here.' + manual);
+    try {
+      await navigator.clipboard.writeText(line);
+    } catch (e) {
+      throw new Error('Copying was refused.' + manual);
+    }
+    return 'Copied. Paste it into ' + where + '.';
   });
 }
 
@@ -282,7 +290,7 @@ export function init() {
     'work-rebase': function(el, e, issue) { _rebase(issue); },
     'work-hide': function(el, e, issue) { _setHidden(issue, true); },
     'work-unhide': function(el, e, issue) { _setHidden(issue, false); },
-    'work-copy-command': function(el, e, issue, command) { _copyCommand(issue, command); },
+    'work-copy-prompt': function(el, e, issue, pr, line, openIn) { _copyPrompt(issue, pr, line, openIn); },
     'work-toggle-group': function(el, e, stage) { toggleGroup(stage); },
     'work-toggle-hidden': function() { toggleHidden(); },
     // A stage chip (under 768 px): that stage's column on screen.

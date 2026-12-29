@@ -313,7 +313,12 @@ def _task(number: int, *, depends_on: list[int] | None = None, milestone: str = 
 
 
 async def _build(
-    items: list[dict], tasks: list[Task], *, agents: dict | None = None, queue: list[int] | None = None
+    items: list[dict],
+    tasks: list[Task],
+    *,
+    agents: dict | None = None,
+    queue: list[int] | None = None,
+    project: Path = PROJECT,
 ) -> dict:
     graph = DependencyGraph(tasks)
     items_data = {"items": items, **(agents or {"agents_running": 1, "max_concurrent": 3})}
@@ -326,7 +331,7 @@ async def _build(
         patch.object(work_board_service, "_active_runs", AsyncMock(return_value={})),
         patch.object(work_board_service, "_done_today", AsyncMock(return_value=[])),
     ):
-        return await work_board_service.build_board(PROJECT)
+        return await work_board_service.build_board(project)
 
 
 class TestSpecFacts:
@@ -679,13 +684,11 @@ class TestEntryFields:
         assert entries[2]["dependents"] == [3]
         assert entries[3]["depends_on"] == [2]
 
-    async def test_interactive_work_carries_the_session_command(self) -> None:
+    async def test_interactive_work_says_why_agents_skip_it(self) -> None:
         reasons = [{"source": "label", "value": "agent:interactive-recommended"}]
         board = await _build([_item(7, "triaged", mode="interactive", reasons=reasons)], [_task(7)])
 
-        entry = board["interactive"][0]
-        assert entry["reason"] == "agent:interactive-recommended"
-        assert entry["session_command"] == 'claude "/develop-full 7"'
+        assert board["interactive"][0]["reason"] == "agent:interactive-recommended"
 
     async def test_the_board_names_its_milestones_and_agent_slots(self) -> None:
         board = await _build([], [_task(1, milestone="M1"), _task(2, milestone="M2"), _task(3)])
@@ -933,7 +936,8 @@ if (scenario === 'start-no-slot') {
   out.otherCard = board.cardParts({ number: 7, rank: 2, start: null }, 'next').buttons;
   globalThis.actionStateFor = () => '';
   // The copy action shares the card's action key, so a copy during a pending start would overwrite its status.
-  const session = { number: 7, kind: 'failed_run', retry_allowed: true, session_command: 'claude "/develop-full 7"' };
+  const session = { number: 7, kind: 'failed_run', retry_allowed: true,
+    decisions: [{ file: '7-q.md', question: 'Q?', checked: 'today', copy: 'Read 7-q.md' }] };
   out.copyIdle = board.cardParts(session, 'needs').buttons;
   globalThis.actionIsRunning = () => true;
   out.copyPending = board.cardParts(session, 'needs').buttons;
@@ -1433,6 +1437,81 @@ if (scenario === 'start-no-slot') {
     selection.select(number);
     out[number] = html;
   }
+} else if (scenario === 'decision-cards') {
+  // The buttons of an interactive card in every stage a person or an agent can be in, the card of a run no other card
+  // shows, and a click on a rendered copy button.
+  const listeners = [];
+  document.body.addEventListener = (type, fn) => listeners.push(fn);
+  const host = {
+    innerHTML: '', scrollLeft: 0, contains: () => false, querySelectorAll: () => [], addEventListener() {},
+  };
+  const els = { 'work-board': host, 'work-board-error': { textContent: '', classList: { toggle() {} } } };
+  document.getElementById = (id) => els[id] || null;
+  real('actionKey');
+  const shared = await import(pathToFileURL(path.join(staticDir, 'js', 'components', 'actions.js')).href);
+  const board = await work('board');
+  const actions = await work('actions');
+  shared.init();
+  actions.init();
+  const fix = { id: 'rebase', label: 'Retry rebase', style: 'warning', handler: 'trigger_rebase', handler_args: {} };
+  globalThis.actionStateFor = () => ({ status: 'failed', message: 'Rebase failed', fix });
+  const line = 'Read .claude/agent-control/decisions/7-q.md and start from there.';
+  const decisions = [{ file: '7-q.md', question: 'Q?', checked: 'today', copy: line }];
+  const pr = { number: 70, mergeable: 'CONFLICTING', threads_total: 2, threads_resolved: 0 };
+  const cards = [
+    ['review', { pr_number: 70, pr }],
+    ['needs', { kind: 'merge', pr_number: 70, pr }],
+    ['needs', { kind: 'review_budget', pr_number: 70, pr }],
+    ['needs', { kind: 'spec', run_id: 5, approve_allowed: false }],
+    ['needs', { kind: 'failed_run', run_id: 5, role: 'developer', retry_allowed: false }],
+    ['running', { run_id: 5, role: 'reviewer' }],
+    ['interactive', { mode: 'interactive' }],
+    ['hidden', {}],
+    ['', {}],
+  ];
+  const labels = (html) => [...html.matchAll(/<(?:button|a)\b[^>]*>(.*?)<\/(?:button|a)>/g)].map((m) => m[1]);
+  const entry = { number: 7, lane: 'interactive', start: null, actions: [], decisions };
+  out.buttons = cards.map(([stage, extra]) => [stage + ':' + (extra.kind || ''),
+    labels(board.cardParts(Object.assign({}, entry, extra), stage).buttons)]);
+  globalThis.actionStateFor = () => '';
+  const two = decisions.concat([{ file: '7-r.md', question: 'R?', checked: 'today', copy: 'Read 7-r.md' }]);
+  out.two = labels(board.cardParts({ number: 7, lane: 'autonomous', decisions: two }, 'done').buttons);
+  out.twoQuestions = board.decisionsHtml({ number: 7, decisions: two });
+  routes = { 'GET /api/work/board': [200, {
+    columns: [{ stage: 'running', label: 'Running', color: 'yellow', entries: 'running', column: 'running' }],
+    running: [], other_runs: [{ run_id: 9, issue_number: null, pr_number: 70, role: 'reviewer', decisions }],
+  }] };
+  await board.loadBoard();
+  out.otherRun = host.innerHTML;
+  const copyArgs = () =>
+    /data-action="work-copy-prompt" data-args="([^"]*)"/.exec(host.innerHTML)[1].replace(/&quot;/g, '"');
+  let args = copyArgs();
+  const copied = [];
+  const setClipboard = (clipboard) =>
+    Object.defineProperty(globalThis, 'navigator', { value: { clipboard }, configurable: true });
+  globalThis.runTrackedAction = async (key, label, fn) => {
+    try { out.click = { key, message: await fn() }; } catch (e) { out.click = { key, error: e.message }; }
+    return out.click;
+  };
+  const click = async () => {
+    const attrs = { 'data-action': 'work-copy-prompt', 'data-args': args };
+    listeners.forEach((fn) => fn({ target: { closest: () => ({ getAttribute: (k) => attrs[k] }) } }));
+    for (let i = 0; i < 20; i++) await tick();
+    return out.click;
+  };
+  setClipboard({ writeText: async (text) => { copied.push(text); } });
+  out.clicked = await click();
+  out.copied = copied;
+  setClipboard(undefined);
+  out.clickedWithoutClipboard = await click();
+  setClipboard({ writeText: async () => { throw new Error('denied'); } });
+  out.clickedRefused = await click();
+  decisions[0].open_in = '/repo/primary';
+  await board.loadBoard();
+  args = copyArgs();
+  out.elsewhereWithoutClipboard = await click();
+  setClipboard({ writeText: async (text) => { copied.push(text); } });
+  out.elsewhere = await click();
 } else if (scenario === 'drawer-close') {
   // The drawer is a shared side panel: its outside-click rules are the panel's, with the drawer's keepOpen list.
   const drawerEl = panelStub({ contains: (t) => !!(t && t.inDrawer) });
@@ -2491,7 +2570,7 @@ class TestStartRunsTheAgentTheStageNeeds:
         out = _run_node(tmp_path, "card-start")
 
         def copy_tag(buttons: str) -> str:
-            return buttons[: buttons.index("Copy session command")].rsplit("<button", 1)[1]
+            return buttons[: buttons.index("Copy starting prompt</button>")].rsplit("<button", 1)[1]
 
         assert " disabled" not in copy_tag(out["copyIdle"])
         assert " disabled" in copy_tag(out["copyPending"])
@@ -2679,7 +2758,7 @@ class TestDrawerLaunchesByMode:
             assert "Read spec</a>" in out[number], number
         assert "Approve and start" in out["12"]
         for number in ("1", "5", "7", "8", "10"):
-            assert out[number].count("Copy session command") == 1, number
+            assert out[number].count("No prompt is prepared.") == 1, number
         assert "sova-work-drawer-actions" not in out["2"], "no empty action area on a blocked issue"
         assert "It is on hold, or it waits for something" in out["2"], "no open dependency to name"
         assert "Research</button>" in out["3"]
@@ -2688,8 +2767,8 @@ class TestDrawerLaunchesByMode:
         for number in ("5", "6"):
             assert "Retry" not in out[number], "a triaged issue refuses the developer that failed on it"
             assert "View log</button>" in out[number], number
-        for number in ("8", "9"):
-            assert "Retry</button>" in out[number], "an in-progress issue accepts the developer again"
+        assert "Retry" not in out["8"], "an interactive issue is not retried from its card"
+        assert "Retry</button>" in out["9"], "an in-progress issue accepts the developer again"
 
 
 class TestBlockerNote:
@@ -2710,7 +2789,6 @@ class TestBlockerNote:
         assert "Work waits for" not in out["2"], "nothing open blocks it any more"
         for number in ("1", "2"):
             assert "Lane</dt>" in out[number]
-            assert out[number].count("Copy session command") == 1, number
 
     async def test_a_blocker_in_another_repository_is_named(self, tmp_path: Path) -> None:
         reasons = [{"source": "graph", "value": "cross-repo blocker other/repo#2"}]
@@ -2737,7 +2815,123 @@ class TestBlockerNote:
         assert out["1"].count("Triage</button>") == 1
         assert "Research</button>" not in out["1"], "it still waits"
         assert "Triage</button>" not in out["2"]
-        assert "Copy session command" not in out["1"] + out["2"]
+        assert "No prompt is prepared" not in out["board"] + out["1"] + out["2"], "neither is an interactive issue"
+
+
+def _decide(project: Path, name: str, ref: str, question: str = '"Which one?"') -> None:
+    path = project / ".claude" / "agent-control" / "decisions" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'---\nref: "{ref}"\nquestion: {question}\nchecked: 2026-12-27\n---\nBody.\n', encoding="utf-8")
+
+
+def _button_labels(html: str) -> list[str]:
+    return re.findall(r"<button\b[^>]*>(?:<span[^>]*></span>)?([^<]*)</button>", html)
+
+
+class TestDecisionCards:
+    """The question a prompt file asks, on its cards and in the drawer, and the line its button copies (#1799)."""
+
+    async def _render(self, tmp_path: Path, items: list[dict]) -> dict:
+        numbers = [int(item["issue_number"]) for item in items]
+        payload = await _build(items, [_task(n) for n in numbers], project=tmp_path)
+        env = {"BOARD_JSON": json.dumps(payload), "NUMBERS": json.dumps(numbers)}
+        return _run_node(tmp_path, "drawer-modes", env)
+
+    async def test_an_interactive_card_shows_its_question_or_that_none_is_prepared(self, tmp_path: Path) -> None:
+        _decide(tmp_path, "1-q.md", "1")
+        items = [_item(1, "triaged", mode="interactive"), _item(2, "triaged", mode="interactive")]
+
+        out = await self._render(tmp_path, items)
+
+        for html in (out["board"], out["1"]):
+            assert html.count("Which one?</p>") == 1
+            assert html.count("Checked 2026-12-27</p>") == 1
+            assert html.count("Copy starting prompt</button>") == 1
+        for html in (out["board"], out["2"]):
+            assert html.count("No prompt is prepared.") == 1
+            assert 'No prompt is prepared. <a href="https://example.test/2"' in html
+        assert "No prompt is prepared" not in out["1"]
+        assert "Copy starting prompt" not in out["2"]
+
+    async def test_an_unreadable_folder_never_reads_as_no_prompt(self, tmp_path: Path) -> None:
+        folder = tmp_path / ".claude" / "agent-control" / "decisions"
+        folder.parent.mkdir(parents=True)
+        folder.write_text("a file where the folder belongs", encoding="utf-8")
+
+        out = await self._render(tmp_path, [_item(1, "triaged", mode="interactive"), _item(2, "triaged")])
+
+        assert out["board"].count("The prepared prompts could not be read.") == 1
+        assert "No prompt is prepared" not in out["board"] + out["1"]
+        assert "could not be read" not in out["2"]
+
+    async def test_another_card_keeps_its_buttons_and_gains_the_copy_button_last(self, tmp_path: Path) -> None:
+        pr = {"number": 20, "thread_total": 2, "thread_resolved": 0}
+        integrate, _ = get_actions(WorkItemState.PR_READY_TO_MERGE, issue_number="2", pr_number=20)
+        items = [
+            _item(1, "triaged"),
+            _item(2, "pr_ready_to_merge", pr_number=20, pr_details=pr, primary_action=integrate),
+            _item(3, "pr_sova_changes", pr_number=20, pr_details=pr),
+            _item(4, "triaged", mode="human"),
+        ]
+        before = await self._render(tmp_path, items)
+        _decide(tmp_path, "all-q.md", "1, 2, 3, 4")
+        after = await self._render(tmp_path, items)
+
+        for number in ("1", "2", "3", "4"):
+            header, _, _ = after[number].partition("sova-work-drawer-body")
+            plain, _, _ = before[number].partition("sova-work-drawer-body")
+            assert _button_labels(header) == [*_button_labels(plain), "Copy starting prompt"], number
+            assert "No prompt is prepared" not in before[number], number
+        assert integrate is not None
+        assert integrate["label"] in _button_labels(after["2"].partition("sova-work-drawer-body")[0])
+
+    async def test_the_question_is_escaped_in_text_and_attributes(self, tmp_path: Path) -> None:
+        _decide(tmp_path, "1-q.md", "1", '"<img src=x onerror=alert(1)> \\"a\\" \'b\' `c`\\nd"')
+
+        out = await self._render(tmp_path, [_item(1, "triaged", mode="interactive")])
+
+        escaped = "&lt;img src=x onerror=alert(1)&gt; &quot;a&quot; &#39;b&#39; `c` d"
+        for html in (out["board"], out["1"]):
+            assert "<img src=x" not in html
+            assert f">{escaped}</p>" in html
+            assert f'aria-label="Copy starting prompt: {escaped}"' in html
+
+    def test_no_stage_puts_an_agent_or_a_verdict_on_an_interactive_card(self, tmp_path: Path) -> None:
+        out = _run_node(tmp_path, "decision-cards")
+
+        copy = "Copy starting prompt"
+        assert out["buttons"] == [
+            ["review:", [copy]],
+            ["needs:merge", [copy]],
+            ["needs:review_budget", [copy]],
+            ["needs:spec", ["Read spec", copy]],
+            ["needs:failed_run", ["View log", copy]],
+            ["running:", ["Stop", "View log", copy]],
+            ["interactive:", [copy]],
+            ["hidden:", ["Unhide", copy]],
+            [":", [copy]],
+        ]
+
+    def test_several_questions_are_numbered_like_their_buttons(self, tmp_path: Path) -> None:
+        out = _run_node(tmp_path, "decision-cards")
+
+        assert out["two"] == ["Copy starting prompt 1", "Copy starting prompt 2"]
+        assert out["twoQuestions"].index(">1. Q?</p>") < out["twoQuestions"].index(">2. R?</p>")
+
+    def test_the_button_copies_the_servers_line_and_answers_on_its_own_card(self, tmp_path: Path) -> None:
+        out = _run_node(tmp_path, "decision-cards")
+
+        line = "Read .claude/agent-control/decisions/7-q.md and start from there."
+        assert "Q?</p>" in out["otherRun"], "a run no other card shows has its PR's question too"
+        assert out["copied"] == [line, line]
+        assert out["clicked"]["key"] == "pr:70", "a card of a PR with no issue shows the result itself"
+        assert out["clicked"]["message"] == "Copied. Paste it into a new session in this project."
+        assert out["clickedWithoutClipboard"]["error"].endswith(line), "a browser that cannot copy still shows the line"
+        destination = "a new session in this project is: "
+        assert out["clickedRefused"]["error"].endswith(destination + line), "a refused write says where to paste"
+        assert out["elsewhere"]["message"] == "Copied. Paste it into a new session in /repo/primary."
+        assert "a new session in /repo/primary" in out["elsewhereWithoutClipboard"]["error"]
+        assert out["elsewhereWithoutClipboard"]["error"].endswith(line), "the line itself stays the server's text"
 
 
 class TestDrawerClosesOnAClickOutside:

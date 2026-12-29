@@ -37,7 +37,7 @@ sova/
     ipc/                           # Agent process control, handoff protocol, notifications
     knowledge/                     # Local suitability assessments, tech-stack detection, review retrospectives
     commands/                      # Command distribution (catalog, templates, manifest)
-      data/commands/               # 28 standardized commands (markdown with frontmatter)
+      data/commands/               # 29 standardized commands (markdown with frontmatter)
       data/guidelines/             # Distributable guideline templates
       data/skills/                 # Distributable skill templates
     config/                        # Pydantic Settings v2 + TOML config + project registry
@@ -189,10 +189,10 @@ type = "github"          # github | jira | linear | manual (planned)
 
 ## Command System
 
-**Status: DONE** (28 standardized commands)
+**Status: DONE** (29 standardized commands)
 
 The command library is unified and portable across projects:
-- 28 standardized commands in `sova/commands/data/commands/` (general-purpose, work for both interactive Claude Code and the autonomous agent)
+- 29 standardized commands in `sova/commands/data/commands/` (general-purpose, work for both interactive Claude Code and the autonomous agent)
 - Agent-specific wrappers (develop-full) compose the general commands, not duplicate them
 - Commands reference CLAUDE.md/AGENTS.md for project conventions, portable across projects
 - Each project tracks all commands in git (not gitignored) so the agent always has them in worktrees and fresh clones
