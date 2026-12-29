@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
@@ -452,6 +453,12 @@ class TestDevelopStepTimeout:
 class TestInnerCheckLoopTimeControl:
     """Tests for inner check loop time controls."""
 
+    @pytest.fixture(autouse=True)
+    def _no_edited_tests(self) -> Iterator[None]:
+        """The project directory is no git repository, so git could not name the edited tests."""
+        with patch.object(DevelopStep, "_uncommitted_tests", new=AsyncMock(return_value=frozenset())):
+            yield
+
     @pytest.mark.asyncio
     async def test_max_fix_time_exceeded(self, mock_ctx, tmp_path):
         """Inner check loop should abort when max_fix_time is exceeded."""
@@ -532,7 +539,6 @@ class TestInnerCheckLoopTimeControl:
             patch("sova.core.steps.develop.dispatch_command") as mock_invoke_cmd,
             patch("sova.core.steps.develop.dispatch_prompt", side_effect=track_fix_attempts),
             patch("sova.core.steps.develop.run", side_effect=mock_run_check),
-            patch("sova.core.steps.develop._get_dirty_test_files", return_value=set()),
         ):
             mock_invoke_cmd.return_value = MockLLMResult(
                 text="done",
@@ -582,7 +588,6 @@ class TestInnerCheckLoopTimeControl:
             patch("sova.core.steps.develop.dispatch_command") as mock_invoke_cmd,
             patch("sova.core.steps.develop.dispatch_prompt") as mock_invoke,
             patch("sova.core.steps.develop.run", side_effect=mock_run_func),
-            patch("sova.core.steps.develop._get_dirty_test_files", return_value=set()),
         ):
             mock_invoke_cmd.return_value = MockLLMResult(
                 text="done",

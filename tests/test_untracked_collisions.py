@@ -297,6 +297,16 @@ class TestIgnoredRuntimePaths:
 
         assert await runtime_stash_pathspecs(STASH_EXCLUDED_PATHS, repo.dir) == exclude_pathspecs(STASH_EXCLUDED_PATHS)
 
+    async def test_the_timeout_bounds_every_git_call(self, repo: InvariantRepo) -> None:
+        _install_ignore_rules_and_runtime_files(repo.dir)
+        spy = AsyncMock(side_effect=untracked_collisions.run)
+
+        with patch("sova.git.untracked_collisions.run", spy):
+            await runtime_stash_pathspecs(STASH_EXCLUDED_PATHS, repo.dir, timeout=7)
+
+        # The probe, the listing of what the dropped excludes covered, and the two scans for modified runtime files.
+        assert [call.kwargs["timeout"] for call in spy.await_args_list] == [7] * 4
+
     async def test_probe_failure_raises_instead_of_guessing(self, tmp_path: Path) -> None:
         with pytest.raises(RuntimeError, match="probe failed"):
             await runtime_stash_pathspecs(STASH_EXCLUDED_PATHS, tmp_path)
@@ -610,6 +620,19 @@ class TestStageAllExceptFailsClosed:
 
         logged.assert_called_once()
         assert logged.call_args.args[0] == "git.untracked_collisions.index_unsafe"
+
+    @pytest.mark.parametrize("error", [RuntimeError("the probe failed"), OSError("no git")], ids=["probe", "spawn"])
+    async def test_a_failed_probe_leaves_no_runtime_path_staged(self, repo: InvariantRepo, error: Exception) -> None:
+        repo.write(BASELINE, "{}\n")
+        repo.git("add", "-f", BASELINE)
+
+        with (
+            patch.object(untracked_collisions, "_probe_exclude_pathspecs", side_effect=error),
+            pytest.raises(RuntimeError, match=str(error)),
+        ):
+            await stage_all_except(STASH_EXCLUDED_PATHS, repo.dir)
+
+        assert repo.git("diff", "--cached", "--name-only") == ""
 
 
 class TestStagingWithIgnoredRuntimePaths:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from sova.core.context import BUDGET_SKIP_HOOKS_THRESHOLD, ExecutionContext
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.git import operations as git_ops
+from sova.git.branch import base_refs
 from sova.git.operations import DivergenceCheck, DivergenceStatus
 from sova.utils.logging import get_logger
 from sova.utils.retry import retry_async
@@ -172,7 +173,8 @@ class PushStep(BaseStep):
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
         """Gate: branch must have commits ahead of base."""
-        result = await run("git", "rev-list", "--count", f"{ctx.base_branch}..HEAD", cwd=ctx.working_dir)
+        base = await base_refs(ctx.working_dir, ctx.base_branch)
+        result = await run("git", "rev-list", "--count", "HEAD", "--not", *base, cwd=ctx.working_dir)
         if not result.success:
             return GateCheckResult(passed=False, reason="Failed to count commits ahead of base")
 

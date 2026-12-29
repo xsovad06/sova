@@ -48,6 +48,31 @@ _REJECTION_MARKERS = (
 )
 
 
+async def base_refs(cwd: Path, base_branch: str) -> tuple[str, ...]:
+    """The local base and ``origin/<base>``, whichever exist: ``HEAD --not <refs>`` is what the branch itself added.
+
+    Either one alone can miss commits: a rebase onto ``origin/<base>`` leaves the local base behind, and a local base
+    a branch was cut from can hold commits that were never pushed.
+    """
+    refs = (f"refs/heads/{base_branch}", f"refs/remotes/origin/{base_branch}")
+    try:
+        found = await run("git", "for-each-ref", "--format=%(refname)", *refs, cwd=cwd)
+    except OSError:
+        return (base_branch,)
+    existing = found.stdout.splitlines() if found.success else []
+    # Without either, git's own error for the plain name is what the caller's next command reports.
+    return tuple(ref for ref in refs if ref in existing) or (base_branch,)
+
+
+async def fork_point(cwd: Path, base_branch: str) -> str:
+    """The newest commit the branch shares with its base, local or on origin. "" when git finds none."""
+    try:
+        found = await run("git", "merge-base", "HEAD", *await base_refs(cwd, base_branch), cwd=cwd)
+    except OSError:
+        return ""
+    return found.stdout.strip() if found.success else ""
+
+
 async def get_current_branch(cwd: Path | None = None) -> str:
     """Get the name of the currently checked-out branch."""
     result = await run("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=cwd)

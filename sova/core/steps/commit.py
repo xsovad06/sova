@@ -22,6 +22,7 @@ from sova.core.steps.commit_convention import (
 )
 from sova.git import operations as git_ops
 from sova.git.artifact_exclusions import IGNORABLE_UNTRACKED_RE
+from sova.git.branch import base_refs
 from sova.llm.client import invoke
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import quote_untrusted as _quote_untrusted
@@ -247,7 +248,8 @@ class CommitStep(BaseStep):
         )
 
     async def _handle_no_changes(self, ctx: ExecutionContext) -> StepResult:
-        log_result = await run("git", "log", f"{ctx.base_branch}..HEAD", "--oneline", cwd=ctx.working_dir)
+        base = await base_refs(ctx.working_dir, ctx.base_branch)
+        log_result = await run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=ctx.working_dir)
         has_commits = bool(log_result.success and log_result.stdout.strip())
         if has_commits:
             ctx.no_new_commits = True
@@ -337,7 +339,8 @@ class CommitStep(BaseStep):
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
         """Gate: branch must have at least one commit ahead of base."""
-        log_result = await run("git", "log", f"{ctx.base_branch}..HEAD", "--oneline", cwd=ctx.working_dir)
+        base = await base_refs(ctx.working_dir, ctx.base_branch)
+        log_result = await run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=ctx.working_dir)
         has_commits = bool(log_result.success and log_result.stdout.strip())
         if has_commits:
             return GateCheckResult(passed=True)

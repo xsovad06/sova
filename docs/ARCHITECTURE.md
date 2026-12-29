@@ -5,7 +5,7 @@ SOVA has four main components: CLI, Agent Core, Dashboard, and Scheduler.
 ```
 CLI (sova/cli/)          -- Typer CLI with 33 subcommands
 Agent Core (sova/core/)  -- WorkflowEngine, step pipelines, state machine
-Dashboard (sova/dashboard/) -- FastAPI web UI with 33 routers and 44 services
+Dashboard (sova/dashboard/) -- FastAPI web UI with 33 routers and 45 services
 Scheduler (sova/scheduler/) -- Watch loop, server daemon
 ```
 
@@ -49,7 +49,7 @@ sova/
     dashboard/                     # FastAPI web UI
       app.py                       # App factory
       routers/                     # 33 API routers (auth, overview, runs, costs, briefing, feed, handoff, health, lifecycle, models, tasks, queue, quota, reliability, settings, setup, agents, work, issues, roles, spec, prs, dependencies, dependency_health, resources, supervisor, oversight, fleet_manager, fleet_insights, telemetry, a2a, mcp, conversations)
-      services/                    # 44 services (action_registry, awareness, batch, conversation, conversation_actions, conversation_proposals, cost, daemon_registry, dependency_health, editor, feed_activity, feed_narration, fleet_manager, github_labels, handoff_snapshot, health, jira_ticket, llm_suggestion, maintenance, mcp, merge_queue_monitor, model_map, oversight, overview_stats, planner_issue, pr_metrics, queue, rebase_outcome, reliability, resource, role, run, run_outcome, settings, setup, snapshot, spec, supervisor, work, work_board, work_history, work_item, work_refresh, work_title)
+      services/                    # 45 services (action_registry, awareness, batch, command_catalog, conversation, conversation_actions, conversation_proposals, cost, daemon_registry, decision_files, dependency_health, editor, feed_activity, feed_narration, fleet_manager, github_labels, handoff_snapshot, health, jira_ticket, llm_suggestion, maintenance, mcp, merge_queue_monitor, model_map, oversight, overview_stats, planner_issue, pr_metrics, queue, rebase_outcome, reliability, resource, run, run_outcome, settings, setup, snapshot, spec, supervisor, work, work_board, work_history, work_item, work_refresh, work_title)
       templates/                   # Jinja2 HTML (Catppuccin dark + Tailwind)
       static/                      # JS + CSS + favicon + logo; js/pages/<page>/ holds a page's ES modules (agents: 8 modules + actions.js + the render-utils.js leaf)
     a2a/                           # A2A (Agent-to-Agent) protocol: agent card generation, task state mapping

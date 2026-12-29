@@ -661,7 +661,7 @@ class TestRebaseWithConsensusIntegration:
         mock_providers: MagicMock,
     ) -> None:
         mock_config.return_value = (["single-model"], 0.67, {}, None)
-        mock_run.return_value = MagicMock(success=True, stdout="", stderr="")
+        mock_run.return_value = MagicMock(success=True, stdout="No local changes to save", stderr="")
 
         result, _cost = await rebase_with_conflict_resolution("main", cwd=Path("/fake"))
         assert result.success is True
@@ -826,7 +826,7 @@ class TestRebaseWithConsensusIntegration:
         mock_providers: MagicMock,
     ) -> None:
         mock_config.return_value = ([], 0.67, {}, None)
-        mock_run.return_value = MagicMock(success=True, stdout="", stderr="")
+        mock_run.return_value = MagicMock(success=True, stdout="No local changes to save", stderr="")
 
         result, _cost = await rebase_with_conflict_resolution("main", cwd=Path("/fake"))
         assert result.success is True
@@ -859,21 +859,30 @@ class TestRebaseWithConsensusIntegration:
         mock_config.return_value = ([], 0.67, {}, None)
 
         calls: list[str] = []
+        tags: list[str] = []
 
         async def side_effect(*args: str, **kwargs: object) -> MagicMock:
             cmd = " ".join(args)
             calls.append(cmd)
             if "stash" in cmd and "--include-untracked" in cmd:
+                tags.append(args[args.index("-m") + 1])
                 return MagicMock(success=True, stdout="Saved working directory")
-            if "stash" in cmd and "pop" in cmd:
-                return MagicMock(success=True, stdout="")
+            if "stash list" in cmd:
+                return MagicMock(success=True, stdout=f"other\0On x: y\nours\0On feat: {tags[0]}\n")
+            if "^3" in cmd:
+                return MagicMock(success=False, stdout="", stderr="")  # the stash holds no untracked file
+            if "stash drop" in cmd:
+                return MagicMock(success=True, stdout="Dropped stash@{1} (ours)")
             return MagicMock(success=True, stdout="", stderr="")
 
         mock_run.side_effect = side_effect
 
         result, _cost = await rebase_with_conflict_resolution("main", cwd=Path("/fake"))
         assert result.success is True
-        assert any("stash pop" in c for c in calls)
+        assert [c for c in calls if "stash apply" in c or "stash drop" in c] == [
+            "git stash apply --index ours",
+            "git stash drop stash@{1}",
+        ]
 
     @pytest.mark.asyncio
     @patch("sova.git.rebase._resolve_conflicts_with_llm", new_callable=AsyncMock)

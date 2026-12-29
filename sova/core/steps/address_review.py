@@ -37,6 +37,7 @@ from sova.core.steps._pre_push import (
 from sova.core.steps.base import BaseStep, GateCheckResult, StepResult
 from sova.core.steps.commit import is_agent_artifact
 from sova.db.session import get_session
+from sova.git.branch import base_refs
 from sova.ipc.handoff import UnreadableHandoffError, handoff_findings, read_handoff, read_handoff_file
 from sova.llm.guard import sanitize_external_input, scan_prompt
 from sova.llm.payload import trim_payload
@@ -1566,7 +1567,8 @@ class AddressReviewStep(BaseStep):
                 await self._clear_stale_verdict_label(ctx)
             return GateCheckResult(passed=True)
 
-        log_result = await run("git", "log", f"{ctx.base_branch}..HEAD", "--oneline", cwd=ctx.working_dir)
+        base = await base_refs(ctx.working_dir, ctx.base_branch)
+        log_result = await run("git", "log", "--oneline", "HEAD", "--not", *base, cwd=ctx.working_dir)
         has_prior_commits = bool(log_result.success and log_result.stdout.strip())
         if has_prior_commits:
             # NOT treated as evidence for label clearing: on the address-review

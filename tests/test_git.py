@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from structlog.testing import capture_logs
@@ -616,20 +616,27 @@ class TestRebaseWithConflictResolution:
         assert cost == Decimal("0")
 
     async def test_stash_pop_failure_after_clean_rebase_returns_error(self) -> None:
-        """When stash pop fails after a successful rebase, an error is propagated."""
-        with patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run:
+        """When the stash cannot be applied after a successful rebase, an error is propagated and the entry stays."""
+        with (
+            patch("sova.git.rebase.run", new_callable=AsyncMock) as mock_run,
+            patch("sova.git.rebase.uuid.uuid4", return_value=MagicMock(hex="1")),
+        ):
             mock_run.side_effect = [
                 _shell_ok(),  # fetch
                 _shell_ok(),  # unstage runtime paths
                 _shell_ok(stdout="Saved working directory"),  # stash (changes stashed)
+                _shell_ok(stdout="ours\0On feat: sova-rebase-1\n"),  # stash list
                 _shell_ok(),  # rebase succeeds
-                _shell_fail(stderr="CONFLICT (modify/delete): foo.py"),  # stash pop fails
+                _shell_fail(),  # no untracked files in the stash
+                _shell_fail(stderr="CONFLICT (modify/delete): foo.py"),  # stash apply fails
+                _shell_ok(stdout="foo.py\n"),  # conflicted files
             ]
             result, cost = await rebase_with_conflict_resolution("main", cwd=Path("/repo"))
 
         assert not result.success
         assert result.cause == RebaseFailure.STASH
         assert "Stash restore failed" in result.error
+        assert result.unresolved_files == ("foo.py",)
 
     async def test_llm_failure_aborts_immediately(self) -> None:
         with (

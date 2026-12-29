@@ -67,8 +67,14 @@ _PRESERVE_SUBJECT_RE = re.compile(
     rf"[^\s:()]+(?:\([^()]+\))?{re.escape(_PRESERVE_SUBJECT)}(?:sigterm|[\w-]+ \((?:timeout|failed)\))"
 )
 _PRESERVE_TRAILER = "Sova-Preserve"
-# What git keeps in its directory while a merge, cherry-pick, revert, rebase or `git am` is unfinished.
-_UNFINISHED_OPERATION_PATHS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
+# What git keeps in its directory while an operation is unfinished (`rebase-apply` is `git am`'s too), and its name.
+_UNFINISHED_OPERATIONS = {
+    "MERGE_HEAD": "merge",
+    "CHERRY_PICK_HEAD": "cherry-pick",
+    "REVERT_HEAD": "revert",
+    "rebase-merge": "rebase",
+    "rebase-apply": "rebase",
+}
 # A fetch refspec that gives every branch of its remote a ref under refs/remotes.
 _ALL_BRANCHES_REFSPEC = re.compile(r"\+?refs/heads/\*:refs/remotes/\S+")
 _UNWIND_UNSAFE_EVENT = "worktree.partial_work.unwind_unsafe"
@@ -97,13 +103,21 @@ async def _pushes_leave_a_tracking_ref(work_dir: Path) -> bool:
     return True
 
 
-async def _branch_can_move(work_dir: Path) -> bool:
+async def unfinished_operation(work_dir: Path) -> str | None:
+    """The merge, rebase or the like that is unfinished in *work_dir*, "" for none, None when git cannot tell."""
+    git_paths = [arg for name in _UNFINISHED_OPERATIONS for arg in ("--git-path", name)]
+    located = await run("git", "rev-parse", *git_paths, cwd=work_dir)
+    if not located.success:
+        return None
+    markers = zip(_UNFINISHED_OPERATIONS.values(), located.stdout.splitlines(), strict=False)
+    return next((operation for operation, path in markers if (work_dir / path).exists()), "")
+
+
+async def branch_can_move(work_dir: Path) -> bool:
     """Whether HEAD is on a branch with no merge, rebase or the like unfinished. A git call that fails reads as "no"."""
     if not (await run("git", "symbolic-ref", "-q", "HEAD", cwd=work_dir)).success:
         return False
-    git_paths = [arg for name in _UNFINISHED_OPERATION_PATHS for arg in ("--git-path", name)]
-    unfinished = await run("git", "rev-parse", *git_paths, cwd=work_dir)
-    return unfinished.success and not any((work_dir / path).exists() for path in unfinished.stdout.splitlines())
+    return await unfinished_operation(work_dir) == ""
 
 
 async def _head_is_own_preserve(work_dir: Path, trailer: str) -> bool:
@@ -118,7 +132,7 @@ async def _head_is_own_preserve(work_dir: Path, trailer: str) -> bool:
     subject, *body = message.stdout.splitlines() or [""]
     if not message.success or _PRESERVE_SUBJECT not in subject or trailer not in body:
         return False
-    if not await _branch_can_move(work_dir):
+    if not await branch_can_move(work_dir):
         return False
     pushed = await run("git", "for-each-ref", "--count=1", "--contains", "HEAD", "refs/remotes", cwd=work_dir)
     return pushed.success and not pushed.stdout.strip() and await _pushes_leave_a_tracking_ref(work_dir)
@@ -170,7 +184,7 @@ async def preserve_unwind_target(work_dir: Path, base_branch: str) -> str | None
         await _warn_about_buried_preserves(work_dir, buried, base_branch)
     if not target:
         return ""
-    if not await _branch_can_move(work_dir):
+    if not await branch_can_move(work_dir):
         log.warning(_UNWIND_UNSAFE_EVENT, reason="HEAD is detached or a merge or rebase is unfinished")
         return None
     if not await _pushes_leave_a_tracking_ref(work_dir):

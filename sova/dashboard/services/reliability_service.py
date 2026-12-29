@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sova.core.state import FAILURE_STATUSES, TASK_RUN_TERMINAL, RunOutcome, classify_run_outcome
 from sova.db.models import CostRecord, StepExecution, TaskRun
 from sova.llm.errors import (
+    BASE_UPDATE_FAILED_PREFIX,
     CHECK_QUEUE_TIMEOUT_PREFIX,
     CHECK_TIMEOUT_PREFIX,
     BillingError,
@@ -157,13 +158,14 @@ def classify_failure_cause(error_message: str | None) -> str:
 
     lower = error_message.strip().lower()
 
-    # Checked before every other rule, for two reasons. Mechanically, a
-    # connectivity failure usually arrives wrapped in another rule's shape:
-    # _build_exit_failure_message() prefixes the captured cause with "Process
-    # exited with code 1", which _PROCESS_EXIT_RE below would otherwise claim
-    # first. Substantively, an outage is an external root cause, and leaving it
-    # in the fix_llm_* or step_timeout buckets corrupts exactly the measurement
-    # those buckets exist for (how well SOVA's own fix loop converges).
+    # Before the network rule: the message names the conflicting files, which may read like network errors.
+    if lower.startswith(BASE_UPDATE_FAILED_PREFIX):
+        return "base_update_failed"
+
+    # Checked before every free-text rule. A connectivity failure usually arrives in another rule's shape
+    # (_build_exit_failure_message() prefixes "Process exited with code 1", which _PROCESS_EXIT_RE would
+    # claim first), and an outage is an external cause: left in the fix_llm_* or step_timeout buckets it
+    # corrupts the measurement those exist for (how well SOVA's own fix loop converges).
     if looks_like_network_outage(error_message):
         return "network_unreachable"
 
