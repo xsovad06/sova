@@ -167,8 +167,8 @@ class ReviewRequestLoop:
     async def _keep_beating(self) -> None:
         """A slow pass must not age the heartbeat until runs take the loop for dead."""
         while True:
-            self._beat()
             await asyncio.sleep(LOOP_INTERVAL_SECONDS)
+            self._beat()
 
     async def _cycle(self) -> bool:
         """One pass. False when it could not do its work."""
@@ -188,8 +188,12 @@ class ReviewRequestLoop:
         failures = 0
         try:
             while True:
-                beating = asyncio.create_task(self._keep_beating()) if failures < _MAX_FAILED_CYCLES else None
-                if beating is None:
+                beating: asyncio.Task[None] | None = None
+                if failures < _MAX_FAILED_CYCLES:
+                    # Not left to the task: a pass that never yields would finish before the task's first step.
+                    self._beat()
+                    beating = asyncio.create_task(self._keep_beating())
+                else:
                     self._clear_heartbeat()
                 try:
                     ok = await self._cycle()
