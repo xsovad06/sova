@@ -425,6 +425,30 @@ class TestFinalizeTaskRunGuard:
                 assert len(findings_out) == 1
                 assert findings_out[0]["severity"] == 9
 
+    async def test_a_corrupt_handoff_file_does_not_stop_finalization(self, tmp_path: Path) -> None:
+        """An escaping read error would leave a finished run RUNNING: the finalizer's own boundary swallows it."""
+        from sova.runs.db import _finalize_task_run
+
+        async with await get_session() as session:
+            async with session.begin():
+                run = TaskRun(issue_number="94", role="reviewer", status="running")
+                session.add(run)
+                await session.flush()
+                run_id = run.id
+
+        control_dir = tmp_path / ".claude" / "agent-control"
+        control_dir.mkdir(parents=True)
+        (control_dir / "handoff-94.json").write_text('{"source": "reviewer", "det', encoding="utf-8")
+        agent = AgentState(run_id=run_id, process=None, project_dir=tmp_path, issue="94", role="reviewer")
+
+        assert await _finalize_task_run(run_id, exit_code=0, agent=agent) is True
+
+        async with await get_session() as session:
+            refreshed = await session.get(TaskRun, run_id)
+            assert refreshed.status == "done"
+            assert refreshed.ended_at is not None
+            assert refreshed.handoff_json is None
+
 
 # ---------------------------------------------------------------------------
 # Merge-aware finalization

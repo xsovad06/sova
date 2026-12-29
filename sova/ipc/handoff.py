@@ -117,12 +117,27 @@ def write_handoff_file(project_dir: Path, handoff: DashboardHandoff) -> Path:
     return path
 
 
+class UnreadableHandoffError(ValueError):
+    """A handoff file exists but holds no valid handoff, which must not read as "no handoff"."""
+
+
+def _parse_present(path: Path) -> DashboardHandoff | None:
+    """Parse *path*. None only when it is gone by now: the auto-handoff may clear it at any time."""
+    parsed = _parse_handoff(path)
+    if parsed is None and path.exists():
+        raise UnreadableHandoffError(f"Unreadable handoff file {path.name}")
+    return parsed
+
+
 def read_handoff_file(project_dir: Path, issue: str | None = None) -> DashboardHandoff | None:
-    """Read a DashboardHandoff for a specific issue, or the most recent one.
+    """Read a DashboardHandoff for a specific issue, or the most recent one. None when there is none.
 
     With issue: reads handoff-{issue}.json directly.
     Without issue: finds the most recently modified per-issue file,
     falling back to the legacy handoff.json.
+
+    Raises :class:`UnreadableHandoffError` when that file is there but cannot be used. An unreadable legacy file
+    never counts for an issue: the runs without one share it, so it does not say whose handoff it was.
     """
     cdir = _control_dir(project_dir)
     if not cdir.exists():
@@ -137,7 +152,7 @@ def read_handoff_file(project_dir: Path, issue: str | None = None) -> DashboardH
                 if parsed and parsed.issue == issue:
                     return parsed
             return None
-        return _parse_handoff(path)
+        return _parse_present(path)
 
     candidates = list(cdir.glob(_PER_ISSUE_GLOB))
     legacy = cdir / "handoff.json"
@@ -152,7 +167,7 @@ def read_handoff_file(project_dir: Path, issue: str | None = None) -> DashboardH
     if not versions:
         return None
     newest = max(versions, key=lambda item: item[0])[1]
-    return _parse_handoff(newest)
+    return _parse_present(newest)
 
 
 def handoff_findings(handoff: DashboardHandoff) -> list[dict]:
