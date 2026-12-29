@@ -65,6 +65,8 @@ class WorkItemState(StrEnum):
     PR_SOVA_PENDING = "pr_sova_pending"
     # address-review cycle budget exhausted; routed to Integrate for a human decision
     PR_REVIEW_EXHAUSTED = "pr_review_exhausted"
+    # the last address cycle left findings only the operator can decide, and no other work is open on this head (#1717)
+    PR_NEEDS_DECISION = "pr_needs_decision"
     # label says in-review but the last run's PR is no longer open (merged, or closed unmerged); no PR action applies
     PR_MERGED_ISSUE_OPEN = "pr_merged_issue_open"
     # the PR's author is another login than github_user: shown read-only, no write action (#1594)
@@ -174,12 +176,14 @@ _REVIEW_STAGE_STATES = frozenset(
         TaskState.IN_REVIEW,
     }
 )
-# A person has to act: merge a ready PR, decide on an exhausted review budget, approve a spec, or clear a stale
-# in-review label whose PR is no longer open or that no PR or run ever backed.
+# A person has to act: merge a ready PR, decide on an exhausted review budget or on the findings an address cycle left
+# for them, approve a spec, or clear a stale in-review label whose PR is no longer open or that no PR or run ever
+# backed.
 _NEEDS_STAGE_STATES = frozenset(
     {
         WorkItemState.PR_READY_TO_MERGE,
         WorkItemState.PR_REVIEW_EXHAUSTED,
+        WorkItemState.PR_NEEDS_DECISION,
         WorkItemState.SPEC_REVIEW,
         WorkItemState.PR_MERGED_ISSUE_OPEN,
         WorkItemState.IN_REVIEW_NO_PR,
@@ -207,9 +211,9 @@ def work_stage(
        whose latest run failed has no agent, so it falls through to ``needs`` and its card offers the resume.
     3. ``review``: a PR is open and not yet merge-ready (draft, conflicts, CI, awaiting or changes requested),
        or the tracker issue is labeled in review.
-    4. ``needs``: a merge-ready PR, an exhausted review budget, a spec awaiting approval, an in-review label
-       whose PR is no longer open or that has no PR and no run, or a latest run that failed (a later successful
-       run replaces the latest run, so it clears this).
+    4. ``needs``: a merge-ready PR, an exhausted review budget, findings left for the operator to decide, a spec
+       awaiting approval, an in-review label whose PR is no longer open or that has no PR and no run, or a latest
+       run that failed (a later successful run replaces the latest run, so it clears this).
     5. not cleared for an agent: ``unsorted`` for an epic, ``human`` for the human_only state or the human mode,
        ``interactive`` for the interactive mode, ``unsorted`` for the unclassified mode. ``label_mode``, the mode
        with dependencies left out, counts here too: an open dependency hides neither an interactive nor an
@@ -429,6 +433,9 @@ def get_actions(
             cmd("integrate", "Integrate", "success", "integrate-pr"),
             [review, address],
         ),
+        # No primary: an agent already stopped on these findings, so another cycle is the operator's call, and so is
+        # merging as it stands (a finding with no review thread has nothing on GitHub to resolve).
+        S.PR_NEEDS_DECISION: (None, [address, review, integrate]),
         S.MERGED: (cmd("after_merge", "Post-Merge", "purple", "after-merge"), []),
         # Another login's PR: read-only, every action here would write to it.
         S.PR_OWNED_BY_OTHER: (None, []),
@@ -517,6 +524,9 @@ class PRFacts:
     # True when the project runs its full suite on ci.full_suite_label and the PR does not carry it yet: GitHub
     # reports BLOCKED (a required check is missing) until /integrate-pr adds the label and that run passes.
     full_suite_owed: bool = False
+    # How many findings the last address cycle left for the operator that still wait on this head, 0 while any other
+    # thread is open (waiting_on_operator()).
+    waiting_findings: int | None = 0  # None: unread threads or history, so unknown
 
 
 @dataclass(frozen=True)
@@ -565,15 +575,54 @@ def final_pass_accepted(verdict: dict, *, head_sha: str | None, max_lines: int |
     """
     if max_lines is None or verdict.get("verdict") != "addressed" or verdict.get("final_pass_repeat"):
         return False
-    anchor, head = str(verdict.get("addressed_sha") or "").lower(), (head_sha or "").lower()
     lines = verdict.get("addressed_lines")
     return (
         verdict.get("addressed_after") == "approve"
         and int(verdict.get("advisory_count") or 0) > 0
-        and bool(anchor and head)
-        and (head.startswith(anchor) or anchor.startswith(head))
+        and names_commit(verdict.get("addressed_sha"), head_sha)
         and lines is not None
         and lines <= max_lines
+    )
+
+
+def names_commit(anchor: str | None, head_sha: str | None) -> bool:
+    """True when a marker's ``anchor``, which may be abbreviated, names the commit ``head_sha``; False when unknown."""
+    named, head = (anchor or "").lower(), (head_sha or "").lower()
+    return bool(named and head) and (head.startswith(named) or named.startswith(head))
+
+
+def waiting_on_operator(verdict: dict, pr_data: dict) -> list[dict] | None:
+    """The findings the PR's last address cycle left for the operator that still wait, or [] when other work is open.
+
+    *verdict* is ``parse_review_history()``'s answer and *pr_data* the enriched PR row. They wait only on the head
+    their summary names, and only while every open thread is one of theirs: a thread raised since is work for an
+    agent. The thread ids decide, never the counts, which one resolved and one new thread leave unchanged. None
+    means findings were left on this head but the threads could not be read, so what waits is unknown. A finding
+    with review threads is settled once all are resolved; one with none waits for a new head or a later decision.
+    """
+    waiting = verdict.get("waiting_findings") or []
+    listed = pr_data.get("unresolved_thread_ids")
+    if not waiting or not names_commit(verdict.get("waiting_sha"), pr_data.get("head_sha")):
+        return []
+    if listed is None:
+        return None
+    unresolved = set(listed)
+    if unresolved - {thread for row in waiting for thread in row["thread_ids"]}:
+        return []
+    return [row for row in waiting if not row["thread_ids"] or unresolved & set(row["thread_ids"])]
+
+
+def _operator_decision_pending(facts: PRFacts) -> bool:
+    """True when the findings left for the operator are, or may be (unread threads), what the PR waits for.
+
+    A change request that stands (SOVA's on this head, or an external reviewer's, a bot's on an older commit
+    included) comes first: it is work, or a wait, of its own that no decision on these findings clears.
+    """
+    return (
+        facts.waiting_findings != 0
+        and not _has_standing_sova_changes(facts)
+        and not facts.external_changes_requested
+        and not facts.bot_rereview_pending
     )
 
 
@@ -680,6 +729,18 @@ _MERGEABLE_BLOCKERS = {
 }
 
 
+def waiting_clause(count: int) -> str:
+    """How many findings wait for the operator, the one wording every card, reason, feed line and notice uses."""
+    return f"{count} finding waits for your decision" if count == 1 else f"{count} findings wait for your decision"
+
+
+def _waiting_blockers(waiting: int | None) -> list[str]:
+    """The merge blocker for findings left for the operator, or for not knowing whether there are any."""
+    if waiting is None:
+        return ["Could not check whether findings wait for your decision."]
+    return [f"{waiting_clause(waiting)}."] if waiting else []
+
+
 def _unmet_merge_conditions(facts: PRFacts) -> list[str]:
     """Every merge precondition the PR currently fails, one sentence each.
 
@@ -707,6 +768,7 @@ def _unmet_merge_conditions(facts: PRFacts) -> list[str]:
     threads = facts.thread_signal or "unknown"
     if threads != "clear":
         unmet.append(_THREAD_BLOCKERS.get(threads, f"The review threads are {threads}."))
+    unmet.extend(_waiting_blockers(facts.waiting_findings))
     ci_status = facts.ci_status or ""
     if ci_status not in ("passed", "none"):
         unmet.append(_CI_BLOCKERS.get(ci_status, f"CI checks have not passed (status: {ci_status})."))
@@ -779,6 +841,15 @@ def resolve_next_action(facts: PRFacts) -> Resolution:
     # budget, so it falls through to the exhausted route below instead of holding the PR forever.
     if facts.max_address_cycles > 0 and facts.review_history_unresolved and not facts.review_history_truncated:
         return resolved(WorkItemState.PR_AWAITING_REVIEW, None)
+
+    # Ahead of the budget: the operator is asked about these findings by name, and "budget exhausted" would hide what
+    # they have to decide. Ahead of the unresolved threads too, which are exactly these. action_id None parks the
+    # supervisor, since the last cycle stopped on them on purpose and another would stop there again.
+    chain.append("operator_decision_pending")
+    if _operator_decision_pending(facts):
+        # Unknown holds without a run, and without claiming a decision is owed.
+        unknown = facts.waiting_findings is None
+        return resolved(WorkItemState.PR_AWAITING_REVIEW if unknown else WorkItemState.PR_NEEDS_DECISION, None)
 
     chain.append("review_budget_exhausted")
     if _budget_exhausted(facts):
@@ -919,6 +990,19 @@ def _fact_review_history_unresolved(facts: PRFacts) -> str:
     return "address-review history is resolved"
 
 
+def _fact_operator_decision_pending(facts: PRFacts) -> str:
+    if facts.waiting_findings is None:
+        unknown = "could not check whether findings wait for your decision (review threads or history unread)"
+        return unknown if _operator_decision_pending(facts) else f"{unknown}, but a change request comes first"
+    if not facts.waiting_findings:
+        return "no finding waits on your decision alone"
+    clause = f"{waiting_clause(facts.waiting_findings)}: the address cycle left"
+    clause += " it on purpose" if facts.waiting_findings == 1 else " them on purpose"
+    if _operator_decision_pending(facts):
+        return f"{clause} (head {_short_sha(facts.head_sha)})"
+    return f"{clause}, but a change request comes first"
+
+
 def _fact_review_budget_exhausted(facts: PRFacts) -> str:
     if facts.max_address_cycles <= 0:
         return "address-review budget is unlimited"
@@ -1029,6 +1113,7 @@ _RULE_RENDERERS: dict[str, Callable[[PRFacts], str]] = {
     "ci_failed": _fact_ci_failed,
     "ci_running": _fact_ci_running,
     "review_history_unresolved": _fact_review_history_unresolved,
+    "operator_decision_pending": _fact_operator_decision_pending,
     "review_budget_exhausted": _fact_review_budget_exhausted,
     "sova_standing_changes": _fact_sova_standing_changes,
     "sova_verdict_stale": _fact_sova_verdict_stale,
@@ -1099,6 +1184,12 @@ def build_pr_facts(
     raw_author = pr_data.get("author")
     pr_author = (raw_author.get("login") or "") if isinstance(raw_author, dict) else (raw_author or "")
 
+    waiting = waiting_on_operator(verdict, pr_data)
+    history_unresolved = bool(verdict.get(UNRESOLVED_KEY, False))
+    history_truncated = bool(verdict.get(TRUNCATED_KEY, False))
+    # An unread history may hold waiting findings. A truncated one never clears on a retry, so it is not held.
+    waiting_unknown = waiting is None or (history_unresolved and not history_truncated)
+
     return PRFacts(
         running_agent=False,
         pr_state=pr_data.get("state", "OPEN"),
@@ -1121,8 +1212,8 @@ def build_pr_facts(
         address_cycles=verdict.get("address_cycles", 0),
         max_address_cycles=max_address_cycles,
         pre_push_cycles=verdict.get("pre_push_cycles", 0),
-        review_history_unresolved=bool(verdict.get(UNRESOLVED_KEY, False)),
-        review_history_truncated=bool(verdict.get(TRUNCATED_KEY, False)),
+        review_history_unresolved=history_unresolved,
+        review_history_truncated=history_truncated,
         sova_review_incomplete=bool(verdict.get("review_incomplete", False)) if has_review else False,
         pr_author=pr_author if isinstance(pr_author, str) else "",
         github_user=github_user,
@@ -1133,6 +1224,7 @@ def build_pr_facts(
             verdict, head_sha=pr_data.get("head_sha"), max_lines=final_fix_pass_max_lines
         ),
         full_suite_owed=bool(pr_data.get("full_suite_owed", False)),
+        waiting_findings=None if waiting_unknown else len(waiting),
     )
 
 
@@ -1242,6 +1334,7 @@ _STATE_SORT_ORDER: dict[str, int] = {
     WorkItemState.SPEC_REVIEW: 1,
     WorkItemState.PR_READY_TO_MERGE: 2,
     WorkItemState.PR_REVIEW_EXHAUSTED: 2,
+    WorkItemState.PR_NEEDS_DECISION: 2,
     WorkItemState.PR_CONFLICTED: 3,
     WorkItemState.PR_CI_FAILED: 3,
     WorkItemState.PR_SOVA_CHANGES: 3,

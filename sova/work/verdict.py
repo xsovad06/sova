@@ -28,6 +28,7 @@ from sova.utils.review_markers import (
     parse_pre_push_sha,
     parse_summary_rows,
     parse_verdict_marker,
+    parse_waiting_rows,
 )
 
 log = get_logger(component="dashboard.work_item")
@@ -97,6 +98,10 @@ _NO_REVIEW: dict = {
     # The address cycles that are pre-push review summaries while no review is on the PR yet: the budget they count
     # against must not keep the PR from its first review.
     "pre_push_cycles": 0,
+    # What the newest address summary left for the operator (parse_waiting_rows()) and the commit it names, whatever
+    # review came after it: a re-review answers nobody's question. waiting_on_operator() says what of it still waits.
+    "waiting_findings": [],
+    "waiting_sha": None,
 }
 
 # A verdict that could not be looked up at all (GitHub unreachable, or no
@@ -163,6 +168,8 @@ def parse_review_history(reviews: list[dict], *, trusted_login: str = "") -> dic
     ``sova-review-incomplete`` marker: its only blocking finding is that part
     of the diff went unreviewed, which resolve_next_action() routes to a
     manual re-review rather than an address cycle.
+
+    ``waiting_findings`` is what the newest address summary left for the operator, [] without a ``trusted_login``.
     """
     trusted = trusted_login.lower() if trusted_login else ""
     ordered = sorted(
@@ -177,6 +184,7 @@ def parse_review_history(reviews: list[dict], *, trusted_login: str = "") -> dic
 
     address_cycles = sum(1 for r in ordered if SOVA_ADDRESSED_MARKER_RE.search(r.get("body") or ""))
     final_pass_used = _final_pass_used(ordered)
+    waiting = _waiting_findings(reviews, trusted)
 
     addressed_since: list[str] = []
     pre_push_cycles = 0
@@ -211,6 +219,7 @@ def parse_review_history(reviews: list[dict], *, trusted_login: str = "") -> dic
             "final_pass_used": final_pass_used,
             "final_pass_repeat": _final_pass_used(ordered[position + 1 :]),
             "pre_push_cycles": 0,
+            **waiting,
         }
 
     return {
@@ -219,7 +228,36 @@ def parse_review_history(reviews: list[dict], *, trusted_login: str = "") -> dic
         "final_pass_used": final_pass_used,
         "last_review_sha": _last_review_sha(ordered),
         "pre_push_cycles": pre_push_cycles,
+        **waiting,
     }
+
+
+def own_address_summaries(reviews: list[dict], *, trusted_login: str) -> list[dict]:
+    """SOVA's own ``sova-addressed`` summaries among a PR's reviews, newest first, [] without a ``trusted_login``.
+
+    Never a dismissed review, another author's, or one that only quotes a summary: the body opens with the marker.
+    """
+    trusted = trusted_login.lower()
+    if not trusted:
+        return []
+    return sorted(
+        (
+            r
+            for r in reviews
+            if r.get("state") != "DISMISSED"
+            and (r.get("author") or "").lower() == trusted
+            and SOVA_ADDRESSED_MARKER_RE.match((r.get("body") or "").lstrip())
+        ),
+        key=lambda r: r.get("submitted_at") or "",
+        reverse=True,
+    )
+
+
+def _waiting_findings(reviews: list[dict], trusted_login: str) -> dict:
+    """What the newest address summary left for the operator, and its commit, as the verdict's own keys."""
+    newest = next(iter(own_address_summaries(reviews, trusted_login=trusted_login)), None)
+    body = newest["body"] if newest else ""
+    return {"waiting_findings": parse_waiting_rows(body), "waiting_sha": _addressed_sha(body)}
 
 
 def _last_review_sha(newest_first: list[dict]) -> str | None:
@@ -290,23 +328,9 @@ def declined_findings(reviews: list[dict], *, trusted_login: str, limit: int = D
     rewords is a new one. Each entry is ``{"description", "reason"}``: the summary's cells, the finding being
     reviewer text, never instructions. ``[]`` without a ``trusted_login``.
     """
-    trusted = trusted_login.lower()
-    if not trusted:
-        return []
-    summaries = sorted(
-        (
-            r
-            for r in reviews
-            if r.get("state") != "DISMISSED"
-            and (r.get("author") or "").lower() == trusted
-            and SOVA_ADDRESSED_MARKER_RE.match((r.get("body") or "").lstrip())
-        ),
-        key=lambda r: r.get("submitted_at") or "",
-        reverse=True,
-    )
     seen: set[str] = set()
     declined: list[dict] = []
-    for review in summaries:
+    for review in own_address_summaries(reviews, trusted_login=trusted_login):
         for finding, action in parse_summary_rows(review.get("body") or ""):
             key = " ".join(_ROW_LINE_RE.sub(r"\1`", finding).lower().split())
             if key in seen:
