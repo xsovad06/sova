@@ -3,18 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
-import os
 import re
 import shutil
 import subprocess
-import tempfile
 import time
-from collections.abc import Collection, Coroutine
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -64,16 +61,17 @@ _PRESERVE_SUSPICIOUS_PATHSPECS: tuple[str, ...] = tuple(
 
 
 _PRESERVE_SUBJECT = ": preserve partial work from "
+# Every subject preserve_partial_work() writes, whatever the run: the reasons are `sova run`'s SIGTERM handler's and the
+# ones of preserve_step_partial_work(). Matched in full, so that a person's commit quoting one is never taken for one.
+_PRESERVE_SUBJECT_RE = re.compile(
+    rf"[^\s:()]+(?:\([^()]+\))?{re.escape(_PRESERVE_SUBJECT)}(?:sigterm|[\w-]+ \((?:timeout|failed)\))"
+)
 _PRESERVE_TRAILER = "Sova-Preserve"
 # What git keeps in its directory while a merge, cherry-pick, revert, rebase or `git am` is unfinished.
 _UNFINISHED_OPERATION_PATHS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
 # A fetch refspec that gives every branch of its remote a ref under refs/remotes.
 _ALL_BRANCHES_REFSPEC = re.compile(r"\+?refs/heads/\*:refs/remotes/\S+")
-_GITLINK_MODE = "160000"
-# Bounds each git command that a cancelled step still waits for. It takes milliseconds unless the disk stalls, and
-# on this timeout run() sends SIGTERM first, on which git removes its lock files.
-_LOCKING_GIT_TIMEOUT_SECONDS = 10
-_DROP_VANISHED_FAILED_EVENT = "worktree.partial_work.drop_vanished_failed"
+_UNWIND_UNSAFE_EVENT = "worktree.partial_work.unwind_unsafe"
 
 
 def _preserve_trailer(run_id: int | None, step_name: str) -> str:
@@ -99,135 +97,109 @@ async def _pushes_leave_a_tracking_ref(work_dir: Path) -> bool:
     return True
 
 
-async def _head_is_own_preserve(work_dir: Path, trailer: str, head: str = "HEAD") -> bool:
-    """Whether *head* is an unpushed preserve commit carrying *trailer*, the only commit SOVA may amend here.
+async def _branch_can_move(work_dir: Path) -> bool:
+    """Whether HEAD is on a branch with no merge, rebase or the like unfinished. A git call that fails reads as "no"."""
+    if not (await run("git", "symbolic-ref", "-q", "HEAD", cwd=work_dir)).success:
+        return False
+    git_paths = [arg for name in _UNFINISHED_OPERATION_PATHS for arg in ("--git-path", name)]
+    unfinished = await run("git", "rev-parse", *git_paths, cwd=work_dir)
+    return unfinished.success and not any((work_dir / path).exists() for path in unfinished.stdout.splitlines())
+
+
+async def _head_is_own_preserve(work_dir: Path, trailer: str) -> bool:
+    """Whether HEAD is an unpushed preserve commit carrying *trailer*, the only commit SOVA may amend here.
 
     "Unpushed" is judged from remote-tracking refs alone, so a push made by URL is not seen. A git call that fails
     reads as "no", as does a remote whose pushes leave no local ref.
     """
     if not trailer:
         return False
-    message = await run("git", "log", "-1", "--no-show-signature", "--format=%B", head, cwd=work_dir)
+    message = await run("git", "log", "-1", "--no-show-signature", "--format=%B", "HEAD", cwd=work_dir)
     subject, *body = message.stdout.splitlines() or [""]
     if not message.success or _PRESERVE_SUBJECT not in subject or trailer not in body:
         return False
-    if not (await run("git", "symbolic-ref", "-q", "HEAD", cwd=work_dir)).success:
+    if not await _branch_can_move(work_dir):
         return False
-    git_paths = [arg for name in _UNFINISHED_OPERATION_PATHS for arg in ("--git-path", name)]
-    unfinished = await run("git", "rev-parse", *git_paths, cwd=work_dir)
-    if not unfinished.success or any((work_dir / path).exists() for path in unfinished.stdout.splitlines()):
-        return False
-    pushed = await run("git", "for-each-ref", "--count=1", "--contains", head, "refs/remotes", cwd=work_dir)
+    pushed = await run("git", "for-each-ref", "--count=1", "--contains", "HEAD", "refs/remotes", cwd=work_dir)
     return pushed.success and not pushed.stdout.strip() and await _pushes_leave_a_tracking_ref(work_dir)
 
 
-async def _git_without_hooks(
-    work_dir: Path,
-    *args: str,
-    seconds: float = 300,
-    env: dict[str, str] | None = None,
-    stdin: str | None = None,
-) -> str:
-    """Stripped stdout of a git command that runs no hook, since a hook's duration has no bound; raises on failure."""
-    no_hooks = ("-c", f"core.hooksPath={os.devnull}")
-    result = await run_checked("git", *no_hooks, *args, cwd=work_dir, timeout=seconds, env=env, stdin=stdin)
-    return result.stdout.strip()
+async def _warn_about_buried_preserves(work_dir: Path, buried: list[str], base_branch: str) -> None:
+    """Name the preserve commits a regular commit sits on top of: the project's guard may still reject those.
 
-
-async def _vanished_additions(work_dir: Path, head: str) -> list[str]:
-    """The files *head* added that are gone from the worktree, a path that is now a directory included.
-
-    A file with newer staged content is left out: the index may hold its only copy.
+    Without a remote, *buried* also holds the ones merged into the base branch long ago, which no guard judges here.
     """
-    diff_args = ("--root", "--no-commit-id", "-r", "--no-renames", "--diff-filter=A", "--raw", "-z")
-    fields = (await run_checked("git", "diff-tree", *diff_args, head, cwd=work_dir)).stdout.split("\0")
-    staged_args = ("--cached", "--no-renames", "--diff-filter=d", "--name-only", "-z")
-    restaged = set((await run_checked("git", "diff-index", *staged_args, head, cwd=work_dir)).stdout.split("\0"))
-    gone = []
-    for entry, name in zip(fields[::2], fields[1::2], strict=False):
-        path = work_dir / name
-        # An added submodule is a directory on disk to begin with.
-        replaced = path.is_dir() and not path.is_symlink() and entry.split()[1] != _GITLINK_MODE
-        if name not in restaged and (replaced or not os.path.lexists(path)):
-            gone.append(name)
-    return gone
+    # --ignore-missing: a clone need not have a local base branch.
+    args = ("--ignore-missing", "HEAD", "--not", "--remotes", f"refs/heads/{base_branch}")
+    own = await run("git", "rev-list", *args, cwd=work_dir)
+    if own.success:
+        on_branch = set(own.stdout.split())
+        buried = [sha for sha in buried if sha in on_branch]
+    if buried:
+        log.warning(
+            "worktree.partial_work.preserve_commit_left", commits=[sha[:12] for sha in buried[:10]], count=len(buried)
+        )
 
 
-async def _write_head_without(work_dir: Path, head: str, parents: list[str], paths: str) -> str:
-    """Write a copy of commit *head* that lacks the NUL-separated *paths*, and return its hash.
+async def preserve_unwind_target(work_dir: Path, base_branch: str) -> str | None:
+    """The commit to soft-reset to so that no unpushed preserve commit is left at the branch head.
 
-    Built in a throwaway index: a run killed here leaves no lock in the repository and moves nothing.
+    Counts preserve commits of any run and step, down to the first commit that is not one, is pushed, is a merge or
+    has no parent. Returns "" when there is nothing to unwind, and None, with a warning, when git cannot tell whether
+    unwinding is safe. "Pushed" is judged as in ``_head_is_own_preserve()``, with no fetch. *base_branch* only keeps
+    its own commits out of the warning about preserve commits left in place.
     """
-    message = await run_checked("git", "log", "-1", "--no-show-signature", "--format=%B", head, cwd=work_dir)
-    # Unlike `git commit`, commit-tree does not read this setting itself.
-    signing = await run("git", "config", "--type=bool", "--get", "commit.gpgsign", cwd=work_dir)
-    commit_args = ["-S"] if signing.stdout.strip() == "true" else []
-    for parent in parents:
-        commit_args += ["-p", parent]
-    with tempfile.TemporaryDirectory(prefix="sova-preserve-") as scratch:
-        env = {**os.environ, "GIT_INDEX_FILE": str(Path(scratch) / "index")}
-        await _git_without_hooks(work_dir, "read-tree", head, env=env)
-        await _git_without_hooks(work_dir, "update-index", "-z", "--force-remove", "--stdin", env=env, stdin=paths)
-        tree = await _git_without_hooks(work_dir, "write-tree", env=env)
-    return await _git_without_hooks(work_dir, "commit-tree", *commit_args, "-m", message.stdout.strip(), tree)
-
-
-async def _move_head(work_dir: Path, head: str, amended: str, paths: str) -> None:
-    """Take *paths* out of the index and move the branch from *head* to *amended*: the only steps that take a lock.
-
-    In this order, a failure in between leaves the files as staged deletions.
-    """
-    index_args = ("update-index", "-z", "--force-remove", "--stdin")
-    await _git_without_hooks(work_dir, *index_args, stdin=paths, seconds=_LOCKING_GIT_TIMEOUT_SECONDS)
-    ref_args = ("update-ref", "-m", "commit (amend): drop vanished files", "HEAD", amended, head)
-    await _git_without_hooks(work_dir, *ref_args, seconds=_LOCKING_GIT_TIMEOUT_SECONDS)
-
-
-async def _finish_despite_cancel(work: Coroutine[Any, Any, None]) -> None:
-    """Run *work* to its end even when the caller is cancelled, and only then raise the cancellation.
-
-    With asyncio.shield() alone *work* would run on beside the engine's own preserve, on the same index.
-    """
-    task = asyncio.ensure_future(work)
+    if not (work_dir / ".git").exists():
+        return ""
     try:
-        await asyncio.shield(task)
-    except asyncio.CancelledError:
-        while not task.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait([task])
-        if not task.cancelled() and task.exception() is not None:
-            log.warning(_DROP_VANISHED_FAILED_EVENT, exc_info=task.exception())
-        raise
+        args = ("--no-show-signature", "--format=%H%x00%P%x00%s", "HEAD", "--not", "--remotes")
+        unpushed = await run_checked("git", "log", *args, cwd=work_dir)
+        # split("\n"), not splitlines(): a subject may hold a character that only the latter takes for a line end.
+        lines = [line.split("\0") for line in unpushed.stdout.split("\n") if line]
+        commits = [(sha, parents, subject) for sha, parents, subject in lines]
+    except (RuntimeError, OSError, ValueError):
+        log.warning(_UNWIND_UNSAFE_EVENT, reason="the unpushed commits could not be read", exc_info=True)
+        return None
+
+    target, count = "", 0
+    for _, parents, subject in commits:
+        if not _PRESERVE_SUBJECT_RE.fullmatch(subject) or len(parents.split()) != 1:
+            break
+        target, count = parents, count + 1
+    if buried := [sha for sha, _, subject in commits[count:] if _PRESERVE_SUBJECT_RE.fullmatch(subject)]:
+        await _warn_about_buried_preserves(work_dir, buried, base_branch)
+    if not target:
+        return ""
+    if not await _branch_can_move(work_dir):
+        log.warning(_UNWIND_UNSAFE_EVENT, reason="HEAD is detached or a merge or rebase is unfinished")
+        return None
+    if not await _pushes_leave_a_tracking_ref(work_dir):
+        log.warning(_UNWIND_UNSAFE_EVENT, reason="a push may have left no remote-tracking ref")
+        return None
+    return target
 
 
-async def drop_vanished_preserved_files(work_dir: Path, *, run_id: int | None, step_name: str) -> None:
-    """Take files that no longer exist out of the preserve commit that added them, when HEAD is this step's own.
+async def unstage_vanished_additions(work_dir: Path, preserved: str) -> None:
+    """Unstage files HEAD lacks that are gone from the worktree and still staged as *preserved* holds them.
 
-    Without it, a scratch file one pass preserved and the next one deleted is an add in one commit and a delete in a
-    later one, which reads as a revert. Every other uncommitted change stays out of the amend. A failure is only
-    logged: the deletion then stays an ordinary uncommitted change.
-
-    Safe to cancel at any point, so a step may call it however close its deadline is. It runs no commit hook: the
-    message is unchanged and the content only shrinks, and the hooks run on the step's own commit.
+    A file with other staged content is left alone: the index may hold its only copy.
     """
-    trailer = _preserve_trailer(run_id, step_name)
-    if not trailer or not (work_dir / ".git").exists():
-        return
+    args = ("--no-renames", "--name-only", "-z")
     try:
-        # One hash for every read and the final compare-and-swap: another writer's commit is never rewritten.
-        head, *parents = (await run_checked("git", "rev-parse", "HEAD", "HEAD^@", cwd=work_dir)).stdout.split()
-        if not await _head_is_own_preserve(work_dir, trailer, head):
-            return
-        gone = await _vanished_additions(work_dir, head)
-        if not gone:
-            return
-        paths = "".join(f"{path}\0" for path in gone)
-        amended = await _write_head_without(work_dir, head, parents, paths)
-        await _finish_despite_cancel(_move_head(work_dir, head, amended, paths))
+        added, deleted, restaged = [
+            set((await run_checked("git", *command, *args, cwd=work_dir)).stdout.split("\0")) - {""}
+            for command in (
+                ("diff-index", "--cached", "--diff-filter=A", "HEAD"),
+                ("diff-files", "--diff-filter=D"),
+                ("diff-index", "--cached", preserved),
+            )
+        ]
+        if gone := sorted((added & deleted) - restaged):
+            # On stdin: a preserved build directory can hold more paths than a command line takes.
+            paths = "".join(f"{path}\0" for path in gone)
+            await run_checked("git", "update-index", "-z", "--force-remove", "--stdin", cwd=work_dir, stdin=paths)
     except (RuntimeError, OSError):
-        log.warning(_DROP_VANISHED_FAILED_EVENT, step=step_name, exc_info=True)
-        return
-    log.info("worktree.partial_work.vanished_files_dropped", step=step_name, count=len(gone), files=gone[:10])
+        log.warning("worktree.partial_work.unstage_vanished_failed", exc_info=True)
 
 
 async def _reset_index(work_dir: Path, reason: str) -> None:

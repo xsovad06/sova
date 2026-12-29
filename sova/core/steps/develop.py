@@ -29,6 +29,7 @@ from sova.core.full_check import CheckQueueTimeoutError, full_check_env, full_ch
 from sova.core.new_code_coverage import report_stamp
 from sova.core.steps._affected_files import FILES_HEADING, fit_files_block, unmentioned_entries, withhold_flagged
 from sova.core.steps._failure_evidence import extract_failure_evidence
+from sova.core.steps._pre_push import unwind_to
 from sova.core.steps._spec_helpers import issue_criteria_for_prompt
 from sova.core.steps.base import (
     BaseStep,
@@ -39,7 +40,7 @@ from sova.core.steps.base import (
 )
 from sova.core.steps.research import split_research_section
 from sova.git.artifact_exclusions import RUNTIME_ARTIFACT_PREFIXES
-from sova.git.worktree import drop_vanished_preserved_files
+from sova.git.worktree import preserve_unwind_target, unstage_vanished_additions
 from sova.llm.client import invoke
 from sova.llm.complexity import score_diff, tier_gap
 from sova.llm.egress import scan_and_redact
@@ -53,6 +54,7 @@ from sova.llm.errors import (
 )
 from sova.llm.guard import guard_hit
 from sova.llm.payload import TRUNCATION_MARKER, trim_check_output, trim_payload
+from sova.utils.aio import uninterrupted
 from sova.utils.formatting import strip_ansi
 from sova.utils.issue_criteria import DEVELOP_PURPOSE
 from sova.utils.logging import get_logger
@@ -102,6 +104,8 @@ _MAX_INLINE_COMMENTS = 10
 _DEVELOP_COMMAND = "/develop"
 # Step summary for every failed develop run.
 _DEVELOPMENT_FAILED = "Development failed"
+_RESTORE_FAILED_EVENT = "step.develop.restore_tests_failed"
+_RESTORE_FAILED = "the weakened tests could not be restored"
 
 
 def _join(*parts: str) -> str:
@@ -695,7 +699,8 @@ async def _get_dirty_test_files(cwd: Path) -> set[str]:
     Uses ``git diff HEAD --name-only`` which is index-based (no file I/O)
     and respects ``.gitignore``, unlike recursive glob + checksum.
     """
-    result = await run("git", "diff", "HEAD", "--name-only", cwd=cwd)
+    # --no-renames: a renamed test is listed under its old name too, the only one HEAD can restore it from.
+    result = await run("git", "diff", "HEAD", "--name-only", "--no-renames", cwd=cwd)
     if not result.success or not result.stdout.strip():
         return set()
     return {f for f in result.stdout.strip().splitlines() if _TEST_FILE_RE.search(f)}
@@ -935,6 +940,18 @@ class DevelopStep(BaseStep):
     requires_tools = True
 
     async def execute(self, ctx: ExecutionContext) -> StepResult:
+        ctx.unwound_preserve_head = ""
+        # A cancelled step is left to whoever cancelled it: the engine's timeout and the SIGTERM handler both preserve.
+        try:
+            result = await self._develop(ctx)
+        except Exception:
+            await self._preserve_unwound_work(ctx)
+            raise
+        if not result.success and await self._preserve_unwound_work(ctx):
+            result.partial_work = True
+        return result
+
+    async def _develop(self, ctx: ExecutionContext) -> StepResult:
         log.info("step.develop", issue=ctx.issue_number, cwd=str(ctx.working_dir))
 
         # A retried attempt that returns early must not carry the previous attempt's warning into the handoff.
@@ -1054,7 +1071,7 @@ class DevelopStep(BaseStep):
         ctx.coverage_report_stamp = ""
         # Before every early return below: a skipped or reused check is followed by the commit step, whose commit
         # would record the deletion of a file the preserve commit added.
-        await self._drop_vanished_preserved_files(ctx)
+        await self._unwind_preserved_work(ctx)
         develop_cfg = ctx.config.develop
         max_cycles = develop_cfg.max_fix_cycles
         if max_cycles == 0:
@@ -1126,7 +1143,7 @@ class DevelopStep(BaseStep):
                 return False, _with_check_output_tail(result, check_output)
 
             # Re-run checks
-            await self._drop_vanished_preserved_files(ctx)
+            await self._unwind_preserved_work(ctx)
             pre_untracked = await self._snapshot_untracked(ctx)
             check_run = await self._run_check(ctx, check_cmd, cycles_done=cycle)
             max_check_duration = max(max_check_duration, check_run.duration)
@@ -1151,10 +1168,42 @@ class DevelopStep(BaseStep):
 
         return False, _with_check_output_tail(f"checks still failing after {max_cycles} fix cycle(s)", check_output)
 
-    async def _drop_vanished_preserved_files(self, ctx: ExecutionContext) -> None:
-        """Take files a later pass deleted out of the commit an earlier timeout of this step preserved them in."""
-        if ctx.worktree_dir is not None:
-            await drop_vanished_preserved_files(ctx.worktree_dir, run_id=ctx.task_run_id, step_name=self.name)
+    async def _unwind_preserved_work(self, ctx: ExecutionContext) -> None:
+        """Turn the preserve commits at the branch head, of this run or an earlier one, back into staged changes.
+
+        A guard in the project's check judges each commit by itself, and a preserve commit's scope rarely covers its
+        content. When the commits cannot be unwound, the history stays as it is and the check runs on it.
+        """
+        if ctx.worktree_dir is None:
+            return
+        # A git command killed by a cancellation would leave a lock, which fails the preserve that follows it.
+        if target := await preserve_unwind_target(ctx.worktree_dir, ctx.base_branch):
+            await uninterrupted(self._unwind_preserve_commits(ctx, target))
+        # Every time, not only after an unwind: a fix cycle can delete a file the unwind left staged.
+        if ctx.unwound_preserve_head:
+            await uninterrupted(unstage_vanished_additions(ctx.worktree_dir, ctx.unwound_preserve_head))
+
+    async def _unwind_preserve_commits(self, ctx: ExecutionContext, target: str) -> None:
+        """Soft-reset to *target*, reporting a failure here because a cancelled caller never sees the result."""
+        preserved = await self._get_head_hash(ctx) or target
+        if reason := await unwind_to(ctx, target):
+            log.warning("step.develop.unwind_failed", reason=reason)
+            return
+        ctx.unwound_preserve_head = preserved
+
+    async def _preserve_unwound_work(self, ctx: ExecutionContext) -> bool:
+        """Commit unwound work again after the step failed, so that it survives until the next pass."""
+        if not ctx.unwound_preserve_head:
+            return False
+        ctx.unwound_preserve_head = ""
+        try:
+            # A check that ran up to the step deadline leaves no time for the commit, and the deadline firing now would
+            # replace the step's own failure.
+            with ctx.step_clock_paused():
+                return await uninterrupted(preserve_step_partial_work(ctx, self.name, cause="failed"))
+        except Exception:  # noqa: BLE001 (the work is still in the worktree; the step's own failure must be reported)
+            log.warning("step.develop.preserve_unwound_failed", exc_info=True)
+            return False
 
     async def _run_check(self, ctx: ExecutionContext, check_cmd: str, *, cycles_done: int) -> _CheckRun:
         """Run the full check once in the machine-wide turn (full_check_turn()), given back before this returns.
@@ -1330,7 +1379,7 @@ class DevelopStep(BaseStep):
             log.warning("step.develop.check_record_failed", exc_info=True)
 
     async def _snapshot_untracked(self, ctx: ExecutionContext) -> set[str] | None:
-        """The untracked paths before a check run, or None when they cannot be read (advisory)."""
+        """The untracked paths before a check run or a fix, or None when they cannot be read (advisory)."""
         try:
             return await snapshot_untracked(Path(ctx.working_dir))
         except Exception:  # noqa: BLE001 (the snapshot is advisory; without it nothing is excluded)
@@ -1369,41 +1418,92 @@ class DevelopStep(BaseStep):
         (re-run checks).
         """
         develop_cfg = ctx.config.develop
-        pre_dirty = await _get_dirty_test_files(ctx.working_dir) if develop_cfg.guard_test_weakening else set()
+        pre_dirty: set[str] = set()
+        if develop_cfg.guard_test_weakening:
+            # A test the step just wrote is usually untracked, and `git diff HEAD` does not list those.
+            untracked = await self._snapshot_untracked(ctx) or set()
+            pre_dirty = await _get_dirty_test_files(ctx.working_dir) | {f for f in untracked if _TEST_FILE_RE.search(f)}
+        pre_content = {f: path.read_bytes() for f in pre_dirty if (path := ctx.working_dir / f).is_file()}
 
         pre_hash = await self._get_head_hash(ctx)
         fix_error = await self._invoke_fix_llm(ctx, check_cmd, payload, cycle)
-        if fix_error is not None:
-            return fix_error
-
+        # A fix call that failed may have edited files first, so the weakening guard runs for it too.
         changes = await self._detect_fix_changes(ctx, pre_hash)
-        if not changes["any"]:
+        # Deleting a new test can leave the tree equal to HEAD, which reads as no change.
+        if fix_error is None and not changes["any"] and all((ctx.working_dir / f).exists() for f in pre_content):
             log.warning("step.develop.fix_no_changes", cycle=cycle)
             if cycle == max_cycles:
                 return f"checks still failing after {max_cycles} fix cycle(s) (no changes produced)"
             return ""  # signal: skip re-run, continue loop
 
         if develop_cfg.guard_test_weakening:
-            weakened = await self._check_test_weakening(ctx, pre_dirty, pre_hash, changes["has_new_commits"], cycle)
+            weakened = await self._check_test_weakening(
+                ctx, pre_dirty, pre_content, pre_hash, changes["has_new_commits"], cycle
+            )
             if weakened:
-                # Defense-in-depth: if the LLM committed despite explicit instructions
-                # not to, `git checkout HEAD -- files` would restore from the bad HEAD.
-                # Use `git reset --hard pre_hash` to undo the entire commit instead.
-                if changes["has_new_commits"] and pre_hash:
+                undo_to = pre_hash if changes["has_new_commits"] else ""
+                if undo_to:
                     log.error(
                         "step.develop.llm_committed_despite_instructions",
                         cycle=cycle,
                         msg="LLM created commits in fix loop (violating explicit instructions); "
-                        "resetting to pre-fix state",
+                        "undoing the commits and restoring the weakened tests",
                     )
-                    await run("git", "reset", "--hard", pre_hash, cwd=ctx.working_dir)
-                else:
-                    await run("git", "checkout", "HEAD", "--", *weakened, cwd=ctx.working_dir)
+                # Cut short, it would leave a git lock or the weakened test to the preserve that follows.
+                restoring = self._restore_weakened_tests(ctx, weakened, undo_to, pre_content)
+                if reason := await uninterrupted(restoring):
+                    if fix_error is not None:
+                        return f"{fix_error}; test weakening detected, {reason}"
+                    # The next cycle would take a weakened test left in place for the step's own edit.
+                    return f"checks still failing after {cycle} fix cycle(s) (test weakening detected, {reason})"
+                if fix_error is not None:
+                    return fix_error
                 if cycle == max_cycles:
                     return f"checks still failing after {max_cycles} fix cycle(s) (test weakening detected)"
                 return ""  # signal: skip re-run, continue loop
 
+        if fix_error is not None:
+            return fix_error
         return None  # signal: proceed to re-run checks
+
+    async def _restore_weakened_tests(
+        self, ctx: ExecutionContext, weakened: list[str], undo_to: str, pre_content: dict[str, bytes]
+    ) -> str:
+        """Put *weakened* back as before the fix, undoing the agent's own commits down to *undo_to* first, if given.
+
+        *pre_content* holds the tests the step had already edited, whose version before the fix is not in HEAD.
+        Returns why that failed, or "". A test the fix added is left alone: there is no earlier version of it.
+        """
+        cwd = ctx.working_dir
+        if undo_to:
+            # Softly: the agent's commits can also hold the step's own work, which was not committed before the fix.
+            reset = await run("git", "reset", "--soft", undo_to, cwd=cwd)
+            if not reset.success:
+                log.error("step.develop.undo_fix_commits_failed", to=undo_to[:12], stderr=reset.stderr[:200])
+                return "the fix agent's commits could not be undone"
+        # git restores none of the paths when HEAD lacks one of them.
+        in_head = await run("git", "ls-tree", "-r", "--name-only", "HEAD", "--", *weakened, cwd=cwd)
+        existing = in_head.stdout.splitlines() if in_head.success else weakened
+        if existing:
+            restore = await run("git", "checkout", "HEAD", "--", *existing, cwd=cwd)
+            if not restore.success:
+                log.warning(_RESTORE_FAILED_EVENT, files=existing[:5], stderr=restore.stderr[:200])
+                return _RESTORE_FAILED
+        saved = sorted(pre_content.keys() & set(weakened))
+        try:
+            for name in saved:
+                (cwd / name).parent.mkdir(parents=True, exist_ok=True)
+                (cwd / name).write_bytes(pre_content[name])
+        except OSError as exc:
+            log.warning(_RESTORE_FAILED_EVENT, files=saved[:5], error=str(exc))
+            return _RESTORE_FAILED
+        # Back into the index, where a preserved test was: the project's check may read `git ls-files`.
+        if new := [name for name in saved if name not in existing]:
+            added = await run("git", "add", "--force", "--", *new, cwd=cwd)
+            if not added.success:
+                log.warning(_RESTORE_FAILED_EVENT, files=new[:5], stderr=added.stderr[:200])
+                return _RESTORE_FAILED
+        return ""
 
     async def _get_head_hash(self, ctx: ExecutionContext) -> str:
         """Return the current HEAD commit hash."""
@@ -1450,7 +1550,7 @@ class DevelopStep(BaseStep):
 
         Commit detection is defense-in-depth: the prompt instructs the LLM not to commit,
         but agents sometimes disobey. Detecting commits here lets _try_fix_cycle handle
-        test weakening restoration correctly (via ``git reset --hard``).
+        test weakening restoration correctly (via ``git reset --soft``).
         """
         diff_result = await run("git", "diff", "--stat", "HEAD", cwd=ctx.working_dir)
         has_unstaged = diff_result.success and bool(diff_result.stdout.strip())
@@ -1474,21 +1574,38 @@ class DevelopStep(BaseStep):
         self,
         ctx: ExecutionContext,
         pre_dirty: set[str],
+        pre_content: dict[str, bytes],
         pre_hash: str,
         has_new_commits: bool,
         cycle: int,
     ) -> list[str]:
-        """Check if the fix modified test files. Returns sorted list of weakened files (empty if clean)."""
-        post_dirty = await _get_dirty_test_files(ctx.working_dir)
-        newly_modified_uncommitted = post_dirty - pre_dirty
-        newly_modified_committed: set[str] = set()
+        """Check if the fix modified test files. Returns sorted list of weakened files (empty if clean).
+
+        A test file that was new (untracked too) or already edited before the fix is the step's own work, even when the
+        fix stages or commits it, unless the fix deleted it, or changed and staged or committed a new one:
+        *pre_content* holds those of *pre_dirty* the step had not deleted itself. Moving a new test unchanged is not
+        deleting it.
+        """
+        changed = await _get_dirty_test_files(ctx.working_dir)
         if has_new_commits and pre_hash:
-            committed_diff = await run("git", "diff", "--name-only", pre_hash, "HEAD", cwd=ctx.working_dir)
+            diff_args = ("--name-only", "--no-renames", "--diff-filter=a")
+            committed_diff = await run("git", "diff", *diff_args, pre_hash, "HEAD", cwd=ctx.working_dir)
             if committed_diff.success and committed_diff.stdout.strip():
-                newly_modified_committed = {
-                    f for f in committed_diff.stdout.strip().splitlines() if _TEST_FILE_RE.search(f)
-                }
-        newly_modified = sorted(newly_modified_uncommitted | newly_modified_committed)
+                changed |= {f for f in committed_diff.stdout.strip().splitlines() if _TEST_FILE_RE.search(f)}
+        # The diff above leaves additions out, and a fix can commit a new test it moved or edited.
+        committed_new: set[str] = set()
+        if has_new_commits and pre_hash and pre_content:
+            diff_args = ("--name-only", "--no-renames", "--diff-filter=A")
+            additions = await run("git", "diff", *diff_args, pre_hash, "HEAD", cwd=ctx.working_dir)
+            if additions.success:
+                committed_new = {f for f in additions.stdout.splitlines() if _TEST_FILE_RE.search(f)}
+        edited = await self._find_edited_new_tests(ctx, changed | committed_new, pre_content, pre_hash)
+        # Not limited to `changed`: git lists no path for a deleted test that HEAD never had.
+        deleted = {f for f in pre_content if not (ctx.working_dir / f).exists()}
+        moved: set[str] = set()
+        if deleted:
+            moved = await self._find_moved_tests(ctx, deleted, changed | committed_new, pre_content, pre_hash)
+        newly_modified = sorted(((changed - pre_dirty) | deleted | edited) - moved)
         if newly_modified:
             log.warning(
                 "step.develop.test_weakening_detected",
@@ -1496,6 +1613,47 @@ class DevelopStep(BaseStep):
                 cycle=cycle,
             )
         return newly_modified
+
+    async def _find_edited_new_tests(
+        self, ctx: ExecutionContext, staged: set[str], pre_content: dict[str, bytes], pre_hash: str
+    ) -> set[str]:
+        """The *staged* or committed tests *pre_hash* lacks whose content the fix changed."""
+        differing = {
+            f
+            for f in staged & pre_content.keys()
+            if (path := ctx.working_dir / f).is_file() and path.read_bytes() != pre_content[f]
+        }
+        if not differing:
+            return set()
+        tree = await run("git", "ls-tree", "-r", "--name-only", pre_hash, "--", *differing, cwd=ctx.working_dir)
+        # An unreadable tree counts them all: restoring puts back only what was there before the fix.
+        return differing - set(tree.stdout.splitlines()) if tree.success else differing
+
+    async def _find_moved_tests(
+        self,
+        ctx: ExecutionContext,
+        deleted: set[str],
+        changed: set[str],
+        pre_content: dict[str, bytes],
+        pre_hash: str,
+    ) -> set[str]:
+        """Both paths of each *deleted* test whose bytes now sit at a new one, neither path held by *pre_hash*."""
+        untracked = await self._snapshot_untracked(ctx) or set()
+        added = (changed | {f for f in untracked if _TEST_FILE_RE.search(f)}) - pre_content.keys()
+        if not (added and pre_hash):
+            return set()
+        tree = await run("git", "ls-tree", "-r", "--name-only", pre_hash, "--", *deleted, *added, cwd=ctx.working_dir)
+        if not tree.success:
+            return set()
+        in_head = set(tree.stdout.splitlines())
+        unclaimed = {f: path.read_bytes() for f in added - in_head if (path := ctx.working_dir / f).is_file()}
+        moved: set[str] = set()
+        for source in sorted(deleted - in_head):
+            target = next((f for f, content in unclaimed.items() if content == pre_content[source]), None)
+            if target is not None:
+                del unclaimed[target]
+                moved |= {source, target}
+        return moved
 
     async def validate_output(self, ctx: ExecutionContext) -> GateCheckResult:
         """Gate: development must produce actual substantive code changes."""

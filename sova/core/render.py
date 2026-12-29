@@ -10,12 +10,9 @@ A failed render decides nothing: it is logged, and the project's check (its drif
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import tempfile
 import weakref
-from collections.abc import Coroutine
 from pathlib import Path
-from typing import Any
 
 from sova.core.check_cache import UNREADABLE, worktree_path_states
 from sova.core.context import RENDERED_PATHS_KEY, ExecutionContext
@@ -23,6 +20,7 @@ from sova.db.models import TaskRun
 from sova.db.session import get_session
 from sova.git.artifact_exclusions import RUNTIME_STATE_PATHS
 from sova.llm.egress import scan_and_redact
+from sova.utils.aio import uninterrupted
 from sova.utils.env import scrub_check_env
 from sova.utils.logging import get_logger
 from sova.utils.shell import run
@@ -59,7 +57,7 @@ async def render_generated_files(ctx: ExecutionContext, command: str) -> None:
                 failure, output = await _run_render(ctx, worktree, command)
             finally:
                 # Also after a cancellation: a later render finds these files written and reports no change.
-                changed, complete = await _uninterrupted(_record_changes(ctx, worktree, before))
+                changed, complete = await uninterrupted(_record_changes(ctx, worktree, before))
     if failure:
         log.warning("render.failed", command=command, reason=failure, output=output)
         _write_lines(ctx, f"Regenerating files with `{command}` {failure}. The project's check decides.", output)
@@ -86,18 +84,6 @@ async def _record_changes(
         ctx.rendered_paths.update(changed)
         await _store_rendered_paths(ctx)
     return changed, after is not None and UNREADABLE not in after.values()
-
-
-async def _uninterrupted[T](work: Coroutine[Any, Any, T]) -> T:
-    """Await *work* to its end even when cancelled meanwhile, then raise the cancellation."""
-    task = asyncio.ensure_future(work)
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        while not task.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait([task])
-        raise
 
 
 async def _path_states(worktree: Path) -> dict[str, str] | None:

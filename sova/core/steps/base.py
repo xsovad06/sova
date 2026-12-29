@@ -15,7 +15,7 @@ import asyncio
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from sova.core.coderabbit_requests import REVIEW_COMMENT, forget_request, queue_review_request
 from sova.core.context import ExecutionContext, TokenUsage
@@ -250,8 +250,10 @@ def with_partial_work_block(ctx: ExecutionContext, summary: str) -> str:
     return f"{summary}. Partial work was not committed: {blocked}" if blocked else summary
 
 
-async def preserve_step_partial_work(ctx: ExecutionContext, step_name: str) -> bool:
-    """Stage and commit the worktree's changes after *step_name* timed out, so partial work is not lost.
+async def preserve_step_partial_work(
+    ctx: ExecutionContext, step_name: str, *, cause: Literal["timeout", "failed"] = "timeout"
+) -> bool:
+    """Stage and commit the worktree's changes after *step_name* timed out or failed, so partial work is not lost.
 
     Shared by ``WorkflowEngine``'s outer step timeout and a step that catches its own LLM call's
     ``LLMTimeoutError`` (``DevelopStep``), so both commit the same way. Returns True if partial work was
@@ -272,7 +274,7 @@ async def preserve_step_partial_work(ctx: ExecutionContext, step_name: str) -> b
     commit = ctx.config.commit
     return await preserve_partial_work(
         ctx.worktree_dir,
-        f"{step_name} (timeout)",
+        f"{step_name} ({cause})",
         run_id=ctx.task_run_id,
         step_name=step_name,
         commit_type=resolve_default_type(commit.types, preferred="chore"),
