@@ -31,8 +31,14 @@ from sova.runs.context import jira_credential_error
 from sova.runs.db import _fetch_output_lines
 from sova.runs.pool import AgentState, _strip_command_prefix
 from sova.utils.logging import get_logger
-from sova.utils.review_markers import SOVA_ADDRESSED_MARKER_RE, SOVA_VERDICT_MARKER_RE
-from sova.work.state import COMMAND_PREFIX
+from sova.utils.review_markers import (
+    SOVA_ADDRESSED_MARKER_RE,
+    SOVA_VERDICT_MARKER_RE,
+    UNPUSHED_FIX_REASON,
+    parse_summary_rows,
+    parse_waiting_rows,
+)
+from sova.work.state import COMMAND_PREFIX, names_commit
 
 if TYPE_CHECKING:
     from sova.core.pr_diff_guard import PinDowngrade
@@ -124,11 +130,13 @@ class OutcomeValidation(NamedTuple):
     """Result of validating a run's expected remote outcome.
 
     ``network_blocked`` means the required remote evidence was unavailable.
-    Callers record the unverified outcome as "interrupted".
+    Callers record the unverified outcome as "interrupted". ``decisions_left`` is how many findings an address-pr
+    run that did its work left for the operator to decide, or None when its summary could not be read to tell.
     """
 
     failure_reason: str | None
     network_blocked: bool = False
+    decisions_left: int | None = 0
 
 
 _VALID = OutcomeValidation(None)
@@ -339,13 +347,114 @@ async def _check_pr_diff_guard(agent: AgentState) -> OutcomeValidation:
     return _VALID
 
 
+class _RunSummary(NamedTuple):
+    """What SOVA's newest address summary on the PR says, when this run posted or rewrote it."""
+
+    waiting: int = 0
+    stopped_on_decisions: bool = False  # it leaves a finding for the operator, on the PR's head, and claims no fix
+
+
+# How a summary row opens when the cycle claims it changed the code, pushed or not. "Already fixed at" claims no such
+# change.
+_FIX_CLAIMS = ("Fixed in", "Addressed", f"Open: {UNPUSHED_FIX_REASON}")
+# The pause before the one more read of an unreadable summary.
+_SUMMARY_RETRY_DELAY_SECONDS = 2.0
+
+
+async def _read_run_summary(agent: AgentState) -> _RunSummary | None:
+    """:func:`_fetch_run_summary`, read once more after a failure: one failed gh call must not leave it unknown."""
+    summary = await _fetch_run_summary(agent)
+    if summary is None:
+        await asyncio.sleep(_SUMMARY_RETRY_DELAY_SECONDS)
+        summary = await _fetch_run_summary(agent)
+    return summary
+
+
+async def _fetch_run_summary(agent: AgentState) -> _RunSummary | None:
+    """What this run's address summary left for the operator; None when it could not be read.
+
+    A project with no repo has no summary. With a repo but no login to tell SOVA's own summary by, it is unread.
+    Only the newest summary by SOVA's own login counts, and only when it was posted or last rewritten during the run:
+    a rerun on an unchanged head rewrites that head's summary, whose submission time stays the first run's.
+    """
+    from sova.git.pr import get_pr_review_data
+    from sova.utils.gh import get_active_gh_user
+    from sova.work.verdict import own_address_summaries
+
+    try:
+        config = await asyncio.to_thread(load_config, agent.project_dir)
+        if not config.github_repo:
+            return _RunSummary()
+        login = config.github_user or await get_active_gh_user()
+        if not login:
+            log.warning("validate_address_pr.login_unknown", pr=agent.pr_number)
+            return None
+        data = await get_pr_review_data([agent.pr_number], repo=config.github_repo, github_user=config.github_user)
+    except Exception:  # noqa: BLE001 (config and gh errors alike leave the summary unread and that is no verdict)
+        log.warning("validate_address_pr.summary_unread", pr=agent.pr_number, exc_info=True)
+        return None
+    found = data.get(agent.pr_number)
+    if found is None:
+        return None
+    newest = next(iter(own_address_summaries(found.review_history, trusted_login=login)), None)
+    if newest is None or not _during_run(max(newest["submitted_at"], newest.get("edited_at") or ""), agent):
+        return _RunSummary()
+    marker = SOVA_ADDRESSED_MARKER_RE.search(newest["body"])
+    claims_fix = any(action.startswith(_FIX_CLAIMS) for _, action in parse_summary_rows(newest["body"]))
+    waiting = len(parse_waiting_rows(newest["body"]))
+    on_head = names_commit(marker.group(1) if marker else None, found.head_sha)
+    return _RunSummary(waiting, stopped_on_decisions=waiting > 0 and on_head and not claims_fix)
+
+
+def _during_run(stamp: object, agent: AgentState) -> bool:
+    """Whether a GitHub timestamp is at or after the run's start (to the second, the precision it is given in)."""
+    if not isinstance(stamp, str):
+        return False
+    try:
+        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    started = agent.started_at_utc
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return moment.tzinfo is not None and moment >= started.replace(microsecond=0)
+
+
+async def _validate_unpushed_address_pr(agent: AgentState) -> OutcomeValidation:
+    """The outcome of an address-pr run on an unchanged head: done only when it stopped on the operator's decisions.
+
+    Its own summary is the evidence (:func:`_read_run_summary`). A run that fixed or left nothing, or claims a fix it
+    never pushed, did not do its work.
+    """
+    summary = await _read_run_summary(agent)
+    if summary is None:
+        return OutcomeValidation(
+            f"address-pr pushed no change, and its summary on PR #{agent.pr_number} could not be read to tell "
+            "whether it left findings for you",
+            network_blocked=True,
+        )
+    if not summary.stopped_on_decisions:
+        return OutcomeValidation("address-pr completed without pushing changes")
+    log.info("validate_address_pr.left_decisions", pr=agent.pr_number, findings=summary.waiting)
+    return OutcomeValidation(None, decisions_left=summary.waiting)
+
+
+async def _with_decisions_left(validation: OutcomeValidation, agent: AgentState) -> OutcomeValidation:
+    """*validation* of a run that pushed, with how many findings it left for the operator (None: unread)."""
+    if validation.failure_reason:
+        return validation
+    summary = await _read_run_summary(agent)
+    return validation._replace(decisions_left=summary.waiting if summary is not None else None)
+
+
 async def _validate_address_pr(run_id: int, agent: AgentState) -> OutcomeValidation:
-    """Check that address-pr actually committed and pushed changes.
+    """Check that address-pr actually committed and pushed changes, or stopped on findings only the operator decides.
 
     A branch being synchronized with its remote is not proof that this run
     pushed anything: it is also true before a failed run. Output prose is not
     evidence either. Require a captured pre-run PR head and a changed remote
-    head before accepting completion.
+    head before accepting completion, or, on an unchanged head, this run's own
+    summary leaving findings for the operator (_validate_unpushed_address_pr()).
 
     A confirmed push also runs the silent-revert diff guard
     (`_check_pr_diff_guard`) before the outcome is accepted as valid.
@@ -371,14 +480,14 @@ async def _validate_address_pr(run_id: int, agent: AgentState) -> OutcomeValidat
                 f"address-pr outcome unverified: could not check PR #{agent.pr_number} reviews",
                 network_blocked=summary_blocked,
             )
-        return await _check_pr_diff_guard(agent)
+        return await _with_decisions_left(await _check_pr_diff_guard(agent), agent)
     if sha_blocked or sha_pushed is None:
         return OutcomeValidation(
             f"address-pr outcome unverified: could not check PR #{agent.pr_number} head",
             network_blocked=sha_blocked,
         )
 
-    return OutcomeValidation("address-pr completed without pushing changes")
+    return await _validate_unpushed_address_pr(agent)
 
 
 # The ``gh`` filters of the no-baseline address-pr check: the PR's head and reviews, then the head commit's own
@@ -456,7 +565,11 @@ async def _validate_address_pr_without_baseline(agent: AgentState) -> OutcomeVal
         return OutcomeValidation(
             f"{prefix} and the commit date of the head {head[:12]} could not be read", network_blocked=True
         )
-    if not _committed_during_run(committed, agent):
+    if not _during_run(committed, agent):
+        # The head is older than the run, so nothing was pushed: only a stop on the operator's decisions is an outcome.
+        summary = await _read_run_summary(agent)
+        if summary is not None and summary.stopped_on_decisions:
+            return OutcomeValidation(None, decisions_left=summary.waiting)
         return OutcomeValidation(
             f"{prefix} and the head {head[:12]} the address summary names was not committed during this run",
             network_blocked=True,
@@ -464,7 +577,7 @@ async def _validate_address_pr_without_baseline(agent: AgentState) -> OutcomeVal
     log.info("validate_address_pr.verified_from_summary", pr=agent.pr_number, head=head[:12])
     if agent.pre_run_head_sha is None:
         log.warning("validate_address_pr.diff_guard_skipped", pr=agent.pr_number, reason="no pre-run baseline")
-    return await _check_pr_diff_guard(agent)
+    return await _with_decisions_left(await _check_pr_diff_guard(agent), agent)
 
 
 async def _fetch_head_committed_date(agent: AgentState, head: str, pr_url: object = None) -> str | None:
@@ -506,20 +619,6 @@ async def _fetch_head_committed_date(agent: AgentState, head: str, pr_url: objec
         cause = str(exc) or type(exc).__name__
     log.warning("validate_address_pr.head_date_failed", pr=agent.pr_number, head=head[:12], cause=cause)
     return None
-
-
-def _committed_during_run(committed: object, agent: AgentState) -> bool:
-    """Whether a GitHub ``committedDate`` is at or after the run's start (to the second, git's precision)."""
-    if not isinstance(committed, str):
-        return False
-    try:
-        committed_at = datetime.fromisoformat(committed.replace("Z", "+00:00"))
-    except ValueError:
-        return False
-    started = agent.started_at_utc
-    if started.tzinfo is None:
-        started = started.replace(tzinfo=timezone.utc)
-    return committed_at.tzinfo is not None and committed_at >= started.replace(microsecond=0)
 
 
 async def _check_pr_branch_pushed(agent: AgentState) -> tuple[bool | None, bool]:

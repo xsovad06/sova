@@ -80,6 +80,9 @@ class AgentState:
     # command like `rearrange-commits` invoked without a PR number, where
     # pre_run_sha would otherwise be permanently None.
     pre_run_head_sha: str | None = None
+    # How many findings an address-pr run left for the operator to decide, set when its outcome was validated; None when
+    # that could not be read.
+    decisions_left: int | None = 0
     prompt: str | None = None
     project_dir: Path = field(default_factory=Path.cwd)
     # The worktree/directory the process actually runs in, resolved at spawn

@@ -48,6 +48,7 @@ from sova.runs.validation import (
 )
 from sova.utils.logging import get_logger
 from sova.utils.process import stop_process
+from sova.work.state import waiting_clause
 
 log = get_logger(component="dashboard.control")
 
@@ -516,6 +517,7 @@ def _exit_notification_kind(
     announced_status: str | None,
     outcome_downgraded: bool,
     status_changed: bool,
+    decisions_left: int | None = 0,
 ) -> str:
     """The ntfy kind of the exit-time summary, keyed on the run's recorded status before the exit code.
 
@@ -538,6 +540,10 @@ def _exit_notification_kind(
         return NotificationKind.INFO
     if announced_status == TaskStatus.FAILED:
         return NotificationKind.FAILED
+    if announced_status == TaskStatus.DONE and decisions_left != 0:
+        # An address-pr run that did its work and left findings only a person can decide, or (None) may have: a
+        # FINISHED notice, which the ntfy filter drops by default, would hide that nobody knows.
+        return NotificationKind.NEEDS_HUMAN
     if announced_status == TaskStatus.DONE:
         return NotificationKind.FINISHED if status_changed else NotificationKind.INFO
     if announced_status == TaskStatus.INTERRUPTED:
@@ -689,6 +695,7 @@ async def _downgrade_unproven_run(agent: AgentState) -> str | None:
         failure_reason = await _validate_pipeline_outcome(run_id, agent)
         network_blocked = False
     if not failure_reason:
+        agent.decisions_left = validation.decisions_left
         return None
     status = TaskStatus.INTERRUPTED if network_blocked else TaskStatus.FAILED
     await _downgrade_to_failed(run_id, failure_reason, agent.project_dir, status=status)
@@ -716,6 +723,24 @@ async def _outcome_already_announced(
         outcome_downgraded=outcome_downgraded,
         status_changed=status_changed,
     )
+
+
+def _exit_message(agent: AgentState, announced_status: str, *, exit_code: int, cost: float) -> tuple[str, str]:
+    """The verb and the text of the notice on how a run ended."""
+    project = agent.project_dir.name
+    if announced_status == TaskStatus.AWAITING_APPROVAL:
+        # The engine's pause notice never went out (its worker exited first): a person must still hear of it.
+        return "paused", f"{project} | Awaiting approval"
+    if exit_code != 0:
+        return "failed", f"{project} | Exit code {exit_code}"
+    parts = [project]
+    if agent.decisions_left is None:
+        parts.append("Could not check whether findings wait for your decision")
+    elif agent.decisions_left:
+        parts.append(waiting_clause(agent.decisions_left))
+    if cost:
+        parts.append(f"${cost:.4f}")
+    return "finished", " | ".join(parts)
 
 
 async def _notify_exit(
@@ -752,17 +777,7 @@ async def _notify_exit(
             )
         return
 
-    message = agent.project_dir.name
-    if announced_status == TaskStatus.AWAITING_APPROVAL:
-        # The engine's pause notice never went out (its worker exited first): a person must still hear of it.
-        verb = "paused"
-        message += " | Awaiting approval"
-    elif exit_code != 0:
-        verb = "failed"
-        message += f" | Exit code {exit_code}"
-    else:
-        verb = "finished"
-        message += f" | ${cost:.4f}" if cost else ""
+    verb, message = _exit_message(agent, announced_status, exit_code=exit_code, cost=cost)
     role_label = agent.role.split(":")[-1].replace("-", " ").title()
     issue_label = f"#{agent.issue}" if agent.issue else role_label
     notify(
@@ -774,6 +789,7 @@ async def _notify_exit(
             announced_status=announced_status,
             outcome_downgraded=outcome_downgraded,
             status_changed=status_changed,
+            decisions_left=agent.decisions_left,
         ),
         subtitle=f"{role_label} {verb} {issue_label}",
         group=f"sova-{agent.issue or agent.role or 'run'}",
