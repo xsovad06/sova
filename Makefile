@@ -115,6 +115,7 @@ lint-tree: ## Whole-tree invariant scans (every tracked file, not just a diff); 
 	bash invariants/no-double-dash.sh --all .
 	bash invariants/file-encoding.sh --all .
 	bash invariants/logger-name.sh --all .
+	bash invariants/function-complexity.sh --all .
 
 # A classic script is one a template loads with a plain <script src="/static/...">: the templates decide, so there is no
 # list to keep here. That is static/js/core/ (templates/_core_scripts.html) and the corner widgets;
