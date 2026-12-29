@@ -11,6 +11,7 @@ Conventions and patterns for writing and running tests in the SOVA codebase.
 | `make test` | Bash + Python tests (local iteration, via `make test-py`) |
 | `make test-ci` | The pytest invocation CI runs (coverage by default; the 3.14 leg clears `TEST_CI_COVERAGE`): used by both CI's test matrix and `make check` so neither can diverge from the other |
 | `make test-py` | pytest suite only, tuned for local iteration (see below) |
+| `make test-redundancy` | On demand: the suite once with per-test coverage, then a report of the tests that add no coverage of their own (see "Redundancy Report" below) |
 | `make test-bash` | ShellCheck + `--help` on every script under `invariants/` and `.github/scripts/`; exits 1 when one fails (CI's Static Checks job runs it) |
 | `make lint` | ShellCheck + Ruff (lint + format check) + `make lint-imports` + `make lint-js` (every classic script, the files a template loads with a plain `<script src>`, compiled with `vm.Script` as a browser parses it, and every other `static/js/` file with `node --input-type=module --check`, and each inline template `<script>` block (a classic block compiled as a browser script, with its Jinja stripped, once per rendering so that every branch of every `if`/`for` chain, nested chains included, is checked; a script inside an HTML or Jinja comment is skipped) by `.github/scripts/lint_inline_js.py`; `tests/test_dashboard_agents_modules.py` runs the same check under pytest, where a missing `node` skips locally but fails when `CI` is set; CI's Static Checks job also runs `make lint-js` directly). Node is a dev requirement for `make lint`. `make lint-imports` (part of `make lint`) runs the import-linter layers contract (`pyproject.toml`, `[tool.importlinter]`), which CI's Static Checks job also runs |
 
@@ -424,6 +425,41 @@ Test code grew by about 1.7 lines per product line from May 2026, and by 2.7 in 
 - **No phrase tests on prose**: do not assert that a sentence exists in documentation or other prose unless another component parses that phrase (a heading `compute_quality_score()` scores, a marker a workflow matches on); do not assert only that an attribute or import exists
 
 `/review` flags a diff whose added test lines far exceed its added production lines.
+
+## Redundancy Report
+
+`make test-redundancy` runs the suite once with per-test branch coverage and writes `build/test-redundancy/report.md`: per test file, the tests whose coverage other tests of the same file repeat (`scripts/redundant_tests.py`, #1816). It is slow and uses every core, so run it by hand on an otherwise idle machine. `make check`, CI and agents never run it.
+
+```bash
+make test-redundancy                                                     # the whole suite
+make test-redundancy REDUNDANCY_TESTS="tests/test_x.py tests/test_y.py"  # only some test files
+make test-redundancy REDUNDANCY_DIR=build/test-redundancy-after          # keep the earlier run: the same directory is overwritten
+python3 scripts/redundant_tests.py build/test-redundancy                 # write the report again from the recorded run
+```
+
+Writing the report again works only while the test files are unchanged since the run started: after an edit, record the run again.
+
+The report opens with a table of the test files, the most candidate lines first, then lists each file's candidates.
+
+| Column | Meaning |
+|--------|---------|
+| Functions | Test functions. All cases of a parametrized test count as one, as does a method that several classes of the file inherit, since the function is what can be deleted |
+| Not judged | Functions whose body ran no line under `sova/` (a test of a shell script, a stylesheet, JavaScript, or code run in a subprocess), and those with a case that failed or was skipped. A test file that was skipped whole or failed to import counts as one. The report says nothing about them |
+| Redundant | Functions whose every line and jump between lines, setup and teardown included, another function of the file also ran. Each could go alone |
+| Candidates | The redundant functions that could all go together without losing coverage. Of two tests that cover the same code, only the longer is one |
+| Candidate lines | Source lines the candidates take up, decorators included |
+| Covered by | The one remaining test that covers all of the candidate, or "several tests" |
+| Seconds | Setup, call and teardown time under the slower tracer: compare files with it, not with a normal run |
+
+**A candidate is a question, not a verdict.** Coverage records what a test ran, not what it asserted. When this was written (December 2026), 7 of the 12 functions in `tests/test_utils_retry.py` were candidates, and each states a different rule of the same few lines (a permanent error stops at once, the last exception propagates unchanged). Read the candidate next to the test in "Covered by":
+
+- **Delete it** when the other test asserts the same behaviour.
+- **Fold the two into one parametrized test** when they differ only in inputs and expected result.
+- **Keep it** when it states a behaviour of its own: an error path, a regression its docstring names, a contract check, a different part of the same rendered page.
+
+The report errs toward keeping a test. An exception's jump counts as coverage of its own, and whatever runs once is credited to the test that ran it first: the modules a worker process imports late, a module-scoped or session-scoped fixture, a cached value. It compares within one file only: a test repeated by another file is not listed. After removing tests, run it again into another directory; the remaining tests are judged afresh.
+
+A line starting "Incomplete" means that a test crashed its worker process, which lost the coverage of every test that worker had already run. Fix that test or leave its file out, and record again before acting on the report.
 
 ## Common Pitfalls
 

@@ -16,6 +16,17 @@ python3 scripts/affected_tests.py --backtest --since "30 days ago"   # How well 
 
 It prints `tests/` when the whole suite must run and nothing when no test is involved. The selection rules, what they miss and the measured fit are in `docs/testing-guidelines.md`, "Fast Check".
 
+### `redundant_tests.py`
+
+Reports the tests that add no coverage of their own, from the per-test coverage `make test-redundancy` records (#1816). Run it through the Makefile, on demand and on an idle machine:
+
+```bash
+make test-redundancy                                      # Record the suite, then write build/test-redundancy/report.md
+python3 scripts/redundant_tests.py build/test-redundancy  # Write it again, while the test files are unchanged
+```
+
+How to read the report, and what it cannot see, is in `docs/testing-guidelines.md`, "Redundancy Report".
+
 ## Failure Analysis
 
 ### `audit_sova_failures.py`
