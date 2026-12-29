@@ -40,9 +40,9 @@ from sova.db.session import get_session
 from sova.ipc.handoff import UnreadableHandoffError, handoff_findings, read_handoff, read_handoff_file
 from sova.llm.guard import sanitize_external_input, scan_prompt
 from sova.llm.payload import trim_payload
-from sova.utils.gh import TRUSTED_AUTHOR_ASSOCIATIONS
 from sova.utils.logging import get_logger
 from sova.utils.prompt_quoting import quote_untrusted
+from sova.utils.review_markers import QUESTION_MAX_CHARS
 from sova.utils.shell import run
 
 if TYPE_CHECKING:
@@ -62,11 +62,6 @@ log = get_logger(component="step.address_review")
 # one to be addressed.
 _FINDING_TEXT_LIMIT = 8000
 
-# Besides its own login's and the named review bots', this step fixes findings only from an author with a
-# ``TRUSTED_AUTHOR_ASSOCIATIONS`` association. Every other author's finding is still collected and listed (the shared
-# collector reports one list), but is not acted on here.
-# The review bots /address-pr trusts by name; any other bot can echo text a PR author controls.
-_TRUSTED_REVIEW_BOTS = frozenset({"coderabbitai", "coderabbit", "sourcery-ai"})
 _CODERABBIT_LOGINS = frozenset({"coderabbitai", "coderabbit"})
 # The severity a finding with no score of its own gets (a person's or an unfamiliar reviewer's), as the whole-body
 # reader gave before; a reviewer's own [low]/[medium]/[high]/[critical] tag maps to a score.
@@ -96,7 +91,8 @@ _DECISION_STATUSES = ("fixed", "already_fixed", "declined", "needs_input")
 _OPEN_STATUSES = ("declined", "needs_input")
 # Statuses that close a finding: their evidence must name a file, test or commit (evidence_names_artifact()).
 _VERIFIED_DECISIONS = ("fixed", "already_fixed")
-# The longest public note a decision's reply may carry (it is cut down to this, never rejected for length).
+# The longest public note a decision's reply may carry (it is cut down to this, never rejected for length). A
+# needs_input reply is the question itself, which the operator decides from: QUESTION_MAX_CHARS bounds it instead.
 _REPLY_MAX_CHARS = 200
 
 
@@ -132,9 +128,13 @@ def _decisions_prompt(nonce: str) -> list[str]:
         "evidence names the file (path or file:line), test id or commit SHA that shows a fix (a decision without",
         "one is rejected and the finding stays open), or gives the reason for declined",
         f"and needs_input. reply is a one-line public note for the reviewer (at most {_REPLY_MAX_CHARS} characters,",
-        "no @mentions): optional for fixed and already_fixed, required for declined and needs_input, where it is the",
-        "reason shown in the summary (a declined inline thread is answered with it, then resolved). Give every ref",
-        "exactly once, and never mark a finding fixed or already_fixed unless you checked it against the code.",
+        "no @mentions): optional for fixed and already_fixed, required for declined, where it is the reason shown in",
+        "the summary (a declined inline thread is answered with it, then resolved). For needs_input, reply is required",
+        f"and is the question for the person who decides (at most {QUESTION_MAX_CHARS} characters, line breaks",
+        "allowed): what has to be decided, the options with what each one costs, and which one you recommend. It is",
+        "posted on the inline thread, which stays open, and in the summary, so it must make sense without your other",
+        "notes. Give every ref exactly once, and never mark a finding fixed or already_fixed unless you checked it",
+        "against the code.",
     ]
 
 
@@ -808,6 +808,38 @@ def _public_note(text: str) -> str:
     return note
 
 
+def _public_question(text: str) -> str:
+    """A needs-input decision's question: secrets redacted and cut to length, its line breaks kept.
+
+    Unlike :func:`_public_note` it is not made inert here: the writer does that line by line for the thread and as
+    one line for the summary, and escaping twice would show the escapes.
+    """
+    from sova.llm.egress import scan_and_redact
+
+    text = scan_and_redact(text).redacted_text.strip()
+    return text if len(text) <= QUESTION_MAX_CHARS else text[: QUESTION_MAX_CHARS - 3].rstrip() + "..."
+
+
+def _decision_entries(text: str, nonce: str) -> tuple[list, str]:
+    """The entries of the reply's one trusted decisions block, or why it holds none."""
+    blocks, unclosed = _cycle_blocks(text, nonce)
+    if unclosed and not blocks:
+        return [], "the <sova-decisions> block with this cycle's id is not closed: every finding is unprocessed"
+    if not blocks:
+        return [], "the agent returned no <sova-decisions> block with this cycle's id: every finding is unprocessed"
+    if len(blocks) + unclosed > 1:
+        return [], f"the agent returned {len(blocks) + unclosed} decisions blocks with this cycle's id: none is trusted"
+    try:
+        # strict=False: a multi-line question may carry raw newlines inside its JSON string.
+        data = json.loads(_decisions_json(blocks[0]), strict=False)
+    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
+        # RecursionError (a RuntimeError, not a decode error) is what a deeply nested body raises.
+        return [], f"the decisions block is not valid JSON: {type(exc).__name__}"
+    if not isinstance(data, list):
+        return [], "the decisions block must hold a JSON array"
+    return data, ""
+
+
 def parse_decisions(text: str, findings: list[dict], nonce: str) -> tuple[list[dict], list[str]]:
     """The agent's valid decisions on ``findings`` (the ones it was given), and why each other entry was rejected.
 
@@ -817,27 +849,15 @@ def parse_decisions(text: str, findings: list[dict], nonce: str) -> tuple[list[d
     this cycle or a declined or needs-input decision with no public reason; a finding with no valid decision stays
     open as unprocessed. Each decision carries its finding's fingerprints (the claim's and its reviewer's
     follow-up), so an edit to the claim or a reviewer's reply before it is applied invalidates it, and its reply is
-    neutralized into a short public note (:func:`_public_note`).
+    neutralized into a short public note (:func:`_public_note`), or kept whole when it is the question of a
+    needs-input decision (:func:`_public_question`).
     """
     given = {str(f["ref"]): f for f in findings if f.get("ref")}
     if not given:
         return [], []
-    blocks, unclosed = _cycle_blocks(text or "", nonce)
-    if unclosed and not blocks:
-        return [], ["the <sova-decisions> block with this cycle's id is not closed: every finding is unprocessed"]
-    if not blocks:
-        return [], ["the agent returned no <sova-decisions> block with this cycle's id: every finding is unprocessed"]
-    if len(blocks) + unclosed > 1:
-        return [], [
-            f"the agent returned {len(blocks) + unclosed} decisions blocks with this cycle's id: none is trusted"
-        ]
-    try:
-        data = json.loads(_decisions_json(blocks[0]))
-    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
-        # RecursionError (a RuntimeError, not a decode error) is what a deeply nested body raises.
-        return [], [f"the decisions block is not valid JSON: {type(exc).__name__}"]
-    if not isinstance(data, list):
-        return [], ["the decisions block must hold a JSON array"]
+    data, rejected = _decision_entries(text or "", nonce)
+    if rejected:
+        return [], [rejected]
     counts = Counter(e.get("ref") for e in data if isinstance(e, dict) and isinstance(e.get("ref"), str))
     decisions: list[dict] = []
     errors: list[str] = []
@@ -847,12 +867,13 @@ def parse_decisions(text: str, findings: list[dict], nonce: str) -> tuple[list[d
             errors.append(error)
             continue
         ref = entry["ref"]
+        public = _public_question if entry["status"] == "needs_input" else _public_note
         decisions.append(
             {
                 "ref": ref,
                 "status": entry["status"],
                 "evidence": entry["evidence"].strip(),
-                "reply": _public_note(str(entry.get("reply") or "")),
+                "reply": public(str(entry.get("reply") or "")),
                 "fingerprint": str(given[ref].get("fingerprint") or ""),
                 "followup": str(given[ref].get("followup") or ""),
             }
@@ -1006,16 +1027,6 @@ def _github_finding(finding: ReviewFinding) -> dict:
     return out
 
 
-def _is_trusted(finding: ReviewFinding, own_logins: set[str]) -> bool:
-    """True when this step may fix ``finding``: its own login's, a maintainer's, or a named review bot's."""
-    login = _bare_login(finding.author)
-    return (
-        login in own_logins
-        or finding.author_association in TRUSTED_AUTHOR_ASSOCIATIONS
-        or (finding.author_is_bot and login in _TRUSTED_REVIEW_BOTS)
-    )
-
-
 async def _load_handoff_findings(ctx: ExecutionContext) -> list[dict]:
     """The reviewer handoff's findings for a run with no PR: the handoff file, the resumed run, then the most
     recent reviewer for this issue. A PR's handoff is read by PR instead (:func:`read_address_snapshot`).
@@ -1098,11 +1109,13 @@ def _select_snapshot_findings(snapshot: ReviewSnapshot, github_user: str | None)
     ``untrusted`` set: assessed as an unverified claim in a person's run, set aside for the operator otherwise. With
     no login of its own known, this step trusts no GitHub author.
     """
+    from sova.adapters.review_threads import is_trusted_finding
+
     # The login SOVA writes as, which the collector already resolved: its own findings are trusted.
     own = {login.lower() for login in (github_user, snapshot.sova_login) if login}
     if not own:
         log.warning("address_review.no_trusted_login", refs=[f.ref for f in snapshot.findings])
-    trusted = {f.ref: f.kind == "handoff" or (bool(own) and _is_trusted(f, own)) for f in snapshot.findings}
+    trusted = {f.ref: is_trusted_finding(f, own) for f in snapshot.findings}
     by_ref = {f.ref: f for f in snapshot.findings}
     findings: list[dict] = []
     thread_ids: list[str] = []
@@ -1246,6 +1259,8 @@ async def _record_addressed_findings(
     finding the prompt formatter withholds (its text tripped the prompt guard) is never seen by the LLM, so it is
     neither reported as addressed nor has its thread replied to or resolved.
     """
+    from sova.adapters.review_threads import UNTRUSTED_REASON
+
     untrusted = [f for f in findings if f.get("untrusted")]
     admitted = _operator_admitted(ctx, untrusted)
     if admitted:
@@ -1269,7 +1284,7 @@ async def _record_addressed_findings(
     withheld_threads = {f["thread_id"] for f in withheld if f.get("thread_id")}
     ctx.addressed_review_findings = [
         *addressable,
-        *(_assessment_row(f, "needs operator assessment (author not trusted).") for f in untrusted),
+        *(_assessment_row(f, f"{UNTRUSTED_REASON}.") for f in untrusted),
         *(_assessment_row(f, "needs operator assessment (text withheld by the prompt guard).") for f in withheld),
     ]
     ctx.addressed_review_thread_ids = await _addressed_thread_ids(

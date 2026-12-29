@@ -25,13 +25,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sova.adapters.external_reviews import DEFAULT_CODERABBIT_AUTHORS
+from sova.utils.gh import TRUSTED_AUTHOR_ASSOCIATIONS
 from sova.utils.logging import get_logger
 from sova.utils.review_markers import (
     INCOMPLETE_REVIEW_CATEGORY,
     INLINE_COMMENT_STUB,
+    QUESTION_LABEL,
+    QUESTION_WRITE_MAX_CHARS,
+    RESOLVED_QUESTION_LABEL,
     SHA_RE,
     SOVA_ADDRESSED_MARKER_RE,
     SOVA_VERDICT_MARKER_RE,
+    UNPUSHED_FIX_REASON,
     format_address_summary,
     is_pre_push_summary,
     parse_cycle_id,
@@ -51,8 +56,10 @@ log = get_logger(component="adapters.review_threads")
 REPLY_MARKER = "<!-- sova-reply -->"
 # A declined thread's reply: SOVA's word on the thread, never evidence that the finding was fixed.
 DECLINED_MARKER = "<!-- sova-declined -->"
-# Either kind of SOVA thread reply, for a caller asking whether SOVA has the last word rather than whether it fixed.
-_ANY_SOVA_REPLY = (REPLY_MARKER, DECLINED_MARKER)
+# A question only a person can answer, left on a thread that stays open: neither a fix nor a decline.
+NEEDS_INPUT_MARKER = "<!-- sova-needs-input -->"
+# Any kind of SOVA thread reply, for a caller asking whether SOVA has the last word rather than whether it fixed.
+_ANY_SOVA_REPLY = (REPLY_MARKER, DECLINED_MARKER, NEEDS_INPUT_MARKER)
 REPLY_MAX_CHARS = 280
 _BODY_MAX_CHARS = 2000
 # Every page of a PR's reviews; a hung gh call must not block a listing, a summary or a dismissal for good.
@@ -61,9 +68,15 @@ _REVIEWS_FETCH_TIMEOUT_SECONDS = 60
 _BOT_SUFFIX = "[bot]"
 # The prefix of a review thread finding's ref (``thread:<node id>``).
 _THREAD_REF_PREFIX = "thread:"
+_THREAD_WRITE_FAILED_EVENT = "review_threads.thread_write_failed"
 
 VERIFIED_STATUSES = frozenset({"fixed", "already_fixed"})
 DISPOSITION_STATUSES = VERIFIED_STATUSES | {"declined", "needs_input"}
+
+# The review bots an address cycle trusts by name; any other bot can echo text a PR author controls.
+_TRUSTED_REVIEW_BOTS = frozenset({"coderabbitai", "coderabbit", "sourcery-ai"})
+# Why a finding from any other author stays open: only the operator may take it up.
+UNTRUSTED_REASON = "needs operator assessment (author not trusted)"
 
 # Reviewers whose review body is a walkthrough, not findings: their findings are their inline threads, plus the
 # architecture rows their body alone carries (:func:`_coderabbit_architecture_items`).
@@ -280,6 +293,42 @@ def _bare_login(login: object) -> str:
     return str(login or "").lower().removesuffix(_BOT_SUFFIX)
 
 
+def is_trusted_finding(finding: ReviewFinding, own_logins: Collection[str]) -> bool:
+    """True when an unattended address cycle may act on ``finding``.
+
+    That is SOVA's own reviewer handoff, or a finding by one of its own logins, a maintainer
+    (``TRUSTED_AUTHOR_ASSOCIATIONS``) or a named review bot. With no login of its own known, no GitHub author is
+    trusted. Every other author's finding is still collected and listed.
+    """
+    if finding.kind == "handoff":
+        return True
+    login = _bare_login(finding.author)
+    return bool(own_logins) and (
+        login in {_bare_login(name) for name in own_logins}
+        or finding.author_association in TRUSTED_AUTHOR_ASSOCIATIONS
+        or (finding.author_is_bot and login in _TRUSTED_REVIEW_BOTS)
+    )
+
+
+def untrusted_undecided(
+    snapshot: ReviewSnapshot, dispositions: Iterable[Disposition], pending: Collection[str], own_logins: Collection[str]
+) -> dict[str, str]:
+    """Why each open finding of an author the cycle does not trust is left for the operator, by ref.
+
+    Only a finding no disposition decides (its own, or one it inherits from the finding it repeats), that is not
+    already ``pending`` for another reason, and that this head's own summary does not record as verified: a person's
+    earlier run on this head settled that one.
+    """
+    decided = set(effective_dispositions(snapshot.findings, dispositions, pending))
+    if snapshot.head_sha:
+        decided |= head_summary_handled_refs(snapshot.reviews, snapshot.head_sha, snapshot.sova_login)
+    return {
+        f.ref: UNTRUSTED_REASON
+        for f in snapshot.findings
+        if f.ref not in decided and f.ref not in pending and not is_trusted_finding(f, own_logins)
+    }
+
+
 def _last_comment(thread: dict) -> dict:
     nodes = (thread.get("lastComment") or {}).get("nodes") or []
     return (nodes[-1] or {}) if nodes else {}
@@ -316,10 +365,9 @@ def _latest_sova_reply_kind(thread: dict, sova_login: str) -> str:
         if _bare_login((node.get("author") or {}).get("login")) != login:
             continue
         body = str(node.get("body") or "")
-        if DECLINED_MARKER in body:
-            return DECLINED_MARKER
-        if REPLY_MARKER in body:
-            return REPLY_MARKER
+        kind = next((m for m in (DECLINED_MARKER, NEEDS_INPUT_MARKER, REPLY_MARKER) if m in body), "")
+        if kind:
+            return kind
     return ""
 
 
@@ -839,25 +887,29 @@ def _is_clean_sonar_report(login: str, body: str) -> bool:
     return bool(passed) and not _SONAR_HOTSPOTS_RE.search(body)
 
 
+def _asks_for_no_work(login: str, body: str, sova_login: str) -> bool:
+    """True for a PR conversation comment that is no finding.
+
+    These are SOVA's own comments, CodeRabbit's walkthroughs, a provider's status or bookkeeping comments,
+    SonarCloud's clean report (:func:`_is_clean_sonar_report`), bot commands and approval prose.
+    """
+    if not login or login.lower() in _THREAD_ONLY_AUTHORS:
+        return True
+    own = _bare_login(login) == _bare_login(sova_login) if sova_login else "<!-- sova-" in body
+    if own or _FULLSEND_STATUS_RE.search(body) or _PLATEX_BOOKKEEPING_RE.search(body):
+        return True
+    return _is_non_claim(body) or _is_clean_sonar_report(login, body)
+
+
 def _comment_items(comment: dict, sova_login: str) -> list[tuple[str, str]]:
     """The (claim, provider finding id) pairs of a PR conversation comment; none for one that asks for no work.
 
-    SOVA's own comments, CodeRabbit's walkthroughs, a provider's status or bookkeeping comments, SonarCloud's clean
-    report (:func:`_is_clean_sonar_report`), bot commands and approval prose are no findings. Fullsend's report and
-    Platex's question carry their own finding ids; any other comment is read by the generic parser, so an unfamiliar
-    reviewer stays visible for assessment.
+    Fullsend's report and Platex's question carry their own finding ids; any other comment is read by the generic
+    parser, so an unfamiliar reviewer stays visible for assessment.
     """
     login = str((comment.get("user") or {}).get("login") or "")
     body = str(comment.get("body") or "")
-    if not login or login.lower() in _THREAD_ONLY_AUTHORS:
-        return []
-    if sova_login and _bare_login(login) == _bare_login(sova_login):
-        return []
-    if not sova_login and "<!-- sova-" in body:
-        return []
-    if _FULLSEND_STATUS_RE.search(body) or _PLATEX_BOOKKEEPING_RE.search(body) or _is_non_claim(body):
-        return []
-    if _is_clean_sonar_report(login, body):
+    if _asks_for_no_work(login, body, sova_login):
         return []
     if _FULLSEND_REPORT_RE.search(body):
         return _fullsend_items(body)
@@ -1342,7 +1394,10 @@ class DispositionsError(ValueError):
 
 @dataclass(frozen=True)
 class Disposition:
-    """The agent's verified decision on one finding, checked against ``checked_head``."""
+    """The agent's verified decision on one finding, checked against ``checked_head``.
+
+    ``reply`` is written to GitHub, on the thread and in the summary, so whoever builds one redacts its secrets first.
+    """
 
     ref: str
     status: str
@@ -1362,8 +1417,38 @@ def _required_text(entry: dict, key: str, index: int) -> str:
     return value.strip()
 
 
+def _parse_disposition(entry: object, index: int) -> Disposition:
+    """One entry of a dispositions file, its reply redacted. Raises :class:`DispositionsError` on any defect."""
+    from sova.llm.egress import scan_and_redact
+
+    if not isinstance(entry, dict):
+        raise DispositionsError(f"dispositions[{index}] must be a JSON object")
+    ref = _required_text(entry, "ref", index)
+    status = _required_text(entry, "status", index)
+    if status not in DISPOSITION_STATUSES:
+        raise DispositionsError(
+            f"dispositions[{index}].status {status!r} is not one of {', '.join(sorted(DISPOSITION_STATUSES))}"
+        )
+    head = _required_text(entry, "checked_head", index).lower()
+    if not SHA_RE.fullmatch(head):
+        raise DispositionsError(f"dispositions[{index}].checked_head {head!r} is not a commit SHA")
+    reply = entry.get("reply", "")
+    if not isinstance(reply, str):
+        raise DispositionsError(f"dispositions[{index}].reply must be a string")
+    evidence = _required_text(entry, "evidence", index)
+    reply = scan_and_redact(reply.strip()).redacted_text
+    disposition = Disposition(ref=ref, status=status, checked_head=head, evidence=evidence, reply=reply)
+    if status == "needs_input" and not _has_question(disposition):
+        raise DispositionsError(f"dispositions[{index}].reply must state the question for needs_input")
+    return disposition
+
+
 def parse_dispositions(data: object, *, pr_number: int) -> list[Disposition]:
-    """Validate a parsed dispositions document strictly. Raises :class:`DispositionsError` on any defect."""
+    """Validate a parsed dispositions document strictly. Raises :class:`DispositionsError` on any defect.
+
+    Each reply's secrets are redacted here, once for every public text made from it: a later filter over the finished
+    body would miss a token whose underscores were escaped.
+    """
     if not isinstance(data, dict):
         raise DispositionsError("the dispositions file must hold a JSON object")
     if data.get("pr") != pr_number or isinstance(data.get("pr"), bool):
@@ -1374,25 +1459,11 @@ def parse_dispositions(data: object, *, pr_number: int) -> list[Disposition]:
     out: list[Disposition] = []
     seen: set[str] = set()
     for index, entry in enumerate(entries):
-        if not isinstance(entry, dict):
-            raise DispositionsError(f"dispositions[{index}] must be a JSON object")
-        ref = _required_text(entry, "ref", index)
-        if ref in seen:
-            raise DispositionsError(f"finding {ref} has more than one disposition")
-        seen.add(ref)
-        status = _required_text(entry, "status", index)
-        if status not in DISPOSITION_STATUSES:
-            raise DispositionsError(
-                f"dispositions[{index}].status {status!r} is not one of {', '.join(sorted(DISPOSITION_STATUSES))}"
-            )
-        head = _required_text(entry, "checked_head", index).lower()
-        if not SHA_RE.fullmatch(head):
-            raise DispositionsError(f"dispositions[{index}].checked_head {head!r} is not a commit SHA")
-        reply = entry.get("reply", "")
-        if not isinstance(reply, str):
-            raise DispositionsError(f"dispositions[{index}].reply must be a string")
-        evidence = _required_text(entry, "evidence", index)
-        out.append(Disposition(ref=ref, status=status, checked_head=head, evidence=evidence, reply=reply.strip()))
+        disposition = _parse_disposition(entry, index)
+        if disposition.ref in seen:
+            raise DispositionsError(f"finding {disposition.ref} has more than one disposition")
+        seen.add(disposition.ref)
+        out.append(disposition)
     return out
 
 
@@ -1476,13 +1547,31 @@ def _has_declined_reason(disposition: Disposition) -> bool:
     return disposition.status == "declined" and bool(declined_reason(disposition.reply))
 
 
+def _has_question(disposition: Disposition) -> bool:
+    """True for a needs-input decision that states its question: only such a one is asked on its thread."""
+    return disposition.status == "needs_input" and bool(re.search(r"[^\W_]", _question(disposition.reply)))
+
+
+def _question(text: str) -> str:
+    """A needs-input decision's question for its thread: whole, its line breaks kept, each line inert."""
+    visible = _DETAILS_RE.sub("", _HTML_COMMENT_RE.sub("", text)).strip()
+    if len(visible) > QUESTION_WRITE_MAX_CHARS:
+        visible = visible[: QUESTION_WRITE_MAX_CHARS - 3].rstrip() + "..."
+    lines = [_excerpt(line, QUESTION_WRITE_MAX_CHARS) for line in visible.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
+
+
 def format_thread_reply(head_sha: str, *, status: str = "fixed", text: str = "") -> str:
-    """The short public reply for a verified or declined thread; the full evidence stays in the run record.
+    """The public reply for a verified or declined thread, or the question a needs-input decision asks on one.
 
     A declined reply opens with "Declined" and carries :data:`DECLINED_MARKER` instead of :data:`REPLY_MARKER`, so it
-    is never read as evidence of a fix. Its reason is required: the caller writes no declined reply without one.
+    is never read as evidence of a fix. Its reason is required: the caller writes no declined reply without one, and
+    no question without its text. A question names no commit, so a later cycle can tell it asked the same one.
+    The full evidence stays in the run record.
     """
     short = head_sha[:7]
+    if status == "needs_input":
+        return f"Needs a decision before this can be addressed:\n\n{_question(text)}\n\n{NEEDS_INPUT_MARKER}"
     if status == "declined":
         return f"Declined at `{short}`: {declined_reason(text)}\n\n{DECLINED_MARKER}"
     lead = f"Already fixed at `{short}`." if status == "already_fixed" else f"Addressed in `{short}`."
@@ -1492,17 +1581,19 @@ def format_thread_reply(head_sha: str, *, status: str = "fixed", text: str = "")
 
 @dataclass
 class ThreadWrite:
-    """What happened to one thread: replied and resolved are None when the write was not needed."""
+    """What happened to one thread: replied, resolved and unresolved are None when the write was not needed."""
 
     thread_id: str
     replied: bool | None = None
     resolved: bool | None = None
+    # A thread GitHub still showed as resolved, opened again for the question asked on it.
+    unresolved: bool | None = None
     # A declined thread SOVA resolved on this head before that someone has reopened since: left open, not written.
     reopened: bool = False
 
     @property
     def failed(self) -> bool:
-        return self.replied is False or self.resolved is False
+        return self.replied is False or self.resolved is False or self.unresolved is False
 
 
 async def reply_and_resolve(
@@ -1517,7 +1608,8 @@ async def reply_and_resolve(
     """Reply to and resolve each (thread id, reply body[, reply marker]) whose thread is still open.
 
     The marker (:data:`REPLY_MARKER` when omitted, or :data:`DECLINED_MARKER`) is the kind of reply the body is, stated
-    by the caller rather than read back from the body, so a retry recognizes only an earlier reply of that kind.
+    by the caller rather than read back from the body, so a retry recognizes only an earlier reply of that kind. A
+    question (:data:`NEEDS_INPUT_MARKER`) is posted and its thread left unresolved (:func:`_ask_on_thread`).
 
     A thread already resolved (unless its reviewer reopened it with a new claim, :func:`_reopened`), or absent,
     is skipped. A thread whose last comment already is a SOVA reply (by
@@ -1537,6 +1629,9 @@ async def reply_and_resolve(
         if thread is None or not _is_open(thread, sova_login):
             log.info("review_threads.thread_not_open", thread_id=thread_id)
             continue
+        if marker == NEEDS_INPUT_MARKER:
+            await _ask_on_thread(write, thread, body, github_user=github_user, sova_login=sova_login)
+            continue
         await _reply_and_resolve_one(
             write,
             thread,
@@ -1548,6 +1643,37 @@ async def reply_and_resolve(
             settled=thread_id in settled,
         )
     return out
+
+
+async def _ask_on_thread(
+    write: ThreadWrite, thread: dict, body: str, *, github_user: str | None, sova_login: str
+) -> None:
+    """Post a question on one open thread, unless SOVA's same question already is its last word. Never raises.
+
+    The thread stays unresolved: only a person's answer settles it. One its reviewer reopened with a new claim is
+    still resolved on GitHub, and with SOVA's question as the last word nothing would show it open, so it is
+    unresolved first. In that order a failed write leaves the reviewer's claim last, which lists the thread again.
+    """
+    if thread.get("isResolved"):
+        write.unresolved = await _unresolve(write.thread_id, github_user)
+        if not write.unresolved:
+            return
+    last = str(_last_comment(thread).get("body") or "")
+    if _is_sova_reply(thread, sova_login, NEEDS_INPUT_MARKER) and last.split() == body.split():
+        log.info("review_threads.question_already_posted", thread_id=write.thread_id)
+        return
+    write.replied = await _reply_only(write.thread_id, body, github_user)
+
+
+async def _unresolve(thread_id: str, github_user: str | None) -> bool:
+    """Open one resolved thread again. Never raises."""
+    from sova.adapters import external_reviews
+
+    try:
+        return bool(await external_reviews.unresolve_review_thread(thread_id, github_user=github_user))
+    except Exception:  # noqa: BLE001 (any gh or network error fails only this thread; the rest go on)
+        log.warning(_THREAD_WRITE_FAILED_EVENT, thread_id=thread_id, exc_info=True)
+        return False
 
 
 async def _reply_and_resolve_one(
@@ -1585,7 +1711,7 @@ async def _reply_and_resolve_one(
         replying = False
         write.resolved = await external_reviews.resolve_review_thread(thread_id, github_user=github_user)
     except Exception:  # noqa: BLE001 (any gh or network or parse error fails only this thread; the rest go on)
-        log.warning("review_threads.thread_write_failed", thread_id=thread_id, exc_info=True)
+        log.warning(_THREAD_WRITE_FAILED_EVENT, thread_id=thread_id, exc_info=True)
         if replying:
             write.replied = False
         else:
@@ -2021,7 +2147,7 @@ def _decision_pending_reason(
     if why:
         return why
     if status == "fixed" and not pushed:
-        return "reported fixed, but no change was pushed"
+        return UNPUSHED_FIX_REASON
     return ""
 
 
@@ -2289,7 +2415,7 @@ _ACTIONS = {
     "fixed": "Fixed in {short}.",
     "already_fixed": "Already fixed at {short}.",
     "declined": "Declined (open)",
-    "needs_input": "Needs input (open)",
+    "needs_input": QUESTION_LABEL,
 }
 
 # A declined thread SOVA answered with its reason and resolved (or a claim restating one): still declined, never
@@ -2299,13 +2425,15 @@ _DECLINED_CLOSED_ACTION = "Declined"
 # must not call a resolved thread open.
 _RESOLVED_THREAD_ACTIONS = {
     "declined": "Declined (thread already resolved)",
-    "needs_input": "Needs input (thread already resolved)",
+    "needs_input": RESOLVED_QUESTION_LABEL,
 }
 
 
 # Why a finding stays open, as each ``FinishOutcome.remaining`` item's ``kind``: a deliberate decision, a decision
 # that no longer holds, a finding set aside for an operator's assessment, no decision at all, or a failed write.
 OPEN_KINDS = ("declined", "needs_input", "pending", "needs_assessment", "unprocessed", "write_failed")
+# The kinds only the operator can move on: a question the agent asked, and a finding it may not act on by itself.
+_WAITING_KINDS = frozenset({"needs_input", "needs_assessment"})
 
 
 @dataclass(frozen=True)
@@ -2338,7 +2466,10 @@ class RoundContext:
 
 @dataclass
 class FinishOutcome:
-    """What a ``sova finish-address`` call did: handled findings, remaining work, failed writes."""
+    """What a ``sova finish-address`` call did: handled findings, remaining work, failed writes.
+
+    ``waiting`` names the findings left for the operator, one per summary row its ``sova-waiting`` marker lists.
+    """
 
     head: str
     ci: dict
@@ -2348,6 +2479,7 @@ class FinishOutcome:
     summary: str = ""
     dismissed: list[int] = field(default_factory=list)
     kept_reviews: list[dict] = field(default_factory=list)
+    waiting: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -2401,27 +2533,27 @@ def _row(finding: ReviewFinding, action: str) -> dict:
 
 
 def _writes_thread(disposition: Disposition | None) -> bool:
-    """True for a decision that answers and resolves its open thread: verified, or declined with a stated reason."""
+    """True for a decision that writes to its open thread: verified, declined with a reason, or asking a question."""
     if disposition is None:
         return False
-    return disposition.verified or _has_declined_reason(disposition)
+    return disposition.verified or _has_declined_reason(disposition) or _has_question(disposition)
 
 
 def _thread_replies(
     findings: Iterable[ReviewFinding], effective: dict[str, Disposition], head_sha: str
 ) -> list[tuple[str, str, str]]:
-    """(thread id, reply body, reply marker) for each open thread verified, or declined with a reason.
+    """(thread id, reply body, reply marker) for each open thread verified, declined with a reason, or asked about.
 
-    A declined decision with no reason, a needs-input one and a finding with no valid decision write nothing. The
-    marker comes from the decision's status, never from the body text.
+    A declined decision with no reason, a needs-input one with no question and a finding with no valid decision write
+    nothing. The marker comes from the decision's status, never from the body text.
     """
+    markers = {"declined": DECLINED_MARKER, "needs_input": NEEDS_INPUT_MARKER}
     replies: list[tuple[str, str, str]] = []
     for finding in findings:
         disposition = effective.get(finding.ref)
         if finding.kind == "thread" and disposition is not None and _writes_thread(disposition):
             body = format_thread_reply(head_sha, status=disposition.status, text=disposition.reply)
-            marker = DECLINED_MARKER if disposition.status == "declined" else REPLY_MARKER
-            replies.append((finding.thread_id, body, marker))
+            replies.append((finding.thread_id, body, markers.get(disposition.status, REPLY_MARKER)))
     return replies
 
 
@@ -2466,7 +2598,7 @@ def _record_undecided(outcome: FinishOutcome, finding: ReviewFinding, pending: s
     """Record a finding with no disposition as open work: pending (with its reason) or unprocessed."""
     kind = pending_kind if pending else "unprocessed"
     outcome.remaining.append({"ref": finding.ref, "kind": kind, "reason": pending or "unprocessed", "url": finding.url})
-    return f"Open: {pending}." if pending else "Open: not processed yet."
+    return f"Open: {pending.rstrip('.')}." if pending else "Open: not processed yet."
 
 
 def _record_reopened(outcome: FinishOutcome, finding: ReviewFinding) -> str:
@@ -2477,8 +2609,13 @@ def _record_reopened(outcome: FinishOutcome, finding: ReviewFinding) -> str:
 
 
 def _record_write_failed(outcome: FinishOutcome, finding: ReviewFinding, write: ThreadWrite) -> str:
-    """Record a finding whose reply or resolve failed as failed and remaining; return its summary action."""
-    step = "reply" if write.replied is False else "resolve"
+    """Record a finding whose reply, resolve or unresolve failed as failed and remaining; return its summary action."""
+    if write.unresolved is False:
+        step = "unresolve"
+    elif write.replied is False:
+        step = "reply"
+    else:
+        step = "resolve"
     outcome.failed.append({"ref": finding.ref, "action": step, "error": f"{step} failed"})
     outcome.remaining.append(
         {"ref": finding.ref, "kind": "write_failed", "reason": f"{step} failed", "url": finding.url}
@@ -2516,8 +2653,9 @@ def _record_open_decision(
             **extra,
         }
     )
-    # The evidence stays in the run record; only the optional short reply note is public, made inert.
-    note = _excerpt(disposition.reply, 100)
+    # The evidence stays in the run record; only the reply is public, made inert: a decline's as a short note, a
+    # question whole, since the operator decides from it.
+    note = _excerpt(disposition.reply, QUESTION_WRITE_MAX_CHARS if disposition.status == "needs_input" else 100)
     label = (_RESOLVED_THREAD_ACTIONS if thread_resolved else _ACTIONS)[disposition.status]
     return f"{label}: {note}" if note else f"{label}."
 
@@ -2598,14 +2736,17 @@ def _record_open(
     nearest pending reason down its chain of originals when it has none of its own. A declined thread this call
     answered and resolved is handled as declined, and so is a declined entry repeating it or one SOVA closed as
     declined earlier (``declined``), whatever order the snapshot lists them in (:func:`_closed_declined_refs`).
+    The findings left for the operator are named on the outcome and on their rows (:func:`_note_waiting`).
     """
     declined = declined or _DeclinedThreads()
     findings = list(findings)
+    already_open = len(outcome.remaining)
     by_ref = {f.ref: f for f in findings}
     writes = {w.thread_id: w for w in written}
     closed = _closed_declined_refs(findings, effective, writes, declined)
     actions: dict[str, str] = {}
     rows: list[dict] = []
+    row_of: dict[str, dict] = {}
     blocked: set[str] = set()
     handled_claims: set[str] = set()
     for finding in findings:
@@ -2619,8 +2760,23 @@ def _record_open(
         if verified_claim and finding.ref not in blocked:
             handled_claims.add(finding.ref)
         if not finding.duplicate_of or action != actions.get(finding.duplicate_of):
-            rows.append(_row(finding, action))
+            row_of[finding.ref] = _row(finding, action)
+            rows.append(row_of[finding.ref])
+        else:
+            row_of[finding.ref] = row_of[finding.duplicate_of]
+    waiting = [by_ref[item["ref"]] for item in outcome.remaining[already_open:] if item["kind"] in _WAITING_KINDS]
+    _note_waiting(outcome, waiting, row_of)
     return rows, blocked, handled_claims
+
+
+def _note_waiting(outcome: FinishOutcome, waiting: Iterable[ReviewFinding], row_of: dict[str, dict]) -> None:
+    """Name the findings left for the operator: one per row in ``outcome.waiting``, every copy in the row's own."""
+    for finding in waiting:
+        row = row_of[finding.ref]
+        if "waiting" not in row:
+            row["waiting"] = []
+            outcome.waiting.append(finding.ref)
+        row["waiting"].append((finding.ref, finding.github_id if finding.kind == "thread" else None))
 
 
 def _pending_reason(
@@ -2785,7 +2941,8 @@ async def apply_dispositions(
     dismissal: DismissalRequest | None = None,
     round_ctx: RoundContext | None = None,
 ) -> FinishOutcome:
-    """Reply to and resolve verified threads, post the summary, and dismiss what the operator authorized.
+    """Reply to and resolve verified threads, ask what only a person can answer, post the summary, and dismiss what the
+    operator authorized.
 
     The caller has already rejected a stale or unknown disposition. A finding with no disposition stays open
     and is listed as remaining work. Replies, resolutions and the summary never depend on the CI state; only
@@ -2961,7 +3118,7 @@ async def _reply_only(thread_id: str, body: str, github_user: str | None) -> boo
     try:
         return bool(await external_reviews.reply_to_review_thread(thread_id, body, github_user=github_user))
     except Exception:  # noqa: BLE001 (any gh or network error fails only this reply; the rest go on)
-        log.warning("review_threads.thread_write_failed", thread_id=thread_id, exc_info=True)
+        log.warning(_THREAD_WRITE_FAILED_EVENT, thread_id=thread_id, exc_info=True)
         return False
 
 

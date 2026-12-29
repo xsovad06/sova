@@ -811,26 +811,30 @@ class TestReplayScriptedDecisions:
     # a person's run.
     @pytest.mark.parametrize("operator", [False, True])
     async def test_both_entry_points_write_the_same_outcome(
-        self, tmp_path: Path, runtime: str, pr: int, operator: bool
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime: str, pr: int, operator: bool
     ) -> None:
+        monkeypatch.setenv(OPERATOR_START_ENV, "1" if operator else "")
         data = _fixture(pr) if operator else _trusted(_fixture(pr))
         script, declined, needs_input, already_fixed = _SCRIPTS[pr]
         command, outcome, listing = await _finish_address(tmp_path, data)
         native, ctx, result = await _pipeline(tmp_path, data, runtime, operator=operator)
 
         # The already-fixed finding and the declined one (with its reason) are answered and closed, with no push, by
-        # both routes, each reply before its resolution; the finding awaiting evidence gets no write.
+        # both routes, each reply before its resolution; the finding awaiting evidence is asked about and stays open.
         short = data["head"][:7]
         replies = {d["ref"]: d["reply"] for d in script}
         fixed_id, declined_id = already_fixed.removeprefix("thread:"), declined.removeprefix("thread:")
+        asked_id = needs_input.removeprefix("thread:")
         for writes in (command, native):
             bodies = {c.args[0]: c.args[1] for c in writes.reply.await_args_list}
-            assert set(bodies) == {fixed_id, declined_id}
+            assert set(bodies) == {fixed_id, declined_id, asked_id}
             assert bodies[fixed_id].startswith(f"Already fixed at `{short}`.")
             assert bodies[declined_id].startswith(f"Declined at `{short}`: {replies[declined]}")
             for thread in (fixed_id, declined_id):
                 assert writes.events.index(("reply", thread)) < writes.events.index(("resolve", thread))
-            assert len(writes.events) == 4
+            assert replies[needs_input] in bodies[asked_id]
+            assert ("resolve", asked_id) not in writes.events
+            assert len(writes.events) == 5
         assert [c.args for c in command.reply.await_args_list] == [c.args for c in native.reply.await_args_list]
         # Closing the declined thread does not make it fixed: the command reports it handled as declined.
         assert {(h["ref"], h["status"]) for h in outcome["handled"]} >= {(declined, "declined")}
@@ -1093,10 +1097,13 @@ class TestUnfamiliarReviewerDecisions:
             "comment:7417385926#f_978eb1052398bebd",
         }
         # The declined date finding is answered with its reason and resolved once, however often the cycle is
-        # retried; the one awaiting evidence stays open. One summary for the cycle, which still reads declined.
-        date = _DATE.removeprefix("thread:")
-        assert writes.events == [("reply", date), ("resolve", date)]
-        assert "The date is correct: the schema was cached on 2026-12-04." in writes.reply.await_args.args[1]
+        # retried; the one awaiting evidence is asked about once and stays open. One summary for the cycle, which
+        # still reads declined.
+        date, exporter = _DATE.removeprefix("thread:"), _EXPORTER.removeprefix("thread:")
+        assert sorted(writes.events) == [("reply", exporter), ("reply", date), ("resolve", date)]
+        assert writes.events.index(("reply", date)) < writes.events.index(("resolve", date))
+        bodies = {c.args[0]: c.args[1] for c in writes.reply.await_args_list}
+        assert "The date is correct: the schema was cached on 2026-12-04." in bodies[date]
         assert len(writes.posted) == 1
         summary = (writes.updated or writes.posted)[-1]
         assert "| Declined: The date is correct: the schema was cached on 2026-12-04. |" in summary

@@ -22,6 +22,7 @@ from sova.adapters.external_reviews import (
     fetch_review_threads,
     reply_to_review_thread,
     resolve_review_thread,
+    unresolve_review_thread,
 )
 from sova.adapters.review_threads import ReviewFinding, ReviewSnapshot, build_findings, claim_fingerprint
 from sova.config.models import PipelineDefinitions, ProjectConfig
@@ -144,12 +145,14 @@ class TestFetchReviewThreads:
         ):
             assert await reply_to_review_thread("PRRT_1", "Addressed in `abc1234`.") is True
             assert await resolve_review_thread("PRRT_1") is True
+            assert await unresolve_review_thread("PRRT_1") is True
 
         reply_args = mock_run.await_args_list[0].args
         assert f"query={_REPLY_THREAD_MUTATION}" in reply_args
         assert "id=PRRT_1" in reply_args
         assert "body=Addressed in `abc1234`." in reply_args
-        assert any("resolveReviewThread" in a for a in mock_run.await_args_list[1].args)
+        assert any("{ resolveReviewThread(" in a for a in mock_run.await_args_list[1].args)
+        assert any("{ unresolveReviewThread(" in a for a in mock_run.await_args_list[2].args)
 
     @pytest.mark.asyncio
     async def test_mutation_failure_returns_false(self) -> None:

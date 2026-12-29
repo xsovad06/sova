@@ -686,6 +686,9 @@ async def _thread_mutation(query: str, thread_id: str, env: dict[str, str] | Non
 _RESOLVE_THREAD_MUTATION = (
     "mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }"
 )
+_UNRESOLVE_THREAD_MUTATION = (
+    "mutation($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }"
+)
 _REPLY_THREAD_MUTATION = (
     "mutation($id: ID!, $body: String!) "
     "{ addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $id, body: $body}) { comment { id } } }"
@@ -706,6 +709,14 @@ async def resolve_review_thread(thread_id: str, *, github_user: str | None = Non
 
     env = await resolve_gh_env(github_user)
     return await _thread_mutation(_RESOLVE_THREAD_MUTATION, thread_id, env)
+
+
+async def unresolve_review_thread(thread_id: str, *, github_user: str | None = None) -> bool:
+    """Open one resolved review thread again by ID via GraphQL. Returns True when it was unresolved."""
+    from sova.utils.gh import resolve_gh_env
+
+    env = await resolve_gh_env(github_user)
+    return await _thread_mutation(_UNRESOLVE_THREAD_MUTATION, thread_id, env)
 
 
 async def resolve_coderabbit_threads(
