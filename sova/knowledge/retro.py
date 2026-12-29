@@ -63,6 +63,9 @@ _SOURCE_SEVERITY = {("coderabbit", "CRITICAL"): "critical"}
 # own reviews read back from GitHub: both repeat findings already collected from the reviewer runs.
 _NOT_EXTERNAL_SOURCES = frozenset({"", "github-review"})
 
+# How many most-repeated rules a review checks: the ``top-rules`` default and what the review prompt holds.
+TOP_RULES_LIMIT = 3
+
 _FINDING_TEXT_LIMIT = 1000
 _CLASSIFY_TIMEOUT_S = 300.0
 _CLASSIFY_BUDGET_USD = Decimal("1.00")
@@ -197,18 +200,20 @@ class RuleCatalog:
         return offered
 
 
-async def load_rule_bullets(rules_root: Path) -> list[RuleBullet]:
+async def load_rule_bullets(rules_root: Path, *, include_mistakes: bool = True) -> list[RuleBullet]:
     """Read the rule bullets under *rules_root*, without dating them (no git call).
 
-    ``common-mistakes.md`` is read from the primary checkout, since ``.claude/agent-memory/`` lives only there.
-    Raises ``RetroError`` when a rule file is unreadable or no bullet is found.
+    ``common-mistakes.md`` is read from the primary checkout, since ``.claude/agent-memory/`` lives only there;
+    ``include_mistakes=False`` leaves it out. Raises ``RetroError`` when a rule file is unreadable or no bullet is
+    found.
     """
     from sova.git.worktree import get_primary_worktree_root
 
     primary_root = await get_primary_worktree_root(rules_root)
     sources: list[tuple[str, Path]] = [(name, rules_root / name) for name in _TRACKED_RULE_FILES]
     sources += [(f"{_RULES_DIR}/{p.name}", p) for p in sorted((rules_root / _RULES_DIR).glob("*.md"))]
-    sources.append((COMMON_MISTAKES_PATH, primary_root / COMMON_MISTAKES_PATH))
+    if include_mistakes:
+        sources.append((COMMON_MISTAKES_PATH, primary_root / COMMON_MISTAKES_PATH))
 
     bullets: list[RuleBullet] = []
     for rel_path, path in sources:
@@ -571,6 +576,11 @@ def _first_occurrences(findings: Iterable[dict]) -> list[dict]:
     return [f for f in findings if not f.get("same_as")]
 
 
+def _medium_or_worse(findings: Iterable[dict]) -> list[dict]:
+    """The first occurrences severe enough to count towards the repeat rate."""
+    return [f for f in _first_occurrences(findings) if f.get("severity") in MEDIUM_OR_WORSE]
+
+
 async def record_pr_retro(
     project_dir: Path,
     pr_number: int,
@@ -713,11 +723,11 @@ class RetroReport:
     classify_cost: Decimal
 
 
-def build_report(rows: Iterable[PrRetro], *, since: str | None = None, top: int = 5) -> RetroReport:
+def build_report(rows: Iterable[PrRetro], *, since: str | None = None, top: int | None = 5) -> RetroReport:
     """Monthly repeat rate over medium-or-worse first occurrences, and the most repeated rules.
 
-    *since* is a ``YYYY-MM`` month; rows merged before it are left out. ``tracked_repeats`` counts only repeats of
-    rules in tracked files, leaving out ``common-mistakes.md``.
+    *since* is a ``YYYY-MM`` month; rows merged before it are left out. *top* None keeps every ranked rule.
+    ``tracked_repeats`` counts only repeats of rules in tracked files, leaving out ``common-mistakes.md``.
     """
     months: dict[str, MonthStats] = {}
     rule_prs: dict[tuple[str, str], list[int]] = defaultdict(list)
@@ -735,9 +745,7 @@ def build_report(rows: Iterable[PrRetro], *, since: str | None = None, top: int 
         stats.cost += row.cost_usd
         digests.add(row.kinds_digest)
         classify_cost += row.classify_cost_usd
-        for finding in _first_occurrences(row.findings or []):
-            if finding.get("severity") not in MEDIUM_OR_WORSE:
-                continue
+        for finding in _medium_or_worse(row.findings or []):
             stats.medium_plus += 1
             medium_plus += 1
             rule = finding.get("rule")
@@ -794,3 +802,23 @@ def with_rule_text(ranked: Iterable[RuleCount], bullets: Sequence[RuleBullet]) -
         )
         for r in ranked
     ]
+
+
+async def load_top_rules(
+    project_dir: Path, *, limit: int = TOP_RULES_LIMIT, since: str | None = None, include_mistakes: bool = True
+) -> list[TopRule]:
+    """The most repeated rules with their text, most repeated first. ``[]`` means a readable database ranks none.
+
+    Raises (``RetroError``, ``SQLAlchemyError``, ``OSError``) when the retro data or a rule file cannot be read, so
+    a failure never reads as "no rules". ``include_mistakes=False`` drops the ranked rules of ``common-mistakes.md``
+    and never opens the file, for a caller that already found it unreadable.
+    """
+    async with await get_session(project_dir) as session:
+        rows = await load_retro_rows(session)
+    ranked = build_report(rows, since=since, top=None).top_rules
+    if not include_mistakes:
+        ranked = [rule for rule in ranked if rule.file != COMMON_MISTAKES_PATH]
+    ranked = ranked[:limit]
+    # The bullets are read (never dated through git) only once a rule ranks: with nothing recorded there is no text.
+    bullets = await load_rule_bullets(project_dir, include_mistakes=include_mistakes) if ranked else []
+    return with_rule_text(ranked, bullets)

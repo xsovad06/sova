@@ -1358,6 +1358,16 @@ def _link_missing_entries(project_dir: Path, worktree_path: Path, names: list[st
     return copied
 
 
+async def find_primary_worktree_root(cwd: Path) -> Path | None:
+    """``get_primary_worktree_root()`` for a caller that must not fall back to *cwd*: None when git fails."""
+    result = await run("git", "rev-parse", "--git-common-dir", cwd=cwd)
+    if not result.success:
+        return None
+    common_path = Path(result.stdout.strip())
+    # Absolute path indicates we are inside a linked worktree.
+    return common_path.parent if common_path.is_absolute() else cwd
+
+
 async def get_primary_worktree_root(cwd: Path | None = None) -> Path:
     """Return the primary (main) worktree root, even when called from a linked worktree.
 
@@ -1368,15 +1378,7 @@ async def get_primary_worktree_root(cwd: Path | None = None) -> Path:
     primary worktree.  In that case the primary root is its parent.
     """
     effective_cwd = cwd or Path.cwd()
-    result = await run("git", "rev-parse", "--git-common-dir", cwd=effective_cwd)
-    if not result.success:
-        return effective_cwd
-    common_dir = result.stdout.strip()
-    common_path = Path(common_dir)
-    if common_path.is_absolute():
-        # Absolute path indicates we are inside a linked worktree.
-        return common_path.parent
-    return effective_cwd
+    return await find_primary_worktree_root(effective_cwd) or effective_cwd
 
 
 _ISSUE_BRANCH_RE = re.compile(

@@ -771,7 +771,7 @@ class TestBuildReviewPrompt:
         assert "Issue Description" not in prompt
         assert "issue_description" not in prompt
 
-    @pytest.mark.parametrize(("spec", "number"), [(None, 9), ({"Solution": "X"}, 10)])
+    @pytest.mark.parametrize(("spec", "number"), [(None, 10), ({"Solution": "X"}, 11)])
     def test_unmet_acceptance_criterion_is_a_blocking_finding(self, spec: dict | None, number: int) -> None:
         """#1418: every PR closes its issue, so the pipeline reviewer must block on an unmet criterion."""
         body = "## Acceptance Criteria\n\n- [ ] Does the thing.\n"
@@ -795,13 +795,13 @@ class TestBuildReviewPrompt:
             _task(body=body), "diff", ["f.py"], spec_sections={"Solution": "X"}, revise_at=4, whole_diff=True
         )
         numbers = re.findall(r"^(\d+)\. \*\*", prompt.split("## Review Checklist")[1], re.MULTILINE)
-        assert numbers == [str(n) for n in range(1, 11)]
+        assert numbers == [str(n) for n in range(1, 12)]
 
-    def test_base_checklist_has_eight_items(self) -> None:
+    def test_base_checklist_has_nine_items(self) -> None:
         """Guards the constant the extra items are numbered from."""
         prompt = _build_review_prompt(_task(body="No criteria."), "diff", ["f.py"])
         numbers = re.findall(r"^(\d+)\. \*\*", prompt.split("## Review Checklist")[1], re.MULTILINE)
-        assert numbers == [str(n) for n in range(1, 9)]
+        assert numbers == [str(n) for n in range(1, 10)]
 
     def test_owner_only_criterion_records_no_finding_when_revise_severity_is_one(self) -> None:
         """Severity 1 already blocks, so there is no non-blocking severity to record a needs-owner criterion at."""

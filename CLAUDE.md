@@ -2,7 +2,7 @@
 
 # CLAUDE.md
 
-This file provides Claude Code-specific commands and behaviors. Architecture, conventions, and cross-cutting rules are in AGENTS.md and `.claude/rules/*.md`. This file contains only run commands, knowledge system config, and Claude-specific preferences.
+Claude Code's run commands, knowledge system config and preferences. Architecture, conventions and cross-cutting rules are in AGENTS.md and `.claude/rules/*.md`.
 
 ## Running the Project
 
@@ -78,7 +78,7 @@ When Python upgrades (e.g., 3.13 → 3.14), reinstall SOVA:
 python3 -m pip install --user --break-system-packages -e .
 ```
 
-For an unknown `llm.provider` value (e.g. after a typo or downgrade), see
+For an unknown `llm.provider` value (a typo or downgrade), see
 "Setting an Unknown LLM Provider" in `docs/troubleshooting-config.md`.
 
 ## Alternative Agent Runtime (Codex, Optional)
@@ -102,7 +102,7 @@ RTK compresses bash output and Headroom compresses broader context; both are opt
 
 ### Tier 2: Agent Memory (persists across tasks, gitignored, primary checkout only)
 - `.claude/agent-memory/cookbook/README.md`: domain index; `cookbook/<domain>.md`: one bullet per lesson, read only the domains a change touches
-- `.claude/agent-memory/common-mistakes.md`: recurring mistakes with occurrence counts, checked by `/review` against every diff
+- `.claude/agent-memory/common-mistakes.md`: recurring mistakes with occurrence counts. `/develop` reads it before coding; the shared review (pre-push `review` step, `ReviewerRole`), `/review` and `/review-pr` check every diff against it
 - Always write these in the primary checkout, never a worktree's copy (see `.claude/rules/workflow.md` "Agent Memory Location")
 
 ### Tier 3: Session Memory (auto-managed by Claude Code)

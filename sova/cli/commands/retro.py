@@ -22,17 +22,17 @@ from sova.config.loader import load_config
 from sova.db.session import get_session
 from sova.knowledge.retro import (
     COMMON_MISTAKES_PATH,
+    TOP_RULES_LIMIT,
     RetroClassificationError,
     RetroError,
     build_report,
     collect_pr_review_data,
     load_retro_rows,
-    load_rule_bullets,
     load_rule_catalog,
+    load_top_rules,
     pr_numbers_with_runs,
     record_pr_retro,
     recorded_pr_numbers,
-    with_rule_text,
 )
 
 app = typer.Typer(
@@ -285,7 +285,7 @@ async def _report(*, since: str | None, project: Path | None) -> None:
 
 @app.command("top-rules")
 def top_rules_cmd(
-    limit: Annotated[int, typer.Option("--limit", min=1, help="Most repeated rules to return.")] = 3,
+    limit: Annotated[int, typer.Option("--limit", min=1, help="Most repeated rules to return.")] = TOP_RULES_LIMIT,
     since: Annotated[Optional[str], _SINCE_OPTION] = None,
     project: Annotated[Optional[Path], _PROJECT_OPTION] = None,
 ) -> None:
@@ -301,11 +301,5 @@ def top_rules_cmd(
 
 
 async def _top_rules(*, limit: int, since: str | None, project: Path | None) -> None:
-    project_dir = await _project_dir(project)
-    async with await get_session(project_dir) as session:
-        rows = await load_retro_rows(session)
-    ranked = build_report(rows, since=since, top=limit).top_rules
-    # The bullets are read (never dated through git) only once a rule ranks: with nothing recorded there is no text.
-    bullets = await load_rule_bullets(project_dir) if ranked else []
-    rules = with_rule_text(ranked, bullets)
+    rules = await load_top_rules(await _project_dir(project), limit=limit, since=since)
     typer.echo(json.dumps([asdict(rule) for rule in rules], indent=2))

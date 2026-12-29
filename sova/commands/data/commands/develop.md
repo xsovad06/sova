@@ -109,6 +109,7 @@ Before declaring done:
 - [ ] Linter is clean
 - [ ] No debug code or print statements left
 - [ ] No unnecessary changes outside the task scope
+- [ ] Docs searched (`git grep -n -o -F -e '<name>' -- '*.md'`, then read around each hit) for every name, setting and command the change altered or removed, and stale text updated
 - [ ] New code follows existing patterns exactly
 
 ## Cross-References

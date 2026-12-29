@@ -3887,7 +3887,7 @@ class TestSpecAnchoredReview:
         assert "Do X." in prompt
         assert "### Edge Cases" in prompt
         assert "Handle Y." in prompt
-        assert "9. **Spec alignment**" in prompt
+        assert "10. **Spec alignment**" in prompt
         assert "spec_alignment" in prompt
 
     def test_build_review_prompt_without_spec(self) -> None:
@@ -3899,8 +3899,8 @@ class TestSpecAnchoredReview:
         assert "Spec Context" not in prompt
         assert "spec_alignment" not in prompt
         assert "Spec alignment" not in prompt
-        # 8 categories present, no 9th
-        assert "8. **Docs**" in prompt
+        assert "9. **Dead or duplicated code**" in prompt
+        assert "\n10. " not in prompt
 
     def test_build_review_prompt_with_addressed_findings(self) -> None:
         from sova.roles.reviewer import _build_review_prompt

@@ -80,7 +80,7 @@ from sova.core.review.comments import (
     lower_unchanged_findings,
 )
 from sova.core.review.formatting import _SEVERITY_HIGH
-from sova.core.review.run import prompt_diff, run_review
+from sova.core.review.run import run_review
 from sova.roles.base import AgentRole, RoleResult, TaskAssessment
 from sova.utils.gh import parse_issue_links
 from sova.utils.logging import get_logger
@@ -252,8 +252,6 @@ class ReviewerRole(AgentRole):
         # branch), so skip paying for the sub-call's wall clock and Codex
         # turn entirely when panel review is enabled.
         repo_context = "" if ctx.config.review.panel.enabled else await self._gather_repo_context(ctx, files)
-        # Only the prompt gets the wider diff: inline comments are placed from the gh pr diff lines (_post_review).
-        shown_diff = diff if ctx.config.review.panel.enabled else await prompt_diff(ctx, diff, head_sha)
 
         # The calls made so far survive a cancellation (SIGTERM) or an error mid-review: each completed
         # LLMResult is appended here as it returns, so its CostRecord is still written.
@@ -262,12 +260,14 @@ class ReviewerRole(AgentRole):
             review = await self._run_review(
                 ctx,
                 task,
-                shown_diff,
+                diff,
                 files,
                 addressed_findings=earlier,
                 repo_context=repo_context,
                 result=accumulator,
                 rereview=rereview,
+                # Only the prompt gets function context: inline comments are placed from *diff* (_post_review).
+                head_sha=head_sha,
             )
         except ConfigurationError as exc:
             await self._record_review_costs(ctx, accumulator)
@@ -528,6 +528,7 @@ class ReviewerRole(AgentRole):
         repo_context: str = "",
         result: ReviewResult | None = None,
         rereview: bool = False,
+        head_sha: str = "",
     ) -> ReviewResult:
         """``run_review()`` with its spend added to ``ctx``, also when it is cancelled or fails part-way."""
         partial = result if result is not None else ReviewResult()
@@ -542,6 +543,7 @@ class ReviewerRole(AgentRole):
                 repo_context=repo_context,
                 result=partial,
                 rereview=rereview,
+                head_sha=head_sha,
             )
         finally:
             ctx.add_cost(partial.total_cost - spent_before)

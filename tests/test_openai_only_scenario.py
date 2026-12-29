@@ -250,7 +250,7 @@ def litellm_present(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def no_subprocess(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def no_subprocess(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     """No process starts: no git, gh, codex or claude, so nothing is pushed, opened or merged.
 
     Checked again at teardown, so a launch that SOVA's fail-open handlers swallowed still fails the test.
@@ -272,6 +272,8 @@ def no_subprocess(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr("sova.core.agent_dispatch._worktree_fingerprint", AsyncMock(return_value=None))
     # The reviewer's local patch reads (function context, re-review scope) read as unavailable too.
     monkeypatch.setattr("sova.git.diff._git_out", AsyncMock(return_value=None))
+    # The git call that finds the checkout holding the recorded rules.
+    monkeypatch.setattr("sova.core.review.recorded_rules.find_primary_worktree_root", AsyncMock(return_value=tmp_path))
     yield
     assert launched == [], f"processes started during the scenario: {launched}"
 

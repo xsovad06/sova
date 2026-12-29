@@ -15,6 +15,7 @@ from sova.core.context import ExecutionContext
 from sova.core.review.comments import (
     CAUSE_UNPARSEABLE,
     CRITERIA_CATEGORY,
+    DIFF_CHUNK_SIZE,
     DiffPart,
     PartReport,
     ReviewFinding,
@@ -36,6 +37,7 @@ from sova.core.review.comments import (
     verify_evidence,
 )
 from sova.core.review.panel import run_panel_review
+from sova.core.review.recorded_rules import load_rules_block
 from sova.core.schema_validation import ValidationError, validate_step_output
 from sova.core.schemas import get_review_schema
 from sova.core.spec_utils import SpecFreshness, check_spec_freshness, find_spec_file, spec_freshness_caveat
@@ -82,13 +84,16 @@ async def run_review(
     result: ReviewResult | None = None,
     rereview: bool = False,
     budget: Decimal | None = None,
+    head_sha: str = "",
+    base_ref: str = "",
 ) -> ReviewResult:
     """Review *diff* with the model, in chunks when it is too large, and return the findings and the spend.
 
     *result* is filled in as calls complete, so a caller holding it keeps them if the review is cancelled. The
     caller adds the spend to ``ctx`` and writes the cost records. *budget* caps a single review in dollars and
-    defaults to ``agent.max_budget``. Raises only ``ConfigurationError``; a part the model could not review is named
-    in the result instead (``ReviewResult.complete``).
+    defaults to ``agent.max_budget``. With *head_sha*, the commit *diff* ends at, the single reviewer is shown function
+    context too (``prompt_diff()``, which takes *base_ref*). Raises only ``ConfigurationError``; a part the model could
+    not review is named in the result instead (``ReviewResult.complete``).
     """
     spec_sections = load_spec_sections(ctx, task)
     staleness_note = spec_sections.get(_STALENESS_NOTE_HEADING) if spec_sections else None
@@ -103,13 +108,18 @@ async def run_review(
             sections=list(spec_sections.keys()),
         )
 
+    rules_block = await load_rules_block(ctx.project_dir)
     if ctx.config.review.panel.enabled:
         # Panel review does not consume repo_context today: it is a
         # separate, already-elaborate chunking path, and the feature
         # (opt-in sub-call) is deliberately scoped to the default
         # single-reviewer path.
-        result = await run_panel(ctx, task, diff, files, spec_sections, addressed_findings, result=result)
+        result = await run_panel(
+            ctx, task, diff, files, spec_sections, addressed_findings, result=result, rules_block=rules_block
+        )
     else:
+        if head_sha:
+            diff = await prompt_diff(ctx, diff, head_sha, base_ref=base_ref, rules_block=rules_block)
         result = await run_single_review(
             ctx,
             task,
@@ -121,6 +131,7 @@ async def run_review(
             result=result,
             rereview=rereview,
             budget=budget,
+            rules_block=rules_block,
         )
 
     if result.unreviewed_files:
@@ -139,20 +150,23 @@ async def run_review(
     return result
 
 
-async def prompt_diff(ctx: ExecutionContext, diff: str, head_sha: str, *, base_ref: str = "") -> str:
+async def prompt_diff(
+    ctx: ExecutionContext, diff: str, head_sha: str, *, base_ref: str = "", rules_block: str = ""
+) -> str:
     """The diff the review prompt shows: the PR's patch with whole-function context when that is safe.
 
     Falls back to *diff* (the ``gh pr diff`` text, or the ``review`` step's own ``git diff``) when the checkout
     lacks the head commit or the local diff fails, when the local diff changes other lines (a stale local base
-    branch), and when it would add a chunk: a review that fits one chunk must not be split.
+    branch), and when it would add a chunk beside *rules_block*: a review that fits one chunk must not be split.
     """
     wide = await function_context_diff(ctx.working_dir, base_ref or f"origin/{ctx.base_branch}", head_sha)
+    limit = DIFF_CHUNK_SIZE - len(rules_block)
     reason = ""
     if not wide or not wide.strip():
         reason = "local diff unavailable"
     elif changed_diff_lines(wide) != changed_diff_lines(diff):
         reason = "local diff changes other lines"
-    elif len(_chunk_diff(wide)) > len(_chunk_diff(diff)):
+    elif len(_chunk_diff(wide, limit)) > len(_chunk_diff(diff, limit)):
         reason = "function context adds a chunk"
     if reason:
         log.info("reviewer.function_context_skipped", pr=ctx.pr_number, reason=reason)
@@ -168,6 +182,7 @@ async def run_panel(
     spec_sections: dict[str, str] | None,
     addressed_findings: list[dict] | None = None,
     result: ReviewResult | None = None,
+    rules_block: str = "",
 ) -> ReviewResult:
     """Delegate to the dimension review panel."""
     budget_remaining = ctx.config.agent.max_budget - ctx.cost_usd
@@ -185,6 +200,7 @@ async def run_panel(
         default_model=resolve_review_model(ctx),
         revise_at=ctx.config.review.revise_severity,
         result=result,
+        rules_block=rules_block,
     )
 
 
@@ -198,8 +214,12 @@ def _chunk_prompt(
     addressed_findings: list[dict] | None,
     repo_context: str,
     rereview: bool,
+    rules_block: str,
 ) -> str:
-    """The review prompt for one chunk; background shared by the whole diff rides on the first chunk only."""
+    """The review prompt for one chunk; background shared by the whole diff rides on the first chunk only.
+
+    The recorded rules are no background: every chunk is checked against them.
+    """
     first = index == 0
     part = DiffPart(index + 1, len(chunks), files_in_chunk(chunks[index]) or files) if len(chunks) > 1 else None
     return _build_review_prompt(
@@ -214,6 +234,7 @@ def _chunk_prompt(
         block_at=ctx.config.review.block_severity,
         rereview=rereview and first,
         part=part,
+        rules_block=rules_block,
     )
 
 
@@ -235,6 +256,7 @@ async def _review_chunks(
     model: str,
     chunk_budget: Decimal,
     result: ReviewResult,
+    rules_block: str,
 ) -> list[tuple[str, list[ReviewFinding]]]:
     """Review every chunk into *result* and return the summary and findings of each one that was reviewed."""
     reports: list[PartReport] = []
@@ -243,9 +265,11 @@ async def _review_chunks(
     for i, chunk in enumerate(chunks):
         try:
             prompt = _chunk_prompt(
-                ctx, task, chunks, i, files, spec_sections, addressed_findings, repo_context, rereview
+                ctx, task, chunks, i, files, spec_sections, addressed_findings, repo_context, rereview, rules_block
             )
-            findings, summary = await _review_chunk_with_retry(ctx, prompt, chunk, i, model, chunk_budget, result)
+            findings, summary = await _review_chunk_with_retry(
+                ctx, prompt, chunk, i, model, chunk_budget, result, rules_block=rules_block
+            )
         except ConfigurationError:
             # A missing or rejected credential fails every chunk the same way: stop here, so the run fails
             # with the cause instead of posting a "review unavailable" verdict and labelling the issue.
@@ -283,9 +307,10 @@ async def run_single_review(
     result: ReviewResult | None = None,
     rereview: bool = False,
     budget: Decimal | None = None,
+    rules_block: str = "",
 ) -> ReviewResult:
     """Original single-reviewer path."""
-    chunks = _chunk_diff(diff)
+    chunks = _chunk_diff(diff, DIFF_CHUNK_SIZE - len(rules_block))
     result = result if result is not None else ReviewResult()
     # Resolved once so every chunk and every schema retry share one model.
     model = resolve_review_model(ctx)
@@ -308,6 +333,7 @@ async def run_single_review(
         model,
         share_budget,
         result,
+        rules_block,
     )
 
     if runs_criteria_pass:
@@ -387,24 +413,31 @@ async def _review_chunk_with_retry(
     chunk_budget: Decimal,
     result: ReviewResult,
     label: str = "",
+    rules_block: str = "",
 ) -> tuple[list[ReviewFinding], str]:
     """Review one chunk, retrying the whole attempt once on a transient failure within what is left of *chunk_budget*.
 
     A ``PromptInjectionError`` is not retried (the guard is deterministic), nor is a content-filter block on any hop
     of the model chain (``was_content_filtered()``): the same prompt was blocked again in every observed case (#1531).
     Raises the last error when both attempts fail. *label* names a call that is not one of the diff's chunks (the
-    criteria pass) in logs and errors.
+    criteria pass) in logs and errors. *rules_block* is the recorded rules as embedded in *prompt*.
     """
     first_call = len(result.llm_results)
+
+    async def attempt() -> tuple[list[ReviewFinding], str]:
+        return await _review_chunk(
+            ctx, prompt, chunk, chunk_index, model, chunk_budget, result, first_call, label, rules_block
+        )
+
     try:
-        return await _review_chunk(ctx, prompt, chunk, chunk_index, model, chunk_budget, result, first_call, label)
+        return await attempt()
     except (PromptInjectionError, ConfigurationError):
         raise
     except Exception as exc:  # noqa: BLE001 (any transient failure is retried once before the chunk is reported unreviewed)
         if was_content_filtered(exc):
             raise
         log.warning("reviewer.chunk_retry", chunk=label or chunk_index + 1, exc_info=True)
-    return await _review_chunk(ctx, prompt, chunk, chunk_index, model, chunk_budget, result, first_call, label)
+    return await attempt()
 
 
 async def _review_chunk(
@@ -417,12 +450,15 @@ async def _review_chunk(
     result: ReviewResult,
     first_call: int,
     label: str = "",
+    rules_block: str = "",
 ) -> tuple[list[ReviewFinding], str]:
     """One attempt at reviewing a chunk: the call, schema validation with retries, and parsing.
 
     ``first_call`` is the index in ``result.llm_results`` where this chunk's calls begin, so the
     spend counted against *chunk_budget* includes every earlier attempt on the same chunk.
     """
+    # A recorded rule quotes code of its own, which must not pass as evidence that the diff holds it.
+    shown = prompt.replace(rules_block, "")
 
     async def call(call_prompt: str) -> LLMResult:
         spent = sum((r.cost_usd for r in result.llm_results[first_call:]), Decimal("0"))
@@ -431,6 +467,7 @@ async def _review_chunk(
             raise RuntimeError("Chunk review budget exhausted, cannot retry")
         # The review turn needs no tools, and tools=False is what makes it sound to let the guard
         # score the diff as data: an injection string inside reviewed code must not reject the chunk.
+        # The recorded rules are data too: one that quotes such a string would reject every chunk.
         llm_result = await invoke(
             call_prompt,
             model=model,
@@ -438,7 +475,8 @@ async def _review_chunk(
             cwd=ctx.working_dir,
             max_budget_usd=remaining,
             tools=False,
-            untrusted_segments=(chunk,),
+            # The block goes first: a rule may quote the whole chunk, and removing that would unmatch the block.
+            untrusted_segments=(rules_block, chunk),
         )
         # Recorded as each call completes, so a cancellation of a later call still keeps this one.
         result.total_cost += llm_result.cost_usd
@@ -464,9 +502,9 @@ async def _review_chunk(
                 f"{label or f'chunk {chunk_index + 1}'}: no parseable review response"
             ) from ve
         findings, summary = recovered
-        return verify_evidence(findings, prompt, ctx.config.review.revise_severity), summary
+        return verify_evidence(findings, shown, ctx.config.review.revise_severity), summary
 
-    findings = verify_evidence(_findings_from_data(data), prompt, ctx.config.review.revise_severity)
+    findings = verify_evidence(_findings_from_data(data), shown, ctx.config.review.revise_severity)
     return findings, data.get("summary", "")
 
 

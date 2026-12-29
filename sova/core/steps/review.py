@@ -16,7 +16,7 @@ from sova.adapters.review_threads import claim_fingerprint, handoff_finding, han
 from sova.core.context import BUDGET_SKIP_OPTIONAL_THRESHOLD, ExecutionContext
 from sova.core.pre_push_review import PrePushReview, ReviewOutcome
 from sova.core.review.comments import ReviewResult, files_in_chunk
-from sova.core.review.run import prompt_diff, run_review
+from sova.core.review.run import run_review
 from sova.core.steps._commit_fold import _head_sha, _resolve_base_ref
 from sova.core.steps._pre_push import abort_interrupted_operation, has_tracked_changes, settle_branch, unwind_to
 from sova.core.steps.base import BaseStep, StepResult
@@ -132,16 +132,15 @@ class ReviewStep(BaseStep):
     async def _run(ctx: ExecutionContext, prepared: _Prepared, result: ReviewResult) -> None:
         """Run the shared review into *result*."""
         with running_role("reviewer"):
-            shown = prepared.diff
-            if not ctx.config.review.panel.enabled:
-                shown = await prompt_diff(ctx, prepared.diff, prepared.head, base_ref=prepared.base_ref)
             await run_review(
                 ctx,
                 await _task(ctx),
-                shown,
+                prepared.diff,
                 files_in_chunk(prepared.diff),
                 result=result,
                 budget=max(Decimal("0"), ctx.config.agent.max_budget - ctx.cost_usd),
+                head_sha=prepared.head,
+                base_ref=prepared.base_ref,
             )
 
 
